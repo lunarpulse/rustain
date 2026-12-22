@@ -1487,30 +1487,11 @@ impl IrohPeerTransport {
         // tuple, judged again after the stream is opened (that await can outlast it).
         let authorized = || self.proof_lease_authorized(peer, ceremony);
         let outcome = self
-            .probe_exchange_core(&connection, &observe_path, &sample_paths, Some(&authorized))
+            .probe_exchange_core(&connection, &observe_path, Some(&authorized))
             .await;
         connection.close(0u32.into(), b"proof probe done");
         let outcome = outcome?;
-        if !outcome.path_stable {
-            return Err(ProbeFailure::Unreachable(
-                "the path changed while the answer was awaited, so no path is credited with it"
-                    .to_owned(),
-            ));
-        }
-        // Two equal samples of the selected path are not evidence of which path carried
-        // the exchange: the relay is credited only to the path whose own counters show
-        // this exchange's stream traffic, and to no other.
-        let Some(credited) = outcome.attributed.clone() else {
-            return Err(ProbeFailure::Unreachable(
-                "which path carried the exchange could not be established, so no path is \
-                 credited with it"
-                    .to_owned(),
-            ));
-        };
-        Ok(ProbeOutcome {
-            path: credited,
-            ..outcome
-        })
+        stable_observation(outcome)
     }
 
     /// Withdraw pairing relays that `owner`'s route no longer needs, unless another
@@ -1628,35 +1609,18 @@ impl IrohPeerTransport {
         connection: &Connection,
         observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
     ) -> Result<ProbeOutcome, ProbeFailure> {
-        self.probe_exchange_attributing(connection, observe, &sample_paths)
-            .await
+        self.probe_exchange_core(connection, observe, None).await
     }
 
-    /// [`Self::probe_exchange_observing`] with the per-path counter sampler named too:
-    /// the counters are read once before the challenge is opened and again after the
-    /// answer is in, and the exchange is attributed to a path only if **exactly one**
-    /// path's stream counters grew in each direction and it is the same path.
-    async fn probe_exchange_attributing(
-        &self,
-        connection: &Connection,
-        observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
-        sample: &(dyn Fn(&Connection) -> Vec<PathSample> + Sync),
-    ) -> Result<ProbeOutcome, ProbeFailure> {
-        self.probe_exchange_core(connection, observe, sample, None)
-            .await
-    }
-
-    /// [`Self::probe_exchange_attributing`] with an optional gate on the **write**: after
+    /// [`Self::probe_exchange_observing`] with an optional gate on the **write**: after
     /// the stream is open and before the challenge is written, `authorized` must still
     /// hold, or nothing is written.
     async fn probe_exchange_core(
         &self,
         connection: &Connection,
         observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
-        sample: &(dyn Fn(&Connection) -> Vec<PathSample> + Sync),
         authorized: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ProbeOutcome, ProbeFailure> {
-        let before = sample(connection);
         let mut nonce = [0_u8; 16];
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
             .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
@@ -1697,7 +1661,6 @@ impl IrohPeerTransport {
                 Err(_) => return Err(ProbeFailure::NoReply),
             };
         let rtt = started.elapsed();
-        let after = sample(connection);
         let challenger = self.signing.verifying_key().to_bytes();
         let responder: [u8; 32] = *connection.remote_id().as_bytes();
         probe::judge_answer(&bytes, &nonce, &challenger, &responder)?;
@@ -1709,7 +1672,6 @@ impl IrohPeerTransport {
             rtt,
             path,
             path_stable,
-            attributed: attribute_exchange(&before, &after),
         })
     }
 
@@ -1774,14 +1736,20 @@ impl IrohPeerTransport {
         Ok((connection, send, recv))
     }
 
-    /// Whether the path `connection` is on right now is one `peer` may use: the
-    /// selected relay, if it is a relay, must be an operator relay or this peer's
-    /// own. Judged at every reuse, not only when the connection was dialed: a path
-    /// can migrate afterwards.
+    /// Whether the path `connection` is on right now is one `peer` may use for an
+    /// ordinary frame (R7): a direct path, an operator relay, or the relay this peer's own
+    /// current authorized route named. A relay scoped only to another peer, a relay no
+    /// route named, a proof-only relay and a path nobody can name (`Other`: no selected
+    /// path, or a transport this build does not know) are denied; `Other` is never
+    /// treated as direct. Judged at every reuse and again at the actual dispatch, not only
+    /// when the connection was dialed: a path can migrate afterwards. This is the path
+    /// **observed** at that moment; a path that appears only between two observations is
+    /// the accepted residual.
     fn path_permitted(&self, peer: &PeerId, connection: &Connection) -> bool {
-        match observe_path(connection) {
+        match self.relays.classify_path(connection) {
+            PathObservation::Direct => true,
             PathObservation::Relayed { host } => self.relays.allows(peer, &host),
-            _ => true,
+            PathObservation::Other => false,
         }
     }
 
@@ -2096,15 +2064,16 @@ impl PeerTransport for IrohPeerTransport {
         send.finish()
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
 
-        // ⚑ The path is read HERE — immediately after the write, while it still
-        // describes the connection that carried **this frame's bytes** — and it
-        // is minted **with** the verdict rather than fetched by an accessor
+        // ⚑ The path is read HERE — immediately after the write — as the path
+        // **observed** when this frame was written (not a proof that every byte took
+        // it: a path that appears and disappears between observations is not seen),
+        // and it is minted **with** the verdict rather than fetched by an accessor
         // afterwards (Story 18.4c review). Reading it after the reply would
-        // misattribute: iroh holepunches *after* connecting, so the connection
+        // misreport: iroh holepunches *after* connecting, so the connection
         // can migrate relay→direct while the answer is in flight, and the first
         // frame — the one most likely still on the relay — would be reported
-        // under the path its answer arrived on. One read, at the moment the
-        // frame travelled: still no second read of a moving thing, and an
+        // under the path its answer arrived on. One read, at the moment of the
+        // write: still no second read of a moving thing, and an
         // unanswered frame still drops the path entirely (`unanswered()` takes
         // none), so a receiver that drops its responder can never get
         // `Carried directly.` printed beneath *"the peer did not answer"*.
@@ -2283,78 +2252,22 @@ fn relay_sessions_ready(address: &EndpointAddr, status: &[::iroh::endpoint::Rela
     })
 }
 
-/// One path's stream-frame counters at one moment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PathSample {
-    /// The path's identity on this connection (its `PathId`, spelled).
-    id: String,
-    path: PathObservation,
-    /// STREAM frames received on this path since the connection began.
-    rx_streams: u64,
-    /// STREAM frames sent on this path since the connection began.
-    tx_streams: u64,
-}
-
-/// Every path the connection has open now, with the counters that say which of them
-/// carried stream traffic.
-fn sample_paths(connection: &Connection) -> Vec<PathSample> {
-    let paths = connection.paths();
-    (&paths)
-        .into_iter()
-        .map(|path| {
-            let stats = path.stats();
-            PathSample {
-                id: format!("{:?}", path.id()),
-                path: match path.remote_addr() {
-                    TransportAddr::Ip(_) => PathObservation::Direct,
-                    TransportAddr::Relay(url) => PathObservation::Relayed {
-                        host: url.to_string(),
-                    },
-                    _ => PathObservation::Other,
-                },
-                rx_streams: stats.frame_rx.stream,
-                tx_streams: stats.frame_tx.stream,
-            }
-        })
-        .collect()
-}
-
-/// The **one** path that carried a stream exchange, from the counters read before and
-/// after it, or `None` when that cannot be told. Two equal samples of the selected
-/// path say nothing about where the bytes went, so the evidence is the exchange's own:
-/// the path is credited only if exactly one path's stream counters grew in each
-/// direction and it is the same path. A path that closed while the exchange ran takes its
-/// final counters with it, so that is ambiguous too, and so is traffic on two paths
-/// (a change away and back among them).
-fn attribute_exchange(before: &[PathSample], after: &[PathSample]) -> Option<PathObservation> {
-    if before
-        .iter()
-        .any(|earlier| after.iter().all(|later| later.id != earlier.id))
-    {
-        return None;
-    }
-    let grew = |later: &PathSample, counter: fn(&PathSample) -> u64| {
-        let base = before
-            .iter()
-            .find(|earlier| earlier.id == later.id)
-            .map_or(0, counter);
-        counter(later) > base
-    };
-    let sent: Vec<&PathSample> = after
-        .iter()
-        .filter(|later| grew(later, |sample| sample.tx_streams))
-        .collect();
-    let received: Vec<&PathSample> = after
-        .iter()
-        .filter(|later| grew(later, |sample| sample.rx_streams))
-        .collect();
-    match (sent.as_slice(), received.as_slice()) {
-        ([sent], [received]) if sent.id == received.id => Some(sent.path.clone()),
-        _ => None,
+/// The reply is credited to a relay only as an **observed** path: the selected path was the
+/// same when the challenge was sent and when the answer was in. That is evidence of what
+/// was observed at those two moments, not proof of the path of every byte; the caller
+/// compares it with the agreed relays. A path that moved is credited to no path at all.
+fn stable_observation(outcome: ProbeOutcome) -> Result<ProbeOutcome, ProbeFailure> {
+    if outcome.path_stable {
+        Ok(outcome)
+    } else {
+        Err(ProbeFailure::Unreachable(
+            "the path changed while the answer was awaited, so no path is credited with it"
+                .to_owned(),
+        ))
     }
 }
 
-/// How the frame that just got an answer actually travelled.
+/// How the frame that just got an answer was last observed to travel.
 ///
 /// ⚠ `for path in connection.paths()` does **not** compile — `IntoIterator` is
 /// implemented on `&PathList`, not `PathList` — so the snapshot is bound first.
@@ -2667,6 +2580,8 @@ async fn accept_frames(
                         Err(_) => return,
                     },
                 };
+                #[cfg(test)]
+                relays.pause_point("ingress-after-reserve").await;
                 let at_dispatch =
                     relays.arrival(&identity.peer_id, &relays.classify_path(&connection));
                 if !admit_at_handoff(at_dispatch, Request::Frame) {

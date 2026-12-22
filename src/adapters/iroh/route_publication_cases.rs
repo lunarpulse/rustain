@@ -327,3 +327,101 @@ async fn send_and_gossip_paused_after_stream_open_deny_a_route_replaced_by_anoth
     .await
     .expect("the test must finish in bounded time");
 }
+
+// ── R7 (W7): outbound dispatch judges the path observed when the frame is released ───
+
+/// Send and gossip are paused after the stream is open (the real wait before the first
+/// byte); the path observed meanwhile is changed to another peer's pairing-only relay, an
+/// unconfigured relay, a proof-only relay or an unknown path (`Other`, never treated as
+/// direct): nothing is written. A direct path and this peer's own relay deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_and_gossip_released_onto_a_path_this_peer_may_not_use_write_nothing() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let own = "https://own.example/";
+        let proof_only = "https://proof.example/";
+        let another_peers = "https://another-peers.example/";
+        let unconfigured = "https://nobody.example/";
+        let relayed = |host: &str| PathObservation::Relayed {
+            host: host.to_owned(),
+        };
+        let (a, b) = (bind(1).await, bind(2).await);
+        let b_id = peer_of(2);
+        let mut inbound = b.inbound().expect("inbound");
+        a.stage_route(&b_id, &b.local_address().expect("address"))
+            .await
+            .expect("stage");
+        {
+            let mut staged = a.relays.staged.lock();
+            staged.insert(b_id.clone(), vec![StagedRelay::ordinary(relay(own))]);
+            staged.insert(
+                peer_of(3),
+                vec![StagedRelay::ordinary(relay(another_peers))],
+            );
+        }
+        a.stage_proof_route(
+            &[7; 16],
+            &b_id,
+            &relay_only_address(&public(2), proof_only).expect("address"),
+            a.deadline_in(Duration::from_secs(600)),
+        )
+        .await
+        .expect("proof lease");
+        let current = Arc::new(parking_lot::Mutex::new(PathObservation::Direct));
+        let seen = Arc::clone(&current);
+        a.use_path_classifier(Arc::new(move |_: &Connection| seen.lock().clone()));
+
+        let cases = [
+            ("direct", PathObservation::Direct, true),
+            ("the peer's own relay", relayed(own), true),
+            (
+                "another peer's pairing-only relay",
+                relayed(another_peers),
+                false,
+            ),
+            ("an unconfigured relay", relayed(unconfigured), false),
+            ("a proof-only relay", relayed(proof_only), false),
+            ("an unknown path", PathObservation::Other, false),
+        ];
+        let mut round = 0;
+        for gossip in [false, true] {
+            for (label, when_released, expect) in &cases {
+                round += 1;
+                *current.lock() = PathObservation::Direct;
+                let pause = a.pause_at("send-stream-open");
+                let (a, b_id) = (Arc::clone(&a), b_id.clone());
+                let envelope = signed_frame(1, 2, &format!("w7-{round}"));
+                let task = tokio::spawn(async move {
+                    if gossip {
+                        a.gossip_topic(&b_id, envelope).await.map(|_| ())
+                    } else {
+                        crate::domain::ports::PeerTransport::send_to(&*a, &b_id, envelope)
+                            .await
+                            .map(|_| ())
+                    }
+                });
+                pause.reached.notified().await;
+                *current.lock() = when_released.clone();
+                pause.resume.notify_one();
+                let outcome = task.await.expect("join");
+                if *expect {
+                    let frame = tokio::time::timeout(Duration::from_secs(60), inbound.recv())
+                        .await
+                        .expect("the receiver was reached");
+                    assert!(frame.is_some(), "{label}: control: no frame arrived");
+                } else {
+                    assert!(
+                        outcome.is_err(),
+                        "{label} (gossip: {gossip}): a frame was written onto a path this peer \
+                         may not use"
+                    );
+                    assert!(
+                        inbound.try_recv().is_err(),
+                        "{label} (gossip: {gossip}): the receiver saw a frame"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}

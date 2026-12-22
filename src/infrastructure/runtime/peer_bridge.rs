@@ -999,45 +999,14 @@ impl OwnerCore {
         }
         drop(reconcile);
         // A paired peer is reached over the relay the pairing agreed, and a probe
-        // proves reach through that relay or nothing: a direct path, another relay, or
-        // an exchange whose path could not be attributed is reported as exactly that.
-        // An ordinary peer keeps the ordinary report.
+        // shows reach through that relay only as an **observation** (the same relay when
+        // the challenge was sent and when the answer arrived): a direct path, another
+        // relay, or a path that moved meanwhile is reported as exactly that. An ordinary
+        // peer is reported its observed path, with no path credited for an unstable one.
         let paired = self.has_paired_route(alias).await;
         let agreed = self.transport.route_relays(&peer);
         let report = match self.transport.probe(&peer).await {
-            Ok(outcome) => {
-                if !paired {
-                    ProbeReport::Reached {
-                        rtt_ms: outcome.rtt.as_millis(),
-                        path: outcome.path,
-                    }
-                } else {
-                    // Equal samples of the selected path are not attribution: the
-                    // relay is credited only to the path the exchange's own counters
-                    // name, and an unstable or unattributed exchange earns none.
-                    let credited = outcome
-                        .path_stable
-                        .then(|| outcome.attributed.clone())
-                        .flatten();
-                    match credited {
-                        Some(crate::domain::models::PathObservation::Relayed { host })
-                            if agreed.contains(&host) =>
-                        {
-                            ProbeReport::Reached {
-                                rtt_ms: outcome.rtt.as_millis(),
-                                path: crate::domain::models::PathObservation::Relayed { host },
-                            }
-                        }
-                        Some(path) => ProbeReport::OffRoute {
-                            expected: agreed.join(", "),
-                            path,
-                        },
-                        None => ProbeReport::PathUnknown {
-                            expected: agreed.join(", "),
-                        },
-                    }
-                }
-            }
+            Ok(outcome) => probe_reach_report(paired, &agreed, &outcome),
             Err(ProbeFailure::NotAdmitted) => ProbeReport::NotAdmitted,
             Err(ProbeFailure::Busy) => ProbeReport::Busy,
             Err(ProbeFailure::Outstanding) => ProbeReport::Outstanding,
@@ -1147,7 +1116,8 @@ impl OwnerCore {
     /// What may be probed comes from the journal's grant for this exact tuple, not from
     /// the roster or the saved routes: the peer is in neither yet. The live route is
     /// staged from the grant's own key and relay, the reply must verify against that key,
-    /// and it must be attributed to that relay by the exchange's own counters; the grant
+    /// and the selected path must be observed as that relay, unchanged, when the challenge
+    /// is sent and when the answer arrives (an observation, not proof of every byte's path); the grant
     /// is read again immediately before and after, so a revoke, expiry or replacement
     /// while the probe ran proves nothing. What comes back names the tuple it was
     /// proved for (a candidate for its route revision, not proof that revision is
@@ -2884,6 +2854,47 @@ impl TransportOwner {
         let point = std::sync::Arc::new(crate::adapters::iroh::PausePoint::default());
         self.core.holds.0.lock().insert(name, point.clone());
         point
+    }
+}
+
+/// What one authenticated probe answer is reported as (R7): a relay is credited only for a
+/// **stable observation** (the selected path was the same when the challenge was sent
+/// and when the answer arrived), and a paired peer only for its agreed relay. An unstable
+/// observation credits no path, for a paired and an unpaired peer alike. The observation
+/// is not proof of the path of every byte.
+#[cfg(feature = "p2p")]
+pub(crate) fn probe_reach_report(
+    paired: bool,
+    agreed: &[String],
+    outcome: &crate::adapters::iroh::ProbeOutcome,
+) -> crate::adapters::cli::peer::probe::ProbeReport {
+    use crate::adapters::cli::peer::probe::ProbeReport;
+    use crate::domain::models::PathObservation;
+    let rtt_ms = outcome.rtt.as_millis();
+    if !outcome.path_stable {
+        return if paired {
+            ProbeReport::PathUnknown {
+                expected: agreed.join(", "),
+            }
+        } else {
+            ProbeReport::ReachedPathUnstable { rtt_ms }
+        };
+    }
+    if !paired {
+        return ProbeReport::Reached {
+            rtt_ms,
+            path: outcome.path.clone(),
+        };
+    }
+    match &outcome.path {
+        PathObservation::Relayed { host } if agreed.contains(host) => ProbeReport::Reached {
+            rtt_ms,
+            path: outcome.path.clone(),
+        },
+        path => ProbeReport::OffRoute {
+            expected: agreed.join(", "),
+            path: path.clone(),
+        },
     }
 }
 
@@ -5224,5 +5235,126 @@ mod owner_tests {
                 .await,
             PeerOwnerOutcome::Refused { .. }
         ));
+    }
+
+    // ── R7 (W7): relay credit is an observation, never whole-exchange proof ────────────
+
+    #[cfg(feature = "p2p")]
+    fn observed(
+        rtt_ms: u64,
+        path: crate::domain::models::PathObservation,
+        stable: bool,
+    ) -> crate::adapters::iroh::ProbeOutcome {
+        crate::adapters::iroh::ProbeOutcome {
+            rtt: std::time::Duration::from_millis(rtt_ms),
+            path,
+            path_stable: stable,
+        }
+    }
+
+    /// A relay and round trip are credited only for a stable observation, for a paired
+    /// and an unpaired peer alike; a paired peer is credited only its agreed relay.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_relay_is_credited_only_for_a_stable_observation_of_the_agreed_relay() {
+        use crate::adapters::cli::peer::probe::ProbeReport;
+        use crate::domain::models::PathObservation::{Direct, Other, Relayed};
+        let agreed = vec!["https://agreed.example/".to_owned()];
+        let relay = |host: &str| Relayed {
+            host: host.to_owned(),
+        };
+        // Paired, stable, agreed relay: credited (the positive control).
+        assert_eq!(
+            probe_reach_report(
+                true,
+                &agreed,
+                &observed(9, relay("https://agreed.example/"), true)
+            ),
+            ProbeReport::Reached {
+                rtt_ms: 9,
+                path: relay("https://agreed.example/")
+            }
+        );
+        // Paired, unstable: no credit, whatever the later observation was.
+        for path in [relay("https://agreed.example/"), Direct, Other] {
+            assert!(
+                matches!(
+                    probe_reach_report(true, &agreed, &observed(9, path, false)),
+                    ProbeReport::PathUnknown { .. }
+                ),
+                "an unstable observation credited a paired peer"
+            );
+        }
+        // Paired, stable, but not the agreed relay (another relay, direct, unknown).
+        for path in [relay("https://elsewhere.example/"), Direct, Other] {
+            assert!(
+                matches!(
+                    probe_reach_report(true, &agreed, &observed(9, path, true)),
+                    ProbeReport::OffRoute { .. }
+                ),
+                "a path that is not the agreed relay was credited"
+            );
+        }
+        // Unpaired: a stable observation is reported; an unstable one withholds the path.
+        assert_eq!(
+            probe_reach_report(
+                false,
+                &[],
+                &observed(4, relay("https://any.example/"), true)
+            ),
+            ProbeReport::Reached {
+                rtt_ms: 4,
+                path: relay("https://any.example/")
+            }
+        );
+        let unstable = probe_reach_report(
+            false,
+            &[],
+            &observed(4, relay("https://any.example/"), false),
+        );
+        assert_eq!(unstable, ProbeReport::ReachedPathUnstable { rtt_ms: 4 });
+        let text = crate::adapters::cli::peer::probe::probe_text("hq", &unstable);
+        assert!(!text.contains("any.example"), "no relay is named: {text}");
+        assert!(!unstable.failed(), "the peer did answer");
+    }
+
+    /// The words say **observed** and never claim the whole exchange's bytes took a path.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_probe_reports_the_path_as_observed_not_as_carried() {
+        use crate::adapters::cli::peer::probe::probe_text;
+        use crate::domain::models::PathObservation::{Direct, Other, Relayed};
+        let agreed = vec!["https://agreed.example/".to_owned()];
+        for (paired, path) in [
+            (
+                true,
+                Relayed {
+                    host: "https://agreed.example/".to_owned(),
+                },
+            ),
+            (false, Direct),
+            (false, Other),
+            (true, Direct),
+        ] {
+            let report = probe_reach_report(paired, &agreed, &observed(3, path, true));
+            let text = probe_text("hq", &report);
+            assert!(text.contains("observed"), "{text}");
+            assert!(!text.contains("Carried"), "whole-exchange wording: {text}");
+        }
+        let relayed = probe_text(
+            "hq",
+            &probe_reach_report(
+                true,
+                &agreed,
+                &observed(
+                    3,
+                    Relayed {
+                        host: "https://agreed.example/".to_owned(),
+                    },
+                    true,
+                ),
+            ),
+        );
+        assert!(relayed.contains("not proof that every byte"), "{relayed}");
     }
 }

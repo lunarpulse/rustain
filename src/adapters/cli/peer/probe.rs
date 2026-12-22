@@ -19,7 +19,7 @@
 //! the same whichever process did the work.
 
 use crate::adapters::cli::peer::ping::PingRefusal;
-use crate::adapters::cli::peer::rows::{ping_path_text, ping_refusal_text, sanitize_for_terminal};
+use crate::adapters::cli::peer::rows::{ping_refusal_text, sanitize_for_terminal};
 use crate::domain::models::PathObservation;
 
 /// What one probe came to, in the terms an operator can act on.
@@ -41,12 +41,19 @@ pub enum ProbeReport {
         /// How the challenge actually travelled.
         path: PathObservation,
     },
-    /// A matched, authenticated answer from a **paired** peer whose path could not be
-    /// attributed: the exchange's own counters do not name one path (traffic on two,
-    /// or a path that changed). Reach through the agreed relay is not credited.
+    /// A matched, authenticated answer from a **paired** peer whose observed path was not
+    /// stable: the selected path changed while the answer was awaited. Reach through the
+    /// agreed relay is not credited.
     PathUnknown {
         /// The relay(s) the pairing agreed, as saved.
         expected: String,
+    },
+    /// A matched, authenticated answer from a peer that is **not** paired, whose observed
+    /// path was not stable (it changed while the answer was awaited): reached, with no
+    /// path credited.
+    ReachedPathUnstable {
+        /// Challenge written to answer read, in milliseconds.
+        rtt_ms: u128,
     },
     /// The peer answered that it does not admit this host.
     NotAdmitted,
@@ -69,7 +76,30 @@ impl ProbeReport {
     /// Whether this is a failure to report the peer reached.
     #[must_use]
     pub fn failed(&self) -> bool {
-        !matches!(self, Self::Reached { .. })
+        !matches!(
+            self,
+            Self::Reached { .. } | Self::ReachedPathUnstable { .. }
+        )
+    }
+}
+
+/// The path a probe **observed**, in words: what was seen at the moments the challenge
+/// was sent and its answer arrived, never a claim about every byte.
+#[must_use]
+pub fn probe_path_text(path: &PathObservation) -> String {
+    match path {
+        PathObservation::Direct => {
+            "The path observed during the exchange was direct between the two hosts.".to_owned()
+        }
+        PathObservation::Relayed { host } => format!(
+            "The path observed during the exchange was through the relay {host}, which can \
+             see that these two endpoints exchange traffic. This is an observation, not proof \
+             that every byte took that path."
+        ),
+        PathObservation::Other => {
+            "The path observed during the exchange was a transport this build does not name."
+                .to_owned()
+        }
     }
 }
 
@@ -80,18 +110,23 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
     match report {
         ProbeReport::Reached { rtt_ms, path } => format!(
             "{alias} is reachable: it answered a probe in {rtt_ms} ms. {} No message was sent.",
-            ping_path_text(path)
+            probe_path_text(path)
+        ),
+        ProbeReport::ReachedPathUnstable { rtt_ms } => format!(
+            "{alias} is reachable: it answered a probe in {rtt_ms} ms. The selected path \
+             changed while the answer was awaited, so no path is reported for it. No message \
+             was sent."
         ),
         ProbeReport::OffRoute { expected, path } => format!(
             "{alias} answered a probe, but not through the relay agreed when you paired \
              ({}). {} Reach through the paired relay is not shown. No message was sent.",
             sanitize_for_terminal(expected),
-            ping_path_text(path)
+            probe_path_text(path)
         ),
         ProbeReport::PathUnknown { expected } => format!(
-            "{alias} answered a probe, but which path carried it could not be established, so \
-             reach through the relay agreed when you paired ({}) is not shown. No message was \
-             sent.",
+            "{alias} answered a probe, but the selected path changed while the answer was \
+             awaited, so no path was observed for it and reach through the relay agreed when \
+             you paired ({}) is not shown. No message was sent.",
             sanitize_for_terminal(expected)
         ),
         ProbeReport::NotAdmitted => {

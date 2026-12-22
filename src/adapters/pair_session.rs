@@ -141,11 +141,11 @@ pub trait OwnerPort: Send + Sync + 'static {
 pub enum OwnerProof {
     /// The granted key answered over the granted relay: what was proved for this tuple
     /// (a candidate for its route revision, not proof that revision is committed), the
-    /// relay the exchange was attributed to, and the measured round trip.
+    /// relay observed (stable at send and reply) for the exchange, and the measured round trip.
     Proved {
         /// The tuple the owner proved.
         tuple: AuthorityTuple,
-        /// The canonical relay URL the exchange was attributed to.
+        /// The canonical relay URL observed for the exchange (an observation, not proof of every byte).
         relay: String,
         /// The round trip in milliseconds.
         rtt_ms: u64,
@@ -1380,7 +1380,7 @@ mod tests {
     }
 
     /// The owner's evidence for `proof`: the tuple it names and the relay the exchange
-    /// was attributed to.
+    /// was observed on.
     fn proved(proof: Proof, rtt_ms: u64) -> OwnerProof {
         OwnerProof::Proved {
             tuple: AuthorityTuple {

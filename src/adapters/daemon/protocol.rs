@@ -1174,7 +1174,7 @@ pub enum PeerOwnerOutcome {
         /// The tuple the probe was made for (the evidence is a candidate for its route
         /// revision, not proof that revision is committed).
         tuple: Box<AuthorityTuple>,
-        /// The canonical relay URL this exchange was attributed to.
+        /// The canonical relay URL observed for this exchange (an observation, not proof of every byte).
         relay: String,
         /// The measured round trip, in milliseconds.
         rtt_ms: u64,

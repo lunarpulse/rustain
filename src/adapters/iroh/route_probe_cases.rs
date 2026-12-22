@@ -992,66 +992,11 @@ async fn a_lease_outside_its_window_or_on_another_boot_is_never_staged() {
     .expect("the test must finish in bounded time");
 }
 
-fn sample(id: &str, path: PathObservation, rx: u64, tx: u64) -> PathSample {
-    PathSample {
-        id: id.to_owned(),
-        path,
-        rx_streams: rx,
-        tx_streams: tx,
-    }
-}
-
-/// R4-262-02 / R7: an exchange is credited to a path only on its own counters.
-#[test]
-fn an_exchange_is_credited_to_the_one_path_whose_counters_it_moved() {
-    let relayed = PathObservation::Relayed {
-        host: "https://relay.example/".to_owned(),
-    };
-    let before = [
-        sample("relay", relayed.clone(), 10, 10),
-        sample("direct", PathObservation::Direct, 3, 3),
-    ];
-    // Only the relay path carried it.
-    let after = [
-        sample("relay", relayed.clone(), 12, 11),
-        sample("direct", PathObservation::Direct, 3, 3),
-    ];
-    assert_eq!(attribute_exchange(&before, &after), Some(relayed.clone()));
-    // A change away and back: the selected path reads the same at both ends, and both
-    // paths carried stream traffic in between. No path is credited.
-    let straddled = [
-        sample("relay", relayed.clone(), 12, 11),
-        sample("direct", PathObservation::Direct, 5, 4),
-    ];
-    assert_eq!(attribute_exchange(&before, &straddled), None);
-    // Out on one path, back on another.
-    let split = [
-        sample("relay", relayed.clone(), 10, 11),
-        sample("direct", PathObservation::Direct, 4, 3),
-    ];
-    assert_eq!(attribute_exchange(&before, &split), None);
-    // A path that closed while the exchange ran takes its counters with it.
-    let closed = [sample("relay", relayed.clone(), 12, 11)];
-    assert_eq!(attribute_exchange(&before, &closed), None);
-    // No counter moved at all.
-    assert_eq!(attribute_exchange(&before, &before), None);
-    // A path opened during the exchange is judged from zero.
-    let opened = [
-        sample("relay", relayed, 10, 10),
-        sample("direct", PathObservation::Direct, 3, 3),
-        sample("new", PathObservation::Direct, 1, 1),
-    ];
-    assert_eq!(
-        attribute_exchange(&before, &opened),
-        Some(PathObservation::Direct)
-    );
-}
-
-/// R7: on a real connection (the shipped exchange, real counters) the exchange is
-/// attributed to the path that carried it, and a claim only the counters could make is
-/// made by them.
+/// R7: on a real connection (the shipped exchange) the reply is credited only as an
+/// **observed** path: the same selected path when the challenge was sent and when the
+/// answer was in. Two different observations credit no path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_real_exchange_is_attributed_by_its_own_counters() {
+async fn a_real_exchange_observes_one_stable_path_and_a_moved_path_is_credited_to_none() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let (a, b) = (bind(1).await, bind(2).await);
         let b_id = identity(2).peer_id;
@@ -1062,31 +1007,32 @@ async fn a_real_exchange_is_attributed_by_its_own_counters() {
             .probe_exchange(&connection)
             .await
             .expect("an authenticated answer");
-        assert_eq!(
-            outcome.attributed,
-            Some(PathObservation::Direct),
-            "the loopback exchange went over exactly one path"
+        assert!(outcome.path_stable, "the loopback path did not move");
+        assert_eq!(outcome.path, PathObservation::Direct);
+        assert!(
+            stable_observation(outcome).is_ok(),
+            "a stable observation is credited"
         );
-        // The same exchange, sampled the way a straddling window would be: one more
-        // exchange between the samples adds traffic on the same single path, which is
-        // still one path.
-        let straddle = |connection: &Connection| sample_paths(connection);
-        let first = straddle(&connection);
-        let _ = a.probe_exchange(&connection).await.expect("answer");
-        let second = straddle(&connection);
-        assert_eq!(
-            attribute_exchange(&first, &second),
-            Some(PathObservation::Direct)
+        // A path observed as two different paths is credited to neither.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let moved = |_: &Connection| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                PathObservation::Direct
+            } else {
+                PathObservation::Relayed {
+                    host: "https://relay.example/".to_owned(),
+                }
+            }
+        };
+        let outcome = a
+            .probe_exchange_observing(&connection, &moved)
+            .await
+            .expect("an authenticated answer");
+        assert!(!outcome.path_stable);
+        assert!(
+            stable_observation(outcome).is_err(),
+            "an unstable observation was credited"
         );
-        // A second real path (a copy of the connection's path under another identity,
-        // standing for a path that carried the other half) makes the window ambiguous.
-        let mut ambiguous = second.clone();
-        let mut other = second[0].clone();
-        other.id = "other".to_owned();
-        other.rx_streams += 1;
-        other.tx_streams += 1;
-        ambiguous.push(other);
-        assert_eq!(attribute_exchange(&first, &ambiguous), None);
     })
     .await
     .expect("the test must finish in bounded time");
@@ -1220,6 +1166,94 @@ async fn a_frame_is_dispatched_only_on_a_positively_authorized_path_at_dispatch(
             !run(script(vec![PathObservation::Other])).await,
             "an unknown path delivered a frame"
         );
+    })
+    .await
+    .expect("the test must finish in bounded time");
+}
+
+/// R7 (W7): a frame that is waiting for the inbound queue is judged on the path it is on
+/// when it is released, never on the path it began on. Held at the real wait after the
+/// queue reservation, the selected path is changed to another peer's pairing-only relay,
+/// an unconfigured relay, a proof-only relay or an unknown path: nothing is delivered. The
+/// controls (a direct path, this peer's own relay, a path that did not change) deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_waiting_for_the_queue_is_dispatched_only_on_a_path_allowed_when_released() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let own = "https://own.example/";
+        let proof_only = "https://proof.example/";
+        let another_peers = "https://another-peers.example/";
+        let unconfigured = "https://nobody.example/";
+        let relayed = |host: &str| PathObservation::Relayed {
+            host: host.to_owned(),
+        };
+        let a_id = identity(1).peer_id;
+        let a = bind(1).await;
+        let b_id = identity(2).peer_id;
+        let cases = [
+            ("direct", PathObservation::Direct, true),
+            ("the peer's own relay", relayed(own), true),
+            (
+                "another peer's pairing-only relay",
+                relayed(another_peers),
+                false,
+            ),
+            ("an unconfigured relay", relayed(unconfigured), false),
+            ("a proof-only relay", relayed(proof_only), false),
+            ("an unknown path", PathObservation::Other, false),
+        ];
+        for (label, when_released, expect) in cases {
+            let b = bind(2).await;
+            b.stage_route(
+                &a_id,
+                &relay_only_address(&key_of(1), own).expect("address"),
+            )
+            .await
+            .expect("ordinary route");
+            b.relays.staged.lock().insert(
+                identity(3).peer_id,
+                vec![StagedRelay::ordinary(relay(another_peers))],
+            );
+            b.stage_proof_route(
+                &CEREMONY,
+                &a_id,
+                &relay_only_address(&key_of(1), proof_only).expect("address"),
+                b.deadline_in(Duration::from_secs(60)),
+            )
+            .await
+            .expect("proof lease");
+            // The path is the peer's own relay while the frame is read and queued.
+            let current = Arc::new(parking_lot::Mutex::new(relayed(own)));
+            let seen = Arc::clone(&current);
+            b.use_path_classifier(Arc::new(move |_: &Connection| seen.lock().clone()));
+            let mut frames = b.inbound().expect("inbound");
+            let pause = b.pause_at("ingress-after-reserve");
+            a.stage_route(&b_id, &reach(&b)).await.expect("stage");
+            let connection = a.connection(&b_id).await.expect("connection");
+            let sender = tokio::spawn(async move {
+                let _ = raw_frame(&connection, &frame_bytes()).await;
+                connection
+            });
+            pause.reached.notified().await;
+            *current.lock() = when_released;
+            pause.resume.notify_one();
+            let delivered = if expect {
+                let frame = tokio::time::timeout(Duration::from_secs(60), frames.recv()).await;
+                let _ = sender.await;
+                frame.is_ok_and(|frame| frame.is_some())
+            } else {
+                // A refused frame ends the connection: once the sender has seen that, the
+                // queue holds what it will ever hold.
+                let _ = sender.await;
+                frames.try_recv().is_ok()
+            };
+            a.remove_route(&b_id).await;
+            assert_eq!(
+                delivered,
+                expect,
+                "{label}: a frame released onto this path must {}be delivered",
+                if expect { "" } else { "not " }
+            );
+        }
     })
     .await
     .expect("the test must finish in bounded time");
