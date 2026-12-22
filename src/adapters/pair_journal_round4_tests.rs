@@ -7,9 +7,9 @@ use ed25519_dalek::SigningKey;
 use super::*;
 use crate::adapters::p2p_config::{dir_sync_fault, pin_peer_in_workspace_config};
 use crate::adapters::p2p_reach::{
-    OwnerRouting, clear_peer_reach_if, edit_entry_keeping_revision, legacy_paired_entry,
-    owner_routing, peer_dial_map_from_workspace, record_peer_reach, route_identity,
-    stage_paired_reach_locked,
+    OwnerRouting, RouteClear, clear_peer_reach_if, edit_entry_keeping_revision,
+    legacy_paired_entry, owner_routing, peer_dial_map_from_workspace, record_peer_reach,
+    route_identity, stage_paired_reach_locked,
 };
 use crate::domain::models::{PeerReach, RelaySet};
 use crate::domain::ports::PeerAddress;
@@ -266,16 +266,16 @@ fn an_empty_import_clear_cannot_remove_a_replacement() {
     .unwrap();
     drop(lock);
     assert_eq!(
-        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &judged),
-        Ok(false)
+        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),
+        Ok(RouteClear::RouteChanged)
     );
     let survivor = fx.entry("srv").expect("the successor was cleared");
     assert_eq!(survivor.rev, "successor");
     // Control: an entry that is still the one judged is cleared.
     let judged = route_identity(&fx.reach(), "srv").unwrap();
     assert_eq!(
-        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &judged),
-        Ok(true)
+        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),
+        Ok(RouteClear::Cleared)
     );
     assert!(fx.entry("srv").is_none());
 }
@@ -846,4 +846,90 @@ fn legacy_notices_state_the_pin_the_roster_holds_and_only_the_exception_that_is_
     fx.pending(2, "srv", 3);
     assert_eq!(fx.journal.commit(&id(2)).unwrap(), GrantState::Committed);
     assert_eq!(fx.restarted().legacy_notice(), None);
+}
+
+/// R6-262-04: the empty-import clear is one transaction over the key **and** the route
+/// identity. The alias now pinning another key (a revoke and a re-pin since the import
+/// confirmed its own) leaves the entry in place, whatever the route identity says.
+#[test]
+fn an_empty_import_clear_refuses_when_the_alias_no_longer_pins_the_confirmed_key() {
+    let fx = Fx::new();
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(3)).unwrap();
+    let stale = relay_address(3, "https://stale.example/");
+    record_peer_reach(&fx.reach(), &fx.config(), "srv", &peer(3), &stale, 1).unwrap();
+    let judged = route_identity(&fx.reach(), "srv").unwrap();
+    let rev = fx.entry("srv").expect("entry").rev;
+    crate::adapters::p2p_config::remove_peer_from_workspace_config(&fx.config(), "srv").unwrap();
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(4)).unwrap();
+    assert_eq!(
+        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),
+        Ok(RouteClear::KeyChanged),
+        "the route identity alone cleared an entry of an alias that names another key"
+    );
+    assert_eq!(fx.entry("srv").expect("kept").rev, rev);
+    // Control: the key the import confirmed, and the route as judged.
+    assert_eq!(
+        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(4), &judged),
+        Ok(RouteClear::Cleared)
+    );
+}
+
+/// R6-262-04: a refresh of a saved **paired** route is refused when the pairing state
+/// cannot be established, even though the rest of the snapshot is readable. An
+/// unreadable ledger is not "no pairing".
+#[test]
+fn a_paired_route_is_not_refreshed_while_its_ledger_is_unreadable() {
+    let fx = Fx::new();
+    let grant = fx.promoted(1, "srv", 3);
+    let before = fx.entry("srv").expect("the pairing's route");
+    assert!(before.paired && before.rev == grant.route_new);
+    std::fs::write(&fx.journal.path, "{ not json").unwrap();
+    let refreshed = relay_address(3, "https://refresh.example/");
+    let result = record_peer_reach(&fx.reach(), &fx.config(), "srv", &peer(3), &refreshed, 9);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|why| why.contains("cannot be established")),
+        "{result:?}"
+    );
+    let after = fx.entry("srv").expect("still filed");
+    assert_eq!(
+        (after.rev, after.address),
+        (before.rev, before.address),
+        "an unreadable ledger was taken for no pairing and the route was overwritten"
+    );
+}
+
+/// R6-262-04: an entry an earlier build wrote has no revision. Two different legacy
+/// addresses under one alias never share a live identity, so a live route staged from
+/// one is not reused for the other.
+#[test]
+fn revisionless_legacy_routes_never_share_a_live_identity() {
+    let fx = Fx::new();
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(3)).unwrap();
+    std::fs::create_dir_all(fx.rustain()).unwrap();
+    let rev_of = |fx: &Fx| {
+        crate::adapters::peer_authority::current_route(fx.dir.path(), &peer(3))
+            .expect("a current route")
+            .rev
+    };
+    legacy_paired_entry(&fx.reach(), "srv", &relay_address(3, RELAY), 1);
+    let first = rev_of(&fx);
+    legacy_paired_entry(
+        &fx.reach(),
+        "srv",
+        &relay_address(3, "https://other.example/"),
+        1,
+    );
+    let second = rev_of(&fx);
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "an empty revision is no identity"
+    );
+    assert_ne!(
+        first, second,
+        "two legacy addresses shared one live identity"
+    );
+    // The same entry reads the same.
+    assert_eq!(rev_of(&fx), second);
 }

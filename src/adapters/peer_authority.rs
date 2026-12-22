@@ -549,7 +549,7 @@ pub(crate) fn route_in(view: &View<'_>, peer: &PeerId) -> Option<CurrentRoute> {
         return None;
     }
     Some(CurrentRoute {
-        rev: reach.rev.clone(),
+        rev: crate::adapters::p2p_reach::route_revision(reach),
         pairing: pairing && reach.paired,
     })
 }
@@ -748,7 +748,8 @@ pub fn record_route(
     )
 }
 
-/// Drop `alias`'s saved route only if it is still the write `expected` names.
+/// Drop `alias`'s saved route only if the alias still pins `key` and the route is still
+/// the write `identity` names: one transaction, a typed outcome.
 ///
 /// # Errors
 ///
@@ -757,9 +758,10 @@ pub fn clear_route_if(
     reach_path: &Path,
     config_path: &Path,
     alias: &str,
-    expected: &str,
-) -> Result<bool, String> {
-    crate::adapters::p2p_reach::clear_peer_reach_if(reach_path, config_path, alias, expected)
+    key: &PeerId,
+    identity: &str,
+) -> Result<crate::adapters::p2p_reach::RouteClear, String> {
+    crate::adapters::p2p_reach::clear_peer_reach_if(reach_path, config_path, alias, key, identity)
 }
 
 /// Drop every pairing route that belongs to `aliases` or names `peer`.

@@ -30,6 +30,7 @@ use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
 use crate::adapters::cli::peer::{add, invite, list, ping, revoke, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
+use crate::adapters::p2p_reach::RouteClear;
 use crate::adapters::pair_journal::{JournalError, PairJournal, RevokeOutcome};
 use crate::adapters::peer_authority;
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
@@ -374,8 +375,19 @@ fn write_imported_reach(
         // survives, and the check and the clear are one roster-locked transaction.
         let cleared = match stale_route {
             Some(identity) => {
-                peer_authority::clear_route_if(&reach_path, config_path, alias, identity)
-                    .map(|_| ())
+                peer_authority::clear_route_if(&reach_path, config_path, alias, peer_id, identity)
+                    .and_then(|outcome| match outcome {
+                        RouteClear::Cleared | RouteClear::NothingFiled => Ok(()),
+                        RouteClear::RouteChanged => Err(
+                            "the address under it was replaced after the key was judged, and a \
+                     replacement is not removed on the old judgement"
+                                .to_owned(),
+                        ),
+                        RouteClear::KeyChanged => {
+                            Err("the alias no longer pins the key that was just confirmed"
+                                .to_owned())
+                        }
+                    })
             }
             // The route could not be read when the key was judged: nothing is known about
             // what is filed there now, so nothing is cleared (never an unconditional
@@ -2887,6 +2899,7 @@ mod tests {
         .expect("peer id");
         let identity = crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read");
         assert_ne!(identity, "none");
+        pin_peer_in_workspace_config(&config, "srv", &test_key(2)).expect("the confirmed key");
         // The read failed when the key was judged: nothing is cleared.
         let problem = write_imported_reach(dir.path(), &config, "srv", &peer, None, None);
         assert!(problem.is_some_and(|text| text.contains("could not be read")));
@@ -2899,12 +2912,32 @@ mod tests {
         crate::adapters::p2p_reach::legacy_paired_entry(&reach, "srv", &address, 2);
         let problem =
             write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&identity));
-        assert!(problem.is_none());
+        assert!(
+            problem.is_some_and(|text| text.contains("replaced after the key was judged")),
+            "a refused clear on a changed route is reported, not swallowed"
+        );
         assert_ne!(
             crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read"),
             "none",
             "a successor's route was cleared by a stale judgement"
         );
+        // The alias pins another key than the one this import confirmed: nothing is cleared
+        // and the operator is told.
+        let current = crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read");
+        remove_peer_from_workspace_config(&config, "srv").expect("unpin");
+        pin_peer_in_workspace_config(&config, "srv", &test_key(3)).expect("another key");
+        let problem = write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&current));
+        assert!(
+            problem.is_some_and(|text| text.contains("no longer pins the key")),
+            "a clear for a key the alias no longer pins was silent"
+        );
+        assert_eq!(
+            crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            current,
+            "the entry of an alias that names another key was cleared"
+        );
+        remove_peer_from_workspace_config(&config, "srv").expect("unpin");
+        pin_peer_in_workspace_config(&config, "srv", &test_key(2)).expect("the confirmed key");
         // Control: judged on the current identity, the clear happens.
         let now = crate::adapters::p2p_reach::route_identity(&reach, "srv").expect("read");
         assert!(
