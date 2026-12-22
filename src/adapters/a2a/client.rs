@@ -27,7 +27,7 @@ use super::error::{
     A2aError, AnchorCause, anchor_error, anchor_failure_label, anchor_failure_of, find_rustls_error,
 };
 use super::jws::{decode_verifying_key, verify_card, verify_card_value};
-use super::v1_select::{Dialect, Selected, select};
+use super::v1_select::{Dialect, Selected, select_unvalidated};
 use super::v1_wire::A2A_V1_PROTOCOL_VERSION;
 
 const MAX_REDIRECTS: usize = 5;
@@ -671,10 +671,25 @@ impl A2aClientAdapter {
             // host, port or scheme (a loopback or internal pivot), with or
             // without a credential. A verified card may name another origin; the
             // credential's own origin binding still applies at send time.
-            let selection = select(&checked).and_then(|selected| {
+            let raw_selection = select_unvalidated(&checked);
+            // The publication rules outrank a stored refusal and run on the raw
+            // selected URL, before the URL policy or the unverified-origin rule
+            // can turn it into one: a card selecting an endpoint that carries
+            // userinfo is never published (boot or recovery), and recovery
+            // confines the endpoint to the configured origin, so an off-origin
+            // card is rejected (and retried) rather than published as a refusal.
+            if let Ok(selected) = &raw_selection {
+                if let Ok(endpoint) = url::Url::parse(&selected.url) {
+                    reject_userinfo(&endpoint)?;
+                    if confined {
+                        self.require_configured_origin(&endpoint)?;
+                    }
+                }
+            }
+            let selection = raw_selection.and_then(|selected| {
+                let url = parse_and_validate_url(&selected.url)?;
                 if trust == TrustTier::Unverified {
-                    let origin = parse_and_validate_url(&selected.url)?.origin();
-                    if origin != self.credential_origin {
+                    if url.origin() != self.credential_origin {
                         return Err(A2aError::NoJsonRpcEndpoint {
                             reason: "an unverified card may not move the endpoint off the \
                                      configured origin"
@@ -684,18 +699,6 @@ impl A2aClientAdapter {
                 }
                 Ok(selected)
             });
-            // The same publication rules as the legacy card below: an endpoint
-            // carrying userinfo is never published, and recovery confines the
-            // selected endpoint to the configured origin.
-            if let Ok(selected) = &selection {
-                if let Ok(endpoint) = url::Url::parse(&selected.url) {
-                    reject_userinfo(&endpoint)?;
-                }
-                if confined {
-                    let endpoint = parse_and_validate_url(&selected.url)?;
-                    self.require_configured_origin(&endpoint)?;
-                }
-            }
             return Ok((
                 card,
                 trust,

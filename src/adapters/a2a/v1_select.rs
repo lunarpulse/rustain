@@ -82,9 +82,6 @@ fn finish(url: Option<&Value>, dialect: Dialect, source: &str) -> Result<Selecte
                 "{source} selects a JSON-RPC binding but carries no url"
             ))
         })?;
-    // The https-or-loopback policy applies to the selected URL itself, before
-    // anything can be sent to it.
-    parse_and_validate_url(url)?;
     Ok(Selected {
         url: url.to_owned(),
         dialect,
@@ -101,6 +98,18 @@ const LEGACY: (u32, u32) = (0, 3);
 /// A typed refusal when the card offers no supported JSON-RPC interface, or the
 /// selected URL is missing, malformed or unsafe.
 pub(crate) fn select(card: &Value) -> Result<Selected, A2aError> {
+    let selected = select_unvalidated(card)?;
+    // The https-or-loopback policy applies to the selected URL itself, before
+    // anything can be sent to it.
+    parse_and_validate_url(&selected.url)?;
+    Ok(selected)
+}
+
+/// The same selection without the URL policy: the caller must apply
+/// [`parse_and_validate_url`] (or refuse the card) before using the URL. Exists
+/// so the client can look at the raw selected URL for the publication rules
+/// (userinfo, recovery origin) that outrank a stored refusal.
+pub(crate) fn select_unvalidated(card: &Value) -> Result<Selected, A2aError> {
     let interfaces: &[Value] = card
         .get("supportedInterfaces")
         .and_then(Value::as_array)

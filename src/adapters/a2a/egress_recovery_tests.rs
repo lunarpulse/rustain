@@ -718,6 +718,69 @@ async fn df189_recovery_refuses_urls_carrying_userinfo() {
     assert_discovery_anonymous(&a, Some("hunter2")).await;
 }
 
+/// An opted-in peer whose card selects (through the legacy declaration) an
+/// endpoint with userinfo is never published, at boot or in recovery. The
+/// selection helper already refuses such a URL, so the card must be rejected
+/// before that refusal is stored. Mutant: publish the card with the stored
+/// refusal (drop the userinfo check on the raw selection).
+#[tokio::test]
+async fn df189_an_opted_in_peer_card_selecting_userinfo_is_never_published() {
+    let a = PeerFixture::plaintext().await;
+    let with_userinfo = a.origin.replacen("://", "://operator:hunter2@", 1);
+    a.serve_endpoint(&format!("{with_userinfo}/")).await;
+    let sleeper = ManualSleep::new();
+    let (egress, mut events) = compose(vec![peer("pa", &a.origin).with_allow_v1(true)], &sleeper);
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+    assert!(
+        client_of(&egress, "pa").ready_card().await.is_none(),
+        "boot: the credential-bearing selection is not published"
+    );
+    no_event(&mut events);
+
+    sleeper.release(1);
+    sleeper.wait_sleeps(2).await;
+    assert!(
+        client_of(&egress, "pa").ready_card().await.is_none(),
+        "recovery: still not published, and still retrying"
+    );
+    no_event(&mut events);
+
+    a.serve_endpoint(&format!("{}/", a.origin)).await;
+    sleeper.release(1);
+    expect_catalog(&mut events, "pa", 1).await;
+}
+
+/// Recovery confines an opted-in, unpinned peer's selected endpoint to the
+/// configured origin by rejecting the card (so recovery keeps retrying), not by
+/// publishing it with a stored refusal that ends recovery. Mutant: run the
+/// unverified-origin refusal before the confinement check.
+#[tokio::test]
+async fn df189_recovery_rejects_an_opted_in_unverified_card_selecting_another_origin() {
+    let a = PeerFixture::plaintext().await;
+    let b = PeerFixture::plaintext().await;
+    a.answer_card(CardAnswer::Status(503)).await;
+    let sleeper = ManualSleep::new();
+    let (egress, mut events) = compose(vec![peer("pa", &a.origin).with_allow_v1(true)], &sleeper);
+    boot_settled(&egress, "pa").await;
+    sleeper.wait_sleeps(1).await;
+
+    a.answer_card(CardAnswer::Served).await;
+    a.serve_endpoint(&format!("{}/", b.origin)).await;
+    sleeper.release(1);
+    sleeper.wait_sleeps(2).await;
+    assert!(
+        client_of(&egress, "pa").ready_card().await.is_none(),
+        "the off-origin card is rejected, not published with a refusal"
+    );
+    assert_eq!((b.card_gets(), b.accepted_connections()), (0, 0));
+    no_event(&mut events);
+
+    a.serve_endpoint(&format!("{}/", a.origin)).await;
+    sleeper.release(1);
+    expect_catalog(&mut events, "pa", 1).await;
+}
+
 /// S2 — signature work is bounded before any entry is verified: a card with
 /// a thousand entries is refused outright, and stays refused by recovery.
 #[tokio::test]
