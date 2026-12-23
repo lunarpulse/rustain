@@ -706,3 +706,141 @@ mod ba_login_lifetime {
         );
     }
 }
+
+/// 27.3 (F5): which sign-in states are an operator wait for the terminal status report, driven
+/// through the event loop's own `AppEvent::Login` handler, and how overlapping waits rank.
+mod terminal_status_waits {
+    use super::*;
+    use crate::adapters::tui::decision_queue::{Arrival, DecisionDraft, DecisionKind, raise};
+    use crate::adapters::tui::terminal_status::{BlockKind, wait_of};
+    use crate::domain::events::LoginEvent;
+
+    const CONVERSATION: &str = "conv";
+
+    fn running(state: &mut TuiState) {
+        state.login.start_running(RunningLogin {
+            login_id: 3,
+            generation: state.login.generation,
+            provider_id: "p".into(),
+            display: "P".into(),
+            origin: LoginOrigin::Slash,
+            cancel: CancellationToken::new(),
+            sections: vec![],
+            progress: vec![],
+            field: None,
+        });
+    }
+
+    fn event(state: &mut TuiState, event: LoginEvent) {
+        login::on_event(state, &AppConfig::default(), &NoProviders, event);
+    }
+
+    #[test]
+    fn a_browser_or_device_login_waits_for_the_operator_once_its_action_is_shown() {
+        let mut state = TuiState::new(80, 24);
+        assert_eq!(wait_of(&state, CONVERSATION), None);
+        running(&mut state);
+        event(
+            &mut state,
+            LoginEvent::Progress {
+                login_id: 3,
+                message: "starting".into(),
+            },
+        );
+        assert_eq!(
+            wait_of(&state, CONVERSATION),
+            None,
+            "progress alone is not a wait"
+        );
+        event(
+            &mut state,
+            LoginEvent::AuthUrl {
+                login_id: 3,
+                url: "https://example.invalid/auth".into(),
+                launch_url: "http://localhost:1/launch".into(),
+                instructions: "open it".into(),
+            },
+        );
+        assert_eq!(
+            wait_of(&state, CONVERSATION),
+            Some(BlockKind::Auth),
+            "browser sign-in"
+        );
+
+        let mut device = TuiState::new(80, 24);
+        running(&mut device);
+        event(
+            &mut device,
+            LoginEvent::DeviceCode {
+                login_id: 3,
+                verification_url: "https://example.invalid/device".into(),
+                user_code: "ABCD-1234".into(),
+                instructions: "enter the code".into(),
+            },
+        );
+        assert_eq!(
+            wait_of(&device, CONVERSATION),
+            Some(BlockKind::Auth),
+            "device code"
+        );
+        // A cancelled login is no longer a wait.
+        device.login.cancel_running();
+        assert_eq!(wait_of(&device, CONVERSATION), None);
+        // An event for another login id never creates one.
+        let mut stray = TuiState::new(80, 24);
+        running(&mut stray);
+        event(
+            &mut stray,
+            LoginEvent::DeviceCode {
+                login_id: 99,
+                verification_url: "https://example.invalid/device".into(),
+                user_code: "X".into(),
+                instructions: String::new(),
+            },
+        );
+        assert_eq!(wait_of(&stray, CONVERSATION), None);
+    }
+
+    fn decision(state: &mut TuiState, kind: DecisionKind, source: &str, conversation: &str) {
+        raise(
+            state,
+            DecisionDraft::new(kind, "x")
+                .conversation(conversation)
+                .source(source),
+            Arrival::Accumulate,
+        );
+    }
+
+    /// Auth first, then the oldest live decision of this session; other sessions' decisions
+    /// and stale ones never count.
+    #[test]
+    fn overlapping_waits_rank_auth_then_the_oldest_same_session_decision() {
+        let mut state = TuiState::new(80, 24);
+        decision(&mut state, DecisionKind::Permission, "foreign", "other");
+        decision(&mut state, DecisionKind::Question, "older", CONVERSATION);
+        decision(&mut state, DecisionKind::Permission, "newer", CONVERSATION);
+        assert_eq!(
+            wait_of(&state, CONVERSATION),
+            Some(BlockKind::Question),
+            "oldest, not newest"
+        );
+        assert_eq!(wait_of(&state, "other"), Some(BlockKind::Permission));
+        running(&mut state);
+        event(
+            &mut state,
+            LoginEvent::DeviceCode {
+                login_id: 3,
+                verification_url: "https://example.invalid/device".into(),
+                user_code: "A".into(),
+                instructions: String::new(),
+            },
+        );
+        assert_eq!(
+            wait_of(&state, CONVERSATION),
+            Some(BlockKind::Auth),
+            "auth outranks decisions"
+        );
+        state.login.cancel_running();
+        assert_eq!(wait_of(&state, CONVERSATION), Some(BlockKind::Question));
+    }
+}

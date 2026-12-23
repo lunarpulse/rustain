@@ -166,6 +166,10 @@ name = "a2a_config"
 path = "tests/a2a_config.rs"
 
 [[test]]
+name = "conformance_26_6_a2a_v1_server"
+path = "tests/conformance_26_6_a2a_v1_server.rs"
+
+[[test]]
 name = "conformance_18_3a_e_apply_surface"
 path = "tests/conformance_18_3a_e_apply_surface.rs"
 

@@ -9,7 +9,6 @@ use super::client::CardSlot;
 use super::driver::{
     A2aDelegationRuntime, MessageCarriers, OwnTask, SendLiveness, TaskClient, build_message,
 };
-use super::endpoint::resolve_jsonrpc_endpoint;
 use super::error::{A2aError, anchor_error};
 use super::item_capability::ItemCapability;
 use crate::domain::models::{RecipientOutcome, SendCause};
@@ -583,8 +582,11 @@ async fn deliver_one(
             };
         }
     };
-    let endpoint = match resolve_jsonrpc_endpoint(&card) {
-        Ok(endpoint) => endpoint,
+    // The one endpoint-and-dialect decision for this peer, made from the
+    // trust-checked card (story 26.6). A peer that is not opted in resolves
+    // exactly as before.
+    let selected = match client.endpoint_for(&card) {
+        Ok(selected) => selected,
         Err(source) => {
             let reason = SendError::Endpoint {
                 peer: peer_id.to_owned(),
@@ -597,7 +599,7 @@ async fn deliver_one(
             };
         }
     };
-    let transport = TaskClient::new(client, endpoint.url().to_owned());
+    let transport = TaskClient::selected(client, selected);
     // Story 19.18c `P17` — a follow-up's reply capability goes INSIDE the
     // message, so it is resolved first; a failed list read is a preflight
     // refusal (one row, no dispatch, nothing sent).
@@ -669,6 +671,14 @@ async fn deliver_one(
                     let _ = runtime
                         .journal_send_accepted(&spec, &task_id, &answer)
                         .await;
+                    // Beside the receipt, never part of it: an opted-in peer's
+                    // item-less task that is still going is watched, bounded.
+                    if spec.allow_v1
+                        && outcome == RecipientOutcome::AcceptedWithoutItem
+                        && let Some(first) = super::observe::watchable(&answer)
+                    {
+                        runtime.observe_task(&transport, first, &spec.id);
+                    }
                 }
                 RecipientOutcome::Declined => {
                     let detail = answer
@@ -1034,8 +1044,10 @@ async fn resolve_retract_peer(
         }
         CardSlot::Pending | CardSlot::Unavailable => return Err(RetractNotSent::CardNotCached),
     };
-    let endpoint = resolve_jsonrpc_endpoint(&card).map_err(RetractNotSent::Endpoint)?;
-    Ok((spec, TaskClient::new(client, endpoint.url().to_owned())))
+    let endpoint = client
+        .endpoint_for(&card)
+        .map_err(RetractNotSent::Endpoint)?;
+    Ok((spec, TaskClient::new(client, endpoint.url)))
 }
 
 /// Read the one addressed item from the peer's own list, at confirm time.
@@ -1279,7 +1291,7 @@ async fn thread_transport(
             }));
         }
     };
-    let endpoint = match resolve_jsonrpc_endpoint(&card) {
+    let endpoint = match client.endpoint_for(&card) {
         Ok(endpoint) => endpoint,
         Err(source) => {
             return Err(ThreadRead::Failed(RecipientOutcome::Unreachable {
@@ -1293,7 +1305,7 @@ async fn thread_transport(
             }));
         }
     };
-    let transport = TaskClient::new(client, endpoint.url().to_owned());
+    let transport = TaskClient::new(client, endpoint.url);
     Ok((spec, transport))
 }
 

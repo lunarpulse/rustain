@@ -1,0 +1,17 @@
+>>> REQUEST
+POST /rpc HTTP/1.1
+Host: 127.0.0.1:36465
+Connection: close
+Content-Type: application/json
+Content-Length: 104
+
+{"jsonrpc":"2.0","id":19,"method":"tasks/cancel","params":{"id":"e5da1762-d09b-4085-a09f-6639c98a8928"}}
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 15:38:28 GMT
+server: uvicorn
+content-length: 431
+content-type: application/json
+Connection: close
+
+{"id":19,"jsonrpc":"2.0","result":{"contextId":"e60f0507-7934-4094-9ddc-692fb358eae2","history":[{"contextId":"e60f0507-7934-4094-9ddc-692fb358eae2","kind":"message","messageId":"capture-17","parts":[{"kind":"text","text":"hold"}],"role":"user","taskId":"e5da1762-d09b-4085-a09f-6639c98a8928"}],"id":"e5da1762-d09b-4085-a09f-6639c98a8928","kind":"task","status":{"state":"canceled","timestamp":"2026-12-17T15:38:28.606117+00:00"}}}

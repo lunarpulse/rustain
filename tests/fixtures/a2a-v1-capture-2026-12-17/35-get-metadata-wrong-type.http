@@ -1,0 +1,18 @@
+>>> REQUEST
+POST /rpc HTTP/1.1
+Host: 127.0.0.1:36480
+Connection: close
+Content-Type: application/json
+Content-Length: 126
+A2A-Version: 1.0
+
+{"jsonrpc":"2.0","id":35,"method":"GetTask","params":{"id":"facc0ac1-e32c-445f-bb5a-2e6dff96c5c9","metadata":"not-an-object"}}
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 21:02:50 GMT
+server: uvicorn
+content-length: 727
+content-type: application/json
+Connection: close
+
+{"result":{"id":"facc0ac1-e32c-445f-bb5a-2e6dff96c5c9","contextId":"8a419b1b-cbad-4274-8b2f-b393e0e1b236","status":{"state":"TASK_STATE_CANCELED","timestamp":"2026-12-17T21:02:50.545619Z"},"history":[{"messageId":"rustain-cap-1","contextId":"8a419b1b-cbad-4274-8b2f-b393e0e1b236","taskId":"facc0ac1-e32c-445f-bb5a-2e6dff96c5c9","role":"ROLE_USER","parts":[{"text":"hold"}],"metadata":{"x-rustain-message-type":"info","x-rustain-item-capability":"Zm9yLWZpeHR1cmUtb25seS1ub3QtYS1yZWFsLWNhcGFiaWw"}},{"messageId":"dad11201-fb20-4b1d-9a91-71e39bec13b6","contextId":"8a419b1b-cbad-4274-8b2f-b393e0e1b236","taskId":"facc0ac1-e32c-445f-bb5a-2e6dff96c5c9","role":"ROLE_AGENT","parts":[{"text":"which one?"}]}]},"id":35,"jsonrpc":"2.0"}

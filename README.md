@@ -389,7 +389,8 @@ the window you are looking at. History (`Ctrl+X h`), Adapters (`Ctrl+X a`) and U
 (`Ctrl+X u`) are windows of the same kind; there is no sidebar and no density setting. On
 terminals at least 120 columns wide `Ctrl+X w` toggles a read-only monitor column that paints
 the current Mission Control tab beside the Stage (never a focus or key target). The generated
-key tables are in `docs/keyboard.md`.
+key tables are in `docs/keyboard.md`. Terminal supervisors such as herdr can read the session's state
+(working, blocked on you, done) from the terminal itself; see `docs/terminal-status.md`.
 
 One muted **mission strip** row sits directly above the status row at every terminal size, in
 local and attached sessions: `Agents 1/3 · Tasks 4/7 · Decisions 2` (running of total subagents,

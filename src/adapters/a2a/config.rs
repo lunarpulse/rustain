@@ -120,6 +120,11 @@ pub struct A2aServerConfig {
     /// refusal.
     #[serde(default, rename = "requirePeerBinding", alias = "require_peer_binding")]
     pub require_peer_binding: bool,
+    // Story 26.6 / D-133: `allowV1` is deliberately NOT a field here. Serving
+    // A2A 1.0 beside 0.3 is an authority setting read from the user profile only
+    // (`[tools.config.a2a_server] allow_v1`, see `extract_profile_a2a_server_allow_v1`);
+    // a workspace file that carries the key is reported by
+    // `workspace_ignored_authority_notices` and never read.
 }
 
 /// Story 19.18d `A9` — one `server.peerKeys` value: a roster alias, or an
@@ -185,6 +190,9 @@ struct PeerInput {
     /// the client loads it, so a missing file refuses at send time (`A27`).
     #[serde(default, rename = "caCert", alias = "ca_cert")]
     ca_cert: Option<String>,
+    // Story 26.6 / D-133: no `allowV1` here. Speaking 1.0 to a peer is an
+    // authority setting of the user profile only; a workspace entry carrying the
+    // key is reported by `workspace_ignored_authority_notices` and never read.
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +250,69 @@ pub fn parse_workspace_a2a_server_config(
             source,
         })?;
     Ok(root.server)
+}
+
+/// D-133: the user-profile switch for serving A2A 1.0 on the listener,
+/// `[tools.config.a2a_server] allow_v1 = true` (`allowV1` accepted). Absent is
+/// off; a present value that is not a boolean is a malformed setting, never a
+/// silent "off" or "on". ⛔ The only source of the listener's `allowV1`: no
+/// workspace file is consulted.
+pub fn extract_profile_a2a_server_allow_v1(
+    tools_config: Option<&toml::Value>,
+) -> Result<bool, A2aConfigError> {
+    let Some(value) = tools_config.and_then(|value| value.get("a2a_server")) else {
+        return Ok(false);
+    };
+    let malformed = |reason: &str| A2aConfigError::MalformedPeer {
+        peer: "<profile a2a_server>".to_owned(),
+        reason: reason.to_owned(),
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| malformed("a2a_server must be a TOML table"))?;
+    match table.get("allow_v1").or_else(|| table.get("allowV1")) {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| malformed("allow_v1/allowV1 must be a boolean")),
+    }
+}
+
+/// D-133: one visible notice when a workspace `.rustain/a2a.json` carries an
+/// authority key this build never reads from a workspace file (`server.allowV1`
+/// or a roster entry's `allowV1`). Returns at most one line and ⛔ never quotes
+/// the file: it names the key and the profile setting that replaces it, not
+/// aliases, values or paths. A missing or unparseable file yields nothing here
+/// (the real parsers report that).
+#[must_use]
+pub fn workspace_ignored_authority_notices(path: &Path) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Vec::new();
+    };
+    let has = |value: &serde_json::Value| {
+        value.get("allowV1").is_some() || value.get("allow_v1").is_some()
+    };
+    let server = root.get("server").is_some_and(has);
+    let peers = root
+        .get("agents")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|agents| agents.values().any(has));
+    if !(server || peers) {
+        return Vec::new();
+    }
+    let which = match (server, peers) {
+        (true, true) => "server.allowV1 and a peer's allowV1",
+        (true, false) => "server.allowV1",
+        _ => "a peer's allowV1",
+    };
+    vec![format!(
+        "The workspace A2A config sets {which}; it is ignored. A2A 1.0 is enabled only from \
+         your user profile ([tools.config.a2a.<alias>] allow_v1 = true for a peer, \
+         [tools.config.a2a_server] allow_v1 = true for the listener)."
+    )]
 }
 
 pub fn extract_profile_a2a_peers(
@@ -305,6 +376,17 @@ pub fn extract_profile_a2a_peers(
                 })?),
             };
 
+            // A present value of the wrong type is a malformed setting, never
+            // a silent "off" (or "on").
+            let allow_v1 = match table.get("allow_v1").or_else(|| table.get("allowV1")) {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| A2aConfigError::MalformedPeer {
+                        peer: id.clone(),
+                        reason: "allow_v1/allowV1 must be a boolean".to_owned(),
+                    })?,
+            };
             let peer_url = RedactedUrl::from(url);
             refuse_plaintext_anchor(id, &peer_url, ca_cert.is_some())?;
             let spec = A2aPeerSpec::new(
@@ -316,7 +398,8 @@ pub fn extract_profile_a2a_peers(
             )
             .with_pinned_key(pinned_key)
             .with_auth(auth)
-            .with_ca_cert(ca_cert);
+            .with_ca_cert(ca_cert)
+            .with_allow_v1(allow_v1);
             spec.validate_id()
                 .map_err(|source| A2aConfigError::InvalidPeer {
                     peer: id.clone(),
@@ -327,13 +410,15 @@ pub fn extract_profile_a2a_peers(
         .collect()
 }
 
-/// Resolve every relative `ca_cert` against the root that located the roster.
+/// Resolve every relative `ca_cert` against `root`.
 ///
-/// Story 19.14 `A27`. The root is passed **explicitly** because no root reaches
-/// the client: the client adapter's constructor sees only the spec, and `TomlProfileResolver`
-/// is the one place that knows which directory `.rustain/a2a.json` was found in.
-/// Applied to the merged set, so workspace and profile peers resolve identically —
-/// ⛔ a profile peer's anchor is **not** relative to the profile TOML's directory.
+/// Story 19.14 `A27`, narrowed by D-133. The root is passed **explicitly**
+/// because no root reaches the client: the client adapter's constructor sees only
+/// the spec. The resolver calls this twice, each time with the root that owns the
+/// entries: the user profile's directory for the profile's peers (an
+/// operator-owned location; ⛔ never the checkout, whose files a repository
+/// controls) and the workspace root (the directory holding `.rustain/a2a.json`)
+/// for workspace-only peers.
 ///
 /// `Path::join` semantics only: a relative path is joined, an absolute path passes
 /// through unchanged. ⛔ No `stat`, no `canonicalize` — a roster must load whether
@@ -348,15 +433,54 @@ pub fn resolve_ca_cert_paths(root: &Path, specs: &mut [A2aPeerSpec]) {
     }
 }
 
+/// Merge the workspace and profile rosters (D-133).
+///
+/// For an alias the user profile lists, the PROFILE entry is the whole entry:
+/// `url`, `auth` (the credential name), the pinned key, `ca_cert` and
+/// `allow_v1` are transport and trust fields and a workspace entry of the same
+/// alias contributes nothing (a credential and the destination it is sent to
+/// are bound together in operator-owned configuration, and an unpinned profile
+/// alias stays unpinned). A workspace-only alias keeps its own `url` and pin (a
+/// pin only narrows trust); it never inherits a profile credential or anchor and
+/// can never enable `allow_v1` (the workspace parser does not read it).
 pub fn merge_a2a_specs(workspace: Vec<A2aPeerSpec>, profile: Vec<A2aPeerSpec>) -> Vec<A2aPeerSpec> {
+    merge_a2a_specs_with_notices(workspace, profile).0
+}
+
+/// [`merge_a2a_specs`] plus one fixed-text visible notice when a same-alias
+/// workspace entry named a transport or trust field that differs from the
+/// profile's. The notice names no alias, value or path.
+pub fn merge_a2a_specs_with_notices(
+    workspace: Vec<A2aPeerSpec>,
+    profile: Vec<A2aPeerSpec>,
+) -> (Vec<A2aPeerSpec>, Vec<String>) {
     let mut merged = BTreeMap::new();
     for spec in profile {
         merged.insert(spec.id.clone(), spec);
     }
+    let mut ignored = false;
     for spec in workspace {
+        if let Some(fixed) = merged.get(&spec.id) {
+            // An entry that merely repeats or omits what the profile fixes is
+            // not worth a notice; one that names a different value is.
+            ignored |= spec.url != fixed.url
+                || (spec.pinned_key.is_some() && spec.pinned_key != fixed.pinned_key)
+                || (spec.auth.is_some() && spec.auth != fixed.auth)
+                || (spec.ca_cert.is_some() && spec.ca_cert != fixed.ca_cert);
+            continue;
+        }
         merged.insert(spec.id.clone(), spec);
     }
-    merged.into_values().collect()
+    let notices = ignored
+        .then(|| {
+            "A workspace A2A entry named a peer that your user profile also lists; its URL, \
+             credential, pin and trust anchor were ignored and the profile's entry is used. \
+             These settings come from the user profile."
+                .to_owned()
+        })
+        .into_iter()
+        .collect();
+    (merged.into_values().collect(), notices)
 }
 
 /// A trust anchor on a plaintext URL is silently inert: no TLS handshake ever
@@ -434,6 +558,71 @@ fn parse_profile_pin(id: &str, value: &toml::Value) -> Result<PinnedKey, A2aConf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_v1_is_off_unless_the_user_profile_says_so() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let path = dir.path().join("a2a.json");
+        // D-133: a workspace roster never enables `allowV1`, whatever the
+        // spelling or value; the same file is reported once, without quoting it.
+        std::fs::write(
+            &path,
+            r#"{"agents":{
+                "plain":{"url":"https://a.example/a2a"},
+                "camel":{"url":"https://b.example/a2a","allowV1":true},
+                "snake":{"url":"https://c.example/a2a","allow_v1":true},
+                "off":{"url":"https://d.example/a2a","allowV1":false}
+            }}"#,
+        )
+        .expect("write roster");
+        let peers = parse_workspace_a2a_config(&path).expect("roster parses");
+        assert!(
+            peers.iter().all(|peer| !peer.allow_v1),
+            "a workspace file must never turn a peer's 1.0 dialect on"
+        );
+        // A roster entry that never mentions the setting serializes exactly as
+        // before the setting existed.
+        let plain = peers.iter().find(|peer| peer.id == "plain").unwrap();
+        assert!(!serde_json::to_string(plain).unwrap().contains("allow_v1"));
+        let notices = workspace_ignored_authority_notices(&path);
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice, not one per peer: {notices:?}"
+        );
+        for secret in ["camel", "snake", "b.example", dir.path().to_str().unwrap()] {
+            assert!(!notices[0].contains(secret), "no file text in: {notices:?}");
+        }
+        std::fs::write(&path, r#"{"agents":{"p":{"url":"https://a.example/a2a"}}}"#)
+            .expect("write roster");
+        assert!(workspace_ignored_authority_notices(&path).is_empty());
+
+        let profile: toml::Value = toml::from_str(
+            r#"
+            [a2a.on]
+            url = "https://a.example/a2a"
+            allow_v1 = true
+            [a2a.off]
+            url = "https://b.example/a2a"
+            "#,
+        )
+        .unwrap();
+        let peers = extract_profile_a2a_peers(Some(&profile), "dev").expect("profile parses");
+        assert_eq!(
+            peers
+                .iter()
+                .map(|peer| (peer.id.as_str(), peer.allow_v1))
+                .collect::<Vec<_>>(),
+            vec![("off", false), ("on", true)]
+        );
+        let bad: toml::Value =
+            toml::from_str("[a2a.bad]\nurl = \"https://a.example/a2a\"\nallow_v1 = \"true\"\n")
+                .unwrap();
+        assert!(matches!(
+            extract_profile_a2a_peers(Some(&bad), "dev"),
+            Err(A2aConfigError::MalformedPeer { .. })
+        ));
+    }
 
     #[test]
     fn server_config_unions_legacy_and_additional_key_environment_names() {
