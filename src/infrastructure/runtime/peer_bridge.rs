@@ -2265,15 +2265,17 @@ pub(crate) async fn revoke_peer(
             // Both owners are gone, so admission already refuses; now this host's own
             // route and warm connection go too.
             let mut text = rows::revocation_text(&alias, peer.as_ref());
-            text.push_str(&format!(
-                "\nRemoved: {}.",
-                match (operator_pin, pairing) {
-                    (true, true) => "the operator pin and the pairing",
-                    (true, false) => "the operator pin",
-                    (false, true) => "the pairing (no operator pin was recorded for it)",
-                    (false, false) => "the held earlier pairing",
+            // An operator-only revoke (no pairing state involved) keeps the text it always
+            // had, byte for byte; the line is added only when a pairing was.
+            match (operator_pin, pairing) {
+                (_, false) if operator_pin => {}
+                (true, true) => text.push_str("\nRemoved: the operator pin and the pairing."),
+                (false, true) => {
+                    text.push_str("\nRemoved: the pairing (no operator pin was recorded for it).")
                 }
-            ));
+                (false, false) => text.push_str("\nRemoved: the held earlier pairing."),
+                (true, false) => unreachable!("handled by the first arm"),
+            }
             if let Some(peer) = peer.as_ref()
                 && let Some(reason) = drop_owner_route(workspace, peer).await
             {
@@ -3136,7 +3138,8 @@ mod tests {
 
     /// SEC-B-03 round 2: a pairing interrupted after its route was staged and before
     /// its pin existed, revoked by peer ID (no roster alias is known), still loses its
-    /// route; the same holds when the pairing journal cannot be read.
+    /// route; when the pairing journal cannot be read the revoke refuses and
+    /// removes nothing.
     #[cfg(feature = "p2p")]
     #[tokio::test]
     async fn revoke_by_peer_id_retires_a_route_staged_before_its_pin() {
@@ -3183,11 +3186,15 @@ mod tests {
                     .unwrap();
                 }
                 let outcome = revoke_peer(workspace.path(), &config_path, peer.as_str()).await;
-                assert!(!outcome.failed, "{}", outcome.text);
-                assert!(
-                    !saved(&reach_path),
-                    "unreadable_journal={unreadable_journal}: the route survived"
-                );
+                if unreadable_journal {
+                    // A revoke that cannot read the pairing journal refuses and writes
+                    // nothing: it never guesses what it would be removing.
+                    assert!(outcome.failed, "{}", outcome.text);
+                    assert!(saved(&reach_path), "a refused revoke removed the route");
+                } else {
+                    assert!(!outcome.failed, "{}", outcome.text);
+                    assert!(!saved(&reach_path), "the route survived");
+                }
             }
         })
         .await
@@ -4010,10 +4017,14 @@ mod owner_tests {
             drop(slots);
             // An unreadable roster is unknown.
             let config = workspace_p2p_config_path(a.dir.path());
-            let kept = std::fs::read(&config).expect("roster");
+            // A pairing never writes the roster, so there may be none to keep.
+            let kept = std::fs::read(&config).ok();
             std::fs::write(&config, b"{not json").expect("damage");
             let unreadable = owner.handle(ready(tuple.clone())).await;
-            std::fs::write(&config, kept).expect("repair");
+            match kept {
+                Some(kept) => std::fs::write(&config, kept).expect("repair"),
+                None => std::fs::remove_file(&config).expect("repair"),
+            }
             assert!(
                 matches!(unreadable, PeerOwnerOutcome::Unknown { .. }),
                 "{unreadable:?}"

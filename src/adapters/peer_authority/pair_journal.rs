@@ -1455,10 +1455,22 @@ impl PairJournal {
         let operator_pin = hits.iter().any(|hit| hit.2 == Source::Operator);
         let pairing = hits.iter().any(|hit| hit.2 == Source::Pairing);
         ledger.revoke(Some(&alias), Some(&peer));
-        // Durable first: the fence precedes every removal, and creates the journal when
-        // this is the first record (under this lock, so a ceremony cannot slip in between).
-        self.save(&ledger)?;
-        self.settle_revokes(&mut ledger, &lock)?;
+        if matches!(snapshot.ledger, LedgerState::Absent)
+            && matches!(snapshot.migration, MigrationState::Absent)
+        {
+            // No pairing state was ever written, so there is no ceremony to fence (under
+            // this lock none can be in flight, and one that begins later is a new
+            // decision): the operator's removal is one atomic roster write, and nothing is
+            // created for a workspace that never paired.
+            for fence in ledger.revoking().to_vec() {
+                self.retire(&fence, &lock, |_, _| false)?;
+            }
+        } else {
+            // Durable first: the fence precedes every removal, and is written under this
+            // lock, so a ceremony cannot slip in between.
+            self.save(&ledger)?;
+            self.settle_revokes(&mut ledger, &lock)?;
+        }
         Ok(RevokeOutcome::Removed {
             alias,
             peer: PeerId::parse(&peer).ok(),
@@ -2065,7 +2077,10 @@ mod tests {
         assert!(!ws.journal.is_paired("srv-2"));
         let identity = PeerId::from_public_key(&key_bytes(9).0).unwrap();
         let on_file = match load_workspace_p2p_config(&ws.config()) {
-            P2pConfigState::Present(peers) => peers[0].pinned_identity(),
+            P2pConfigState::Present(peers) => peers
+                .iter()
+                .find(|peer| peer.id == "srv")
+                .and_then(|peer| peer.pinned_identity()),
             other => panic!("{other:?}"),
         };
         assert_eq!(on_file, Some(identity), "the existing pin was not replaced");

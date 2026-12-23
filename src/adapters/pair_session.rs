@@ -1550,7 +1550,10 @@ mod tests {
             journal.is_paired("agent-x"),
             "control: promoted after the proof"
         );
-        assert_eq!(pinned_aliases(dir.path()), ["agent-x"]);
+        assert!(
+            pinned_aliases(dir.path()).is_empty(),
+            "a pairing never writes the operator roster"
+        );
         assert_eq!(owner.requests.lock()[0].tuple.generation, proof.generation);
         assert_eq!(
             owner
@@ -1581,8 +1584,8 @@ mod tests {
         };
         assert!(detail.contains("the daemon is stopping"), "{detail}");
         assert!(
-            journal.is_paired("agent-x") && pinned_aliases(dir.path()) == ["agent-x"],
-            "the pairing itself is durable"
+            journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty(),
+            "the pairing itself is durable, in the journal and not in the roster"
         );
         let statement = PairEnding::SavedNotLive {
             detail: detail.clone(),
@@ -1697,19 +1700,20 @@ mod tests {
         };
         assert!(!unresolved, "{detail}");
         assert!(
-            detail.contains("No pin for agent-x") && detail.contains("recorded as ended"),
+            detail.contains("No operator pin for agent-x") && detail.contains("recorded as ended"),
             "the detail is read from the files: {detail}"
         );
         assert!(pinned_aliases(dir.path()).is_empty() && !journal.any_paired());
         assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
     }
 
-    /// R3-262-05: a promotion that wrote the pin and then could not record it (the
-    /// ledger write fails from then on) is reported from what is actually on disk: the
-    /// pin and route are there, the ledger says half saved, the peer is admitted. Never
-    /// "nothing was trusted", never "paired".
+    /// R3-262-05: a promotion that wrote the route and then could not record its marker
+    /// (the ledger write fails from then on) is reported from what is actually on disk: the
+    /// route is there, no pin is (a pairing never writes one), the ledger says half saved,
+    /// and nothing is authority until the marker. Never "nothing was trusted", never
+    /// "paired".
     #[test]
-    fn a_pin_that_landed_before_its_marker_failed_is_reported_as_uncertain_and_trusted() {
+    fn a_route_that_landed_before_its_marker_failed_is_reported_as_uncertain_never_paired() {
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         let proof = evidence(&journal, &id);
@@ -1723,13 +1727,16 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert!(
-            detail.contains("agent-x naming this peer IS on this machine's roster")
+            detail.contains("No operator pin for agent-x naming this peer")
                 && detail.contains("a paired route for it is on file")
                 && detail.contains("half saved")
                 && detail.contains("rustain peer revoke agent-x"),
             "{detail}"
         );
-        assert_eq!(pinned_aliases(dir.path()), ["agent-x"], "the pin did land");
+        assert!(
+            pinned_aliases(dir.path()).is_empty(),
+            "no pin is ever written"
+        );
         assert!(
             !journal.is_paired("agent-x"),
             "and the ledger never said so"
@@ -1815,7 +1822,9 @@ mod tests {
         };
         assert!(
             detail.contains("route for this peer changed")
-                && detail.contains("agent-x naming this peer IS on this machine's roster")
+                && detail.contains(
+                    "A pin for agent-x naming this peer IS on this machine's operator roster"
+                )
                 && detail.contains("no paired route for it is on file"),
             "{detail}"
         );
@@ -1880,7 +1889,7 @@ mod tests {
 
     /// Item 6: ending a grant runs recovery, which can finish a proven promotion that
     /// was only partly written. The reconciled durable state is what is reported: the
-    /// pairing is then paired, never "withdrawn" while a pin and route are in place.
+    /// pairing is then paired, never "withdrawn" while its marker and route are in place.
     #[test]
     fn a_withdrawal_reports_the_reconciled_durable_state() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1902,7 +1911,7 @@ mod tests {
             matches!(outcome, Conclusion::Paired { rtt_ms: 9, .. }),
             "recovery finished the promotion; reporting withdrawn would be false: {outcome:?}"
         );
-        assert_eq!(pinned_aliases(dir.path()), ["agent-x"]);
+        assert!(journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty());
         assert_eq!(owner.handoffs.lock().len(), 1, "and it was handed off");
         // Control: a grant nothing proved is withdrawn.
         let dir = tempfile::tempdir().expect("dir");
@@ -1918,11 +1927,11 @@ mod tests {
         assert!(pinned_aliases(dir.path()).is_empty());
     }
 
-    /// R3-262-05: "recorded as saved" is not "paired". A promoted grant whose pin is no
-    /// longer in the roster (removed by hand while the failure was being handled) is not
-    /// reported paired, is not handed off, and the report says what is on file.
+    /// R3-262-05: "recorded as saved" is not "paired". A promoted grant whose route is no
+    /// longer on file (removed by hand while the failure was being handled) is not reported
+    /// paired, is not handed off, and the report says what is on file.
     #[test]
-    fn a_promoted_grant_that_lost_its_pin_is_not_reported_paired() {
+    fn a_promoted_grant_that_lost_its_route_is_not_reported_paired() {
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         let grant = journal.begin_proving(&id).expect("proving").expect("grant");
@@ -1931,11 +1940,15 @@ mod tests {
             journal.promote(&proof).expect("promoted"),
             GrantState::Committed
         );
-        crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
+        let peer =
+            crate::domain::models::PeerId::from_public_key(&public_key(&key(5)).0).expect("peer");
+        crate::adapters::peer_authority::raw::p2p_reach::clear_paired_reach(
+            &crate::infrastructure::paths::workspace_p2p_reach_path(dir.path()),
             &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
-            "agent-x",
+            &["agent-x".to_owned()],
+            Some(&peer),
         )
-        .expect("the operator removes the pin");
+        .expect("the saved route is removed by hand");
         let owner = FakeOwner::new(vec![OwnerProof::NoOwner]);
         let outcome = after_proof(
             &journal,
@@ -1945,10 +1958,11 @@ mod tests {
             "later failure".into(),
         );
         let Conclusion::Uncertain { detail } = &outcome else {
-            panic!("a pairing with no pin behind it was reported paired: {outcome:?}");
+            panic!("a pairing with no route behind it was reported paired: {outcome:?}");
         };
         assert!(
-            detail.contains("No pin for agent-x") && detail.contains("recorded as saved"),
+            detail.contains("no paired route for it is on file")
+                && detail.contains("recorded as saved"),
             "{detail}"
         );
         assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
@@ -1999,8 +2013,8 @@ mod tests {
             };
             assert_eq!(kind, expected, "{answer:?}: {outcome:?}");
             assert!(
-                journal.is_paired("agent-x") && pinned_aliases(dir.path()) == ["agent-x"],
-                "in every case the pairing itself is saved and joined"
+                journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty(),
+                "in every case the pairing itself is saved and joined, with no roster pin"
             );
             texts.push(detail);
         }
@@ -2044,7 +2058,8 @@ mod tests {
                 panic!("acknowledged {acknowledged}: {outcome:?}");
             };
             assert!(
-                detail.contains("No pin for agent-x") && detail.contains("recorded as ended"),
+                detail.contains("No operator pin for agent-x")
+                    && detail.contains("recorded as ended"),
                 "{detail}"
             );
             assert!(!journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty());
@@ -2154,7 +2169,7 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert!(
-            detail.contains("is unknown") && !detail.contains("No pin for agent-x"),
+            detail.contains("is unknown") && !detail.contains("No operator pin for agent-x"),
             "an unreadable roster was reported as absence: {detail}"
         );
     }
@@ -2179,19 +2194,18 @@ mod tests {
             Conclusion::Paired { .. }
         ));
         let total = dir_sync_fault::attempts(&rustain) - *started.lock();
-        // After the probe: barrier and intent, barrier, route, the pairing's provenance
-        // claim, pin and marker, the barrier that reads the result back, and the snapshot
-        // the handoff is judged on.
-        assert_eq!(total, 9, "the sequence of syncs changed: {total}");
+        // After the probe: barrier and intent, barrier, route, marker, the barrier that
+        // reads the result back, and the snapshot the handoff is judged on.
+        assert_eq!(total, 7, "the sequence of syncs changed: {total}");
 
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         let rustain = dir.path().join(".rustain");
         let mut owner = FakeOwner::new(vec![proved(evidence(&journal, &id), 3)]);
         let armed = rustain.clone();
-        // The marker's sync is the seventh after the probe: six succeed, then every sync
+        // The marker's sync is the fifth after the probe: four succeed, then every sync
         // fails until it is healed.
-        owner.during = Box::new(move || dir_sync_fault::inject_after(&armed, 6, None));
+        owner.during = Box::new(move || dir_sync_fault::inject_after(&armed, 4, None));
         let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
         let Conclusion::Uncertain { detail } = &outcome else {
             panic!("an undurable marker was reported as {outcome:?}");

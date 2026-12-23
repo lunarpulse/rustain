@@ -85,7 +85,7 @@ fn the_migration_moves_pairings_to_the_journal_and_removes_only_the_ceremonys_ow
         .collect();
     let route = std::fs::read(fx.reach()).unwrap();
     assert_eq!(format_of(&fx), 0, "premise: the earlier build's ledger");
-    assert_eq!(roster_aliases(&fx), ["mine", "srv", "both"]);
+    assert_eq!(roster_aliases(&fx), ["both", "mine", "srv"]);
     // Until the move is complete nothing a pairing named is decided, and an unrelated pin is
     // decided on its own.
     assert_eq!(unknown_for(&fx, 3), Some(Component::Migration));
@@ -97,7 +97,7 @@ fn the_migration_moves_pairings_to_the_journal_and_removes_only_the_ceremonys_ow
     assert_eq!(format_of(&fx), 1);
     assert_eq!(
         roster_aliases(&fx),
-        ["mine", "both"],
+        ["both", "mine"],
         "the ceremony-only pin goes; the operator's, shared or not, stays"
     );
     let MigrationState::Present(done) = record(&fx) else {
@@ -436,7 +436,7 @@ fn an_owed_revoke_of_the_earlier_build_is_settled_before_the_migration_by_its_ow
     fx.journal.recover().unwrap();
     assert_eq!(
         roster_aliases(&fx),
-        ["mine", "keep"],
+        ["keep", "mine"],
         "the ceremony-only pin went with its revoke; the operator-owned one stayed"
     );
     assert!(!fx.journal.any_paired());

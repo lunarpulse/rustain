@@ -2,5 +2,5 @@
 use rustain::adapters::peer_authority as authority;
 
 fn main() {
-    let _ = std::any::type_name::<authority::PairJournal>();
+    let _ = std::any::type_name::<authority::Pairings>();
 }

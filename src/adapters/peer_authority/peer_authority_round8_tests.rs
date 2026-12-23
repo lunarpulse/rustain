@@ -377,8 +377,8 @@ fn a_first_ceremony_and_a_revoke_by_another_process_in_both_lock_orders_leave_no
     );
     run_scenario(fx.ws(), "revoke");
     assert!(
-        fx.journal.exists(),
-        "the revoke fenced durably, creating the journal under its lock"
+        !fx.journal.exists(),
+        "a workspace that never paired gets no pairing state from a revoke"
     );
     assert!(matches!(fx.verdict(3), PeerDialVerdict::Refuse(_)));
     // A ceremony that began after the revoke is a new decision.
