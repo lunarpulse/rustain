@@ -530,13 +530,46 @@ async fn a_stale_record_is_skipped_and_never_probed_as_a_session() {
     let (_tmp, base) = base();
     let mut stale = Live::start(&base).await;
     let b = Live::start(&base).await;
-    // A crash: the listener is gone, the registration and socket file remain.
+    // A crash: nothing listens any more, the registration and a socket file remain.
+    // The dead endpoint is a bound socket that never called `listen`, so refusal does
+    // not depend on every copy of a once-listening descriptor being closed: another
+    // test's fork can hold such a copy until its exec and keep the old socket alive.
     stale.mesh.shutdown().await;
+    std::fs::remove_file(stale.socket()).unwrap();
+    bind_without_listening(&stale.socket());
     assert!(stale.dir.join("registration.json").exists());
     let listing = list(&base).await;
     assert_only(&listing, &b);
     stale.exit().await;
     b.exit().await;
+}
+
+/// A stream socket file that exists, is 0600, and refuses every connection.
+fn bind_without_listening(path: &Path) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: a fresh descriptor is wrapped at once; the zeroed `sockaddr_un` is
+    // filled with a NUL-terminated path shorter than `sun_path`, and the length
+    // passed to `bind` is the structure's size.
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let _owned = OwnedFd::from_raw_fd(fd);
+        let mut address: libc::sockaddr_un = std::mem::zeroed();
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = path.as_os_str().as_bytes();
+        assert!(bytes.len() < address.sun_path.len());
+        for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+            *slot = *byte as libc::c_char;
+        }
+        let bound = libc::bind(
+            fd,
+            std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        );
+        assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+    }
+    chmod(path, 0o600);
 }
 
 #[tokio::test]

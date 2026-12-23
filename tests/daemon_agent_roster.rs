@@ -442,7 +442,8 @@ impl rustain::domain::ports::PeerInteractionRecorder for AcceptingRecorder {
 /// The writer is told (positive control); a read-only mirror and a Peer are not, over the
 /// whole stream.
 #[tokio::test]
-async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_only() {
+async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_and_its_own_sender_only()
+ {
     use rustain::domain::models::{CorrelationId, MessageKind};
     let daemon = Daemon::start().await;
     daemon
@@ -460,6 +461,8 @@ async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_
     let mut writer = attach(&daemon.path, ConnectionTier::TrustedLocal, false, 101).await;
     let mut mirror = attach(&daemon.path, ConnectionTier::TrustedLocal, true, 102).await;
     let mut peer = attach(&daemon.path, ConnectionTier::Peer, true, 103).await;
+    // The sender itself, attached as a Peer under its own key.
+    let mut sender_peer = attach(&daemon.path, ConnectionTier::Peer, true, 104).await;
 
     let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[104; 32]));
     let peer_id = signer.identity().peer_id.clone();
@@ -517,7 +520,22 @@ async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_
         ),
         "{receipts:?}"
     );
-    for (who, stream) in [("mirror", &mut mirror), ("peer", &mut peer)] {
+    // The sending peer is sent the receipt of its own envelope, once; no one else is.
+    let own = events_until_witness(&mut sender_peer)
+        .await
+        .into_iter()
+        .filter(|frame| {
+            matches!(
+                frame,
+                DaemonFrame::Event(RawEvent {
+                    kind: RawEventKind::Subagent(_),
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(own, 1, "the sender's own receipt, once");
+    for (who, stream) in [("mirror", &mut mirror), ("other peer", &mut peer)] {
         let bytes = event_bytes_until_witness(stream).await;
         for secret in [
             recipient_label,

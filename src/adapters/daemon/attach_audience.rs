@@ -37,15 +37,63 @@ pub(super) fn is_subagent_capability(event: &crate::domain::events::CapabilityEv
     }
 }
 
-/// Room events that name no local agent: the transparency rows about peers.
-fn room_event_names_no_agent(event: &crate::domain::models::RoomEvent) -> bool {
+/// Room events a read-only mirror or a Peer may see: the peer-interaction family (envelopes,
+/// disclosure, consent, admission, recipient items, replies). `RawEvent::from_app_event` already
+/// projects them for these audiences (sender-local authorship and authorization facts, reply
+/// bodies and story selections are stripped, the sender-local team-send records are dropped), and
+/// shipped mirror and Peer features read them. Orchestration events that name a local agent
+/// (node lifecycle, waves, approvals, patches, tickets, roles, engagement, visits) are the
+/// writer's alone. The match is exhaustive: a new `RoomEvent` must be classified here.
+fn room_event_for_restricted(event: &crate::domain::models::RoomEvent) -> bool {
     use crate::domain::models::RoomEvent;
-    matches!(
-        event,
-        RoomEvent::RemoteEnvelopeRejected { .. }
-            | RoomEvent::RemoteEnvelopeDispatched { .. }
-            | RoomEvent::PeerFrameAttempted { .. }
-    )
+    match event {
+        RoomEvent::RemoteEnvelopeDispatched { .. }
+        | RoomEvent::RemoteEnvelopeAccepted { .. }
+        | RoomEvent::RemoteEnvelopeRejected { .. }
+        | RoomEvent::PeerFrameAttempted { .. }
+        | RoomEvent::PeerDisclosure { .. }
+        | RoomEvent::AutoResponseRetracted { .. }
+        | RoomEvent::PeerDraftResolved { .. }
+        | RoomEvent::PeerInteractionSurfaced { .. }
+        | RoomEvent::PeerDigestFlushed { .. }
+        | RoomEvent::ConsentGranted { .. }
+        | RoomEvent::ConsentRevoked { .. }
+        | RoomEvent::PeerAdmissionRecorded { .. }
+        | RoomEvent::PeerEquivocated { .. }
+        | RoomEvent::PeerTopicHandlesReceived { .. }
+        | RoomEvent::RecipientItemReceived { .. }
+        | RoomEvent::RecipientItemAcknowledged { .. }
+        | RoomEvent::RecipientItemRemoved { .. }
+        | RoomEvent::RecipientItemRetracted { .. }
+        | RoomEvent::RecipientItemReplied { .. }
+        | RoomEvent::PeerReplyObserved { .. }
+        | RoomEvent::Unrecognized => true,
+        RoomEvent::NodeRegistered { .. }
+        | RoomEvent::NodeStateChanged { .. }
+        | RoomEvent::WaveStarted { .. }
+        | RoomEvent::WaveCompleted { .. }
+        | RoomEvent::AdmissionDeferred { .. }
+        | RoomEvent::ArtifactCreated { .. }
+        | RoomEvent::ApprovalRequested { .. }
+        | RoomEvent::ApprovalResolved { .. }
+        | RoomEvent::PatchCaptured { .. }
+        | RoomEvent::PatchReviewed { .. }
+        | RoomEvent::HostBoundUnavailable { .. }
+        | RoomEvent::McpTaskBound { .. }
+        | RoomEvent::TicketAssigned { .. }
+        | RoomEvent::TicketResolved { .. }
+        | RoomEvent::RoomRoleGranted { .. }
+        | RoomEvent::RoomRoleRevoked { .. }
+        | RoomEvent::PatchApplyStarted { .. }
+        | RoomEvent::PatchApplyResolved { .. }
+        | RoomEvent::PatchApplyInspected { .. }
+        | RoomEvent::TeamSendActionRecorded { .. }
+        | RoomEvent::TeamSendRecipientSettled { .. }
+        | RoomEvent::VisitTurnRecorded { .. }
+        | RoomEvent::VisitLinked { .. }
+        | RoomEvent::LocalEngagement { .. }
+        | RoomEvent::ObligationUncertain { .. } => false,
+    }
 }
 
 /// Whether an event of this kind may reach a read-only mirror or a Peer: only the kinds on
@@ -56,8 +104,8 @@ fn room_event_names_no_agent(event: &crate::domain::models::RoomEvent) -> bool {
 /// What the restricted audiences rely on today and keeps: the streamed conversation
 /// (`Provider`, `PeerProvider`, `PeerSystemNotice`, `SystemNotice`, `Tool`), the permission
 /// mode, config reload results, MCP and A2A catalogue/connection state, the channel link
-/// state, and the peer transparency rows (`RemoteEnvelope{Rejected,Dispatched}`,
-/// `PeerFrameAttempted`, `TransparencyJournalFailed`). Peers additionally lose the
+/// state, the peer-interaction room events (see [`room_event_for_restricted`]) and
+/// `TransparencyJournalFailed`. Peers additionally lose the
 /// operator-health kinds through [`withheld_from_peer`].
 fn identity_free(kind: &RawEventKind) -> bool {
     use crate::domain::events::DomainEventPayload;
@@ -75,7 +123,7 @@ fn identity_free(kind: &RawEventKind) -> bool {
         #[cfg(feature = "a2a")]
         RawEventKind::A2aCatalogChanged { .. } => true,
         RawEventKind::DomainEvent(DomainEventPayload::Room(room)) => {
-            room_event_names_no_agent(room)
+            room_event_for_restricted(room)
         }
         RawEventKind::DomainEvent(DomainEventPayload::TransparencyJournalFailed { .. }) => true,
         // Agent identities: the registry's capability events, the child-to-parent envelopes
@@ -96,6 +144,26 @@ pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
         DaemonFrame::Event(event) => !identity_free(&event.kind),
         _ => false,
     }
+}
+
+/// A Peer attachment is sent the delivery or refusal receipt of its own envelope: the receipt
+/// whose recipient lies in the attaching peer's own identity namespace (the namespace rule the
+/// front door enforces on every frame it admits). No other peer, and no mirror, is sent it.
+pub(super) fn own_receipt(
+    frame: &DaemonFrame,
+    principal: Option<&crate::domain::models::PeerId>,
+) -> bool {
+    use crate::domain::models::SubagentEvent;
+    let (DaemonFrame::Event(event), Some(principal)) = (frame, principal) else {
+        return false;
+    };
+    let RawEventKind::Subagent(envelope) = &event.kind else {
+        return false;
+    };
+    matches!(
+        envelope.event,
+        SubagentEvent::MessageDelivered { .. } | SubagentEvent::MessageRefused { .. }
+    ) && crate::adapters::rap::recipient_rooted_at(&envelope.agent_id, principal)
 }
 
 pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
