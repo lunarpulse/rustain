@@ -115,13 +115,16 @@ pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
 /// status (a parked agent's typed reason must survive 60 columns).
 #[must_use]
 pub fn compact_text(entry: &AgentRowView) -> String {
+    // Status, whose agent it is and what it spent first; the label, which is untrusted and may
+    // be long, comes last and is what a narrow list cuts.
+    let spend = spend_text(entry).map_or_else(String::new, |spend| format!(" \u{B7} {spend}"));
     format!(
-        "{} · {} {} {} {}",
+        "{} \u{B7} {}{spend} \u{B7} {} {} {}",
         status_word(entry),
+        where_word(entry.ownership),
         node_state_glyph(entry.current_status),
         ownership_glyph(entry.ownership),
-        entry.subagent_type,
-        where_word(entry.ownership)
+        entry.subagent_type
     )
 }
 
@@ -340,6 +343,7 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 
@@ -465,10 +469,9 @@ mod tests {
             facts(&peer, std::slice::from_ref(&peer))
                 .contains("Ownership: \u{25C7} peer, not owned")
         );
-        assert!(
-            compact_text(&entry).ends_with("coder local"),
-            "{}",
-            compact_text(&entry)
+        assert_eq!(
+            compact_text(&entry),
+            "running \u{B7} local \u{B7} 750 tok \u{B7} \u{25B6} \u{2666} coder"
         );
     }
 

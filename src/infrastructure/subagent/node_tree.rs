@@ -187,6 +187,9 @@ pub struct NodeTree {
     mutations: Arc<MutationCounters>,
 }
 
+/// Failed attempts a tree remembers after removing their nodes (Story 26.5).
+const FAILED_OUTCOMES_KEPT: usize = 32;
+
 struct NodeTreeInner {
     /// Domain node records.
     nodes: HashMap<AgentId, AgentNode>,
@@ -233,6 +236,9 @@ struct NodeTreeInner {
     /// reaches the hazard policy (R-2) and the Agents panel (AC8). Cleared on
     /// any non-`Waiting` transition (mirrors `waiting_since`).
     wait_reasons: HashMap<AgentId, crate::domain::models::WaitReason>,
+    /// Story 26.5: the newest failed attempts, kept after their node is removed so a failure
+    /// can still ask for the operator's inspection (bounded, oldest dropped first).
+    failed_outcomes: std::collections::VecDeque<crate::domain::models::subagent_view::AgentRowView>,
 }
 
 /// Lock-free linearization point between an operator instruction's first provider poll and
@@ -454,6 +460,8 @@ pub struct RegistryEntry {
     pub isolated: bool,
     /// 17.5b (AC8): stamped `WaitReason` read from the side-table.
     pub wait_reason: Option<crate::domain::models::WaitReason>,
+    /// When the node's current wait began (unix millis), if it is waiting.
+    pub waiting_since: Option<i64>,
 }
 
 impl RegistryEntry {
@@ -476,6 +484,7 @@ impl RegistryEntry {
             turns: self.turns,
             isolated: self.isolated,
             wait_reason: self.wait_reason,
+            waiting_since: self.waiting_since,
         }
     }
 }
@@ -673,6 +682,7 @@ impl NodeTree {
             #[cfg(feature = "local-engage")]
             operator_obligations: HashMap::new(),
             wait_reasons: HashMap::new(),
+            failed_outcomes: std::collections::VecDeque::new(),
         })
     }
 
@@ -1936,14 +1946,65 @@ impl NodeTree {
         guard.nodes.get(agent_id).map(|node| node.origin)
     }
 
+    /// Every agent a roster shows: the live nodes, then the newest failed attempts whose node
+    /// is already gone (a failure keeps its attempt identity and outcome until it ages out).
+    pub async fn roster_views(&self) -> Vec<crate::domain::models::subagent_view::AgentRowView> {
+        let mut views: Vec<_> = self
+            .list()
+            .await
+            .iter()
+            .map(RegistryEntry::to_view)
+            .collect();
+        let guard = self.inner.read().await;
+        for outcome in &guard.failed_outcomes {
+            if !views.iter().any(|view| view.agent_id == outcome.agent_id) {
+                views.push(outcome.clone());
+            }
+        }
+        views
+    }
+
     /// Remove a single node from every map. No cascade, no event emission.
     /// Used internally by `cascade_kill` (which walks the subtree in kill
     /// order itself) and as the per-node primitive of [`Self::deregister`].
     async fn deregister_one(&self, agent_id: &AgentId) -> bool {
         let mut guard = self.inner.write().await;
-        let removed = guard.nodes.remove(agent_id).is_some();
-        if !removed {
+        let Some(node) = guard.nodes.remove(agent_id) else {
             return false;
+        };
+        if node.state == NodeState::Failed {
+            let outcome = crate::domain::models::subagent_view::AgentRowView {
+                agent_id: agent_id.clone(),
+                parent_id: guard
+                    .parent_of
+                    .get(agent_id)
+                    .cloned()
+                    .unwrap_or_else(AgentId::root),
+                subagent_type: node.subagent_type.clone(),
+                spawned_at: node.spawned_at,
+                depth: node.depth,
+                current_status: NodeState::Failed,
+                ownership: node.ownership,
+                effective_model: node.effective_model.clone(),
+                tools_summary: String::new(),
+                tokens_in: node.tokens_in,
+                tokens_out: node.tokens_out,
+                cache_creation_tokens: node.cache_creation_tokens,
+                cache_read_tokens: node.cache_read_tokens,
+                reasoning_tokens: node.reasoning_tokens,
+                turns: node.turns,
+                isolated: guard
+                    .isolated_agents
+                    .get(agent_id)
+                    .copied()
+                    .unwrap_or(false),
+                wait_reason: None,
+                waiting_since: None,
+            };
+            if guard.failed_outcomes.len() >= FAILED_OUTCOMES_KEPT {
+                guard.failed_outcomes.pop_front();
+            }
+            guard.failed_outcomes.push_back(outcome);
         }
         guard.handles.remove(agent_id);
         guard.recovered_inboxes.remove(agent_id);
@@ -2333,6 +2394,7 @@ impl NodeTree {
                         .copied()
                         .unwrap_or(false),
                     wait_reason: guard.wait_reasons.get(agent_id).copied(),
+                    waiting_since: node.waiting_since,
                 }
             })
             .collect();
@@ -2613,6 +2675,10 @@ impl NodeTree {
                 guard.wait_reasons.remove(agent_id);
             }
         }
+        drop(guard);
+        // The reason is part of what rosters show (and of who needs the operator): a stamp or a
+        // clear is a roster change like any status change.
+        self.emit_status_updated(agent_id).await;
         Ok(())
     }
 

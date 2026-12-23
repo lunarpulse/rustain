@@ -15,35 +15,41 @@ use crate::domain::models::subagent_view::{
 /// What the attached daemon last said of its roster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachedAgents {
-    /// The writer's view: every row.
-    Rows(Vec<AgentRowView>),
+    /// The writer's view: the rows the daemon sent (bounded), the roster's real counts, and how
+    /// many agents the rows leave out.
+    Rows {
+        rows: Vec<AgentRowView>,
+        counts: RosterCounts,
+        omitted: usize,
+    },
     /// A read-only mirror's view: the counts, nothing to name or act on.
     Counts(RosterCounts),
 }
 
 impl AttachedAgents {
-    /// `(running, total)`, or `None` while the daemon supervises nothing.
+    /// `(running, total)` as the daemon counted them, or `None` while it supervises nothing.
     #[must_use]
     pub fn running_total(&self) -> Option<(usize, usize)> {
-        let (running, total) = match self {
-            Self::Rows(rows) => (
-                rows.iter()
-                    .filter(|entry| {
-                        entry.current_status == crate::domain::models::NodeState::Running
-                    })
-                    .count(),
-                rows.len(),
-            ),
-            Self::Counts(counts) => (counts.running, counts.total),
+        let counts = match self {
+            Self::Rows { counts, .. } | Self::Counts(counts) => counts,
         };
-        (total > 0).then_some((running, total))
+        (counts.total > 0).then_some((counts.running, counts.total))
+    }
+
+    /// The rows the daemon's frame left out (a bounded projection says so).
+    #[must_use]
+    pub fn omitted(&self) -> usize {
+        match self {
+            Self::Rows { omitted, .. } => *omitted,
+            Self::Counts(_) => 0,
+        }
     }
 
     /// The rows the client holds: none for a mirror.
     #[must_use]
     pub fn rows(&self) -> &[AgentRowView] {
         match self {
-            Self::Rows(rows) => rows,
+            Self::Rows { rows, .. } => rows,
             Self::Counts(_) => &[],
         }
     }
@@ -53,7 +59,11 @@ impl AttachedAgents {
 /// be repainted.
 pub fn apply(state: &mut TuiState, view: AgentRosterView) -> bool {
     state.attached_agents = Some(match view.rows {
-        Some(rows) => AttachedAgents::Rows(rows.into_iter().map(WireAgentRow::into_view).collect()),
+        Some(rows) => AttachedAgents::Rows {
+            rows: rows.into_iter().map(WireAgentRow::into_view).collect(),
+            counts: view.counts,
+            omitted: view.omitted,
+        },
         None => AttachedAgents::Counts(view.counts),
     });
     state.needs_redraw = true;
@@ -87,6 +97,7 @@ mod tests {
             turns: 0,
             isolated: false,
             wait_reason: (status == NodeState::Waiting).then_some(WaitReason::AwaitingHumanInput),
+            waiting_since: None,
         }
     }
 
@@ -114,6 +125,19 @@ mod tests {
                 .is_some_and(|held| held.rows().is_empty()),
             "a mirror holds no row"
         );
+    }
+
+    #[test]
+    fn story26_5_a_truncated_roster_is_counted_whole_and_the_strip_says_what_is_unlisted() {
+        let roster: Vec<AgentRowView> = (0..300)
+            .map(|n| row(&format!("a{n}"), NodeState::Running, n))
+            .collect();
+        let mut state = TuiState::new(80, 24);
+        apply(&mut state, AgentRosterView::for_writer(&roster));
+        let held = state.attached_agents.as_ref().expect("a roster");
+        assert_eq!(held.rows().len(), 256);
+        assert_eq!(held.omitted(), 44);
+        assert_eq!(strip(&state), "Agents 300/300 (+44 unlisted)");
     }
 
     #[test]

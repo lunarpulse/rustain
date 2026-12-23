@@ -780,6 +780,7 @@ fn agent_entry(status: NodeState, isolated: bool) -> AgentRowView {
         reasoning_tokens: None,
         turns: 0,
         wait_reason: None,
+        waiting_since: None,
     }
 }
 

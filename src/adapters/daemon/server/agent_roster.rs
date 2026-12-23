@@ -13,6 +13,7 @@
 //! link state it follows.
 
 use super::{AttachServer, ConnRegistry};
+use crate::adapters::daemon::attach_audience::is_subagent_capability;
 use crate::adapters::daemon::protocol::{AttachMode, ConnectionTier, DaemonFrame};
 use crate::domain::events::{AppEvent, CapabilityEvent};
 use crate::domain::models::subagent_view::{AgentRosterView, AgentRowView};
@@ -20,14 +21,7 @@ use crate::infrastructure::runtime::event_bus::{RawEvent, RawEventKind};
 
 /// Whether `event` is a lifecycle or status change of a subagent node.
 pub(super) fn is_roster_change(event: &AppEvent) -> bool {
-    let AppEvent::CapabilityEvent(event) = event else {
-        return false;
-    };
-    match event {
-        CapabilityEvent::Registered { capability }
-        | CapabilityEvent::Deregistered { capability } => capability.protocol == "subagent",
-        CapabilityEvent::Updated { new, .. } => new.protocol == "subagent",
-    }
+    matches!(event, AppEvent::CapabilityEvent(event) if is_subagent_capability(event))
 }
 
 /// The frame one attachment of `mode` is sent.
@@ -90,13 +84,7 @@ impl AttachServer {
     pub(super) async fn publish_agent_roster(&self) {
         let dead = {
             let mut reg = self.registry.lock().await;
-            let roster: Vec<AgentRowView> = self
-                .node_tree
-                .list()
-                .await
-                .iter()
-                .map(|entry| entry.to_view())
-                .collect();
+            let roster: Vec<AgentRowView> = self.node_tree.roster_views().await;
             reg.publish_agent_roster(roster)
         };
         self.drop_dead(dead).await;
@@ -130,6 +118,7 @@ mod tests {
             turns: 0,
             isolated: false,
             wait_reason: (status == NodeState::Waiting).then_some(WaitReason::AwaitingHumanInput),
+            waiting_since: None,
         }
     }
 

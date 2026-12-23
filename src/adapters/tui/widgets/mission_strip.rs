@@ -43,6 +43,8 @@ pub struct MissionFacts {
     pub asks: Option<String>,
     /// `(running, total)` of the subagent roster (local, roster non-empty).
     pub agents: Option<(usize, usize)>,
+    /// Agents the attached roster frame left out (bounded): said next to the agent count.
+    pub unlisted: usize,
     /// `(done, total)` of the resolved plan of the active conversation (local).
     pub tasks: Option<(usize, usize)>,
     /// Decisions waiting (omitted at zero).
@@ -93,6 +95,10 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
         return MissionFacts {
             asks,
             agents,
+            unlisted: state
+                .attached_agents
+                .as_ref()
+                .map_or(0, |held| held.omitted()),
             decisions,
             ..MissionFacts::default()
         };
@@ -116,6 +122,7 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
     MissionFacts {
         asks,
         agents,
+        unlisted: 0,
         tasks,
         decisions,
     }
@@ -143,12 +150,30 @@ fn build(facts: &MissionFacts, short: bool, out: &mut String, ends: &mut [usize;
     }
     if let Some((running, total)) = facts.agents {
         let label = if short { "A" } else { "Agents" };
-        segment(
-            out,
-            ends,
-            &mut count,
-            format_args!("{label} {running}/{total}"),
-        );
+        if facts.unlisted == 0 {
+            segment(
+                out,
+                ends,
+                &mut count,
+                format_args!("{label} {running}/{total}"),
+            );
+        } else if short {
+            let n = facts.unlisted;
+            segment(
+                out,
+                ends,
+                &mut count,
+                format_args!("{label} {running}/{total}+{n}"),
+            );
+        } else {
+            let n = facts.unlisted;
+            segment(
+                out,
+                ends,
+                &mut count,
+                format_args!("{label} {running}/{total} (+{n} unlisted)"),
+            );
+        }
     }
     if let Some((done, total)) = facts.tasks {
         let label = if short { "T" } else { "Tasks" };
@@ -234,6 +259,7 @@ mod tests {
             tasks: Some((4, 7)),
             decisions: Some(DecisionCount::Waiting(2)),
             asks: None,
+            unlisted: 0,
         }
     }
 

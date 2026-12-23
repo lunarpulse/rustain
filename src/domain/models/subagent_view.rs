@@ -28,6 +28,10 @@ pub struct AgentRowView {
     /// Agents panel renders `‖ awaiting your answer` instead of the static
     /// `"waiting"`. `None` for every non-`Waiting` or unstamped node.
     pub wait_reason: Option<WaitReason>,
+    /// Unix millis at which the node last began waiting on `wait_reason` (stamped by the
+    /// registry); `None` while not waiting or when the wait is unstamped. Orders the roster by
+    /// how long an agent has waited.
+    pub waiting_since: Option<i64>,
 }
 
 /// One agent of a daemon's roster as it crosses the attach wire (Story 26.5, AC6): what the
@@ -51,6 +55,8 @@ pub struct WireAgentRow {
     pub turns: u32,
     pub isolated: bool,
     pub wait_reason: Option<WaitReason>,
+    #[serde(default)]
+    pub waiting_since: Option<i64>,
 }
 
 impl WireAgentRow {
@@ -75,6 +81,7 @@ impl WireAgentRow {
             turns: self.turns,
             isolated: self.isolated,
             wait_reason: self.wait_reason,
+            waiting_since: self.waiting_since,
         }
     }
 }
@@ -100,6 +107,7 @@ impl AgentRowView {
             turns: self.turns,
             isolated: self.isolated,
             wait_reason: self.wait_reason,
+            waiting_since: self.waiting_since,
         }
     }
 }
@@ -119,6 +127,23 @@ pub struct AgentRosterView {
     pub counts: RosterCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<WireAgentRow>>,
+    /// How many agents the writer's rows leave out (the projection is bounded before it is
+    /// queued); the counts above are always the whole roster's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Most rows one roster frame carries.
+pub const ROSTER_ROWS_MAX: usize = 256;
+/// Cells (chars) of a label or model name that cross the wire.
+const WIRE_TEXT_MAX: usize = 120;
+
+fn clip(text: &str) -> String {
+    text.chars().take(WIRE_TEXT_MAX).collect()
 }
 
 impl AgentRosterView {
@@ -132,12 +157,31 @@ impl AgentRosterView {
         }
     }
 
-    /// What the writer is sent: every row.
+    /// What the writer is sent: the rows, bounded to [`ROSTER_ROWS_MAX`] with long text clipped.
+    /// Agents that wait or failed come first, so a cut leaves out the quiet ones; `omitted`
+    /// says how many were left out.
     #[must_use]
     pub fn for_writer(roster: &[AgentRowView]) -> Self {
+        let loud = |entry: &&AgentRowView| {
+            matches!(entry.current_status, NodeState::Waiting | NodeState::Failed)
+        };
+        let mut chosen: Vec<&AgentRowView> = roster.iter().filter(loud).collect();
+        chosen.extend(roster.iter().filter(|entry| !loud(entry)));
+        let omitted = chosen.len().saturating_sub(ROSTER_ROWS_MAX);
+        chosen.truncate(ROSTER_ROWS_MAX);
+        let rows = chosen
+            .into_iter()
+            .map(|entry| {
+                let mut wire = entry.to_wire();
+                wire.subagent_type = clip(&wire.subagent_type);
+                wire.effective_model = clip(&wire.effective_model);
+                wire
+            })
+            .collect();
         Self {
             counts: Self::counts_of(roster),
-            rows: Some(roster.iter().map(AgentRowView::to_wire).collect()),
+            rows: Some(rows),
+            omitted,
         }
     }
 
@@ -147,6 +191,7 @@ impl AgentRosterView {
         Self {
             counts: Self::counts_of(roster),
             rows: None,
+            omitted: 0,
         }
     }
 }
@@ -264,6 +309,7 @@ mod tests {
             turns: 0,
             isolated: false,
             wait_reason: None,
+            waiting_since: None,
         };
         let debug_str = format!("{:?}", view);
         assert!(debug_str.contains("code-reviewer"));
@@ -291,6 +337,7 @@ mod tests {
             turns: 5,
             isolated: true,
             wait_reason: Some(WaitReason::AwaitingHumanInput),
+            waiting_since: None,
         }
     }
 
@@ -307,7 +354,8 @@ mod tests {
             .into_iter()
             .map(WireAgentRow::into_view)
             .collect();
-        assert_eq!(rows, roster);
+        // The writer's rows lead with what waits or failed (the order a bounded cut keeps).
+        assert_eq!(rows, [roster[1].clone(), roster[0].clone()]);
         let mirror = AgentRosterView::for_mirror(&roster);
         assert_eq!(
             mirror.counts,
@@ -321,6 +369,34 @@ mod tests {
         for name in ["\"a\"", "\"b\"", roster[0].agent_id.as_str()] {
             assert!(!json.contains(name), "{name} reached a mirror: {json}");
         }
+    }
+
+    #[test]
+    fn story26_5_the_writer_projection_is_bounded_before_it_is_queued_and_says_so() {
+        let mut roster: Vec<AgentRowView> = (0..ROSTER_ROWS_MAX + 40)
+            .map(|n| row(&format!("quiet-{n}"), NodeState::Running))
+            .collect();
+        roster.push(row(&"w".repeat(500), NodeState::Waiting));
+        let view = AgentRosterView::for_writer(&roster);
+        let rows = view.rows.as_ref().expect("rows");
+        assert_eq!(rows.len(), ROSTER_ROWS_MAX);
+        assert_eq!(view.omitted, 41);
+        assert_eq!(
+            view.counts.total,
+            roster.len(),
+            "counts are the whole roster's"
+        );
+        assert_eq!(
+            rows[0].status,
+            NodeState::Waiting,
+            "a waiting agent is never the one cut"
+        );
+        assert_eq!(
+            rows[0].subagent_type.chars().count(),
+            120,
+            "long text is clipped"
+        );
+        assert_eq!(AgentRosterView::for_mirror(&roster).omitted, 0);
     }
 
     #[test]

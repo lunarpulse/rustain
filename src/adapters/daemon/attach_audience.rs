@@ -27,6 +27,27 @@ pub(super) fn withheld_from_peer(frame: &DaemonFrame) -> bool {
     )
 }
 
+/// Whether `event` is a lifecycle or status change of a subagent node (it names the agent).
+pub(super) fn is_subagent_capability(event: &crate::domain::events::CapabilityEvent) -> bool {
+    use crate::domain::events::CapabilityEvent;
+    match event {
+        CapabilityEvent::Registered { capability }
+        | CapabilityEvent::Deregistered { capability } => capability.protocol == "subagent",
+        CapabilityEvent::Updated { new, .. } => new.protocol == "subagent",
+    }
+}
+
+/// Story 26.5: a subagent capability event carries the agent's label and id, so it is the
+/// writer's alone: a read-only mirror and a Peer are told the roster counts (or nothing) by
+/// the roster frame instead, never by this event.
+pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
+    matches!(
+        frame,
+        DaemonFrame::Event(event)
+            if matches!(&event.kind, RawEventKind::Capability(capability) if is_subagent_capability(capability))
+    )
+}
+
 pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
     match frame {
         DaemonFrame::AttachChallenge { .. } => "AttachChallenge",

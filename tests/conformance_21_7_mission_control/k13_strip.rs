@@ -99,6 +99,7 @@ fn agent(name: &str, status: NodeState) -> AgentRowView {
         turns: 0,
         isolated: false,
         wait_reason: None,
+        waiting_since: None,
     }
 }
 

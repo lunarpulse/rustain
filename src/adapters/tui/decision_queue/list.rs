@@ -45,6 +45,28 @@ pub fn open_list(state: &mut TuiState, _facts: &LogFacts) -> bool {
     true
 }
 
+/// Open the list with the live decision that answers agent `node` selected (an MCP elicitation
+/// ticket whose request is that agent's). False, and nothing opened, when no live decision
+/// belongs to it.
+pub fn open_list_at_agent(state: &mut TuiState, node: &crate::domain::models::AgentId) -> bool {
+    super::reply::refresh(state);
+    let key = state
+        .decisions
+        .items()
+        .find(|item| {
+            !item.is_stale()
+                && matches!(&item.subject, super::DecisionSubject::Ticket(payload) if &payload.node == node)
+        })
+        .map(DecisionItem::key);
+    let Some(key) = key else {
+        return false;
+    };
+    state.decisions.list_selected = Some(key);
+    presentation::reducer::open(state, Surface::DecisionQueue);
+    state.needs_redraw = true;
+    true
+}
+
 /// The selected row's index, defaulting to the first row.
 pub(crate) fn selected_index(state: &TuiState) -> usize {
     state

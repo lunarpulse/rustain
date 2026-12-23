@@ -313,3 +313,47 @@ async fn an_unchanged_roster_is_not_sent_again() {
     );
     daemon.stop().await;
 }
+
+/// Every byte (as the frames' own JSON) received before the witness.
+async fn bytes_until_witness(stream: &mut UnixStream) -> String {
+    let mut bytes = String::new();
+    loop {
+        let frame = next_frame(stream).await;
+        if let DaemonFrame::Event(RawEvent {
+            kind: RawEventKind::SystemNotice { message, .. },
+            ..
+        }) = &frame
+            && message == WITNESS
+        {
+            return bytes;
+        }
+        bytes.push_str(&serde_json::to_string(&frame).expect("encode frame"));
+    }
+}
+
+#[tokio::test]
+async fn live_changes_never_carry_a_label_or_id_to_a_mirror_or_a_peer() {
+    let daemon = Daemon::start().await;
+    let mut writer = attach(&daemon.path, ConnectionTier::TrustedLocal, false, 91).await;
+    let mut mirror = attach(&daemon.path, ConnectionTier::TrustedLocal, true, 92).await;
+    let mut peer = attach(&daemon.path, ConnectionTier::Peer, true, 93).await;
+    // Registration, status changes and removal all publish capability events on the bus.
+    let secret = daemon.spawn("secret-label-s265", NodeState::Waiting).await;
+    daemon.tree.deregister(&secret).await;
+    daemon.witness();
+    let writer_bytes = bytes_until_witness(&mut writer).await;
+    assert!(
+        writer_bytes.contains("secret-label-s265"),
+        "control: the writer is told: {writer_bytes}"
+    );
+    for (who, stream) in [("mirror", &mut mirror), ("peer", &mut peer)] {
+        let bytes = bytes_until_witness(stream).await;
+        for secret_text in ["secret-label-s265", secret.as_str()] {
+            assert!(
+                !bytes.contains(secret_text),
+                "{who} was sent {secret_text}: {bytes}"
+            );
+        }
+    }
+    daemon.stop().await;
+}

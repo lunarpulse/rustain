@@ -551,10 +551,18 @@ agent (label, state, age, wait reason, usage); a read-only attachment receives o
 agents there are and how many are running, never a name or an id, and shows them as
 `Agents <running>/<total>` on the mission strip. A Peer-tier attachment receives nothing.
 The attached strip names the agents that are waiting for the operator (`Asks you: …`) but
-offers no jump: opening an agent's window is not available over attach yet. The roster
-reaches the client as a frame that clients from before this release cannot decode: the TUI
-client and the `--plain` client of this release skip a frame they cannot decode and stay
-attached, but an older `--plain` client ends the session with `[daemon protocol error]`.
+offers no jump: opening an agent's window is not available over attach yet. A failed child
+stays in the roster after its node is removed (the newest 32 are kept), so a failure is not
+lost; the attached strip does not offer it as an ask, since it cannot open it. A frame carries at most 256 rows, agents that wait or failed first, with long
+labels clipped; the counts are always the whole roster's, and the strip says how many agents
+are unlisted. While an agent is registered, its removal or status change is sent to the
+writer only (a read-only attachment and a Peer no longer receive the subagent capability
+events that name it).
+
+The roster is one more kind of event frame, like the channel link state above: a TUI or
+`--plain` client built before this release cannot decode it and, like that frame, either
+skips it and stays attached or ends the session with `[daemon protocol error]`, depending
+on the client. A client from this release decodes and uses it.
 
 ### Lazy runtime (NFR46)
 

@@ -21,6 +21,9 @@ use crate::domain::models::subagent_view::AgentRowView;
 pub struct AgentsList {
     pub rows: Vec<McRow>,
     pub empty: Option<String>,
+    /// The group headings with their counts (`NEEDS YOU 1 · WORKING 2`), painted above the
+    /// rows when the roster spans more than one group.
+    pub note: Option<String>,
 }
 
 /// The zero state (the old panel's words).
@@ -36,12 +39,18 @@ pub fn list(
     tails: &HashMap<AgentId, String>,
     settled: &HashSet<AgentId>,
 ) -> AgentsList {
-    let rows = attention::ordered(entries, settled)
+    let order = attention::ordered(entries, settled);
+    let note = group_note(&order);
+    let rows = order
         .into_iter()
         .map(|(index, group)| {
             let entry = &entries[index];
             let tail = tails.get(&entry.agent_id).map_or("", String::as_str);
-            let status = agent_panel::status_word(entry);
+            let mut keep = vec![
+                agent_panel::status_word(entry).to_owned(),
+                agent_panel::where_word(entry.ownership).to_owned(),
+            ];
+            keep.extend(agent_panel::spend_text(entry));
             let detail = format!(
                 "Group: {}\n{}",
                 group.word(),
@@ -52,13 +61,33 @@ pub fn list(
                 &agent_panel::row_text(entry, tail),
                 &detail,
             )
-            .with_compact(agent_panel::compact_text(entry), vec![status.to_owned()])
+            .with_compact(agent_panel::compact_text(entry), keep)
         })
         .collect::<Vec<_>>();
     AgentsList {
         empty: rows.is_empty().then(|| EMPTY.to_owned()),
         rows,
+        note,
     }
+}
+
+/// `NEEDS YOU 1 · WORKING 2`: the groups present, in render order, with their sizes; `None`
+/// unless the roster spans at least two groups (one group needs no heading).
+fn group_note(order: &[(usize, attention::Group)]) -> Option<String> {
+    let mut parts: Vec<(attention::Group, usize)> = Vec::new();
+    for (_, group) in order {
+        match parts.last_mut() {
+            Some((last, count)) if last == group => *count += 1,
+            _ => parts.push((*group, 1)),
+        }
+    }
+    (parts.len() > 1).then(|| {
+        parts
+            .iter()
+            .map(|(group, count)| format!("{} {count}", group.word()))
+            .collect::<Vec<_>>()
+            .join(" \u{B7} ")
+    })
 }
 
 /// The agent a row id names.
@@ -116,7 +145,7 @@ pub fn sync(state: &mut TuiState) {
     );
     state
         .mission_control
-        .set_list(McTab::Agents, list.rows, list.empty, None);
+        .set_list(McTab::Agents, list.rows, list.empty, list.note);
     crate::adapters::tui::agent_window::refresh(state);
     state.needs_redraw = true;
 }
@@ -146,6 +175,7 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 
@@ -161,9 +191,14 @@ mod tests {
         assert!(built.empty.is_none());
         assert_eq!(built.rows[0].id, waiting.agent_id.as_str());
         assert!(built.rows[0].text.contains("awaiting your answer  asking"));
-        assert_eq!(built.rows[0].keep, vec!["awaiting your answer".to_owned()]);
         assert!(built.rows[0].detail.contains("Recent output:\n  asking"));
         assert!(built.rows[0].detail.starts_with("Group: NEEDS YOU\n"));
+        assert_eq!(built.note, None, "one group needs no heading");
+        assert_eq!(
+            built.rows[0].keep,
+            ["awaiting your answer", "local"],
+            "the state and whose agent it is survive a narrow list"
+        );
         assert!(
             built.rows[0].text.contains(" local "),
             "{}",

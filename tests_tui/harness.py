@@ -392,7 +392,7 @@ def composer_top(lines: list[str]) -> int | None:
 
 
 _STRIP_SEGMENT = (
-    r"(?:(?:Asks you|Ask): [^\s\u00b7](?:[^\u00b7]*[^\s\u00b7])?|(?:Agents|A) \d+/\d+|(?:Tasks|T) \d+/\d+|"
+    r"(?:(?:Asks you|Ask): [^\s\u00b7](?:[^\u00b7]*[^\s\u00b7])?|(?:Agents|A) \d+/\d+(?: \(\+\d+ unlisted\)|\+\d+)?|(?:Tasks|T) \d+/\d+|"
     r"(?:Decisions|D|Writer decisions|W) \d+)"
 )
 _STRIP_HINT = r"\^X \S+ (?:Mission Control|Messages)"

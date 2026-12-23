@@ -5945,7 +5945,7 @@ mod tests {
                 approval,
                 scheduler,
                 event_bus,
-                registry,
+                registry.clone(),
                 parent_sandbox,
                 spool,
                 authority,
@@ -5973,6 +5973,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut status_rx = handle.status_rx;
+            let failed_id = handle.agent_id.clone();
 
             let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
@@ -5995,6 +5996,25 @@ mod tests {
                 NodeState::Failed,
                 "{label}: a provider stream without its own TurnComplete (and no Pause) must yield Failed"
             );
+
+            // Story 26.5: the bridge removes the settled node, but the failed attempt keeps its
+            // identity and outcome for the operator to inspect.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while registry
+                    .list()
+                    .await
+                    .iter()
+                    .any(|e| e.agent_id == failed_id)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the bridge removes the failed node");
+            let kept = registry.roster_views().await;
+            assert_eq!(kept.len(), 1, "{label}: {kept:?}");
+            assert_eq!(kept[0].agent_id, failed_id, "{label}");
+            assert_eq!(kept[0].current_status, NodeState::Failed, "{label}");
         }
     }
 

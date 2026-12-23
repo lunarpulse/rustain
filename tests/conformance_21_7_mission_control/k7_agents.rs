@@ -124,6 +124,9 @@ async fn effect(rig: &mut Rig, world: &World, action: InputAction, read_only: bo
         InputAction::OpenAgentWindow(id) => {
             mission_bridge::open_agent_window_from(state, &world.tree, &world.spool, id).await;
         }
+        InputAction::JumpAttention(id) => {
+            mission_bridge::jump_attention_from(state, &world.tree, &world.spool, id).await;
+        }
         InputAction::AgentPauseResume(id) => {
             mission_bridge::pause_resume(state, &world.tree, read_only, &id).await;
         }
@@ -979,8 +982,8 @@ async fn story26_5_jump_opens_each_agent_that_needs_you_and_inspecting_a_failure
         assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
         let action = rig.key(Key::Char('j'));
         let id = match &action {
-            InputAction::OpenAgentWindow(id) => id.clone(),
-            other => panic!("a jump opens an agent window, not {other:?}"),
+            InputAction::JumpAttention(id) => id.clone(),
+            other => panic!("a jump targets an agent, not {other:?}"),
         };
         effect(&mut rig, &world, action, false).await;
         rig.paint();
@@ -1025,4 +1028,31 @@ async fn story26_5_jump_with_nothing_waiting_says_so_and_opens_nothing() {
             .any(|record| record.message.contains("Nothing needs you")),
         "the Info toast"
     );
+}
+
+#[tokio::test]
+async fn story26_5_a_jump_whose_target_stopped_needing_you_opens_nothing_and_does_not_advance() {
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let asker = world.spawn("asker-one", NodeState::Waiting, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    let action = rig.key(Key::Char('j'));
+    assert_eq!(action, InputAction::JumpAttention(asker.clone()));
+    // The agent is answered (here: gone) between the key and the host acting on it.
+    world.tree.deregister(&asker).await;
+    effect(&mut rig, &world, action, false).await;
+    assert!(top_surface(&rig).is_none(), "nothing opened");
+    assert!(
+        rig.f
+            .h
+            .state
+            .notifications
+            .records()
+            .any(|record| record.message.contains("no longer needs you")),
+        "the Info toast"
+    );
+    assert_eq!(attention::count(&rig.f.h.state), 0);
 }

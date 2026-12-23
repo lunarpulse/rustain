@@ -675,13 +675,7 @@ pub fn apply_roster(state: &mut TuiState, entries: Vec<AgentRowView>) {
 
 /// Read the roster from the registry and apply it.
 pub async fn refresh_roster_from(state: &mut TuiState, registry: &NodeTree) {
-    let entries = registry
-        .list()
-        .await
-        .into_iter()
-        .map(|entry| entry.to_view())
-        .collect();
-    apply_roster(state, entries);
+    apply_roster(state, registry.roster_views().await);
 }
 
 /// Refresh the roster the surfaces read and recompute the Agents tab's peer-thread offers
@@ -786,6 +780,50 @@ pub async fn open_agent_window_from(
     refresh_roster_from(state, registry).await;
     refresh_spool_tail_from(state, spool, agent_id.as_str()).await;
     crate::adapters::tui::agent_window::open(state, agent_id);
+}
+
+/// `Ctrl+X j` on `agent_id`, from the registry the roster is read from. The target is
+/// re-checked against a fresh roster: one that no longer needs the operator (answered, settled,
+/// gone) is told so and opens nothing, and the jump cursor stays where it was. A target with a
+/// live decision opens the Needs-you list on it; any other opens its window (which settles a
+/// failed attempt). The cursor moves on only after the target opened.
+pub async fn jump_attention_from(
+    state: &mut TuiState,
+    registry: &NodeTree,
+    spool: &SubagentSpool,
+    agent_id: AgentId,
+) {
+    use crate::adapters::tui::mission_control::attention::{self, Group};
+    refresh_roster_from(state, registry).await;
+    let still_needs = state
+        .agent_panel_state
+        .cached_entries
+        .iter()
+        .find(|entry| entry.agent_id == agent_id)
+        .is_some_and(|entry| {
+            attention::group_of(entry, state.attention.settled()) == Group::NeedsYou
+        });
+    if !still_needs {
+        notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
+        return;
+    }
+    if !crate::adapters::tui::decision_queue::open_list_at_agent(state, &agent_id) {
+        open_agent_window_from(state, registry, spool, agent_id.clone()).await;
+    }
+    attention::note_jump(state, &agent_id);
+}
+
+pub async fn jump_attention(state: &mut TuiState, app_state: &AppState, agent_id: AgentId) {
+    match get_subagent_provider(&app_state.agent_core) {
+        Some(provider) => {
+            jump_attention_from(state, provider.registry(), provider.spool(), agent_id).await;
+        }
+        None => {
+            apply_roster(state, Vec::new());
+            notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
+        }
+    }
+    super::agents_thread::refresh_offers(state, app_state).await;
 }
 
 pub async fn open_agent_window(state: &mut TuiState, app_state: &AppState, agent_id: AgentId) {

@@ -53,7 +53,7 @@ pub struct AttentionState {
     /// Failed attempts the operator inspected (by agent id, so a sibling or a later attempt of
     /// the same label is a different identity).
     settled: HashSet<AgentId>,
-    /// The `(spawned_at, agent id)` key of the target `Ctrl+X j` opened last.
+    /// The `(wait start, agent id)` key of the target `Ctrl+X j` opened last.
     last_jump: Option<(i64, String)>,
 }
 
@@ -67,6 +67,12 @@ impl AttentionState {
     pub fn settled(&self) -> &HashSet<AgentId> {
         &self.settled
     }
+}
+
+/// What orders an agent among its group: how long it has waited (when the registry stamped
+/// the wait), else how long it has existed.
+fn wait_key(entry: &AgentRowView) -> i64 {
+    entry.waiting_since.unwrap_or(entry.spawned_at)
 }
 
 /// The group of one agent.
@@ -95,7 +101,7 @@ pub fn ordered(entries: &[AgentRowView], settled: &HashSet<AgentId>) -> Vec<(usi
         .enumerate()
         .map(|(index, entry)| (index, group_of(entry, settled)))
         .collect();
-    order.sort_by_key(|(index, group)| (*group, entries[*index].spawned_at));
+    order.sort_by_key(|(index, group)| (*group, wait_key(&entries[*index])));
     order
 }
 
@@ -115,7 +121,7 @@ fn needs_you<'a>(
         })
         .collect();
     list.sort_by(|a, b| {
-        (a.spawned_at, a.agent_id.as_str()).cmp(&(b.spawned_at, b.agent_id.as_str()))
+        (wait_key(a), a.agent_id.as_str()).cmp(&(wait_key(b), b.agent_id.as_str()))
     });
     list
 }
@@ -146,7 +152,7 @@ pub fn next_target(state: &TuiState) -> Option<AgentId> {
     let pick = after
         .and_then(|(at, id)| {
             list.iter()
-                .find(|entry| (entry.spawned_at, entry.agent_id.as_str()) > (*at, id.as_str()))
+                .find(|entry| (wait_key(entry), entry.agent_id.as_str()) > (*at, id.as_str()))
         })
         .unwrap_or(first);
     Some(pick.agent_id.clone())
@@ -159,7 +165,7 @@ pub fn note_jump(state: &mut TuiState, id: &AgentId) {
         .cached_entries
         .iter()
         .find(|entry| &entry.agent_id == id)
-        .map(|entry| (entry.spawned_at, entry.agent_id.as_str().to_owned()));
+        .map(|entry| (wait_key(entry), entry.agent_id.as_str().to_owned()));
     state.attention.last_jump = key;
 }
 
@@ -215,12 +221,14 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 
     fn asking(name: &str, at: i64) -> AgentRowView {
         AgentRowView {
             wait_reason: Some(WaitReason::AwaitingHumanInput),
+            waiting_since: None,
             ..entry(name, NodeState::Waiting, at)
         }
     }
@@ -281,6 +289,20 @@ mod tests {
                 "ask-old", "ask-new", "parked", "work-old", "work-new", "done"
             ]
         );
+    }
+
+    #[test]
+    fn story26_5_the_oldest_wait_comes_first_not_the_oldest_agent() {
+        let mut long_lived = asking("long-lived", 1);
+        long_lived.waiting_since = Some(900);
+        let mut early_waiter = asking("early-waiter", 50);
+        early_waiter.waiting_since = Some(100);
+        let entries = vec![long_lived, early_waiter];
+        let names: Vec<&str> = ordered(&entries, &HashSet::new())
+            .into_iter()
+            .map(|(index, _)| entries[index].subagent_type.as_str())
+            .collect();
+        assert_eq!(names, ["early-waiter", "long-lived"]);
     }
 
     #[test]

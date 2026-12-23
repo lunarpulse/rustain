@@ -386,6 +386,7 @@ mod tests {
             reasoning_tokens: None,
             turns: 3,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 

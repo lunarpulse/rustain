@@ -18,7 +18,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{AttachServer, ConnRegistry, project_attach_frame};
-use crate::adapters::daemon::attach_audience::withheld_from_peer;
+use crate::adapters::daemon::attach_audience::{withheld_from_peer, writer_only};
+use crate::adapters::daemon::protocol::AttachMode;
 use crate::adapters::daemon::protocol::{ConnectionTier, DaemonFrame};
 use crate::domain::events::AppEvent;
 use crate::domain::models::ChannelLinkState;
@@ -40,17 +41,19 @@ impl ConnRegistry {
         if is_channel_link(frame) {
             self.channel_link = Some(frame.clone());
         }
+        let writer_only = writer_only(frame);
         let mut dead = Vec::new();
         for tier in [ConnectionTier::TrustedLocal, ConnectionTier::Peer] {
             // Story C-3 (AD-12): MCP connection status goes to TrustedLocal only; so does the
             // channel link state (Story C-12 AC4).
-            if tier == ConnectionTier::Peer && withheld_from_peer(frame) {
+            if tier == ConnectionTier::Peer && (withheld_from_peer(frame) || writer_only) {
                 continue;
             }
             let mut connections = self
                 .conns
                 .iter()
                 .filter(|conn| conn.tier == tier)
+                .filter(|conn| !(writer_only && conn.mode == AttachMode::ReadOnly))
                 .peekable();
             if connections.peek().is_none() {
                 continue;
