@@ -12,7 +12,9 @@
 
 use std::path::Path;
 
-use rustain::adapters::rap::{Answer, Frame, WIRE_VERSION, proof_from_verdict, verify_envelope};
+use rustain::adapters::rap::{
+    Answer, Frame, WIRE_VERSION, decision_pending_from_verdict, proof_from_verdict, verify_envelope,
+};
 use rustain::domain::models::conversation_delivery::{
     DeliveryReceipt, HeldReason, LastConfirmed, RefusalReason,
 };
@@ -116,6 +118,13 @@ fn the_candidate_exchange_verifies_decodes_re_encodes_unchanged_and_maps_to_the_
                         let receipt = proof_from_verdict(outcome, answer, LastConfirmed::Nothing);
                         assert_eq!(receipt, expected_content(&case, *nth), "{case} #{nth}");
                         *nth += 1;
+                        // Only the frame parked on an open consent card is typed pending, in
+                        // the real bytes: `{"op":"pending","v":1}` beside `refused:unavailable`.
+                        assert_eq!(
+                            decision_pending_from_verdict(outcome, answer),
+                            case == "late-settling-unavailable-then-receipt",
+                            "{case} #{nth}"
+                        );
                         if let Some(text) = answer {
                             let typed = Answer::decode(text).expect("a verdict answer");
                             assert_eq!(serde_json::to_string(&typed).unwrap(), text);
