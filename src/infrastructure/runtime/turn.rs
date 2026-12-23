@@ -781,7 +781,9 @@ pub async fn run_turn_recorded(
     let finish_cancel = turn_cancel.clone();
     let finish_ledger = Arc::clone(&ledger);
     let finish_session = session_id.clone();
-    let body = run_turn_body(
+    // Boxed: with the work record and the conversation seam this future is large enough
+    // that holding it inline overflows a debug worker stack on a real daemon turn.
+    let body = Box::pin(run_turn_body(
         provider,
         messages,
         options,
@@ -809,7 +811,7 @@ pub async fn run_turn_recorded(
         failover,
         hooks.clone(),
         work.clone(),
-    );
+    ));
     match &work {
         Some(work) => {
             let events: Arc<dyn crate::domain::ports::WorkEvents> = work.clone();
@@ -1030,6 +1032,12 @@ async fn run_turn_body(
         .try_with(Clone::clone)
         .ok()
         .filter(|mailbox| ask_execution.is_none() && mailbox.claim(&conversation_id));
+    // Peer conversation delivery (Story 26.3) is the same outermost turn's, a separate
+    // seam: the steering slot above, its consent and its text are untouched.
+    let conversation = super::tui_turn_lifecycle::CONVERSATION
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|_| ask_execution.is_none());
     // Story 24.3: the task's `begin` frame is durable before the first provider request.
     if let Some(work) = &work {
         work.begin(super::work_record::BeginInfo {
@@ -1065,6 +1073,9 @@ async fn run_turn_body(
         if !after_switch {
             iteration += 1;
         }
+        let _conversation_step = conversation
+            .as_ref()
+            .map(super::tui_turn_lifecycle::ConversationStep::begin);
         if iteration > MAX_TOOL_ITERATIONS {
             if let Some(execution) = &mut ask_execution {
                 if execution.stopped_before_work() || turn_cancel.is_cancelled() {
@@ -1113,6 +1124,39 @@ async fn run_turn_body(
         {
             steer_text = mailbox.take();
         }
+        // A conversation block joins this request alone, after the step result, and only
+        // when the destination adapter can prove acceptance of the exact request.
+        let mut injection: Option<super::tui_turn_lifecycle::TakenBlock> = None;
+        // Work the scheduler staged for a turn it started itself rides that turn's first
+        // request, on its trailing user message; everything else only after a step result.
+        let staged_wake = conversation.as_ref().is_some_and(|hook| hook.staged());
+        if let Some(hook) = conversation.as_ref()
+            && !turn_cancel.is_cancelled()
+            && messages.last().is_some_and(|m| {
+                m.role == MessageRole::User && (!m.tool_results.is_empty() || staged_wake)
+            })
+        {
+            let destination = match &plan {
+                Some(plan) => &plan.targets()[cursor].provider,
+                None => &provider,
+            };
+            injection = hook
+                .take(crate::adapters::provider::request_evidence::supports(
+                    destination,
+                ))
+                .map(|taken| super::tui_turn_lifecycle::TakenBlock::new(hook, taken));
+            // A peer's text is about to enter this turn's context: from here on every
+            // tool call the turn makes is self-originated, even when the turn began
+            // interactively, and it stays so for the rest of the turn. Set before any
+            // response of this request can dispatch a tool (never merely labelled).
+            if injection.is_some() {
+                context_tainted = true;
+            }
+        }
+        let extra_tokens = steer_text
+            .as_ref()
+            .map_or(0, |text| text.len().div_ceil(4) + 1)
+            + injection.as_ref().map_or(0, |taken| taken.tokens());
         // A continuation to the current destination (after a tool result was
         // appended) passes ITS fit check again before it is admitted.
         if !after_switch
@@ -1125,16 +1169,11 @@ async fn run_turn_body(
                 &options,
                 window,
                 options.max_tokens,
-                steer_text
-                    .as_ref()
-                    .map_or(0, |text| text.len().div_ceil(4) + 1),
+                extra_tokens,
             );
             messages = fitted;
             options.max_tokens = reserve;
-            let steering_tokens = steer_text
-                .as_ref()
-                .map_or(0, |text| text.len().div_ceil(4) + 1);
-            if estimated_request_tokens(&messages, &options) + steering_tokens + reserve as usize
+            if estimated_request_tokens(&messages, &options) + extra_tokens + reserve as usize
                 > window as usize
             {
                 send_failover_notice(
@@ -1220,7 +1259,7 @@ async fn run_turn_body(
         let mut call_messages = messages.clone();
         let call_options = options.clone();
         let provider_call = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
-            plan.is_some() || limited,
+            plan.is_some() || limited || injection.is_some(),
             async {
                 if let Some(execution) = &mut ask_execution {
                     execution.mark_admitted();
@@ -1250,6 +1289,20 @@ async fn run_turn_body(
                 {
                     mailbox.unsent();
                 }
+                // The conversation block rides this request alone; the sink watches the
+                // adapter's own evidence for it and reports the final witness when the
+                // call ends, however it ends. Nothing here proves admission.
+                let mut carried: Option<super::tui_turn_lifecycle::CarriedRequest> = None;
+                if let Some(taken) = injection.as_mut()
+                    && !turn_cancel.is_cancelled()
+                    && let Some(tail) = call_messages.last_mut().filter(|m| {
+                        m.role == MessageRole::User && (!m.tool_results.is_empty() || staged_wake)
+                    })
+                {
+                    carried = taken.onto_request(tail);
+                }
+                // Not applied (cancelled before dispatch): dropped here, reported unsent.
+                drop(injection.take());
                 admitted = true;
                 unsettled.armed = true;
                 if let Some(work) = &work {
@@ -1264,9 +1317,14 @@ async fn run_turn_body(
                     );
                 }
                 span.start();
-                let stream = dispatch
-                    .stream_completion(call_messages, call_options)
-                    .await?;
+                let opened = dispatch.stream_completion(call_messages, call_options);
+                let stream = match &carried {
+                    Some(carried) => {
+                        crate::adapters::provider::request_evidence::scope(carried.sink(), opened)
+                            .await?
+                    }
+                    None => opened.await?,
+                };
                 futures::pin_mut!(stream);
                 loop {
                     // A continuously ready stream need not yield to the outer

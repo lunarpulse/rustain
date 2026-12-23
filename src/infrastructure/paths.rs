@@ -24,6 +24,25 @@ pub(crate) fn mcp_oauth_root() -> Result<PathBuf> {
     Ok(data_dir_path()?.join("mcp-oauth"))
 }
 
+/// The reserved private namespace of the paired conversation (`<data dir>/conversation`):
+/// the sender's attempt store lives here, never in a workspace, and the sandbox denies it
+/// to tool children whole (Story 26.3, ADR-26-3-01 §2).
+pub(crate) fn conversation_root() -> Result<PathBuf> {
+    Ok(data_dir_path()?.join("conversation"))
+}
+
+/// The sender attempt-store directory, created owner-only on first use.
+pub fn conversation_attempts_dir() -> Result<PathBuf> {
+    let dir = conversation_root()?;
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
 pub fn data_dir() -> Result<PathBuf> {
     let dir = data_dir_path()?;
@@ -92,6 +111,15 @@ pub fn workspace_p2p_config_path(workspace: &std::path::Path) -> PathBuf {
 /// `reach ≠ trust`.
 pub fn workspace_p2p_reach_path(workspace: &std::path::Path) -> PathBuf {
     workspace.join(".rustain").join("p2p-reach.json")
+}
+
+/// Path to the workspace's private pairing state (Story 26.2): pending and
+/// committed grants and the revoke fences that supersede them.
+///
+/// A sibling of `p2p.json`, outside both `p2p.json` (strict `deny_unknown_fields`
+/// roster) and `a2a.json` (HTTP authority): it is bookkeeping, never a grant.
+pub fn workspace_p2p_pairing_path(workspace: &std::path::Path) -> PathBuf {
+    workspace.join(".rustain").join("p2p-pairing.json")
 }
 
 /// Path to the workspace relay-mode configuration (Story 18.4c, FR159).

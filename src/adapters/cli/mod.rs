@@ -13,6 +13,7 @@ mod export_otlp;
 pub mod init;
 pub mod init_channel;
 pub mod migrate;
+pub mod pair;
 pub mod peer;
 pub mod profile;
 pub mod relay;

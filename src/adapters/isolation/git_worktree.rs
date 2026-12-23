@@ -140,7 +140,7 @@ struct Run {
     base_oid: String,
     target_ref: Option<String>,
     live: usize,
-    _lock: std::fs::File,
+    _lock: OwnerLock,
 }
 
 #[derive(Default)]
@@ -1309,7 +1309,7 @@ fn create_run_dir(
     source: &str,
     base_oid: &str,
     created_at_ms: u64,
-) -> Result<(PathBuf, std::fs::File), IsolationError> {
+) -> Result<(PathBuf, OwnerLock), IsolationError> {
     use std::io::Write as _;
 
     let fail = |what: &str| IsolationError::FailClosed {
@@ -1319,11 +1319,13 @@ fn create_run_dir(
     let root = std::fs::canonicalize(root).map_err(|_| fail("resolve the worktree root"))?;
     let pending = root.join(format!("{PENDING_PREFIX}{id}"));
     std::fs::create_dir(&pending).map_err(|_| fail("create the run directory"))?;
-    let mut lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(pending.join(LOCK_FILE))
-        .map_err(|_| fail("create the owner lock"))?;
+    let mut lock = OwnerLock::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(pending.join(LOCK_FILE))
+            .map_err(|_| fail("create the owner lock"))?,
+    );
     if !try_lock_exclusive(&lock).map_err(|_| fail("lock the run"))? {
         return Err(fail("lock a fresh run directory"));
     }
@@ -1391,6 +1393,40 @@ fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
     ))
 }
 
+/// The owner lock of a run: the descriptor holding the `flock`. A `flock`
+/// belongs to the open file description, which a forked child shares until it
+/// execs; closing our descriptor alone would leave the lock held by such a
+/// copy. Dropping therefore unlocks explicitly, releasing it for every copy.
+struct OwnerLock {
+    file: std::fs::File,
+}
+
+impl OwnerLock {
+    fn new(file: std::fs::File) -> Self {
+        Self { file }
+    }
+}
+
+impl std::ops::Deref for OwnerLock {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for OwnerLock {
+    fn deref_mut(&mut self) -> &mut std::fs::File {
+        &mut self.file
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// True when `dir`'s intent names exactly this run (the directory name's
 /// suffix) and this directory's own `(dev, ino)`: a copied marker in another
 /// directory never matches.
@@ -1429,10 +1465,13 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
             continue;
         };
         // An entry without a lock file is never inferred to be ours, empty or
-        // not: it may be another allocator's work in progress.
+        // not: it may be another allocator's work in progress. Our own probe
+        // lock is released explicitly too: a child spawned meanwhile would
+        // otherwise hold it and make the next pass read a live owner.
         let Ok(lock) = std::fs::OpenOptions::new()
             .read(true)
             .open(path.join(LOCK_FILE))
+            .map(OwnerLock::new)
         else {
             report.ambiguous.push(path);
             continue;
@@ -1441,9 +1480,10 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         // entry whose intent names exactly this run and directory is ever a
         // "live run" or removable; anything else is ambiguous on every pass.
         let identified = intent_identifies(&path, &suffix);
-        // A lock held only by a process being spawned elsewhere in this process
-        // (the fork-to-exec window shares the descriptor) clears in microseconds;
-        // a live run holds it for good, so a short bounded retry never frees one.
+        // A dead owner never unlocked explicitly, so a child it was spawning may
+        // still hold the descriptor until it execs, which clears in
+        // microseconds; a live run holds it for good, so a short bounded retry
+        // never frees one.
         let mut locked = try_lock_exclusive(&lock);
         for _ in 0..5 {
             if !matches!(locked, Ok(false)) || !identified {
@@ -2387,6 +2427,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A forked child shares the owner lock's open file description until it
+    /// execs. A dead owner's run must still be reaped while such a copy lives.
+    #[test]
+    fn a_dead_owner_is_reaped_while_a_copy_of_its_lock_descriptor_lives() {
+        let source = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let (dir, lock) = create_run_dir(
+            root.path(),
+            "copy0001",
+            &source.path().to_string_lossy(),
+            "0",
+            1,
+        )
+        .unwrap();
+        let inherited = lock.try_clone().unwrap();
+        drop(lock);
+        let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
+        assert_eq!(report.removed, vec![dir.clone()], "{report:?}");
+        assert_eq!(report.preserved_live, 0);
+        assert!(!dir.exists());
+        drop(inherited);
+    }
+
+    /// A live owner (its lock not dropped) is preserved even with a copy.
+    #[test]
+    fn a_live_owner_is_preserved_even_when_its_descriptor_is_copied() {
+        let source = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let (dir, lock) = create_run_dir(
+            root.path(),
+            "copy0002",
+            &source.path().to_string_lossy(),
+            "0",
+            1,
+        )
+        .unwrap();
+        let _inherited = lock.try_clone().unwrap();
+        let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
+        assert_eq!(report.preserved_live, 1, "{report:?}");
+        assert!(report.removed.is_empty() && dir.exists());
+        drop(lock);
     }
 
     /// AC4 (live class): a run whose owner is alive is never touched, at any

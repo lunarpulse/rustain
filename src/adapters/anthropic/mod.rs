@@ -368,6 +368,10 @@ impl fmt::Debug for AnthropicAdapter {
 
 #[async_trait]
 impl StreamingProvider for AnthropicAdapter {
+    fn supports_request_evidence(&self) -> bool {
+        true
+    }
+
     async fn stream_completion(
         &self,
         messages: Vec<Message>,
@@ -391,7 +395,7 @@ impl StreamingProvider for AnthropicAdapter {
         // request, and the stored history, exactly as before).
         let traits =
             (!options.reasoning.is_default()).then(|| self.thinking_traits_for(&options.model));
-        let (response, skipped, loop_start, prefix, scope) = loop {
+        let (response, skipped, loop_start, prefix, scope, exchange) = loop {
             let auth = &resolved.auth;
             let profile = self.profile(auth, &plan)?;
             let scope = if traits.is_some() {
@@ -430,15 +434,19 @@ impl StreamingProvider for AnthropicAdapter {
             if plan.profile {
                 claude_code::attest(&mut bytes);
             }
-            let response = request
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|e| crate::adapters::provider::classify_send_error(&e))?;
+            let exchange = crate::adapters::provider::request_evidence::bind_current(&bytes);
+            let sent = request.body(bytes).send().await;
+            if let Some(exchange) = &exchange {
+                exchange.sent(sent.as_ref().map_or_else(
+                    crate::adapters::provider::request_evidence::send_may_have_reached,
+                    |_| true,
+                ));
+            }
+            let response = sent.map_err(|e| crate::adapters::provider::classify_send_error(&e))?;
             let status = response.status();
             tracing::debug!(status = %status, "Response received from {}", crate::domain::models::RedactedUrl::new(self.base_url.clone()).origin_display());
             if status.is_success() {
-                break (response, skipped, loop_start, prefix, scope);
+                break (response, skipped, loop_start, prefix, scope, exchange);
             }
             if status.as_u16() == 401 && self.recover_auth(&mut resolved, &mut auth_retried).await?
             {
@@ -460,7 +468,7 @@ impl StreamingProvider for AnthropicAdapter {
                 && claude_code::may_negotiate(
                     status.as_u16(),
                     negotiated,
-                    crate::adapters::provider::ambiguous_resend_forbidden(),
+                    crate::adapters::provider::ambiguous_resend_forbidden() || exchange.is_some(),
                 )
                 && claude_code::adopt_required(&body, &profile.version)
             {
@@ -494,7 +502,7 @@ impl StreamingProvider for AnthropicAdapter {
 
         // Stream the response bytes through SseLineBuffer -> StreamTransformer
         let byte_stream = response.bytes_stream();
-        let mut transformer = StreamTransformer::with_profile(plan.profile);
+        let mut transformer = StreamTransformer::with_profile(plan.profile).with_evidence(exchange);
         if let Some(prefix) = prefix {
             transformer = transformer.capturing(stream::ReplayOwner {
                 model: options.model.clone(),

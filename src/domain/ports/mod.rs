@@ -28,6 +28,7 @@ mod consent_projection;
 mod context;
 #[allow(unused_imports)]
 mod context_assembler;
+pub mod conversation_delivery;
 #[allow(unused_imports)]
 mod event_emitter;
 #[allow(unused_imports)]

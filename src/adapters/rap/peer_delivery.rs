@@ -305,6 +305,14 @@ impl VerifiedPeerFrameHandler {
         if envelope.header.kind == MessageKind::TopicGossip {
             return self.handle_topic_frame(envelope, peer_id).await;
         }
+        // Story 26.3 — a conversation frame belongs to the conversation front
+        // door and nothing else. Reaching *this* handler means no front door is
+        // bound (the cold default) or a caller routed it wrongly: it is refused
+        // before a node is materialized, a sender name is bound or the bus is
+        // touched, so a legacy or default host cannot be made to take it.
+        if envelope.header.kind == MessageKind::Conversation {
+            return Err(PeerDeliveryError::ConversationNotBound);
+        }
         let mut local = translate_verified_peer_envelope(envelope)?;
         self.bind_verified_sender(&local.header.sender, &peer_id)
             .await?;
@@ -1100,6 +1108,9 @@ pub enum PeerDeliveryError {
     InvalidKind,
     #[error("peer frame body must be a string")]
     InvalidBody,
+    /// A conversation frame reached the message-bus front door (Story 26.3).
+    #[error("this host has no paired conversation bound")]
+    ConversationNotBound,
     #[error("peer frame body exceeds {MAX_PEER_MESSAGE_BYTES} bytes")]
     BodyTooLarge,
     #[error("peer frame identifier exceeds {MAX_PEER_ID_BYTES} bytes")]

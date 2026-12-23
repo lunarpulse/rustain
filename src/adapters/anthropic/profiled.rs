@@ -53,12 +53,15 @@ fn legacy_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
     }
 }
 
-fn chunks(response: reqwest::Response) -> BoxStream<'static, StreamChunk> {
+fn chunks(
+    response: reqwest::Response,
+    exchange: Option<crate::adapters::provider::request_evidence::Exchange>,
+) -> BoxStream<'static, StreamChunk> {
     let stream = futures::stream::unfold(
         (
             response.bytes_stream(),
             SseLineBuffer::new(),
-            StreamTransformer::with_profile(false),
+            StreamTransformer::with_profile(false).with_evidence(exchange),
             std::collections::VecDeque::new(),
         ),
         |(mut bytes, mut sse, mut transformer, mut pending)| async move {
@@ -112,6 +115,11 @@ impl MessagesAttempt {
         .await
         .map_err(|failure| Rejected::transport(failure.error, failure.possibly_billed))
     }
+    /// The sink of the current provider call, bound to this attempt's request bytes.
+    fn evidence(&self) -> Option<crate::adapters::provider::request_evidence::Exchange> {
+        let bytes = self.request.body().and_then(reqwest::Body::as_bytes)?;
+        crate::adapters::provider::request_evidence::bind_current(bytes)
+    }
     fn error(&self, status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
         self.profile
             .error(status, headers, body, self.request.headers(), &self.model)
@@ -124,7 +132,7 @@ impl stream_retry::Attempt for MessagesAttempt {
     /// omp's provider-loop verdict travels with a failed open.
     async fn open(&mut self) -> Result<BoxStream<'static, StreamChunk>, Rejected> {
         match self.exchange().await? {
-            Outcome::Success(response) => Ok(chunks(response)),
+            Outcome::Success(response) => Ok(chunks(response, self.evidence())),
             Outcome::Failure {
                 status,
                 headers,
@@ -239,7 +247,7 @@ impl AnthropicAdapter {
             };
             let rejected = match opened {
                 Ok(Outcome::Success(response)) => {
-                    let first = chunks(response);
+                    let first = chunks(response, attempt.evidence());
                     return Ok(match (resilience, deadline) {
                         (Some(policy), Some(deadline)) => {
                             stream_retry::resume(first, Box::new(attempt), policy, deadline)

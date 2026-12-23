@@ -34,9 +34,18 @@
 //! appends a trailing slash, and a peer's `RelaySet` membership test is an exact
 //! string match. A hand-built `https://host` misses it.
 //!
+//! # Who may use the relay is an explicit choice (Story 26.1, FR197)
+//!
+//! There is no default. `--admission-workspace <absolute directory>` carries
+//! only endpoints pinned in that directory's `.rustain/p2p.json` (read again at
+//! each new connection, see [`crate::adapters::relay_admission`]); `--open`
+//! carries anyone who knows the URL, and says so. An invocation with neither
+//! refuses before binding, so an upgrade never opens or closes a relay silently.
+//! ⛔ No environment variable, config file, profile or default selects `--open`.
+//!
 //! # ⛔ Not in this cut
 //!
-//! No allowlist over who may use the relay (`DF-18-4c-b-RELAY-ACCESS`); no ACME
+//! No ACME
 //! certificate issuance (`DF-18-4c-b-ACME`); no `relay install` verb
 //! (`DF-18-4c-b-RELAY-INSTALL`); no rustain-side health/reload supervision of
 //! the embedded server (`DF-18-4c-b-SUPERVISION`) — the shipped unit hands that
@@ -96,6 +105,21 @@ pub struct ServeArgs {
     pub dev: bool,
     /// `--print-service-unit`: render the unit to stdout and exit.
     pub print_service_unit: bool,
+    /// `--admission-workspace`: the operator-managed directory whose
+    /// `.rustain/p2p.json` says which endpoints this relay carries.
+    pub admission_workspace: Option<PathBuf>,
+    /// `--open`: carry any endpoint that knows this relay's URL.
+    pub open: bool,
+}
+
+/// Who this relay carries traffic for. Chosen by the operator, never inferred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// `--open`: upstream's `AllowAll`, disclosed as such.
+    Open,
+    /// `--admission-workspace`: only endpoints pinned in this directory's
+    /// `.rustain/p2p.json`, judged again at every new connection.
+    Workspace(PathBuf),
 }
 
 /// A `relay serve` invocation rustain refuses before binding anything.
@@ -149,6 +173,18 @@ pub enum ServeRefusal {
     BadHostname {
         /// What `--hostname` named.
         hostname: String,
+    },
+    /// Neither `--admission-workspace` nor `--open`: an older invocation that
+    /// would have carried anyone. Refused so an upgrade never opens or closes a
+    /// relay without the operator choosing.
+    AdmissionChoiceMissing,
+    /// Both `--admission-workspace` and `--open`: contradictory.
+    OpenWithAdmissionWorkspace,
+    /// `--admission-workspace` is not an absolute path: the root is never
+    /// inferred from the working directory.
+    AdmissionWorkspaceNotAbsolute {
+        /// What the operator typed.
+        value: String,
     },
     /// A value substituted into the unit carries whitespace, a control
     /// character or a `%`: systemd would split it across arguments or expand it
@@ -211,6 +247,19 @@ impl ServeRefusal {
                  write the bare host name, with no path, query, fragment or user \
                  info in it."
             ),
+            Self::AdmissionChoiceMissing => "relay serve needs an explicit choice and was given \
+                 neither: pass --admission-workspace <absolute directory> to carry only the \
+                 endpoints pinned there, or --open to carry any endpoint that knows this relay's \
+                 URL. Nothing was started."
+                .to_owned(),
+            Self::OpenWithAdmissionWorkspace => "--open and --admission-workspace contradict each \
+                 other: --open carries anyone, --admission-workspace carries only pinned \
+                 endpoints. Pass one."
+                .to_owned(),
+            Self::AdmissionWorkspaceNotAbsolute { value } => format!(
+                "--admission-workspace {value} is not an absolute path; name the directory in \
+                 full, the relay never guesses it from the working directory."
+            ),
             Self::UnsafeUnitValue { field, value } => format!(
                 "the {field} value {value} carries whitespace, a control character \
                  or a %; systemd would split or rewrite it inside the unit. Use a \
@@ -255,6 +304,8 @@ pub struct ServePlan {
     pub tls: Option<TlsPlan>,
     /// The name the operator chose to share, if any.
     pub hostname: Option<String>,
+    /// Who this relay carries traffic for; always an explicit choice.
+    pub admission: Admission,
 }
 
 impl ServePlan {
@@ -350,10 +401,28 @@ impl ServePlan {
             _ => None,
         };
 
+        // ⚑ The admission choice has no default. Neither option is a refusal
+        // (an upgraded legacy invocation must not open the relay), both is a
+        // refusal (the two contradict), and only the literal `--open` flag opens.
+        let admission = match (args.admission_workspace.as_ref(), args.open) {
+            (None, false) => return Err(ServeRefusal::AdmissionChoiceMissing),
+            (Some(_), true) => return Err(ServeRefusal::OpenWithAdmissionWorkspace),
+            (None, true) => Admission::Open,
+            (Some(root), false) => {
+                if !root.is_absolute() {
+                    return Err(ServeRefusal::AdmissionWorkspaceNotAbsolute {
+                        value: root.display().to_string(),
+                    });
+                }
+                Admission::Workspace(root.clone())
+            }
+        };
+
         Ok(Self {
             http_addr,
             tls,
             hostname: args.hostname.clone(),
+            admission,
         })
     }
 
@@ -414,7 +483,12 @@ impl NoUrl {
     }
 }
 
-/// The block printed once the relay is up: what is bound, and what to share.
+/// What `--open` discloses, in the ready block and in the rendered unit: the
+/// same words in both, so the operator reads the same claim wherever it is shown.
+pub const OPEN_WARNING: &str = "anyone who knows its URL can use this relay's bandwidth";
+
+/// The block printed once the relay is up: what is bound, who is admitted, and
+/// what to share.
 #[must_use]
 pub fn ready_lines(plan: &ServePlan) -> Vec<String> {
     let socket = |label: &str, addr: SocketAddr, note: &str| {
@@ -428,6 +502,16 @@ pub fn ready_lines(plan: &ServePlan) -> Vec<String> {
             lines.push(socket("quic", tls.quic_addr, "address discovery"));
         }
         None => lines.push(socket("http", plan.http_addr, "relay traffic")),
+    }
+    match &plan.admission {
+        Admission::Open => {
+            lines.push("  warning: this relay is open.".to_owned());
+            lines.push(format!("  {OPEN_WARNING}."));
+        }
+        Admission::Workspace(root) => {
+            lines.push(format!("  {:<6} pinned endpoints only", "admit"));
+            lines.push(format!("  {:<6} {}", "root", root.display()));
+        }
     }
     match plan.shareable_url() {
         Ok(url) => lines.push(format!("  {:<6} {url}", "url")),
@@ -447,24 +531,40 @@ pub fn ready_lines(plan: &ServePlan) -> Vec<String> {
 ///    before dial, so handing out the URL is necessary and not sufficient.
 ///    Without this line an operator stands up a relay and watches nothing
 ///    connect.
-/// 2. **Reach.** `RelayConfig::access` defaults to `AllowAll`, and this cut
-///    ships that default, so bandwidth is available to whoever has the URL.
-///    Silence here would let an operator assume the relay is restricted to their
-///    own peers, which it is not.
+/// 2. **Reach.** Under `--open` the relay keeps upstream's `AllowAll`, so
+///    bandwidth is available to whoever has the URL; under
+///    `--admission-workspace` it carries only pinned endpoints, and the lines
+///    name the two commands that change the set. Silence here would let an
+///    operator assume the opposite of what they chose.
 /// 3. **Durability.** The relay is a forward-only conduit with no store and no
 ///    queue, so a restart ends the connections through it and there is nothing
 ///    to recall or replay.
 #[must_use]
-pub fn disclosure_lines() -> Vec<String> {
-    vec![
+pub fn disclosure_lines(admission: &Admission) -> Vec<String> {
+    let mut lines = vec![
         "peers reach this relay only after adding its URL to".to_owned(),
         "their own .rustain/relay.json; one they have not".to_owned(),
         "configured is dropped before dial.".to_owned(),
-        "this relay carries traffic for anyone holding its URL.".to_owned(),
+    ];
+    match admission {
+        Admission::Open => {
+            lines.push("this relay carries traffic for anyone holding its URL.".to_owned());
+        }
+        Admission::Workspace(_) => {
+            lines.extend([
+                "this relay carries traffic only for endpoints pinned in".to_owned(),
+                "its admission workspace, checked at each new connection:".to_owned(),
+                "rustain peer add <alias> <ticket> admits one, rustain peer".to_owned(),
+                "revoke <alias> removes one (run both in that directory).".to_owned(),
+            ]);
+        }
+    }
+    lines.extend([
         "traffic passes through this host while it runs; a".to_owned(),
         "restart ends every connection through it, and nothing".to_owned(),
         "relayed is kept, queued or recoverable.".to_owned(),
-    ]
+    ]);
+    lines
 }
 
 /// Render the systemd unit for this plan.
@@ -489,18 +589,46 @@ pub fn render_service_unit(exe: &str, plan: &ServePlan) -> Result<String, ServeR
             hostname: hostname.to_owned(),
         });
     }
+    // The admission choice is rendered literally: the unit requires and keeps
+    // the operator's explicit root (or the literal `--open`), and never falls
+    // back to the service's working directory.
+    let (admission_flags, admission_note) = match &plan.admission {
+        Admission::Open => (
+            "--open".to_owned(),
+            format!("# WARNING: open relay: {OPEN_WARNING}."),
+        ),
+        Admission::Workspace(root) => (
+            // ⛔ Only a root systemd carries byte for byte: `${VAR}` expansion,
+            // backslash escapes, quotes and `;` would otherwise let the unit name
+            // a different trust root than the one the operator typed, and a
+            // non-UTF-8 path cannot be written at all.
+            format!(
+                "--admission-workspace {}",
+                match root.to_str().filter(|text| systemd_literal_path(text)) {
+                    Some(text) => text,
+                    None => {
+                        return Err(ServeRefusal::UnsafeUnitValue {
+                            field: "--admission-workspace",
+                            value: root.display().to_string(),
+                        });
+                    }
+                }
+            ),
+            "# Admission: only endpoints pinned in the admission workspace named below are \
+             carried; it is read again at each new connection."
+                .to_owned(),
+        ),
+    };
     // systemd tokenizes `ExecStart=` on whitespace and expands `%` specifiers,
     // so a value carrying either is not the value this unit meant to name.
-    for (field, value) in [
-        ("the executable", exe),
-        ("--cert", &tls.cert.display().to_string()),
-        ("--key", &tls.key.display().to_string()),
-    ] {
-        if !systemd_safe(value) {
-            return Err(ServeRefusal::UnsafeUnitValue {
-                field,
-                value: value.to_owned(),
-            });
+    let checked = vec![
+        ("the executable", exe.to_owned()),
+        ("--cert", tls.cert.display().to_string()),
+        ("--key", tls.key.display().to_string()),
+    ];
+    for (field, value) in checked {
+        if !systemd_safe(&value) {
+            return Err(ServeRefusal::UnsafeUnitValue { field, value });
         }
     }
     Ok(render_template(
@@ -513,8 +641,22 @@ pub fn render_service_unit(exe: &str, plan: &ServePlan) -> Result<String, ServeR
             ("hostname", hostname),
             ("cert", &tls.cert.display().to_string()),
             ("key", &tls.key.display().to_string()),
+            ("admission_flags", &admission_flags),
+            ("admission_note", &admission_note),
         ],
     ))
+}
+
+/// Whether a path can be written into `ExecStart=` and read back by systemd
+/// unchanged: an absolute path of ASCII letters, digits and `/ . _ - + : @ ,`
+/// only. Everything else systemd treats specially (whitespace, `$`, `\`, quotes,
+/// `;`, `%`, `|`, `{}`, controls, non-ASCII) is refused rather than escaped, so
+/// there is nothing to get wrong.
+fn systemd_literal_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:@,".contains(&b))
 }
 
 /// Whether a value survives systemd's tokenization and specifier expansion
@@ -587,6 +729,8 @@ pub async fn run_serve(args: &ServeArgs) -> anyhow::Result<i32> {
 
     #[cfg(feature = "relay-server")]
     {
+        // ⚑ `spawn_relay` validates the admission root before it binds anything,
+        // so an unsafe or missing root never reaches the ready block.
         let server = crate::adapters::relay_server::spawn_relay(&plan).await?;
         // ⚠ Every address is read BEFORE the serve loop: `Server::shutdown`
         // consumes `self`, so `http_addr()` is uncallable afterwards.
@@ -594,7 +738,7 @@ pub async fn run_serve(args: &ServeArgs) -> anyhow::Result<i32> {
         for line in ready_lines(&observed) {
             println!("{line}");
         }
-        for line in disclosure_lines() {
+        for line in disclosure_lines(&observed.admission) {
             println!("{line}");
         }
         let exit = crate::adapters::relay_server::serve(server, async {
@@ -635,13 +779,260 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    const ROOT: &str = "/srv/rustain/relay-admission";
+
     fn tls_args() -> ServeArgs {
         ServeArgs {
             cert: Some(PathBuf::from("/etc/rustain/relay.crt")),
             key: Some(PathBuf::from("/etc/rustain/relay.key")),
             hostname: Some("relay.example".to_owned()),
+            admission_workspace: Some(PathBuf::from(ROOT)),
             ..ServeArgs::default()
         }
+    }
+
+    /// `--dev` with the explicit open choice every plan now needs.
+    fn open_dev() -> ServeArgs {
+        ServeArgs {
+            dev: true,
+            open: true,
+            ..ServeArgs::default()
+        }
+    }
+
+    /// An invocation as an operator wrote it before 26.1: neither choice.
+    fn legacy_args() -> Vec<ServeArgs> {
+        let mut tls = tls_args();
+        tls.admission_workspace = None;
+        vec![
+            tls,
+            ServeArgs {
+                dev: true,
+                ..ServeArgs::default()
+            },
+            ServeArgs::default(),
+        ]
+    }
+
+    #[test]
+    fn a_legacy_invocation_with_neither_choice_is_refused_and_names_both_options() {
+        for args in legacy_args() {
+            let refusal = ServePlan::resolve(&args).expect_err("neither option must refuse");
+            assert_eq!(refusal, ServeRefusal::AdmissionChoiceMissing);
+            let statement = refusal.statement();
+            assert!(statement.contains("--admission-workspace"), "{statement}");
+            assert!(statement.contains("--open"), "{statement}");
+        }
+    }
+
+    #[test]
+    fn both_choices_together_are_refused_and_only_the_literal_open_flag_opens() {
+        let mut both = tls_args();
+        both.open = true;
+        assert_eq!(
+            ServePlan::resolve(&both).expect_err("contradiction"),
+            ServeRefusal::OpenWithAdmissionWorkspace
+        );
+        let mut open = tls_args();
+        open.admission_workspace = None;
+        open.open = true;
+        assert_eq!(
+            ServePlan::resolve(&open).expect("open").admission,
+            Admission::Open
+        );
+        assert_eq!(
+            ServePlan::resolve(&tls_args())
+                .expect("workspace")
+                .admission,
+            Admission::Workspace(PathBuf::from(ROOT))
+        );
+        let mut relative = tls_args();
+        relative.admission_workspace = Some(PathBuf::from("relay-admission"));
+        assert!(matches!(
+            ServePlan::resolve(&relative).expect_err("relative"),
+            ServeRefusal::AdmissionWorkspaceNotAbsolute { .. }
+        ));
+    }
+
+    #[test]
+    fn the_rendered_unit_requires_and_keeps_the_explicit_choice() {
+        let plan = ServePlan::resolve(&tls_args()).expect("plan");
+        let unit = render_service_unit("/usr/local/bin/rustain", &plan).expect("unit");
+        let exec = unit
+            .lines()
+            .find(|line| line.starts_with("ExecStart="))
+            .expect("an ExecStart line");
+        assert!(
+            exec.ends_with(&format!("--admission-workspace {ROOT}")),
+            "{exec}"
+        );
+        assert!(!exec.contains("--open"), "{exec}");
+        assert!(!unit.contains(OPEN_WARNING), "{unit}");
+
+        let mut open = tls_args();
+        open.admission_workspace = None;
+        open.open = true;
+        let plan = ServePlan::resolve(&open).expect("plan");
+        let unit = render_service_unit("/usr/local/bin/rustain", &plan).expect("unit");
+        let exec = unit
+            .lines()
+            .find(|line| line.starts_with("ExecStart="))
+            .expect("an ExecStart line");
+        assert!(exec.ends_with(" --open"), "{exec}");
+        assert!(!exec.contains("--admission-workspace"), "{exec}");
+        assert!(
+            unit.lines()
+                .any(|line| line.starts_with("# WARNING") && line.contains(OPEN_WARNING)),
+            "an open unit warns in the unit itself: {unit}"
+        );
+
+        // A root systemd would split or expand is refused, not rendered.
+        let mut unsafe_root = tls_args();
+        unsafe_root.admission_workspace = Some(PathBuf::from("/srv/relay admission"));
+        let plan = ServePlan::resolve(&unsafe_root).expect("plan");
+        assert!(matches!(
+            render_service_unit("rustain", &plan),
+            Err(ServeRefusal::UnsafeUnitValue {
+                field: "--admission-workspace",
+                ..
+            })
+        ));
+    }
+
+    /// A small decoder for one `ExecStart=` line the way systemd reads it:
+    /// whitespace separates words, quotes group, a backslash escapes the next
+    /// character, `$NAME` / `${NAME}` expand from `env` (unset = empty), and `;`
+    /// starts another command. Enough to see a root change meaning.
+    fn systemd_words(line: &str, env: &[(&str, &str)]) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut current = String::new();
+        let mut started = false;
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, quote) {
+                ('\\', _) => {
+                    started = true;
+                    match chars.next() {
+                        Some('n') => current.push('\n'),
+                        Some('t') => current.push('\t'),
+                        Some(other) => current.push(other),
+                        None => {}
+                    }
+                }
+                ('\'' | '"', None) => {
+                    quote = Some(c);
+                    started = true;
+                }
+                (q, Some(open)) if q == open => quote = None,
+                ('$', open) if open != Some('\'') => {
+                    started = true;
+                    let braced = chars.peek() == Some(&'{');
+                    if braced {
+                        chars.next();
+                    }
+                    let mut name = String::new();
+                    while let Some(&n) = chars.peek() {
+                        if n.is_ascii_alphanumeric() || n == '_' {
+                            name.push(n);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if braced {
+                        chars.next();
+                    }
+                    if let Some((_, value)) = env.iter().find(|(key, _)| *key == name) {
+                        current.push_str(value);
+                    }
+                }
+                (';', None) => {
+                    if started {
+                        words.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                    words.push(";".to_owned());
+                }
+                (w, None) if w.is_whitespace() => {
+                    if started {
+                        words.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                (other, _) => {
+                    started = true;
+                    current.push(other);
+                }
+            }
+        }
+        if started {
+            words.push(current);
+        }
+        words
+    }
+
+    /// SEC-02: the trust root in the unit is the one the operator typed, byte
+    /// for byte, or the unit is refused. Mutant M8 lets `$` through.
+    #[test]
+    #[cfg(unix)]
+    fn a_unit_carries_the_trust_root_literally_or_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let render_for = |root: &std::ffi::OsStr| {
+            let mut args = tls_args();
+            args.admission_workspace = Some(PathBuf::from(root));
+            let plan = ServePlan::resolve(&args).expect("plan");
+            render_service_unit("/usr/bin/rustain", &plan)
+        };
+        let env = [("EVIL", "/tmp/untrusted"), ("HOME", "/root")];
+        let decoded_root = |unit: &str| {
+            let exec = unit
+                .lines()
+                .find(|line| line.starts_with("ExecStart="))
+                .expect("ExecStart");
+            let words = systemd_words(exec.trim_start_matches("ExecStart="), &env);
+            let at = words
+                .iter()
+                .position(|word| word == "--admission-workspace")
+                .expect("the flag");
+            words[at + 1].clone()
+        };
+        // Positive controls: ordinary roots survive and decode to themselves.
+        for good in [
+            "/srv/rustain/relay-admission",
+            "/var/lib/relay_1.2/a+b:c@d,e",
+        ] {
+            let unit = render_for(std::ffi::OsStr::new(good)).expect("a literal root renders");
+            assert_eq!(decoded_root(&unit), good);
+        }
+        // Everything systemd would reinterpret, and a path it cannot carry.
+        for bad in [
+            "/srv/${EVIL}",
+            "/srv/$EVIL",
+            "/srv/$HOME/x",
+            "/srv/back\\slash",
+            "/srv/it's",
+            "/srv/say\"hi\"",
+            "/srv/a;b",
+            "/srv/a b",
+            "/srv/100%",
+            "/srv/{x}",
+            "/srv/a|b",
+            "/srv/caf\u{e9}",
+            "/srv/tab\there",
+        ] {
+            assert!(
+                render_for(std::ffi::OsStr::new(bad)).is_err(),
+                "{bad:?} must be refused, not rendered"
+            );
+        }
+        let non_utf8 = std::ffi::OsStr::from_bytes(b"/srv/\xff\xfe");
+        assert!(render_for(non_utf8).is_err(), "a non-UTF-8 root is refused");
+        // The decoder itself sees the danger the allowlist exists for.
+        assert_eq!(
+            systemd_words("--admission-workspace /srv/${EVIL}", &env),
+            ["--admission-workspace", "/srv//tmp/untrusted"]
+        );
     }
 
     #[test]
@@ -684,11 +1075,7 @@ mod tests {
 
     #[test]
     fn dev_binds_loopback_and_carries_no_tls() {
-        let args = ServeArgs {
-            dev: true,
-            ..ServeArgs::default()
-        };
-        let plan = ServePlan::resolve(&args).expect("plan");
+        let plan = ServePlan::resolve(&open_dev()).expect("plan");
         assert_eq!(plan.http_addr.to_string(), DEV_HTTP_ADDR);
         assert!(plan.tls.is_none());
         assert!(plan.http_addr.ip().is_loopback(), "⛔ not [::]:3340");
@@ -864,9 +1251,8 @@ mod tests {
     fn every_arm_that_cannot_print_a_url_says_why() {
         // No TLS.
         let dev = ServePlan::resolve(&ServeArgs {
-            dev: true,
             hostname: Some("relay.example".to_owned()),
-            ..ServeArgs::default()
+            ..open_dev()
         })
         .expect("plan");
         assert_eq!(dev.shareable_url(), Err(NoUrl::NoTls));
@@ -1027,11 +1413,7 @@ mod tests {
 
     #[test]
     fn a_unit_cannot_be_rendered_for_a_plan_with_no_tls() {
-        let dev = ServePlan::resolve(&ServeArgs {
-            dev: true,
-            ..ServeArgs::default()
-        })
-        .expect("plan");
+        let dev = ServePlan::resolve(&open_dev()).expect("plan");
         assert_eq!(
             render_service_unit("rustain", &dev).expect_err("no plaintext unit"),
             ServeRefusal::UnitNeedsTls
@@ -1067,9 +1449,8 @@ mod tests {
         let arms: Vec<(ServeArgs, NoUrl)> = vec![
             (
                 ServeArgs {
-                    dev: true,
                     hostname: Some("relay.example".to_owned()),
-                    ..ServeArgs::default()
+                    ..open_dev()
                 },
                 NoUrl::NoTls,
             ),
@@ -1125,6 +1506,7 @@ mod tests {
             cert: Some(PathBuf::from("/etc/rustain/relay.crt")),
             key: Some(PathBuf::from("/etc/rustain/relay.key")),
             print_service_unit: true,
+            admission_workspace: Some(PathBuf::from(ROOT)),
             ..ServeArgs::default()
         };
         let code = run_serve(&args)
@@ -1139,8 +1521,8 @@ mod tests {
         let lines = ready_lines(&plan);
         assert_eq!(
             lines.len(),
-            7,
-            "positive control: the measured ready block is 7 rows — {lines:#?}"
+            9,
+            "positive control: the measured ready block is 9 rows — {lines:#?}"
         );
         let block = lines.join("\n");
         for expected in [
@@ -1150,6 +1532,8 @@ mod tests {
             "https://relay.example/",
             "Ctrl-C",
             "--print-service-unit",
+            "pinned endpoints only",
+            ROOT,
         ] {
             assert!(block.contains(expected), "{expected} missing from {block}");
         }
@@ -1157,13 +1541,9 @@ mod tests {
 
     #[test]
     fn a_dev_run_shows_one_socket_and_no_url() {
-        let plan = ServePlan::resolve(&ServeArgs {
-            dev: true,
-            ..ServeArgs::default()
-        })
-        .expect("plan");
+        let plan = ServePlan::resolve(&open_dev()).expect("plan");
         let lines = ready_lines(&plan);
-        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(lines.len(), 7, "{lines:#?}");
         let block = lines.join("\n");
         assert!(block.contains("127.0.0.1:3340"), "{block}");
         assert!(!block.contains("https://"), "{block}");
@@ -1172,30 +1552,35 @@ mod tests {
 
     #[test]
     fn both_printed_blocks_fit_the_narrowest_supported_terminal() {
-        // The 60x16 floor. Both blocks together are 12 rows, so they fit one
-        // screen with room to spare; each row has to fit the width.
-        let plan = ServePlan::resolve(&tls_args()).expect("plan");
-        let rows: Vec<String> = ready_lines(&plan)
-            .into_iter()
-            .chain(disclosure_lines())
-            .collect();
-        assert_eq!(rows.len(), 14, "{rows:#?}");
-        for row in &rows {
-            assert!(
-                row.chars().count() <= 60,
-                "{} columns: {row}",
-                row.chars().count()
-            );
+        // The 60-column floor, for both admission choices; each row has to fit
+        // the width.
+        let mut open = tls_args();
+        open.admission_workspace = None;
+        open.open = true;
+        for (args, expected_rows) in [(tls_args(), 19), (open, 16)] {
+            let plan = ServePlan::resolve(&args).expect("plan");
+            let rows: Vec<String> = ready_lines(&plan)
+                .into_iter()
+                .chain(disclosure_lines(&plan.admission))
+                .collect();
+            assert_eq!(rows.len(), expected_rows, "{rows:#?}");
+            for row in &rows {
+                assert!(
+                    row.chars().count() <= 60,
+                    "{} columns: {row}",
+                    row.chars().count()
+                );
+            }
         }
     }
 
     #[test]
     fn the_disclosure_states_membership_reach_and_the_restart_effect() {
-        let block = disclosure_lines().join(" ");
+        let block = disclosure_lines(&Admission::Open).join(" ");
         // 1 — D13 membership: handing out the URL is necessary, not sufficient.
         assert!(block.contains(".rustain/relay.json"), "{block}");
         assert!(block.contains("dropped before dial"), "{block}");
-        // 2 — the first cut ships AllowAll.
+        // 2 — `--open` keeps AllowAll, and says so.
         assert!(
             block.contains("carries traffic for anyone holding its URL"),
             "{block}"
@@ -1204,6 +1589,32 @@ mod tests {
         // recallable.
         assert!(block.contains("restart ends every connection"), "{block}");
         assert!(block.contains("kept, queued or recoverable"), "{block}");
+
+        // Under an admission workspace the reach statement is the opposite one,
+        // and names the two commands that change the set.
+        let block = disclosure_lines(&Admission::Workspace(PathBuf::from(ROOT))).join(" ");
+        assert!(!block.contains("anyone holding its URL"), "{block}");
+        assert!(block.contains("only for endpoints pinned"), "{block}");
+        assert!(block.contains("rustain peer add"), "{block}");
+        assert!(block.contains("rustain peer"), "{block}");
+        assert!(block.contains("revoke <alias>"), "{block}");
+        assert!(block.contains("restart ends every connection"), "{block}");
+    }
+
+    #[test]
+    fn the_open_ready_block_warns_and_the_admission_block_does_not() {
+        let mut open = tls_args();
+        open.admission_workspace = None;
+        open.open = true;
+        let plan = ServePlan::resolve(&open).expect("plan");
+        let block = ready_lines(&plan).join(" ");
+        assert!(block.contains("this relay is open"), "{block}");
+        assert!(block.contains(OPEN_WARNING), "{block}");
+
+        let plan = ServePlan::resolve(&tls_args()).expect("plan");
+        let block = ready_lines(&plan).join(" ");
+        assert!(!block.contains(OPEN_WARNING), "{block}");
+        assert!(block.contains("pinned endpoints only"), "{block}");
     }
 
     // ⚑ The RENDERED-output wording ceiling lives in

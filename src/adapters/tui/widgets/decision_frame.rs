@@ -542,6 +542,50 @@ fn recipient_lines(
     lines
 }
 
+/// The Pair frame's body: its text as written (runs of spaces are layout), with the
+/// three words on a row of their own, centred and two spaces apart (EXPERIENCE.md,
+/// composition 2). The first line is the heading.
+fn pair_lines(
+    item: &DecisionItem,
+    payload: &decision_queue::pair::PairPayload,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let words_row = payload.words.as_ref().map(|words| words.join("  "));
+    item.detail
+        .lines()
+        .enumerate()
+        .map(|(index, text)| {
+            // Only control characters are replaced: runs of spaces are this body's layout.
+            let text: String = text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if words_row.as_deref() == Some(text.as_str()) {
+                let pad = width.saturating_sub(geom::cells(&text)) / 2;
+                Line::from(Span::styled(
+                    format!("{}{text}", " ".repeat(pad)),
+                    Style::default()
+                        .fg(theme.colors.accent)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if index == 0 {
+                Line::from(Span::styled(
+                    text,
+                    Style::default()
+                        .fg(theme.colors.fg_primary)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(theme.colors.fg_secondary),
+                ))
+            }
+        })
+        .collect()
+}
+
 /// The unscrolled body of a live, non-permission item at `width`.
 fn build_body(
     item: &DecisionItem,
@@ -668,6 +712,9 @@ fn build_body(
         }
         DecisionSubject::PeerAdd(pending) => {
             wrap_lines(clean_lines(peer_add_prompt::lines(pending, theme)), width)
+        }
+        DecisionSubject::Pair(payload) => {
+            wrap_lines(pair_lines(item, payload, width, theme), width)
         }
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
@@ -1153,6 +1200,12 @@ pub fn render(
         ),
         inner,
     );
+    // The words of a comparison are on the drawn frame: only now may its keys count.
+    if let DecisionSubject::Pair(payload) = &item.subject
+        && payload.words.is_some()
+    {
+        payload.painted.mark();
+    }
     true
 }
 
@@ -1537,9 +1590,10 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         DecisionSubject::ExportOverwrite(payload) => plain(&export_lines(payload, theme)),
-        DecisionSubject::Text | DecisionSubject::LargeImage(_) | DecisionSubject::Delete(_) => {
-            item.detail.clone()
-        }
+        DecisionSubject::Text
+        | DecisionSubject::LargeImage(_)
+        | DecisionSubject::Delete(_)
+        | DecisionSubject::Pair(_) => item.detail.clone(),
     }
 }
 /// Stream raw recipient source to a counting sink first, then to the clipboard buffer.
