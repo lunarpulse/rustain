@@ -39,9 +39,9 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use super::wire::{AgentSigner, entry_hash};
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, AttemptId, AttemptRecord, ConversationItem, Cursor, DeliveryIntent,
-    DeliveryMode, DeliveryReceipt, DestinationBinding, ItemParts, LastConfirmed, LocalAuthor,
-    LocalPrincipal, MessageId, NotSentReason, Origin, Principal, ReadHandle, RefusalReason,
-    SendHandle, SessionIncarnation, ThreadId, WatchResult,
+    DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, ItemParts, LastConfirmed,
+    LocalAuthor, LocalPrincipal, MessageId, NotSentReason, Origin, Principal, ReadHandle,
+    RefusalReason, SendHandle, SessionIncarnation, ThreadId, WatchResult,
 };
 use crate::domain::models::{
     AgentEnvelope, AgentId, CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply,
@@ -114,6 +114,10 @@ pub struct ContentBody {
     pub from_incarnation: SessionIncarnation,
     /// The receiving session's incarnation, as the receiver issued it.
     pub to_incarnation: SessionIncarnation,
+    /// The receiver's qualified grant, as its offer named it. Signed with everything
+    /// else: a frame bound to a grant that is no longer the receiver's current one
+    /// (revoked, replaced by a re-pairing) is refused before any effect.
+    pub grant: GrantId,
     pub body: String,
 }
 
@@ -128,6 +132,8 @@ pub struct ReceiptBody {
     pub from_incarnation: SessionIncarnation,
     /// The original sending session, echoed.
     pub to_incarnation: SessionIncarnation,
+    /// The issuing receiver's grant the original content was bound to, echoed.
+    pub grant: GrantId,
     pub receipt: DeliveryReceipt,
 }
 
@@ -147,6 +153,8 @@ pub enum Answer {
         v: u32,
         to: String,
         incarnation: SessionIncarnation,
+        /// The receiver's current qualified grant: what the sender must bind to.
+        grant: GrantId,
     },
     Verdict {
         v: u32,
@@ -177,6 +185,8 @@ impl Answer {
 pub struct PairedPeer {
     pub alias: String,
     pub generation: u64,
+    /// The exact grant (tuple and route revision) this decision qualified.
+    pub grant: GrantId,
 }
 
 /// One verified content frame, in this receiver's own view.
@@ -190,9 +200,15 @@ pub struct ContentArrival {
     pub mode: DeliveryMode,
     pub source_incarnation: SessionIncarnation,
     pub destination_incarnation: SessionIncarnation,
+    /// The grant the sender signed the content for.
+    pub grant: GrantId,
     pub body: String,
-    /// How long, on this host's clock, the signed envelope stays valid.
+    /// How long the signed envelope was valid for when it arrived.
     pub valid_for_ms: u64,
+    /// When it arrived. The receiver takes elapsed time off `valid_for_ms` at the
+    /// instant it fixes the validity horizon, so no delay between the wire and the
+    /// mailbox ever extends what the sender signed.
+    pub arrived: std::time::Instant,
 }
 
 /// What the receiving host decided about one arrival.
@@ -238,7 +254,7 @@ pub trait ConversationHost: Send + Sync {
     /// The pairing with `peer` was revoked (the 26.2 revoke event reached this
     /// session): pending work from or for that peer is refused now, and the
     /// generations seen so far can no longer deliver anything.
-    fn peer_revoked(&self, peer: &PeerId);
+    async fn peer_revoked(&self, peer: &PeerId);
     /// Asks addressed to this side still waiting for a reply.
     fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)>;
     fn watch(&self, handle: &ReadHandle, cursor: Option<&Cursor>) -> WatchResult;
@@ -246,7 +262,8 @@ pub trait ConversationHost: Send + Sync {
 
 /// The validity left of a frame signed for `signed_ms` after `elapsed` has passed since
 /// it arrived. Time spent before the decision starts is never given back.
-fn remaining_validity_ms(signed_ms: u64, elapsed: Duration) -> u64 {
+#[must_use]
+pub fn remaining_validity_ms(signed_ms: u64, elapsed: Duration) -> u64 {
     signed_ms.saturating_sub(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -349,6 +366,8 @@ struct Tracked {
     /// The ask this attempt answers, so the host retires exactly that marker once the
     /// asker accepts the reply.
     replies_to: Option<AskHandle>,
+    /// The receiver's grant this attempt was sent under; a receipt must echo it.
+    grant: Option<GrantId>,
     events: Vec<Observed>,
     terminal: bool,
 }
@@ -455,6 +474,7 @@ impl ConversationLink {
                     thread: record.thread.clone(),
                     message: record.message.clone(),
                     replies_to: None,
+                    grant: record.destination.grant.clone(),
                     events,
                     terminal,
                 },
@@ -569,17 +589,19 @@ impl ConversationLink {
             .then(|| verdict.answer().and_then(Answer::decode))
             .flatten();
         match offered {
-            Some(Answer::Offer { v, to, incarnation })
-                if v == WIRE_VERSION && to == self.local_peer().as_str() =>
-            {
-                Ok(DestinationBinding {
-                    principal: Principal::Paired {
-                        peer: peer.clone(),
-                        pair_generation: paired.generation,
-                    },
-                    incarnation,
-                })
-            }
+            Some(Answer::Offer {
+                v,
+                to,
+                incarnation,
+                grant,
+            }) if v == WIRE_VERSION && to == self.local_peer().as_str() => Ok(DestinationBinding {
+                principal: Principal::Paired {
+                    peer: peer.clone(),
+                    pair_generation: paired.generation,
+                },
+                incarnation,
+                grant: Some(grant),
+            }),
             _ => Err(NotSentReason::Preflight),
         }
     }
@@ -646,6 +668,19 @@ impl ConversationLink {
         if item.source_incarnation() != self.host.incarnation() {
             return Err(not_sent(NotSentReason::Preflight));
         }
+        // The authority this send was negotiated under must still be the one in force:
+        // a pairing that was revoked, replaced or made unknown since the handle was
+        // minted sends nothing (this is a fresh decision, not the handle's memory).
+        let Principal::Paired {
+            pair_generation, ..
+        } = &item.destination().principal
+        else {
+            return Err(not_sent(NotSentReason::Preflight));
+        };
+        let pair_generation = *pair_generation;
+        if !self.send_authority_holds(&peer, pair_generation).await {
+            return Err(not_sent(NotSentReason::NotAuthorized));
+        }
         let content = self.content_of(&peer, &item).map_err(not_sent)?;
         let now_unix = u64::try_from((self.wall_ms)()).unwrap_or(0);
         self.sweep(now_unix);
@@ -701,6 +736,7 @@ impl ConversationLink {
                         DeliveryIntent::Reply(parent) => Some(parent.clone()),
                         _ => None,
                     },
+                    grant: item.destination().grant.clone(),
                     events: Vec::new(),
                     terminal: false,
                 },
@@ -711,8 +747,20 @@ impl ConversationLink {
             .upgrade()
             .ok_or(not_sent(NotSentReason::Preflight))?;
         let id = attempt.clone();
-        tokio::spawn(async move { link.dispatch(id, peer, content).await });
+        tokio::spawn(async move {
+            link.dispatch(id, peer, pair_generation, content).await;
+        });
         Ok(attempt)
+    }
+
+    /// Whether the pairing the send was negotiated under (this endpoint's own grant
+    /// generation) is still the confirmed one. Anything else, unknown included, is no.
+    async fn send_authority_holds(&self, peer: &PeerId, pair_generation: u64) -> bool {
+        self.host
+            .paired(peer)
+            .await
+            .is_some_and(|paired| paired.generation == pair_generation)
+            && self.host.sends_to(peer)
     }
 
     fn content_of(
@@ -746,6 +794,12 @@ impl ConversationLink {
                 }
             }
         };
+        // A paired destination without the receiver's grant was never negotiated.
+        let grant = item
+            .destination()
+            .grant
+            .clone()
+            .ok_or(NotSentReason::Preflight)?;
         Ok(ContentBody {
             v: WIRE_VERSION,
             to: peer.as_str().to_owned(),
@@ -755,6 +809,7 @@ impl ConversationLink {
             mode: item.mode(),
             from_incarnation: item.source_incarnation(),
             to_incarnation: item.destination().incarnation,
+            grant,
             body: item.body().to_owned(),
         })
     }
@@ -820,9 +875,26 @@ impl ConversationLink {
         self.changed.notify_waiters();
     }
 
-    async fn dispatch(self: Arc<Self>, attempt: AttemptId, peer: PeerId, content: ContentBody) {
+    async fn dispatch(
+        self: Arc<Self>,
+        attempt: AttemptId,
+        peer: PeerId,
+        pair_generation: u64,
+        content: ContentBody,
+    ) {
         let lane = self.lane(&peer);
         let mut lane = lane.lock().await;
+        // Waiting for the lane is an await: the pairing may have changed while this
+        // send queued behind another frame. Decide again, immediately before the write;
+        // nothing has left this host, so a refusal here is `not sent`.
+        if !self.send_authority_holds(&peer, pair_generation).await {
+            drop(lane);
+            self.finish(
+                &attempt,
+                DeliveryReceipt::NotSent(NotSentReason::NotAuthorized),
+            );
+            return;
+        }
         let result = self
             .send_frame(&mut lane, &peer, &Frame::Content(content))
             .await;
@@ -881,8 +953,8 @@ impl ConversationLink {
 
     /// The 26.2 revoke event for `peer` reached this session: nothing pending from
     /// or for it survives, and a late frame of the revoked generation is refused.
-    pub fn peer_revoked(&self, peer: &PeerId) {
-        self.host.peer_revoked(peer);
+    pub async fn peer_revoked(&self, peer: &PeerId) {
+        self.host.peer_revoked(peer).await;
     }
 
     /// Asks addressed to this side that still wait for a reply.
@@ -943,6 +1015,7 @@ impl ConversationLink {
             };
             if tracked.source != Some(body.to_incarnation)
                 || tracked.destination != body.from_incarnation
+                || tracked.grant.as_ref() != Some(&body.grant)
             {
                 return false;
             }
@@ -1144,6 +1217,7 @@ impl ConversationWire {
                     v: WIRE_VERSION,
                     to: peer.as_str().to_owned(),
                     incarnation: self.host.incarnation(),
+                    grant: paired.grant.clone(),
                 };
                 Handled {
                     reply: FrameReply::accepted().with_answer(answer.encode()),
@@ -1191,6 +1265,21 @@ impl ConversationWire {
         {
             return Handled::refuse(FrameRefusal::Malformed);
         }
+        // The sender signed for the grant this receiver offered. If that is no longer
+        // the receiver's qualified grant (revoked, or replaced by a re-pairing), the
+        // content binds to authority that is gone: a definite decline with no effect.
+        if content.grant != paired.grant {
+            return Handled {
+                reply: FrameReply::refused(FrameRefusal::Declined).with_answer(
+                    Answer::Verdict {
+                        v: WIRE_VERSION,
+                        receipt: DeliveryReceipt::Refused(RefusalReason::Revoked),
+                    }
+                    .encode(),
+                ),
+                settle: Settle::Rollback,
+            };
+        }
         let intent = match content.intent {
             WireIntent::Text => DeliveryIntent::Text,
             WireIntent::Ask { addressee } => DeliveryIntent::Ask(addressee),
@@ -1216,11 +1305,12 @@ impl ConversationWire {
             return Handled::refuse(FrameRefusal::Malformed);
         }
         let valid_for = u64::try_from(signed_for_ms).unwrap_or(0);
+        let grant = paired.grant.clone();
         // Bound decisions in flight per peer before any card or mailbox effect.
         let Some(in_flight) = self.begin_content(&peer) else {
             return Handled::refuse(FrameRefusal::Unavailable);
         };
-        let mut arrival = ContentArrival {
+        let arrival = ContentArrival {
             peer: peer.clone(),
             paired,
             intent,
@@ -1229,8 +1319,10 @@ impl ConversationWire {
             mode: content.mode,
             source_incarnation: content.from_incarnation,
             destination_incarnation: content.to_incarnation,
+            grant: content.grant.clone(),
             body: content.body,
             valid_for_ms: valid_for,
+            arrived,
         };
         let (tx, mut rx) = oneshot::channel();
         let host = Arc::clone(&self.host);
@@ -1238,8 +1330,8 @@ impl ConversationWire {
         let issuer = host.incarnation();
         tokio::spawn(async move {
             let _slot = in_flight;
-            // What is left of the signed validity *now*, measured from arrival.
-            arrival.valid_for_ms = remaining_validity_ms(arrival.valid_for_ms, arrived.elapsed());
+            // The signed validity and the arrival instant go to the receiver as they
+            // are; it takes the elapsed time off at the moment it fixes the horizon.
             let verdict = host.arrival(arrival).await;
             if let ArrivalVerdict::Decided {
                 answered: Some((thread, ask, reply)),
@@ -1266,6 +1358,7 @@ impl ConversationWire {
                             message: content.message,
                             from_incarnation: issuer,
                             to_incarnation: content.from_incarnation,
+                            grant,
                             receipt,
                         },
                     )

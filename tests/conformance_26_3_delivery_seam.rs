@@ -58,6 +58,7 @@ fn hq_destination() -> DestinationBinding {
     DestinationBinding {
         principal: Principal::Local(local("hq")),
         incarnation: inc(HQ),
+        grant: None,
     }
 }
 
@@ -119,6 +120,7 @@ fn hq_ask(mb: &mut ConversationMailbox, to: u8, thread: &str, id: &str) -> AskHa
         destination: DestinationBinding {
             principal: peer(to),
             incarnation: inc(10 + to),
+            grant: None,
         },
         body: "what is the fact?".to_owned(),
     })
@@ -1191,6 +1193,7 @@ fn attempt(id: &str, message: &str, body: &str, until: u64) -> AttemptRecord {
         destination: DestinationBinding {
             principal: peer(2),
             incarnation: inc(12),
+            grant: None,
         },
         body: body.to_owned(),
     })
@@ -1479,6 +1482,7 @@ fn consumer_26_5_an_observer_reads_but_cannot_send_or_decide() {
     let to_peer2 = SendHandle::authorize(DestinationBinding {
         principal: peer(2),
         incarnation: inc(12),
+        grant: None,
     });
     let for_peer3 = ConversationItem::new(ItemParts {
         intent: DeliveryIntent::Text,
@@ -1490,6 +1494,7 @@ fn consumer_26_5_an_observer_reads_but_cannot_send_or_decide() {
         destination: DestinationBinding {
             principal: peer(3),
             incarnation: inc(13),
+            grant: None,
         },
         body: "hi".to_owned(),
     })
@@ -1510,6 +1515,7 @@ fn consumer_27_1_a_same_user_principal_has_no_pairing_generation_but_the_same_fe
             destination: DestinationBinding {
                 principal: Principal::Local(local("same-user-a")),
                 incarnation: inc(incarnation),
+                grant: None,
             },
             body: format!("from the other session {id}"),
         })
@@ -1683,6 +1689,7 @@ fn a_held_reply_whose_parent_reservation_is_gone_is_refused_on_release() {
         destination: DestinationBinding {
             principal: peer(2),
             incarnation: inc(12),
+            grant: None,
         },
         body: "what is the fact?".to_owned(),
     })
@@ -1896,6 +1903,72 @@ fn evidence_is_classified_in_order_and_a_repeat_or_weaker_milestone_changes_noth
         answered.receipt,
         Some(DeliveryReceipt::Unknown(LastConfirmed::Admitted)),
         "the unknown itself is never rewritten"
+    );
+}
+
+#[test]
+fn a_receiver_that_parks_queued_work_or_releases_it_is_believed_a_bounded_number_of_times() {
+    use rustain::domain::models::conversation_delivery::HeldReason;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileAttemptStore::open(dir.path()).expect("open");
+    store
+        .begin(&attempt("a1", "m1", "b", FAR), 1_000)
+        .expect("begin");
+    let evidence = |receipt| store.update(&aid("a1"), AttemptUpdate::Evidence(receipt));
+    let held = DeliveryReceipt::Held(HeldReason::ExplicitHold);
+    // `queued`, then the receiver's wake quota parks the work: a real transition.
+    assert!(evidence(DeliveryReceipt::Queued).is_ok());
+    assert_eq!(
+        evidence(held.clone()).map(|r| r.receipt),
+        Ok(Some(held.clone())),
+        "queued -> held is news, not a regression"
+    );
+    // The writer releases it: held -> queued.
+    assert_eq!(
+        evidence(DeliveryReceipt::Queued).map(|r| r.receipt),
+        Ok(Some(DeliveryReceipt::Queued))
+    );
+    // A receiver that keeps flipping is believed only so many times.
+    let mut accepted = 2;
+    for round in 0..40 {
+        let next = if round % 2 == 0 {
+            held.clone()
+        } else {
+            DeliveryReceipt::Queued
+        };
+        if evidence(next).is_ok() {
+            accepted += 1;
+        }
+    }
+    assert!(accepted <= 6, "{accepted} same-rank shifts were believed");
+    // It never costs the stronger evidence its room.
+    assert_eq!(
+        evidence(DeliveryReceipt::Admitted).map(|r| r.receipt),
+        Ok(Some(DeliveryReceipt::Admitted))
+    );
+    // After the attempt turned unknown, a late release (confirmed held, now queued) is
+    // recorded beside it once, never as a rewrite.
+    store
+        .begin(&attempt("a2", "m2", "b", FAR), 1_000)
+        .expect("begin");
+    let late = |receipt| store.update(&aid("a2"), AttemptUpdate::Evidence(receipt));
+    assert!(late(held.clone()).is_ok());
+    store
+        .update(
+            &aid("a2"),
+            AttemptUpdate::Receipt(DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
+        )
+        .expect("unknown");
+    let recorded = late(DeliveryReceipt::Queued).expect("a late release is news");
+    assert_eq!(recorded.late, Some(DeliveryReceipt::Queued));
+    assert_eq!(
+        recorded.receipt,
+        Some(DeliveryReceipt::Unknown(LastConfirmed::Held)),
+        "the unknown itself is never rewritten"
+    );
+    assert_eq!(
+        late(DeliveryReceipt::Queued),
+        Err(AttemptStoreError::Regression)
     );
 }
 

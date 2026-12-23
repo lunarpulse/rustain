@@ -19,6 +19,7 @@ use rustain::adapters::daemon::server::conversation_scheduler::{
 };
 use rustain::adapters::daemon::server::{
     Admission, ConversationReceiver, DaemonConversationHost, SenderConsent, VerifiedArrival,
+    WorkspaceGrantAuthority,
 };
 use rustain::adapters::peer_authority::Pairings;
 use rustain::adapters::rap::{
@@ -97,6 +98,13 @@ impl Clock {
 }
 
 fn receiver(policy: ConversationPolicy) -> (Arc<ConversationReceiver>, Clock) {
+    receiver_with(policy, crate::common::conversation_grants::Grants::new())
+}
+
+fn receiver_with(
+    policy: ConversationPolicy,
+    authority: Arc<dyn rustain::domain::ports::conversation_delivery::GrantAuthority>,
+) -> (Arc<ConversationReceiver>, Clock) {
     let (clock, now) = Clock::new();
     let receiver = Arc::new(ConversationReceiver::new(
         LocalPrincipal::parse("srv").unwrap(),
@@ -104,6 +112,7 @@ fn receiver(policy: ConversationPolicy) -> (Arc<ConversationReceiver>, Clock) {
         policy,
         Startup::ProvenFresh,
         now,
+        authority,
     ));
     receiver.with_mailbox(|mailbox| mailbox.set_writer_epoch(Some(1)));
     (receiver, clock)
@@ -120,8 +129,10 @@ fn arrival(n: u8, id: &str, mode: DeliveryMode, body: &str) -> VerifiedArrival {
         mode,
         source_incarnation: SessionIncarnation::from_bytes([10 + n; 16]),
         destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+        grant: crate::common::conversation_grants::grant("g1"),
         body: body.into(),
         valid_for_ms: 600_000,
+        arrived: std::time::Instant::now(),
     }
 }
 
@@ -618,6 +629,7 @@ impl PeerTransport for Scripted {
                 v: WIRE_VERSION,
                 to: envelope.signer.peer_id.as_str().to_owned(),
                 incarnation: SessionIncarnation::from_bytes([5; 16]),
+                grant: crate::common::conversation_grants::grant("srv-grant"),
             }),
             _ => {
                 self.contents.lock().push(envelope.body.clone());
@@ -730,11 +742,13 @@ fn rig(agent_sends: bool) -> Rig {
     let policy =
         ConversationPolicy::from_tools_config(value.get("tools").and_then(|t| t.get("config")))
             .unwrap();
-    let (rx, _) = receiver(policy);
+    let (rx, _) = receiver_with(
+        policy,
+        Arc::new(WorkspaceGrantAuthority::new(dir.path().to_path_buf())),
+    );
     let host = Arc::new(DaemonConversationHost::new(
         Arc::clone(&rx),
         Arc::new(Accept),
-        dir.path().to_path_buf(),
     ));
     let transport = Arc::new(Scripted {
         ops: parking_lot::Mutex::new(Vec::new()),
@@ -961,23 +975,25 @@ async fn the_agent_sends_only_where_the_operator_allowed_it_and_the_answer_is_id
 async fn host_revoke_retires_what_that_peer_left_pending_and_the_pairing_generation_is_fenced() {
     let rig = rig(true);
     let remote = PeerId::from_public_key(&[3_u8; 32]).unwrap();
+    // The pairing as this daemon's authority decides it now: the exact grant the wire
+    // would have verified the sender signed for.
+    let paired = rig.host.paired(&remote).await.expect("a confirmed pairing");
     // A held item from the paired peer, as the wire would deliver it.
     let verdict = rig
         .host
         .arrival(rustain::adapters::rap::ContentArrival {
             peer: remote.clone(),
-            paired: rustain::adapters::rap::PairedPeer {
-                alias: "srv".into(),
-                generation: 4,
-            },
+            paired: paired.clone(),
             intent: DeliveryIntent::Ask(AskAddressee::Operator),
             thread: ThreadId::parse("t1").unwrap(),
             message: MessageId::parse("m1").unwrap(),
             mode: DeliveryMode::Queue,
             source_incarnation: SessionIncarnation::from_bytes([7; 16]),
             destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            grant: paired.grant.clone(),
             body: "please look".into(),
             valid_for_ms: 600_000,
+            arrived: std::time::Instant::now(),
         })
         .await;
     assert!(matches!(
@@ -991,29 +1007,35 @@ async fn host_revoke_retires_what_that_peer_left_pending_and_the_pairing_generat
     assert_eq!(receipt(&rig.receiver, &item), Some(DeliveryReceipt::Queued));
     assert_eq!(rig.host.reply_wanted().len(), 1);
 
-    rig.host.peer_revoked(&remote);
+    // The revoke event of a pairing that is *not* revoked retires nothing: the event
+    // names no grant, the authority's fresh decision does.
+    rig.host.peer_revoked(&remote).await;
+    assert_eq!(receipt(&rig.receiver, &item), Some(DeliveryReceipt::Queued));
+    // The operator's revoke, then the event.
+    let workspace = rig._dir.path().to_path_buf();
+    Pairings::for_workspace(&workspace).revoke("srv").unwrap();
+    rig.host.peer_revoked(&remote).await;
     assert_eq!(
         receipt(&rig.receiver, &item),
         Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
     );
     assert!(rig.host.reply_wanted().is_empty(), "its asks are forgotten");
-    // A late frame of that generation (or older) is refused before any prompt.
+    // A late frame signed for that grant is refused before any prompt.
     let late = rig
         .host
         .arrival(rustain::adapters::rap::ContentArrival {
             peer: remote,
-            paired: rustain::adapters::rap::PairedPeer {
-                alias: "srv".into(),
-                generation: 4,
-            },
+            paired: paired.clone(),
             intent: DeliveryIntent::Text,
             thread: ThreadId::parse("t1").unwrap(),
             message: MessageId::parse("m2").unwrap(),
             mode: DeliveryMode::Steer,
             source_incarnation: SessionIncarnation::from_bytes([7; 16]),
             destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            grant: paired.grant,
             body: "still here?".into(),
             valid_for_ms: 600_000,
+            arrived: std::time::Instant::now(),
         })
         .await;
     assert_eq!(
@@ -1243,4 +1265,244 @@ async fn a_staged_wake_whose_item_outlived_its_signed_validity_is_refused_not_st
     );
     assert_eq!(run(&sched, Boundary::TurnEnd).await, Ran::default());
     assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+}
+
+// ---- CE-263-03 / CE-263-07 / CE-263-02: the last decisions before an effect ------------------
+
+use crate::common::conversation_grants::{Grants, grant};
+use rustain::adapters::daemon::server::TurnScope;
+
+struct RevokingConsent {
+    grants: Arc<Grants>,
+    peer: PeerId,
+    to: Option<rustain::domain::models::conversation_delivery::GrantId>,
+}
+
+#[async_trait]
+impl SenderConsent for RevokingConsent {
+    async fn conversation_consent(
+        &self,
+        _: &PeerId,
+        _: &str,
+    ) -> Result<VerifiedPeerConsent, String> {
+        // The writer is looking at the card; the pairing is revoked (or replaced)
+        // meanwhile, and then the writer allows.
+        self.grants.set(&self.peer, self.to.clone());
+        Ok(VerifiedPeerConsent::Accept)
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_turn_end_nudge_cannot_put_queued_work_into_a_successor_turn() {
+    let (rx, _) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(
+        &rx,
+        arrival(1, "q1", DeliveryMode::Queue, "after the whole turn"),
+    )
+    .await;
+    // The turn that ended already has a successor by the time its nudge samples the
+    // session.
+    let _successor = session.running().await;
+    rx.step_began();
+    assert_eq!(run(&sched, Boundary::TurnEnd).await, Ran::default());
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert!(
+        rx.take(true).is_none(),
+        "the successor's tool-result request carries nothing"
+    );
+    assert_eq!(receipt(&rx, &key(1, "q1")), Some(DeliveryReceipt::Queued));
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    // The successor's own end is the boundary that runs it.
+    rx.step_ended();
+    session.finish().await;
+    assert!(run(&sched, Boundary::TurnEnd).await.started);
+}
+
+#[tokio::test]
+async fn a_wake_that_expires_between_the_first_request_check_and_the_take_serves_nothing_else() {
+    let (rx, clock) = receiver(policy(&[(1, "allow", false), (2, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let mut short = arrival(1, "w1", DeliveryMode::Steer, "the wake");
+    short.valid_for_ms = 5_000;
+    admit(&rx, short).await;
+    assert!(run(&sched, Boundary::Idle).await.started);
+    let (principal, id) = rx.staged_wake().expect("the wake is staged");
+    let hook = rx.scoped(TurnScope {
+        generation: 7,
+        wake_for: Some(principal),
+        wake_id: Some(id),
+    });
+    assert!(
+        hook.staged(),
+        "the turn's first-request check sees its wake"
+    );
+    // Another peer's steer is waiting, eligible at any request boundary.
+    admit(&rx, arrival(2, "s1", DeliveryMode::Steer, "unrelated")).await;
+    clock.advance(6_000);
+    assert!(
+        hook.take(true).is_none(),
+        "an expired wake is not replaced by whatever else is waiting"
+    );
+    assert_eq!(
+        receipt(&rx, &key(1, "w1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Expired))
+    );
+    assert_eq!(receipt(&rx, &key(2, "s1")), Some(DeliveryReceipt::Queued));
+}
+
+#[tokio::test]
+async fn work_of_a_revoked_peer_is_refused_before_it_can_start_a_turn() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "m1", DeliveryMode::Steer, "hello")).await;
+    // The revoke returned; no event has reached the receiver yet.
+    grants.set(&pid(1), None);
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(!ran.started && ran.refused == 1, "{ran:?}");
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        receipt(&rx, &key(1, "m1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_of_a_revoked_peer_cancels_nothing() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", true)], ""), grants.clone());
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    grants.set(&pid(1), None);
+    let ran = run(&sched, Boundary::StepResult).await;
+    assert!(!ran.cancelled && !ran.started, "{ran:?}");
+    assert!(!token.is_cancelled(), "the protected step survives");
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn a_pairing_revoked_while_the_consent_card_is_open_admits_nothing() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    let consent = RevokingConsent {
+        grants: grants.clone(),
+        peer: pid(1),
+        to: None,
+    };
+    let outcome = tokio::time::timeout(
+        BOUND,
+        rx.admit(&consent, arrival(1, "m1", DeliveryMode::Steer, "hi")),
+    )
+    .await
+    .expect("bounded");
+    assert_eq!(outcome, Admission::Revoked);
+    assert_eq!(
+        receipt(&rx, &key(1, "m1")),
+        None,
+        "nothing reached the mailbox"
+    );
+}
+
+#[tokio::test]
+async fn a_re_pairing_during_consent_refuses_the_old_grant_and_admits_the_successor() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    let replaced = RevokingConsent {
+        grants: grants.clone(),
+        peer: pid(1),
+        to: Some(grant("g2")),
+    };
+    // Signed for the grant that was current when the sender negotiated.
+    let stale = tokio::time::timeout(
+        BOUND,
+        rx.admit(&replaced, arrival(1, "old", DeliveryMode::Steer, "old")),
+    )
+    .await
+    .expect("bounded");
+    assert_eq!(stale, Admission::Revoked);
+    // A frame signed for the successor is a different grant and is not refused for it.
+    let mut fresh = arrival(1, "new", DeliveryMode::Steer, "new");
+    fresh.grant = grant("g2");
+    assert!(matches!(
+        admit(&rx, fresh).await,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_revoke_retires_only_the_grants_it_covers_and_never_a_successors_work() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    admit(&rx, arrival(1, "old", DeliveryMode::Queue, "bound to g1")).await;
+    // Revoked and re-paired before the receiver heard of the revoke: the peer stands at
+    // a successor grant now, and its first frame is already in.
+    grants.set(&pid(1), Some(grant("g2")));
+    let mut next = arrival(1, "new", DeliveryMode::Queue, "bound to g2");
+    next.grant = grant("g2");
+    admit(&rx, next).await;
+    // The late event names no generation and no grant; the authority's fresh decision
+    // decides what it covers.
+    let retired = rx.revoke_stale(&pid(1));
+    assert_eq!(retired, vec![key(1, "old")]);
+    assert_eq!(
+        receipt(&rx, &key(1, "old")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+    assert_eq!(receipt(&rx, &key(1, "new")), Some(DeliveryReceipt::Queued));
+}
+
+#[tokio::test]
+async fn a_writer_release_after_the_revoke_is_refused_and_releases_nothing() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    admit(&rx, arrival(1, "h1", DeliveryMode::Hold, "wait")).await;
+    grants.set(&pid(1), None);
+    let outcome = rx
+        .decide_held(
+            &key(1, "h1"),
+            1,
+            HeldDecision::Release,
+            &WriterLease::authenticated(1),
+        )
+        .expect("a decision, not an error");
+    assert_eq!(
+        outcome,
+        DecisionOutcome::RefusedOnRelease(RefusalReason::Revoked)
+    );
+    assert!(!run(&sched, Boundary::Idle).await.started);
+    assert_eq!(
+        receipt(&rx, &key(1, "h1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn a_block_taken_before_the_revoke_is_stopped_at_the_provider_boundary() {
+    let grants = Grants::new();
+    let (rx, _) = receiver_with(policy(&[(1, "allow", false)], ""), grants.clone());
+    rx.step_began();
+    admit(&rx, arrival(1, "m1", DeliveryMode::Steer, "hello")).await;
+    let injection = rx.take(true).expect("taken at a step result");
+    // The revoke returns after the take and before the request is assembled.
+    grants.set(&pid(1), None);
+    assert!(
+        !rx.confirm(injection.id),
+        "the last decision before the provider open refuses the block"
+    );
+    assert_eq!(
+        receipt(&rx, &key(1, "m1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
 }

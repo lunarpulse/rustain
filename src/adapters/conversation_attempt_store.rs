@@ -95,10 +95,19 @@ impl FileAttemptStore {
             None
         };
         let owned = owner_lock.is_some() || (dir.is_dir() && cfg!(not(unix)));
-        let mut records: Vec<AttemptRecord> = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(AttemptStoreError::Unreadable),
+        // Without the lock nothing is read either: a directory (and records) another
+        // owner creates after the check above is not ours to recover or rewrite. The
+        // first write takes the lock and reloads the file under it (`ensure_owner`).
+        let mut records: Vec<AttemptRecord> = if owned {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return Err(AttemptStoreError::Unreadable),
+            }
+        } else {
+            Vec::new()
         };
         // Every record is recovered (no short-circuit): count the changed ones.
         let recovered = records

@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::domain::models::conversation_delivery::{
     AnswerSettled, AskAddressee, AskHandle, AttemptMilestone, ConversationEvent, ConversationItem,
     Cursor, DecisionError, DecisionOutcome, DeliveryIntent, DeliveryMode, DeliveryReceipt,
-    EventKind, HeldDecision, HeldReason, ItemKey, PrincipalKey, QuotaScope, ReadHandle, ReadScope,
-    RefusalReason, SessionIncarnation, Snapshot, SnapshotItem, ThreadId, VerifiedItem,
+    EventKind, HeldDecision, HeldReason, ItemKey, Principal, PrincipalKey, QuotaScope, ReadHandle,
+    ReadScope, RefusalReason, SessionIncarnation, Snapshot, SnapshotItem, ThreadId, VerifiedItem,
     WatchRefusal, WatchResult, WriterLease,
 };
 
@@ -1066,6 +1066,45 @@ impl ConversationMailbox {
         }
         self.emit_item_receipt(key, DeliveryReceipt::Queued);
         Ok(DecisionOutcome::Released { answered })
+    }
+
+    /// Forget every ask to or from `peer` (its pairing no longer exists).
+    pub fn forget_asks_of(&mut self, peer: &PrincipalKey) {
+        self.out_asks.retain(|h, _| &h.addressee.key() != peer);
+        self.in_asks.retain(|h, _| &h.asker.key() != peer);
+    }
+
+    /// Refuse exactly the named items that are not already being delivered, as
+    /// revoked. Everything else (a successor grant's work included) is untouched.
+    pub fn revoke_items(&mut self, keys: &[ItemKey]) -> Vec<ItemKey> {
+        let retired: Vec<ItemKey> = self
+            .entries
+            .iter()
+            .filter(|e| e.state != EntryState::Delivering && keys.contains(&e.key))
+            .map(|e| e.key.clone())
+            .collect();
+        for key in &retired {
+            self.retire(key, DeliveryReceipt::Refused(RefusalReason::Revoked));
+        }
+        retired
+    }
+
+    /// The keys (and origin pairing generations) of every pending entry of `peer`.
+    #[must_use]
+    pub fn items_of(&self, peer: &PrincipalKey) -> Vec<(ItemKey, Option<u64>)> {
+        self.entries
+            .iter()
+            .filter(|e| &e.key.principal == peer)
+            .map(|e| {
+                let generation = match e.item.origin().principal() {
+                    Principal::Paired {
+                        pair_generation, ..
+                    } => Some(pair_generation),
+                    Principal::Local(_) => None,
+                };
+                (e.key.clone(), generation)
+            })
+            .collect()
     }
 
     /// The pair was revoked: refuse this peer's pending work and forget its asks.

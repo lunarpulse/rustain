@@ -33,7 +33,9 @@ use rustain::domain::models::{
 };
 use rustain::domain::ports::StreamingProvider;
 use rustain::domain::services::conversation_mailbox::{IngestOutcome, Startup};
-use rustain::infrastructure::runtime::tui_turn_lifecycle::{CONVERSATION, ConversationRequestHook};
+use rustain::infrastructure::runtime::tui_turn_lifecycle::{
+    CONVERSATION, ConversationInjection, ConversationRequestHook,
+};
 
 const BOUND: Duration = Duration::from_secs(20);
 
@@ -98,6 +100,13 @@ fn clock() -> (Arc<AtomicU64>, Arc<dyn Fn() -> u64 + Send + Sync>) {
 }
 
 fn receiver(policy: ConversationPolicy) -> Arc<ConversationReceiver> {
+    receiver_with(policy, crate::common::conversation_grants::Grants::new())
+}
+
+fn receiver_with(
+    policy: ConversationPolicy,
+    grants: Arc<crate::common::conversation_grants::Grants>,
+) -> Arc<ConversationReceiver> {
     let (_, now) = clock();
     Arc::new(ConversationReceiver::new(
         LocalPrincipal::parse("hq").unwrap(),
@@ -105,6 +114,7 @@ fn receiver(policy: ConversationPolicy) -> Arc<ConversationReceiver> {
         policy,
         Startup::ProvenFresh,
         now,
+        grants,
     ))
 }
 
@@ -119,8 +129,10 @@ fn arrival(n: u8, id: &str, mode: DeliveryMode, body: &str) -> VerifiedArrival {
         mode,
         source_incarnation: SessionIncarnation::from_bytes([10 + n; 16]),
         destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+        grant: crate::common::conversation_grants::grant("g1"),
         body: body.into(),
         valid_for_ms: 600_000,
+        arrived: std::time::Instant::now(),
     }
 }
 
@@ -1221,5 +1233,102 @@ async fn a_peer_block_in_an_interactive_turn_stops_the_models_tool_call_from_run
         tool_call_outcome(rx.clone()).await,
         (0, true),
         "peer text in context makes the turn's tool calls self-originated"
+    );
+}
+
+// ---- CE-263-02 / SEC-08: the last decisions before an effect -----------------------------
+
+/// The turn's hook, with a revoke that returns right after the block was taken and
+/// before the request that would carry it is assembled.
+struct RevokeAfterTake {
+    inner: Arc<ConversationReceiver>,
+    grants: Arc<crate::common::conversation_grants::Grants>,
+    peer: PeerId,
+}
+
+impl ConversationRequestHook for RevokeAfterTake {
+    fn step_began(&self) {
+        self.inner.step_began();
+    }
+    fn step_ended(&self) {
+        ConversationRequestHook::step_ended(self.inner.as_ref());
+    }
+    fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
+        let taken = ConversationRequestHook::take(self.inner.as_ref(), can_prove_acceptance);
+        if taken.is_some() {
+            self.grants.set(&self.peer, None);
+        }
+        taken
+    }
+    fn confirm(&self, id: u64) -> bool {
+        ConversationRequestHook::confirm(self.inner.as_ref(), id)
+    }
+    fn staged(&self) -> bool {
+        ConversationRequestHook::staged(self.inner.as_ref())
+    }
+    fn unsent(&self, id: u64) {
+        self.inner.unsent(id);
+    }
+    fn witness(&self, id: u64, witness: Witness) {
+        self.inner.witness(id, witness);
+    }
+    fn settled(&self, id: u64, witness: Witness) {
+        self.inner.settled(id, witness);
+    }
+}
+
+#[tokio::test]
+async fn a_revoke_between_the_take_and_the_provider_open_keeps_the_peers_text_out_of_the_request() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_message_start(), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    let grants = crate::common::conversation_grants::Grants::new();
+    let rx = receiver_with(
+        policy_for(&peers_table(&[(1, "allow", false)], "")),
+        grants.clone(),
+    );
+    steer_item(&rx, "m1", "secret from the revoked peer").await;
+    let hook = Arc::new(RevokeAfterTake {
+        inner: rx.clone(),
+        grants,
+        peer: pid(1),
+    });
+    run_one_turn(adapter(&server.uri()), hook).await;
+    // The turn itself carries on; the revoked peer's text is not in anything it sent.
+    for request in server.received_requests().await.unwrap() {
+        let text = String::from_utf8(request.body).unwrap();
+        assert!(!text.contains("secret from the revoked peer"), "{text}");
+    }
+    assert_eq!(
+        receipt(&rx, &key(1, "m1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn delay_between_the_wire_and_the_mailbox_comes_off_the_signed_validity() {
+    let rx = allowing_receiver();
+    let consent = Consent::new(VerifiedPeerConsent::Accept);
+    // Signed for one second; the frame has been in this host for two.
+    let mut late = arrival(1, "m1", DeliveryMode::Steer, "too late");
+    late.valid_for_ms = 1_000;
+    late.arrived = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .expect("an instant two seconds ago");
+    assert_eq!(
+        admit(&rx, &consent, late).await,
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::Expired))
+    );
+    assert_eq!(
+        consent.calls.load(Ordering::SeqCst),
+        0,
+        "no card opens for a frame that is already dead"
     );
 }

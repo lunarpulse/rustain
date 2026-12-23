@@ -8,11 +8,35 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     AttemptId, AttemptRecord, ConversationItem, Cursor, DecisionError, DecisionOutcome,
-    DeliveryReceipt, HeldDecision, ItemKey, NotSentReason, ReadHandle, SendHandle, WatchResult,
-    WriterLease,
+    DeliveryReceipt, GrantId, HeldDecision, ItemKey, NotSentReason, ReadHandle, SendHandle,
+    WatchResult, WriterLease,
 };
+
+/// The one pairing grant that qualifies a peer for conversation *right now*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QualifiedGrant {
+    /// The local roster's label for the peer.
+    pub alias: String,
+    /// This endpoint's own grant generation.
+    pub generation: u64,
+    /// The identifier of the exact grant (tuple and route revision).
+    pub grant: GrantId,
+}
+
+/// Where the receiving side asks whether a peer still holds a qualified pairing.
+///
+/// Every call is a **fresh** decision (the production implementation takes the
+/// stable cross-process roster lock, reads the current files and decides before it
+/// unlocks), never a cache: a revoke or replacement that returned before the call is
+/// seen by it. It blocks, so an async caller runs it on a blocking worker and no
+/// caller holds one of its own locks across it. `None` is "not a qualified pairing"
+/// for any reason, unknown included: conversation fails closed.
+pub trait GrantAuthority: Send + Sync {
+    fn qualified(&self, peer: &PeerId) -> Option<QualifiedGrant>;
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SubmitError {

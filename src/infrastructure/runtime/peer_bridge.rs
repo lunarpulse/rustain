@@ -1818,7 +1818,7 @@ impl OwnerCore {
                         // The 26.2 revoke event, as this daemon sees it: pending
                         // conversation work from or for the peer is refused now.
                         if let Some(link) = &self.conversation {
-                            link.peer_revoked(&peer);
+                            link.peer_revoked(&peer).await;
                         }
                         PeerOwnerOutcome::Done
                     }
@@ -6053,6 +6053,8 @@ mod owner_tests {
                 (*peer == self.peer).then(|| PairedPeer {
                     alias: "b".into(),
                     generation: 1,
+                    grant: crate::domain::models::conversation_delivery::GrantId::parse("g1")
+                        .unwrap(),
                 })
             }
             fn receives_from(&self, _: &PeerId) -> bool {
@@ -6071,7 +6073,7 @@ mod owner_tests {
                 Ok(())
             }
             fn reply_accepted(&self, _: &AskHandle) {}
-            fn peer_revoked(&self, peer: &PeerId) {
+            async fn peer_revoked(&self, peer: &PeerId) {
                 self.revoked.lock().push(peer.clone());
             }
             fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
@@ -6107,6 +6109,8 @@ mod owner_tests {
                         v: WIRE_VERSION,
                         to: envelope.signer.peer_id.as_str().to_owned(),
                         incarnation: SessionIncarnation::from_bytes([5; 16]),
+                        grant: crate::domain::models::conversation_delivery::GrantId::parse("g1")
+                            .unwrap(),
                     }
                 } else {
                     Answer::Verdict {

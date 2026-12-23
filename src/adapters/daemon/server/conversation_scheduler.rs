@@ -152,11 +152,23 @@ impl ConversationScheduler {
             Boundary::Idle if running.is_some() || !self.port.idle() => Boundary::StepResult,
             other => other,
         };
+        // The last decision before anything is activated, staged or cancelled: every
+        // peer with waiting work is judged again against its pairing as it stands now
+        // (a fresh cross-process decision on a blocking worker). Work bound to a grant
+        // that no longer qualifies is refused here, so a revoked peer's item can
+        // neither start a turn nor fire a cancel. Nothing awaits between this and the
+        // synchronous `schedule` below.
+        let fenced = {
+            let receiver = Arc::clone(&self.receiver);
+            tokio::task::spawn_blocking(move || receiver.fence())
+                .await
+                .unwrap_or_default()
+        };
         let scheduled = self.receiver.schedule(boundary, running.as_ref());
         let mut ran = Ran {
             cancelled: scheduled.cancelled,
             held: scheduled.held.len(),
-            refused: scheduled.refused.len(),
+            refused: scheduled.refused.len() + fenced.len(),
             ..Ran::default()
         };
         if let (true, Some(replacement)) = (scheduled.cancelled, scheduled.replacement) {

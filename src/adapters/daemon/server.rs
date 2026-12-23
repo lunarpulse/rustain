@@ -72,7 +72,7 @@ pub mod conversation_scheduler;
 mod rap_inbound;
 pub use rap_inbound::{
     Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
-    TurnScope, VerifiedArrival, monotonic_ms,
+    TurnScope, VerifiedArrival, WorkspaceGrantAuthority, grant_id, monotonic_ms,
 };
 mod reply_acts;
 mod retro_share;

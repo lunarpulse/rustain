@@ -21,7 +21,8 @@ use async_trait::async_trait;
 use rustain::adapters::conversation_attempt_store::FileAttemptStore;
 use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
 use rustain::adapters::daemon::server::{
-    ConversationReceiver, DaemonConversationHost, SenderConsent, monotonic_ms,
+    ConversationReceiver, DaemonConversationHost, SenderConsent, WorkspaceGrantAuthority,
+    monotonic_ms,
 };
 use rustain::adapters::iroh::IrohPeerIngress;
 use rustain::adapters::peer_authority::Pairings;
@@ -32,9 +33,9 @@ use rustain::adapters::rap::{
 };
 use rustain::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, AttemptId, AttemptRecord, ConversationItem, DeliveryIntent,
-    DeliveryMode, DeliveryReceipt, ItemKey, ItemParts, LastConfirmed, LocalAuthor, LocalPrincipal,
-    MessageId, NotSentReason, Origin, Principal, PrincipalKey, RefusalReason, SendHandle,
-    SessionIncarnation, ThreadId,
+    DeliveryMode, DeliveryReceipt, GrantId, ItemKey, ItemParts, LastConfirmed, LocalAuthor,
+    LocalPrincipal, MessageId, NotSentReason, Origin, Principal, PrincipalKey, RefusalReason,
+    SendHandle, SessionIncarnation, ThreadId,
 };
 use rustain::domain::models::{
     AgentEnvelope, AgentId, AgentMessage, CorrelationId, FrameOutcome, FrameRefusal, FrameReply,
@@ -164,6 +165,11 @@ struct Loop {
     envelopes: parking_lot::Mutex<Vec<AgentEnvelope<serde_json::Value>>>,
     /// Deliver, let the receiver decide, but report no readable answer.
     lose_reply: AtomicBool,
+    /// Hold the next content frame in the transport (so the sender's lane stays
+    /// occupied) until `released` is notified; `reached` says it is being held.
+    hold_next_content: AtomicBool,
+    reached: Notify,
+    released: Notify,
 }
 
 impl Loop {
@@ -174,6 +180,9 @@ impl Loop {
             sent: parking_lot::Mutex::new(Vec::new()),
             envelopes: parking_lot::Mutex::new(Vec::new()),
             lose_reply: AtomicBool::new(false),
+            hold_next_content: AtomicBool::new(false),
+            reached: Notify::new(),
+            released: Notify::new(),
         })
     }
 
@@ -202,6 +211,10 @@ impl PeerTransport for Loop {
         envelope: AgentEnvelope<serde_json::Value>,
     ) -> Result<FrameVerdict, PeerTransportError> {
         let op = envelope.body["op"].as_str().unwrap_or("?").to_owned();
+        if op == "content" && self.hold_next_content.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.released.notified().await;
+        }
         self.sent.lock().push(op);
         self.envelopes.lock().push(envelope.clone());
         let (responder, answer) = FrameResponder::channel();
@@ -436,11 +449,11 @@ async fn node(
         policy,
         Startup::ProvenFresh,
         monotonic_ms(),
+        Arc::new(WorkspaceGrantAuthority::new(dir.path().to_path_buf())),
     ));
     let host = Arc::new(DaemonConversationHost::new(
         Arc::clone(&receiver),
         spec.consent.clone(),
-        dir.path().to_path_buf(),
     ));
     let store: Arc<dyn AttemptStore> = match spec.store {
         Some(store) => store,
@@ -1340,8 +1353,9 @@ async fn the_same_signed_frame_presented_twice_is_refused_by_the_replay_window()
             v: WIRE_VERSION,
             to: hq.peer.as_str().to_owned(),
             incarnation: srv.host.incarnation(),
+            grant: srv.host.paired(&hq.peer).await.expect("paired").grant,
         };
-        assert!(serde_json::to_string(&offer).unwrap().len() < 256);
+        assert!(serde_json::to_string(&offer).unwrap().len() < 384);
     })
     .await
     .expect("bounded");
@@ -1882,6 +1896,7 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
         )
         .await;
         assert_eq!(last(&events), DeliveryReceipt::Queued);
+        let srv_grant = srv.host.paired(&hq.peer).await.expect("paired").grant;
         let receipt_of = |receipt: DeliveryReceipt| ReceiptBody {
             v: WIRE_VERSION,
             to: hq.peer.as_str().to_owned(),
@@ -1889,6 +1904,7 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
             message: sent.message.clone(),
             from_incarnation: srv.host.incarnation(),
             to_incarnation: hq.host.incarnation(),
+            grant: srv_grant.clone(),
             receipt,
         };
 
@@ -1940,8 +1956,10 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
                 .any(|e| matches!(e.receipt, DeliveryReceipt::Answered(_)))
         );
 
-        // A peer that keeps alternating same-rank milestones cannot grow one attempt's
-        // events (or its durable rewrites) without bound.
+        // A peer that keeps alternating same-rank milestones (`queued`/`held`: a wake
+        // limit parking work, a writer releasing it) is believed a bounded number of
+        // times, so it cannot grow one attempt's events (or its durable rewrites)
+        // without bound.
         let (flood, _) = send_and_settle(
             &hq,
             &srv,
@@ -1966,14 +1984,15 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
                 message: flood.message.clone(),
                 from_incarnation: srv.host.incarnation(),
                 to_incarnation: hq.host.incarnation(),
+                grant: srv_grant.clone(),
                 receipt: next,
             };
             srv.link.send_receipt(&hq.peer, flooded).await;
         }
         let flooded = events_of(&hq, &flood).await.len();
         assert!(
-            flooded <= 2,
-            "a flood of same-rank flips adds nothing: {flooded}"
+            (2..=5).contains(&flooded),
+            "a legitimate queued->held shift lands, a flood of flips stops at the bound: {flooded}"
         );
         // ... and the flood has not used up room that stronger evidence needs.
         let admitted = ReceiptBody {
@@ -1983,6 +2002,7 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
             message: flood.message.clone(),
             from_incarnation: srv.host.incarnation(),
             to_incarnation: hq.host.incarnation(),
+            grant: srv_grant.clone(),
             receipt: DeliveryReceipt::Admitted,
         };
         assert!(srv.link.send_receipt(&hq.peer, admitted).await);
@@ -2133,6 +2153,7 @@ async fn tracking_follows_the_observation_horizon_never_the_terminal_flag() {
                     message: first.message.clone(),
                     from_incarnation: srv.host.incarnation(),
                     to_incarnation: hq.host.incarnation(),
+                    grant: srv.host.paired(&hq.peer).await.expect("paired").grant,
                     receipt: DeliveryReceipt::Admitted,
                 }
             ),
@@ -2228,6 +2249,7 @@ async fn a_reopened_store_projects_recovered_attempts_as_history_that_no_evidenc
                     pair_generation: 1,
                 },
                 incarnation: SessionIncarnation::from_bytes([8; 16]),
+                grant: None,
             },
             body: "from before the crash".to_owned(),
         })
@@ -2278,9 +2300,150 @@ async fn a_reopened_store_projects_recovered_attempts_as_history_that_no_evidenc
                 message: MessageId::parse("m-old").unwrap(),
                 from_incarnation: SessionIncarnation::from_bytes([8; 16]),
                 to_incarnation: SessionIncarnation::from_bytes([9; 16]),
+                grant: GrantId::parse("g-old").unwrap(),
                 receipt: DeliveryReceipt::Admitted,
             }
         ));
+    })
+    .await
+    .expect("bounded");
+}
+
+// ---- CE-263-02 / stale send authority --------------------------------------------------------
+
+fn item_to(
+    from: &Node,
+    dest: &rustain::domain::models::conversation_delivery::DestinationBinding,
+    message: &str,
+    body: &str,
+) -> ConversationItem {
+    ConversationItem::new(ItemParts {
+        intent: DeliveryIntent::Text,
+        thread: ThreadId::parse("t-auth").unwrap(),
+        message: MessageId::parse(message).unwrap(),
+        mode: DeliveryMode::Steer,
+        origin: Origin::local(LocalAuthor::Writer, from.local.clone()),
+        source_incarnation: from.host.incarnation(),
+        destination: dest.clone(),
+        body: body.to_owned(),
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_negotiated_before_this_sides_pairing_was_revoked_writes_nothing() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
+        assert!(dest.grant.is_some(), "the offer names the receiver's grant");
+        // This side's own pairing is revoked after the handle was minted.
+        Pairings::for_workspace(&hq.dir).revoke("srv").unwrap();
+        let outcome = hq
+            .link
+            .submit(
+                &SendHandle::authorize(dest.clone()),
+                item_to(&hq, &dest, "m-stale", "after my own revoke"),
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            Err(SubmitError::NotSent(NotSentReason::NotAuthorized))
+        );
+        assert_eq!(hq.out.count("content"), 0, "nothing was written");
+    })
+    .await
+    .expect("bounded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_queued_behind_another_frame_decides_again_before_its_write() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
+        // The first content frame holds the peer's lane open in the transport.
+        hq.out.hold_next_content.store(true, Ordering::SeqCst);
+        let first = hq
+            .link
+            .submit(
+                &SendHandle::authorize(dest.clone()),
+                item_to(&hq, &dest, "m-first", "in flight"),
+            )
+            .await
+            .expect("the first send was authorized");
+        hq.out.reached.notified().await;
+        // The second is authorized now, then waits for the lane.
+        let second = hq
+            .link
+            .submit(
+                &SendHandle::authorize(dest.clone()),
+                item_to(&hq, &dest, "m-second", "queued behind it"),
+            )
+            .await
+            .expect("the second send was authorized");
+        // The revoke returns while it waits; the frame already in flight may finish.
+        Pairings::for_workspace(&hq.dir).revoke("srv").unwrap();
+        hq.out.released.notify_one();
+        let seen = hq
+            .link
+            .observe(&second, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            seen.events.last().map(|e| e.receipt.clone()),
+            Some(DeliveryReceipt::NotSent(NotSentReason::NotAuthorized))
+        );
+        assert_eq!(
+            hq.out.count("content"),
+            1,
+            "only the in-flight frame was written"
+        );
+        let _ = first;
+    })
+    .await
+    .expect("bounded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_signed_for_a_replaced_grant_is_declined_before_any_effect() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
+        // The receiver's operator revokes and re-pairs the same key: a different grant.
+        Pairings::for_workspace(&srv.dir).revoke("hq").unwrap();
+        pair(
+            &srv.dir,
+            Hex([77; 16]),
+            "hq",
+            signing_key(1).verifying_key().to_bytes(),
+        );
+        assert_ne!(
+            srv.host.paired(&hq.peer).await.expect("re-paired").grant,
+            dest.grant.clone().expect("negotiated under a grant")
+        );
+        let attempt = hq
+            .link
+            .submit(
+                &SendHandle::authorize(dest.clone()),
+                item_to(&hq, &dest, "m-old-grant", "signed for the old grant"),
+            )
+            .await
+            .expect("submitted");
+        let seen = hq
+            .link
+            .observe(&attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            seen.events.last().map(|e| e.receipt.clone()),
+            Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+        );
+        assert_eq!(srv.consent.calls(), 0, "no card opened for it");
+        assert_eq!(
+            srv.receiver.with_mailbox(|mailbox| mailbox
+                .receipt_of(&item_key(&hq, &MessageId::parse("m-old-grant").unwrap()))),
+            None,
+            "nothing reached the mailbox"
+        );
     })
     .await
     .expect("bounded");
