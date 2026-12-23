@@ -29,6 +29,7 @@ pub mod filesystem;
 pub mod hooks;
 pub mod importers;
 pub mod install_id;
+pub mod local_sessions;
 #[cfg(feature = "p2p")]
 pub mod iroh;
 pub mod isolation;

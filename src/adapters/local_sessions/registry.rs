@@ -1,0 +1,523 @@
+//! The per-account live-session registry and one daemon's presence in it.
+//!
+//! Layout (all private to the effective UID):
+//!
+//! ```text
+//! <root>/                      0700, the verified registry
+//!   .registry.lock             0600, serializes publish and reap
+//!   s-<32 hex>/                0700, one incarnation, random and exclusive
+//!     lock                     0600, held (flock) for the incarnation's life
+//!     token                    0600, the private signing seed; never sent
+//!     mesh.sock                0600, the dedicated listener
+//!     registration.json        0600, bounded descriptor, published LAST
+//! ```
+//!
+//! The registration descriptor holds no path: only the selector, the pinned
+//! public key and the daemon PID the client compares with the socket's kernel
+//! credentials. It is renamed into place only after the listener can answer.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use tokio::net::UnixListener;
+
+use super::fsx::{self, DirPolicy, Refusal};
+use super::{MAX_CANDIDATES, MAX_REGISTRATION_BYTES};
+
+const REGISTRY_LOCK: &str = ".registry.lock";
+const INCARNATION_PREFIX: &str = "s-";
+const LOCK_FILE: &str = "lock";
+const TOKEN_FILE: &str = "token";
+const SOCKET_FILE: &str = "mesh.sock";
+const REGISTRATION_FILE: &str = "registration.json";
+const REGISTRATION_TMP: &str = "registration.tmp";
+
+/// A fresh identity for one process start: the opaque selector and the signing
+/// key. Nothing here touches the filesystem; the key is private until
+/// [`Publication::create`] stores its seed.
+pub struct Incarnation {
+    id: [u8; 16],
+    seed: [u8; 32],
+    key: SigningKey,
+}
+
+impl Default for Incarnation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Incarnation {
+    pub fn new() -> Self {
+        let mut id = [0u8; 16];
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut id);
+        OsRng.fill_bytes(&mut seed);
+        Self {
+            id,
+            seed,
+            key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    /// The opaque, non-secret selector: 32 lowercase hex characters. A restart
+    /// or a conversation replacement is a new incarnation and a new selector.
+    pub fn selector(&self) -> String {
+        hex::encode(self.id)
+    }
+
+    pub fn public_key(&self) -> VerifyingKey {
+        self.key.verifying_key()
+    }
+
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.key.sign(message).to_bytes()
+    }
+
+    fn directory_name(&self) -> String {
+        format!("{INCARNATION_PREFIX}{}", self.selector())
+    }
+}
+
+/// The bounded registration descriptor.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub v: u32,
+    pub selector: String,
+    /// Ed25519 public key, lowercase hex.
+    pub public_key: String,
+    /// The daemon process the socket's kernel credentials must name.
+    pub pid: u32,
+}
+
+/// Where the registry lives: `$XDG_RUNTIME_DIR/rustain/sessions`, else a
+/// private `run/sessions` under the account's rustain data directory. Never a
+/// workspace or a shared temporary path.
+pub fn base_path() -> anyhow::Result<PathBuf> {
+    let xdg = crate::infrastructure::utils::env_var_raw("XDG_RUNTIME_DIR");
+    let data = crate::infrastructure::paths::data_dir_path()?;
+    base_from(xdg.as_deref(), &data).map_err(anyhow::Error::from)
+}
+
+/// [`base_path`] over explicit inputs.
+pub fn base_from(xdg_runtime_dir: Option<&str>, data_dir: &Path) -> Result<PathBuf, Refusal> {
+    match xdg_runtime_dir.filter(|value| !value.is_empty()) {
+        Some(xdg) => {
+            let xdg = Path::new(xdg);
+            if !xdg.is_absolute() {
+                return Err(Refusal("XDG_RUNTIME_DIR is not an absolute path"));
+            }
+            Ok(xdg.join("rustain").join("sessions"))
+        }
+        None => Ok(data_dir.join("run").join("sessions")),
+    }
+}
+
+/// Open the registry root through verified descriptors, from `/` down. Returns
+/// `Ok(None)` when it does not exist and `create` is false: absence is an empty
+/// list, never permission to create anything.
+///
+/// The registry location is `<prefix>/<parent>/<leaf>` (`rustain/sessions` or
+/// `run/sessions`). The prefix (`$XDG_RUNTIME_DIR` or the data directory) is the
+/// operator's own spelling, so the system's links in it (`/var/run`, a symlinked
+/// home) are resolved once. Every component of the result, and the two
+/// below it, is then opened without following links and judged on the open
+/// descriptor; the two below it must not be links at all.
+pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
+    if !base.is_absolute()
+        || !base
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(Refusal("the registry location is not a plain absolute path"));
+    }
+    let parts: Vec<OsString> = base
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.len() < 3 {
+        return Err(Refusal("the registry location is too shallow"));
+    }
+    let split = parts.len() - 2;
+    let mut existing = PathBuf::from("/");
+    existing.extend(&parts[..split]);
+    let tail = &parts[split..];
+
+    // Longest existing prefix, with its own links resolved.
+    let mut missing: Vec<OsString> = Vec::new();
+    let canonical = loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(path) => break path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = existing
+                    .file_name()
+                    .ok_or(Refusal("the registry location does not exist"))?
+                    .to_owned();
+                missing.push(name);
+                existing.pop();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if !missing.is_empty() && !create {
+        return Ok(None);
+    }
+    missing.reverse();
+
+    let mut dir = fsx::open_dir(Path::new("/"))?;
+    fsx::check_dir(&dir, DirPolicy::Ancestor)?;
+    for part in canonical.components() {
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        let next = fsx::open_dir(&fsx::through(&dir, name))?;
+        fsx::check_dir(&next, DirPolicy::Ancestor)?;
+        dir = next;
+    }
+
+    let strict: Vec<&OsString> = missing.iter().chain(tail.iter()).collect();
+    for (index, name) in strict.iter().enumerate() {
+        let last = index + 1 == strict.len();
+        let child = fsx::through(&dir, name);
+        let mut made_here = false;
+        if create {
+            match DirBuilder::new().mode(0o700).create(&child) {
+                Ok(()) => made_here = true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let next = match fsx::open_dir(&child) {
+            Ok(next) => next,
+            Err(refusal) if !create && refusal == fsx::MISSING => return Ok(None),
+            Err(refusal) => return Err(refusal),
+        };
+        if made_here {
+            // Our own fresh directory: only undo a restrictive umask.
+            next.set_permissions(Permissions::from_mode(0o700))?;
+        }
+        let policy = if last {
+            DirPolicy::Private
+        } else {
+            DirPolicy::Ancestor
+        };
+        fsx::check_dir(&next, policy)?;
+        dir = next;
+    }
+    Ok(Some(dir))
+}
+
+/// A fixed-format incarnation directory name: `s-` and 32 lowercase hex digits.
+pub fn is_incarnation_name(name: &str) -> bool {
+    name.strip_prefix(INCARNATION_PREFIX)
+        .is_some_and(|id| super::wire::decode_hex::<16>(id).is_some())
+}
+
+/// Registry entry names inside an opened root, bounded by [`MAX_CANDIDATES`].
+/// Returns the fixed-format names and whether more existed than were returned.
+pub fn candidate_names(root: &File) -> Result<(Vec<String>, bool), Refusal> {
+    // Bound the raw scan too, so a flood of junk names cannot spin the lister.
+    const MAX_SCANNED: usize = 4096;
+    let mut names = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+    for entry in std::fs::read_dir(fsx::through(root, "."))? {
+        let entry = entry?;
+        scanned += 1;
+        if scanned > MAX_SCANNED {
+            truncated = true;
+            break;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_incarnation_name(&name) {
+            continue;
+        }
+        if names.len() == MAX_CANDIDATES {
+            truncated = true;
+            break;
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok((names, truncated))
+}
+
+/// One daemon's presence: its private directory, held lifecycle lock and the
+/// descriptor it publishes. Dropping it withdraws the presence.
+pub struct Publication {
+    root: File,
+    name: String,
+    dir: File,
+    lock: Option<File>,
+    withdrawn: bool,
+}
+
+impl Publication {
+    /// Create this incarnation's private directory, lock and token, and bind its
+    /// listener inside it. Nothing is listed yet: call [`Self::publish`] once the
+    /// listener is being served. Stale entries of dead daemons are reaped under
+    /// the registry lock first.
+    pub fn create(
+        base: &Path,
+        incarnation: &Incarnation,
+    ) -> Result<(Self, UnixListener), Refusal> {
+        let root = open_root(base, true)?.ok_or(Refusal("the registry could not be created"))?;
+        let registry_lock = open_registry_lock(&root)?;
+        fsx::lock_exclusive(&registry_lock)?;
+        reap_stale(&root);
+
+        let name = incarnation.directory_name();
+        let dir = fsx::create_private_dir(&fsx::through(&root, &name))?;
+        let lock = fsx::create_private_file(&fsx::through(&dir, LOCK_FILE))?;
+        if !fsx::try_lock_exclusive(&lock)? {
+            return Err(Refusal("the new incarnation is already locked"));
+        }
+        let mut token = fsx::create_private_file(&fsx::through(&dir, TOKEN_FILE))?;
+        token
+            .write_all(hex::encode(incarnation.seed).as_bytes())
+            .map_err(|_| Refusal("a filesystem error"))?;
+        drop(token);
+
+        let mut publication = Self {
+            root,
+            name,
+            dir,
+            lock: Some(lock),
+            withdrawn: false,
+        };
+        // The registry lock is released when `registry_lock` drops at the end of
+        // this function: the incarnation lock is already held, so a concurrent
+        // reaper sees this directory as live.
+        let socket_path = fsx::through(&publication.dir, SOCKET_FILE);
+        let listener = match UnixListener::bind(&socket_path) {
+            Ok(listener) => listener,
+            Err(error) => {
+                publication.withdraw();
+                return Err(error.into());
+            }
+        };
+        let restrict = std::fs::set_permissions(&socket_path, Permissions::from_mode(0o600));
+        if let Err(error) = restrict
+            .map_err(Refusal::from)
+            .and_then(|()| fsx::check_socket(&socket_path))
+        {
+            publication.withdraw();
+            return Err(error);
+        }
+        drop(registry_lock);
+        Ok((publication, listener))
+    }
+
+    /// Publish the complete descriptor atomically, last, after the listener can
+    /// answer.
+    pub fn publish(&self, incarnation: &Incarnation, pid: u32) -> Result<(), Refusal> {
+        let record = Record {
+            v: super::wire::VERSION,
+            selector: incarnation.selector(),
+            public_key: hex::encode(incarnation.public_key().to_bytes()),
+            pid,
+        };
+        let body = serde_json::to_vec(&record).map_err(|_| Refusal("a filesystem error"))?;
+        debug_assert!(body.len() as u64 <= MAX_REGISTRATION_BYTES);
+        let temporary = fsx::through(&self.dir, REGISTRATION_TMP);
+        let mut file = fsx::create_private_file(&temporary)?;
+        file.write_all(&body)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| Refusal("a filesystem error"))?;
+        drop(file);
+        std::fs::rename(&temporary, fsx::through(&self.dir, REGISTRATION_FILE))?;
+        Ok(())
+    }
+
+    /// Withdraw presence: unpublish first, then remove only the files this
+    /// incarnation created and its own directory. Unrecognized content is left
+    /// alone (the directory removal simply fails).
+    pub fn withdraw(&mut self) {
+        if self.withdrawn {
+            return;
+        }
+        self.withdrawn = true;
+        remove_known_files(&self.dir);
+        let _ = std::fs::remove_dir(fsx::through(&self.root, &self.name));
+        self.lock = None;
+    }
+}
+
+impl Drop for Publication {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+fn open_registry_lock(root: &File) -> Result<File, Refusal> {
+    let path = fsx::through(root, REGISTRY_LOCK);
+    match fsx::create_private_file(&path) {
+        Ok(file) => Ok(file),
+        Err(_) => {
+            let file = fsx::open_regular(&path)?;
+            fsx::check_private_file(&file, 0)?;
+            Ok(file)
+        }
+    }
+}
+
+/// Remove the files an incarnation creates, in unpublish-first order. Each name
+/// is removed without following it and failures are ignored: only the exact
+/// known names are touched, never a directory or anything unrecognized.
+fn remove_known_files(dir: &File) {
+    for name in [
+        REGISTRATION_FILE,
+        REGISTRATION_TMP,
+        TOKEN_FILE,
+        SOCKET_FILE,
+        LOCK_FILE,
+    ] {
+        let _ = std::fs::remove_file(fsx::through(dir, name));
+    }
+}
+
+/// Reap incarnation directories whose daemon is gone: fixed-format names whose
+/// directory verifies as private and whose lifecycle lock nobody holds. Only the
+/// known files and the then-empty directory are removed; an entry that does not
+/// verify, or holds anything else, is left exactly as found.
+fn reap_stale(root: &File) {
+    let Ok((names, _)) = candidate_names(root) else {
+        return;
+    };
+    for name in names {
+        let Ok(dir) = fsx::open_dir(&fsx::through(root, &name)) else {
+            continue;
+        };
+        if fsx::check_dir(&dir, DirPolicy::Private).is_err() {
+            continue;
+        }
+        let Ok(lock) = fsx::open_regular(&fsx::through(&dir, LOCK_FILE)) else {
+            continue;
+        };
+        if fsx::check_private_file(&lock, 0).is_err() {
+            continue;
+        }
+        if !matches!(fsx::try_lock_exclusive(&lock), Ok(true)) {
+            continue;
+        }
+        remove_known_files(&dir);
+        let _ = std::fs::remove_dir(fsx::through(root, &name));
+    }
+}
+
+#[cfg(test)]
+impl Incarnation {
+    /// The right process with the wrong key: same selector, fresh signing key.
+    pub(crate) fn impostor_of(&self) -> Incarnation {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Incarnation {
+            id: self.id,
+            seed,
+            key: SigningKey::from_bytes(&seed),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("rustain").join("sessions");
+        (tmp, base)
+    }
+
+    #[test]
+    fn registry_location_follows_xdg_else_the_private_data_directory() {
+        let data = Path::new("/data/rustain");
+        assert_eq!(
+            base_from(Some("/run/user/1000"), data).unwrap(),
+            Path::new("/run/user/1000/rustain/sessions")
+        );
+        assert_eq!(
+            base_from(None, data).unwrap(),
+            Path::new("/data/rustain/run/sessions")
+        );
+        assert_eq!(
+            base_from(Some(""), data).unwrap(),
+            Path::new("/data/rustain/run/sessions")
+        );
+        assert!(
+            base_from(Some("relative/dir"), data).is_err(),
+            "a relative XDG_RUNTIME_DIR is unsafe, never silently replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_entries_are_reaped_but_live_and_unrecognized_ones_are_not() {
+        let (_tmp, base) = base();
+        let live = Incarnation::new();
+        let (_live_pub, _live_listener) = Publication::create(&base, &live).unwrap();
+
+        // A crashed daemon: lock released, nothing withdrawn.
+        let crashed = Incarnation::new();
+        let (mut crashed_pub, crashed_listener) = Publication::create(&base, &crashed).unwrap();
+        drop(crashed_listener);
+        crashed_pub.lock = None;
+        crashed_pub.withdrawn = true;
+        let crashed_dir = base.join(crashed.directory_name());
+        std::fs::write(crashed_dir.join("notes.txt"), b"not ours").unwrap();
+
+        // A fully stale one with nothing unrecognized inside.
+        let gone = Incarnation::new();
+        let (mut gone_pub, gone_listener) = Publication::create(&base, &gone).unwrap();
+        drop(gone_listener);
+        gone_pub.lock = None;
+        gone_pub.withdrawn = true;
+        let gone_dir = base.join(gone.directory_name());
+
+        // Entries that are not incarnation directories, or do not verify.
+        std::fs::create_dir(base.join("keep-me")).unwrap();
+        std::fs::write(base.join("keep-me").join("data"), b"mine").unwrap();
+        let loose = Incarnation::new();
+        let loose_dir = base.join(loose.directory_name());
+        std::fs::create_dir(&loose_dir).unwrap();
+        std::fs::set_permissions(&loose_dir, Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(loose_dir.join("lock"), b"").unwrap();
+
+        let fresh = Incarnation::new();
+        let (_fresh_pub, _fresh_listener) = Publication::create(&base, &fresh).unwrap();
+
+        assert!(base.join(live.directory_name()).is_dir(), "a live lock is never reaped");
+        assert!(!gone_dir.exists(), "a stale, fully known directory is removed");
+        assert!(crashed_dir.is_dir(), "a directory with foreign content stays");
+        assert_eq!(std::fs::read(crashed_dir.join("notes.txt")).unwrap(), b"not ours");
+        assert!(!crashed_dir.join("registration.json").exists());
+        assert_eq!(std::fs::read(base.join("keep-me").join("data")).unwrap(), b"mine");
+        assert!(loose_dir.join("lock").exists(), "an unverified directory is not touched");
+    }
+
+    #[tokio::test]
+    async fn presence_is_withdrawn_in_order_and_leaves_no_trace() {
+        let (_tmp, base) = base();
+        let incarnation = Incarnation::new();
+        let (mut publication, listener) = Publication::create(&base, &incarnation).unwrap();
+        let dir = base.join(incarnation.directory_name());
+        assert!(!dir.join(REGISTRATION_FILE).exists(), "nothing is listed before publish");
+        publication.publish(&incarnation, std::process::id()).unwrap();
+        assert!(dir.join(REGISTRATION_FILE).is_file());
+        drop(listener);
+        publication.withdraw();
+        assert!(!dir.exists());
+        publication.withdraw();
+    }
+}

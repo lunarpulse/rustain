@@ -465,6 +465,14 @@ pub enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// List the live rustain sessions of this account on this machine.
+    /// `sessions list` shows daemons started with `RUSTAIN_LOCAL_SESSIONS=1`
+    /// as an opaque selector and `busy` or `idle`. It is distinct from
+    /// `session list` (saved conversations) and is read-only.
+    Sessions {
+        #[command(subcommand)]
+        action: crate::adapters::cli::sessions::SessionsAction,
+    },
     /// Inspect A2A team activity, manage consent, or send through the daemon.
     /// `team log`, `team status`, and `team untrust` operate offline on the
     /// durable room journal. `team send` requires a running daemon and its
