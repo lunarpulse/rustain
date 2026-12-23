@@ -38,6 +38,10 @@ mod lifecycle;
 pub mod mcp_admission;
 #[cfg(unix)]
 mod pidfile;
+// Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
+#[cfg(unix)]
+#[allow(dead_code)]
+mod peer_session_projection;
 #[cfg(unix)]
 mod policy_startup;
 #[cfg(unix)]
