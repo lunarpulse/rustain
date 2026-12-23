@@ -339,3 +339,104 @@ fn a_read_only_client_decides_nothing_and_opens_nothing() {
     assert!(tick(&mut state).is_empty());
     assert!(state.modal_stack.is_empty());
 }
+
+const NO_CONVERSATION_WORDS: &str = "This daemon holds no peer conversation.";
+
+#[test]
+fn a_bare_talk_on_the_standalone_front_names_a_peer_before_it_takes_any_lease() {
+    let mut state = TuiState::new(80, 24);
+    install_local(&mut state);
+    command(&mut state, None);
+    // The request was invalid: nothing asked the daemon for anything, so no connection was
+    // wanted, none is held and the writer lease was never claimed.
+    assert!(!state.conversation.writer);
+    assert!(!wants_connection(&state));
+    assert!(
+        tick(&mut state).is_empty(),
+        "a bare /talk reached the daemon"
+    );
+    assert!(
+        state
+            .notifications
+            .records()
+            .any(|record| record.message.starts_with("Name the peer"))
+    );
+}
+
+#[test]
+fn a_daemon_that_holds_no_conversation_gets_its_writer_lease_back_from_the_standalone_front() {
+    let mut state = TuiState::new(80, 24);
+    install_local(&mut state);
+    command(&mut state, Some("srv"));
+    assert!(
+        !releases_connection(&state),
+        "the operator asked for a thread: the lease is wanted"
+    );
+    assert!(matches!(
+        tick(&mut state).as_slice(),
+        [ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::Thread { .. }
+        }]
+    ));
+    on_held(
+        &mut state,
+        HeldPeerOutcome::Refused {
+            reason: NO_CONVERSATION_WORDS.to_owned(),
+        },
+    );
+    // What the operator asked for is answered, and the connection (the lease) goes back.
+    assert!(
+        state
+            .notifications
+            .records()
+            .any(|record| record.message == NO_CONVERSATION_WORDS)
+    );
+    assert!(releases_connection(&state));
+    assert!(tick(&mut state).is_empty(), "nothing more is asked of it");
+    // A later request is a new attempt.
+    command(&mut state, Some("srv"));
+    assert!(!releases_connection(&state));
+}
+
+#[test]
+fn an_ordinary_attached_writer_is_not_told_about_a_conversation_it_never_asked_for() {
+    let mut state = rig();
+    // The client's own background list read is the first thing it asks.
+    assert!(matches!(
+        tick(&mut state).as_slice(),
+        [ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::List
+        }]
+    ));
+    on_held(
+        &mut state,
+        HeldPeerOutcome::Refused {
+            reason: NO_CONVERSATION_WORDS.to_owned(),
+        },
+    );
+    assert!(
+        state.notifications.records().next().is_none(),
+        "a writer that asked for nothing was warned"
+    );
+    assert!(tick(&mut state).is_empty(), "it stops asking");
+    // What the operator then asks for is answered: the thread read is refused out loud.
+    command(&mut state, Some("srv"));
+    assert!(matches!(
+        tick(&mut state).as_slice(),
+        [ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::Thread { .. }
+        }]
+    ));
+    on_held(
+        &mut state,
+        HeldPeerOutcome::Refused {
+            reason: NO_CONVERSATION_WORDS.to_owned(),
+        },
+    );
+    assert!(
+        state
+            .notifications
+            .records()
+            .any(|record| record.message == NO_CONVERSATION_WORDS)
+    );
+}

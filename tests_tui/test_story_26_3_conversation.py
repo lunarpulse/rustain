@@ -380,6 +380,53 @@ def test_a_read_only_client_cannot_open_a_conversation_and_a_lost_connection_kee
         assert "you ->" not in _screen_of(local), "a read-only client sent"
 
 
+class DefaultOffScenario(ConversationScenario):
+    """The 26.2 worlds with conversation left at its default: neither profile enables it."""
+
+    def _daemon(self, world):
+        super(ConversationScenario, self)._daemon(world)
+
+
+@MARK
+def test_a_talk_on_a_daemon_that_holds_no_conversation_never_keeps_the_writer_lease(
+        monkeypatch, short_root):
+    """CE2-263-02: on a default-off daemon the standalone front takes no writer lease for a bare
+    `/talk`, and gives it back when the daemon refuses a named one, so the next ordinary attach
+    is the writer; an ordinary attached writer is told nothing it never asked."""
+    width, height = 80, 24
+    binary = _binary()
+    evidence = _evidence("26-3-default-off-")
+    with DefaultOffScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        local = run.front(run.hq, False, "hq-local")
+        time.sleep(1.0)
+        local.send("/talk \r")
+        _says(local, "Name the peer", "the standalone front's bare /talk")
+        # The bare request reached no daemon: an ordinary attach is the writer, and the
+        # background reads it makes of a daemon that holds no conversation say nothing.
+        attached = run.front(run.hq, True, "hq-attached")
+        time.sleep(2.5)
+        screen = _screen_of(attached)
+        assert "attached" in screen, screen
+        assert "Log !" not in screen, "an ordinary writer was warned unasked:\n" + screen
+        attached.send("/talk srv\r")
+        opened = _says(attached, "Conversation · srv", "the writer's own thread frame")
+        assert "A conversation needs the writer" not in opened, "the attach was not the writer"
+        # What it asked for is answered (a warning, in the Log).
+        _says(attached, "Log !1", "the writer's own request answered")
+        attached.stop()
+        # A named request on the standalone front is the operator's: it is answered, and the
+        # connection (the lease) goes back to the daemon.
+        local.send("/talk srv\r")
+        _says(local, "Conversation · srv", "the standalone front's thread frame")
+        _says(local, "Log !2", "the standalone front's answer")
+        time.sleep(1.5)
+        again = run.front(run.hq, True, "hq-attached-again")
+        time.sleep(2.0)
+        again.send("/talk srv\r")
+        after = _says(again, "Conversation · srv", "the next attach holds the lease")
+        assert "A conversation needs the writer" not in after, "the refused front kept the lease"
+
+
 def _answer_cards(evidence, asked, last, name, tui):
     """One look at `name`'s writer: answer what the product asks of any writer, as a person
     would, and write each action down. A card is acted on at most every 0.7 s (a key inside

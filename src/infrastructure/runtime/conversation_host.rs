@@ -137,6 +137,12 @@ impl LocalConversationHost {
             }
         }
         conversation_ui::tick(state);
+        if conversation_ui::releases_connection(state) {
+            // Dropping the sender detaches cleanly: the writer lease goes back to the
+            // daemon, so an ordinary attach elsewhere is the writer again.
+            self.to_daemon = None;
+            return;
+        }
         let frames = conversation_ui::take_outbox(state);
         if frames.is_empty() {
             return;

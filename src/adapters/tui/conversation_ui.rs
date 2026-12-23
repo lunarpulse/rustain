@@ -51,6 +51,8 @@ const HELD_POLL: Duration = Duration::from_millis(2_000);
 const REQUEST_LIFETIME: Duration = Duration::from_secs(20);
 /// Sender attempts followed at once.
 const MAX_TRACKED: usize = 8;
+/// What the daemon answers when it composed no conversation.
+const NO_CONVERSATION: &str = "This daemon holds no peer conversation.";
 /// The sentence for a held card's consequence.
 const CONSEQUENCE: &str = "If you let the agent see it, it reads this as a peer message. \
 It is labelled and approves nothing.";
@@ -210,10 +212,10 @@ pub fn wants_connection(state: &TuiState) -> bool {
 
 /// `/talk <alias>`: open that peer's conversation (or the last one).
 pub fn command(state: &mut TuiState, args: Option<&str>) {
-    if !state.conversation.writer && state.conversation.local_front {
-        set_writer(state, true);
-    }
-    if !state.conversation.writer {
+    // The standalone front takes the daemon's writer lease only for a request that is
+    // worth one, so every check that needs no daemon comes first.
+    let standalone = !state.conversation.writer && state.conversation.local_front;
+    if !state.conversation.writer && !standalone {
         notifications::warning(
             state,
             NoticeSource::Peer,
@@ -237,7 +239,18 @@ pub fn command(state: &mut TuiState, args: Option<&str>) {
             return;
         }
     };
+    if standalone {
+        set_writer(state, true);
+    }
     open(state, &alias);
+}
+
+/// The standalone front holds no daemon connection (and so no writer lease) that it has no
+/// use for: the daemon refused the conversation, or the client is not the writer.
+#[must_use]
+pub fn releases_connection(state: &TuiState) -> bool {
+    state.conversation.local_front
+        && (!state.conversation.writer || state.conversation.unavailable.is_some())
 }
 
 /// Open `alias`'s conversation as the L2 S-THREAD frame. The peer's draft comes back as it
@@ -639,8 +652,21 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
                     .remove(&(payload.peer.clone(), payload.message.clone()));
                 state.conversation.held_wanted = true;
             }
-            if reason == "This daemon holds no peer conversation." {
+            if reason == NO_CONVERSATION {
                 state.conversation.unavailable = Some(reason.clone());
+                // The background list read is the client's own, not the operator's: a daemon
+                // that holds no conversation is the ordinary case and is not announced to a
+                // writer who asked for nothing. A request the operator made is answered.
+                if matches!(
+                    &flight,
+                    Some(InFlight {
+                        request: Request::HeldList,
+                        ..
+                    })
+                ) {
+                    state.needs_redraw = true;
+                    return;
+                }
             }
             // The daemon's gate said this connection is not the writer now: the draft stays,
             // the field turns read-only.
