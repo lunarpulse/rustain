@@ -2229,6 +2229,13 @@ pub(crate) async fn revoke_peer(
             event: None,
         };
     }
+    if let PeerRevokeVerdict::Ambiguous { reason } = &verdict {
+        return PeerOutcome {
+            text: revoke::refused_text(reason),
+            failed: true,
+            event: None,
+        };
+    }
     // Durable-first: the record precedes the removal it describes.
     let mut event = None;
     if let PeerRevokeVerdict::Remove { alias, peer_id } = &verdict {
@@ -3417,6 +3424,54 @@ mod tests {
                 paired_route(&reach_path),
                 "a key-only import cleared the pairing's live route as stale"
             );
+            assert!(peer_authority::is_paired(workspace.path(), "srv"));
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// U262-05: an alias that names two different peers is refused by the command before a
+    /// revocation is recorded or anything is written; the full key of one resolves it.
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    async fn an_alias_naming_two_peers_is_refused_before_anything_is_recorded() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            const RELAY: &str = "https://relay.example/";
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = workspace_p2p_config_path(workspace.path());
+            let journal = PairJournal::for_workspace(workspace.path());
+            journal
+                .begin_pending_routed(ceremony(1), "srv", key_bytes(3), Some(RELAY.into()))
+                .unwrap();
+            journal.commit(&ceremony(1)).unwrap();
+            pin_peer_in_workspace_config(&config_path, "srv", &test_key(9)).unwrap();
+            let ledger = std::fs::read(crate::infrastructure::paths::workspace_p2p_pairing_path(
+                workspace.path(),
+            ))
+            .unwrap();
+            let roster = std::fs::read(&config_path).unwrap();
+            let refused = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert!(
+                refused.failed && refused.event.is_none(),
+                "{}",
+                refused.text
+            );
+            assert!(
+                refused.text.contains("more than one peer"),
+                "{}",
+                refused.text
+            );
+            assert_eq!(
+                ledger,
+                std::fs::read(crate::infrastructure::paths::workspace_p2p_pairing_path(
+                    workspace.path()
+                ))
+                .unwrap()
+            );
+            assert_eq!(roster, std::fs::read(&config_path).unwrap());
+            let by_key = test_key(9).peer_id().unwrap();
+            let done = revoke_peer(workspace.path(), &config_path, by_key.as_str()).await;
+            assert!(!done.failed, "{}", done.text);
             assert!(peer_authority::is_paired(workspace.path(), "srv"));
         })
         .await

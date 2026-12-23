@@ -150,6 +150,8 @@ pub enum PeerRevokeVerdict {
     NothingRecorded,
     /// The roster could not be parsed. Refuse.
     RefuseUnreadable { reason: String },
+    /// The target names more than one peer. Refuse; nothing is recorded or written.
+    Ambiguous { reason: String },
 }
 
 /// Decide what revoking `target` should do. `target` is an alias or a

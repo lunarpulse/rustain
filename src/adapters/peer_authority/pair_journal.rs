@@ -1500,6 +1500,10 @@ impl PairJournal {
             .or_else(|| hits.iter().find(|hit| hit.2 != Source::Owed))
             .or_else(|| hits.first())
         else {
+            // "Nothing is recorded" is a claim about the durable state: what this read saw
+            // may be an earlier revoke's last rename (its completion marker included) whose
+            // directory sync failed, so it is said only after a barrier.
+            self.barrier()?;
             return Ok(RevokeOutcome::NothingRecorded);
         };
         let by_alias = hits.iter().any(|hit| hit.0 == target);
@@ -1513,6 +1517,28 @@ impl PairJournal {
             return Ok(RevokeOutcome::Refused(format!(
                 "{target:?} is the alias of one peer and the key of another, so which is meant \
                  cannot be told; revoke by the other form (alias or full key) of the one you mean"
+            )));
+        }
+        // An alias that names two different identities (two keys, or a key and none, across
+        // the operator roster, the pairings and the held entries) is refused before anything
+        // is written: the operator names the one meant by its full key. The same alias and key
+        // in two owners is one identity, and goes whole.
+        let mut identities: Vec<&Option<String>> = hits
+            .iter()
+            .filter(|hit| hit.0 == target && hit.2 != Source::Owed)
+            .map(|hit| &hit.1)
+            .collect();
+        identities.sort();
+        identities.dedup();
+        if identities.len() > 1 {
+            return Ok(RevokeOutcome::Refused(format!(
+                "{target:?} names more than one peer ({}); revoke the one you mean by its full \
+                 key",
+                identities
+                    .iter()
+                    .map(|key| key.as_deref().unwrap_or("an entry with no pinned key"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
         let alias = if first.0.is_empty() {
@@ -1551,6 +1577,8 @@ impl PairJournal {
             for alias in doomed {
                 remove_peer_locked(&self.config_path, alias, &lock).map_err(JournalError::Write)?;
             }
+            // The removal is reported only once its rename is durable.
+            self.barrier()?;
         } else {
             // Durable first: the fence precedes every removal, and is written under this
             // lock, so a ceremony cannot slip in between.

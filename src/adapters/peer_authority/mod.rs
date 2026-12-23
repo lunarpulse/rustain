@@ -1353,6 +1353,25 @@ pub fn revoke_target(
         }
         EffectivePeers::Populated(rows) => rows,
     };
+    let by_alias: Vec<&EffectivePeer> = rows.iter().filter(|row| row.alias == target).collect();
+    let by_key: Vec<&EffectivePeer> = rows
+        .iter()
+        .filter(|row| row.peer_id.as_ref().is_some_and(|id| id.as_str() == target))
+        .collect();
+    let mut identities: Vec<&Option<PeerId>> = by_alias.iter().map(|row| &row.peer_id).collect();
+    identities.sort();
+    identities.dedup();
+    if identities.len() > 1
+        || (!by_alias.is_empty()
+            && !by_key.is_empty()
+            && by_key.iter().any(|row| row.alias != target))
+    {
+        return PeerRevokeVerdict::Ambiguous {
+            reason: format!(
+                "{target:?} names more than one peer; revoke the one you mean by its full key"
+            ),
+        };
+    }
     let hit = rows.iter().find(|row| {
         row.alias == target || row.peer_id.as_ref().is_some_and(|id| id.as_str() == target)
     });

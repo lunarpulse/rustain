@@ -112,6 +112,11 @@ pub(crate) struct RosterImage {
     pub(crate) pre: String,
     /// The entries to remove.
     pub(crate) removals: Vec<PinImage>,
+    /// The removal was begun: recorded durably **before** the rewrite, so a replay that finds
+    /// it set cannot tell a pin that was never removed from one that was removed and put
+    /// back, and removes nothing.
+    #[serde(default)]
+    pub(crate) applying: bool,
     /// Digest of the roster once the step is done (none: not done yet).
     pub(crate) post: Option<String>,
 }
@@ -395,6 +400,7 @@ fn start(journal: &PairJournal, lock: &P2pConfigWriteLock) -> Result<(), Journal
         record.roster = Some(RosterImage {
             pre: roster_digest(config_path).map_err(JournalError::Unreadable)?,
             removals,
+            applying: false,
             post: None,
         });
     }
@@ -470,6 +476,18 @@ fn resume(
     mut record: MigrationRecord,
 ) -> Result<(), JournalError> {
     let config_path = journal.config_path();
+    // An intent that wants a pin removed and carries no roster image is not one this build
+    // wrote (it predates the image): what it would remove cannot be bound to the roster it
+    // was planned from, so it is refused, never completed with the removal skipped.
+    if record.roster.is_none() && record.pairings.iter().any(|migrated| migrated.remove_pin) {
+        return Err(JournalError::Unreadable(
+            "a recorded migration intent wants a pin removed but carries no image of the roster \
+             it was planned from: it was written by a build this one cannot complete it for. \
+             Nothing is authorised from it; restore the pairing journal from before the move or \
+             remove .rustain/p2p-migration.json after reviewing `rustain peer list`"
+                .to_owned(),
+        ));
+    }
 
     // The saved routes of the revokes the earlier build still owed go first (idempotent).
     let mut ledger = journal.load_ledger()?;
@@ -537,7 +555,7 @@ fn apply_roster(
     record: &mut MigrationRecord,
 ) -> Result<(), JournalError> {
     let config_path = journal.config_path();
-    let Some(image) = record.roster.as_ref() else {
+    let Some(image) = record.roster.clone() else {
         return Ok(());
     };
     if image.post.is_some() {
@@ -553,31 +571,49 @@ fn apply_roster(
         .collect();
     let still_there = carries_any(config_path, &entries).map_err(JournalError::Unreadable)?;
     let now = roster_digest(config_path).map_err(JournalError::Unreadable)?;
-    if still_there && now == image.pre {
+    if still_there && !image.applying && now == image.pre {
+        // The first pass, on exactly the roster the plan was made from: the removal is
+        // recorded as begun (durably) before it is made.
+        if let Some(image) = record.roster.as_mut() {
+            image.applying = true;
+        }
+        save(&path_for(config_path), record)?;
+        reached(config_path, "applying")?;
         remove_exact_locked(config_path, &entries, lock).map_err(JournalError::Write)?;
     } else if still_there {
-        // The roster is no longer what the plan was made from (a hand edit, a successor's
-        // pin): none of it is removed on the old judgement, and what an earlier revoke owed
-        // is held for the operator's decision instead.
-        let owed: Vec<PinImage> = image
+        // A replay after the removal was begun, or a roster that is no longer the one the
+        // plan was made from: a pin that is still there cannot be bound to the write the
+        // plan meant, so none of them is removed and each is held for the operator's
+        // decision (`peer revoke` resolves it).
+        let present: Vec<PinImage> = image
             .removals
             .iter()
-            .filter(|pin| pin.owed)
+            .filter(|pin| {
+                carries_any(
+                    config_path,
+                    &[ExactEntry {
+                        alias: pin.alias.clone(),
+                        key: pin.key.clone(),
+                    }],
+                )
+                .unwrap_or(true)
+            })
             .cloned()
             .collect();
-        for pin in owed {
+        for pin in present {
             if let Some(key) = pin.key
                 && !record
                     .held
                     .iter()
-                    .any(|h| h.alias == pin.alias && h.peer == key)
+                    .any(|held| held.alias == pin.alias && held.peer == key)
             {
                 record.held.push(Held {
                     ceremony: None,
                     alias: pin.alias,
                     peer: key,
-                    reason: "the roster changed after the migration planned its removal, so \
-                             whether the pin is still the one an earlier revoke owed is not known"
+                    reason: "the migration could not tell whether this pin is still the one it \
+                             planned to remove (its removal was begun before a restart, or the \
+                             roster changed after the plan)"
                         .to_owned(),
                 });
             }

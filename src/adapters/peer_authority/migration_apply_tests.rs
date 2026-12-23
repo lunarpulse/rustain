@@ -285,8 +285,8 @@ fn a_held_pairing_grants_nothing_blocks_its_identity_and_is_resolved_only_by_a_r
 }
 
 /// W4 at the **actual** parent-directory sync, at each file the migration writes (the
-/// recorded intent, the journal, the roster, the complete marker, the removal of the old
-/// provenance): while the sync keeps failing, the pairing's peer is unknown and a retry
+/// recorded intent, the journal, the removal's begun marker, the roster, its post-image
+/// record, the complete marker, the removal of the old provenance): while the sync keeps failing, the pairing's peer is unknown and a retry
 /// refuses at the barrier; an unrelated operator pin stays confirmed and admitted; the
 /// healed retry finishes the migration and admits the pairing exactly.
 #[test]
@@ -294,9 +294,11 @@ fn a_failed_directory_sync_at_each_migration_file_keeps_the_pairing_unknown_unti
     for (skip, file) in [
         (1, "the recorded intent"),
         (2, "the journal"),
-        (3, "the roster"),
-        (4, "the complete marker"),
-        (5, "the provenance removal"),
+        (3, "the removal's begun marker"),
+        (4, "the roster"),
+        (5, "the roster's post-image record"),
+        (6, "the complete marker"),
+        (7, "the provenance removal"),
     ] {
         let fx = Fx::new();
         operator_owned(&fx, "mine", 4);
@@ -333,8 +335,17 @@ fn a_failed_directory_sync_at_each_migration_file_keeps_the_pairing_unknown_unti
         }
         dir_sync_fault::heal(&rustain);
         fx.journal.recover().unwrap();
-        assert_eq!(pairing_of(&fx, 3).as_ref(), Some(&tuple), "{file}");
-        assert_eq!(roster_aliases(&fx), ["mine"], "{file}");
+        if skip == 3 {
+            // The removal's begun marker reached the file and was not confirmed: the healed
+            // retry cannot tell whether the removal was made, so it is not made, and the pin
+            // is held for the operator's decision.
+            assert_eq!(pairing_of(&fx, 3), None, "{file}");
+            assert_eq!(unknown_for(&fx, 3), Some(Component::Migration), "{file}");
+            assert_eq!(roster_aliases(&fx), ["mine", "srv"], "{file}");
+        } else {
+            assert_eq!(pairing_of(&fx, 3).as_ref(), Some(&tuple), "{file}");
+            assert_eq!(roster_aliases(&fx), ["mine"], "{file}");
+        }
         assert!(fx.admitted(4), "{file}");
     }
 }
@@ -520,6 +531,11 @@ fn a_replay_never_removes_a_successor_pin_from_a_roster_that_moved_on() {
         "the replay removed a pin written after the plan"
     );
     assert!(matches!(record(&fx), MigrationState::Present(r) if r.phase == Phase::Complete));
+    assert_eq!(
+        unknown_for(&fx, 3),
+        Some(Component::Migration),
+        "a pin that could not be bound to the planned write was not held"
+    );
 }
 
 /// What an owed revoke covers and the roster no longer matches the plan for (someone edited
@@ -542,4 +558,81 @@ fn an_owed_removal_the_roster_moved_away_from_is_held_not_dropped() {
         "a pin was removed on a plan the roster had moved away from"
     );
     assert_eq!(unknown_for(&fx, 3), Some(Component::Migration));
+}
+
+// ── U262-02 (round 2): refuse or hold, never reconcile ─────────────────────────────────
+
+/// An intent that wants a pin removed and carries no roster image (written before the image
+/// existed) is refused, never committed with the removal skipped: the pairing stays unknown,
+/// the roster is untouched, and no completion marker is written.
+#[test]
+fn an_intent_that_wants_a_pin_removed_but_has_no_roster_image_is_refused() {
+    let fx = Fx::new();
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
+    crash::stop_after(&fx.config(), "intent");
+    assert!(fx.journal.recover().is_err());
+    let path = migration::path_for(&fx.config());
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(
+        doc["pairings"][0]["remove_pin"].as_bool().unwrap(),
+        "premise"
+    );
+    doc.as_object_mut().unwrap().remove("roster");
+    std::fs::write(&path, doc.to_string()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            fx.journal.recover(),
+            Err(JournalError::Unreadable(why)) if why.contains("no image of the roster")
+        ));
+    }
+    assert_eq!(roster_aliases(&fx), ["srv"], "the roster was touched");
+    assert!(matches!(record(&fx), MigrationState::Present(r) if r.phase == Phase::Intent));
+    assert!(!fx.admitted(3));
+}
+
+/// A crash after the removal was begun, and before it was recorded as done: the replay finds
+/// the pin still there and cannot tell never-removed from removed-and-put-back, so it
+/// removes nothing and holds it. A roster that moved before the removal holds the retained
+/// ceremony-only pin too.
+#[test]
+fn a_replay_that_cannot_bind_a_pin_to_the_original_write_holds_it_and_deletes_nothing() {
+    let fx = Fx::new();
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
+    crash::stop_after(&fx.config(), "applying");
+    assert!(fx.journal.recover().is_err());
+    assert_eq!(
+        roster_aliases(&fx),
+        ["srv"],
+        "premise: crashed before the removal"
+    );
+    fx.journal.recover().unwrap();
+    assert_eq!(
+        roster_aliases(&fx),
+        ["srv"],
+        "a replay deleted a pin it could not bind"
+    );
+    assert_eq!(unknown_for(&fx, 3), Some(Component::Migration));
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Removed {
+            operator_pin: true,
+            ..
+        })
+    ));
+    assert!(roster_aliases(&fx).is_empty());
+
+    // The roster moved between the intent and the removal: the retained pin is held.
+    let fx = Fx::new();
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
+    crash::stop_after(&fx.config(), "ledger");
+    assert!(fx.journal.recover().is_err());
+    pin_peer_in_workspace_config(&fx.config(), "edited", &pinned(6)).unwrap();
+    fx.journal.recover().unwrap();
+    assert_eq!(roster_aliases(&fx), ["edited", "srv"]);
+    assert_eq!(
+        unknown_for(&fx, 3),
+        Some(Component::Migration),
+        "a retained ceremony-only pin was left decided over a roster that moved"
+    );
 }

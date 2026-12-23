@@ -657,12 +657,37 @@ fn a_collision_across_the_owners_is_refused_and_an_existing_one_fails_closed_for
         authority::resolve_alias(fx.ws(), "mine"),
         authority::AliasResolution::Peer(peer(4))
     );
-    // `peer revoke srv` resolves the conflict by removing both owners.
+    // `peer revoke srv` names two peers: it refuses before writing anything, and the full key
+    // of each resolves its own identity.
+    let before = [
+        std::fs::read(&fx.journal.path).unwrap(),
+        std::fs::read(fx.config()).unwrap(),
+    ];
     assert!(matches!(
         fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Refused(why)) if why.contains("more than one peer")
+    ));
+    assert_eq!(
+        before,
+        [
+            std::fs::read(&fx.journal.path).unwrap(),
+            std::fs::read(fx.config()).unwrap()
+        ],
+        "an ambiguous alias revoke wrote"
+    );
+    assert!(matches!(
+        fx.journal.revoke(peer(3).as_str()),
+        Ok(RevokeOutcome::Removed {
+            pairing: true,
+            operator_pin: false,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fx.journal.revoke(peer(9).as_str()),
         Ok(RevokeOutcome::Removed {
             operator_pin: true,
-            pairing: true,
+            pairing: false,
             ..
         })
     ));
@@ -1022,4 +1047,53 @@ fn every_consumer_answers_unknown_for_a_conflicted_or_fenced_identity() {
     ));
     drop(guard);
     assert_eq!(authority::admitted_route(fx.ws(), &peer(3)), None);
+}
+
+// ── U262-04 (round 2): absence is said only on durable state ─────────────────────────────
+
+/// "Nothing recorded" and the removal of an operator pin in a workspace that never paired
+/// are reported only after a barrier: a rename whose directory sync failed (the roster's
+/// removal, or an earlier revoke's completion marker) is visible and not durable.
+#[test]
+fn a_revoke_never_reports_absence_over_a_directory_sync_that_failed() {
+    // Never paired: the pin's removal cannot be confirmed, and neither can its absence.
+    let fx = Fx::new();
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(3)).unwrap();
+    dir_sync_fault::inject(&fx.rustain(), None);
+    assert!(
+        fx.journal.revoke("srv").is_err(),
+        "the removal's own sync failed"
+    );
+    assert!(
+        fx.journal.revoke("srv").is_err(),
+        "an undurable removal was reported as 'nothing recorded'"
+    );
+    assert!(fx.journal.revoke("ghost").is_err());
+    dir_sync_fault::heal(&fx.rustain());
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::NothingRecorded)
+    ));
+
+    // Paired: after a revoke finished, a retry over a failing sync is no absence either.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Removed { .. })
+    ));
+    dir_sync_fault::inject(&fx.rustain(), None);
+    assert!(
+        matches!(
+            fx.journal.revoke("srv"),
+            Err(JournalError::DurabilityUnknown(_))
+        ),
+        "a completion marker that is not confirmed durable was reported as absence"
+    );
+    dir_sync_fault::heal(&fx.rustain());
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::NothingRecorded)
+    ));
 }
