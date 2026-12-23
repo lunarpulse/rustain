@@ -49,6 +49,10 @@ pub enum Surface {
     /// The Adapters window (Story 21.7 A21): global, one at a time; its payload is
     /// `TuiState.adapters_window` (a snapshot of the port and MCP health taken at open).
     Adapters,
+    /// S-THREAD · peer conversation (Story 26.3): global, one at a time; its payload is
+    /// `TuiState.conversation` (read models, drafts) and its painted title is the frame's
+    /// `tool_title` (`Conversation · <alias>`).
+    PeerThread,
     /// The History window (Story 21.7 A21): global, one at a time; its payload is
     /// `TuiState.history_window` (a snapshot of the session index, re-read when the index
     /// changed). Local only: the attached host has no session index.
@@ -89,6 +93,7 @@ impl Surface {
             #[cfg(feature = "session-visit")]
             Self::SessionVisit => "Session Visit",
             Self::Adapters => "Adapters",
+            Self::PeerThread => "Conversation",
             Self::History => "History",
             Self::Tour => "Tour",
         }
@@ -122,6 +127,7 @@ impl Surface {
             #[cfg(feature = "session-visit")]
             Self::SessionVisit => Context::SessionVisit,
             Self::Adapters => Context::Adapters,
+            Self::PeerThread => Context::PeerThread,
             Self::History => Context::History,
             Self::Tour => Context::Tour,
         }
@@ -148,6 +154,7 @@ impl Surface {
                 | Self::AgentWindow
                 | Self::TaskWindow
                 | Self::Adapters
+                | Self::PeerThread
                 | Self::History
                 | Self::Tour
         )

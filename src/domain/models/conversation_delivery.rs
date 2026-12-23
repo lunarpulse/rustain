@@ -69,6 +69,13 @@ name_type!(/** A thread the conversation runs in. */ ThreadId);
 name_type!(/** One message; unique per sending principal. */ MessageId);
 name_type!(/** One sender-side dispatch attempt. */ AttemptId);
 name_type!(/** A same-user session or owned-child family (no pairing generation). */ LocalPrincipal);
+name_type!(
+    /** The receiver-issued identifier of the one qualified pairing grant a conversation
+    is bound to (a digest of the exact authority tuple, never a generation looked up
+    after the fact). Negotiation, signed content and receipts carry it; a frame whose
+    grant is not the receiver's *current* qualified grant is refused. */
+    GrantId
+);
 
 /// The receiver-issued, never-restored identity of one receiving session.
 ///
@@ -109,7 +116,7 @@ pub enum Principal {
 }
 
 /// The quota/fence identity: a peer re-pairing or reconnecting stays one key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PrincipalKey {
     Peer(PeerId),
     Local(LocalPrincipal),
@@ -130,6 +137,10 @@ impl Principal {
 pub struct DestinationBinding {
     pub principal: Principal,
     pub incarnation: SessionIncarnation,
+    /// The receiver's grant this destination was negotiated under. Present for a paired
+    /// destination (the receiver issued it in its offer); absent for a local one.
+    #[serde(default)]
+    pub grant: Option<GrantId>,
 }
 
 /// Who wrote a local item.
@@ -367,6 +378,9 @@ pub enum EvidenceApplied {
     Late,
 }
 
+/// The most times one attempt may shift between `queued` and `held`.
+const MAX_SAME_RANK_SHIFTS: u8 = 4;
+
 /// An ordered receipt refused because it would move an attempt backwards.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("receipt does not follow the attempt's current state")]
@@ -388,6 +402,11 @@ pub struct AttemptRecord {
     /// Authenticated evidence that arrived after the attempt turned `Unknown`;
     /// it never rewrites `receipt`.
     pub late: Option<DeliveryReceipt>,
+    /// How many times the receiver moved this attempt between `queued` and `held`
+    /// (its wake quota parking work, a writer releasing it). Bounded, so a receiver
+    /// cannot flip an attempt back and forth without end.
+    #[serde(default)]
+    pub shifts: u8,
     pub created_unix_ms: u64,
     /// End of the validity/observation horizon; a live uncertainty is kept
     /// until then.
@@ -425,6 +444,7 @@ impl AttemptRecord {
             dispatch_possible: true,
             receipt: None,
             late: None,
+            shifts: 0,
             created_unix_ms,
             observe_until_unix_ms,
         }
@@ -457,14 +477,12 @@ impl AttemptRecord {
             (None, _) => true,
             // The same milestone again is not a transition.
             (Some(prev), _) if *prev == next => false,
-            // Same rank: only a held item becoming queued (its release) is a step
-            // forward. Queued -> held or one hold reason -> another is not, so a peer
-            // cannot flip an attempt between them without bound.
+            // Same rank: the receiver parks queued work (`queued -> held`, a wake limit
+            // reached after it said queued), a writer releases it (`held -> queued`) or
+            // the reason changes. Each is real news, but only `MAX_SAME_RANK_SHIFTS` of
+            // them, so no receiver can flip an attempt back and forth without bound.
             (Some(prev), _) if prev.rank().is_some() && prev.rank() == next.rank() => {
-                matches!(
-                    (prev, &next),
-                    (DeliveryReceipt::Held(_), DeliveryReceipt::Queued)
-                )
+                self.shifts < MAX_SAME_RANK_SHIFTS
             }
             (Some(prev), _) => match prev.rank() {
                 None => false,
@@ -476,6 +494,13 @@ impl AttemptRecord {
         }
         if matches!(next, DeliveryReceipt::NotSent(_)) {
             self.dispatch_possible = false;
+        }
+        if self
+            .receipt
+            .as_ref()
+            .is_some_and(|prev| prev.rank().is_some() && prev.rank() == next.rank())
+        {
+            self.shifts += 1;
         }
         self.receipt = Some(next);
         Ok(())
@@ -496,6 +521,9 @@ impl AttemptRecord {
             LastConfirmed::Queued | LastConfirmed::Held => 1,
             LastConfirmed::Admitted => 2,
         };
+        if self.is_same_rank_late(evidence) {
+            return self.shifts < MAX_SAME_RANK_SHIFTS && self.late.as_ref() != Some(evidence);
+        }
         match evidence.rank() {
             // A milestone adds news only past what is already confirmed and past any
             // late milestone already held.
@@ -513,13 +541,33 @@ impl AttemptRecord {
         }
     }
 
+    /// Late `queued`/`held` evidence that differs from the confirmed milestone of the
+    /// same rank (a late release of what was last confirmed held, or a late park of
+    /// what was last confirmed queued): the same rank, a different state.
+    fn is_same_rank_late(&self, evidence: &DeliveryReceipt) -> bool {
+        evidence.rank() == Some(1)
+            && matches!(
+                self.last_confirmed(),
+                LastConfirmed::Queued | LastConfirmed::Held
+            )
+            && evidence.milestone() != self.last_confirmed()
+            && self.late.as_ref().is_none_or(|old| old.rank() == Some(1))
+    }
+
+    fn store_late(&mut self, evidence: DeliveryReceipt) {
+        if self.is_same_rank_late(&evidence) {
+            self.shifts += 1;
+        }
+        self.late = Some(evidence);
+    }
+
     /// Record authenticated late evidence for an attempt already `Unknown`.
     pub fn note_late(&mut self, evidence: DeliveryReceipt) -> Result<(), ReceiptRegression> {
         if !matches!(self.receipt, Some(DeliveryReceipt::Unknown(_))) {
             return Err(ReceiptRegression);
         }
         if self.late_improves(&evidence) {
-            self.late = Some(evidence);
+            self.store_late(evidence);
         }
         Ok(())
     }
@@ -537,7 +585,7 @@ impl AttemptRecord {
             if !self.late_improves(&evidence) {
                 return Err(ReceiptRegression);
             }
-            self.late = Some(evidence);
+            self.store_late(evidence);
             return Ok(EvidenceApplied::Late);
         }
         self.advance(evidence).map(|()| EvidenceApplied::Advanced)
@@ -805,14 +853,14 @@ pub enum HeldDecision {
 }
 
 /// A retained item as the reset snapshot presents it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotItem {
     pub item: ConversationItem,
     pub receipt: DeliveryReceipt,
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptMilestone {
     pub attempt: AttemptId,
     pub thread: ThreadId,
@@ -820,7 +868,7 @@ pub struct AttemptMilestone {
     pub receipt: DeliveryReceipt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub items: Vec<SnapshotItem>,
     pub attempts: Vec<AttemptMilestone>,
@@ -829,11 +877,14 @@ pub struct Snapshot {
     pub watermark: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Arrived(Box<ConversationItem>),
+    /// A change of one item's receipt. The message id alone is unique only per sending
+    /// principal, so the event names the whole key: whoever follows it (the receipt
+    /// publisher, a thread view) joins on `(principal, message)`, never on the id.
     Item {
-        message: MessageId,
+        key: ItemKey,
         receipt: DeliveryReceipt,
     },
     Attempt {
@@ -843,20 +894,20 @@ pub enum EventKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationEvent {
     pub seq: u64,
     pub thread: ThreadId,
     pub kind: EventKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchRefusal {
     StaleHandle,
     ForeignCursor,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchResult {
     Events {
         events: Vec<ConversationEvent>,
@@ -870,7 +921,7 @@ pub enum WatchResult {
 }
 
 /// One item in a mailbox: unique per sending principal.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemKey {
     pub principal: PrincipalKey,
     pub message: MessageId,

@@ -90,6 +90,8 @@ pub enum DecisionKind {
     /// A pairing with a server agent, from the pasted link to its outcome
     /// (Story 26.2).
     Pair,
+    /// A message a paired peer sent that waits for the writer (Story 26.3).
+    PeerMessage,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -123,6 +125,7 @@ impl DecisionKind {
             | Self::PeerAdd
             | Self::TeamRetract
             | Self::Pair
+            | Self::PeerMessage
             | Self::Fork => Context::DecisionConfirm,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
@@ -173,6 +176,7 @@ impl DecisionKind {
             Self::Ticket => "Ticket",
             Self::ReplyArrived => "Reply arrived",
             Self::Pair => "Pair",
+            Self::PeerMessage => "Peer message",
         }
     }
 
@@ -212,6 +216,7 @@ impl DecisionKind {
             Self::Ticket => "Decision: Ticket",
             Self::ReplyArrived => "Decision: Reply arrived",
             Self::Pair => "Decision: Pair",
+            Self::PeerMessage => "Decision: Peer message",
         }
     }
 
@@ -520,8 +525,20 @@ impl DecisionKind {
                 ]
             }
             Self::Pair => pair_rail(PairRail::Compare),
+            Self::PeerMessage => peer_message_rail(),
         }
     }
+}
+
+/// The held peer message's rail: release exactly this message, discard it, or set it aside.
+fn peer_message_rail() -> Vec<(String, &'static str)> {
+    let confirm = |command: CardCmd| keymap::render::rail(Context::DecisionConfirm, command);
+    let esc = keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc);
+    vec![
+        (confirm(CardCmd::Yes), "Let the agent see it"),
+        (confirm(CardCmd::No), "Discard"),
+        (esc, "Later"),
+    ]
 }
 
 /// The Pair frame's rail for the keys it offers now: after `y` only `n` and Later
@@ -618,6 +635,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
                 ]
             }
             DecisionSubject::Pair(payload) => pair_rail(payload.rail),
+            DecisionSubject::PeerMessage(_) => peer_message_rail(),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
                 .rail()
@@ -854,6 +872,8 @@ pub enum DecisionSubject {
     ReplyArrived(Box<super::reply::ReplyPayload>),
     /// The pairing's stage; its text is the item's detail.
     Pair(Box<PairPayload>),
+    /// One held peer message: exactly which, at which generation; its text is the detail.
+    PeerMessage(Box<super::peer_message::PeerMessagePayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

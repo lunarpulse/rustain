@@ -10,6 +10,8 @@ pub mod block_viewer;
 pub mod clipboard;
 #[allow(dead_code)]
 pub mod color_detect;
+pub mod conversation_thread;
+pub mod conversation_ui;
 pub mod decision_queue;
 pub mod editor_suspend;
 pub mod effort;

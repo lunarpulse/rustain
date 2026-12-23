@@ -382,7 +382,8 @@ pub fn render(
             badges
                 .pair_waiting
                 .then(|| "1 pairing waiting for the writer".to_owned())
-        });
+        })
+        .or_else(|| badges.stage.clone());
     let reserved_width = reminder.as_deref().map_or(0, |text| geom::cells(text) + 1)
         + cue.as_deref().map_or(0, |text| geom::cells(text) + 1);
     // The focused tool's `[Enter] Inspect` cue (one gap cell included) is reserved against
@@ -680,7 +681,7 @@ const EFFORT_WIDE_COLUMNS: u16 = 120;
 /// What the status row's right edge may add beside the hint: the unseen
 /// warning/error badge and the waiting-decision cue. A bare `u64` is a badge
 /// with no decisions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBadges {
     pub unseen: u64,
     pub decisions: usize,
@@ -691,6 +692,8 @@ pub struct NoticeBadges {
     pub asks: usize,
     /// Story 26.2: a read-only mirror was told a pairing waits for the writer.
     pub pair_waiting: bool,
+    /// Story 26.3: the newest conversation send's receipt line, `-> srv [steer] queued 3s`.
+    pub stage: Option<String>,
     /// Story 21.3 A10: the rightmost segment (`^X menu` / pending prefix).
     pub tail: crate::adapters::tui::keymap::render::StatusTail,
     /// Story 22.2: the conversation's effort, when it is not the provider's own.
@@ -705,6 +708,7 @@ impl From<u64> for NoticeBadges {
             mirror_waiting: 0,
             asks: 0,
             pair_waiting: false,
+            stage: None,
             tail: Default::default(),
             effort: None,
         }
@@ -2048,7 +2052,7 @@ mod tests {
         let (mut chipped, mut badge_only) = (Vec::new(), Vec::new());
         for len in 1..usize::from(width) {
             let bare = draw_fit(width, model, len, hint, unseen, None);
-            let with = draw_fit(width, model, len, hint, unseen, Some(chip));
+            let with = draw_fit(width, model, len, hint, unseen, Some(chip.clone()));
             let (tail, badge) = (bare.contains("^X menu"), bare.contains("Log !"));
             assert!(
                 !tail || with.contains("^X menu"),
@@ -2231,10 +2235,10 @@ mod tests {
             82,
             "{bare}"
         );
-        let row = draw(120, Some(low));
+        let row = draw(120, Some(low.clone()));
         assert!(row.contains(" │ effort L? │ ctx: 0/1m (0%)"), "{row}");
         assert!(row.trim_end().ends_with("^X menu"), "{row}");
-        let row = draw(123, Some(low));
+        let row = draw(123, Some(low.clone()));
         assert!(row.contains(" │ effort L? │ "), "{row}");
         assert!(row.trim_end().ends_with("^X menu"), "{row}");
         let row = draw(124, Some(low));

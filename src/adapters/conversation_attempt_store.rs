@@ -42,7 +42,16 @@ pub struct FileAttemptStore {
     owner_lock: Mutex<Option<std::fs::File>>,
 }
 
-/// Take the directory's exclusive owner lock without waiting.
+/// How long a refused owner lock is retried before the directory is called another
+/// process's.
+/// `flock` belongs to the open file description, which a `fork` copies: a sibling thread
+/// that spawns a process holds a copy of every descriptor until its `exec` closes it
+/// (`O_CLOEXEC`), so a lock whose owner already closed it can stay held for that window.
+/// A real second owner never lets go, so it is still refused, after this wait.
+const OWNER_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
+const OWNER_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Take the directory's exclusive owner lock, waiting at most [`OWNER_LOCK_PATIENCE`].
 fn acquire_owner_lock(dir: &Path) -> Result<Option<std::fs::File>, AttemptStoreError> {
     #[cfg(unix)]
     {
@@ -56,18 +65,21 @@ fn acquire_owner_lock(dir: &Path) -> Result<Option<std::fs::File>, AttemptStoreE
             .mode(0o600)
             .open(dir.join(LOCK_NAME))
             .map_err(|_| AttemptStoreError::Unwritable)?;
-        // SAFETY: `file` owns a valid descriptor for the whole call.
-        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if locked != 0 {
-            return Err(
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
-                    AttemptStoreError::Busy
-                } else {
-                    AttemptStoreError::Unwritable
-                },
-            );
+        let give_up = std::time::Instant::now() + OWNER_LOCK_PATIENCE;
+        loop {
+            // SAFETY: `file` owns a valid descriptor for the whole call.
+            let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if locked == 0 {
+                return Ok(Some(file));
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                return Err(AttemptStoreError::Unwritable);
+            }
+            if std::time::Instant::now() >= give_up {
+                return Err(AttemptStoreError::Busy);
+            }
+            std::thread::sleep(OWNER_LOCK_POLL);
         }
-        Ok(Some(file))
     }
     #[cfg(not(unix))]
     {
@@ -95,10 +107,19 @@ impl FileAttemptStore {
             None
         };
         let owned = owner_lock.is_some() || (dir.is_dir() && cfg!(not(unix)));
-        let mut records: Vec<AttemptRecord> = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(AttemptStoreError::Unreadable),
+        // Without the lock nothing is read either: a directory (and records) another
+        // owner creates after the check above is not ours to recover or rewrite. The
+        // first write takes the lock and reloads the file under it (`ensure_owner`).
+        let mut records: Vec<AttemptRecord> = if owned {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return Err(AttemptStoreError::Unreadable),
+            }
+        } else {
+            Vec::new()
         };
         // Every record is recovered (no short-circuit): count the changed ones.
         let recovered = records

@@ -1110,6 +1110,20 @@ impl TransportOwner {
             }),
         }
     }
+
+    /// Bind the paired-conversation sender (Story 26.3). Only the daemon's conversation
+    /// composition calls this, and only when the operator's policy enabled conversation;
+    /// without it the owner refuses every conversation request.
+    #[must_use]
+    pub fn with_conversation(
+        mut self,
+        link: std::sync::Arc<crate::adapters::rap::ConversationLink>,
+    ) -> Self {
+        std::sync::Arc::get_mut(&mut self.core)
+            .expect("an owner that is not yet shared")
+            .conversation = Some(link);
+        self
+    }
 }
 
 #[cfg(all(unix, feature = "p2p"))]
@@ -1818,7 +1832,7 @@ impl OwnerCore {
                         // The 26.2 revoke event, as this daemon sees it: pending
                         // conversation work from or for the peer is refused now.
                         if let Some(link) = &self.conversation {
-                            link.peer_revoked(&peer);
+                            link.peer_revoked(&peer).await;
                         }
                         PeerOwnerOutcome::Done
                     }
@@ -3299,23 +3313,6 @@ mod tests {
                 .expect("read")
                 .starts_with("tomb:")
         );
-    }
-
-    /// Bind a conversation sender. Test-only until the composition root of slice 6
-    /// exists: there is deliberately no way to turn this on in a running daemon.
-    /// (Declared here, not beside the owner, so the production text of the file stays
-    /// whole for the source ratchets that split at the first `#[cfg(test)]`.)
-    #[cfg(all(unix, feature = "p2p"))]
-    impl TransportOwner {
-        pub(crate) fn with_conversation(
-            mut self,
-            link: std::sync::Arc<crate::adapters::rap::ConversationLink>,
-        ) -> Self {
-            std::sync::Arc::get_mut(&mut self.core)
-                .expect("an owner that is not yet shared")
-                .conversation = Some(link);
-            self
-        }
     }
 
     fn test_key(seed: u8) -> PinnedKey {
@@ -6053,6 +6050,8 @@ mod owner_tests {
                 (*peer == self.peer).then(|| PairedPeer {
                     alias: "b".into(),
                     generation: 1,
+                    grant: crate::domain::models::conversation_delivery::GrantId::parse("g1")
+                        .unwrap(),
                 })
             }
             fn receives_from(&self, _: &PeerId) -> bool {
@@ -6071,7 +6070,7 @@ mod owner_tests {
                 Ok(())
             }
             fn reply_accepted(&self, _: &AskHandle) {}
-            fn peer_revoked(&self, peer: &PeerId) {
+            async fn peer_revoked(&self, peer: &PeerId) {
                 self.revoked.lock().push(peer.clone());
             }
             fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
@@ -6107,6 +6106,8 @@ mod owner_tests {
                         v: WIRE_VERSION,
                         to: envelope.signer.peer_id.as_str().to_owned(),
                         incarnation: SessionIncarnation::from_bytes([5; 16]),
+                        grant: crate::domain::models::conversation_delivery::GrantId::parse("g1")
+                            .unwrap(),
                     }
                 } else {
                     Answer::Verdict {
@@ -6309,6 +6310,7 @@ mod send_tests {
                     .collect(),
                 next,
                 terminal,
+                decision_pending: false,
             },
         }
     }

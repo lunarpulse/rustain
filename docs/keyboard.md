@@ -397,6 +397,22 @@ Also inherits: Inspector body.
 | `Ctrl+P` | Open the command palette above the Adapters window | local, attached | portable |  |
 | `Ctrl+Q` | Ask to quit without closing the Adapters window | local, attached | portable |  |
 
+## Peer conversation
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Esc` | Park the draft and return to the frame beneath; the draft is kept | local, attached | portable |  |
+| `Ctrl+C` | Park the draft and return to the frame beneath without cancelling work | local, attached | portable |  |
+| `Tab` | Move between the Reply field and the Delivery row | local, attached | portable |  |
+| `Left` | Choose the previous Delivery (steer, queue, interrupt, hold) while the Delivery row has the keys | local, attached | portable |  |
+| `Right` | Choose the next Delivery (steer, queue, interrupt, hold) while the Delivery row has the keys | local, attached | portable |  |
+| `Enter` | Insert a newline into the draft; Enter never sends | local, attached | portable |  |
+| `Ctrl+X Enter` | Send the draft to this peer once, with the chosen Delivery; the peer's policy still decides | local, attached | portable |  |
+| `Up` | Select the previous ask waiting for a reply as the reply's target | local, attached | portable |  |
+| `Down` | Select the next ask waiting for a reply as the reply's target | local, attached | portable |  |
+| `Backspace` | Delete the last character of the draft | local, attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the conversation; the draft is kept | local, attached | portable |  |
+
 ## Mission Control
 
 Also inherits: Inspector body.

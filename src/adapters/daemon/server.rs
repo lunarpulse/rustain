@@ -69,10 +69,11 @@ mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
 pub mod conversation_policy;
 pub mod conversation_scheduler;
+pub mod conversation_surface;
 mod rap_inbound;
 pub use rap_inbound::{
     Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
-    TurnScope, VerifiedArrival, monotonic_ms,
+    TurnScope, VerifiedArrival, WorkspaceGrantAuthority, grant_id, monotonic_ms,
 };
 mod reply_acts;
 mod retro_share;
@@ -81,6 +82,8 @@ mod team;
 use team::TeamSendPayload;
 #[cfg(test)]
 mod attach_audience_tests;
+#[cfg(test)]
+mod held_audience_tests;
 mod turn_interrupt;
 
 /// Per-connection bounded writer queue depth. A connection that cannot keep up is
@@ -605,6 +608,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::PeerOwnerResult { .. }
+            | DaemonFrame::HeldPeerMessages { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -894,6 +898,9 @@ struct ConnRegistry {
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
     removal_wake: Arc<std::sync::OnceLock<watch::Sender<u64>>>,
+    /// The highest connection id of a writer that has left the registry (ids only grow).
+    /// A writer whose id is at or below it is gone, whatever `last_writer_conn_id` says.
+    writers_gone: Arc<AtomicU64>,
 }
 
 impl ConnRegistry {
@@ -935,6 +942,13 @@ impl ConnRegistry {
     }
 
     fn remove(&mut self, id: u64) {
+        if self
+            .conns
+            .iter()
+            .any(|c| c.id == id && c.mode == AttachMode::ReadWrite)
+        {
+            self.writers_gone.fetch_max(id, Ordering::SeqCst);
+        }
         let was_writer = self.conns.iter().any(|c| {
             c.id == id && c.mode == AttachMode::ReadWrite && c.tier == ConnectionTier::TrustedLocal
         });
@@ -1348,6 +1362,8 @@ pub struct AttachServer {
     next_conn_id: AtomicU64,
     /// Connection id of the most recently granted ReadWrite attachment.
     last_writer_conn_id: AtomicU64,
+    /// See [`ConnRegistry::writers_gone`]; shared with the registry.
+    writers_gone: Arc<AtomicU64>,
     approval_gate: Arc<ApprovalGate>,
     turn_serial: Arc<Mutex<()>>,
     fence_tx: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
@@ -1419,6 +1435,7 @@ pub struct AttachServer {
     /// once by a composition that opts in; no composition does until slice 6, so by
     /// default no turn has a conversation hook and nothing is scheduled.
     conversation_session: std::sync::OnceLock<ConversationSession>,
+    held_surface: std::sync::OnceLock<Arc<conversation_surface::ConversationSurface>>,
     /// Generations of cancelled turns whose hook tree could not be proved stopped.
     /// The scheduler reads the outcome of the exact generation it cancelled; the last
     /// few are kept.
@@ -2009,11 +2026,13 @@ impl AttachServer {
                     ))
                 });
         let approval_gate = Arc::new(ApprovalGate::default());
+        let writers_gone = Arc::new(AtomicU64::new(0));
         Arc::new_cyclic(|_weak| Self {
             core,
             conversation,
             registry: Arc::new(Mutex::new(ConnRegistry {
                 removal_wake: approval_gate.writer_removed.clone(),
+                writers_gone: Arc::clone(&writers_gone),
                 ..ConnRegistry::default()
             })),
             domain_tx,
@@ -2021,6 +2040,7 @@ impl AttachServer {
             blocked_waiting: Arc::new(AtomicUsize::new(0)),
             next_conn_id: AtomicU64::new(1),
             last_writer_conn_id: AtomicU64::new(0),
+            writers_gone,
             approval_gate,
             turn_serial: Arc::new(Mutex::new(())),
             fence_tx: Mutex::new(None),
@@ -2044,6 +2064,7 @@ impl AttachServer {
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
             conversation_session: std::sync::OnceLock::new(),
+            held_surface: std::sync::OnceLock::new(),
             unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
@@ -2204,6 +2225,30 @@ impl AttachServer {
             })
             .ok()
             .map(|()| scheduler)
+    }
+
+    /// Give the writer's held-message frames a surface (once). Without one they are refused.
+    pub fn bind_held_surface(
+        &self,
+        surface: Arc<conversation_surface::ConversationSurface>,
+    ) -> bool {
+        self.held_surface.set(surface).is_ok()
+    }
+
+    /// The writer's consent route for conversation content: the same consent card every
+    /// RAP frame uses, enforced (a daemon with no consent manager refuses conversation).
+    #[must_use]
+    pub fn conversation_consent(self: &Arc<Self>) -> Arc<dyn SenderConsent> {
+        Arc::new(DaemonPeerConsumer::new(Arc::downgrade(self)))
+    }
+
+    /// Advertise the conversation tool to this daemon's agent (once; see
+    /// `DaemonCore::bind_conversation_tool`).
+    pub fn bind_conversation_tool(
+        &self,
+        tool: Arc<crate::adapters::rap::ConversationTool>,
+    ) -> bool {
+        self.core.bind_conversation_tool(tool)
     }
 
     /// Clone the configured peer front door for sibling network listeners.
@@ -4519,6 +4564,11 @@ impl AttachServer {
             }
             ClientFrame::Pair { action } => {
                 self.pair_frame(conn_id, mode, tier, action).await;
+            }
+            ClientFrame::HeldPeerMessages { action } => {
+                let outcome = self.held_peer_messages(conn_id, mode, tier, action).await;
+                self.send_to(conn_id, DaemonFrame::HeldPeerMessages { outcome })
+                    .await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps

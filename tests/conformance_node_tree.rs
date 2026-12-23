@@ -621,7 +621,11 @@ fn test_import_site_count_pinned() {
     // `#[cfg(test)]` modules, to prove the Agents-row offer/open binding against real
     // delegations and the bridge's lookup spawn. Production receives the composed
     // runtime; no new tree instance, no domain/executor or TUI concrete-tree coupling.
-    const EXPECTED: usize = 36;
+    // 36 -> 37 (Story 26.3): `adapters/daemon/conversation_compose/tests.rs` builds the
+    // local message bus behind the real verified-peer front door for the production-composition
+    // witnesses (`NodeTree::new()` in the `#[cfg(test)]` module only). No new tree instance in
+    // production and no domain/executor or TUI concrete-tree coupling.
+    const EXPECTED: usize = 37;
 
     let src_files = collect_rs_files("src");
     assert!(!src_files.is_empty());

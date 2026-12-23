@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+pub mod conversation_grants;
 #[cfg(unix)]
 pub mod daemon_proc;
 #[cfg(unix)]

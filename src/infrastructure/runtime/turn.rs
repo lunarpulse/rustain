@@ -1289,6 +1289,16 @@ async fn run_turn_body(
                 {
                     mailbox.unsent();
                 }
+                // The last decision before the block goes anywhere: the authority it was
+                // admitted under is decided again now, with nothing but this request's
+                // assembly between this and the provider open. A block that no longer
+                // stands is dropped (its items are already settled as revoked).
+                if let Some(taken) = injection.as_ref()
+                    && !turn_cancel.is_cancelled()
+                    && !taken.confirmed().await
+                {
+                    drop(injection.take());
+                }
                 // The conversation block rides this request alone; the sink watches the
                 // adapter's own evidence for it and reports the final witness when the
                 // call ends, however it ends. Nothing here proves admission.

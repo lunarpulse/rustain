@@ -319,6 +319,7 @@ pub fn render(
                             asks: crate::adapters::tui::mission_control::attention::count(state),
                             tail: leader_tail,
                             effort: state.effort_view.chip(),
+                            stage: crate::adapters::tui::conversation_ui::stage_receipt(state),
                             ..Default::default()
                         },
                     );

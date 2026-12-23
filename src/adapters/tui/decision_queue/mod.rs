@@ -22,6 +22,7 @@ mod kinds;
 mod list;
 mod memory;
 pub mod pair;
+pub mod peer_message;
 mod permission;
 mod plan;
 mod proposal;

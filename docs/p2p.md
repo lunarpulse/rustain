@@ -22,6 +22,45 @@ The verbs themselves compile in every build. In a build without the feature,
 peer transport", while `peer invite`, `peer add`, `peer list`,
 `peer show`, and `peer revoke` are transport-independent and work normally.
 
+## Paired conversation
+
+The conversation path is separate from `ping` and `share`. A confirmed current
+pairing, a running peer-transport daemon and explicit conversation opt-in on
+**both** hosts are required; a pin alone is not a pairing. See
+[daemon configuration](daemon.md#paired-conversation-policy) for the
+operator-owned policy and writer surfaces.
+
+```sh
+printf '%s' 'Please check the deployment' | rustain peer send server
+printf '%s' 'Is it ready?' | rustain peer send server --ask agent --mode queue
+printf '%s' 'Yes' | rustain peer send server --reply-to THREAD/MESSAGE
+```
+
+`peer send` reads one nonempty message of at most 32 KiB from standard input.
+`--ask agent|operator` requests a reply; `--reply-to THREAD/MESSAGE` answers
+an open ask from that peer and cannot be combined with `--ask` or `--thread`.
+`--thread` continues a named thread for a non-reply. `--wait` sets the
+observation deadline in seconds (default 60). The sender does not take the
+writer lease, decide a held message, or automatically resend.
+
+Delivery choices are `steer` (default: after the current step, in the next
+request), `queue` (after the current turn), `hold` (wait for the receiving
+writer), and `interrupt`. Interrupt cancellation is not available in this
+build: the receiver refuses an interrupt as not permitted, whatever its
+policy says, and the running step finishes. The receiver can hold even other
+modes: its policy, wake limits or cold start may require it. A pending consent decision can initially appear as
+`unavailable`, not a typed pending result.
+
+The body-free status lines distinguish `queued` or `held` in the receiver's
+mailbox, `admitted` by the provider, and `answered` by a locally matched
+reply; none means that work finished. `unknown` is not proof of failure:
+the message may have arrived, so it is not resent automatically. Late
+evidence is labelled separately. Empty or oversized input, an invalid reply
+handle, an unavailable local send record, absent conversation opt-in, and an
+unqualified pairing can refuse a send. The receiver can also refuse consent,
+expired or revoked authority, a stale interrupt, a full mailbox, or an
+invalid or already-consumed reply parent.
+
 ## What `peer` manages
 
 Every verb in this family uses `.rustain/p2p.json` as the operator's transport

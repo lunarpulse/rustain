@@ -152,23 +152,54 @@ impl ConversationScheduler {
             Boundary::Idle if running.is_some() || !self.port.idle() => Boundary::StepResult,
             other => other,
         };
-        let scheduled = self.receiver.schedule(boundary, running.as_ref());
+        // The last decision before anything is activated, staged or cancelled: every
+        // peer with waiting work is judged again against its pairing as it stands now
+        // (a fresh cross-process decision on a blocking worker). Work bound to a grant
+        // that no longer qualifies is refused here, so a revoked peer's item can
+        // neither start a turn nor fire a cancel. The schedule below acts only on the
+        // items this decision found qualified: work that arrived after its read waits
+        // for the next decision.
+        let fenced = {
+            let receiver = Arc::clone(&self.receiver);
+            tokio::task::spawn_blocking(move || receiver.fence())
+                .await
+                .unwrap_or_default()
+        };
+        let scheduled = self
+            .receiver
+            .schedule_fenced(boundary, running.as_ref(), &fenced);
         let mut ran = Ran {
             cancelled: scheduled.cancelled,
             held: scheduled.held.len(),
-            refused: scheduled.refused.len(),
+            refused: scheduled.refused.len() + fenced.retired.len(),
             ..Ran::default()
         };
-        if let (true, Some(replacement)) = (scheduled.cancelled, scheduled.replacement) {
-            // The receiver gates the staged replacement from the moment it fired the
-            // cancel; it opens only when the cancelled generation's cleanup is proved,
-            // for this run and for any concurrent turn-end nudge alike. If this run is
-            // dropped before it judges, the gate closes on the failure side.
-            let mut judge = CleanupJudge {
-                receiver: &self.receiver,
-                replacement,
-                judged: false,
-            };
+        let mut fired = scheduled.cancelled;
+        // The replacement is gated from the instant its interrupt was selected. If this
+        // run is dropped before it judges, the gate closes on the failure side.
+        let mut judge = scheduled.replacement.map(|replacement| CleanupJudge {
+            receiver: &self.receiver,
+            replacement,
+            judged: false,
+        });
+        if let (Some(pending), Some(judge)) = (&scheduled.pending_cancel, judge.as_mut()) {
+            // The selected interrupt's own grant is decided afresh at the cancellation
+            // boundary, immediately before the token is fired.
+            let receiver = Arc::clone(&self.receiver);
+            let pending = pending.clone();
+            fired = tokio::task::spawn_blocking(move || receiver.commit_cancel(&pending))
+                .await
+                .unwrap_or(false);
+            ran.cancelled = fired;
+            if !fired {
+                ran.refused += 1;
+                judge.settle(false);
+            }
+        }
+        if let (true, Some(mut judge)) = (fired, judge) {
+            // The receiver gates the staged replacement from the moment its cancel was
+            // selected; it opens only when the cancelled generation's cleanup is proved,
+            // for this run and for any concurrent turn-end nudge alike.
             let generation = running.as_ref().map_or(0, |turn| turn.generation);
             let proved = matches!(
                 tokio::time::timeout(self.cleanup_bound, self.port.turn_ended(generation)).await,

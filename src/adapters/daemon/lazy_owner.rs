@@ -24,6 +24,7 @@ pub(super) struct LazyPeerOwner {
     server: Weak<AttachServer>,
     workspace: std::path::PathBuf,
     shutdown: CancellationToken,
+    selection: crate::domain::models::profile::ProfileSelection,
     task: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -32,12 +33,14 @@ impl LazyPeerOwner {
         server: &Arc<AttachServer>,
         workspace: &std::path::Path,
         shutdown: CancellationToken,
+        selection: crate::domain::models::profile::ProfileSelection,
     ) -> Arc<Self> {
         Arc::new(Self {
             cell: tokio::sync::OnceCell::new(),
             server: Arc::downgrade(server),
             workspace: workspace.to_path_buf(),
             shutdown,
+            selection,
             task: parking_lot::Mutex::new(None),
         })
     }
@@ -61,11 +64,17 @@ impl LazyPeerOwner {
         )
         .load_or_generate()
         .map_err(|error| error.to_string())?;
+        let conversation = super::conversation_compose::ConversationDeps {
+            server: Arc::clone(&server),
+            selection: self.selection.clone(),
+            attempts_dir: None,
+        };
         let listener = super::compose_p2p_listener(
             &self.workspace,
             handler,
             signer.transport_secret_key_bytes(),
             self.shutdown.child_token(),
+            Some(&conversation),
         )
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -74,11 +83,11 @@ impl LazyPeerOwner {
             "pairing composed this daemon's peer transport"
         );
         *self.task.lock() = Some(listener.task);
-        Ok(Arc::new(TransportOwner::new(
-            listener.transport,
-            self.workspace.clone(),
-            signer,
-        )))
+        let owner = TransportOwner::new(listener.transport, self.workspace.clone(), signer);
+        Ok(Arc::new(match listener.conversation {
+            Some(link) => owner.with_conversation(link),
+            None => owner,
+        }))
     }
 }
 

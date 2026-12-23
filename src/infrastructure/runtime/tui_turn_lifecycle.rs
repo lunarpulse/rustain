@@ -52,6 +52,11 @@ pub trait ConversationRequestHook: Send + Sync {
     /// acceptance of the exact request; a hook never hands out a block when it is
     /// `false` and refuses what would have been eligible.
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection>;
+    /// The last decision before a taken block goes on a provider request: whether the
+    /// authority each item was admitted under still stands, decided afresh. Blocking
+    /// (a fresh cross-process decision), so the turn runs it on a blocking worker. A
+    /// `false` settles the block's items and nothing of it may be sent.
+    fn confirm(&self, id: u64) -> bool;
     /// Whether the scheduler has staged work for the next request of a turn it is
     /// starting itself (idle, turn end or an authorized interrupt). Such a block
     /// rides that turn's *first* request instead of waiting for a step result.
@@ -89,6 +94,22 @@ impl TakenBlock {
             hook: std::sync::Arc::clone(hook),
             injection: Some(injection),
         }
+    }
+
+    /// The id of the taken block.
+    pub(crate) fn id(&self) -> Option<u64> {
+        self.injection.as_ref().map(|taken| taken.id)
+    }
+
+    /// Decide again, immediately before the block goes on a request, whether the
+    /// authority it was admitted under still stands. A block that no longer stands is
+    /// dropped by the caller (the hook has already settled its items).
+    pub(crate) async fn confirmed(&self) -> bool {
+        let Some(id) = self.id() else { return false };
+        let hook = std::sync::Arc::clone(&self.hook);
+        tokio::task::spawn_blocking(move || hook.confirm(id))
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn tokens(&self) -> usize {

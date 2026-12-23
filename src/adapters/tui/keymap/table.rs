@@ -203,11 +203,13 @@ fn palette_command_target(name: &str, args: Option<&str>) -> PaletteTarget {
             LegacySurface
         }
         ("fanout", Some(_)) => LegacySurface,
+        // `/talk <alias>` opens a stack frame (Story 26.3) from either host.
+        ("talk", Some(_)) => NoLegacySurface,
         (
             "new" | "clear" | "export" | "deactivate" | "mode" | "plan" | "compact" | "config"
             | "persona" | "memory" | "session" | "tools" | "channels" | "scheduler" | "context"
             | "fanout" | "team" | "peer" | "artifact" | "ml" | "quit" | "notifications" | "pair"
-            | "detach" | "resume-all-tasks" | "reorder-task",
+            | "talk" | "detach" | "resume-all-tasks" | "reorder-task",
             None,
         ) => NoLegacySurface,
         ("mode", Some("plan" | "normal" | "autoedit" | "yolo"))
@@ -367,6 +369,7 @@ pub fn all_rows() -> Vec<Binding> {
         super::table_nav::ROWS,
         super::table_panels::ROWS,
         super::table_mission::ROWS,
+        super::table_conversation::ROWS,
         super::table_overlay::ROWS,
         super::table_permission::ROWS,
         super::table_card::ROWS,

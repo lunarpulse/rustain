@@ -11,6 +11,7 @@ pub(crate) mod attach_interrupt;
 mod attach_keys_split_tests;
 #[cfg(unix)]
 pub mod attach_loop;
+pub mod conversation_host;
 pub mod decision_effects;
 pub mod effort_bridge;
 pub(crate) mod error_notices;

@@ -586,6 +586,31 @@ fn pair_lines(
         .collect()
 }
 
+/// A held peer message: the heading, the reason, the peer's own words inside `│ ` rows (the
+/// text is only ever drawn as body, so it can forge no heading), the consequence.
+fn peer_message_lines(item: &DecisionItem, _width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    item.detail
+        .lines()
+        .enumerate()
+        .map(|(index, text)| {
+            let text: String = text
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let style = if text.starts_with('│') {
+                Style::default().fg(theme.colors.fg_primary)
+            } else if index == 0 {
+                Style::default()
+                    .fg(theme.colors.fg_primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.colors.fg_secondary)
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect()
+}
+
 /// The unscrolled body of a live, non-permission item at `width`.
 fn build_body(
     item: &DecisionItem,
@@ -715,6 +740,9 @@ fn build_body(
         }
         DecisionSubject::Pair(payload) => {
             wrap_lines(pair_lines(item, payload, width, theme), width)
+        }
+        DecisionSubject::PeerMessage(_) => {
+            wrap_lines(peer_message_lines(item, width, theme), width)
         }
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
@@ -1593,7 +1621,8 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         DecisionSubject::Text
         | DecisionSubject::LargeImage(_)
         | DecisionSubject::Delete(_)
-        | DecisionSubject::Pair(_) => item.detail.clone(),
+        | DecisionSubject::Pair(_)
+        | DecisionSubject::PeerMessage(_) => item.detail.clone(),
     }
 }
 /// Stream raw recipient source to a counting sink first, then to the clipboard buffer.

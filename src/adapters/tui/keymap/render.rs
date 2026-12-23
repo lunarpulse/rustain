@@ -201,6 +201,17 @@ pub fn rail(context: Context, command: impl Into<CommandId>) -> String {
     format!("[{}]", rail_key(context, command))
 }
 
+/// The bracketed compact key of a row (`[^X Enter]`), as the status tips paint a sequence.
+/// `[?]` when the context has no such row.
+pub fn rail_compact(context: Context, command: impl Into<CommandId>) -> String {
+    let command = command.into();
+    let label = table()
+        .iter()
+        .find(|row| row.context == context && row.command == command)
+        .map_or_else(|| "?".to_owned(), |row| row.compact_label());
+    format!("[{label}]")
+}
+
 /// Two keys of one rail item joined by a slash (`PgUp/PgDn`).
 pub fn rail_pair(
     context: Context,

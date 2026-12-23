@@ -165,6 +165,9 @@ pub fn compose(
                 state,
                 modal.title(),
             ),
+            Surface::PeerThread => {
+                crate::adapters::tui::conversation_ui::render(frame, rect, state, modal.title());
+            }
             Surface::History => crate::adapters::tui::widgets::history_inspector::render(
                 frame,
                 rect,
@@ -340,6 +343,7 @@ pub fn compose(
                 | Surface::AgentWindow
                 | Surface::TaskWindow
                 | Surface::Adapters
+                | Surface::PeerThread
                 | Surface::History
                 | Surface::Tour => theme.colors.accent,
                 #[cfg(feature = "session-visit")]

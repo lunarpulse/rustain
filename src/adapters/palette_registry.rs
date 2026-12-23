@@ -537,7 +537,7 @@ mod tests {
         let mut reg = PaletteRegistry::new();
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.all_entries().len(), 55); // 48 + 1 agents + 1 adapters + 1 tasks surface entry (21-7, 7-C/7-D) + /tour (21-14) + /steer (23-14) + /effort (22-2) + /pair (26-2); /detach is attached-only
+        assert_eq!(reg.all_entries().len(), 56); // 48 + 1 agents + 1 adapters + 1 tasks surface entry (21-7, 7-C/7-D) + /tour (21-14) + /steer (23-14) + /effort (22-2) + /pair (26-2) + /talk (26-3); /detach is attached-only
         assert!(reg.all_entries().iter().any(|e| e.name == "/notifications"));
         assert!(reg.all_entries().iter().any(|e| e.name == "/login"));
         assert!(reg.all_entries().iter().any(|e| e.name == "/models"));
@@ -560,7 +560,7 @@ mod tests {
         );
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.all_entries().len(), 55); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2)
+        assert_eq!(reg.all_entries().len(), 56); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2) + /pair (26-2) + /talk (26-3)
     }
 
     #[test]
@@ -576,20 +576,20 @@ mod tests {
         assert_eq!(reg.all_entries().len(), 1);
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.slash_entries.len(), 55); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2)
+        assert_eq!(reg.slash_entries.len(), 56); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2)
         assert_eq!(reg.registered_entries.len(), 1);
-        assert_eq!(reg.all_entries().len(), 56);
+        assert_eq!(reg.all_entries().len(), 57);
         assert!(reg.all_entries().iter().any(|e| e.name == "claude-sonnet"));
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.all_entries().len(), 56);
+        assert_eq!(reg.all_entries().len(), 57);
         assert!(reg.all_entries().iter().any(|e| e.name == "claude-sonnet"));
 
         reg.register(make_entry("gpt-4o", "OpenAI model", PaletteScope::Model));
-        assert_eq!(reg.all_entries().len(), 57);
+        assert_eq!(reg.all_entries().len(), 58);
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.all_entries().len(), 57);
+        assert_eq!(reg.all_entries().len(), 58);
     }
 
     fn populated() -> PaletteRegistry {
