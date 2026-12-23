@@ -105,6 +105,16 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// The cramped explanation: as much of it as fits, then the closing `(<peer>'s policy decides)`.
+fn compact_caveat(full: &str, tail: &str, width: usize) -> String {
+    let tail_width = unicode_width::UnicodeWidthStr::width(tail);
+    if tail_width + 2 >= width {
+        return clip(tail, width);
+    }
+    let head = full.strip_suffix(tail).unwrap_or(full).trim_end();
+    format!("{}… {tail}", clip(head, width - tail_width - 2))
+}
+
 fn clock(ms: u64) -> String {
     let secs = ms / 1_000;
     format!(
@@ -115,10 +125,11 @@ fn clock(ms: u64) -> String {
     )
 }
 
-fn head_of(turn: &Turn, host_to: &str) -> String {
+/// `peer` is the other side of the thread: a peer turn is to `you`, every other turn is to `peer`.
+fn head_of(turn: &Turn, peer: &str) -> String {
     let (from, to) = match &turn.speaker {
         Speaker::Peer(_) => (turn.speaker.label(), "you".to_owned()),
-        other => (other.label(), host_to.to_owned()),
+        other => (other.label(), peer.to_owned()),
     };
     let mut head = format!(
         "{} {from} -> {to} [{}]",
@@ -167,84 +178,101 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
         });
     }
 
-    // The compose area, from the bottom up.
-    let mut bottom: Vec<Row> = Vec::new();
-    let mode = if active {
-        compose.mode()
-    } else {
-        DeliveryMode::Steer
-    };
-    let rail = if compose.lease() == Lease::Observer {
-        READ_ONLY_SENTENCE.to_owned()
-    } else if compose.field() == Field::Delivery && active {
-        "[Left/Right] Choose  [Tab] Reply  [^X Enter] Send  [Esc] Park".to_owned()
-    } else {
-        "[^X Enter] Send  [Tab] Delivery  [Esc] Park".to_owned()
-    };
-    bottom.push(Row {
-        text: clip(&rail, width),
-        kind: RowKind::Rail,
-    });
-    // The caveat always ends in `(<peer>'s policy decides)`: it wraps rather than clips.
-    let caveat = wrap_words(&delivery_caveat(peer, mode, frame.peer.idle), width);
-    for row in caveat.into_iter().rev() {
-        bottom.push(Row {
-            text: row,
-            kind: RowKind::Caveat,
-        });
-    }
-    let mark = |m: DeliveryMode| if m == mode { "(*)" } else { "( )" };
-    let focus = if active && compose.field() == Field::Delivery {
-        '>'
-    } else {
-        ' '
-    };
-    bottom.push(Row {
-        text: clip(
-            &format!(
-                "{focus}{} steer {} queue {} interrupt {} hold",
-                mark(DeliveryMode::Steer),
-                mark(DeliveryMode::Queue),
-                mark(DeliveryMode::Interrupt),
-                mark(DeliveryMode::Hold)
-            ),
-            width,
-        ),
-        kind: RowKind::Delivery,
-    });
-    // The draft: its last rows, so the caret end is always visible; at most three.
-    let draft = if active {
-        visible(compose.text(peer))
-    } else {
-        String::new()
-    };
-    let (field_rows, _) = wrap_text(&draft, width.saturating_sub(2).max(1), usize::MAX);
-    let skip = field_rows.len().saturating_sub(3);
-    let mut shown: Vec<String> = field_rows.into_iter().skip(skip).collect();
-    if shown.is_empty() {
-        shown.push(String::new());
-    }
-    let last = shown.len() - 1;
-    for (at, row) in shown.into_iter().enumerate() {
-        let caret = if at == last
-            && active
-            && compose.field() == Field::Reply
-            && compose.lease() == Lease::Writer
-        {
-            "_"
+    // The compose area, from the bottom up. `compact` is the cramped form: the explanation
+    // keeps one row (its tail, which names whose policy decides, always stays) and the draft one.
+    let bottom_rows = |compact: bool| -> Vec<Row> {
+        let mut bottom: Vec<Row> = Vec::new();
+        let mode = if active {
+            compose.mode()
         } else {
-            ""
+            DeliveryMode::Steer
+        };
+        let rail = if compose.lease() == Lease::Observer {
+            READ_ONLY_SENTENCE.to_owned()
+        } else if compose.field() == Field::Delivery && active {
+            "[Left/Right] Choose  [Tab] Reply  [^X Enter] Send  [Esc] Park".to_owned()
+        } else {
+            "[^X Enter] Send  [Tab] Delivery  [Esc] Park".to_owned()
         };
         bottom.push(Row {
-            text: clip(&format!("> {row}{caret}"), width),
-            kind: RowKind::Field,
+            text: clip(&rail, width),
+            kind: RowKind::Rail,
         });
+        // The caveat always ends in `(<peer>'s policy decides)`: it wraps rather than clips.
+        let caveat_text = delivery_caveat(peer, mode, frame.peer.idle);
+        let caveat = if compact {
+            vec![compact_caveat(
+                &caveat_text,
+                &format!("({peer}'s policy decides)"),
+                width,
+            )]
+        } else {
+            wrap_words(&caveat_text, width)
+        };
+        for row in caveat.into_iter().rev() {
+            bottom.push(Row {
+                text: row,
+                kind: RowKind::Caveat,
+            });
+        }
+        let mark = |m: DeliveryMode| if m == mode { "(*)" } else { "( )" };
+        let focus = if active && compose.field() == Field::Delivery {
+            '>'
+        } else {
+            ' '
+        };
+        bottom.push(Row {
+            text: clip(
+                &format!(
+                    "{focus}{} steer {} queue {} interrupt {} hold",
+                    mark(DeliveryMode::Steer),
+                    mark(DeliveryMode::Queue),
+                    mark(DeliveryMode::Interrupt),
+                    mark(DeliveryMode::Hold)
+                ),
+                width,
+            ),
+            kind: RowKind::Delivery,
+        });
+        // The draft: its last rows, so the caret end is always visible; at most three.
+        let draft = if active {
+            visible(compose.text(peer))
+        } else {
+            String::new()
+        };
+        let (field_rows, _) = wrap_text(&draft, width.saturating_sub(2).max(1), usize::MAX);
+        let skip = field_rows.len().saturating_sub(if compact { 1 } else { 3 });
+        let mut shown: Vec<String> = field_rows.into_iter().skip(skip).collect();
+        if shown.is_empty() {
+            shown.push(String::new());
+        }
+        let last = shown.len() - 1;
+        for (at, row) in shown.into_iter().enumerate() {
+            let caret = if at == last
+                && active
+                && compose.field() == Field::Reply
+                && compose.lease() == Lease::Writer
+            {
+                "_"
+            } else {
+                ""
+            };
+            bottom.push(Row {
+                text: clip(&format!("> {row}{caret}"), width),
+                kind: RowKind::Field,
+            });
+        }
+        bottom.push(Row {
+            text: clip(&compose.reply_label(frame.model), width),
+            kind: RowKind::Label,
+        });
+        bottom.reverse();
+        bottom
+    };
+    let mut bottom = bottom_rows(false);
+    if height.saturating_sub(fixed_top.len() + bottom.len()) < 3 {
+        bottom = bottom_rows(true);
     }
-    bottom.push(Row {
-        text: clip(&compose.reply_label(frame.model), width),
-        kind: RowKind::Label,
-    });
-    bottom.reverse();
 
     // Turns fill what is left, newest at the bottom.
     let reserved = fixed_top.len() + bottom.len();
@@ -253,7 +281,7 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
     let mut chunks: Vec<Vec<Row>> = Vec::new();
     for turn in frame.model.turns() {
         let mut rows = vec![Row {
-            text: clip(&head_of(turn, "you"), width),
+            text: clip(&head_of(turn, peer), width),
             kind: RowKind::TurnHead,
         }];
         let (body, _) = wrap_text(&visible(&turn.body), body_width, 200);
@@ -370,6 +398,52 @@ pub fn age_of(turn: &Turn, now_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cramped_frame_keeps_the_newest_turn_and_the_policy_tail() {
+        use crate::domain::models::conversation_delivery::{LocalAuthor, MessageId, ThreadId};
+        let mut model = ThreadModel::new("hq", "agent-26a93ed9");
+        model.note_sent(
+            &ThreadId::parse("t1").unwrap(),
+            &MessageId::parse("m1").unwrap(),
+            LocalAuthor::Writer,
+            DeliveryMode::Queue,
+            "disk is full on build-3",
+            None,
+            1_000,
+        );
+        let mut compose = Compose::new(Lease::Writer);
+        compose.switch_peer("agent-26a93ed9");
+        let frame = ThreadFrame {
+            model: &model,
+            compose: &compose,
+            peer: PeerState {
+                words: "no word yet".to_owned(),
+                idle: true,
+            },
+            now_ms: 2_000,
+        };
+        // The 60x16 window leaves the frame nine rows inside its border.
+        let rows = layout(&frame, 58, 9);
+        let text: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+        assert!(rows.len() <= 9);
+        assert!(
+            text.iter()
+                .any(|row| row.contains("you -> agent-26a93ed9 [queue]")),
+            "the newest turn's head: {text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|row| row.contains("disk is full on build-3")),
+            "its body: {text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|row| row.ends_with("(agent-26a93ed9's policy decides)")),
+            "whose policy decides is never dropped: {text:?}"
+        );
+        assert!(text.iter().any(|row| row.contains("[^X Enter] Send")));
+    }
 
     #[test]
     fn controls_and_bidirectional_marks_never_reach_the_screen() {
