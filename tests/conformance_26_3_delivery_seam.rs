@@ -1858,6 +1858,34 @@ fn a_second_process_cannot_open_a_store_directory_that_is_already_owned() {
     );
 }
 
+/// A closed store's lock can stay held for the fork-to-exec window of a process another
+/// thread spawned (the child holds a copy of the descriptor until it execs). That is not a
+/// second owner: `open` waits it out. A holder that never lets go is still `Busy` (the test
+/// above), so the wait is bounded.
+#[test]
+fn a_lock_only_a_forked_sibling_still_holds_is_waited_for_not_mistaken_for_a_second_owner() {
+    use std::os::unix::io::AsRawFd;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.path().join("conversation-attempts.lock"))
+        .expect("lock file");
+    // SAFETY: `lock` owns a valid descriptor.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(lock);
+    });
+    let store = FileAttemptStore::open(dir.path()).expect("the lock was released within the wait");
+    releaser.join().expect("releaser");
+    store
+        .begin(&attempt("a1", "m1", "b", FAR), 1_000)
+        .expect("and the store is the owner");
+}
+
 #[test]
 fn evidence_is_classified_in_order_and_a_repeat_or_weaker_milestone_changes_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
