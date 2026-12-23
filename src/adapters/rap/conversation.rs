@@ -58,8 +58,18 @@ pub const WIRE_VERSION: u32 = 1;
 pub const FRAME_TTL_MS: i64 = 60_000;
 /// How long late authenticated evidence for one attempt is still attributed to it.
 pub const OBSERVE_HORIZON_MS: u64 = 300_000;
-/// Attempts this process keeps observable; a live uncertainty is never evicted.
+/// Attempts this process keeps observable; a live uncertainty is never evicted
+/// before its observation horizon.
 const MAX_TRACKED: usize = 256;
+/// Events retained for one attempt. Repeats and weaker evidence change nothing, so a
+/// peer cannot grow this by resending the same milestone.
+const MAX_EVENTS_PER_ATTEMPT: usize = 32;
+/// Content frames of one peer being decided at once (an open consent card included).
+/// Past this the frame is refused as unavailable before any card or mailbox effect.
+const MAX_CONTENT_IN_FLIGHT_PER_PEER: usize = 4;
+/// Longest signed validity a receiver accepts: beyond it the frame is refused, never
+/// accepted with a shorter local horizon than the sender signed.
+const MAX_SIGNED_VALIDITY_MS: i64 = 2 * FRAME_TTL_MS;
 
 const SENDER_SUFFIX: &str = "conversation";
 const RECIPIENT_SUFFIX: &str = "conversation-peer";
@@ -226,6 +236,8 @@ pub trait ConversationHost: Send + Sync {
     /// Register an ask this side sent so its typed reply can be matched, for
     /// `ttl_ms` on the host's own clock.
     fn register_ask(&self, handle: AskHandle, ttl_ms: u64) -> Result<(), RefusalReason>;
+    /// The asker accepted our reply to `ask`: retire exactly that waiting marker.
+    fn reply_accepted(&self, ask: &AskHandle);
     /// The pairing with `peer` was revoked (the 26.2 revoke event reached this
     /// session): pending work from or for that peer is refused now, and the
     /// generations seen so far can no longer deliver anything.
@@ -268,8 +280,9 @@ pub fn proof_from_verdict(
         (FrameOutcome::Refused(FrameRefusal::Declined), Some(DeliveryReceipt::Refused(reason))) => {
             DeliveryReceipt::Refused(reason)
         }
+        // Not admitted proves no effect, and nothing about why: never "revoked".
         (FrameOutcome::Refused(FrameRefusal::NotAdmitted), _) => {
-            DeliveryReceipt::Refused(RefusalReason::Revoked)
+            DeliveryReceipt::Refused(RefusalReason::NotAdmitted)
         }
         (FrameOutcome::Refused(FrameRefusal::Expired), _) => {
             DeliveryReceipt::Refused(RefusalReason::Expired)
@@ -324,10 +337,15 @@ struct Lane {
 
 struct Tracked {
     peer: PeerId,
-    source: SessionIncarnation,
+    /// `None` for an attempt recovered from the store: history only. Its session is
+    /// gone, so no fresh evidence can ever match it.
+    source: Option<SessionIncarnation>,
     destination: SessionIncarnation,
     thread: ThreadId,
     message: MessageId,
+    /// The ask this attempt answers, so the host retires exactly that marker once the
+    /// asker accepts the reply.
+    replies_to: Option<AskHandle>,
     events: Vec<Observed>,
     terminal: bool,
 }
@@ -351,6 +369,7 @@ pub struct ConversationLink {
     attempts: parking_lot::Mutex<Attempts>,
     changed: Notify,
     counter: AtomicU64,
+    max_tracked: usize,
 }
 
 fn random_id(prefix: &str) -> String {
@@ -367,7 +386,21 @@ impl ConversationLink {
         store: Arc<dyn AttemptStore>,
         wall_ms: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
+        Self::with_tracking_limit(transport, signer, host, store, wall_ms, MAX_TRACKED)
+    }
+
+    /// [`Self::new`] with an explicit bound on the attempts this process keeps
+    /// observable. Attempts the store recovered after a crash are projected into
+    /// that tracking as history (never as something fresh evidence can match).
+    pub fn with_tracking_limit(
+        transport: Arc<dyn PeerTransport>,
+        signer: AgentSigner,
+        host: Arc<dyn ConversationHost>,
+        store: Arc<dyn AttemptStore>,
+        wall_ms: impl Fn() -> i64 + Send + Sync + 'static,
+        max_tracked: usize,
+    ) -> Arc<Self> {
+        let link = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             transport,
             signer,
@@ -378,7 +411,64 @@ impl ConversationLink {
             attempts: parking_lot::Mutex::new(Attempts::default()),
             changed: Notify::new(),
             counter: AtomicU64::new(0),
-        })
+            max_tracked: max_tracked.max(1),
+        });
+        link.recover_tracking();
+        link
+    }
+
+    /// Project what the durable store recovered into this process's observable
+    /// tracking: the newest attempts that fit, as read-only history. A recovered
+    /// attempt has no session of ours any more, so it never matches new evidence.
+    fn recover_tracking(&self) {
+        let mut records = self.store.records();
+        let skip = records.len().saturating_sub(self.max_tracked);
+        let mut attempts = self.attempts.lock();
+        for record in records.drain(skip..) {
+            let Principal::Paired { peer, .. } = &record.destination.principal else {
+                continue;
+            };
+            let mut events = Vec::new();
+            if let Some(receipt) = record.receipt.clone() {
+                events.push(Observed {
+                    receipt,
+                    late: false,
+                });
+            }
+            if let Some(receipt) = record.late.clone() {
+                events.push(Observed {
+                    receipt,
+                    late: true,
+                });
+            }
+            let terminal = record.receipt.as_ref().is_some_and(|r| r.is_terminal());
+            attempts.order.push_back(record.id.clone());
+            attempts.by_id.insert(
+                record.id.clone(),
+                Tracked {
+                    peer: peer.clone(),
+                    source: None,
+                    destination: record.destination.incarnation,
+                    thread: record.thread.clone(),
+                    message: record.message.clone(),
+                    replies_to: None,
+                    events,
+                    terminal,
+                },
+            );
+        }
+    }
+
+    /// End the observation of every attempt whose horizon has passed without a final
+    /// receipt: it becomes `unknown(last_confirmed)` (never resent), which frees its
+    /// tracking slot, and no later evidence is taken for it.
+    fn sweep(&self, now_unix: u64) {
+        for record in self.store.records() {
+            let open = record.receipt.as_ref().is_none_or(|r| !r.is_terminal());
+            if open && now_unix >= record.observe_until_unix_ms {
+                self.finish(&record.id, DeliveryReceipt::Unknown(LastConfirmed::Nothing));
+            }
+        }
     }
 
     #[must_use]
@@ -555,6 +645,7 @@ impl ConversationLink {
         }
         let content = self.content_of(&peer, &item).map_err(not_sent)?;
         let now_unix = u64::try_from((self.wall_ms)()).unwrap_or(0);
+        self.sweep(now_unix);
         let attempt =
             AttemptId::parse(random_id("a-")).map_err(|_| not_sent(NotSentReason::Preflight))?;
         let record = AttemptRecord::begin(
@@ -565,12 +656,16 @@ impl ConversationLink {
         );
         {
             let mut attempts = self.attempts.lock();
-            while attempts.by_id.len() >= MAX_TRACKED {
-                let Some(victim) = attempts
-                    .order
-                    .iter()
-                    .position(|id| attempts.by_id.get(id).is_some_and(|t| t.terminal))
-                else {
+            while attempts.by_id.len() >= self.max_tracked {
+                // Tracking follows the durable horizon: an attempt is dropped once it
+                // is resolved or its observation window has closed, never while it is
+                // a live uncertainty (a queued send or an `unknown` that may still
+                // hear late evidence).
+                let Some(victim) = attempts.order.iter().position(|id| {
+                    self.store
+                        .get(id)
+                        .is_none_or(|record| !record.is_live_uncertainty(now_unix))
+                }) else {
                     return Err(not_sent(NotSentReason::StoreFull));
                 };
                 if let Some(id) = attempts.order.remove(victim) {
@@ -595,10 +690,14 @@ impl ConversationLink {
                 attempt.clone(),
                 Tracked {
                     peer: peer.clone(),
-                    source: item.source_incarnation(),
+                    source: Some(item.source_incarnation()),
                     destination: item.destination().incarnation,
                     thread: item.thread().clone(),
                     message: item.message().clone(),
+                    replies_to: match item.intent() {
+                        DeliveryIntent::Reply(parent) => Some(parent.clone()),
+                        _ => None,
+                    },
                     events: Vec::new(),
                     terminal: false,
                 },
@@ -657,29 +756,71 @@ impl ConversationLink {
         })
     }
 
-    /// Record a receipt: durable first, then observable.
+    /// Record this side's own conclusion about an attempt (a verdict, a failure, the
+    /// end of its observation): durable first, then observable.
     fn finish(&self, attempt: &AttemptId, receipt: DeliveryReceipt) {
-        self.record(attempt, AttemptUpdate::Receipt(receipt));
+        if let Ok(stored) = self.store.update(attempt, AttemptUpdate::Receipt(receipt)) {
+            self.publish(attempt, stored.receipt, false);
+        }
     }
 
-    fn record(&self, attempt: &AttemptId, update: AttemptUpdate) {
-        let Ok(stored) = self.store.update(attempt, update.clone()) else {
-            return;
-        };
-        let (receipt, late) = match update {
-            AttemptUpdate::Receipt(receipt) => (receipt, false),
-            AttemptUpdate::Late(receipt) => (receipt, true),
-        };
-        let mut attempts = self.attempts.lock();
-        if let Some(tracked) = attempts.by_id.get_mut(attempt) {
-            tracked.terminal = !late
-                && stored
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| r.is_terminal() || matches!(r, DeliveryReceipt::Unknown(_)));
-            tracked.events.push(Observed { receipt, late });
+    /// Authenticated evidence about an attempt. One ordered path: the store
+    /// classifies it against the record's current state under its own
+    /// serialization, and only an effective change (a first, stronger milestone) is
+    /// published, as what was *stored*. A repeat, weaker evidence or anything after
+    /// a final receipt is refused and changes, persists and notifies nothing.
+    fn evidence(&self, attempt: &AttemptId, evidence: DeliveryReceipt) -> bool {
+        {
+            let attempts = self.attempts.lock();
+            if attempts.by_id.get(attempt).is_some_and(|tracked| {
+                tracked.events.len() >= MAX_EVENTS_PER_ATTEMPT && !evidence.is_terminal()
+            }) {
+                return false;
+            }
         }
-        drop(attempts);
+        let Ok(stored) = self
+            .store
+            .update(attempt, AttemptUpdate::Evidence(evidence))
+        else {
+            return false;
+        };
+        if matches!(stored.receipt, Some(DeliveryReceipt::Unknown(_))) {
+            self.publish(attempt, stored.late, true);
+        } else {
+            self.publish(attempt, stored.receipt, false);
+        }
+        true
+    }
+
+    /// Make a stored change observable. A late event never clears the attempt's
+    /// terminal state.
+    fn publish(&self, attempt: &AttemptId, receipt: Option<DeliveryReceipt>, late: bool) {
+        let Some(receipt) = receipt else { return };
+        let mut replies_to = None;
+        {
+            let mut attempts = self.attempts.lock();
+            if let Some(tracked) = attempts.by_id.get_mut(attempt) {
+                if !late {
+                    tracked.terminal =
+                        receipt.is_terminal() || matches!(receipt, DeliveryReceipt::Unknown(_));
+                }
+                if matches!(
+                    receipt,
+                    DeliveryReceipt::Queued
+                        | DeliveryReceipt::Admitted
+                        | DeliveryReceipt::Answered(_)
+                ) {
+                    replies_to = tracked.replies_to.clone();
+                }
+                if tracked.events.len() < MAX_EVENTS_PER_ATTEMPT || receipt.is_terminal() {
+                    tracked.events.push(Observed { receipt, late });
+                }
+            }
+        }
+        // The asker accepted our reply: only that ask's waiting marker is retired.
+        if let Some(ask) = replies_to {
+            self.host.reply_accepted(&ask);
+        }
         self.changed.notify_waiters();
     }
 
@@ -713,6 +854,7 @@ impl ConversationLink {
         wait: Duration,
     ) -> Option<Observation> {
         let deadline = tokio::time::Instant::now() + wait;
+        self.sweep(u64::try_from((self.wall_ms)()).unwrap_or(0));
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -729,6 +871,7 @@ impl ConversationLink {
                 }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                self.sweep(u64::try_from((self.wall_ms)()).unwrap_or(0));
                 let attempts = self.attempts.lock();
                 let tracked = attempts.by_id.get(attempt)?;
                 return Some(Observation {
@@ -781,13 +924,18 @@ impl ConversationLink {
             return false;
         }
         let evidence = match &body.receipt {
+            // What the receiver reports about its own mailbox. `admitted` here is the
+            // receiver's claim, not evidence the sender could verify.
             DeliveryReceipt::Queued
             | DeliveryReceipt::Held(_)
             | DeliveryReceipt::Admitted
-            | DeliveryReceipt::Answered(_)
             | DeliveryReceipt::Refused(_) => body.receipt.clone(),
-            // `not sent` and `unknown` are conclusions only the sender can draw.
-            DeliveryReceipt::NotSent(_) | DeliveryReceipt::Unknown(_) => return false,
+            // `answered` is this side's own conclusion, minted only from a reply its
+            // own mailbox matched to the ask (`note_local`); a peer cannot assert it.
+            // `not sent` and `unknown` are likewise conclusions only the sender draws.
+            DeliveryReceipt::Answered(_)
+            | DeliveryReceipt::NotSent(_)
+            | DeliveryReceipt::Unknown(_) => return false,
         };
         let Some(attempt) = self.attempt_for(peer, &body.thread, &body.message) else {
             return false;
@@ -797,18 +945,24 @@ impl ConversationLink {
             let Some(tracked) = attempts.by_id.get(&attempt) else {
                 return false;
             };
-            if tracked.source != body.to_incarnation || tracked.destination != body.from_incarnation
+            if tracked.source != Some(body.to_incarnation)
+                || tracked.destination != body.from_incarnation
             {
                 return false;
             }
         }
-        match self.store.get(&attempt).and_then(|record| record.receipt) {
-            Some(DeliveryReceipt::Unknown(_)) => {
-                self.record(&attempt, AttemptUpdate::Late(evidence))
-            }
-            Some(r) if r.is_terminal() => {}
-            _ => self.record(&attempt, AttemptUpdate::Receipt(evidence)),
+        let now_unix = u64::try_from((self.wall_ms)()).unwrap_or(0);
+        // Evidence after the observation horizon is refused; the horizon itself ends
+        // the observation as `unknown(last_confirmed)`.
+        let expired = self
+            .store
+            .get(&attempt)
+            .is_none_or(|record| now_unix >= record.observe_until_unix_ms);
+        if expired {
+            self.sweep(now_unix);
+            return false;
         }
+        self.evidence(&attempt, evidence);
         true
     }
 
@@ -824,12 +978,15 @@ impl ConversationLink {
         let Some(attempt) = self.attempt_for(peer, thread, message) else {
             return;
         };
-        match self.store.get(&attempt).and_then(|record| record.receipt) {
-            Some(DeliveryReceipt::Unknown(_)) => {
-                self.record(&attempt, AttemptUpdate::Late(receipt))
-            }
-            Some(r) if r.is_terminal() => {}
-            _ => self.record(&attempt, AttemptUpdate::Receipt(receipt)),
+        // A recovered attempt is history only: its session is gone.
+        let live = self
+            .attempts
+            .lock()
+            .by_id
+            .get(&attempt)
+            .is_some_and(|tracked| tracked.source.is_some());
+        if live {
+            self.evidence(&attempt, receipt);
         }
     }
 
@@ -877,9 +1034,12 @@ pub enum Settle {
     Commit,
     /// Nothing about it was taken: the position may be reused.
     Rollback,
-    /// The outcome is still being decided (a consent card is open). The task
-    /// resolves to whether the frame was taken.
-    Later(tokio::task::JoinHandle<bool>),
+    /// The decision is still pending (a consent card is open) and the sender was
+    /// told `unavailable`. The frame is consumed all the same: its feed position is
+    /// committed now, so a parked decision never suspends the peer's other frames
+    /// (a legacy signed ping included), and the late outcome reaches the sender as
+    /// separately attributed late evidence.
+    Pending,
 }
 
 pub struct Handled {
@@ -902,6 +1062,28 @@ pub struct ConversationWire {
     host: Arc<dyn ConversationHost>,
     link: Arc<ConversationLink>,
     deadline: Duration,
+    /// Content frames being decided per peer (bounded, so parked decisions cannot
+    /// pile up while their replay position is already committed).
+    in_flight: Arc<parking_lot::Mutex<HashMap<PeerId, usize>>>,
+}
+
+/// One content frame being decided; releases its peer's slot when the decision (or
+/// its late receipt) is over.
+struct InFlight {
+    counts: Arc<parking_lot::Mutex<HashMap<PeerId, usize>>>,
+    peer: PeerId,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock();
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
+    }
 }
 
 impl ConversationWire {
@@ -915,7 +1097,21 @@ impl ConversationWire {
             host,
             link,
             deadline: Self::DEFAULT_DEADLINE,
+            in_flight: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn begin_content(&self, peer: &PeerId) -> Option<InFlight> {
+        let mut counts = self.in_flight.lock();
+        let count = counts.entry(peer.clone()).or_insert(0);
+        if *count >= MAX_CONTENT_IN_FLIGHT_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(InFlight {
+            counts: Arc::clone(&self.in_flight),
+            peer: peer.clone(),
+        })
     }
 
     #[must_use]
@@ -1006,7 +1202,17 @@ impl ConversationWire {
                 message: parent.message,
             }),
         };
-        let valid_for = u64::try_from(not_after.saturating_sub(now_ms)).unwrap_or(0);
+        // The signed validity is taken as signed or not at all: one longer than this
+        // receiver will honour is refused, not accepted with a shorter horizon.
+        let signed_for_ms = not_after.saturating_sub(now_ms);
+        if signed_for_ms > MAX_SIGNED_VALIDITY_MS {
+            return Handled::refuse(FrameRefusal::Malformed);
+        }
+        let valid_for = u64::try_from(signed_for_ms).unwrap_or(0);
+        // Bound decisions in flight per peer before any card or mailbox effect.
+        let Some(in_flight) = self.begin_content(&peer) else {
+            return Handled::refuse(FrameRefusal::Unavailable);
+        };
         let arrival = ContentArrival {
             peer: peer.clone(),
             paired,
@@ -1017,15 +1223,15 @@ impl ConversationWire {
             source_incarnation: content.from_incarnation,
             destination_incarnation: content.to_incarnation,
             body: content.body,
-            valid_for_ms: valid_for.min(u64::try_from(2 * FRAME_TTL_MS).unwrap_or(u64::MAX)),
+            valid_for_ms: valid_for,
         };
         let (tx, mut rx) = oneshot::channel();
         let host = Arc::clone(&self.host);
         let link = Arc::clone(&self.link);
         let issuer = host.incarnation();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let _slot = in_flight;
             let verdict = host.arrival(arrival).await;
-            let taken = matches!(verdict, ArrivalVerdict::Decided { .. });
             if let ArrivalVerdict::Decided {
                 answered: Some((thread, ask, reply)),
                 ..
@@ -1057,7 +1263,6 @@ impl ConversationWire {
                     .await;
                 }
             }
-            taken
         });
         let decided = match tokio::time::timeout(self.deadline, &mut rx).await {
             Ok(Ok(verdict)) => Some(verdict),
@@ -1094,7 +1299,7 @@ impl ConversationWire {
             Some(ArrivalVerdict::Unavailable) => Handled::refuse(FrameRefusal::Unavailable),
             None => Handled {
                 reply: FrameReply::refused(FrameRefusal::Unavailable),
-                settle: Settle::Later(task),
+                settle: Settle::Pending,
             },
         }
     }

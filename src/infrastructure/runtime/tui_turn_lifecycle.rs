@@ -31,8 +31,9 @@ pub struct ConversationInjection {
     pub id: u64,
     /// The discrete, origin-labelled model-context block.
     pub block: String,
-    /// A printable token inside `block` that the provider adapter looks for in the
-    /// serialized request to know an exchange carried it.
+    /// A printable, unguessable token inside `block`'s header. The provider adapter
+    /// binds an exchange to the item only when the request's final message holds the
+    /// whole `block`, so neither this token nor a peer's text can stand in for it.
     pub marker: String,
 }
 
@@ -153,7 +154,7 @@ impl CarriedRequest {
             hook: std::sync::Arc::clone(hook),
             id,
             sink: crate::adapters::provider::request_evidence::RequestEvidence::new(
-                &injection.marker,
+                &injection.block,
                 move |witness| observer.witness(id, witness),
             ),
         }

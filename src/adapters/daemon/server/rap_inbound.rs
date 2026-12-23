@@ -17,12 +17,19 @@ impl DaemonPeerConsumer {
         &self,
         peer_id: &PeerId,
         preview: &str,
+        require_enforcement: bool,
     ) -> Result<crate::adapters::rap::VerifiedPeerConsent, String> {
         let server = self
             .server
             .upgrade()
             .ok_or_else(|| "daemon peer consumer is shutting down".to_string())?;
         if !crate::domain::ports::InboundPeerRuntime::enforces_sender_consent(server.as_ref()) {
+            // The legacy one-way message keeps its own behaviour when no consent
+            // manager exists. Conversation content never does: an absent manager is
+            // not a grant, so nothing is admitted without an enforced decision.
+            if require_enforcement {
+                return Err("sender consent cannot be enforced on this host".to_owned());
+            }
             return Ok(crate::adapters::rap::VerifiedPeerConsent::Accept);
         }
         let ticket = crate::domain::ports::InboundPeerRuntime::request_admission_approval(
@@ -54,7 +61,7 @@ impl SenderConsent for DaemonPeerConsumer {
         peer: &PeerId,
         preview: &str,
     ) -> Result<crate::adapters::rap::VerifiedPeerConsent, String> {
-        self.consent_for(peer, preview).await
+        self.consent_for(peer, preview, true).await
     }
 }
 
@@ -66,7 +73,7 @@ impl crate::adapters::rap::VerifiedPeerConsumer for DaemonPeerConsumer {
         content: &AgentMessage,
         peer_id: &PeerId,
     ) -> Result<crate::adapters::rap::VerifiedPeerConsent, String> {
-        self.consent_for(peer_id, &content.content).await
+        self.consent_for(peer_id, &content.content, false).await
     }
 
     async fn ingest(
@@ -155,6 +162,7 @@ impl AttachServer {
 // ---- Story 26.3: the receiving session's conversation front door -----------------------
 
 use super::conversation_policy::ConversationPolicy;
+use super::conversation_scheduler::RunningTurn;
 use crate::adapters::rap::VerifiedPeerConsent;
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, ConversationItem, Cursor, DecisionError, DecisionOutcome,
@@ -220,16 +228,48 @@ pub enum Admission {
     Malformed,
 }
 
+/// Which turn a staged wake may ride. Staging fixes this; nothing else can claim it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeBinding {
+    /// A wake turn the scheduler starts for this work: only that turn's first request.
+    Wake,
+    /// A steer for the turn that was running when it was staged (its generation): only
+    /// a step result of exactly that turn. If that turn ends first it becomes a wake.
+    Turn(u64),
+}
+
+struct Staged {
+    injection: ConversationInjection,
+    binding: WakeBinding,
+}
+
+/// What one turn is, as the hook serving it sees it: the daemon's turn generation and,
+/// for the wake turn the scheduler started, whose work it carries. An operator turn
+/// (or any other) has no `wake_for` and can never take a wake staged for another turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnScope {
+    pub generation: u64,
+    pub wake_for: Option<PrincipalKey>,
+}
+
 struct ReceiverState {
     mailbox: ConversationMailbox,
     /// Highest revoked pair generation per peer.
     revoked: std::collections::HashMap<PeerId, u64>,
     step: Option<StepToken>,
+    /// The daemon turn generation the current step belongs to, when a scoped hook
+    /// reported it. A cancel is only ever fired against the turn that owns the step.
+    step_generation: Option<u64>,
+    /// Highest turn generation known to have ended.
+    finished_generation: u64,
     next_take: u64,
     taken: std::collections::HashMap<u64, Vec<ItemKey>>,
-    /// Work the scheduler activated for a turn it is starting itself; at most one wake
-    /// is staged at a time, and it rides that turn's first request.
-    staged: Option<ConversationInjection>,
+    /// Work the scheduler activated; at most one wake is staged at a time and it is
+    /// bound to the one turn that may carry it.
+    staged: Option<Staged>,
+    /// An interrupt cancelled a running turn and its cleanup is not yet proved: the
+    /// staged replacement may not start.
+    cleanup_pending: bool,
 }
 
 /// What one scheduling decision did (Story 26.3, slice 4). Everything in it already
@@ -289,9 +329,12 @@ impl ConversationReceiver {
                 mailbox,
                 revoked: std::collections::HashMap::new(),
                 step: None,
+                step_generation: None,
+                finished_generation: 0,
                 next_take: 0,
                 taken: std::collections::HashMap::new(),
                 staged: None,
+                cleanup_pending: false,
             }),
             policy,
             local,
@@ -352,6 +395,12 @@ impl ConversationReceiver {
         {
             return Admission::Revoked;
         }
+        // Everything that fixes what this arrival may do is pinned *now*, before the
+        // first await: its validity horizon on the monotonic clock and the step it
+        // observed. A consent card that stays open neither extends the first nor
+        // retargets an interrupt to a later step.
+        let valid_until_ms = (self.now_ms)().saturating_add(arrival.valid_for_ms);
+        let arrival_step = self.state.lock().mailbox.current_step();
         let item = match ConversationItem::new(ItemParts {
             intent: arrival.intent,
             thread: arrival.thread,
@@ -394,9 +443,13 @@ impl ConversationReceiver {
         }
         let verified = VerifiedItem {
             item,
-            valid_until_ms: now.saturating_add(arrival.valid_for_ms),
+            valid_until_ms,
         };
-        Admission::Decided(state.mailbox.ingest(verified, &verdict, now))
+        Admission::Decided(
+            state
+                .mailbox
+                .ingest_at_step(verified, &verdict, now, arrival_step),
+        )
     }
 
     /// One scheduling decision at `boundary` (idle, or the end of a turn). The wake
@@ -406,11 +459,7 @@ impl ConversationReceiver {
     /// step begin and end. A step that is gone or changed refuses the request and
     /// never touches a successor; a quota that cannot be reserved holds the work
     /// before anything is cancelled or started. At most one wake is staged at a time.
-    pub fn schedule(
-        &self,
-        boundary: Boundary,
-        running: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Scheduled {
+    pub fn schedule(&self, boundary: Boundary, running: Option<&RunningTurn>) -> Scheduled {
         let now = (self.now_ms)();
         let mut state = self.state.lock();
         if state.staged.is_some() {
@@ -428,11 +477,33 @@ impl ConversationReceiver {
         let Some(wake) = activation.wake else {
             return out;
         };
+        let mut binding = match running {
+            // A steer rides the turn that was running when it was staged. A turn that
+            // already ended (a stale sample) cannot carry it: it starts its own wake.
+            Some(turn) if turn.generation > state.finished_generation => {
+                WakeBinding::Turn(turn.generation)
+            }
+            _ => WakeBinding::Wake,
+        };
         if let Some(step) = wake.cancel {
             match running {
-                Some(turn) if state.mailbox.current_step() == Some(step) => {
-                    turn.cancel();
+                // The token and the step are one checked pair: the step must belong to
+                // the very turn whose token is fired.
+                Some(turn)
+                    if state.mailbox.current_step() == Some(step)
+                        && state
+                            .step_generation
+                            .is_none_or(|owner| owner == turn.generation)
+                        && turn.token.is_some() =>
+                {
+                    if let Some(token) = &turn.token {
+                        token.cancel();
+                    }
                     out.cancelled = true;
+                    // The replacement is a wake turn of its own, and it may not start
+                    // until the cancelled turn's cleanup is proved.
+                    binding = WakeBinding::Wake;
+                    state.cleanup_pending = true;
                 }
                 _ => {
                     for item in &wake.items {
@@ -447,21 +518,74 @@ impl ConversationReceiver {
             }
         }
         let injection = Self::injection_for(&mut state, &wake.items);
-        state.staged = Some(injection);
+        state.staged = Some(Staged { injection, binding });
         out.staged = true;
         out
     }
 
-    /// Who the staged wake is from, so the turn that carries it runs as that peer.
+    /// Who the staged wake turn is for, so the turn that carries it runs as that
+    /// peer. `None` unless a wake (not a steer for a running turn) is staged and free
+    /// to start.
     #[must_use]
-    pub fn staged_principal(&self) -> Option<PrincipalKey> {
+    pub fn staged_wake_principal(&self) -> Option<PrincipalKey> {
         let state = self.state.lock();
+        Self::wake_principal(&state)
+    }
+
+    fn wake_principal(state: &ReceiverState) -> Option<PrincipalKey> {
         let staged = state.staged.as_ref()?;
+        if staged.binding != WakeBinding::Wake || state.cleanup_pending {
+            return None;
+        }
         state
             .taken
-            .get(&staged.id)?
+            .get(&staged.injection.id)?
             .first()
             .map(|key| key.principal.clone())
+    }
+
+    /// Whether a wake is staged and free to start a turn of its own.
+    #[must_use]
+    pub fn wake_staged(&self) -> bool {
+        self.staged_wake_principal().is_some()
+    }
+
+    /// Whether the wake staged now is the one for `peer`, checked by the turn that
+    /// would carry it *after* it holds the turn lock.
+    #[must_use]
+    pub fn staged_wake_for(&self, peer: &PrincipalKey) -> bool {
+        self.staged_wake_principal().as_ref() == Some(peer)
+    }
+
+    /// Turn generation `generation` ended. A steer staged for it that never rode a
+    /// request starts a turn of its own; and no later sample of it can bind new work.
+    pub fn turn_finished(&self, generation: u64) {
+        let mut state = self.state.lock();
+        state.finished_generation = state.finished_generation.max(generation);
+        if let Some(staged) = state.staged.as_mut()
+            && let WakeBinding::Turn(bound) = staged.binding
+            && bound <= generation
+        {
+            staged.binding = WakeBinding::Wake;
+        }
+    }
+
+    /// The cancelled turn's cleanup was judged: proved (`true`) frees the staged
+    /// replacement to start; anything else refuses it as never dispatched.
+    pub fn cleanup_settled(&self, proved: bool) {
+        self.state.lock().cleanup_pending = false;
+        if !proved {
+            self.unstage();
+        }
+    }
+
+    /// A hook for exactly one turn: it can only claim what was staged for that turn.
+    #[must_use]
+    pub fn scoped(self: &std::sync::Arc<Self>, scope: TurnScope) -> std::sync::Arc<ScopedHook> {
+        std::sync::Arc::new(ScopedHook {
+            receiver: std::sync::Arc::clone(self),
+            scope,
+        })
     }
 
     /// The staged wake never rode a request (the turn could not start or never
@@ -471,7 +595,7 @@ impl ConversationReceiver {
         let Some(staged) = state.staged.take() else {
             return 0;
         };
-        let keys = state.taken.remove(&staged.id).unwrap_or_default();
+        let keys = state.taken.remove(&staged.injection.id).unwrap_or_default();
         for key in &keys {
             let _ = state
                 .mailbox
@@ -484,9 +608,14 @@ impl ConversationReceiver {
         state: &mut ReceiverState,
         items: &[ConversationItem],
     ) -> ConversationInjection {
+        use rand_core::{OsRng, RngCore};
         state.next_take += 1;
         let id = state.next_take;
-        let marker = format!("conv.{id}");
+        // The counter is predictable; the nonce is not, so no peer text can name the
+        // block that actually rides the request.
+        let mut nonce = [0_u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let marker = format!("conv.{id}.{}", hex::encode(nonce));
         let mut block = format!("[conversation delivery {marker}]\n");
         block.push_str(
             &items
@@ -509,7 +638,7 @@ impl ConversationReceiver {
         let mut retired = state.mailbox.revoke_principal(&principal);
         // A wake already staged for this peer has not reached a request yet: it goes no
         // further, so a revoked peer's text never enters a model.
-        let staged_id = state.staged.as_ref().map(|staged| staged.id);
+        let staged_id = state.staged.as_ref().map(|staged| staged.injection.id);
         if let Some(id) = staged_id
             && state
                 .taken
@@ -542,13 +671,128 @@ impl ConversationReceiver {
         // A revoked pairing's items were retired by `revoke`, under this same lock, so a
         // release after revocation finds nothing to release.
         let can_interrupt = self.policy.can_interrupt(&key.principal);
-        self.state.lock().mailbox.decide_held(
-            key,
-            expected_generation,
-            decision,
-            lease,
-            can_interrupt,
-        )
+        let now = (self.now_ms)();
+        let mut state = self.state.lock();
+        // The release is judged against the time it happens at, not the last arrival's.
+        state.mailbox.observe_clock(now);
+        state
+            .mailbox
+            .decide_held(key, expected_generation, decision, lease, can_interrupt)
+    }
+
+    /// The hook behind both the unscoped view (`ConversationRequestHook for
+    /// ConversationReceiver`, used by direct controls) and a [`ScopedHook`].
+    fn begin_step(&self, generation: Option<u64>) {
+        let mut state = self.state.lock();
+        let token = state.mailbox.begin_step();
+        state.step = Some(token);
+        state.step_generation = generation;
+    }
+
+    fn take_for(
+        &self,
+        scope: Option<&TurnScope>,
+        can_prove_acceptance: bool,
+    ) -> Option<ConversationInjection> {
+        let now = (self.now_ms)();
+        let mut state = self.state.lock();
+        // Work the scheduler already activated (its meters are spent) goes first, and
+        // only to the turn it was bound to; never to a destination that cannot prove
+        // acceptance. Another turn leaves it, and everything queued behind it, alone.
+        if let Some(staged) = state.staged.as_ref() {
+            if let Some(scope) = scope {
+                let rides = match staged.binding {
+                    WakeBinding::Turn(generation) => scope.generation == generation,
+                    WakeBinding::Wake => {
+                        !state.cleanup_pending
+                            && scope.wake_for.is_some()
+                            && scope.wake_for == Self::wake_principal(&state)
+                    }
+                };
+                // A steer bound to a turn is carried at a step result; a wake only on
+                // its own turn's requests. Either way the binding is the whole test.
+                if !rides {
+                    return None;
+                }
+            }
+            let staged = state.staged.take().expect("checked above");
+            if can_prove_acceptance {
+                return Some(staged.injection);
+            }
+            for key in state.taken.remove(&staged.injection.id).unwrap_or_default() {
+                let _ = state
+                    .mailbox
+                    .settle(&key, DeliveryReceipt::Refused(RefusalReason::NotDispatched));
+            }
+            return None;
+        }
+        if !can_prove_acceptance {
+            state
+                .mailbox
+                .refuse_eligible(Boundary::StepResult, RefusalReason::NotDispatched);
+            return None;
+        }
+        let policy = &self.policy;
+        let activation = state
+            .mailbox
+            .activate_with(Boundary::StepResult, now, &|peer| {
+                policy.can_interrupt(peer)
+            });
+        let wake = activation.wake?;
+        if wake.cancel.is_some() {
+            // Cancelling a running step is the scheduler's act; this request boundary
+            // never executes one and never downgrades the interrupt to a steer.
+            for item in &wake.items {
+                let _ = state.mailbox.settle(
+                    &key_of(item),
+                    DeliveryReceipt::Refused(RefusalReason::StaleStep),
+                );
+            }
+            return None;
+        }
+        Some(Self::injection_for(&mut state, &wake.items))
+    }
+}
+
+/// The request hook of exactly one turn. It reports its steps under that turn's
+/// generation and can claim only a wake staged for that turn.
+pub struct ScopedHook {
+    receiver: std::sync::Arc<ConversationReceiver>,
+    scope: TurnScope,
+}
+
+impl ConversationRequestHook for ScopedHook {
+    fn step_began(&self) {
+        self.receiver.begin_step(Some(self.scope.generation));
+    }
+
+    fn step_ended(&self) {
+        self.receiver.step_ended();
+    }
+
+    fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
+        self.receiver
+            .take_for(Some(&self.scope), can_prove_acceptance)
+    }
+
+    fn staged(&self) -> bool {
+        // Only this turn's own first request may take a wake: a steer bound to a
+        // running turn waits for a step result, and another turn's wake is not ours.
+        let state = self.receiver.state.lock();
+        self.scope.wake_for.is_some()
+            && self.scope.wake_for == ConversationReceiver::wake_principal(&state)
+    }
+
+    fn unsent(&self, id: u64) {
+        self.receiver.unsent(id);
+    }
+
+    fn witness(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
+        self.receiver.witness(id, witness);
+    }
+
+    fn settled(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
+        self.receiver.settled(id, witness);
     }
 }
 
@@ -708,6 +952,12 @@ impl crate::adapters::rap::ConversationHost for DaemonConversationHost {
         self.receiver.revoke(peer, generation);
     }
 
+    fn reply_accepted(&self, ask: &AskHandle) {
+        self.receiver.with_mailbox(|mailbox| {
+            mailbox.clear_reply_wanted(ask);
+        });
+    }
+
     fn register_ask(&self, handle: AskHandle, ttl_ms: u64) -> Result<(), RefusalReason> {
         if let Principal::Paired {
             peer,
@@ -732,11 +982,12 @@ impl crate::adapters::rap::ConversationHost for DaemonConversationHost {
     }
 }
 
+/// The unscoped view of the receiver: it claims whatever is staged. The daemon never
+/// scopes a turn with it (each turn gets a [`ScopedHook`]); it is the direct control
+/// surface for the receiver's own tests.
 impl ConversationRequestHook for ConversationReceiver {
     fn step_began(&self) {
-        let mut state = self.state.lock();
-        let token = state.mailbox.begin_step();
-        state.step = Some(token);
+        self.begin_step(None);
     }
 
     fn step_ended(&self) {
@@ -744,6 +995,7 @@ impl ConversationRequestHook for ConversationReceiver {
         if let Some(token) = state.step.take() {
             state.mailbox.end_step(token);
         }
+        state.step_generation = None;
     }
 
     fn staged(&self) -> bool {
@@ -751,46 +1003,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
-        let now = (self.now_ms)();
-        let mut state = self.state.lock();
-        // Work the scheduler already activated (its meters are spent) goes first, and
-        // never to a destination that cannot prove acceptance.
-        if let Some(staged) = state.staged.take() {
-            if can_prove_acceptance {
-                return Some(staged);
-            }
-            for key in state.taken.remove(&staged.id).unwrap_or_default() {
-                let _ = state
-                    .mailbox
-                    .settle(&key, DeliveryReceipt::Refused(RefusalReason::NotDispatched));
-            }
-            return None;
-        }
-        if !can_prove_acceptance {
-            state
-                .mailbox
-                .refuse_eligible(Boundary::StepResult, RefusalReason::NotDispatched);
-            return None;
-        }
-        let policy = &self.policy;
-        let activation = state
-            .mailbox
-            .activate_with(Boundary::StepResult, now, &|peer| {
-                policy.can_interrupt(peer)
-            });
-        let wake = activation.wake?;
-        if wake.cancel.is_some() {
-            // Cancelling a running step is the scheduler's act; this request boundary
-            // never executes one and never downgrades the interrupt to a steer.
-            for item in &wake.items {
-                let _ = state.mailbox.settle(
-                    &key_of(item),
-                    DeliveryReceipt::Refused(RefusalReason::StaleStep),
-                );
-            }
-            return None;
-        }
-        Some(Self::injection_for(&mut state, &wake.items))
+        self.take_for(None, can_prove_acceptance)
     }
 
     fn unsent(&self, id: u64) {
@@ -806,8 +1019,10 @@ impl ConversationRequestHook for ConversationReceiver {
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,
-            Witness::NotWritten => DeliveryReceipt::Refused(RefusalReason::ProviderRefused),
-            Witness::Written | Witness::Unknown => return,
+            // One physical attempt that never wrote is provisional: the provider call
+            // may still retry and be accepted. Only the call's final witness
+            // (`settled`) can refuse the item as never delivered.
+            Witness::NotWritten | Witness::Written | Witness::Unknown => return,
         };
         let mut state = self.state.lock();
         let keys = state.taken.get(&id).cloned().unwrap_or_default();

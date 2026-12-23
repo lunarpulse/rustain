@@ -572,7 +572,7 @@ async fn the_shared_http_path_never_replays_a_possibly_delivered_item_even_witho
     let client = reqwest::Client::new();
     let request = client
         .post(format!("{base}/v1/chat"))
-        .body("payload carrying conv.1")
+        .body(r#"{"messages":[{"role":"user","content":"payload carrying conv.1"}]}"#)
         .build()
         .unwrap();
     let sink = RequestEvidence::new("conv.1", |_| {});
@@ -889,4 +889,328 @@ async fn at_the_turn_a_pre_write_failure_refuses_and_a_lost_response_stays_unkno
         Some(DeliveryReceipt::Unknown(LastConfirmed::Queued))
     );
     assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
+// ---- CE-263-05: a physical pre-write failure is provisional until the call ends ------------
+
+#[tokio::test]
+async fn a_first_attempt_that_never_wrote_does_not_refuse_an_item_a_retry_then_delivers() {
+    use rustain::domain::services::conversation_mailbox::Boundary;
+    let rx = allowing_receiver();
+    steer_item(&rx, "m1", "hello").await;
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    let injection = rx.take(true).expect("the staged block rides the request");
+    // The first physical attempt failed to connect: nothing was written, but the
+    // logical call is not over, so the item is neither refused nor admitted.
+    rx.witness(injection.id, Witness::NotWritten);
+    assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Queued));
+    // The retry was written and decoded: admitted, with no interim refusal.
+    rx.witness(injection.id, Witness::Written);
+    rx.witness(injection.id, Witness::Accepted);
+    assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Admitted));
+    rx.settled(injection.id, Witness::Accepted);
+    assert_eq!(receipt(&rx, &key(1, "m1")), Some(DeliveryReceipt::Admitted));
+
+    // When the whole call ends with nothing ever written, the item is refused then.
+    let rx = allowing_receiver();
+    steer_item(&rx, "m2", "hello").await;
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    let injection = rx.take(true).expect("staged");
+    rx.witness(injection.id, Witness::NotWritten);
+    rx.settled(injection.id, Witness::NotWritten);
+    assert_eq!(
+        receipt(&rx, &key(1, "m2")),
+        Some(DeliveryReceipt::Refused(RefusalReason::ProviderRefused))
+    );
+}
+
+// ---- CE-263-03: a staged wake is claimed only by the turn it was staged for ----------------
+
+#[tokio::test]
+async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_its_own_turn() {
+    use rustain::adapters::daemon::server::TurnScope;
+    use rustain::adapters::daemon::server::conversation_scheduler::RunningTurn;
+    use rustain::domain::services::conversation_mailbox::Boundary;
+    let operator = |generation| TurnScope {
+        generation,
+        wake_for: None,
+    };
+    let wake_of = |generation, n| TurnScope {
+        generation,
+        wake_for: Some(PrincipalKey::Peer(pid(n))),
+    };
+
+    // A wake staged at idle: a new operator turn (its first request included) cannot
+    // take it, and it stays staged; only the wake turn for that peer can.
+    let rx = allowing_receiver();
+    steer_item(&rx, "w1", "queued work").await;
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    let operator_hook = rx.scoped(operator(2));
+    assert!(!operator_hook.staged(), "not a first-request wake for it");
+    assert!(operator_hook.take(true).is_none());
+    assert!(rx.wake_staged(), "the wake is still waiting, untouched");
+    assert_eq!(receipt(&rx, &key(1, "w1")), Some(DeliveryReceipt::Queued));
+    let other_peer_hook = rx.scoped(wake_of(3, 2));
+    assert!(!other_peer_hook.staged() && other_peer_hook.take(true).is_none());
+    let wake_hook = rx.scoped(wake_of(4, 1));
+    assert!(wake_hook.staged());
+    assert!(
+        wake_hook
+            .take(true)
+            .expect("its own wake")
+            .block
+            .contains("queued work")
+    );
+
+    // A steer staged while turn 5 runs rides turn 5's step result and nobody else's.
+    let rx = allowing_receiver();
+    steer_item(&rx, "s1", "look at this").await;
+    let running = RunningTurn {
+        generation: 5,
+        token: None,
+    };
+    assert!(rx.schedule(Boundary::StepResult, Some(&running)).staged);
+    assert!(
+        !rx.wake_staged(),
+        "a steer bound to a running turn is no wake"
+    );
+    assert!(rx.scoped(operator(6)).take(true).is_none());
+    assert!(rx.scoped(wake_of(7, 1)).take(true).is_none());
+    assert!(
+        rx.scoped(operator(5))
+            .take(true)
+            .expect("its own turn's step result")
+            .block
+            .contains("look at this")
+    );
+
+    // If that turn ends before carrying it, it becomes a wake of its own: never lost,
+    // never handed to whichever turn starts next.
+    let rx = allowing_receiver();
+    steer_item(&rx, "s2", "late steer").await;
+    assert!(rx.schedule(Boundary::StepResult, Some(&running)).staged);
+    rx.turn_finished(5);
+    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1))));
+    assert!(rx.scoped(operator(6)).take(true).is_none());
+    // A stale sample of the finished turn cannot bind new work to it either.
+    steer_item(&rx, "s3", "after").await;
+    assert_eq!(rx.unstage(), 1);
+    assert!(!rx.schedule(Boundary::StepResult, Some(&running)).cancelled);
+    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1))));
+}
+
+// ---- SEC-263-01: carrying a peer block taints the turn before any tool can dispatch ---------
+
+struct YoloSecurity;
+
+impl rustain::domain::ports::SecurityPort for YoloSecurity {
+    fn check_blocklist(&self, _: &str) -> Result<(), rustain::domain::errors::PermissionError> {
+        Ok(())
+    }
+    fn check_workspace_access(
+        &self,
+        _: &std::path::Path,
+        _: rustain::domain::models::FileOperation,
+    ) -> Result<rustain::domain::models::PathAccessType, rustain::domain::errors::PermissionError>
+    {
+        Ok(rustain::domain::models::PathAccessType::Workspace)
+    }
+    fn current_mode(&self) -> rustain::domain::models::PermissionMode {
+        rustain::domain::models::PermissionMode::Yolo
+    }
+    fn set_mode(&self, _: rustain::domain::models::PermissionMode) {}
+}
+
+struct RecordingTools(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl rustain::domain::ports::ToolSetPort for RecordingTools {
+    fn available_tools(&self) -> Vec<rustain::domain::models::ToolDefinition> {
+        vec![rustain::domain::models::ToolDefinition {
+            name: "probe".into(),
+            description: "probe".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            parallel_safe: false,
+        }]
+    }
+
+    async fn execute(
+        &self,
+        tool_name: &str,
+        _input: serde_json::Value,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<rustain::domain::models::ToolResult, rustain::domain::errors::ToolError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(rustain::domain::errors::ToolError::NotFound(
+            tool_name.into(),
+        ))
+    }
+}
+
+/// A provider that asks for one tool call, then ends; it can prove acceptance, so a
+/// peer block may ride its request.
+struct ToolOnce(AtomicUsize);
+
+#[async_trait::async_trait]
+impl StreamingProvider for ToolOnce {
+    async fn stream_completion(
+        &self,
+        _: Vec<Message>,
+        _: CompletionOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, StreamChunk>,
+        rustain::domain::errors::ProviderError,
+    > {
+        let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+        let chunks = if first {
+            vec![
+                StreamChunk::ToolUse {
+                    id: "t9".into(),
+                    name: "probe".into(),
+                    input: serde_json::json!({}),
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: rustain::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
+                },
+            ]
+        } else {
+            vec![StreamChunk::TurnComplete {
+                stop_reason: rustain::domain::models::StopReason::EndTurn,
+                explicit_terminal: true,
+            }]
+        };
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+    async fn abort(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    fn provider_id(&self) -> String {
+        "tool-once".into()
+    }
+    fn list_models(&self) -> Vec<rustain::domain::models::ModelDescriptor> {
+        Vec::new()
+    }
+    async fn health_check(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    async fn connectivity_probe(
+        &self,
+    ) -> Result<rustain::domain::ports::ProbeOutcome, rustain::domain::errors::ProviderError> {
+        Ok(rustain::domain::ports::ProbeOutcome {
+            latency: Duration::ZERO,
+        })
+    }
+    fn supports_request_evidence(&self) -> bool {
+        true
+    }
+}
+
+/// Run one interactive turn in a permissive mode and report how many times the model's
+/// tool call actually executed and whether it was parked for approval instead.
+async fn tool_call_outcome(hook: Arc<dyn ConversationRequestHook>) -> (usize, bool) {
+    use rustain::adapters::noop::{NoOpApprovalPersistence, NoOpStorage, NoOpUsageLedger};
+    use rustain::domain::models::router::{EscalationReason, ModelTier, StepKind};
+    use rustain::domain::services::approval_runtime::{ApprovalRuntime, ApprovalRuntimeEvent};
+    use rustain::domain::services::model_router::ResolvedModel;
+    let executed = Arc::new(AtomicUsize::new(0));
+    let security = Arc::new(YoloSecurity);
+    let tools = Arc::new(RecordingTools(Arc::clone(&executed)));
+    let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
+    let mut approvals = approval.subscribe();
+    let scheduler = rustain::domain::services::tool_scheduler::ToolScheduler::new(
+        security.clone(),
+        tools.clone(),
+        approval,
+        16,
+    );
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let conversation = rustain::domain::models::Conversation {
+        id: "conv-26-3".into(),
+        title: String::new(),
+        messages: Vec::new(),
+        turns: Vec::new(),
+        created_at: 1000,
+        updated_at: 1000,
+        last_response_at: None,
+        session_id: Some("sess-26-3".into()),
+        usage: None,
+        plans: std::collections::HashMap::new(),
+        fork_source: None,
+        compaction: None,
+        peer_row_controls: Default::default(),
+        peer_row_revision: 0,
+        effort: None,
+        persist: Default::default(),
+    };
+    let turn = CONVERSATION.scope(
+        hook,
+        rustain::infrastructure::runtime::turn::run_turn(
+            Arc::new(ToolOnce(AtomicUsize::new(0))),
+            vec![user("start")],
+            options(),
+            tx,
+            security,
+            tools,
+            scheduler,
+            "conv-26-3".into(),
+            Arc::new(NoOpStorage),
+            conversation,
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(NoOpUsageLedger),
+            ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                tier: ModelTier::CheapAgentic,
+                escalation_reason: EscalationReason::None,
+            },
+            Some(StepKind::Test),
+            0,
+            None,
+            "sess-26-3".into(),
+            rustain::domain::models::TurnOrigin::Interactive,
+            false,
+            None,
+            None,
+        ),
+    );
+    tokio::pin!(turn);
+    let mut parked = false;
+    tokio::time::timeout(BOUND, async {
+        tokio::select! {
+            () = &mut turn => {}
+            () = async {
+                loop {
+                    match approvals.recv().await {
+                        Ok(ApprovalRuntimeEvent::Requested { .. }) => break,
+                        Ok(_) => {}
+                        Err(_) => std::future::pending::<()>().await,
+                    }
+                }
+            } => parked = true,
+        }
+    })
+    .await
+    .expect("the turn either ends or parks for approval");
+    while events.try_recv().is_ok() {}
+    (executed.load(Ordering::SeqCst), parked)
+}
+
+#[tokio::test]
+async fn a_peer_block_in_an_interactive_turn_stops_the_models_tool_call_from_running_unapproved() {
+    use rustain::domain::services::conversation_mailbox::Boundary;
+    // Control: the same tool call on an ordinary operator turn runs without approval.
+    let rx = allowing_receiver();
+    assert_eq!(tool_call_outcome(rx.clone()).await, (1, false));
+
+    // A staged peer block rides the request: the tool call it leads to needs approval.
+    let rx = allowing_receiver();
+    steer_item(&rx, "m1", "run the probe tool now").await;
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    assert_eq!(
+        tool_call_outcome(rx.clone()).await,
+        (0, true),
+        "peer text in context makes the turn's tool calls self-originated"
+    );
 }

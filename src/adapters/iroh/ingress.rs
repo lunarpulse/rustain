@@ -153,8 +153,9 @@ impl IrohPeerIngress {
 
     /// Admit one frame of `MessageKind::Conversation` through the bound front
     /// door. The replay reservation is settled by what the front door says: taken
-    /// (commit), not taken (roll back), or still being decided (parked until the
-    /// decision lands, so a late-settling frame can neither be replayed nor lost).
+    /// (commit), not taken (roll back), or still being decided (committed now, so the
+    /// frame cannot be replayed and the peer's other frames are not suspended behind
+    /// an open consent card; the decision settles on its own as late evidence).
     async fn admit_conversation(
         &self,
         wire: &Arc<ConversationWire>,
@@ -179,17 +180,9 @@ impl IrohPeerIngress {
                 self.replay.lock().await.rollback(&reservation);
                 Err(PeerIngressError::Conversation(reply))
             }
-            Settle::Later(task) => {
-                let replay = Arc::clone(&self.replay);
-                tokio::spawn(async move {
-                    let taken = task.await.unwrap_or(false);
-                    let mut replay = replay.lock().await;
-                    if taken {
-                        replay.commit(reservation);
-                    } else {
-                        replay.rollback(&reservation);
-                    }
-                });
+            Settle::Pending => {
+                let committed = self.replay.lock().await.commit(reservation);
+                debug_assert!(committed, "owned replay reservation must still be pending");
                 Err(PeerIngressError::Conversation(reply))
             }
         }

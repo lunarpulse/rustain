@@ -28,18 +28,27 @@ use tokio_util::sync::CancellationToken;
 
 use super::rap_inbound::ConversationReceiver;
 use crate::domain::services::conversation_mailbox::Boundary;
-use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
+
+/// The turn running when the scheduler sampled the session: its generation and, only
+/// when that turn may be cancelled for an authorized interrupt, its token. Token and
+/// generation come from one read, so they always name the same turn.
+#[derive(Clone, Debug)]
+pub struct RunningTurn {
+    pub generation: u64,
+    pub token: Option<CancellationToken>,
+}
 
 /// What the scheduler needs from the session that runs turns.
 #[async_trait]
 pub trait ConversationTurnPort: Send + Sync {
     /// Nothing is running on the session right now.
     fn idle(&self) -> bool;
-    /// The running turn's cancellation token, when that turn may be cancelled for an
-    /// authorized interrupt.
-    async fn running_turn(&self) -> Option<CancellationToken>;
-    /// Resolves once the turn that was running has ended and been cleaned up.
-    async fn turn_ended(&self);
+    /// The running turn, as one sample.
+    async fn running_turn(&self) -> Option<RunningTurn>;
+    /// Resolves once turn `generation` (the one that was cancelled) has ended, with
+    /// whether its cleanup is *proved*: `false` when that turn reported that a hook
+    /// tree could not be proved stopped. Holding the turn lock again is not proof.
+    async fn turn_ended(&self, generation: u64) -> bool;
     /// Start a turn whose only new input is the staged wake. `false` means no turn
     /// started (the wake goes unsent).
     async fn start_turn(&self) -> bool;
@@ -70,15 +79,18 @@ impl ConversationTurnPort for DaemonSessionTurns {
         })
     }
 
-    async fn running_turn(&self) -> Option<CancellationToken> {
+    async fn running_turn(&self) -> Option<RunningTurn> {
         self.server.upgrade()?.running_conversation_turn().await
     }
 
-    async fn turn_ended(&self) {
-        if let Some(server) = self.server.upgrade() {
-            // The turn lock is held until the turn has settled and cleaned up.
-            drop(server.turn_serial.lock().await);
-        }
+    async fn turn_ended(&self, generation: u64) -> bool {
+        let Some(server) = self.server.upgrade() else {
+            return false;
+        };
+        // The turn lock is held until the turn has settled; what it says about
+        // cleanup is the outcome the cancelled generation itself recorded.
+        drop(server.turn_serial.lock().await);
+        !server.cleanup_unproved(generation)
     }
 
     async fn start_turn(&self) -> bool {
@@ -131,13 +143,15 @@ impl ConversationScheduler {
     /// idle, otherwise `StepResult`), when a held item is released, and when a turn
     /// ends (`TurnEnd`).
     pub async fn run(&self, boundary: Boundary) -> Ran {
-        // An arrival that finds a turn running is never an idle start; and an idle
-        // start only on an idle session, so a turn that began meanwhile is not raced.
+        // One sample of the running turn. Whatever is staged is bound to *this*
+        // turn's generation (a steer) or to a wake turn of its own, so a turn that
+        // began or ended after the sample can neither take it nor strand it.
+        let running = self.port.running_turn().await;
+        // An arrival that finds a turn running is never an idle start.
         let boundary = match boundary {
-            Boundary::Idle if !self.port.idle() => Boundary::StepResult,
+            Boundary::Idle if running.is_some() || !self.port.idle() => Boundary::StepResult,
             other => other,
         };
-        let running = self.port.running_turn().await;
         let scheduled = self.receiver.schedule(boundary, running.as_ref());
         let mut ran = Ran {
             cancelled: scheduled.cancelled,
@@ -145,18 +159,29 @@ impl ConversationScheduler {
             refused: scheduled.refused.len(),
             ..Ran::default()
         };
-        if scheduled.cancelled
-            && tokio::time::timeout(self.cleanup_bound, self.port.turn_ended())
-                .await
-                .is_err()
-        {
-            self.receiver.unstage();
-            ran.cleanup_failed = true;
-            return ran;
+        if scheduled.cancelled {
+            // The receiver gates the staged replacement from the moment it fired the
+            // cancel; it opens only when the cancelled generation's cleanup is proved,
+            // for this run and for any concurrent turn-end nudge alike. If this run is
+            // dropped before it judges, the gate closes on the failure side.
+            let mut judge = CleanupJudge {
+                receiver: &self.receiver,
+                judged: false,
+            };
+            let generation = running.as_ref().map_or(0, |turn| turn.generation);
+            let proved = matches!(
+                tokio::time::timeout(self.cleanup_bound, self.port.turn_ended(generation)).await,
+                Ok(true)
+            );
+            judge.settle(proved);
+            if !proved {
+                ran.cleanup_failed = true;
+                return ran;
+            }
         }
-        // Staged work needs a turn of its own only when nothing is running to carry it
-        // (a steer staged during a busy turn rides that turn's next request).
-        if ConversationRequestHook::staged(self.receiver.as_ref()) && self.port.idle() {
+        // Staged work needs a turn of its own only when it is a wake and nothing is
+        // running to carry it (a steer staged during a busy turn rides that turn).
+        if self.receiver.wake_staged() && self.port.idle() {
             if self.port.start_turn().await {
                 ran.started = true;
             } else {
@@ -164,5 +189,27 @@ impl ConversationScheduler {
             }
         }
         ran
+    }
+}
+
+/// Settles the receiver's cleanup gate exactly once, as unproved if the run that
+/// opened it never got to judge.
+struct CleanupJudge<'a> {
+    receiver: &'a ConversationReceiver,
+    judged: bool,
+}
+
+impl CleanupJudge<'_> {
+    fn settle(&mut self, proved: bool) {
+        self.judged = true;
+        self.receiver.cleanup_settled(proved);
+    }
+}
+
+impl Drop for CleanupJudge<'_> {
+    fn drop(&mut self) {
+        if !self.judged {
+            self.receiver.cleanup_settled(false);
+        }
     }
 }

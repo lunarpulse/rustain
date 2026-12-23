@@ -66,6 +66,8 @@ pub enum AttemptStoreError {
     Unknown,
     #[error("receipt does not follow the attempt's state")]
     Regression,
+    #[error("another process owns the attempt store")]
+    Busy,
 }
 
 impl AttemptStoreError {
@@ -84,6 +86,10 @@ impl AttemptStoreError {
 pub enum AttemptUpdate {
     Receipt(DeliveryReceipt),
     Late(DeliveryReceipt),
+    /// Authenticated evidence, classified against the record's *current* state
+    /// under the store's own serialization (advance before `unknown`, late after).
+    /// A repeat or weaker milestone is refused with `Regression`, unchanged.
+    Evidence(DeliveryReceipt),
 }
 
 /// The private, body-free sender record. `begin` must be durable before the

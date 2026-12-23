@@ -1059,6 +1059,13 @@ async fn run_turn_body(
                     destination,
                 ))
                 .map(|taken| super::tui_turn_lifecycle::TakenBlock::new(hook, taken));
+            // A peer's text is about to enter this turn's context: from here on every
+            // tool call the turn makes is self-originated, even when the turn began
+            // interactively, and it stays so for the rest of the turn. Set before any
+            // response of this request can dispatch a tool (never merely labelled).
+            if injection.is_some() {
+                context_tainted = true;
+            }
         }
         let extra_tokens = steer_text
             .as_ref()

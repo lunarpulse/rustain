@@ -15,7 +15,7 @@ use rustain::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
 use rustain::adapters::conversation_attempt_store::FileAttemptStore;
 use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
 use rustain::adapters::daemon::server::conversation_scheduler::{
-    ConversationScheduler, ConversationTurnPort, Ran,
+    ConversationScheduler, ConversationTurnPort, Ran, RunningTurn,
 };
 use rustain::adapters::daemon::server::{
     Admission, ConversationReceiver, DaemonConversationHost, SenderConsent, VerifiedArrival,
@@ -37,7 +37,7 @@ use rustain::domain::ports::{
     PeerAddress, PeerTransport, PeerTransportError, ToolSetPort,
     conversation_delivery::AttemptStore,
 };
-use rustain::domain::services::conversation_mailbox::{Boundary, Startup};
+use rustain::domain::services::conversation_mailbox::{Boundary, IngestOutcome, Startup};
 use rustain::domain::services::pairing::Hex;
 use rustain::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -148,6 +148,11 @@ struct Session {
     start_ok: AtomicBool,
     /// Whether the cancelled turn ever finishes cleaning up.
     cleans_up: AtomicBool,
+    /// The cancelled turn reports that its hook tree could not be proved stopped.
+    unproved: AtomicBool,
+    /// While set, the cancelled turn's end is not yet reported to the scheduler.
+    hold_end: AtomicBool,
+    generation: AtomicU64,
 }
 
 impl Session {
@@ -160,6 +165,9 @@ impl Session {
             starts: AtomicUsize::new(0),
             start_ok: AtomicBool::new(true),
             cleans_up: AtomicBool::new(true),
+            unproved: AtomicBool::new(false),
+            hold_end: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
         })
     }
 
@@ -199,17 +207,20 @@ impl ConversationTurnPort for Session {
         self.idle.load(Ordering::SeqCst)
     }
 
-    async fn running_turn(&self) -> Option<CancellationToken> {
-        self.token.lock().await.clone()
+    async fn running_turn(&self) -> Option<RunningTurn> {
+        self.token.lock().await.clone().map(|token| RunningTurn {
+            generation: self.generation.load(Ordering::SeqCst),
+            token: Some(token),
+        })
     }
 
-    async fn turn_ended(&self) {
+    async fn turn_ended(&self, _generation: u64) -> bool {
         loop {
             let ended = self.ended.notified();
             tokio::pin!(ended);
             ended.as_mut().enable();
-            if self.idle.load(Ordering::SeqCst) {
-                return;
+            if self.idle.load(Ordering::SeqCst) && !self.hold_end.load(Ordering::SeqCst) {
+                return !self.unproved.load(Ordering::SeqCst);
             }
             ended.await;
         }
@@ -946,5 +957,203 @@ async fn host_revoke_retires_what_that_peer_left_pending_and_the_pairing_generat
     assert_eq!(
         late,
         rustain::adapters::rap::ArrivalVerdict::Refused(RefusalReason::Revoked)
+    );
+}
+
+// ---- CE-263-04 / SEC-263-04: unlock is not proof the cancelled turn cleaned up ---------------
+
+#[tokio::test]
+async fn a_cancelled_turn_that_reports_unproved_cleanup_keeps_the_replacement_from_starting() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    // The turn does end (the lock frees) but says its hook tree was not proved stopped.
+    session.unproved.store(true, Ordering::SeqCst);
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(token.is_cancelled());
+    assert!(
+        ran.cancelled && ran.cleanup_failed && !ran.started,
+        "{ran:?}"
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+    );
+}
+
+#[tokio::test]
+async fn a_turn_end_nudge_cannot_start_the_replacement_before_the_cleanup_is_proved() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    session.hold_end.store(true, Ordering::SeqCst);
+    // The cleanup bound must outlast the whole choreography: this test releases the
+    // cleanup itself, structurally, rather than racing a timer.
+    let sched = Arc::new(
+        ConversationScheduler::new(
+            Arc::clone(&rx),
+            session.clone() as Arc<dyn ConversationTurnPort>,
+        )
+        .with_cleanup_bound(BOUND),
+    );
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+
+    let interrupting = {
+        let sched = Arc::clone(&sched);
+        tokio::spawn(async move { sched.run(Boundary::Idle).await })
+    };
+    tokio::time::timeout(BOUND, token.cancelled())
+        .await
+        .expect("the interrupt fires the cancel");
+    // The turn's lock is free and the session reports idle, but its cleanup has not
+    // been judged: the turn-end nudge must neither start the staged replacement nor
+    // lose it.
+    session.idle.store(true, Ordering::SeqCst);
+    let nudge = run(&sched, Boundary::TurnEnd).await;
+    assert!(!nudge.started, "{nudge:?}");
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(
+        ConversationRequestHook::staged(rx.as_ref()),
+        "the replacement waits for proof"
+    );
+
+    // Proof arrives: exactly one start, by the run that fired the cancel.
+    session.hold_end.store(false, Ordering::SeqCst);
+    session.ended.notify_waiters();
+    let ran = tokio::time::timeout(BOUND, interrupting)
+        .await
+        .expect("bounded")
+        .expect("joined");
+    assert!(
+        ran.cancelled && ran.started && !ran.cleanup_failed,
+        "{ran:?}"
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 1);
+}
+
+// ---- CE-263-07 / SEC-263-08 / SEC-263-03: a consent card pins nothing it waited through ------
+
+struct Gate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Gate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl SenderConsent for Gate {
+    async fn conversation_consent(
+        &self,
+        _: &PeerId,
+        _: &str,
+    ) -> Result<VerifiedPeerConsent, String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(VerifiedPeerConsent::Accept)
+    }
+}
+
+#[tokio::test]
+async fn consent_that_outlasts_the_signed_validity_admits_nothing() {
+    let (rx, clock) = receiver(policy(&[(1, "allow", false)], ""));
+    let gate = Gate::new();
+    let mut late = arrival(1, "late", DeliveryMode::Steer, "too late");
+    late.valid_for_ms = 1_000;
+    let decision = {
+        let (rx, gate) = (Arc::clone(&rx), Arc::clone(&gate));
+        tokio::spawn(async move { rx.admit(gate.as_ref(), late).await })
+    };
+    tokio::time::timeout(BOUND, gate.entered.notified())
+        .await
+        .expect("the card opens");
+    // The writer decides after the signed deadline: the wait did not renew it.
+    clock.advance(5_000);
+    gate.release.notify_one();
+    let admission = tokio::time::timeout(BOUND, decision)
+        .await
+        .expect("bounded")
+        .expect("joined");
+    assert_eq!(
+        admission,
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::Expired))
+    );
+    assert_eq!(receipt(&rx, &key(1, "late")), None);
+    assert!(rx.with_mailbox(|mailbox| {
+        mailbox
+            .activate(Boundary::Idle, 6_000, false)
+            .wake
+            .is_none()
+    }));
+
+    // Decided inside the horizon it is admitted as before.
+    let gate = Gate::new();
+    let mut fresh = arrival(1, "fresh", DeliveryMode::Steer, "in time");
+    fresh.valid_for_ms = 10_000;
+    let decision = {
+        let (rx, gate) = (Arc::clone(&rx), Arc::clone(&gate));
+        tokio::spawn(async move { rx.admit(gate.as_ref(), fresh).await })
+    };
+    tokio::time::timeout(BOUND, gate.entered.notified())
+        .await
+        .expect("the card opens");
+    clock.advance(5_000);
+    gate.release.notify_one();
+    let admission = tokio::time::timeout(BOUND, decision)
+        .await
+        .expect("bounded")
+        .expect("joined");
+    assert!(matches!(
+        admission,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_interrupt_that_waited_on_consent_binds_to_the_step_it_arrived_in() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let gate = Gate::new();
+    rx.step_began(); // step A is running when the interrupt arrives
+    let decision = {
+        let (rx, gate) = (Arc::clone(&rx), Arc::clone(&gate));
+        tokio::spawn(async move {
+            rx.admit(
+                gate.as_ref(),
+                arrival(1, "i1", DeliveryMode::Interrupt, "stop the step"),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(BOUND, gate.entered.notified())
+        .await
+        .expect("the card opens");
+    // While the card is open step A ends and step B begins; the writer then allows.
+    rx.step_ended();
+    rx.step_began();
+    gate.release.notify_one();
+    let admission = tokio::time::timeout(BOUND, decision)
+        .await
+        .expect("bounded")
+        .expect("joined");
+    assert_eq!(
+        admission,
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleStep))
+    );
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::StaleStep)),
+        "step B is never named by the interrupt"
     );
 }

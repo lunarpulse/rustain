@@ -296,6 +296,10 @@ pub enum RefusalReason {
     /// Taken for a request that never went out (cancelled, or the destination
     /// provider cannot prove acceptance): nothing carried the text.
     NotDispatched,
+    /// The receiving host's transport refused the frame before any conversation
+    /// decision (fresh admission denied). That proves no effect, and nothing about
+    /// *why*: it is not a revocation.
+    NotAdmitted,
 }
 
 /// Proof that content never left the sender.
@@ -352,6 +356,15 @@ impl DeliveryReceipt {
             Self::Refused(_) | Self::NotSent(_) => LastConfirmed::Nothing,
         }
     }
+}
+
+/// How authenticated evidence changed an attempt record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceApplied {
+    /// The attempt's own receipt moved forward.
+    Advanced,
+    /// The attempt was already `unknown`: the evidence is recorded beside it.
+    Late,
 }
 
 /// An ordered receipt refused because it would move an attempt backwards.
@@ -442,6 +455,8 @@ impl AttemptRecord {
             (None, DeliveryReceipt::NotSent(_)) => self.dispatch_possible,
             (_, DeliveryReceipt::NotSent(_)) => false,
             (None, _) => true,
+            // The same milestone again is not a transition.
+            (Some(prev), _) if *prev == next => false,
             (Some(prev), _) => match prev.rank() {
                 None => false,
                 Some(from) => next.rank().is_none_or(|to| to >= from),
@@ -464,18 +479,44 @@ impl AttemptRecord {
             .map_or(LastConfirmed::Nothing, DeliveryReceipt::milestone)
     }
 
+    /// Whether `evidence` adds something to the late evidence already held: a
+    /// repeat, or anything weaker than what is held, adds nothing.
+    fn late_improves(&self, evidence: &DeliveryReceipt) -> bool {
+        self.late.as_ref().is_none_or(|old| {
+            old != evidence
+                && old.rank().is_some()
+                && evidence.rank().is_none_or(|r| Some(r) >= old.rank())
+        })
+    }
+
     /// Record authenticated late evidence for an attempt already `Unknown`.
     pub fn note_late(&mut self, evidence: DeliveryReceipt) -> Result<(), ReceiptRegression> {
         if !matches!(self.receipt, Some(DeliveryReceipt::Unknown(_))) {
             return Err(ReceiptRegression);
         }
-        let better = self.late.as_ref().is_none_or(|old| {
-            old.rank().is_some() && evidence.rank().is_none_or(|r| Some(r) >= old.rank())
-        });
-        if better {
+        if self.late_improves(&evidence) {
             self.late = Some(evidence);
         }
         Ok(())
+    }
+
+    /// Apply authenticated evidence against the record's *current* state, in one
+    /// step: before the attempt turned `unknown` it advances the receipt, after it
+    /// it is recorded beside it. A repeat, a weaker milestone or anything after a
+    /// final receipt changes nothing and is refused, so nothing is persisted or
+    /// published for it.
+    pub fn apply_evidence(
+        &mut self,
+        evidence: DeliveryReceipt,
+    ) -> Result<EvidenceApplied, ReceiptRegression> {
+        if matches!(self.receipt, Some(DeliveryReceipt::Unknown(_))) {
+            if !self.late_improves(&evidence) {
+                return Err(ReceiptRegression);
+            }
+            self.late = Some(evidence);
+            return Ok(EvidenceApplied::Late);
+        }
+        self.advance(evidence).map(|()| EvidenceApplied::Advanced)
     }
 
     /// After a crash an unresolved attempt is `unknown(last_confirmed)`, even

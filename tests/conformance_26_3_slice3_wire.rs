@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -26,9 +26,9 @@ use rustain::adapters::daemon::server::{
 use rustain::adapters::iroh::IrohPeerIngress;
 use rustain::adapters::pair_journal::PairJournal;
 use rustain::adapters::rap::{
-    AgentSigner, Answer, ConversationHost, ConversationLink, ConversationWire, Frame, Observed,
-    SendRequest, Settle, VerifiedPeerConsent, VerifiedPeerConsumer, VerifiedPeerFrameHandler,
-    WIRE_VERSION, proof_from_verdict,
+    AgentSigner, Answer, ConversationHost, ConversationLink, ConversationWire, Frame,
+    OBSERVE_HORIZON_MS, Observed, ReceiptBody, SendRequest, Settle, VerifiedPeerConsent,
+    VerifiedPeerConsumer, VerifiedPeerFrameHandler, WIRE_VERSION, proof_from_verdict,
 };
 use rustain::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, AttemptId, AttemptRecord, ConversationItem, DeliveryIntent,
@@ -587,10 +587,11 @@ fn a_verdict_proves_only_what_the_receiver_authored() {
     ] {
         assert_eq!(proof_from_verdict(outcome, None, n), unknown, "{outcome:?}");
     }
-    // Fresh admission denied before ingest is definitive; so is an expired frame.
+    // Fresh admission denied before ingest is definitive (and says nothing about why:
+    // it is not a revocation); so is an expired frame.
     assert_eq!(
         proof_from_verdict(FrameOutcome::Refused(FrameRefusal::NotAdmitted), None, n),
-        DeliveryReceipt::Refused(RefusalReason::Revoked)
+        DeliveryReceipt::Refused(RefusalReason::NotAdmitted)
     );
     // An accepted frame that carries no mailbox receipt, or a receipt the
     // receiver may not author at this stage, claims nothing.
@@ -928,7 +929,7 @@ async fn a_revoked_pairing_is_a_definitive_refusal_on_the_very_next_content_fram
             .expect("tracked");
         assert_eq!(
             observation.events.last().map(|e| e.receipt.clone()),
-            Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+            Some(DeliveryReceipt::Refused(RefusalReason::NotAdmitted))
         );
         assert_eq!(srv.consent.calls(), 0);
     })
@@ -1702,7 +1703,7 @@ async fn over_real_quic_the_conversation_negotiates_asks_answers_and_reports_eac
                 .unwrap();
         assert_eq!(
             seen.events[0].receipt,
-            DeliveryReceipt::Refused(RefusalReason::Revoked)
+            DeliveryReceipt::Refused(RefusalReason::NotAdmitted)
         );
         drain(&q, "revoked-after-negotiation", &mut captured);
         drop(q);
@@ -1838,4 +1839,412 @@ async fn a_real_default_daemon_refuses_every_conversation_frame_and_binds_nothin
         }
         log.lock().clear();
     }
+}
+
+// ---- review fixes: ordered evidence, bounded events, no asserted answer ----------------------
+
+async fn events_of(hq: &Node, sent: &rustain::adapters::rap::Submitted) -> Vec<Observed> {
+    hq.link
+        .observe(&sent.attempt, 0, Duration::from_millis(50))
+        .await
+        .expect("tracked")
+        .events
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_answer() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let (sent, events) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Text,
+            DeliveryMode::Steer,
+            "plain text",
+        )
+        .await;
+        assert_eq!(last(&events), DeliveryReceipt::Queued);
+        let receipt_of = |receipt: DeliveryReceipt| ReceiptBody {
+            v: WIRE_VERSION,
+            to: hq.peer.as_str().to_owned(),
+            thread: sent.thread.clone(),
+            message: sent.message.clone(),
+            from_incarnation: srv.host.incarnation(),
+            to_incarnation: hq.host.incarnation(),
+            receipt,
+        };
+
+        // A repeat of the milestone the verdict already gave is a genuine frame that
+        // changes, persists and publishes nothing.
+        assert!(
+            srv.link
+                .send_receipt(&hq.peer, receipt_of(DeliveryReceipt::Queued))
+                .await
+        );
+        assert_eq!(events_of(&hq, &sent).await.len(), 1);
+        // A stronger milestone advances it once; repeats and weaker ones do not.
+        assert!(
+            srv.link
+                .send_receipt(&hq.peer, receipt_of(DeliveryReceipt::Admitted))
+                .await
+        );
+        assert!(
+            srv.link
+                .send_receipt(&hq.peer, receipt_of(DeliveryReceipt::Admitted))
+                .await
+        );
+        assert!(
+            srv.link
+                .send_receipt(&hq.peer, receipt_of(DeliveryReceipt::Queued))
+                .await
+        );
+        let events = events_of(&hq, &sent).await;
+        assert_eq!(
+            events.iter().map(|e| e.receipt.clone()).collect::<Vec<_>>(),
+            vec![DeliveryReceipt::Queued, DeliveryReceipt::Admitted]
+        );
+        // The answering peer cannot declare the asker's local outcome.
+        assert!(
+            !srv.link
+                .send_receipt(
+                    &hq.peer,
+                    receipt_of(DeliveryReceipt::Answered(
+                        MessageId::parse("m-forged").unwrap()
+                    ))
+                )
+                .await,
+            "an asserted answer is refused on the wire"
+        );
+        assert!(
+            !events_of(&hq, &sent)
+                .await
+                .iter()
+                .any(|e| matches!(e.receipt, DeliveryReceipt::Answered(_)))
+        );
+
+        // A peer that keeps alternating same-rank milestones cannot grow one attempt's
+        // events (or its durable rewrites) without bound.
+        let (flood, _) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Text,
+            DeliveryMode::Steer,
+            "flooded",
+        )
+        .await;
+        let held = DeliveryReceipt::Held(
+            rustain::domain::models::conversation_delivery::HeldReason::ExplicitHold,
+        );
+        for round in 0..60 {
+            let next = if round % 2 == 0 {
+                held.clone()
+            } else {
+                DeliveryReceipt::Queued
+            };
+            let flooded = ReceiptBody {
+                v: WIRE_VERSION,
+                to: hq.peer.as_str().to_owned(),
+                thread: flood.thread.clone(),
+                message: flood.message.clone(),
+                from_incarnation: srv.host.incarnation(),
+                to_incarnation: hq.host.incarnation(),
+                receipt: next,
+            };
+            srv.link.send_receipt(&hq.peer, flooded).await;
+        }
+        assert!(
+            events_of(&hq, &flood).await.len() <= 32,
+            "events per attempt are bounded"
+        );
+    })
+    .await
+    .expect("bounded");
+}
+
+// ---- review fixes: an open consent card neither suspends other frames nor piles up ---------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_consent_card_neither_suspends_the_peers_other_frames_nor_piles_up_unbounded() {
+    tokio::time::timeout(BOUND, async {
+        let mut slow = Spec::new(2, "hq", 1);
+        slow.consent = Consent::gated(VerifiedPeerConsent::Accept);
+        slow.deadline = Duration::from_millis(300);
+        let consent = slow.consent.clone();
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), slow).await;
+        let (_, events) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Text,
+            DeliveryMode::Steer,
+            "first",
+        )
+        .await;
+        assert_eq!(
+            last(&events),
+            DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+        );
+        assert_eq!(consent.calls(), 1);
+        // The card is still open, yet the same peer's next frame is not refused as
+        // "pending": its replay position was settled when the decision was parked.
+        hq.link
+            .negotiate(&srv.peer)
+            .await
+            .expect("other frames pass while the card is open");
+
+        // Parked decisions are bounded per peer: past the bound a frame is answered
+        // `unavailable` before any further card opens.
+        for n in 0..5 {
+            let (_, events) = send_and_settle(
+                &hq,
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                &format!("more {n}"),
+            )
+            .await;
+            assert_eq!(
+                last(&events),
+                DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+            );
+        }
+        assert_eq!(consent.calls(), 4, "no card past the per-peer bound");
+        consent.answer_card();
+    })
+    .await
+    .expect("bounded");
+}
+
+// ---- review fixes: tracking follows the observation horizon ----------------------------------
+
+/// A second sender for `from`'s identity, on its own store and an injectable wall clock.
+fn extra_link(
+    from: &Node,
+    seed: u8,
+    store: Arc<dyn AttemptStore>,
+    clock: &Arc<AtomicI64>,
+    limit: usize,
+) -> Arc<ConversationLink> {
+    let reader = Arc::clone(clock);
+    ConversationLink::with_tracking_limit(
+        from.out.clone() as Arc<dyn PeerTransport>,
+        AgentSigner::from_signing_key(signing_key(seed)),
+        from.host.clone() as Arc<dyn ConversationHost>,
+        store,
+        move || reader.load(Ordering::SeqCst),
+        limit,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tracking_follows_the_observation_horizon_never_the_terminal_flag() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let clock = Arc::new(AtomicI64::new(wall_ms()));
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let link = extra_link(
+            &hq,
+            1,
+            Arc::new(FileAttemptStore::open(store_dir.path()).expect("store")),
+            &clock,
+            2,
+        );
+        let send = |text: &str| {
+            link.submit_request(request(
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                text,
+            ))
+        };
+        let first = send("one").await.expect("first");
+        let second = send("two").await.expect("second");
+        for sent in [&first, &second] {
+            let seen = link
+                .observe(&sent.attempt, 0, Duration::from_secs(20))
+                .await
+                .expect("tracked");
+            assert_eq!(seen.events[0].receipt, DeliveryReceipt::Queued);
+        }
+        // Two live sends fill the tracking; none is evicted to make room.
+        assert_eq!(
+            send("three").await.err(),
+            Some(SubmitError::NotSent(NotSentReason::StoreFull))
+        );
+
+        // Past the horizon a queued send ends as unknown(queued), its late evidence is
+        // no longer taken, and its slot is free again.
+        clock.fetch_add(
+            i64::try_from(OBSERVE_HORIZON_MS).expect("fits") + 1,
+            Ordering::SeqCst,
+        );
+        let ended = link
+            .observe(&first.attempt, 1, Duration::from_millis(50))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            ended.events.last().map(|e| e.receipt.clone()),
+            Some(DeliveryReceipt::Unknown(LastConfirmed::Queued))
+        );
+        assert!(ended.terminal);
+        assert!(
+            !link.apply_receipt(
+                &srv.peer,
+                &ReceiptBody {
+                    v: WIRE_VERSION,
+                    to: link.local_peer().as_str().to_owned(),
+                    thread: first.thread.clone(),
+                    message: first.message.clone(),
+                    from_incarnation: srv.host.incarnation(),
+                    to_incarnation: hq.host.incarnation(),
+                    receipt: DeliveryReceipt::Admitted,
+                }
+            ),
+            "evidence past the horizon is refused"
+        );
+        let third = send("three").await.expect("a slot is free again");
+        // This sender's clock now runs far ahead of the receiver's, so the signed
+        // validity exceeds what the receiver will honour: refused as malformed (an
+        // `unknown` for the sender), never accepted with a shorter horizon.
+        let seen = link
+            .observe(&third.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            seen.events[0].receipt,
+            DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+        );
+        assert_eq!(
+            srv.receiver
+                .with_mailbox(|mailbox| mailbox.receipt_of(&item_key(&hq, &third.message))),
+            None
+        );
+    })
+    .await
+    .expect("bounded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_reply_retires_only_the_marker_of_the_ask_it_answers() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let (first, _) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Ask(AskAddressee::Agent),
+            DeliveryMode::Steer,
+            "first question",
+        )
+        .await;
+        let (second, _) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Ask(AskAddressee::Agent),
+            DeliveryMode::Steer,
+            "second question",
+        )
+        .await;
+        let wanted = srv.host.reply_wanted();
+        assert_eq!(wanted.len(), 2);
+        let second_handle = wanted
+            .iter()
+            .find(|(handle, _)| handle.message == second.message)
+            .map(|(handle, _)| handle.clone())
+            .expect("open ask");
+        let (_, events) = send_and_settle(
+            &srv,
+            &hq,
+            DeliveryIntent::Reply(second_handle),
+            DeliveryMode::Steer,
+            "answer to the second",
+        )
+        .await;
+        assert_eq!(last(&events), DeliveryReceipt::Queued);
+        let still_wanted = srv.host.reply_wanted();
+        assert_eq!(
+            still_wanted
+                .iter()
+                .map(|(handle, _)| handle.message.clone())
+                .collect::<Vec<_>>(),
+            vec![first.message.clone()],
+            "the answered ask's marker is gone and the other one stays"
+        );
+    })
+    .await
+    .expect("bounded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_store_projects_recovered_attempts_as_history_that_no_evidence_can_change() {
+    tokio::time::timeout(BOUND, async {
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let item = ConversationItem::new(ItemParts {
+            intent: DeliveryIntent::Text,
+            thread: ThreadId::parse("t-old").unwrap(),
+            message: MessageId::parse("m-old").unwrap(),
+            mode: DeliveryMode::Steer,
+            origin: Origin::local(LocalAuthor::Writer, hq.local.clone()),
+            source_incarnation: SessionIncarnation::from_bytes([9; 16]),
+            destination: rustain::domain::models::conversation_delivery::DestinationBinding {
+                principal: Principal::Paired {
+                    peer: srv.peer.clone(),
+                    pair_generation: 1,
+                },
+                incarnation: SessionIncarnation::from_bytes([8; 16]),
+            },
+            body: "from before the crash".to_owned(),
+        })
+        .unwrap();
+        let id = AttemptId::parse("a-before-crash").unwrap();
+        {
+            let store = FileAttemptStore::open(store_dir.path()).expect("store");
+            let now = u64::try_from(wall_ms()).unwrap();
+            store
+                .begin(
+                    &AttemptRecord::begin(id.clone(), &item, now, now + 600_000),
+                    now,
+                )
+                .expect("intent");
+            store
+                .update(&id, AttemptUpdate::Receipt(DeliveryReceipt::Queued))
+                .expect("queued");
+        }
+        // The next process: the store recovers it as unknown(queued), and the link's
+        // own observation shows that fact rather than an empty history.
+        let clock = Arc::new(AtomicI64::new(wall_ms()));
+        let link = extra_link(
+            &hq,
+            1,
+            Arc::new(FileAttemptStore::open(store_dir.path()).expect("reopen")),
+            &clock,
+            8,
+        );
+        let seen = link
+            .observe(&id, 0, Duration::from_millis(50))
+            .await
+            .expect("a recovered attempt is observable");
+        assert_eq!(
+            seen.events
+                .iter()
+                .map(|e| e.receipt.clone())
+                .collect::<Vec<_>>(),
+            vec![DeliveryReceipt::Unknown(LastConfirmed::Queued)]
+        );
+        assert!(seen.terminal);
+        // It is history only: its session is gone, so no evidence can match it.
+        assert!(!link.apply_receipt(
+            &srv.peer,
+            &ReceiptBody {
+                v: WIRE_VERSION,
+                to: link.local_peer().as_str().to_owned(),
+                thread: ThreadId::parse("t-old").unwrap(),
+                message: MessageId::parse("m-old").unwrap(),
+                from_incarnation: SessionIncarnation::from_bytes([8; 16]),
+                to_incarnation: SessionIncarnation::from_bytes([9; 16]),
+                receipt: DeliveryReceipt::Admitted,
+            }
+        ));
+    })
+    .await
+    .expect("bounded");
 }

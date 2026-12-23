@@ -11,9 +11,17 @@
 //! send *before* any content is written; a full store never evicts a live
 //! uncertainty. This is a record of what may have happened, not an outbox:
 //! nothing here ever replays a message.
+//!
+//! One process owns one store directory at a time. The owner holds an exclusive,
+//! non-blocking advisory lock on a sibling lock file for as long as the store
+//! lives, so a second daemon that opens the same directory is refused
+//! (`Busy`) instead of snapshotting, "recovering" or overwriting the first one's
+//! live attempts. Each store keeps its whole snapshot in memory behind one lock;
+//! exclusive ownership is what makes that snapshot the only writer.
 
 use parking_lot::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::adapters::p2p_config::write_config_atomically;
 use crate::domain::models::conversation_delivery::{AttemptId, AttemptRecord};
@@ -22,11 +30,50 @@ use crate::domain::ports::conversation_delivery::{AttemptStore, AttemptStoreErro
 /// Retained records; resolved ones are evicted oldest-first to make room.
 pub const MAX_ATTEMPT_RECORDS: usize = 256;
 const FILE_NAME: &str = "conversation-attempts.json";
+const LOCK_NAME: &str = "conversation-attempts.lock";
 
 pub struct FileAttemptStore {
     path: PathBuf,
     capacity: usize,
     records: Mutex<Vec<AttemptRecord>>,
+    /// Whether this process holds the directory's owner lock.
+    owned: AtomicBool,
+    /// Keeps the advisory lock for the store's lifetime.
+    owner_lock: Mutex<Option<std::fs::File>>,
+}
+
+/// Take the directory's exclusive owner lock without waiting.
+fn acquire_owner_lock(dir: &Path) -> Result<Option<std::fs::File>, AttemptStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(LOCK_NAME))
+            .map_err(|_| AttemptStoreError::Unwritable)?;
+        // SAFETY: `file` owns a valid descriptor for the whole call.
+        let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if locked != 0 {
+            return Err(
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+                    AttemptStoreError::Busy
+                } else {
+                    AttemptStoreError::Unwritable
+                },
+            );
+        }
+        Ok(Some(file))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(None)
+    }
 }
 
 impl FileAttemptStore {
@@ -39,6 +86,15 @@ impl FileAttemptStore {
 
     pub fn open_with_capacity(dir: &Path, capacity: usize) -> Result<Self, AttemptStoreError> {
         let path = dir.join(FILE_NAME);
+        // Ownership first: nothing is read, recovered or rewritten while another
+        // process may own the same records. A directory that does not exist yet has
+        // nothing to protect; the first write creates it and takes the lock.
+        let owner_lock = if dir.is_dir() {
+            acquire_owner_lock(dir)?
+        } else {
+            None
+        };
+        let owned = owner_lock.is_some() || (dir.is_dir() && cfg!(not(unix)));
         let mut records: Vec<AttemptRecord> = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -54,6 +110,8 @@ impl FileAttemptStore {
             path,
             capacity,
             records: Mutex::new(records),
+            owned: AtomicBool::new(owned),
+            owner_lock: Mutex::new(owner_lock),
         };
         if recovered {
             store.persist(&store.lock())?;
@@ -67,7 +125,21 @@ impl FileAttemptStore {
         self.records.lock()
     }
 
+    /// Make sure this process owns the directory before it writes there.
+    fn ensure_owner(&self) -> Result<(), AttemptStoreError> {
+        if self.owned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let dir = self.path.parent().ok_or(AttemptStoreError::Unwritable)?;
+        std::fs::create_dir_all(dir).map_err(|_| AttemptStoreError::Unwritable)?;
+        let lock = acquire_owner_lock(dir)?;
+        *self.owner_lock.lock() = lock;
+        self.owned.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn persist(&self, records: &[AttemptRecord]) -> Result<(), AttemptStoreError> {
+        self.ensure_owner()?;
         let body = serde_json::to_string(records).map_err(|_| AttemptStoreError::Unwritable)?;
         write_config_atomically(&self.path, ".conv-attempts-", &body)
             .map_err(|_| AttemptStoreError::Unwritable)
@@ -107,6 +179,7 @@ impl AttemptStore for FileAttemptStore {
         match update {
             AttemptUpdate::Receipt(receipt) => record.advance(receipt),
             AttemptUpdate::Late(evidence) => record.note_late(evidence),
+            AttemptUpdate::Evidence(evidence) => record.apply_evidence(evidence).map(|_| ()),
         }
         .map_err(|_| AttemptStoreError::Regression)?;
         let changed = record.clone();

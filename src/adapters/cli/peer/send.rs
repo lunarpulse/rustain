@@ -148,6 +148,7 @@ fn refusal_words(reason: &RefusalReason) -> &'static str {
         RefusalReason::Revoked => "the pairing was revoked",
         RefusalReason::ProviderRefused => "the model provider refused the request",
         RefusalReason::NotDispatched => "it never reached a model request",
+        RefusalReason::NotAdmitted => "the receiving host did not admit the frame",
     }
 }
 

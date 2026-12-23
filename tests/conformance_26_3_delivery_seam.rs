@@ -1621,3 +1621,246 @@ fn revoking_a_pair_refuses_its_pending_work_and_forgets_its_asks() {
     ));
     assert_eq!(mb.outbound_ask_state(&ask), None);
 }
+
+// ---- review fixes: validity at wake and release, ask horizons, observed steps ---------------
+
+#[test]
+fn nothing_wakes_or_releases_on_authority_the_sender_no_longer_signed_for() {
+    let mut mb = mailbox();
+    mb.set_writer_epoch(Some(7));
+    // A queued steer whose signed validity ran out before the wake is retired, not woken.
+    let steer = VerifiedItem {
+        item: text(2, "s1", DeliveryMode::Steer),
+        valid_until_ms: 100,
+    };
+    assert!(matches!(
+        mb.ingest(steer, &ALLOW, 10),
+        IngestOutcome::Accepted { .. }
+    ));
+    let woken = mb.activate(Boundary::Idle, 150, false);
+    assert!(woken.wake.is_none());
+    assert_eq!(
+        woken.refused,
+        vec![(key(2, "s1"), RefusalReason::Expired)],
+        "retired as expired, never delivered"
+    );
+
+    // A held item released after its horizon is refused on release.
+    let held = VerifiedItem {
+        item: text(2, "h1", DeliveryMode::Hold),
+        valid_until_ms: 100,
+    };
+    assert!(matches!(
+        mb.ingest(held, &ALLOW, 10),
+        IngestOutcome::Accepted { .. }
+    ));
+    let g = generation(&mb, &key(2, "h1"));
+    mb.observe_clock(150);
+    assert_eq!(
+        mb.decide_held(
+            &key(2, "h1"),
+            g,
+            HeldDecision::Release,
+            &WriterLease::authenticated(7),
+            false,
+        ),
+        Ok(DecisionOutcome::RefusedOnRelease(RefusalReason::Expired))
+    );
+    assert!(mb.activate(Boundary::Idle, 151, false).wake.is_none());
+}
+
+#[test]
+fn a_held_reply_whose_parent_reservation_is_gone_is_refused_on_release() {
+    let mut mb = mailbox();
+    mb.set_writer_epoch(Some(7));
+    let ask_item = ConversationItem::new(ItemParts {
+        intent: DeliveryIntent::Ask(AskAddressee::Agent),
+        thread: t("main"),
+        message: m("ask1"),
+        mode: DeliveryMode::Steer,
+        origin: Origin::local(LocalAuthor::Agent, local("hq")),
+        source_incarnation: inc(HQ),
+        destination: DestinationBinding {
+            principal: peer(2),
+            incarnation: inc(12),
+        },
+        body: "what is the fact?".to_owned(),
+    })
+    .expect("ask");
+    let ask = ask_item.ask_handle().expect("an ask has a handle");
+    mb.register_outbound_ask(ask.clone(), 50, 0)
+        .expect("register");
+    mb.ingest(ok(reply(2, "r1", &ask, DeliveryMode::Hold)), &ALLOW, 1);
+    assert_eq!(
+        mb.outbound_ask_state(&ask),
+        Some(AskState::Reserved(key(2, "r1")))
+    );
+    let g = generation(&mb, &key(2, "r1"));
+    // The ask's own horizon passes while the reply waits for the writer.
+    mb.observe_clock(60);
+    let released = mb.decide_held(
+        &key(2, "r1"),
+        g,
+        HeldDecision::Release,
+        &WriterLease::authenticated(7),
+        false,
+    );
+    assert_eq!(
+        released,
+        Ok(DecisionOutcome::RefusedOnRelease(
+            RefusalReason::UnknownParent
+        )),
+        "a reply is never queued against a parent that is no longer live"
+    );
+    assert!(mb.activate(Boundary::Idle, 61, false).wake.is_none());
+}
+
+#[test]
+fn asks_waiting_for_our_reply_expire_so_ordinary_traffic_never_closes_new_asks() {
+    let limits = MailboxLimits {
+        max_asks: 2,
+        ask_ttl_ms: 1_000,
+        ..MailboxLimits::default()
+    };
+    let mut mb = ConversationMailbox::new(inc(HQ), limits, Startup::ProvenFresh, 0);
+    let ask = |id: &str| {
+        from_peer(
+            2,
+            "main",
+            id,
+            DeliveryMode::Steer,
+            DeliveryIntent::Ask(AskAddressee::Operator),
+        )
+    };
+    assert!(matches!(
+        mb.ingest(ok(ask("q1")), &ALLOW, 1),
+        IngestOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        mb.ingest(ok(ask("q2")), &ALLOW, 1),
+        IngestOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        mb.ingest(ok(ask("q3")), &ALLOW, 2),
+        IngestOutcome::Refused(RefusalReason::MailboxFull),
+        "two open asks fill the window"
+    );
+    // Past the ask horizon the markers are gone and the window is open again.
+    assert!(matches!(
+        mb.ingest(ok(ask("q4")), &ALLOW, 5_000),
+        IngestOutcome::Accepted { .. }
+    ));
+    assert_eq!(mb.reply_wanted().len(), 1, "only the live ask is wanted");
+}
+
+#[test]
+fn an_interrupt_binds_to_the_step_observed_at_arrival_not_the_one_running_at_decision() {
+    let may = IngestPolicy {
+        can_interrupt: true,
+        ..ALLOW
+    };
+    let mut mb = mailbox();
+    let step_a = mb.begin_step();
+    // The decision lands after step A ended and step B began.
+    mb.end_step(step_a);
+    let step_b = mb.begin_step();
+    assert_eq!(
+        mb.ingest_at_step(
+            ok(text(2, "i1", DeliveryMode::Interrupt)),
+            &may,
+            1,
+            Some(step_a)
+        ),
+        IngestOutcome::Refused(RefusalReason::StaleStep),
+        "never retargeted at the step that happens to run"
+    );
+    assert_eq!(
+        mb.receipt_of(&key(2, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::StaleStep))
+    );
+    assert!(matches!(
+        mb.ingest_at_step(
+            ok(text(2, "i2", DeliveryMode::Interrupt)),
+            &may,
+            2,
+            Some(step_b)
+        ),
+        IngestOutcome::Accepted { .. }
+    ));
+}
+
+// ---- review fixes: one owner per attempt store, one ordered evidence path ---------------------
+
+#[test]
+fn a_second_process_cannot_open_a_store_directory_that_is_already_owned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = FileAttemptStore::open(dir.path()).expect("open");
+    first
+        .begin(&attempt("a1", "m1", "b", FAR), 1_000)
+        .expect("the owner records a live attempt");
+    // Another daemon on the same directory is refused: it neither snapshots the file
+    // nor "recovers" (and so rewrites) the owner's live attempts.
+    assert_eq!(
+        FileAttemptStore::open(dir.path()).err(),
+        Some(AttemptStoreError::Busy)
+    );
+    first
+        .update(&aid("a1"), AttemptUpdate::Receipt(DeliveryReceipt::Queued))
+        .expect("the owner is undisturbed");
+    drop(first);
+    let reopened = FileAttemptStore::open(dir.path()).expect("released on drop");
+    assert_eq!(
+        reopened.get(&aid("a1")).expect("kept").receipt,
+        Some(DeliveryReceipt::Unknown(LastConfirmed::Queued)),
+        "recovered exactly once, by its next owner"
+    );
+}
+
+#[test]
+fn evidence_is_classified_in_order_and_a_repeat_or_weaker_milestone_changes_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = FileAttemptStore::open(dir.path()).expect("open");
+    store
+        .begin(&attempt("a1", "m1", "b", FAR), 1_000)
+        .expect("begin");
+    let evidence = |receipt| store.update(&aid("a1"), AttemptUpdate::Evidence(receipt));
+    assert!(evidence(DeliveryReceipt::Queued).is_ok());
+    assert_eq!(
+        evidence(DeliveryReceipt::Queued),
+        Err(AttemptStoreError::Regression),
+        "a repeat is not a transition"
+    );
+    assert_eq!(
+        evidence(DeliveryReceipt::Admitted).map(|r| r.receipt),
+        Ok(Some(DeliveryReceipt::Admitted))
+    );
+    assert_eq!(
+        evidence(DeliveryReceipt::Queued),
+        Err(AttemptStoreError::Regression),
+        "weaker evidence never moves it back"
+    );
+    // The attempt turns unknown; later evidence is late, recorded beside it once.
+    store
+        .update(
+            &aid("a1"),
+            AttemptUpdate::Receipt(DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
+        )
+        .expect("unknown");
+    let late = evidence(DeliveryReceipt::Queued).expect("late evidence");
+    assert_eq!(
+        late.receipt,
+        Some(DeliveryReceipt::Unknown(LastConfirmed::Admitted))
+    );
+    assert_eq!(late.late, Some(DeliveryReceipt::Queued));
+    assert_eq!(
+        evidence(DeliveryReceipt::Queued),
+        Err(AttemptStoreError::Regression)
+    );
+    let answered = evidence(DeliveryReceipt::Answered(m("r1"))).expect("a matched answer");
+    assert_eq!(answered.late, Some(DeliveryReceipt::Answered(m("r1"))));
+    assert_eq!(
+        answered.receipt,
+        Some(DeliveryReceipt::Unknown(LastConfirmed::Admitted)),
+        "the unknown itself is never rewritten"
+    );
+}

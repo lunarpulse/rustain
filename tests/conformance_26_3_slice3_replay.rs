@@ -55,7 +55,8 @@ fn expected_content(case: &str, nth: usize) -> DeliveryReceipt {
         ("late-settling-unavailable-then-receipt", _) => {
             DeliveryReceipt::Unknown(LastConfirmed::Nothing)
         }
-        ("revoked-after-negotiation", _) => DeliveryReceipt::Refused(RefusalReason::Revoked),
+        // A fresh admission denial proves no effect and nothing about its cause.
+        ("revoked-after-negotiation", _) => DeliveryReceipt::Refused(RefusalReason::NotAdmitted),
         ("replayed-content", _) => DeliveryReceipt::Unknown(LastConfirmed::Nothing),
         other => panic!("no expectation for {other:?}"),
     }

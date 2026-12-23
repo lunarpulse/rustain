@@ -70,8 +70,8 @@ pub mod conversation_policy;
 pub mod conversation_scheduler;
 mod rap_inbound;
 pub use rap_inbound::{
-    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, SenderConsent,
-    VerifiedArrival, monotonic_ms,
+    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
+    TurnScope, VerifiedArrival, monotonic_ms,
 };
 mod reply_acts;
 mod retro_share;
@@ -1412,6 +1412,10 @@ pub struct AttachServer {
     /// once by a composition that opts in; no composition does until slice 6, so by
     /// default no turn has a conversation hook and nothing is scheduled.
     conversation_session: std::sync::OnceLock<ConversationSession>,
+    /// Generations of cancelled turns whose hook tree could not be proved stopped.
+    /// The scheduler reads the outcome of the exact generation it cancelled; the last
+    /// few are kept.
+    unproved_cleanup: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
     /// a pairing frame is answered "this build cannot pair".
     pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
@@ -2033,6 +2037,7 @@ impl AttachServer {
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
             conversation_session: std::sync::OnceLock::new(),
+            unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -8785,6 +8790,40 @@ mod tests {
             reloaded_row.authorship,
             crate::domain::models::Authorship::AgentComposed,
             "agent authorship must persist on the auto response"
+        );
+    }
+
+    /// Story 26.3 SEC-02: with no consent manager the legacy one-way message keeps its
+    /// existing behaviour, but conversation content is never taken as consented.
+    #[tokio::test]
+    async fn conversation_consent_is_refused_when_no_consent_manager_enforces_it() {
+        use crate::adapters::rap::VerifiedPeerConsumer as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ToolThenTextProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (core, _storage) = mock_core_with_provider(tmp.path(), provider);
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "no-consent-manager".into(),
+            ..Default::default()
+        }));
+        let server = AttachServer::new(core, conversation, domain_tx);
+        assert!(!crate::domain::ports::InboundPeerRuntime::enforces_sender_consent(&*server));
+        let peer = test_signer(93).identity().peer_id.clone();
+        let consumer = DaemonPeerConsumer::new(Arc::downgrade(&server));
+        assert!(matches!(
+            consumer
+                .consent(&AgentId::root(), &AgentMessage::new("legacy"), &peer)
+                .await,
+            Ok(crate::adapters::rap::VerifiedPeerConsent::Accept)
+        ));
+        assert!(
+            consumer
+                .conversation_consent(&peer, "conversation text")
+                .await
+                .is_err(),
+            "an absent consent manager is not a grant for conversation content"
         );
     }
 

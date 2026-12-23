@@ -40,6 +40,9 @@ pub struct MailboxLimits {
     pub max_events: usize,
     pub max_asks: usize,
     pub max_attempts: usize,
+    /// How long, on the mailbox clock, an ask addressed to this side stays
+    /// answerable (its reply-wanted marker lives this long).
+    pub ask_ttl_ms: u64,
 }
 
 impl Default for MailboxLimits {
@@ -55,6 +58,7 @@ impl Default for MailboxLimits {
             max_events: 256,
             max_asks: 256,
             max_attempts: 256,
+            ask_ttl_ms: 300_000,
         }
     }
 }
@@ -189,6 +193,12 @@ struct OutboundAsk {
     until_ms: u64,
 }
 
+/// An ask addressed to this side, waiting for our reply until `until_ms`.
+struct InboundAsk {
+    addressee: AskAddressee,
+    until_ms: u64,
+}
+
 /// Rolling activation meters: one per peer, one per session, reserved together.
 struct WakeQuota {
     window_ms: u64,
@@ -291,7 +301,10 @@ pub struct ConversationMailbox {
     entries: Vec<Entry>,
     tombs: HashMap<ItemKey, Tomb>,
     out_asks: HashMap<AskHandle, OutboundAsk>,
-    in_asks: HashMap<AskHandle, AskAddressee>,
+    in_asks: HashMap<AskHandle, InboundAsk>,
+    /// The latest time any timed call observed; release decisions judge validity
+    /// against it (the caller reports the clock with [`Self::observe_clock`]).
+    clock_ms: u64,
     quota: WakeQuota,
     step: Option<StepToken>,
     step_seq: u64,
@@ -327,6 +340,7 @@ impl ConversationMailbox {
             tombs: HashMap::new(),
             out_asks: HashMap::new(),
             in_asks: HashMap::new(),
+            clock_ms: now_ms,
             quota,
             step: None,
             step_seq: 0,
@@ -384,6 +398,7 @@ impl ConversationMailbox {
         until_ms: u64,
         now_ms: u64,
     ) -> Result<(), RefusalReason> {
+        self.observe_clock(now_ms);
         self.purge(now_ms);
         if handle.asker_incarnation != self.incarnation {
             return Err(RefusalReason::StaleIncarnation);
@@ -410,14 +425,25 @@ impl ConversationMailbox {
     /// independent. An intervening steer or another ask's reply clears none.
     #[must_use]
     pub fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
-        let mut wanted: Vec<_> = self.in_asks.iter().map(|(h, a)| (h.clone(), *a)).collect();
+        let mut wanted: Vec<_> = self
+            .in_asks
+            .iter()
+            .map(|(h, a)| (h.clone(), a.addressee))
+            .collect();
         wanted.sort_by(|a, b| a.0.message.cmp(&b.0.message));
         wanted
     }
 
-    /// Call when our reply to `ask` is accepted by the asker (`answered`).
+    /// Call when our reply to `ask` is accepted by the asker: clears exactly that
+    /// ask's marker and no other.
     pub fn clear_reply_wanted(&mut self, ask: &AskHandle) -> bool {
         self.in_asks.remove(ask).is_some()
+    }
+
+    /// Report the caller's monotonic clock. Time never runs backwards here: a
+    /// release decision is judged against the latest time any call has seen.
+    pub fn observe_clock(&mut self, now_ms: u64) {
+        self.clock_ms = self.clock_ms.max(now_ms);
     }
 
     // ---- ingest ------------------------------------------------------------------
@@ -425,6 +451,23 @@ impl ConversationMailbox {
     fn purge(&mut self, now_ms: u64) {
         self.tombs.retain(|_, t| t.until_ms > now_ms);
         self.out_asks.retain(|_, a| a.until_ms > now_ms);
+        self.in_asks.retain(|_, a| a.until_ms > now_ms);
+    }
+
+    /// Retire, as expired, every pending item whose signed validity has run out.
+    /// Nothing wakes, releases or answers on an authority the sender no longer
+    /// signed for. An item already handed to a request is beyond this.
+    fn expire_stale(&mut self, now_ms: u64) -> Vec<ItemKey> {
+        let stale: Vec<ItemKey> = self
+            .entries
+            .iter()
+            .filter(|e| e.state != EntryState::Delivering && e.valid_until_ms <= now_ms)
+            .map(|e| e.key.clone())
+            .collect();
+        for key in &stale {
+            self.retire(key, DeliveryReceipt::Refused(RefusalReason::Expired));
+        }
+        stale
     }
 
     fn position(&self, key: &ItemKey) -> Option<usize> {
@@ -528,6 +571,22 @@ impl ConversationMailbox {
         policy: &IngestPolicy,
         now_ms: u64,
     ) -> IngestOutcome {
+        let step = self.step;
+        self.ingest_at_step(verified, policy, now_ms, step)
+    }
+
+    /// [`Self::ingest`] for an arrival whose step was observed when it was
+    /// *verified*, before any await (a consent card). An interrupt binds to that
+    /// observed step, never to whatever step runs when the decision finally lands,
+    /// and is refused as stale if the step moved in between.
+    pub fn ingest_at_step(
+        &mut self,
+        verified: VerifiedItem,
+        policy: &IngestPolicy,
+        now_ms: u64,
+        arrival_step: Option<StepToken>,
+    ) -> IngestOutcome {
+        self.observe_clock(now_ms);
         self.purge(now_ms);
         let VerifiedItem {
             item,
@@ -576,6 +635,9 @@ impl ConversationMailbox {
                 RefusalReason::InterruptNotPermitted,
                 valid_until_ms,
             );
+        }
+        if item.mode() == DeliveryMode::Interrupt && arrival_step != self.step {
+            return self.refuse_new(&item, digest, RefusalReason::StaleStep, valid_until_ms);
         }
         let expected = match self.match_reply(&item) {
             Ok(parent) => parent,
@@ -628,7 +690,13 @@ impl ConversationMailbox {
         }
         if let Some(ask) = item.ask_handle() {
             if let DeliveryIntent::Ask(addressee) = item.intent() {
-                self.in_asks.insert(ask, *addressee);
+                self.in_asks.insert(
+                    ask,
+                    InboundAsk {
+                        addressee: *addressee,
+                        until_ms: now_ms.saturating_add(self.limits.ask_ttl_ms),
+                    },
+                );
             }
         }
         self.entries.push(Entry {
@@ -638,7 +706,7 @@ impl ConversationMailbox {
             state,
             generation: 1,
             bound_step: (item.mode() == DeliveryMode::Interrupt)
-                .then_some(self.step)
+                .then_some(arrival_step)
                 .flatten(),
             released: false,
             consumed_parent: answered.is_some(),
@@ -751,7 +819,11 @@ impl ConversationMailbox {
         now_ms: u64,
         can_interrupt: &dyn Fn(&PrincipalKey) -> bool,
     ) -> Activation {
+        self.observe_clock(now_ms);
         let mut out = Activation::default();
+        for key in self.expire_stale(now_ms) {
+            out.refused.push((key, RefusalReason::Expired));
+        }
         let stale: Vec<(ItemKey, RefusalReason)> = self
             .entries
             .iter()
@@ -902,6 +974,29 @@ impl ConversationMailbox {
                 DeliveryReceipt::Refused(RefusalReason::WriterDiscarded),
             );
             return Ok(DecisionOutcome::Discarded);
+        }
+        // A release is judged on the authority that still stands: the item's signed
+        // validity, and for a reply the exact reservation it holds on its parent.
+        if entry.valid_until_ms <= self.clock_ms {
+            self.retire(key, DeliveryReceipt::Refused(RefusalReason::Expired));
+            return Ok(DecisionOutcome::RefusedOnRelease(RefusalReason::Expired));
+        }
+        if let DeliveryIntent::Reply(parent) = entry.item.intent() {
+            let reason = match self.out_asks.get(parent) {
+                None => Some(RefusalReason::UnknownParent),
+                // A parent whose own horizon has passed is gone, purged or not yet.
+                Some(ask) if ask.until_ms <= self.clock_ms => Some(RefusalReason::UnknownParent),
+                Some(ask) => match &ask.state {
+                    AskState::Reserved(holder) if holder == key => None,
+                    AskState::Open => Some(RefusalReason::UnknownParent),
+                    AskState::Reserved(_) => Some(RefusalReason::ParentReserved),
+                    AskState::Consumed(_) => Some(RefusalReason::ParentConsumed),
+                },
+            };
+            if let Some(reason) = reason {
+                self.retire(key, DeliveryReceipt::Refused(reason));
+                return Ok(DecisionOutcome::RefusedOnRelease(reason));
+            }
         }
         if entry.item.mode() == DeliveryMode::Interrupt {
             let still_valid = match entry.bound_step {

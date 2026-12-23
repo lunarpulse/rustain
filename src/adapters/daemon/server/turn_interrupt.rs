@@ -33,6 +33,8 @@
 //! token against the turn task, aborts a task whose provider stream never
 //! yields, and emits the ordered `Cancelled` terminal chunk, so the normal
 //! event projection and persistence fold run exactly as for any cancelled turn.
+use super::conversation_scheduler::RunningTurn;
+use super::rap_inbound::TurnScope;
 use super::*;
 use crate::adapters::daemon::protocol::{
     InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
@@ -48,7 +50,9 @@ use crate::infrastructure::runtime::tui_turn_lifecycle::{
 /// paired-conversation scheduler staged (Story 26.3, slice 4).
 pub(super) enum TurnInput {
     User(String),
-    PeerWake,
+    /// The wake the scheduler staged for this peer; the turn re-checks, under the turn
+    /// lock, that exactly that wake is still staged for it.
+    PeerWake(PrincipalKey),
 }
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
@@ -301,12 +305,15 @@ impl ConnRegistry {
         }
     }
 
-    /// The running turn's cancellation token, if its slot holds one.
-    pub(super) fn active_turn_cancel(&self) -> Option<CancellationToken> {
-        match self.active_turn.current.as_ref()?.kind {
+    /// The running turn as one read: its generation and, if its slot holds one, its
+    /// cancellation token.
+    pub(super) fn active_turn(&self) -> Option<(TurnGeneration, Option<CancellationToken>)> {
+        let turn = self.active_turn.current.as_ref()?;
+        let token = match turn.kind {
             TurnKind::Terminal { ref cancel, .. } => Some(cancel.clone()),
             TurnKind::Other => None,
-        }
+        };
+        Some((turn.generation, token))
     }
 
     /// Begin the slot for one turn. `cancel` is `Some` only for a
@@ -632,14 +639,18 @@ impl AttachServer {
         let Some(session) = self.conversation_session.get() else {
             return false;
         };
-        let Some(PrincipalKey::Peer(peer)) = session.receiver.staged_principal() else {
+        let Some(principal @ PrincipalKey::Peer(_)) = session.receiver.staged_wake_principal()
+        else {
+            return false;
+        };
+        let PrincipalKey::Peer(peer) = principal.clone() else {
             return false;
         };
         let origin = TurnOrigin::RemotePeer {
             principal: PolicyPrincipal::rap(peer),
         };
         self.drive_turn_inner(
-            TurnInput::PeerWake,
+            TurnInput::PeerWake(principal),
             ChannelKind::Terminal,
             None,
             origin,
@@ -652,8 +663,26 @@ impl AttachServer {
 
     /// The running turn's token, when the scheduler may cancel it for an authorized
     /// interrupt: only a turn whose slot holds one (an operator turn or a wake turn).
-    pub(super) async fn running_conversation_turn(&self) -> Option<CancellationToken> {
-        self.registry.lock().await.active_turn_cancel()
+    pub(super) async fn running_conversation_turn(&self) -> Option<RunningTurn> {
+        let (generation, token) = self.registry.lock().await.active_turn()?;
+        Some(RunningTurn {
+            generation: generation.0,
+            token,
+        })
+    }
+
+    /// Whether the cancelled turn `generation` reported that its hook tree could not
+    /// be proved stopped.
+    pub(super) fn cleanup_unproved(&self, generation: u64) -> bool {
+        self.unproved_cleanup.lock().contains(&generation)
+    }
+
+    fn note_unproved_cleanup(&self, generation: u64) {
+        let mut unproved = self.unproved_cleanup.lock();
+        unproved.insert(generation);
+        while unproved.len() > 16 {
+            unproved.pop_first();
+        }
     }
 
     /// Run the scheduler at the end of a turn, off this task: a turn it starts must
@@ -677,13 +706,14 @@ impl AttachServer {
         steer_origin: Option<u64>,
     ) -> Result<(), String> {
         let turn_guard = self.turn_serial.lock().await;
-        // The wake is checked under the turn lock: another turn may already have
-        // carried it while this one waited.
-        if matches!(input, TurnInput::PeerWake)
+        // The wake is claimed under the turn lock: another turn may already have
+        // carried it while this one waited, and what is staged now must be the wake
+        // this turn was started for, never whatever happens to be staged.
+        if let TurnInput::PeerWake(peer) = &input
             && !self
                 .conversation_session
                 .get()
-                .is_some_and(|session| ConversationRequestHook::staged(session.receiver.as_ref()))
+                .is_some_and(|session| session.receiver.staged_wake_for(peer))
         {
             return Ok(());
         }
@@ -692,7 +722,7 @@ impl AttachServer {
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
         // A wake turn's token lives in the slot too, so the scheduler (and the writer)
         // can stop it; only an operator turn is steerable.
-        let cancellable = terminal || matches!(input, TurnInput::PeerWake);
+        let cancellable = terminal || matches!(input, TurnInput::PeerWake(_));
         // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
         // bound to that connection; its outcomes go to that connection's queue and nowhere else.
         let mailbox = match steer_origin.filter(|_| terminal) {
@@ -750,6 +780,7 @@ impl AttachServer {
                 cancel,
                 recording,
                 steering,
+                generation,
             )
             .await;
         // The operator fence has already drained every provider chunk, so an
@@ -762,6 +793,11 @@ impl AttachServer {
         }
         let result = result.map(|_| ());
         let settled = self.registry.lock().await.end_turn(generation);
+        // This generation is over: a steer bound to it that never rode a request starts
+        // a wake of its own instead of waiting for a turn that no longer exists.
+        if let Some(session) = self.conversation_session.get() {
+            session.receiver.turn_finished(generation.0);
+        }
         // Settlement is done: never hold the operator turn mutex across a
         // notice sink (the configured channel post can take seconds).
         drop(turn_guard);
@@ -808,6 +844,7 @@ impl AttachServer {
         cancel: CancellationToken,
         recording: Option<TraceRecorder>,
         steering: Option<SteeringMailbox>,
+        generation: TurnGeneration,
     ) -> Result<bool, String> {
         *self.active_channel_origin.lock().await = origin;
         *self.pending_channel_response_tx.lock().await =
@@ -857,10 +894,19 @@ impl AttachServer {
         }
         self.ensure_approval_gate(rt.approval.clone()).await;
 
+        // This turn's own hook: its steps report under this generation and it can
+        // claim only a wake staged for this turn.
+        let scope = TurnScope {
+            generation: generation.0,
+            wake_for: match &input {
+                TurnInput::PeerWake(peer) => Some(peer.clone()),
+                TurnInput::User(_) => None,
+            },
+        };
         let hook = self
             .conversation_session
             .get()
-            .map(|session| Arc::clone(&session.receiver) as Arc<dyn ConversationRequestHook>);
+            .map(|session| session.receiver.scoped(scope) as Arc<dyn ConversationRequestHook>);
         let mut handle = {
             let mut conv = self.conversation.lock().await;
             match input {
@@ -878,7 +924,7 @@ impl AttachServer {
                     )
                     .await
                 }
-                TurnInput::PeerWake => match hook {
+                TurnInput::PeerWake(_) => match hook {
                     Some(hook) => rt.drive_wake_turn(
                         &mut conv,
                         &self.domain_tx,
@@ -910,6 +956,9 @@ impl AttachServer {
                     if let Some(host) = rt.hooks.as_ref()
                         && let Err(unsettled) = host.settle_active().await
                     {
+                        // The scheduler reads this exact generation's outcome: the turn
+                        // lock being released again is not proof the cleanup was clean.
+                        self.note_unproved_cleanup(generation.0);
                         let message = format!("{} hook check(s) could not be proved stopped; the stop is not clean.", unsettled.outstanding);
                         #[rustfmt::skip]
                         let _ = self.domain_tx.send(AppEvent::SystemNotice { conversation_id: None, level: crate::domain::models::NoticeLevel::Error, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC6 — the interrupt owner reports that a hook tree could not be proved stopped

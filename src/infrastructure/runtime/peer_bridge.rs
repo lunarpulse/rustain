@@ -3831,6 +3831,7 @@ mod owner_tests {
             fn register_ask(&self, _: AskHandle, _: u64) -> Result<(), RefusalReason> {
                 Ok(())
             }
+            fn reply_accepted(&self, _: &AskHandle) {}
             fn peer_revoked(&self, peer: &PeerId) {
                 self.revoked.lock().push(peer.clone());
             }
