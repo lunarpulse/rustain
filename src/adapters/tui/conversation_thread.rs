@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, ConversationEvent, ConversationItem, Cursor, DeliveryIntent,
-    DeliveryMode, DeliveryReceipt, EventKind, HeldReason, LastConfirmed, LocalAuthor, MessageId,
-    NotSentReason, Origin, QuotaScope, RefusalReason, Snapshot, ThreadId, WatchRefusal,
-    WatchResult,
+    DeliveryMode, DeliveryReceipt, EventKind, HeldReason, ItemKey, LastConfirmed, LocalAuthor,
+    MessageId, NotSentReason, Origin, PrincipalKey, QuotaScope, RefusalReason, Snapshot, ThreadId,
+    WatchRefusal, WatchResult,
 };
 
 /// Peer-supplied rows kept per thread view; older ones are counted, never silently lost.
@@ -82,6 +82,9 @@ pub struct Turn {
     pub thread: ThreadId,
     pub message: MessageId,
     pub speaker: Speaker,
+    /// The verified sender of a peer turn. A message id is unique only per sender, so a
+    /// receipt event is applied to the turn whose sender *and* id it names.
+    pub principal: Option<PrincipalKey>,
     /// The peer this turn is to or from.
     pub peer: String,
     pub mode: DeliveryMode,
@@ -215,6 +218,8 @@ impl ThreadModel {
             thread: item.thread().clone(),
             message: item.message().clone(),
             speaker: Speaker::from_origin(item.origin()),
+            principal: matches!(item.origin(), Origin::Peer { .. })
+                .then(|| item.origin().principal().key()),
             peer: self.peer.clone(),
             mode: item.mode(),
             receipt,
@@ -297,19 +302,16 @@ impl ThreadModel {
     fn apply_event(&mut self, event: &ConversationEvent, now_ms: u64) {
         match &event.kind {
             EventKind::Arrived(item) => {
-                if self.turns.iter().any(|turn| {
-                    turn.message == *item.message() && matches!(turn.speaker, Speaker::Peer(_))
-                }) {
+                let arrived = Self::turn_key(item);
+                if self.turns.iter().any(|turn| Self::is_item(turn, &arrived)) {
                     return;
                 }
                 let turn = self.turn_from_item(item, None, now_ms);
                 self.push(turn);
                 self.last_heard_ms = Some(now_ms);
             }
-            EventKind::Item { message, receipt } => {
-                if let Some(turn) = self.turns.iter_mut().find(|turn| {
-                    turn.message == *message && matches!(turn.speaker, Speaker::Peer(_))
-                }) {
+            EventKind::Item { key, receipt } => {
+                if let Some(turn) = self.turns.iter_mut().find(|turn| Self::is_item(turn, key)) {
                     turn.receipt = Some(receipt.clone());
                 }
             }
@@ -317,6 +319,20 @@ impl ThreadModel {
                 message, receipt, ..
             } => self.note_attempt(message, receipt.clone()),
         }
+    }
+
+    fn turn_key(item: &ConversationItem) -> ItemKey {
+        ItemKey {
+            principal: item.origin().principal().key(),
+            message: item.message().clone(),
+        }
+    }
+
+    /// Whether `turn` is the peer item `key` names (sender and id).
+    fn is_item(turn: &Turn, key: &ItemKey) -> bool {
+        matches!(turn.speaker, Speaker::Peer(_))
+            && turn.message == key.message
+            && turn.principal.as_ref() == Some(&key.principal)
     }
 
     fn note_attempt(&mut self, message: &MessageId, receipt: DeliveryReceipt) {
@@ -368,6 +384,7 @@ impl ThreadModel {
             thread: thread.clone(),
             message: message.clone(),
             speaker,
+            principal: None,
             peer: self.peer.clone(),
             mode,
             receipt: None,

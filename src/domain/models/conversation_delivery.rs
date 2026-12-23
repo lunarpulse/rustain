@@ -116,7 +116,7 @@ pub enum Principal {
 }
 
 /// The quota/fence identity: a peer re-pairing or reconnecting stays one key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PrincipalKey {
     Peer(PeerId),
     Local(LocalPrincipal),
@@ -880,8 +880,11 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Arrived(Box<ConversationItem>),
+    /// A change of one item's receipt. The message id alone is unique only per sending
+    /// principal, so the event names the whole key: whoever follows it (the receipt
+    /// publisher, a thread view) joins on `(principal, message)`, never on the id.
     Item {
-        message: MessageId,
+        key: ItemKey,
         receipt: DeliveryReceipt,
     },
     Attempt {
@@ -918,7 +921,7 @@ pub enum WatchResult {
 }
 
 /// One item in a mailbox: unique per sending principal.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemKey {
     pub principal: PrincipalKey,
     pub message: MessageId,

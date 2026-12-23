@@ -281,7 +281,70 @@ struct ReceiverState {
     cleanup_pending: Option<u64>,
     /// The qualified grant each held item was admitted under. An item whose grant is
     /// no longer the peer's current one is refused wherever it waits.
-    grants: std::collections::HashMap<ItemKey, GrantId>,
+    grants: std::collections::HashMap<ItemKey, Bound>,
+}
+
+/// The grant one item was admitted under, and which item that was: a later item that
+/// takes the same key (after the first expired) is another, with its own binding.
+#[derive(Clone, Debug)]
+struct Bound {
+    grant: GrantId,
+    serial: u64,
+}
+
+/// What one decision about a peer's pairing speaks for: the work and the asks that
+/// existed when the decision began (before its authority read), each item with the
+/// grant it was admitted under. Anything that appears afterwards (a re-paired
+/// successor's first frame, say) is not covered and is never retired by it.
+struct Cover {
+    peer: PeerId,
+    items: Vec<CoveredItem>,
+    asks: Vec<AskHandle>,
+}
+
+struct CoveredItem {
+    key: ItemKey,
+    serial: u64,
+    /// `None`: no grant is recorded for this item, which is never a match.
+    bound: Option<GrantId>,
+}
+
+impl CoveredItem {
+    /// A positive match: the item has a recorded grant and the pairing stands at that
+    /// very grant. Absent on both sides is a refusal, never a match.
+    fn qualifies(&self, current: Option<&GrantId>) -> bool {
+        matches!((&self.bound, current), (Some(bound), Some(current)) if bound == current)
+    }
+}
+
+/// The outcome of one fence: what it refused, and the items its decision found still
+/// qualified. A scheduling decision acts on those and on nothing else.
+#[derive(Debug, Default)]
+pub struct Fenced {
+    pub retired: Vec<ItemKey>,
+    verified: std::collections::HashSet<(ItemKey, u64)>,
+}
+
+impl Fenced {
+    fn covers(&self, key: &ItemKey, serial: u64) -> bool {
+        // A local principal has no pairing to decide.
+        matches!(key.principal, PrincipalKey::Local(_))
+            || self.verified.contains(&(key.clone(), serial))
+    }
+}
+
+/// An interrupt's cancellation that is selected, with its replacement staged behind the
+/// cleanup gate, but not yet fired: the exact item's grant is decided afresh first
+/// ([`ConversationReceiver::commit_cancel`]).
+#[derive(Clone, Debug)]
+pub struct PendingCancel {
+    key: ItemKey,
+    serial: u64,
+    replacement: u64,
+    step: StepToken,
+    /// The turn (its daemon generation) whose token this is.
+    generation: u64,
+    token: tokio_util::sync::CancellationToken,
 }
 
 /// What one scheduling decision did (Story 26.3, slice 4). Everything in it already
@@ -301,6 +364,10 @@ pub struct Scheduled {
     /// The staged replacement an interrupt's cancel is waiting on: judge its cleanup
     /// with [`ConversationReceiver::cleanup_settled`].
     pub replacement: Option<u64>,
+    /// A fenced schedule selected an interrupt's cancellation but fired nothing: the
+    /// exact item's grant is decided afresh and the cancel committed by
+    /// [`ConversationReceiver::commit_cancel`].
+    pub pending_cancel: Option<PendingCancel>,
 }
 
 /// One receiving session: operator-owned policy in front of the mailbox, and the
@@ -422,7 +489,11 @@ impl ConversationReceiver {
     /// The grant `key`'s item was admitted under, while it is still held.
     #[must_use]
     pub fn grant_of(&self, key: &ItemKey) -> Option<GrantId> {
-        self.state.lock().grants.get(key).cloned()
+        self.state
+            .lock()
+            .grants
+            .get(key)
+            .map(|bound| bound.grant.clone())
     }
 
     /// The only way verified content enters: policy, revocation, enforced sender
@@ -497,10 +568,12 @@ impl ConversationReceiver {
         }
         // The consent card may have been open for a long time. Decide again, now, whether
         // the grant this content was signed for is still the peer's qualified one: a
-        // fresh decision, immediately before the mailbox takes the item.
+        // fresh decision, immediately before the mailbox takes the item. What that
+        // decision covers is what existed before it read.
+        let cover = self.cover(&arrival.peer);
         let current = self.current_grant(&arrival.peer).await;
         if current.as_ref().map(|q| &q.grant) != Some(&arrival.grant) {
-            self.retire_stale(&arrival.peer, current.as_ref().map(|q| &q.grant));
+            self.retire_covered(&cover, current.as_ref().map(|q| &q.grant));
             return Admission::Revoked;
         }
         let now = (self.now_ms)();
@@ -525,7 +598,15 @@ impl ConversationReceiver {
             state
                 .grants
                 .retain(|held, _| mailbox.valid_until(held).is_some());
-            state.grants.insert(key, arrival.grant);
+            if let Some(serial) = mailbox.serial_of(&key) {
+                state.grants.insert(
+                    key,
+                    Bound {
+                        grant: arrival.grant,
+                        serial,
+                    },
+                );
+            }
         }
         Admission::Decided(outcome)
     }
@@ -541,39 +622,76 @@ impl ConversationReceiver {
             .flatten()
     }
 
-    /// Refuse (as revoked) every waiting item of `peer` that was admitted under a
-    /// grant other than `current`, and unstage a wake that carries one. A successor
-    /// grant's work is untouched. Retires only covered grants: the test is the
-    /// exact grant each item was bound to, never "the highest generation seen".
-    fn retire_stale(&self, peer: &PeerId, current: Option<&GrantId>) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+    /// What a decision about `peer` that starts now covers: its waiting and taken work
+    /// with the grant each was admitted under, and its asks. Take it *before* reading
+    /// the pairing authority, so whatever arrives during the read is not covered.
+    fn cover(&self, peer: &PeerId) -> Cover {
+        Self::cover_locked(&self.state.lock(), peer)
+    }
+
+    fn cover_locked(state: &ReceiverState, peer: &PeerId) -> Cover {
         let principal = PrincipalKey::Peer(peer.clone());
+        Cover {
+            peer: peer.clone(),
+            items: state
+                .mailbox
+                .items_of(&principal)
+                .into_iter()
+                .map(|(key, serial)| {
+                    let bound = state
+                        .grants
+                        .get(&key)
+                        .filter(|bound| bound.serial == serial)
+                        .map(|bound| bound.grant.clone());
+                    CoveredItem { key, serial, bound }
+                })
+                .collect(),
+            asks: state.mailbox.asks_of(&principal),
+        }
+    }
+
+    /// Refuse (as revoked) the items `cover` covers whose grant is not `current`, and
+    /// unstage a wake that carries one. A successor grant's work, and anything that
+    /// arrived after the cover was taken, is untouched: the test is the exact grant and
+    /// item each was bound to, never "whatever is there now".
+    fn retire_covered(&self, cover: &Cover, current: Option<&GrantId>) -> Vec<ItemKey> {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         if current.is_none() {
-            // Nothing of the pairing survives: its asks are forgotten with its work.
-            state.mailbox.forget_asks_of(&principal);
+            // Nothing of the pairing survives: the asks it covered go with its work.
+            state.mailbox.forget_asks(&cover.asks);
         }
-        let stale: Vec<ItemKey> = state
-            .mailbox
-            .items_of(&principal)
-            .into_iter()
-            .map(|(key, _)| key)
-            .filter(|key| state.grants.get(key) != current)
+        let stale: Vec<(ItemKey, u64)> = cover
+            .items
+            .iter()
+            .filter(|item| !item.qualifies(current))
+            .map(|item| (item.key.clone(), item.serial))
             .collect();
         if stale.is_empty() {
-            return stale;
+            return Vec::new();
         }
         let mut retired = state.mailbox.revoke_items(&stale);
-        for key in &stale {
-            state.grants.remove(key);
+        for (key, serial) in &stale {
+            if state
+                .grants
+                .get(key)
+                .is_some_and(|bound| bound.serial == *serial)
+            {
+                state.grants.remove(key);
+            }
         }
         // A staged wake that carries one of them has not reached a request: it goes no
         // further (its other items are refused as never dispatched, not as revoked).
+        let covered_stale = |state: &ReceiverState, key: &ItemKey| {
+            stale.iter().any(|(stale_key, serial)| {
+                stale_key == key && state.mailbox.serial_of(key) == Some(*serial)
+            })
+        };
         if let Some(id) = state.staged.as_ref().map(|staged| staged.injection.id)
             && state
                 .taken
                 .get(&id)
-                .is_some_and(|keys| keys.iter().any(|key| stale.contains(key)))
+                .is_some_and(|keys| keys.iter().any(|key| covered_stale(&state, key)))
         {
             let keys = state.taken.remove(&id).unwrap_or_default();
             state.staged = None;
@@ -581,7 +699,7 @@ impl ConversationReceiver {
                 state.cleanup_pending = None;
             }
             for key in keys {
-                let reason = if stale.contains(&key) {
+                let reason = if covered_stale(&state, &key) {
                     RefusalReason::Revoked
                 } else {
                     RefusalReason::NotDispatched
@@ -595,89 +713,140 @@ impl ConversationReceiver {
 
     /// Decide again, for every peer that has waiting or staged work, whether the grant
     /// it was admitted under still qualifies. Blocking (fresh decisions); call it from a
-    /// blocking worker, immediately before an effect that acts on that work.
-    pub fn fence(&self) -> Vec<ItemKey> {
-        let peers: std::collections::HashSet<PeerId> = {
+    /// blocking worker, immediately before an effect that acts on that work. The result
+    /// names what was refused and what was found qualified: only the latter may be
+    /// activated on this decision's word.
+    pub fn fence(&self) -> Fenced {
+        let covers: Vec<Cover> = {
             let mut state = self.state.lock();
             let state = &mut *state;
             let mailbox = &state.mailbox;
             state
                 .grants
                 .retain(|key, _| mailbox.valid_until(key).is_some());
-            state
-                .grants
-                .keys()
-                .filter_map(|key| match &key.principal {
-                    PrincipalKey::Peer(peer) => Some(peer.clone()),
+            mailbox
+                .principals()
+                .into_iter()
+                .filter_map(|principal| match principal {
+                    PrincipalKey::Peer(peer) => Some(Self::cover_locked(state, &peer)),
                     PrincipalKey::Local(_) => None,
                 })
                 .collect()
         };
-        let mut retired = Vec::new();
-        for peer in peers {
-            let current = self.authority.qualified(&peer);
-            retired.extend(self.retire_stale(&peer, current.as_ref().map(|q| &q.grant)));
+        let mut fenced = Fenced::default();
+        for cover in covers {
+            let current = self.authority.qualified(&cover.peer);
+            let current = current.as_ref().map(|q| &q.grant);
+            fenced.retired.extend(self.retire_covered(&cover, current));
+            fenced.verified.extend(
+                cover
+                    .items
+                    .iter()
+                    .filter(|item| item.qualifies(current))
+                    .map(|item| (item.key.clone(), item.serial)),
+            );
         }
-        retired
+        fenced
     }
 
     /// The 26.2 revoke (or replacement) of `peer` was observed: decide afresh which of
     /// its waiting work the pairing in force still covers, and refuse the rest. Retires
-    /// only what an earlier grant bound; a re-paired successor's work survives.
+    /// only what an earlier grant bound and that existed before the decision read; a
+    /// re-paired successor's work survives.
     pub fn revoke_stale(&self, peer: &PeerId) -> Vec<ItemKey> {
+        let cover = self.cover(peer);
         let current = self.authority.qualified(peer);
-        self.retire_stale(peer, current.as_ref().map(|q| &q.grant))
+        self.retire_covered(&cover, current.as_ref().map(|q| &q.grant))
     }
 
     /// The last decision before a taken block is put on a provider request: every item
-    /// in take `id` is judged against a fresh decision, and a stale one stops the whole
-    /// block (nothing of a revoked peer rides, and nothing else is silently dropped
-    /// from a block it shared). Blocking.
+    /// in take `id` must stand on a *positive* match, its recorded grant equal to the
+    /// pairing's current one (absent on both sides is a refusal), and still inside its
+    /// signed validity as of the end of the decision. A stale one stops the whole block
+    /// (nothing of a revoked peer rides, and nothing else is silently dropped from a
+    /// block it shared). Blocking.
     pub fn confirm_taken(&self, id: u64) -> bool {
-        let keys: Vec<ItemKey> = self
-            .state
-            .lock()
-            .taken
-            .get(&id)
-            .cloned()
-            .unwrap_or_default();
-        let peers: std::collections::HashSet<PeerId> = keys
-            .iter()
-            .filter_map(|key| match &key.principal {
-                PrincipalKey::Peer(peer) => Some(peer.clone()),
-                PrincipalKey::Local(_) => None,
+        let (keys, covers) = {
+            let state = self.state.lock();
+            let Some(keys) = state.taken.get(&id).cloned() else {
+                // Already settled or never taken: nothing stands behind this block.
+                return false;
+            };
+            let peers: std::collections::BTreeSet<PeerId> = keys
+                .iter()
+                .filter_map(|key| match &key.principal {
+                    PrincipalKey::Peer(peer) => Some(peer.clone()),
+                    PrincipalKey::Local(_) => None,
+                })
+                .collect();
+            let covers: Vec<Cover> = peers
+                .iter()
+                .map(|peer| Self::cover_locked(&state, peer))
+                .collect();
+            (keys, covers)
+        };
+        let currents: Vec<(Cover, Option<GrantId>)> = covers
+            .into_iter()
+            .map(|cover| {
+                let current = self.authority.qualified(&cover.peer).map(|q| q.grant);
+                (cover, current)
             })
             .collect();
-        let mut stale = false;
-        for peer in peers {
-            let current = self.authority.qualified(&peer);
-            let current = current.as_ref().map(|q| &q.grant);
+        // The clock is read after the blocking decisions: content that ran out while
+        // they were being made is not sent.
+        let now = (self.now_ms)();
+        let (reasons, still_taken): (Vec<(ItemKey, Option<RefusalReason>)>, bool) = {
             let state = self.state.lock();
-            let bound_stale = keys.iter().any(|key| {
-                key.principal == PrincipalKey::Peer(peer.clone())
-                    && state.grants.get(key) != current
-            });
-            drop(state);
-            if bound_stale {
-                stale = true;
-                self.retire_stale(&peer, current);
-            }
+            let reasons = keys
+                .iter()
+                .map(|key| {
+                    let PrincipalKey::Peer(peer) = &key.principal else {
+                        return (key.clone(), None);
+                    };
+                    let current = currents
+                        .iter()
+                        .find(|(cover, _)| &cover.peer == peer)
+                        .and_then(|(_, current)| current.as_ref());
+                    let positive = matches!(
+                        (state.grants.get(key), current),
+                        (Some(bound), Some(current)) if &bound.grant == current
+                    );
+                    let live = state
+                        .mailbox
+                        .valid_until(key)
+                        .is_some_and(|until| until > now);
+                    let reason = if !positive {
+                        Some(RefusalReason::Revoked)
+                    } else if !live {
+                        Some(RefusalReason::Expired)
+                    } else {
+                        None
+                    };
+                    (key.clone(), reason)
+                })
+                .collect();
+            (reasons, state.taken.contains_key(&id))
+        };
+        if still_taken && reasons.iter().all(|(_, reason)| reason.is_none()) {
+            return true;
         }
-        if stale {
-            // Items already `delivering` are not retired by the mailbox: the block is
-            // not going out, so each is settled here, as revoked when its grant was
-            // the stale one and as never dispatched when it merely shared the block.
-            let mut state = self.state.lock();
-            for key in state.taken.remove(&id).unwrap_or_default() {
-                let reason = if state.grants.remove(&key).is_none() {
-                    RefusalReason::Revoked
-                } else {
-                    RefusalReason::NotDispatched
-                };
-                let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
-            }
+        for (cover, current) in &currents {
+            self.retire_covered(cover, current.as_ref());
         }
-        !stale
+        // Items already `delivering` are not retired by the mailbox: the block is not
+        // going out, so each is settled here, as the reason that stopped it for its own
+        // item and as never dispatched when it merely shared the block.
+        let _wake = Wake(&self.changed);
+        let mut state = self.state.lock();
+        for key in state.taken.remove(&id).unwrap_or_default() {
+            let reason = reasons
+                .iter()
+                .find(|(held, _)| *held == key)
+                .and_then(|(_, reason)| *reason)
+                .unwrap_or(RefusalReason::NotDispatched);
+            let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
+        }
+        false
     }
 
     /// One scheduling decision at `boundary` (idle, or the end of a turn). The wake
@@ -688,6 +857,29 @@ impl ConversationReceiver {
     /// never touches a successor; a quota that cannot be reserved holds the work
     /// before anything is cancelled or started. At most one wake is staged at a time.
     pub fn schedule(&self, boundary: Boundary, running: Option<&RunningTurn>) -> Scheduled {
+        self.schedule_among(boundary, running, None)
+    }
+
+    /// [`Self::schedule`] on the word of one [`Self::fence`]: only the items that
+    /// decision found qualified are activated (work that arrived, or changed, after it
+    /// waits for the next), and an authorized interrupt's cancellation is selected but
+    /// *not* fired: [`Self::commit_cancel`] fires it after a fresh decision about the
+    /// exact item that was selected.
+    pub fn schedule_fenced(
+        &self,
+        boundary: Boundary,
+        running: Option<&RunningTurn>,
+        fenced: &Fenced,
+    ) -> Scheduled {
+        self.schedule_among(boundary, running, Some(fenced))
+    }
+
+    fn schedule_among(
+        &self,
+        boundary: Boundary,
+        running: Option<&RunningTurn>,
+        fenced: Option<&Fenced>,
+    ) -> Scheduled {
         let _wake = Wake(&self.changed);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
@@ -701,9 +893,12 @@ impl ConversationReceiver {
             return Scheduled::default();
         }
         let policy = &self.policy;
-        let activation = state
-            .mailbox
-            .activate_with(boundary, now, &|peer| policy.can_interrupt(peer));
+        let activation = state.mailbox.activate_among(
+            boundary,
+            now,
+            &|peer| policy.can_interrupt(peer),
+            &|key, serial| fenced.is_none_or(|fenced| fenced.covers(key, serial)),
+        );
         let mut out = Scheduled {
             held: activation.held,
             refused: activation.refused,
@@ -733,9 +928,27 @@ impl ConversationReceiver {
                         && turn.token.is_some() =>
                 {
                     if let Some(token) = &turn.token {
-                        token.cancel();
+                        let selected = wake.items.first().map(key_of).and_then(|key| {
+                            state.mailbox.serial_of(&key).map(|serial| (key, serial))
+                        });
+                        match (fenced.is_some(), selected) {
+                            // The exact item and step are carried to the commit.
+                            (true, Some((key, serial))) => {
+                                out.pending_cancel = Some(PendingCancel {
+                                    key,
+                                    serial,
+                                    replacement: 0,
+                                    step,
+                                    generation: turn.generation,
+                                    token: token.clone(),
+                                });
+                            }
+                            _ => {
+                                token.cancel();
+                                out.cancelled = true;
+                            }
+                        }
                     }
-                    out.cancelled = true;
                     // The replacement is a wake turn of its own, and it may not start
                     // until the cancelled turn's cleanup is proved.
                     binding = WakeBinding::Wake;
@@ -755,13 +968,87 @@ impl ConversationReceiver {
         }
         let injection = Self::injection_for(&mut state, &wake.items);
         if gated {
-            // Bound to this exact replacement from the instant the cancel fired.
+            // Bound to this exact replacement from the instant the cancel fired (or, for a
+            // fenced schedule, was selected).
             state.cleanup_pending = Some(injection.id);
             out.replacement = Some(injection.id);
+            if let Some(pending) = out.pending_cancel.as_mut() {
+                pending.replacement = injection.id;
+            }
         }
         state.staged = Some(Staged { injection, binding });
         out.staged = true;
         out
+    }
+
+    /// Fire a selected cancellation, or refuse it, on a fresh decision about exactly the
+    /// item that was selected: the pairing must still stand at the grant that item was
+    /// admitted under, the item must still be the one being delivered, and its step and
+    /// replacement must still be the ones the selection named. A revoke that completed
+    /// since the selection leaves the protected step running and refuses the interrupt
+    /// and its replacement. Blocking (a fresh authority read); returns whether the token
+    /// was fired.
+    pub fn commit_cancel(&self, pending: &PendingCancel) -> bool {
+        let PrincipalKey::Peer(peer) = &pending.key.principal else {
+            return self.commit_cancel_with(pending, None);
+        };
+        let current = self.authority.qualified(peer).map(|q| q.grant);
+        self.commit_cancel_with(pending, Some(current))
+    }
+
+    /// `current`: the pairing's grant as just decided (`None` outside a pairing: a local
+    /// principal has none to decide).
+    fn commit_cancel_with(
+        &self,
+        pending: &PendingCancel,
+        current: Option<Option<GrantId>>,
+    ) -> bool {
+        let _wake = Wake(&self.changed);
+        let mut state = self.state.lock();
+        let intact = state
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.injection.id == pending.replacement)
+            && state.mailbox.current_step() == Some(pending.step)
+            && state
+                .step_generation
+                .is_none_or(|owner| owner == pending.generation)
+            && state.mailbox.serial_of(&pending.key) == Some(pending.serial);
+        let positive = match current {
+            None => true,
+            Some(current) => matches!(
+                (state.grants.get(&pending.key), current),
+                (Some(bound), Some(current))
+                    if bound.serial == pending.serial && bound.grant == current
+            ),
+        };
+        if intact && positive {
+            pending.token.cancel();
+            return true;
+        }
+        // Nothing was fired: the replacement goes no further.
+        if state
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.injection.id == pending.replacement)
+        {
+            state.staged = None;
+            if state.cleanup_pending == Some(pending.replacement) {
+                state.cleanup_pending = None;
+            }
+            for key in state.taken.remove(&pending.replacement).unwrap_or_default() {
+                let reason = if positive {
+                    RefusalReason::StaleStep
+                } else {
+                    RefusalReason::Revoked
+                };
+                if !positive {
+                    state.grants.remove(&key);
+                }
+                let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
+            }
+        }
+        false
     }
 
     /// Retire a staged wake whose items have outlived their signed validity: an item
@@ -975,20 +1262,64 @@ impl ConversationReceiver {
         decision: HeldDecision,
         lease: &WriterLease,
     ) -> Result<DecisionOutcome, DecisionError> {
+        self.decide_held_inner(key, expected_generation, decision, lease, None)
+    }
+
+    /// [`Self::decide_held`] for the daemon's writer front door: `lease_live` is asked
+    /// at the commit itself, under the lock that also commits the decision and after the
+    /// blocking pairing decision, whether `lease` is still the writer's *now*. An
+    /// evicted or replaced writer's decision that was already past the front door finds
+    /// out here, and decides nothing.
+    ///
+    /// # Errors
+    /// [`DecisionError::WriterLeaseStale`] when the lease is no longer the writer's.
+    pub fn decide_held_live(
+        &self,
+        key: &ItemKey,
+        expected_generation: u64,
+        decision: HeldDecision,
+        lease: &WriterLease,
+        lease_live: &dyn Fn() -> bool,
+    ) -> Result<DecisionOutcome, DecisionError> {
+        self.decide_held_inner(key, expected_generation, decision, lease, Some(lease_live))
+    }
+
+    fn decide_held_inner(
+        &self,
+        key: &ItemKey,
+        expected_generation: u64,
+        decision: HeldDecision,
+        lease: &WriterLease,
+        lease_live: Option<&dyn Fn() -> bool>,
+    ) -> Result<DecisionOutcome, DecisionError> {
         let _wake = Wake(&self.changed);
         if decision == HeldDecision::Release
             && let PrincipalKey::Peer(peer) = &key.principal
         {
-            let current = self.authority.qualified(peer);
-            let bound = self.state.lock().grants.get(key).cloned();
-            if bound.as_ref() != current.as_ref().map(|q| &q.grant) {
-                self.retire_stale(peer, current.as_ref().map(|q| &q.grant));
+            let cover = self.cover(peer);
+            let current = self.authority.qualified(peer).map(|q| q.grant);
+            // An item this mailbox no longer holds is the mailbox's own answer to give.
+            let positive = cover
+                .items
+                .iter()
+                .find(|item| item.key == *key)
+                .is_none_or(|item| item.qualifies(current.as_ref()));
+            if !positive {
+                self.retire_covered(&cover, current.as_ref());
                 return Ok(DecisionOutcome::RefusedOnRelease(RefusalReason::Revoked));
             }
         }
         let can_interrupt = self.policy.can_interrupt(&key.principal);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
+        if let Some(live) = lease_live {
+            if !live() {
+                return Err(DecisionError::WriterLeaseStale);
+            }
+            // The epoch the mailbox compares is the live lease's own, installed at the
+            // moment it was proved live, never one sampled earlier.
+            state.mailbox.set_writer_epoch(Some(lease.epoch()));
+        }
         // The release is judged against the time it happens at, not the last arrival's.
         state.mailbox.observe_clock(now);
         state

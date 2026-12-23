@@ -30,6 +30,7 @@ const MAX_FOLLOWED: usize = 512;
 /// Longest the follower waits with nothing to wake it.
 const IDLE_POLL: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
 struct Followed {
     peer: PeerId,
     thread: ThreadId,
@@ -72,7 +73,7 @@ pub(super) fn spawn(
             tokio::pin!(woken);
             woken.as_mut().enable();
             let handle = ReadHandle::authorize(ReadScope::Session, receiver.incarnation());
-            let mut tell: Vec<(ItemKey, DeliveryReceipt)> = Vec::new();
+            let mut kinds = Vec::new();
             match host.watch(&handle, cursor.as_ref()) {
                 WatchResult::Reset { snapshot, next } => {
                     followed.clear();
@@ -82,33 +83,48 @@ pub(super) fn spawn(
                     cursor = Some(next);
                 }
                 WatchResult::Events { events, next } => {
-                    for event in events {
-                        match event.kind {
-                            EventKind::Arrived(item) => {
-                                let told = receiver.with_mailbox(|mailbox| {
-                                    mailbox.receipt_of(&ItemKey {
-                                        principal: item.origin().principal().key(),
-                                        message: item.message().clone(),
-                                    })
-                                });
-                                remember(&receiver, &mut followed, &item, told);
-                            }
-                            EventKind::Item { message, receipt } => {
-                                // The principal is whichever followed peer owns the message.
-                                let key =
-                                    followed.keys().find(|key| key.message == message).cloned();
-                                if let Some(key) = key {
-                                    tell.push((key, receipt));
-                                }
-                            }
-                            EventKind::Attempt { .. } => {}
-                        }
-                    }
+                    kinds = events.into_iter().map(|event| event.kind).collect();
                     cursor = Some(next);
                 }
                 WatchResult::Refused(_) => cursor = None,
             }
-            for (key, receipt) in tell {
+            for (key, peer, body) in plan(&receiver, &mut followed, kinds) {
+                let receipt = body.receipt.clone();
+                let _ = tokio::time::timeout(SEND_BOUND, link.send_receipt(&peer, body)).await;
+                if matches!(
+                    receipt,
+                    DeliveryReceipt::Refused(_) | DeliveryReceipt::Admitted
+                ) {
+                    followed.remove(&key);
+                }
+            }
+            drop((receiver, host, link));
+            let _ = tokio::time::timeout(IDLE_POLL, woken).await;
+        }
+    });
+}
+
+/// The receipt frames the events call for, in order: `(item, recipient, body)`. An event
+/// names the exact item it is about (sender and message id: an id alone is unique only per
+/// sender), and a milestone is told to that item's own sender, once.
+fn plan(
+    receiver: &ConversationReceiver,
+    followed: &mut HashMap<ItemKey, Followed>,
+    events: Vec<EventKind>,
+) -> Vec<(ItemKey, PeerId, ReceiptBody)> {
+    let mut told = Vec::new();
+    for kind in events {
+        match kind {
+            EventKind::Arrived(item) => {
+                let held = receiver.with_mailbox(|mailbox| {
+                    mailbox.receipt_of(&ItemKey {
+                        principal: item.origin().principal().key(),
+                        message: item.message().clone(),
+                    })
+                });
+                remember(receiver, followed, &item, held);
+            }
+            EventKind::Item { key, receipt } => {
                 let Some(entry) = followed.get_mut(&key) else {
                     continue;
                 };
@@ -125,20 +141,13 @@ pub(super) fn spawn(
                     grant: entry.grant.clone(),
                     receipt: receipt.clone(),
                 };
-                entry.told = Some(receipt.clone());
-                let peer = entry.peer.clone();
-                let _ = tokio::time::timeout(SEND_BOUND, link.send_receipt(&peer, body)).await;
-                if matches!(
-                    receipt,
-                    DeliveryReceipt::Refused(_) | DeliveryReceipt::Admitted
-                ) {
-                    followed.remove(&key);
-                }
+                entry.told = Some(receipt);
+                told.push((key, entry.peer.clone(), body));
             }
-            drop((receiver, host, link));
-            let _ = tokio::time::timeout(IDLE_POLL, woken).await;
+            EventKind::Attempt { .. } => {}
         }
-    });
+    }
+    told
 }
 
 fn remember(
@@ -172,4 +181,132 @@ fn remember(
             told,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::adapters::daemon::server::conversation_policy::ConversationPolicy;
+    use crate::adapters::daemon::server::{SenderConsent, VerifiedArrival, monotonic_ms};
+    use crate::adapters::provider::request_evidence::Witness;
+    use crate::domain::models::conversation_delivery::{
+        Cursor, DeliveryIntent, DeliveryMode, LocalPrincipal, MessageId,
+    };
+    use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
+    use crate::domain::services::conversation_mailbox::Startup;
+    use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
+
+    struct Standing;
+    impl GrantAuthority for Standing {
+        fn qualified(&self, _: &PeerId) -> Option<QualifiedGrant> {
+            Some(QualifiedGrant {
+                alias: "peer".into(),
+                generation: 1,
+                grant: GrantId::parse("g1").unwrap(),
+            })
+        }
+    }
+
+    struct Allow;
+    #[async_trait::async_trait]
+    impl crate::adapters::daemon::server::SenderConsent for Allow {
+        async fn conversation_consent(
+            &self,
+            _: &PeerId,
+            _: &str,
+        ) -> Result<crate::adapters::rap::VerifiedPeerConsent, String> {
+            Ok(crate::adapters::rap::VerifiedPeerConsent::Accept)
+        }
+    }
+
+    fn peer(n: u8) -> PeerId {
+        PeerId::from_public_key(&[n; 32]).unwrap()
+    }
+
+    async fn arrive(receiver: &ConversationReceiver, n: u8, id: &str) {
+        let consent: &dyn SenderConsent = &Allow;
+        receiver
+            .admit(
+                consent,
+                VerifiedArrival {
+                    peer: peer(n),
+                    alias: format!("peer{n}"),
+                    pair_generation: 1,
+                    intent: DeliveryIntent::Text,
+                    thread: ThreadId::parse("t").unwrap(),
+                    message: MessageId::parse(id).unwrap(),
+                    mode: DeliveryMode::Steer,
+                    source_incarnation: SessionIncarnation::from_bytes([10 + n; 16]),
+                    destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+                    grant: GrantId::parse("g1").unwrap(),
+                    body: format!("from {n}"),
+                    valid_for_ms: 600_000,
+                    arrived: std::time::Instant::now(),
+                },
+            )
+            .await;
+    }
+
+    fn events_since(receiver: &ConversationReceiver, seq: u64) -> (Vec<EventKind>, u64) {
+        let handle = ReadHandle::authorize(ReadScope::Session, receiver.incarnation());
+        let cursor = Cursor {
+            incarnation: receiver.incarnation(),
+            scope: ReadScope::Session,
+            seq,
+        };
+        match receiver.with_mailbox(|mailbox| mailbox.watch(&handle, Some(&cursor))) {
+            WatchResult::Events { events, next } => (
+                events.into_iter().map(|event| event.kind).collect(),
+                next.seq,
+            ),
+            other => panic!("events expected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_peers_with_the_same_message_id_each_hear_only_their_own_milestone() {
+        let policy: toml::Value = toml::from_str(&format!(
+            "[conversation]\nenabled = true\n\
+             [conversation.peers.{}]\naccept = \"allow\"\n\
+             [conversation.peers.{}]\naccept = \"allow\"\n",
+            peer(1).as_str(),
+            peer(2).as_str()
+        ))
+        .unwrap();
+        let receiver = ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::from_tools_config(Some(&policy)).unwrap(),
+            Startup::ProvenFresh,
+            monotonic_ms(),
+            Arc::new(Standing),
+        );
+        receiver.step_began();
+        arrive(&receiver, 1, "m1").await;
+        arrive(&receiver, 2, "m1").await;
+        let (arrivals, seen) = events_since(&receiver, 0);
+        let mut followed = HashMap::new();
+        assert!(plan(&receiver, &mut followed, arrivals).is_empty());
+        // Only peer 1's provider call is made: its block is taken and accepted. Peer 2's
+        // message, with the very same id, stays queued.
+        let injection = receiver.take(true).expect("peer 1's block is served");
+        receiver.witness(injection.id, Witness::Accepted);
+        let (milestones, _) = events_since(&receiver, seen);
+        // The follower's hash order is random; a misrouted milestone must not be a matter of luck.
+        for _ in 0..32 {
+            // A fresh map each time: a new random hash order.
+            let mut followed: HashMap<ItemKey, Followed> = followed
+                .iter()
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect();
+            let told = plan(&receiver, &mut followed, milestones.clone());
+            assert_eq!(told.len(), 1, "one milestone, one recipient: {told:?}");
+            let (key, to, body) = &told[0];
+            assert_eq!(*to, peer(1));
+            assert_eq!(key.principal, PrincipalKey::Peer(peer(1)));
+            assert_eq!(body.to, peer(1).as_str());
+            assert_eq!(body.receipt, DeliveryReceipt::Admitted);
+        }
+    }
 }

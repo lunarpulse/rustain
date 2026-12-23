@@ -663,3 +663,52 @@ fn a_peer_turn_taller_than_the_room_keeps_its_verified_head_and_the_tail_of_its_
         "the tail of the body is what shows: {text:?}"
     );
 }
+
+#[test]
+fn a_receipt_event_updates_only_the_turn_of_the_sender_it_names() {
+    use crate::domain::models::conversation_delivery::{ItemKey, PrincipalKey};
+    let mut view = model();
+    view.apply(
+        reset(
+            vec![from_peer("m1", DeliveryIntent::Text, "mine")],
+            vec![],
+            1,
+        ),
+        1_000,
+    );
+    let receipt = |key: ItemKey, receipt: DeliveryReceipt, seq: u64| ConversationEvent {
+        seq,
+        thread: thread(),
+        kind: EventKind::Item { key, receipt },
+    };
+    // Another paired peer used the same message id, and its item reached the provider. The
+    // id alone is unique only per sender: this view's turn is not that item.
+    let other = ItemKey {
+        principal: PrincipalKey::Peer(PeerId::from_public_key(&[9; 32]).unwrap()),
+        message: msg("m1"),
+    };
+    let own = ItemKey {
+        principal: PrincipalKey::Peer(peer_id()),
+        message: msg("m1"),
+    };
+    view.apply(
+        WatchResult::Events {
+            events: vec![receipt(other, DeliveryReceipt::Admitted, 2)],
+            next: cursor(2),
+        },
+        2_000,
+    );
+    assert_eq!(
+        view.turns()[0].receipt,
+        Some(DeliveryReceipt::Queued),
+        "another sender's milestone was credited to this turn"
+    );
+    view.apply(
+        WatchResult::Events {
+            events: vec![receipt(own, DeliveryReceipt::Admitted, 3)],
+            next: cursor(3),
+        },
+        3_000,
+    );
+    assert_eq!(view.turns()[0].receipt, Some(DeliveryReceipt::Admitted));
+}

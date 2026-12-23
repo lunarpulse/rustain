@@ -1201,11 +1201,16 @@ pub enum HeldPeerAction {
         /// a refusal, never with a gap.
         cursor: Option<crate::domain::models::conversation_delivery::Cursor>,
     },
-    /// Release or discard one message at the generation the decision was prepared
-    /// against; a message that changed since is refused, never decided.
+    /// Release or discard one message at the version the decision was prepared
+    /// against; a message that changed since, or that is another item which later took
+    /// the same id, or that belongs to another session incarnation, is refused, never
+    /// decided.
     Decide {
         peer: String,
         message: String,
+        /// The receiving session this card came from.
+        incarnation: crate::domain::models::conversation_delivery::SessionIncarnation,
+        /// A version the receiver issues once and never again.
         generation: u64,
         release: bool,
     },
@@ -1220,6 +1225,9 @@ pub struct HeldPeerItem {
     pub alias: String,
     pub thread: String,
     pub message: String,
+    /// The receiving session this card belongs to; a decision is judged against it.
+    pub incarnation: crate::domain::models::conversation_delivery::SessionIncarnation,
+    /// A version the receiver issues once and never again (not a per-item counter).
     pub generation: u64,
     pub reason: String,
     pub label: String,

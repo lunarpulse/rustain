@@ -898,6 +898,9 @@ struct ConnRegistry {
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
     removal_wake: Arc<std::sync::OnceLock<watch::Sender<u64>>>,
+    /// The highest connection id of a writer that has left the registry (ids only grow).
+    /// A writer whose id is at or below it is gone, whatever `last_writer_conn_id` says.
+    writers_gone: Arc<AtomicU64>,
 }
 
 impl ConnRegistry {
@@ -939,6 +942,13 @@ impl ConnRegistry {
     }
 
     fn remove(&mut self, id: u64) {
+        if self
+            .conns
+            .iter()
+            .any(|c| c.id == id && c.mode == AttachMode::ReadWrite)
+        {
+            self.writers_gone.fetch_max(id, Ordering::SeqCst);
+        }
         let was_writer = self.conns.iter().any(|c| {
             c.id == id && c.mode == AttachMode::ReadWrite && c.tier == ConnectionTier::TrustedLocal
         });
@@ -1352,6 +1362,8 @@ pub struct AttachServer {
     next_conn_id: AtomicU64,
     /// Connection id of the most recently granted ReadWrite attachment.
     last_writer_conn_id: AtomicU64,
+    /// See [`ConnRegistry::writers_gone`]; shared with the registry.
+    writers_gone: Arc<AtomicU64>,
     approval_gate: Arc<ApprovalGate>,
     turn_serial: Arc<Mutex<()>>,
     fence_tx: Mutex<Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
@@ -2014,11 +2026,13 @@ impl AttachServer {
                     ))
                 });
         let approval_gate = Arc::new(ApprovalGate::default());
+        let writers_gone = Arc::new(AtomicU64::new(0));
         Arc::new_cyclic(|_weak| Self {
             core,
             conversation,
             registry: Arc::new(Mutex::new(ConnRegistry {
                 removal_wake: approval_gate.writer_removed.clone(),
+                writers_gone: Arc::clone(&writers_gone),
                 ..ConnRegistry::default()
             })),
             domain_tx,
@@ -2026,6 +2040,7 @@ impl AttachServer {
             blocked_waiting: Arc::new(AtomicUsize::new(0)),
             next_conn_id: AtomicU64::new(1),
             last_writer_conn_id: AtomicU64::new(0),
+            writers_gone,
             approval_gate,
             turn_serial: Arc::new(Mutex::new(())),
             fence_tx: Mutex::new(None),
@@ -2218,33 +2233,6 @@ impl AttachServer {
         surface: Arc<conversation_surface::ConversationSurface>,
     ) -> bool {
         self.held_surface.set(surface).is_ok()
-    }
-
-    /// One writer act on held peer messages. Only the current writer, trusted-local and
-    /// read-write, may list or decide; anyone else is refused before the mailbox is touched.
-    async fn held_peer_messages(
-        &self,
-        conn_id: u64,
-        mode: AttachMode,
-        tier: ConnectionTier,
-        action: super::protocol::HeldPeerAction,
-    ) -> super::protocol::HeldPeerOutcome {
-        let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
-        if let Err(reason) = conversation_surface::writer_gate(
-            mode == AttachMode::ReadWrite,
-            tier == ConnectionTier::TrustedLocal,
-            current_writer,
-        ) {
-            return super::protocol::HeldPeerOutcome::Refused {
-                reason: reason.to_owned(),
-            };
-        }
-        match self.held_surface.get() {
-            Some(surface) => surface.handle(conn_id, action).await,
-            None => super::protocol::HeldPeerOutcome::Refused {
-                reason: "This daemon holds no peer conversation.".to_owned(),
-            },
-        }
     }
 
     /// The writer's consent route for conversation content: the same consent card every

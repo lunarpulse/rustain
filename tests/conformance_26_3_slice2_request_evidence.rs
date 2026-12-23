@@ -383,7 +383,25 @@ async fn a_writer_release_is_not_charged_to_the_wake_meter_and_wins_no_extra_slo
         Some(DeliveryReceipt::Held(HeldReason::WakeLimit { .. }))
     ));
     // The writer releases that one item: it runs, but the meter is neither spent nor reset.
-    let generation = 2;
+    // The card names the version the receiver issued for the held item (versions are
+    // mailbox-wide and never reused, so it is read, not counted).
+    let generation = rx.with_mailbox(|mb| {
+        let handle = rustain::domain::models::conversation_delivery::ReadHandle::authorize(
+            rustain::domain::models::conversation_delivery::ReadScope::Session,
+            mb.incarnation(),
+        );
+        match mb.watch(&handle, None) {
+            rustain::domain::models::conversation_delivery::WatchResult::Reset {
+                snapshot, ..
+            } => snapshot
+                .items
+                .into_iter()
+                .find(|held| held.item.message().as_str() == "b1")
+                .map(|held| held.generation)
+                .expect("b1 is held"),
+            other => panic!("a reset snapshot, got {other:?}"),
+        }
+    });
     rx.decide_held(
         &key(1, "b1"),
         generation,

@@ -174,7 +174,13 @@ struct Entry {
     item: ConversationItem,
     digest: [u8; 32],
     state: EntryState,
+    /// Names this entry's current state. Drawn from the mailbox-wide counter, so no value
+    /// is ever issued twice: a decision prepared against one state, or against an earlier
+    /// item that had this key, can never match a later one.
     generation: u64,
+    /// The generation this entry was admitted with. Never reused: tells an item from a
+    /// later one that was given the same key after the first expired.
+    serial: u64,
     bound_step: Option<StepToken>,
     /// A local writer deliberately released it: a human action, not an
     /// automatic activation (it neither spends nor resets a meter).
@@ -318,10 +324,20 @@ pub struct ConversationMailbox {
     step: Option<StepToken>,
     step_seq: u64,
     writer_epoch: Option<u64>,
+    /// The last version issued (see [`Entry::generation`]).
+    versions: u64,
     events: VecDeque<ConversationEvent>,
     next_seq: u64,
     evicted: u64,
     attempts: VecDeque<AttemptMilestone>,
+}
+
+/// The key of an ask this side sent: its own principal and message.
+fn ask_key(ask: &AskHandle) -> ItemKey {
+    ItemKey {
+        principal: ask.asker.key(),
+        message: ask.message.clone(),
+    }
 }
 
 fn key_of(item: &ConversationItem) -> ItemKey {
@@ -354,6 +370,7 @@ impl ConversationMailbox {
             step: None,
             step_seq: 0,
             writer_epoch: None,
+            versions: 0,
             events: VecDeque::new(),
             next_seq: 1,
             evicted: 0,
@@ -364,6 +381,12 @@ impl ConversationMailbox {
     #[must_use]
     pub fn incarnation(&self) -> SessionIncarnation {
         self.incarnation
+    }
+
+    /// The next version: unique within this mailbox, never reused.
+    fn next_version(&mut self) -> u64 {
+        self.versions += 1;
+        self.versions
     }
 
     // ---- steps and writer lease --------------------------------------------------
@@ -545,7 +568,7 @@ impl ConversationMailbox {
         self.emit(
             item.thread().clone(),
             EventKind::Item {
-                message: item.message().clone(),
+                key: key_of(item),
                 receipt,
             },
         );
@@ -581,7 +604,7 @@ impl ConversationMailbox {
         self.emit(
             entry.item.thread().clone(),
             EventKind::Item {
-                message: key.message.clone(),
+                key: key.clone(),
                 receipt,
             },
         );
@@ -723,12 +746,14 @@ impl ConversationMailbox {
                 );
             }
         }
+        let version = self.next_version();
         self.entries.push(Entry {
             key: key.clone(),
             item: item.clone(),
             digest,
             state,
-            generation: 1,
+            generation: version,
+            serial: version,
             bound_step: (item.mode() == DeliveryMode::Interrupt)
                 .then_some(seen.step)
                 .flatten(),
@@ -741,15 +766,16 @@ impl ConversationMailbox {
         self.emit(
             thread.clone(),
             EventKind::Item {
-                message: key.message,
+                key,
                 receipt: receipt.clone(),
             },
         );
         if let Some(settled) = &answered {
+            // The ask is this side's own item (it asked), not the peer's.
             self.emit(
                 settled.ask.thread.clone(),
                 EventKind::Item {
-                    message: settled.ask.message.clone(),
+                    key: ask_key(&settled.ask),
                     receipt: DeliveryReceipt::Answered(settled.reply.clone()),
                 },
             );
@@ -843,6 +869,20 @@ impl ConversationMailbox {
         now_ms: u64,
         can_interrupt: &dyn Fn(&PrincipalKey) -> bool,
     ) -> Activation {
+        self.activate_among(boundary, now_ms, can_interrupt, &|_, _| true)
+    }
+
+    /// [`Self::activate_with`] over only the items `covered` names (key and serial):
+    /// the ones a caller's own authority decision was about. An item that arrived or
+    /// changed after that decision is left exactly where it is, for the next one.
+    pub fn activate_among(
+        &mut self,
+        boundary: Boundary,
+        now_ms: u64,
+        can_interrupt: &dyn Fn(&PrincipalKey) -> bool,
+        covered: &dyn Fn(&ItemKey, u64) -> bool,
+    ) -> Activation {
+        let eligible = |e: &Entry| Self::eligible(e, boundary) && covered(&e.key, e.serial);
         self.observe_clock(now_ms);
         let mut out = Activation::default();
         for key in self.expire_stale(now_ms) {
@@ -867,7 +907,7 @@ impl ConversationMailbox {
             out.refused.push((key, reason));
         }
 
-        while let Some(first) = self.entries.iter().find(|e| Self::eligible(e, boundary)) {
+        while let Some(first) = self.entries.iter().find(|e| eligible(e)) {
             let peer = first.key.principal.clone();
             let solo = first.released || first.item.mode() == DeliveryMode::Interrupt;
             let first_key = first.key.clone();
@@ -881,7 +921,7 @@ impl ConversationMailbox {
                 self.entries
                     .iter()
                     .filter(|e| {
-                        Self::eligible(e, boundary)
+                        eligible(e)
                             && e.key.principal == peer
                             && !e.released
                             && e.item.mode() != DeliveryMode::Interrupt
@@ -931,9 +971,10 @@ impl ConversationMailbox {
 
     fn set_state(&mut self, key: &ItemKey, state: EntryState) -> &Entry {
         let at = self.position(key).expect("scheduled item exists");
+        let version = self.next_version();
         let entry = &mut self.entries[at];
         entry.state = state;
-        entry.generation += 1;
+        entry.generation = version;
         entry
     }
 
@@ -943,7 +984,7 @@ impl ConversationMailbox {
             self.emit(
                 thread,
                 EventKind::Item {
-                    message: key.message.clone(),
+                    key: key.clone(),
                     receipt,
                 },
             );
@@ -1041,9 +1082,10 @@ impl ConversationMailbox {
             DeliveryIntent::Reply(parent) => Some(parent.clone()),
             _ => None,
         };
+        let version = self.next_version();
         let entry = &mut self.entries[at];
         entry.state = EntryState::Queued;
-        entry.generation += 1;
+        entry.generation = version;
         entry.released = true;
         let mut answered = None;
         if let Some(parent) = reply_parent {
@@ -1057,7 +1099,7 @@ impl ConversationMailbox {
                     });
                     let thread = parent.thread.clone();
                     let kind = EventKind::Item {
-                        message: parent.message,
+                        key: ask_key(&parent),
                         receipt: DeliveryReceipt::Answered(key.message.clone()),
                     };
                     self.emit(thread, kind);
@@ -1068,19 +1110,38 @@ impl ConversationMailbox {
         Ok(DecisionOutcome::Released { answered })
     }
 
-    /// Forget every ask to or from `peer` (its pairing no longer exists).
-    pub fn forget_asks_of(&mut self, peer: &PrincipalKey) {
-        self.out_asks.retain(|h, _| &h.addressee.key() != peer);
-        self.in_asks.retain(|h, _| &h.asker.key() != peer);
+    /// Forget exactly these asks (their pairing no longer exists). An ask this side
+    /// registered or received afterwards, under a successor pairing, is another handle
+    /// and stays.
+    pub fn forget_asks(&mut self, asks: &[AskHandle]) {
+        self.out_asks.retain(|h, _| !asks.contains(h));
+        self.in_asks.retain(|h, _| !asks.contains(h));
     }
 
-    /// Refuse exactly the named items that are not already being delivered, as
-    /// revoked. Everything else (a successor grant's work included) is untouched.
-    pub fn revoke_items(&mut self, keys: &[ItemKey]) -> Vec<ItemKey> {
+    /// Every ask to or from `peer` as it stands now.
+    #[must_use]
+    pub fn asks_of(&self, peer: &PrincipalKey) -> Vec<AskHandle> {
+        self.out_asks
+            .keys()
+            .filter(|h| &h.addressee.key() == peer)
+            .chain(self.in_asks.keys().filter(|h| &h.asker.key() == peer))
+            .cloned()
+            .collect()
+    }
+
+    /// Refuse exactly the named items (key and serial: an item that later took the same
+    /// key is another one) that are not already being delivered, as revoked.
+    /// Everything else (a successor grant's work included) is untouched.
+    pub fn revoke_items(&mut self, items: &[(ItemKey, u64)]) -> Vec<ItemKey> {
         let retired: Vec<ItemKey> = self
             .entries
             .iter()
-            .filter(|e| e.state != EntryState::Delivering && keys.contains(&e.key))
+            .filter(|e| {
+                e.state != EntryState::Delivering
+                    && items
+                        .iter()
+                        .any(|(key, serial)| *key == e.key && *serial == e.serial)
+            })
             .map(|e| e.key.clone())
             .collect();
         for key in &retired {
@@ -1089,22 +1150,31 @@ impl ConversationMailbox {
         retired
     }
 
-    /// The keys (and origin pairing generations) of every pending entry of `peer`.
+    /// The key and serial of every entry of `peer`, taken or not.
     #[must_use]
-    pub fn items_of(&self, peer: &PrincipalKey) -> Vec<(ItemKey, Option<u64>)> {
+    pub fn items_of(&self, peer: &PrincipalKey) -> Vec<(ItemKey, u64)> {
         self.entries
             .iter()
             .filter(|e| &e.key.principal == peer)
-            .map(|e| {
-                let generation = match e.item.origin().principal() {
-                    Principal::Paired {
-                        pair_generation, ..
-                    } => Some(pair_generation),
-                    Principal::Local(_) => None,
-                };
-                (e.key.clone(), generation)
-            })
+            .map(|e| (e.key.clone(), e.serial))
             .collect()
+    }
+
+    /// Every principal that has an entry, taken or not.
+    #[must_use]
+    pub fn principals(&self) -> Vec<PrincipalKey> {
+        let mut seen = HashSet::new();
+        self.entries
+            .iter()
+            .filter(|e| seen.insert(e.key.principal.clone()))
+            .map(|e| e.key.principal.clone())
+            .collect()
+    }
+
+    /// The serial of the entry now holding `key`.
+    #[must_use]
+    pub fn serial_of(&self, key: &ItemKey) -> Option<u64> {
+        self.position(key).map(|at| self.entries[at].serial)
     }
 
     /// The pair was revoked: refuse this peer's pending work and forget its asks.

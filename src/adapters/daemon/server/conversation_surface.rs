@@ -5,8 +5,10 @@
 //! decides the pairing afresh before a release counts.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use super::rap_inbound::ConversationReceiver;
+use super::{AttachMode, AttachServer, ConnectionTier};
 use crate::adapters::daemon::protocol::{
     HeldPeerAction, HeldPeerItem, HeldPeerOutcome, RedactedText,
 };
@@ -21,11 +23,16 @@ use crate::domain::models::conversation_delivery::{
 /// asking side's own outcome becomes `answered` (RR-263-19).
 pub type AnsweredHook = Arc<dyn Fn(&PeerId, &ThreadId, &MessageId, &MessageId) + Send + Sync>;
 
+/// Whether the connection `epoch` is the writer *now*: asked at the moment a decision
+/// commits, not sampled when it arrived.
+pub type LeaseLive = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
 pub struct ConversationSurface {
     receiver: Arc<ConversationReceiver>,
     on_answered: AnsweredHook,
     /// Nudges the scheduler after a release (idle work starts without another prompt).
     after_release: Arc<dyn Fn() + Send + Sync>,
+    lease_live: LeaseLive,
 }
 
 /// Only the current writer, read-write and trusted-local, may touch held messages.
@@ -66,17 +73,57 @@ fn reason_words(reason: &HeldReason) -> String {
     }
 }
 
+impl AttachServer {
+    /// Whether connection `conn_id` holds the writer lease *now*: it is the most recently
+    /// granted writer and has not left. Asked again at the moment a decision commits, so a
+    /// writer that was evicted or replaced while its decision waited decides nothing.
+    #[must_use]
+    pub fn writer_lease_live(&self, conn_id: u64) -> bool {
+        self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id
+            && self.writers_gone.load(Ordering::SeqCst) < conn_id
+    }
+
+    /// One writer act on held peer messages. Only the current writer, trusted-local and
+    /// read-write, may list or decide; anyone else is refused before the mailbox is touched.
+    pub(super) async fn held_peer_messages(
+        &self,
+        conn_id: u64,
+        mode: AttachMode,
+        tier: ConnectionTier,
+        action: HeldPeerAction,
+    ) -> HeldPeerOutcome {
+        let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
+        if let Err(reason) = writer_gate(
+            mode == AttachMode::ReadWrite,
+            tier == ConnectionTier::TrustedLocal,
+            current_writer,
+        ) {
+            return HeldPeerOutcome::Refused {
+                reason: reason.to_owned(),
+            };
+        }
+        match self.held_surface.get() {
+            Some(surface) => surface.handle(conn_id, action).await,
+            None => HeldPeerOutcome::Refused {
+                reason: "This daemon holds no peer conversation.".to_owned(),
+            },
+        }
+    }
+}
+
 impl ConversationSurface {
     #[must_use]
     pub fn new(
         receiver: Arc<ConversationReceiver>,
         on_answered: AnsweredHook,
         after_release: Arc<dyn Fn() + Send + Sync>,
+        lease_live: LeaseLive,
     ) -> Self {
         Self {
             receiver,
             on_answered,
             after_release,
+            lease_live,
         }
     }
 
@@ -111,6 +158,7 @@ impl ConversationSurface {
                     alias: alias.clone(),
                     thread: held.item.thread().as_str().to_owned(),
                     message: held.item.message().as_str().to_owned(),
+                    incarnation: self.receiver.incarnation(),
                     generation: held.generation,
                     reason: reason_words(reason),
                     label: held.item.origin().label(),
@@ -189,6 +237,7 @@ impl ConversationSurface {
             HeldPeerAction::Decide {
                 peer,
                 message,
+                incarnation,
                 generation,
                 release,
             } => {
@@ -198,13 +247,19 @@ impl ConversationSurface {
                         reason: "That is not a held message.".to_owned(),
                     };
                 };
+                if incarnation != self.receiver.incarnation() {
+                    // A card from another session: its version means nothing here.
+                    return HeldPeerOutcome::Refused {
+                        reason: "That message belongs to an earlier session. Read the list again."
+                            .to_owned(),
+                    };
+                }
                 let key = ItemKey {
                     principal: PrincipalKey::Peer(peer.clone()),
                     message,
                 };
-                self.receiver
-                    .with_mailbox(|mailbox| mailbox.set_writer_epoch(Some(epoch)));
                 let receiver = Arc::clone(&self.receiver);
+                let lease_live = Arc::clone(&self.lease_live);
                 let decision = if release {
                     HeldDecision::Release
                 } else {
@@ -213,11 +268,12 @@ impl ConversationSurface {
                 let decided = {
                     let key = key.clone();
                     tokio::task::spawn_blocking(move || {
-                        receiver.decide_held(
+                        receiver.decide_held_live(
                             &key,
                             generation,
                             decision,
                             &WriterLease::authenticated(epoch),
+                            &|| lease_live(epoch),
                         )
                     })
                     .await
@@ -333,6 +389,7 @@ mod tests {
             Arc::clone(receiver),
             Arc::new(|_, _, _, _| {}),
             Arc::new(|| {}),
+            Arc::new(|_| true),
         )
     }
 
@@ -349,6 +406,7 @@ mod tests {
         let decide = |generation, release| HeldPeerAction::Decide {
             peer: peer.as_str().to_owned(),
             message: "m1".to_owned(),
+            incarnation: SessionIncarnation::from_bytes([1; 16]),
             generation,
             release,
         };
@@ -379,6 +437,7 @@ mod tests {
         let action = |release| HeldPeerAction::Decide {
             peer: peer.as_str().to_owned(),
             message: "m2".to_owned(),
+            incarnation: SessionIncarnation::from_bytes([1; 16]),
             generation: items[0].generation,
             release,
         };
@@ -470,6 +529,7 @@ mod tests {
                     HeldPeerAction::Decide {
                         peer: peer.as_str().to_owned(),
                         message: "m1".to_owned(),
+                        incarnation: SessionIncarnation::from_bytes([1; 16]),
                         generation: items[0].generation,
                         release: false,
                     },
@@ -506,6 +566,39 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event.kind, EventKind::Arrived(_))),
             "another peer's text crossed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_from_another_session_incarnation_decides_nothing() {
+        let standing = Arc::new(Standing(parking_lot::Mutex::new(true)));
+        let (receiver, peer) = held("m1", &standing).await;
+        let surface = surface(&receiver);
+        let HeldPeerOutcome::Items { items } = surface.handle(7, HeldPeerAction::List).await else {
+            panic!("a list");
+        };
+        assert_eq!(items[0].incarnation, receiver.incarnation());
+        let decide = |incarnation| HeldPeerAction::Decide {
+            peer: peer.as_str().to_owned(),
+            message: "m1".to_owned(),
+            incarnation,
+            generation: items[0].generation,
+            release: true,
+        };
+        // The very version the item has now, but named for another session of this host.
+        assert!(matches!(
+            surface
+                .handle(7, decide(SessionIncarnation::from_bytes([9; 16])))
+                .await,
+            HeldPeerOutcome::Refused { .. }
+        ));
+        assert!(matches!(
+            surface.handle(7, HeldPeerAction::List).await,
+            HeldPeerOutcome::Items { items } if items.len() == 1
+        ));
+        assert_eq!(
+            surface.handle(7, decide(items[0].incarnation)).await,
+            HeldPeerOutcome::Released
         );
     }
 

@@ -109,6 +109,15 @@ async fn server_with_a_held_message(
         Arc::clone(&receiver),
         Arc::new(|_, _, _, _| {}),
         Arc::new(|| {}),
+        // As the composition binds it: the daemon's own answer, asked at the commit.
+        Arc::new({
+            let server = Arc::downgrade(&server);
+            move |epoch| {
+                server
+                    .upgrade()
+                    .is_some_and(|server| server.writer_lease_live(epoch))
+            }
+        }),
     ))));
     (server, receiver, peer)
 }
@@ -148,6 +157,7 @@ fn actions(peer: &PeerId) -> Vec<HeldPeerAction> {
         HeldPeerAction::Decide {
             peer: peer.as_str().to_owned(),
             message: "m1".into(),
+            incarnation: SessionIncarnation::from_bytes([1; 16]),
             generation: 1,
             release: true,
         },
@@ -285,4 +295,49 @@ async fn a_peer_tier_connection_is_refused_even_if_it_were_the_last_writer() {
         );
         assert!(!text_of(&frame).contains(SECRET));
     }
+}
+
+/// The writer lease is a live fact: a connection that left the registry, or that a later
+/// writer replaced, holds none, whatever the "last writer" record still says.
+#[tokio::test]
+async fn a_writer_that_left_or_was_replaced_holds_no_live_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _receiver, _peer) = server_with_a_held_message(dir.path()).await;
+    let _first = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+    assert!(server.writer_lease_live(1), "control: the writer's lease");
+    // The registry drops it (evicted, or it detached): nothing replaced it, and it still
+    // is the last writer on record.
+    server.registry.lock().await.remove(1);
+    assert_eq!(server.last_writer_conn_id.load(Ordering::SeqCst), 1);
+    assert!(!server.writer_lease_live(1), "an evicted writer's lease");
+    // A successor takes the lease; the old connection never has it back.
+    let _second = attach(
+        &server,
+        2,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.last_writer_conn_id.store(2, Ordering::SeqCst);
+    assert!(server.writer_lease_live(2) && !server.writer_lease_live(1));
+    // Replaced while still attached.
+    let _third = attach(
+        &server,
+        3,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.last_writer_conn_id.store(3, Ordering::SeqCst);
+    assert!(server.writer_lease_live(3) && !server.writer_lease_live(2));
+    // An older writer leaving later does not take the current one's lease with it.
+    server.registry.lock().await.remove(2);
+    assert!(server.writer_lease_live(3));
 }

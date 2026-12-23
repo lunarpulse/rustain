@@ -180,6 +180,7 @@ pub(super) fn compose(
     // The writer's held-message surface: a release re-decides the pairing, tells the
     // asking side's own record `answered` for a released reply, and nudges the scheduler.
     let answered_link = Arc::downgrade(&link);
+    let lease_server = Arc::downgrade(&deps.server);
     let surface = Arc::new(
         super::server::conversation_surface::ConversationSurface::new(
             Arc::clone(&receiver),
@@ -202,6 +203,11 @@ pub(super) fn compose(
                         .run(crate::domain::services::conversation_mailbox::Boundary::Idle)
                         .await;
                 });
+            }),
+            Arc::new(move |epoch| {
+                lease_server
+                    .upgrade()
+                    .is_some_and(|server| server.writer_lease_live(epoch))
             }),
         ),
     );

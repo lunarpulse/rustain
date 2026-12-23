@@ -212,6 +212,7 @@ fn held_item(body: &str) -> HeldPeerItem {
         alias: "srv".to_owned(),
         thread: "t1".to_owned(),
         message: "m9".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
         generation: 4,
         reason: "Sent on its own while this agent was idle".to_owned(),
         label: "srv (peer, unverified)".to_owned(),
@@ -254,6 +255,7 @@ fn a_held_message_is_a_card_whose_body_is_inert_text_and_whose_keys_name_that_me
         peer: "p1".to_owned(),
         alias: "srv".to_owned(),
         message: "m9".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
         generation: 4,
     };
     decide(&mut state, &payload, true);
@@ -289,6 +291,7 @@ fn a_release_removes_the_card_only_when_the_daemon_says_released_and_a_refusal_k
         peer: "p1".to_owned(),
         alias: "srv".to_owned(),
         message: "m9".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
         generation: 4,
     };
     // The list read that raised the card is answered; now the decision.
@@ -332,6 +335,7 @@ fn a_read_only_client_decides_nothing_and_opens_nothing() {
         peer: "p1".to_owned(),
         alias: "srv".to_owned(),
         message: "m9".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
         generation: 4,
     };
     decide(&mut state, &payload, true);

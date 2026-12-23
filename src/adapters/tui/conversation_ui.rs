@@ -415,6 +415,7 @@ fn frame_for(
             action: HeldPeerAction::Decide {
                 peer: payload.peer.clone(),
                 message: payload.message.clone(),
+                incarnation: payload.incarnation,
                 generation: payload.generation,
                 release: *release,
             },
@@ -711,6 +712,7 @@ fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
                 peer: item.peer.clone(),
                 alias: item.alias.clone(),
                 message: item.message.clone(),
+                incarnation: item.incarnation,
                 generation: item.generation,
             },
         );

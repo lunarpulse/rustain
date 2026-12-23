@@ -13,12 +13,14 @@ use super::{
 };
 use crate::adapters::tui::state::TuiState;
 
-/// What the item remembers beside its text: exactly which message, at which generation.
+/// What the item remembers beside its text: exactly which message, of which receiving
+/// session, at which version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerMessagePayload {
     pub peer: String,
     pub alias: String,
     pub message: String,
+    pub incarnation: crate::domain::models::conversation_delivery::SessionIncarnation,
     pub generation: u64,
 }
 
