@@ -74,7 +74,13 @@ fn resolve_with(
         serde_json::json!({ "agents": agents, "server": server }).to_string(),
     )
     .unwrap();
-    let roster = parse_workspace_a2a_config(&path).expect("roster parses");
+    let mut roster = parse_workspace_a2a_config(&path).expect("roster parses");
+    // OD-2: an inbound binding needs a profile-owned pin.
+    for spec in &mut roster {
+        spec.source = rustain::domain::models::A2aPeerSource::Profile {
+            profile_name: "test".to_owned(),
+        };
+    }
     // OD-2: the key names and bindings are the user profile's settings.
     let authority: A2aServerAuthority =
         serde_json::from_value(server.clone()).expect("authority parses");

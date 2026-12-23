@@ -1130,11 +1130,16 @@ async fn tls_host(
     )
     .expect("a2a.json");
     let setting: ThreadReads =
-        rustain::adapters::a2a::config::parse_workspace_a2a_server_settings(&config_path)
-            .expect("parse")
-            .expect("server block")
-            .thread_reads
-            .unwrap_or_default();
+        serde_json::from_value::<rustain::adapters::a2a::config::A2aServerAuthority>(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(&config_path).expect("read a2a.json"),
+            )
+            .expect("json")["server"]
+                .clone(),
+        )
+        .expect("authority parses")
+        .thread_reads
+        .unwrap_or_default();
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
     let (cert_path, key_path) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));

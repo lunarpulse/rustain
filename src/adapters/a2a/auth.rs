@@ -397,6 +397,23 @@ pub fn resolve_server_auth(
         };
         specs.push((env, binding, spec));
     }
+    // R1b (OD-2) — the pin that authenticates an inbound key is the user
+    // profile's own. A workspace-only alias has a workspace-chosen pin: binding
+    // a profile key name to it would make the repository's key the
+    // authenticated principal. (Workspace pins stay valid for outbound trust.)
+    for (env, binding, spec) in &specs {
+        if !matches!(
+            spec.source,
+            crate::domain::models::A2aPeerSource::Profile { .. }
+        ) {
+            let alias = binding.alias();
+            anyhow::bail!(
+                "A2A server.peerKeys binds {env} to {alias}, but {alias} is not listed in your \
+                 user profile; a key can be bound only to a peer whose pin your user profile \
+                 owns"
+            );
+        }
+    }
     // R2 — that peer is pinned (`B2`).
     let mut bound = Vec::with_capacity(specs.len());
     for (env, binding, spec) in specs {
@@ -756,7 +773,9 @@ mod tests {
         let roster = [crate::domain::models::A2aPeerSpec::new(
             "p1",
             crate::domain::models::RedactedUrl::new("https://p1.example/".to_owned()),
-            crate::domain::models::A2aPeerSource::Workspace,
+            crate::domain::models::A2aPeerSource::Profile {
+                profile_name: "test".to_owned(),
+            },
         )
         .with_pinned_key(Some(crate::domain::models::PinnedKey::new(
             crate::domain::models::PinnedKeyAlgorithm::EdDsa,

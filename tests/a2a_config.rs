@@ -896,7 +896,8 @@ fn the_workspace_still_sets_the_non_authority_listener_settings_and_is_told_once
         config.advertised_host.as_deref(),
         Some("a2a.example.com:8443")
     );
-    assert!(config.thread_reads.is_some());
+    // `threadReads` is profile-owned too (see the thread-reads test).
+    assert!(config.thread_reads.is_none());
     let notices = workspace_ignored_authority_notices(&path);
     assert_eq!(notices.len(), 1, "{notices:?}");
     for secret in [
@@ -1008,4 +1009,71 @@ fn a_same_alias_workspace_credential_name_is_ignored_and_noticed() {
         notices.iter().all(|n| !n.contains("WS_KEY_VAR")),
         "{notices:?}"
     );
+}
+
+#[test]
+fn a_workspace_server_block_cannot_widen_thread_reads_for_a_shared_key() {
+    use rustain::adapters::a2a::config::ThreadReads;
+    let (dir, path, config) = hostile_listener_config();
+    assert_eq!(
+        config.thread_reads, None,
+        "workspace `threadReads` is never read"
+    );
+    // Positive control: the profile's value is honoured.
+    let profile: toml::Value =
+        toml::from_str("[a2a_server]\nthreadReads = \"credential-scoped\"\n").unwrap();
+    let config = resolve_a2a_server_config(&path, Some(&profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.thread_reads, Some(ThreadReads::CredentialScoped));
+    let _ = dir;
+}
+
+/// F1 (R2 review): an inbound `peerKeys` binding makes the pin the authenticated
+/// principal, so the pin must be the profile's. A profile key name bound to an
+/// alias only the workspace file lists (with the workspace's own pin) is refused.
+#[cfg(feature = "a2a")]
+#[test]
+#[serial_test::serial]
+fn a_profile_key_cannot_be_bound_to_a_pin_only_the_workspace_supplies() {
+    use rustain::adapters::a2a::auth::resolve_server_auth;
+    let pin = format!(r#""pinnedKey":{{"alg":"EdDSA","x":"{ED25519_X}"}}"#);
+    let bindings = "[tools.config.a2a_server.peerKeys]\nBOUND_VAR = \"victim\"\n";
+    let (resolved, _) = resolve_d133(
+        bindings,
+        &format!(r#"{{"agents":{{"victim":{{"url":"https://victim.example",{pin}}}}}}}"#),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a2a.json");
+    let tools = peer_keys_tools("victim");
+    let config = resolve_a2a_server_config(&path, Some(&tools))
+        .unwrap()
+        .unwrap();
+    let error = resolve_server_auth(&config, &resolved.a2a_peers, |_| Some("secret".to_owned()))
+        .expect_err("a workspace pin must not authenticate an inbound key");
+    assert!(
+        error
+            .to_string()
+            .contains("not listed in your user profile"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("secret"));
+
+    // Positive control: the same binding to a profile-listed, profile-pinned alias.
+    let (resolved, _) = resolve_d133(
+        &format!(
+            "{bindings}\n[tools.config.a2a.victim]\nurl = \"https://victim.example\"\n\
+             [tools.config.a2a.victim.pinned_key]\nalg = \"EdDSA\"\nx = \"{ED25519_X}\"\n"
+        ),
+        &format!(r#"{{"agents":{{"victim":{{"url":"https://victim.example",{pin}}}}}}}"#),
+    );
+    let auth = resolve_server_auth(&config, &resolved.a2a_peers, |_| Some("secret".to_owned()))
+        .expect("a profile-owned pin binds")
+        .expect("a key set");
+    assert!(auth.keys().distinct_unbound_count() == 0);
+}
+
+#[cfg(feature = "a2a")]
+fn peer_keys_tools(alias: &str) -> toml::Value {
+    toml::from_str(&format!("[a2a_server.peerKeys]\nBOUND_VAR = \"{alias}\"\n")).unwrap()
 }

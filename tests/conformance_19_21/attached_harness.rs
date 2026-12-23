@@ -874,7 +874,14 @@ impl AttachedDaemon {
             .to_string(),
         )
         .expect("write production inbound A2A config");
-        let roster = parse_workspace_a2a_config(&config_path).expect("parse inbound sender roster");
+        let mut roster =
+            parse_workspace_a2a_config(&config_path).expect("parse inbound sender roster");
+        // OD-2: an inbound binding needs a profile-owned pin.
+        for spec in &mut roster {
+            spec.source = rustain::domain::models::A2aPeerSource::Profile {
+                profile_name: "test".to_owned(),
+            };
+        }
         // OD-2: admission, bindings and TLS paths are the user profile's.
         let authority: A2aServerAuthority = serde_json::from_value(serde_json::json!({
             "admission": "allow",

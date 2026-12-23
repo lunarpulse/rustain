@@ -4030,7 +4030,13 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            let roster = super::super::config::parse_workspace_a2a_config(&path).unwrap();
+            let mut roster = super::super::config::parse_workspace_a2a_config(&path).unwrap();
+            // OD-2: an inbound binding needs a profile-owned pin.
+            for spec in &mut roster {
+                spec.source = crate::domain::models::A2aPeerSource::Profile {
+                    profile_name: "test".to_owned(),
+                };
+            }
             // OD-2: the key names and bindings come from the user profile.
             let tools = toml::Value::try_from(serde_json::json!({ "a2a_server": server })).unwrap();
             let config = super::super::config::resolve_a2a_server_config(&path, Some(&tools))

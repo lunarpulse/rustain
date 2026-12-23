@@ -939,8 +939,8 @@ it names only the configured peer alias, never a person.
 
 ### Thread access with API keys
 
-`server.threadReads` in `.rustain/a2a.json` is `"off"` by default or
-`"credential-scoped"` to opt in. An unknown value is treated as off and produces
+`threadReads` in your user profile's `[tools.config.a2a_server]` is `"off"` by default or
+`"credential-scoped"` to opt in (a workspace `server.threadReads` is ignored: a checkout must not widen thread reads for a shared key). An unknown value is treated as off and produces
 a startup warning. The opt-in asserts that each peer has its own key; the host
 cannot discover whether key holders share one. With the default, an API-key
 caller that presents no item capability is refused before a thread lookup or
@@ -1343,15 +1343,14 @@ The remaining listener settings stay in the `server` block of
 {
   "server": {
     "requirePeerBinding": false,
-    "threadReads": "off",
     "advertisedHost": "a2a.example.com:8443"
   }
 }
 ```
 
 A workspace file is one a cloned repository or an agent can write, so a
-`server` block there that carries `admission`, `tls`, `apiKeyEnv`/`apiKeys` or
-`peerKeys` is **ignored**: it cannot widen what an operator-started listener
+`server` block there that carries `admission`, `tls`, `apiKeyEnv`/`apiKeys`,
+`peerKeys` or `threadReads` is **ignored**: it cannot widen what an operator-started listener
 admits, point it at repository-controlled key files, name another exported
 variable as the accepted API key, or bind a credential to a peer. One
 fixed-text notice says so at startup and at load, naming neither the file's
@@ -1370,7 +1369,7 @@ spellings (`apiKeyEnv` / `api_key_env`, `peerKeys` / `peer_keys`,
 | `peerKeys` / `peer_keys` | profile | map of env var **name** to a roster alias, or to `{ peer = "<alias>", adoptPreBinding = bool }` (`adopt_pre_binding`, default `false`) | Binds an inbound API key to one **pinned** roster peer. Several names may bind one alias. A name is either bound here or unbound in `apiKeyEnv`/`apiKeys`, never both. See *Binding API keys to pinned peers* |
 | `tls.cert` / `tls.key` | profile | **absolute** PEM paths | Certificate chain and private key. A relative path is refused: it would resolve into the checkout |
 | `requirePeerBinding` / `require_peer_binding` | workspace | `false` (default), `true` | Startup validation: every configured key must be bound in `peerKeys`, so no unbound caller can exist. It only narrows |
-| `threadReads` / `thread_reads` | workspace | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
+| `threadReads` / `thread_reads` | profile | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
 | `advertisedHost` / `advertised_host` | workspace | public `host[:port]` authority | Authority published in the AgentCard. Required for `0.0.0.0` or `::` binds |
 
 `admission` defaults to `deny`. An endpoint that starts executing strangers'
@@ -1407,7 +1406,7 @@ document that explains how to get past the gate.
 ### Binding API keys to pinned peers (Story 19.18d)
 
 `peerKeys` (in the user profile's `[tools.config.a2a_server]`) lets the operator bind each inbound API key to one roster peer
-that declares a `pinnedKey`. A call made with a bound key is attributed to that
+that declares a `pinnedKey` **in your user profile**: a peer only the workspace `a2a.json` lists, with the workspace's own pin, is refused at startup, because the pin becomes the authenticated principal. A call made with a bound key is attributed to that
 pinned peer instead of to a pseudonym derived from the key. A binding is the
 operator's assertion that the holder of the key is that peer: it records
 possession of the key, never the person. Several keys may be bound to the same

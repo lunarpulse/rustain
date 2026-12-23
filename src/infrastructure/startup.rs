@@ -1623,6 +1623,22 @@ pub async fn run() -> Result<()> {
         if matches!(action, DaemonAction::Start { .. } | DaemonAction::Run) {
             ensure_a2a_feature_enabled(&a2a_peers, false)?;
         }
+        // OD-2: the daemon composes the outbound roster even without a listener,
+        // and this branch returns before the TUI notice flush. Say once, in the
+        // process that runs the daemon, that the workspace file named settings
+        // this build never reads. With `--serve-a2a` the listener says it.
+        if cli.serve_a2a.is_none()
+            && matches!(
+                action,
+                DaemonAction::Start { foreground: true } | DaemonAction::Run
+            )
+        {
+            for line in crate::adapters::a2a::config::workspace_ignored_authority_notices(
+                &paths::workspace_a2a_config_path(&workspace),
+            ) {
+                tracing::warn!("{line}");
+            }
+        }
         return crate::adapters::daemon::run_daemon_recorded(
             action,
             workspace,

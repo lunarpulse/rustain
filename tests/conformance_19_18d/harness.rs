@@ -836,7 +836,13 @@ impl BoundHost {
         .expect("a2a.json");
 
         // 2. Both production parsers, then the one production resolver.
-        let roster = parse_workspace_a2a_config(&config_path).expect("roster parses");
+        let mut roster = parse_workspace_a2a_config(&config_path).expect("roster parses");
+        // OD-2: an inbound binding needs a profile-owned pin.
+        for spec in &mut roster {
+            spec.source = rustain::domain::models::A2aPeerSource::Profile {
+                profile_name: "test".to_owned(),
+            };
+        }
         // OD-2: admission, key names, TLS and bindings are the user profile's;
         // the same authored block feeds the profile-shaped authority here.
         let authority: A2aServerAuthority =

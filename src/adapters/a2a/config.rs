@@ -79,9 +79,8 @@ pub enum ThreadReads {
 }
 
 /// The listener settings a workspace `.rustain/a2a.json` `server` block may
-/// still carry (Story 26.6 / OD-2): where clients reach the listener, whether
-/// API-key callers may read threads, and the narrowing `requirePeerBinding`
-/// startup check. Every setting that decides **who is admitted and with which
+/// still carry (Story 26.6 / OD-2): where clients reach the listener and the
+/// narrowing `requirePeerBinding` startup check. Every setting that decides **who is admitted and with which
 /// secret** is a user-profile setting ([`A2aServerAuthority`]); a workspace file
 /// that names one is reported by [`workspace_ignored_authority_notices`] and
 /// never read (serde skips the unknown member).
@@ -95,10 +94,6 @@ pub struct A2aServerWorkspace {
     /// `a2a.example.com:8443`. Required for wildcard binds.
     #[serde(default, rename = "advertisedHost", alias = "advertised_host")]
     pub advertised_host: Option<String>,
-    /// Story 19.18 `AC12` — thread access for API-key callers. Absent means
-    /// [`ThreadReads::Off`].
-    #[serde(default, rename = "threadReads", alias = "thread_reads")]
-    pub thread_reads: Option<ThreadReads>,
     /// Story 19.18d `A15` — refuse to start while any configured key is not
     /// bound in `server.peerKeys` (`R5`). A startup validation that only
     /// narrows, never a wire refusal.
@@ -140,6 +135,12 @@ pub struct A2aServerAuthority {
     /// may bind one alias (rotation). An older build ignores this field.
     #[serde(default, rename = "peerKeys", alias = "peer_keys")]
     pub peer_keys: BTreeMap<String, PeerKeyBinding>,
+    /// Story 19.18 `AC12` — thread access for API-key callers. Absent means
+    /// [`ThreadReads::Off`]. Profile-owned (integrator extension of OD-2): a
+    /// workspace value would let a checkout widen legacy-thread reads for a
+    /// shared unbound key.
+    #[serde(default, rename = "threadReads", alias = "thread_reads")]
+    pub thread_reads: Option<ThreadReads>,
 }
 
 /// The effective listener configuration: the profile's [`A2aServerAuthority`]
@@ -189,7 +190,7 @@ impl A2aServerConfig {
             api_keys: authority.api_keys,
             advertised_host: workspace.advertised_host,
             tls: authority.tls,
-            thread_reads: workspace.thread_reads,
+            thread_reads: authority.thread_reads,
             peer_keys: authority.peer_keys,
             require_peer_binding: workspace.require_peer_binding,
         })
@@ -340,7 +341,7 @@ pub fn extract_profile_a2a_server_authority(
     let table = value
         .as_table()
         .ok_or_else(|| malformed("a2a_server must be a TOML table".to_owned()))?;
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 10] = [
         "admission",
         "api_key_env",
         "apiKeyEnv",
@@ -349,6 +350,8 @@ pub fn extract_profile_a2a_server_authority(
         "tls",
         "peer_keys",
         "peerKeys",
+        "threadReads",
+        "thread_reads",
     ];
     if !KEYS.iter().any(|key| table.contains_key(*key)) {
         return Ok(None);
@@ -474,9 +477,9 @@ pub fn workspace_ignored_authority_notices(path: &Path) -> Vec<String> {
 }
 
 /// The `server` members a workspace file may no longer set (OD-2): who the
-/// listener admits, its TLS material, its API-key variable names and the
-/// peer-key bindings (which also carry `adoptPreBinding`).
-const AUTHORITY_SERVER_KEYS: [&str; 8] = [
+/// listener admits, its TLS material, its API-key variable names, the
+/// peer-key bindings (which also carry `adoptPreBinding`) and `threadReads`.
+const AUTHORITY_SERVER_KEYS: [&str; 10] = [
     "admission",
     "apiKeyEnv",
     "api_key_env",
@@ -485,10 +488,12 @@ const AUTHORITY_SERVER_KEYS: [&str; 8] = [
     "tls",
     "peerKeys",
     "peer_keys",
+    "threadReads",
+    "thread_reads",
 ];
 
 const WORKSPACE_LISTENER_AUTHORITY_NOTICE: &str = "The workspace A2A config sets listener \
-     authority (admission, TLS paths, API-key variable names or peer-key bindings); it is \
+     authority (admission, TLS paths, API-key variable names, peer-key bindings or thread reads); it is \
      ignored. These settings are read only from your user profile ([tools.config.a2a_server]).";
 
 const WORKSPACE_CREDENTIAL_NOTICE: &str = "The workspace A2A config names a credential \
