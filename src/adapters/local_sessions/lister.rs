@@ -46,6 +46,9 @@ pub enum Incomplete {
     Refused,
     /// A responder did not answer within its probe deadline.
     TimedOut,
+    /// A filesystem step failed operationally (for example descriptor exhaustion),
+    /// so the candidate could not be judged.
+    Unavailable,
     /// The whole-listing deadline, or a cancellation, ended it early.
     Deadline,
 }
@@ -56,6 +59,7 @@ impl Incomplete {
             Self::Truncated => "truncated",
             Self::Refused => "refused",
             Self::TimedOut => "timed_out",
+            Self::Unavailable => "unavailable",
             Self::Deadline => "deadline",
         }
     }
@@ -156,27 +160,34 @@ struct Pinned {
     pid: u32,
 }
 
-async fn probe(root: &File, name: &str) -> Outcome {
-    let Ok(dir) = fsx::open_dir(&fsx::through(root, name)) else {
-        return Outcome::Skipped;
-    };
-    if fsx::check_dir(&dir, DirPolicy::Private).is_err() {
-        return Outcome::Skipped;
+/// A failed filesystem step: operational errors make the listing incomplete,
+/// everything else (missing, invalid, unsafe, wrong type) skips the candidate.
+fn judge(refusal: Refusal) -> Outcome {
+    if refusal == fsx::IO {
+        Outcome::Incomplete(Incomplete::Unavailable)
+    } else {
+        Outcome::Skipped
     }
-    let Ok(pinned) = read_registration(&dir, name) else {
-        return Outcome::Skipped;
-    };
+}
+
+/// Open and verify one candidate: its directory, registration, token and socket.
+fn open_candidate(root: &File, name: &str) -> Result<(File, Pinned), Outcome> {
+    let dir = fsx::open_dir(&fsx::through(root, name)).map_err(judge)?;
+    fsx::check_dir(&dir, DirPolicy::Private).map_err(judge)?;
+    let pinned = read_registration(&dir, name).map_err(judge)?;
     // The token must be a private regular file even though listing never reads it.
-    let token_ok = fsx::open_regular(&fsx::through(&dir, TOKEN_FILE))
-        .and_then(|file| fsx::check_private_file(&file, MAX_REGISTRATION_BYTES))
-        .is_ok();
-    if !token_ok {
-        return Outcome::Skipped;
-    }
+    let token = fsx::open_regular(&fsx::through(&dir, TOKEN_FILE)).map_err(judge)?;
+    fsx::check_private_file(&token, MAX_REGISTRATION_BYTES).map_err(judge)?;
+    fsx::check_socket(&fsx::through(&dir, SOCKET_FILE)).map_err(judge)?;
+    Ok((dir, pinned))
+}
+
+async fn probe(root: &File, name: &str) -> Outcome {
+    let (dir, pinned) = match open_candidate(root, name) {
+        Ok(candidate) => candidate,
+        Err(outcome) => return outcome,
+    };
     let socket = fsx::through(&dir, SOCKET_FILE);
-    if fsx::check_socket(&socket).is_err() {
-        return Outcome::Skipped;
-    }
     // A dead daemon leaves a socket nobody listens on: missing or refused is stale.
     // Anything else (a full backlog, descriptor exhaustion) says nothing about the
     // daemon, so the listing cannot claim to be complete.
@@ -264,7 +275,7 @@ fn read_registration(dir: &File, name: &str) -> Result<Pinned, Refusal> {
     let mut body = Vec::new();
     file.take(MAX_REGISTRATION_BYTES + 1)
         .read_to_end(&mut body)
-        .map_err(|_| Refusal("a filesystem error"))?;
+        .map_err(|_| fsx::IO)?;
     if body.len() as u64 > MAX_REGISTRATION_BYTES {
         return Err(Refusal("a file larger than the allowed size"));
     }
@@ -349,4 +360,24 @@ pub fn incomplete_notice(listing: &Listing) -> Option<String> {
         "Incomplete listing ({}): some live sessions may be missing.",
         reasons.join(", ")
     ))
+}
+
+#[cfg(test)]
+mod judge_tests {
+    use super::*;
+
+    #[test]
+    fn operational_errors_make_a_listing_incomplete_and_invalid_entries_skip() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EIO] {
+            let refusal = Refusal::from(std::io::Error::from_raw_os_error(errno));
+            assert!(
+                matches!(judge(refusal), Outcome::Incomplete(Incomplete::Unavailable)),
+                "errno {errno}"
+            );
+        }
+        for errno in [libc::ENOENT, libc::ELOOP, libc::ENOTDIR, libc::EACCES] {
+            let refusal = Refusal::from(std::io::Error::from_raw_os_error(errno));
+            assert!(matches!(judge(refusal), Outcome::Skipped), "errno {errno}");
+        }
+    }
 }

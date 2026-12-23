@@ -982,15 +982,35 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
 // ── Review fixes: reaper provenance, redirectable prefixes, connect errors ──
 
 #[tokio::test]
-async fn a_link_anywhere_in_the_registry_path_is_refused() {
+async fn a_prefix_link_nobody_else_can_redirect_is_walked_but_a_redirectable_one_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().join("real");
-    private_dir(&real.join("rustain"));
-    symlink(&real, tmp.path().join("link")).unwrap();
+    private_dir(&real);
+    // Like `/var/run` -> `/run`: our own link in a directory only we can write.
+    symlink("real", tmp.path().join("link")).unwrap();
     let through_link = tmp.path().join("link").join("rustain").join("sessions");
-    assert!(listing_is_refused(&through_link).await);
-    assert!(Publication::create(&through_link, &Incarnation::new()).is_err());
-    assert!(!real.join("rustain").join("sessions").exists());
+    let a = Live::start(&through_link).await;
+    assert!(real.join("rustain").join("sessions").is_dir(), "created at the target");
+    assert_eq!(selectors(&list(&through_link).await), vec![a.selector()]);
+    a.exit().await;
+
+    // A link in a sticky world-writable directory can be replaced by another
+    // account, so it is refused (and nothing is created through it).
+    let shared = tmp.path().join("shared");
+    private_dir(&shared);
+    chmod(&shared, 0o1777);
+    let elsewhere = tmp.path().join("elsewhere");
+    private_dir(&elsewhere);
+    symlink(&elsewhere, shared.join("redirect")).unwrap();
+    let redirected = shared.join("redirect").join("rustain").join("sessions");
+    assert!(listing_is_refused(&redirected).await);
+    assert!(Publication::create(&redirected, &Incarnation::new()).is_err());
+    assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+    // A target that climbs with `..` is never followed.
+    symlink("../real", tmp.path().join("climb")).unwrap();
+    let climbing = tmp.path().join("climb").join("rustain").join("sessions");
+    assert!(listing_is_refused(&climbing).await);
 }
 
 #[tokio::test]

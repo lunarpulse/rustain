@@ -19,7 +19,7 @@
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -120,16 +120,23 @@ pub fn base_from(xdg_runtime_dir: Option<&str>, data_dir: &Path) -> Result<PathB
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    Prefix,
+    Parent,
+    Registry,
+}
+
 /// Open the registry root through verified descriptors, from `/` down. Returns
 /// `Ok(None)` when it does not exist and `create` is false: absence is an empty
 /// list, never permission to create anything.
 ///
 /// Every component of `base`, from `/`, is opened through the previous held
-/// descriptor without following links and judged on the open descriptor, so a
-/// link anywhere in the path (including `$XDG_RUNTIME_DIR` itself or the data
-/// directory) is refused rather than resolved. The last component is the
-/// registry (owned, 0700, no ACL); earlier ones must not be replaceable by
-/// other accounts.
+/// descriptor and judged on the open descriptor. A link is followed (by walking
+/// its target the same way) only in the prefix and only when no other account can
+/// redirect it; the registry and its parent must be real directories. The last
+/// component is the registry (owned, 0700, no ACL); earlier ones must not be
+/// replaceable by other accounts.
 pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
     if !base.is_absolute()
         || !base
@@ -150,14 +157,32 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
     if parts.len() < 3 {
         return Err(Refusal("the registry location is too shallow"));
     }
-    // Walk the supplied path itself from `/`, one verified descriptor at a time.
-    // A link anywhere in it is refused rather than resolved: a redirectable prefix
-    // could send the registry (or a lister) somewhere the checks never saw.
+    // Walk the supplied path from `/`, one verified descriptor at a time. The last
+    // two components (the registry and its parent) must be real directories. An
+    // earlier component may be a link only if no other account can redirect it:
+    // the link is owned by root or us and its parent is not group/other writable
+    // (`/var/run` -> `/run`). Its target is walked the same way, never resolved by
+    // the kernel; `..`, a long chain or any other link is refused.
     let mut dir = fsx::open_dir(Path::new("/"))?;
     fsx::check_dir(&dir, DirPolicy::Ancestor)?;
-    for (index, name) in parts.iter().enumerate() {
-        let last = index + 1 == parts.len();
-        let child = fsx::through(&dir, name);
+    let count = parts.len();
+    let mut queue: std::collections::VecDeque<(OsString, Zone)> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let zone = if index + 1 == count {
+                Zone::Registry
+            } else if index + 2 == count {
+                Zone::Parent
+            } else {
+                Zone::Prefix
+            };
+            (name, zone)
+        })
+        .collect();
+    let mut links = 0;
+    while let Some((name, zone)) = queue.pop_front() {
+        let child = fsx::through(&dir, &name);
         let mut made_here = false;
         if create {
             match DirBuilder::new().mode(0o700).create(&child) {
@@ -169,13 +194,48 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
         let next = match fsx::open_dir(&child) {
             Ok(next) => next,
             Err(refusal) if !create && refusal == fsx::MISSING => return Ok(None),
-            Err(refusal) => return Err(refusal),
+            Err(refusal) => {
+                let is_link = std::fs::symlink_metadata(&child)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                if zone != Zone::Prefix || !is_link {
+                    return Err(refusal);
+                }
+                links += 1;
+                if links > 8 {
+                    return Err(Refusal("too many links in the registry path"));
+                }
+                let owner = std::fs::symlink_metadata(&child)?.uid();
+                let parent_mode = dir.metadata()?.mode();
+                if (owner != 0 && owner != fsx::euid()) || parent_mode & 0o022 != 0 {
+                    return Err(Refusal("a link another account could redirect"));
+                }
+                let target = std::fs::read_link(&child)?;
+                let mut resolved = Vec::new();
+                for part in target.components() {
+                    match part {
+                        Component::Normal(name) => resolved.push(name.to_owned()),
+                        Component::RootDir => {}
+                        _ => return Err(Refusal("a link with a non-plain target")),
+                    }
+                }
+                if resolved.is_empty() {
+                    return Err(Refusal("a link with a non-plain target"));
+                }
+                if target.is_absolute() {
+                    dir = fsx::open_dir(Path::new("/"))?;
+                    fsx::check_dir(&dir, DirPolicy::Ancestor)?;
+                }
+                for name in resolved.into_iter().rev() {
+                    queue.push_front((name, Zone::Prefix));
+                }
+                continue;
+            }
         };
         if made_here {
             // Our own fresh directory: only undo a restrictive umask.
             next.set_permissions(Permissions::from_mode(0o700))?;
         }
-        let policy = if last {
+        let policy = if zone == Zone::Registry {
             DirPolicy::Private
         } else {
             DirPolicy::Ancestor
@@ -389,7 +449,7 @@ fn reap_stale(root: &File) {
 
 /// Whether every reserved name in `dir` is what an incarnation named `name`
 /// creates: a private token holding a 32-byte hex seed, a private socket (if
-/// present), and a registration (if present) that parses and is bound to that
+/// present), and a registration and a registration temporary (if present) that parse and are bound to that
 /// seed and to `name`. A reserved name of another type, owner, mode or content
 /// means this is not ours to delete from.
 fn is_own_incarnation(dir: &File, name: &str) -> bool {
@@ -411,31 +471,26 @@ fn is_own_incarnation(dir: &File, name: &str) -> bool {
     };
     let public = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
 
-    match fsx::open_regular(&fsx::through(dir, REGISTRATION_FILE)) {
-        Ok(mut file) => {
-            if fsx::check_private_file(&file, MAX_REGISTRATION_BYTES).is_err() {
-                return false;
+    for file_name in [REGISTRATION_FILE, REGISTRATION_TMP] {
+        match fsx::open_regular(&fsx::through(dir, file_name)) {
+            Ok(mut file) => {
+                if fsx::check_private_file(&file, MAX_REGISTRATION_BYTES).is_err() {
+                    return false;
+                }
+                let mut body = Vec::new();
+                if std::io::Read::read_to_end(&mut file, &mut body).is_err() {
+                    return false;
+                }
+                // The temporary is deleted only if its content proves it is this
+                // incarnation's own half-published descriptor.
+                match serde_json::from_slice::<Record>(&body) {
+                    Ok(record) if record.selector == selector && record.public_key == public => {}
+                    _ => return false,
+                }
             }
-            let mut body = Vec::new();
-            if std::io::Read::read_to_end(&mut file, &mut body).is_err() {
-                return false;
-            }
-            match serde_json::from_slice::<Record>(&body) {
-                Ok(record) if record.selector == selector && record.public_key == public => {}
-                _ => return false,
-            }
+            Err(refusal) if refusal == fsx::MISSING => {}
+            Err(_) => return false,
         }
-        Err(refusal) if refusal == fsx::MISSING => {}
-        Err(_) => return false,
-    }
-    match fsx::open_regular(&fsx::through(dir, REGISTRATION_TMP)) {
-        Ok(file) => {
-            if fsx::check_private_file(&file, MAX_REGISTRATION_BYTES).is_err() {
-                return false;
-            }
-        }
-        Err(refusal) if refusal == fsx::MISSING => {}
-        Err(_) => return false,
     }
     match std::fs::symlink_metadata(fsx::through(dir, SOCKET_FILE)) {
         Ok(_) => fsx::check_socket(&fsx::through(dir, SOCKET_FILE)).is_ok(),
@@ -548,6 +603,51 @@ mod tests {
             loose_dir.join("lock").exists(),
             "an unverified directory is not touched"
         );
+    }
+
+    #[tokio::test]
+    async fn a_registration_temporary_is_removed_only_when_its_content_proves_it_ours() {
+        let (_tmp, base) = base();
+        let make_crashed = |incarnation: &Incarnation| {
+            let (mut publication, listener) = Publication::create(&base, incarnation).unwrap();
+            drop(listener);
+            publication.lock = None;
+            publication.withdrawn = true;
+            base.join(incarnation.directory_name())
+        };
+
+        // Foreign content at the reserved temporary name: the whole entry stays.
+        let foreign = Incarnation::new();
+        let foreign_dir = make_crashed(&foreign);
+        std::fs::write(foreign_dir.join(REGISTRATION_TMP), b"someone else's file").unwrap();
+        std::fs::set_permissions(
+            foreign_dir.join(REGISTRATION_TMP),
+            Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        // The incarnation's own half-published descriptor: reaped with the entry.
+        let own = Incarnation::new();
+        let own_dir = make_crashed(&own);
+        let record = Record {
+            v: 1,
+            selector: own.selector(),
+            public_key: hex::encode(own.public_key().to_bytes()),
+            pid: 1,
+        };
+        std::fs::write(own_dir.join(REGISTRATION_TMP), serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        std::fs::set_permissions(own_dir.join(REGISTRATION_TMP), Permissions::from_mode(0o600))
+            .unwrap();
+
+        let fresh = Incarnation::new();
+        let (_publication, _listener) = Publication::create(&base, &fresh).unwrap();
+        assert_eq!(
+            std::fs::read(foreign_dir.join(REGISTRATION_TMP)).unwrap(),
+            b"someone else's file"
+        );
+        assert!(foreign_dir.join(TOKEN_FILE).exists(), "the entry is left whole");
+        assert!(!own_dir.exists(), "a proven half-published entry is reaped");
     }
 
     #[tokio::test]

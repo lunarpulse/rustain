@@ -23,6 +23,10 @@ pub struct Refusal(pub &'static str);
 /// An entry that does not exist, distinguished from an unsafe one.
 pub const MISSING: Refusal = Refusal("an entry that is missing");
 
+/// An operational failure (descriptor exhaustion, I/O error): says nothing about
+/// whether the entry is valid, so a listing cannot call it stale.
+pub const IO: Refusal = Refusal("a filesystem error");
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -38,7 +42,7 @@ impl From<io::Error> for Refusal {
             Some(libc::ENOTDIR) => Refusal("an entry of the wrong type"),
             Some(libc::ENOENT) => MISSING,
             Some(libc::EACCES) | Some(libc::EPERM) => Refusal("an entry this account may not open"),
-            _ => Refusal("a filesystem error"),
+            _ => IO,
         }
     }
 }
