@@ -3198,7 +3198,9 @@ fn json_response(value: &impl Serialize, status: StatusCode) -> Response {
 /// A2A roster (Story 19.18d `A17`): `server.peerKeys` binds keys against it.
 /// `allow_v1` is the user profile's listener switch (D-133, Story 26.6): the
 /// caller passes `ResolvedProfile::a2a_server_allow_v1`; no workspace file can
-/// turn it on.
+/// turn it on. `authority` is the profile's `[tools.config.a2a_server]`
+/// authority settings (admission, TLS paths, API-key names, peer-key bindings;
+/// OD-2): the only source of them, as no workspace file is consulted for them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     addr: String,
@@ -3208,6 +3210,7 @@ pub async fn run(
     transparency: Arc<TransparencySink>,
     roster: Vec<A2aPeerSpec>,
     allow_v1: bool,
+    authority: Option<super::config::A2aServerAuthority>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
 ) -> anyhow::Result<()> {
     let mut ready = ready;
@@ -3219,6 +3222,7 @@ pub async fn run(
         transparency,
         &roster,
         allow_v1,
+        authority,
         &mut ready,
     )
     .await;
@@ -3387,14 +3391,19 @@ async fn run_inner(
     transparency: Arc<TransparencySink>,
     roster: &[A2aPeerSpec],
     allow_v1: bool,
+    authority: Option<super::config::A2aServerAuthority>,
     ready: &mut Option<oneshot::Sender<Result<(), String>>>,
 ) -> anyhow::Result<()> {
     let a2a_config_path = crate::infrastructure::paths::workspace_a2a_config_path(&workspace);
-    // D-133: a workspace `allowV1` is never read; say so once at startup.
+    // D-133 / OD-2: a workspace `allowV1` and the listener authority settings are
+    // never read from the workspace; say so at startup.
     for line in super::config::workspace_ignored_authority_notices(&a2a_config_path) {
         tracing::warn!("{line}");
     }
-    let server_config = super::config::parse_workspace_a2a_server_config(&a2a_config_path)?;
+    let server_config = super::config::A2aServerConfig::compose(
+        super::config::parse_workspace_a2a_server_settings(&a2a_config_path)?,
+        authority,
+    );
     let policy = server_config
         .as_ref()
         .map(|config| config.admission)
@@ -3432,8 +3441,10 @@ async fn run_inner(
         .and_then(|config| config.tls.as_ref())
     {
         Some(tls) => {
-            let cert = workspace.join(&tls.cert);
-            let key = workspace.join(&tls.key);
+            // Absolute by construction (`extract_profile_a2a_server_authority`
+            // refuses a relative path): never resolved into the checkout.
+            let cert = tls.cert.clone();
+            let key = tls.key.clone();
             Some(
                 tokio::task::spawn_blocking(move || super::tls::load_tls_material(&cert, &key))
                     .await??,
@@ -4015,13 +4026,20 @@ mod tests {
                             },
                         },
                     },
-                    "server": server,
                 })
                 .to_string(),
             )
             .unwrap();
-            let roster = super::super::config::parse_workspace_a2a_config(&path).unwrap();
-            let config = super::super::config::parse_workspace_a2a_server_config(&path)
+            let mut roster = super::super::config::parse_workspace_a2a_config(&path).unwrap();
+            // OD-2: an inbound binding needs a profile-owned pin.
+            for spec in &mut roster {
+                spec.source = crate::domain::models::A2aPeerSource::Profile {
+                    profile_name: "test".to_owned(),
+                };
+            }
+            // OD-2: the key names and bindings come from the user profile.
+            let tools = toml::Value::try_from(serde_json::json!({ "a2a_server": server })).unwrap();
+            let config = super::super::config::resolve_a2a_server_config(&path, Some(&tools))
                 .unwrap()
                 .unwrap();
             super::super::auth::resolve_server_auth(&config, &roster, |name| {

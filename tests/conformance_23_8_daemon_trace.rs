@@ -814,13 +814,20 @@ async fn a2a_reported_addr(env: &Env) -> std::net::SocketAddr {
 async fn a2a_loopback_route_on_a_flagged_daemon_makes_no_model_call_and_no_span() {
     let control_prompt = "T238-A2A-CONTROL-PROMPT";
     let denied_prompt = "T238-A2A-DENIED-PROMPT";
-    let mut scenario = Scenario::start_daemon(&["--serve-a2a=127.0.0.1:0"], |env| {
-        env.set_extra_env("RUST_LOG", "rustain=info");
-        let dir = env.workspace.join(".rustain");
-        std::fs::create_dir_all(&dir).expect("create .rustain");
-        std::fs::write(dir.join("a2a.json"), r#"{"server":{"admission":"allow"}}"#)
-            .expect("write a2a.json");
-    })
+    let mut scenario = Scenario::start_daemon(
+        &["--profile", "a2aallow", "--serve-a2a=127.0.0.1:0"],
+        |env| {
+            env.set_extra_env("RUST_LOG", "rustain=info");
+            // OD-2: the listener's admission policy is a user-profile setting.
+            env.write_profile(
+                "a2aallow",
+                &format!(
+                    "{}\n[tools.config.a2a_server]\nadmission = \"allow\"\n",
+                    crate::common::daemon_proc::profile_toml("a2aallow", "coding", None)
+                ),
+            );
+        },
+    )
     .await;
     let addr = a2a_reported_addr(&scenario.env).await;
     assert!(addr.ip().is_loopback() && addr.port() != 0, "bound {addr}");

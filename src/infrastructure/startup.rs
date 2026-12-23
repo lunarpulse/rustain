@@ -1623,6 +1623,22 @@ pub async fn run() -> Result<()> {
         if matches!(action, DaemonAction::Start { .. } | DaemonAction::Run) {
             ensure_a2a_feature_enabled(&a2a_peers, false)?;
         }
+        // OD-2: the daemon composes the outbound roster even without a listener,
+        // and this branch returns before the TUI notice flush. Say once, in the
+        // process that runs the daemon, that the workspace file named settings
+        // this build never reads. With `--serve-a2a` the listener says it.
+        if cli.serve_a2a.is_none()
+            && matches!(
+                action,
+                DaemonAction::Start { foreground: true } | DaemonAction::Run
+            )
+        {
+            for line in crate::adapters::a2a::config::workspace_ignored_authority_notices(
+                &paths::workspace_a2a_config_path(&workspace),
+            ) {
+                tracing::warn!("{line}");
+            }
+        }
         return crate::adapters::daemon::run_daemon_recorded(
             action,
             workspace,
@@ -1695,6 +1711,17 @@ pub async fn run() -> Result<()> {
             let allow_v1 = resolved_profile
                 .as_ref()
                 .is_some_and(|profile| profile.a2a_server_allow_v1);
+            // OD-2: so are the listener's admission, TLS, API-key and peer-key
+            // settings; the workspace file supplies none of them.
+            let authority = crate::adapters::a2a::config::extract_profile_a2a_server_authority(
+                resolved_profile.as_ref().and_then(|profile| {
+                    crate::adapters::a2a::config::profile_tools_config(&profile.selection)
+                }),
+            )
+            .map_err(|e| {
+                eprintln!("rustain: invalid [tools.config.a2a_server]: {e}");
+                SubcommandExit(SubcommandExit::GENERIC)
+            })?;
             let roster = active_a2a_roster(resolved_profile);
             return crate::adapters::a2a::server::run(
                 addr,
@@ -1704,6 +1731,7 @@ pub async fn run() -> Result<()> {
                 transparency,
                 roster,
                 allow_v1,
+                authority,
                 None,
             )
             .await

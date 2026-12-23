@@ -35,7 +35,7 @@ struct WorkspaceRoot {
     #[serde(default)]
     agents: BTreeMap<String, PeerInput>,
     #[serde(default)]
-    server: Option<A2aServerConfig>,
+    server: Option<A2aServerWorkspace>,
 }
 
 /// Operator policy for tasks arriving from remote agents (Story 18.1b).
@@ -78,15 +78,41 @@ pub enum ThreadReads {
     Unknown,
 }
 
-/// The `server` block of `.rustain/a2a.json`.
+/// The listener settings a workspace `.rustain/a2a.json` `server` block may
+/// still carry (Story 26.6 / OD-2): where clients reach the listener and the
+/// narrowing `requirePeerBinding` startup check. Every setting that decides **who is admitted and with which
+/// secret** is a user-profile setting ([`A2aServerAuthority`]); a workspace file
+/// that names one is reported by [`workspace_ignored_authority_notices`] and
+/// never read (serde skips the unknown member).
 ///
 /// Parsed without the `a2a` feature so a misconfigured build fails loudly at
 /// startup instead of silently ignoring the operator's intent — the same reason
-/// peer parsing is ungated. It therefore names no `rustls`, `axum`, or
-/// `SecretString` type: only the *environment-variable names* keys are read
-/// from, so the secrets never live in a file that gets committed.
+/// peer parsing is ungated.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct A2aServerConfig {
+pub struct A2aServerWorkspace {
+    /// Public host and port clients should use for this listener, for example
+    /// `a2a.example.com:8443`. Required for wildcard binds.
+    #[serde(default, rename = "advertisedHost", alias = "advertised_host")]
+    pub advertised_host: Option<String>,
+    /// Story 19.18d `A15` — refuse to start while any configured key is not
+    /// bound in `server.peerKeys` (`R5`). A startup validation that only
+    /// narrows, never a wire refusal.
+    #[serde(default, rename = "requirePeerBinding", alias = "require_peer_binding")]
+    pub require_peer_binding: bool,
+}
+
+/// The listener's authority settings, read from the **user profile only**
+/// (`[tools.config.a2a_server]`; Story 26.6 / OD-2, ADR-26-6-01 Amendment 5).
+///
+/// A cloned repository or an agent-writable path controls `.rustain/a2a.json`;
+/// reading any of these from it would let a checkout widen what an
+/// operator-started listener admits, point it at repository-controlled key
+/// files, name another exported variable as the accepted API key, or bind a
+/// credential to a peer of its choosing. Names only: the secrets live in the
+/// environment, never in a file that gets committed. Both spellings of each key
+/// are accepted, as in the workspace file they replace.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct A2aServerAuthority {
     #[serde(default)]
     pub admission: A2aAdmissionPolicy,
     /// Environment variable holding the legacy shared API key. It remains part
@@ -98,16 +124,10 @@ pub struct A2aServerConfig {
     /// The effective set is the union of this list and [`Self::api_key_env`].
     #[serde(default, rename = "apiKeys", alias = "api_keys")]
     pub api_keys: Option<Vec<String>>,
-    /// Public host and port clients should use for this listener, for example
-    /// `a2a.example.com:8443`. Required for wildcard binds.
-    #[serde(default, rename = "advertisedHost", alias = "advertised_host")]
-    pub advertised_host: Option<String>,
+    /// Certificate and key paths. Absolute only: a relative path would resolve
+    /// into the checkout.
     #[serde(default)]
     pub tls: Option<A2aTlsConfig>,
-    /// Story 19.18 `AC12` — thread access for API-key callers. Absent means
-    /// [`ThreadReads::Off`].
-    #[serde(default, rename = "threadReads", alias = "thread_reads")]
-    pub thread_reads: Option<ThreadReads>,
     /// Story 19.18d `A9` — environment-variable **name** → the roster peer the
     /// key held there is bound to. A bound key is attributed to that pinned
     /// peer (an operator assertion of key possession, `B1`); it is never also
@@ -115,9 +135,33 @@ pub struct A2aServerConfig {
     /// may bind one alias (rotation). An older build ignores this field.
     #[serde(default, rename = "peerKeys", alias = "peer_keys")]
     pub peer_keys: BTreeMap<String, PeerKeyBinding>,
-    /// Story 19.18d `A15` — refuse to start while any configured key is not
-    /// bound in [`Self::peer_keys`] (`R5`). A startup validation, never a wire
-    /// refusal.
+    /// Story 19.18 `AC12` — thread access for API-key callers. Absent means
+    /// [`ThreadReads::Off`]. Profile-owned (integrator extension of OD-2): a
+    /// workspace value would let a checkout widen legacy-thread reads for a
+    /// shared unbound key.
+    #[serde(default, rename = "threadReads", alias = "thread_reads")]
+    pub thread_reads: Option<ThreadReads>,
+}
+
+/// The effective listener configuration: the profile's [`A2aServerAuthority`]
+/// plus the workspace's [`A2aServerWorkspace`] settings. Built only by
+/// [`A2aServerConfig::compose`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct A2aServerConfig {
+    #[serde(default)]
+    pub admission: A2aAdmissionPolicy,
+    #[serde(default, rename = "apiKeyEnv", alias = "api_key_env")]
+    pub api_key_env: Option<String>,
+    #[serde(default, rename = "apiKeys", alias = "api_keys")]
+    pub api_keys: Option<Vec<String>>,
+    #[serde(default, rename = "advertisedHost", alias = "advertised_host")]
+    pub advertised_host: Option<String>,
+    #[serde(default)]
+    pub tls: Option<A2aTlsConfig>,
+    #[serde(default, rename = "threadReads", alias = "thread_reads")]
+    pub thread_reads: Option<ThreadReads>,
+    #[serde(default, rename = "peerKeys", alias = "peer_keys")]
+    pub peer_keys: BTreeMap<String, PeerKeyBinding>,
     #[serde(default, rename = "requirePeerBinding", alias = "require_peer_binding")]
     pub require_peer_binding: bool,
     // Story 26.6 / D-133: `allowV1` is deliberately NOT a field here. Serving
@@ -125,6 +169,32 @@ pub struct A2aServerConfig {
     // (`[tools.config.a2a_server] allow_v1`, see `extract_profile_a2a_server_allow_v1`);
     // a workspace file that carries the key is reported by
     // `workspace_ignored_authority_notices` and never read.
+}
+
+impl A2aServerConfig {
+    /// The one place the two sources meet. `None` when neither the workspace
+    /// file nor the user profile configures a listener.
+    #[must_use]
+    pub fn compose(
+        workspace: Option<A2aServerWorkspace>,
+        authority: Option<A2aServerAuthority>,
+    ) -> Option<Self> {
+        if workspace.is_none() && authority.is_none() {
+            return None;
+        }
+        let workspace = workspace.unwrap_or_default();
+        let authority = authority.unwrap_or_default();
+        Some(Self {
+            admission: authority.admission,
+            api_key_env: authority.api_key_env,
+            api_keys: authority.api_keys,
+            advertised_host: workspace.advertised_host,
+            tls: authority.tls,
+            thread_reads: authority.thread_reads,
+            peer_keys: authority.peer_keys,
+            require_peer_binding: workspace.require_peer_binding,
+        })
+    }
 }
 
 /// Story 19.18d `A9` — one `server.peerKeys` value: a roster alias, or an
@@ -179,12 +249,11 @@ struct PeerInput {
     url: RedactedUrl,
     #[serde(default, rename = "pinnedKey", alias = "pinned_key")]
     pinned_key: Option<PinnedKeyInput>,
-    /// The **name** of the environment variable holding this peer's API key.
-    /// ⛔ Never the key. Additive: no `deny_unknown_fields` exists anywhere in
-    /// this config, so an older roster keeps parsing and a newer one keeps
-    /// loading on a build that predates the field.
-    #[serde(default)]
-    auth: Option<String>,
+    // Story 26.6 / OD-2: no `auth` here. The name of the environment variable
+    // whose value is sent to a peer is read from the user profile only; a
+    // workspace entry that carries it contributes nothing and is reported by
+    // `workspace_ignored_authority_notices`. No `deny_unknown_fields` exists
+    // anywhere in this config, so such a file still loads.
     /// Path to this peer's PEM trust anchor, relative to the roster root or
     /// absolute. ⛔ Not dereferenced here — `resolve_ca_cert_paths` joins it and
     /// the client loads it, so a missing file refuses at send time (`A27`).
@@ -230,13 +299,13 @@ pub fn parse_workspace_a2a_config(path: &Path) -> Result<Vec<A2aPeerSpec>, A2aCo
         .collect()
 }
 
-/// Read the `server` block from the workspace A2A config.
+/// Read the workspace-permitted part of the `server` block (see
+/// [`A2aServerWorkspace`]); the authority settings are never read here.
 ///
-/// `Ok(None)` means "no `server` block", which is the loopback-only,
-/// refuse-every-task posture Story 18.1a shipped.
-pub fn parse_workspace_a2a_server_config(
+/// `Ok(None)` means "no `server` block".
+pub fn parse_workspace_a2a_server_settings(
     path: &Path,
-) -> Result<Option<A2aServerConfig>, A2aConfigError> {
+) -> Result<Option<A2aServerWorkspace>, A2aConfigError> {
     if !path.exists() {
         return Ok(None);
     }
@@ -250,6 +319,80 @@ pub fn parse_workspace_a2a_server_config(
             source,
         })?;
     Ok(root.server)
+}
+
+/// The listener's authority settings from the user profile's tools config
+/// (`[tools.config.a2a_server]`), Story 26.6 / OD-2. `Ok(None)` when the table
+/// is absent or names none of the authority settings (a table that only carries
+/// `allow_v1` configures no listener authority). A value of the wrong type, an
+/// unknown `admission`, or a relative TLS path is a malformed setting, never a
+/// silent default: a mistyped `admission` must not become "deny" nor a relative
+/// path resolve into the checkout.
+pub fn extract_profile_a2a_server_authority(
+    tools_config: Option<&toml::Value>,
+) -> Result<Option<A2aServerAuthority>, A2aConfigError> {
+    let Some(value) = tools_config.and_then(|value| value.get("a2a_server")) else {
+        return Ok(None);
+    };
+    let malformed = |reason: String| A2aConfigError::MalformedPeer {
+        peer: "<profile a2a_server>".to_owned(),
+        reason,
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| malformed("a2a_server must be a TOML table".to_owned()))?;
+    const KEYS: [&str; 10] = [
+        "admission",
+        "api_key_env",
+        "apiKeyEnv",
+        "api_keys",
+        "apiKeys",
+        "tls",
+        "peer_keys",
+        "peerKeys",
+        "threadReads",
+        "thread_reads",
+    ];
+    if !KEYS.iter().any(|key| table.contains_key(*key)) {
+        return Ok(None);
+    }
+    let authority: A2aServerAuthority = value
+        .clone()
+        .try_into()
+        .map_err(|error: toml::de::Error| malformed(error.message().to_owned()))?;
+    if let Some(tls) = &authority.tls {
+        if !tls.cert.is_absolute() || !tls.key.is_absolute() {
+            return Err(malformed(
+                "tls.cert and tls.key must be absolute paths".to_owned(),
+            ));
+        }
+    }
+    Ok(Some(authority))
+}
+
+/// The effective listener configuration: the workspace file's permitted
+/// settings plus the user profile's authority settings. `Ok(None)` when neither
+/// configures a listener (loopback-only, refuse-every-task posture).
+pub fn resolve_a2a_server_config(
+    workspace_path: &Path,
+    tools_config: Option<&toml::Value>,
+) -> Result<Option<A2aServerConfig>, A2aConfigError> {
+    Ok(A2aServerConfig::compose(
+        parse_workspace_a2a_server_settings(workspace_path)?,
+        extract_profile_a2a_server_authority(tools_config)?,
+    ))
+}
+
+/// The active profile's tools-dimension config (`[tools.config]`), where the
+/// A2A peers and the listener's authority settings live.
+#[must_use]
+pub fn profile_tools_config(
+    selection: &crate::domain::models::profile::ProfileSelection,
+) -> Option<&toml::Value> {
+    selection
+        .dimensions
+        .get(&crate::domain::models::PortDimension::Tools)
+        .and_then(|reference| reference._config.as_ref())
 }
 
 /// D-133: the user-profile switch for serving A2A 1.0 on the listener,
@@ -278,9 +421,10 @@ pub fn extract_profile_a2a_server_allow_v1(
     }
 }
 
-/// D-133: one visible notice when a workspace `.rustain/a2a.json` carries an
-/// authority key this build never reads from a workspace file (`server.allowV1`
-/// or a roster entry's `allowV1`). Returns at most one line and ⛔ never quotes
+/// D-133 / OD-2: visible notices when a workspace `.rustain/a2a.json` carries an
+/// authority key this build never reads from a workspace file: `allowV1` (one
+/// line), listener authority settings (one line) and a peer's `auth` (one line).
+/// Each is a fixed text and ⛔ never quotes
 /// the file: it names the key and the profile setting that replaces it, not
 /// aliases, values or paths. A missing or unparseable file yields nothing here
 /// (the real parsers report that).
@@ -300,20 +444,61 @@ pub fn workspace_ignored_authority_notices(path: &Path) -> Vec<String> {
         .get("agents")
         .and_then(serde_json::Value::as_object)
         .is_some_and(|agents| agents.values().any(has));
-    if !(server || peers) {
-        return Vec::new();
+    let mut notices = Vec::new();
+    if server || peers {
+        let which = match (server, peers) {
+            (true, true) => "server.allowV1 and a peer's allowV1",
+            (true, false) => "server.allowV1",
+            _ => "a peer's allowV1",
+        };
+        notices.push(format!(
+            "The workspace A2A config sets {which}; it is ignored. A2A 1.0 is enabled only from \
+             your user profile ([tools.config.a2a.<alias>] allow_v1 = true for a peer, \
+             [tools.config.a2a_server] allow_v1 = true for the listener)."
+        ));
     }
-    let which = match (server, peers) {
-        (true, true) => "server.allowV1 and a peer's allowV1",
-        (true, false) => "server.allowV1",
-        _ => "a peer's allowV1",
-    };
-    vec![format!(
-        "The workspace A2A config sets {which}; it is ignored. A2A 1.0 is enabled only from \
-         your user profile ([tools.config.a2a.<alias>] allow_v1 = true for a peer, \
-         [tools.config.a2a_server] allow_v1 = true for the listener)."
-    )]
+    // OD-2: the listener's authority settings and a peer's credential name.
+    let listener = root.get("server").is_some_and(|server| {
+        AUTHORITY_SERVER_KEYS
+            .iter()
+            .any(|key| server.get(*key).is_some())
+    });
+    let credential = root
+        .get("agents")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|agents| agents.values().any(|peer| peer.get("auth").is_some()));
+    if listener {
+        notices.push(WORKSPACE_LISTENER_AUTHORITY_NOTICE.to_owned());
+    }
+    if credential {
+        notices.push(WORKSPACE_CREDENTIAL_NOTICE.to_owned());
+    }
+    notices
 }
+
+/// The `server` members a workspace file may no longer set (OD-2): who the
+/// listener admits, its TLS material, its API-key variable names, the
+/// peer-key bindings (which also carry `adoptPreBinding`) and `threadReads`.
+const AUTHORITY_SERVER_KEYS: [&str; 10] = [
+    "admission",
+    "apiKeyEnv",
+    "api_key_env",
+    "apiKeys",
+    "api_keys",
+    "tls",
+    "peerKeys",
+    "peer_keys",
+    "threadReads",
+    "thread_reads",
+];
+
+const WORKSPACE_LISTENER_AUTHORITY_NOTICE: &str = "The workspace A2A config sets listener \
+     authority (admission, TLS paths, API-key variable names, peer-key bindings or thread reads); it is \
+     ignored. These settings are read only from your user profile ([tools.config.a2a_server]).";
+
+const WORKSPACE_CREDENTIAL_NOTICE: &str = "The workspace A2A config names a credential \
+     variable for a peer; it is ignored. A peer's credential is used only for an alias your \
+     user profile lists ([tools.config.a2a.<alias>] auth).";
 
 pub fn extract_profile_a2a_peers(
     tools_config: Option<&toml::Value>,
@@ -465,7 +650,6 @@ pub fn merge_a2a_specs_with_notices(
             // not worth a notice; one that names a different value is.
             ignored |= spec.url != fixed.url
                 || (spec.pinned_key.is_some() && spec.pinned_key != fixed.pinned_key)
-                || (spec.auth.is_some() && spec.auth != fixed.auth)
                 || (spec.ca_cert.is_some() && spec.ca_cert != fixed.ca_cert);
             continue;
         }
@@ -519,7 +703,6 @@ fn build_spec(
         })?;
     let spec = A2aPeerSpec::new(id.clone(), input.url, source)
         .with_pinned_key(pinned_key)
-        .with_auth(input.auth)
         .with_ca_cert(input.ca_cert.map(PathBuf::from));
     spec.validate_id()
         .map_err(|source| A2aConfigError::InvalidPeer { peer: id, source })?;
@@ -624,24 +807,29 @@ mod tests {
         ));
     }
 
+    fn profile_tools(toml_text: &str) -> toml::Value {
+        toml::from_str(toml_text).expect("profile tools config")
+    }
+
     #[test]
-    fn server_config_unions_legacy_and_additional_key_environment_names() {
+    fn server_authority_unions_legacy_and_additional_key_environment_names() {
         let dir = tempfile::tempdir().expect("temp workspace");
         let path = dir.path().join("a2a.json");
         std::fs::write(
             &path,
-            r#"{
-                "server": {
-                    "admission": "allow",
-                    "apiKeyEnv": "A2A_LEGACY_KEY",
-                    "apiKeys": ["A2A_ROTATED_KEY", "A2A_BACKUP_KEY"],
-                    "advertisedHost": "a2a.example.com:8443"
-                }
-            }"#,
+            r#"{"server":{"advertisedHost":"a2a.example.com:8443"}}"#,
         )
         .expect("write config");
+        let tools = profile_tools(
+            r#"
+            [a2a_server]
+            admission = "allow"
+            apiKeyEnv = "A2A_LEGACY_KEY"
+            apiKeys = ["A2A_ROTATED_KEY", "A2A_BACKUP_KEY"]
+            "#,
+        );
 
-        let config = parse_workspace_a2a_server_config(&path)
+        let config = resolve_a2a_server_config(&path, Some(&tools))
             .expect("parse")
             .expect("server block");
         assert_eq!(config.admission, A2aAdmissionPolicy::Allow);
@@ -660,27 +848,54 @@ mod tests {
     }
 
     #[test]
-    fn server_config_accepts_snake_case_aliases() {
-        let dir = tempfile::tempdir().expect("temp workspace");
-        let path = dir.path().join("a2a.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "server": {
-                    "api_key_env": "A2A_LEGACY_KEY",
-                    "api_keys": ["A2A_ROTATED_KEY"],
-                    "advertised_host": "a2a.internal:9443"
-                }
-            }"#,
-        )
-        .expect("write config");
-
-        let config = parse_workspace_a2a_server_config(&path)
+    fn server_authority_accepts_snake_case_aliases() {
+        let tools = profile_tools(
+            r#"
+            [a2a_server]
+            api_key_env = "A2A_LEGACY_KEY"
+            api_keys = ["A2A_ROTATED_KEY"]
+            [a2a_server.peer_keys]
+            K_A = "p1"
+            K_B = { peer = "p2", adopt_pre_binding = true }
+            "#,
+        );
+        let authority = extract_profile_a2a_server_authority(Some(&tools))
             .expect("parse")
-            .expect("server block");
-        assert_eq!(config.api_key_env.as_deref(), Some("A2A_LEGACY_KEY"));
-        assert_eq!(config.api_keys, Some(vec!["A2A_ROTATED_KEY".to_owned()]));
-        assert_eq!(config.advertised_host.as_deref(), Some("a2a.internal:9443"));
+            .expect("authority");
+        assert_eq!(authority.api_key_env.as_deref(), Some("A2A_LEGACY_KEY"));
+        assert_eq!(authority.api_keys, Some(vec!["A2A_ROTATED_KEY".to_owned()]));
+        assert_eq!(authority.peer_keys["K_A"].alias(), "p1");
+        assert!(authority.peer_keys["K_B"].adopt_pre_binding());
+    }
+
+    #[test]
+    fn a_profile_table_without_authority_settings_configures_no_listener() {
+        let tools = profile_tools("[a2a_server]\nallow_v1 = true\n");
+        assert!(
+            extract_profile_a2a_server_authority(Some(&tools))
+                .expect("parse")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_profile_authority_is_a_loud_refusal_never_a_default() {
+        for text in [
+            "[a2a_server]\nadmission = \"alow\"\n",
+            "[a2a_server]\nadmission = true\n",
+            "[a2a_server]\napiKeys = \"A_KEY\"\n",
+            "[a2a_server.tls]\ncert = \"certs/c.pem\"\nkey = \"/abs/k.pem\"\n",
+            "[a2a_server.tls]\ncert = \"/abs/c.pem\"\nkey = \"k.pem\"\n",
+        ] {
+            let tools = profile_tools(text);
+            assert!(
+                matches!(
+                    extract_profile_a2a_server_authority(Some(&tools)),
+                    Err(A2aConfigError::MalformedPeer { .. })
+                ),
+                "{text}"
+            );
+        }
     }
 
     /// AC5 (B5): a malformed `a2a.json` must error, never silently fall back to
@@ -695,7 +910,7 @@ mod tests {
         let path = dir.path().join("a2a.json");
         std::fs::write(&path, "{ \"server\": { \"admission\": \"allow\", } }")
             .expect("write malformed config");
-        parse_workspace_a2a_server_config(&path)
+        parse_workspace_a2a_server_settings(&path)
             .expect_err("malformed a2a.json must error, not silently default to Deny");
     }
 

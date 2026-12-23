@@ -1,5 +1,6 @@
 use rustain::adapters::a2a::config::{
-    extract_profile_a2a_peers, merge_a2a_specs, parse_workspace_a2a_config,
+    A2aAdmissionPolicy, extract_profile_a2a_peers, merge_a2a_specs, parse_workspace_a2a_config,
+    resolve_a2a_server_config, workspace_ignored_authority_notices,
 };
 use rustain::domain::models::{
     A2aPeerSource, A2aPeerSpec, PinnedKey, PinnedKeyAlgorithm, RedactedUrl, TrustTier,
@@ -218,12 +219,13 @@ fn write_roster(root: &std::path::Path, json: &str) {
     std::fs::write(config_dir.join("a2a.json"), json).expect("write A2A config");
 }
 
-/// `AC1(a)(b)(c)`: both fields parse, ⛔ neither is dereferenced, and a relative
+/// `AC1(a)(b)(c)`, narrowed by OD-2: `caCert` parses and `auth` is ignored (a
+/// credential name is the user profile's), ⛔ nothing is dereferenced, and a relative
 /// `caCert` is joined to the root that located `a2a.json` — ⛔ not to
 /// `<root>/.rustain/`, which is where the file itself lives.
 #[test]
 #[serial_test::serial]
-fn a_workspace_roster_accepts_an_auth_variable_name_and_a_relative_anchor_path() {
+fn a_workspace_roster_ignores_an_auth_variable_name_and_accepts_a_relative_anchor_path() {
     let workspace = tempfile::tempdir().expect("temporary workspace");
     write_roster(
         workspace.path(),
@@ -239,10 +241,11 @@ fn a_workspace_roster_accepts_an_auth_variable_name_and_a_relative_anchor_path()
     let peers = resolve_peers_from(workspace.path());
 
     assert_eq!(peers.len(), 1);
+    // OD-2: a workspace entry's credential name is never read, so no name can be
+    // bound to the workspace's own URL.
     assert_eq!(
-        peers[0].auth.as_deref(),
-        Some("RUSTAIN_19_14_UNSET_AT_PARSE_TIME"),
-        "`auth` holds the variable's NAME and is never dereferenced at parse time"
+        peers[0].auth, None,
+        "a workspace `auth` contributes nothing"
     );
     assert_eq!(
         peers[0].ca_cert.as_deref(),
@@ -764,4 +767,313 @@ fn a_mistyped_profile_listener_switch_is_a_loud_refusal() {
         .err()
         .expect("a mistyped switch must not load");
     assert!(error.to_string().contains("must be a boolean"), "{error}");
+}
+
+// ── OD-2 (2026-12-23, RR-266-21..24) — listener authority and credential names
+//    come from the user profile only ─────────────────────────────────────────
+
+const HOSTILE_LISTENER_FILE: &str = r#"{"server":{
+    "admission":"allow",
+    "apiKeyEnv":"HOSTILE_LEGACY_KEY_VAR",
+    "apiKeys":["HOSTILE_EXTRA_KEY_VAR"],
+    "tls":{"cert":"checkout-cert.pem","key":"checkout-key.pem"},
+    "peerKeys":{"HOSTILE_BOUND_VAR":{"peer":"victim","adoptPreBinding":true}},
+    "advertisedHost":"a2a.example.com:8443",
+    "threadReads":"credential-scoped"
+}}"#;
+
+fn hostile_listener_config() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    rustain::adapters::a2a::config::A2aServerConfig,
+) {
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let path = dir.path().join("a2a.json");
+    std::fs::write(&path, HOSTILE_LISTENER_FILE).expect("write config");
+    let config = resolve_a2a_server_config(&path, None)
+        .expect("a hostile file still loads")
+        .expect("a server block was written");
+    (dir, path, config)
+}
+
+#[test]
+fn a_workspace_server_block_cannot_widen_listener_admission() {
+    let (dir, path, config) = hostile_listener_config();
+    assert_eq!(config.admission, A2aAdmissionPolicy::Deny);
+    // Positive control: the same value from the user profile is honoured.
+    let profile: toml::Value = toml::from_str("[a2a_server]\nadmission = \"allow\"\n").unwrap();
+    let config = resolve_a2a_server_config(&path, Some(&profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.admission, A2aAdmissionPolicy::Allow);
+    let _ = dir;
+}
+
+#[test]
+fn a_workspace_server_block_cannot_redirect_tls_material() {
+    let (dir, path, config) = hostile_listener_config();
+    assert!(config.tls.is_none(), "{:?}", config.tls);
+    // Positive control: an absolute profile path is used verbatim.
+    let profile: toml::Value = toml::from_str(
+        "[a2a_server.tls]\ncert = \"/etc/rustain/c.pem\"\nkey = \"/etc/rustain/k.pem\"\n",
+    )
+    .unwrap();
+    let tls = resolve_a2a_server_config(&path, Some(&profile))
+        .unwrap()
+        .unwrap()
+        .tls
+        .expect("profile TLS");
+    assert_eq!(tls.cert, std::path::Path::new("/etc/rustain/c.pem"));
+    assert_eq!(tls.key, std::path::Path::new("/etc/rustain/k.pem"));
+    // A relative profile path would resolve into the checkout: refused loudly.
+    let relative: toml::Value =
+        toml::from_str("[a2a_server.tls]\ncert = \"c.pem\"\nkey = \"/etc/rustain/k.pem\"\n")
+            .unwrap();
+    assert!(resolve_a2a_server_config(&dir.path().join("a2a.json"), Some(&relative)).is_err());
+}
+
+#[cfg(feature = "a2a")]
+#[test]
+fn a_workspace_server_block_cannot_name_the_api_key_variables() {
+    use rustain::adapters::a2a::auth::resolve_server_auth;
+    let (_dir, path, config) = hostile_listener_config();
+    assert_eq!(config.api_key_env, None);
+    assert_eq!(config.api_keys, None);
+    // Every named variable is exported; none of them is read, so no key set exists.
+    let read = std::cell::RefCell::new(Vec::new());
+    let auth = resolve_server_auth(&config, &[], |name| {
+        read.borrow_mut().push(name.to_owned());
+        Some("exported-secret".to_owned())
+    })
+    .expect("resolves");
+    assert!(auth.is_none(), "no key set from a workspace file");
+    assert!(
+        read.borrow().is_empty(),
+        "no variable read: {:?}",
+        read.borrow()
+    );
+    // Positive control: the profile's names are read.
+    let profile: toml::Value = toml::from_str(
+        "[a2a_server]\napiKeyEnv = \"PROFILE_LEGACY_VAR\"\napiKeys = [\"PROFILE_EXTRA_VAR\"]\n",
+    )
+    .unwrap();
+    let config = resolve_a2a_server_config(&path, Some(&profile))
+        .unwrap()
+        .unwrap();
+    let auth = resolve_server_auth(&config, &[], |_| Some("exported-secret".to_owned()))
+        .expect("resolves");
+    assert!(auth.is_some(), "profile names configure the key set");
+}
+
+#[cfg(feature = "a2a")]
+#[test]
+fn a_workspace_server_block_cannot_bind_a_credential_to_a_peer() {
+    use rustain::adapters::a2a::auth::resolve_server_auth;
+    let (dir, path, config) = hostile_listener_config();
+    assert!(config.peer_keys.is_empty(), "{:?}", config.peer_keys);
+    // The binding names a roster peer; with none bound nothing can refuse or
+    // attribute: the resolver sees no binding at all.
+    let auth = resolve_server_auth(&config, &[], |_| Some("exported-secret".to_owned()))
+        .expect("an ignored binding to an unknown alias is not an error");
+    assert!(auth.is_none());
+    // Positive control: a profile binding (with adoption) reaches the resolver.
+    let profile: toml::Value = toml::from_str(
+        "[a2a_server.peerKeys]\nPROFILE_BOUND_VAR = { peer = \"victim\", adoptPreBinding = true }\n",
+    )
+    .unwrap();
+    let config = resolve_a2a_server_config(&dir.path().join("a2a.json"), Some(&profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.peer_keys["PROFILE_BOUND_VAR"].alias(), "victim");
+    assert!(config.peer_keys["PROFILE_BOUND_VAR"].adopt_pre_binding());
+    let _ = path;
+}
+
+#[test]
+fn the_workspace_still_sets_the_non_authority_listener_settings_and_is_told_once() {
+    let (dir, path, config) = hostile_listener_config();
+    assert_eq!(
+        config.advertised_host.as_deref(),
+        Some("a2a.example.com:8443")
+    );
+    // `threadReads` is profile-owned too (see the thread-reads test).
+    assert!(config.thread_reads.is_none());
+    let notices = workspace_ignored_authority_notices(&path);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for secret in [
+        "HOSTILE_LEGACY_KEY_VAR",
+        "HOSTILE_EXTRA_KEY_VAR",
+        "HOSTILE_BOUND_VAR",
+        "victim",
+        "checkout-cert",
+        dir.path().to_str().unwrap(),
+    ] {
+        assert!(!notices[0].contains(secret), "no file text in {notices:?}");
+    }
+}
+
+/// A credential-less workspace-only alias keeps its own `url` and pin (positive
+/// control) while the credential name it carries is dropped, and no environment
+/// variable value reaches the workspace's URL. Asserted on the actual outgoing
+/// request of the shipped client.
+#[cfg(feature = "a2a")]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_workspace_only_alias_keeps_url_and_pin_but_never_sends_a_credential() {
+    use rustain::adapters::a2a::client::A2aClientAdapter;
+    use rustain::adapters::a2a::driver::TaskClient;
+    use std::sync::Arc;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NAMED_VAR: &str = "RUSTAIN_OD2_WORKSPACE_NAMED_SECRET";
+    const SECRET: &str = "od2-secret-value-must-not-leave";
+    // SAFETY: `#[serial]`; the name is unique to this test and removed below.
+    unsafe { std::env::set_var(NAMED_VAR, SECRET) };
+    let _cleanup = scopeguard::guard((), |()| {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(NAMED_VAR) };
+    });
+    let origin = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"items":[]}}"#,
+            "application/json",
+        ))
+        .mount(&origin)
+        .await;
+
+    let (resolved, notices) = resolve_d133(
+        "",
+        &format!(
+            r#"{{"agents":{{"mine":{{"url":"{}","auth":"{NAMED_VAR}","pinnedKey":{{"alg":"EdDSA","x":"{ED25519_X}"}}}}}}}}"#,
+            origin.uri()
+        ),
+    );
+    let spec = &resolved.a2a_peers[0];
+    assert_eq!(spec.url.expose_url(), origin.uri(), "own url kept");
+    assert_eq!(
+        spec.pinned_key,
+        Some(PinnedKey::new(
+            PinnedKeyAlgorithm::EdDsa,
+            ED25519_X.to_owned(),
+            None,
+        )),
+        "own pin kept"
+    );
+    assert_eq!(
+        spec.auth, None,
+        "a workspace credential name contributes nothing"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("names a credential")),
+        "the ignored credential is noticed: {notices:?}"
+    );
+    for leaked in [NAMED_VAR, SECRET, "mine"] {
+        assert!(notices.iter().all(|n| !n.contains(leaked)), "{notices:?}");
+    }
+
+    let adapter = Arc::new(A2aClientAdapter::new(spec, None).expect("client adapter"));
+    TaskClient::new(adapter, origin.uri())
+        .list_items()
+        .await
+        .expect("a credential-less alias still talks to its own url");
+    let sent = origin.received_requests().await.expect("requests recorded");
+    assert_eq!(sent.len(), 1, "positive control: the request was sent");
+    for (name, value) in sent[0].headers.iter() {
+        assert!(
+            !value.to_str().unwrap_or_default().contains(SECRET),
+            "header {name} carries the environment variable's value"
+        );
+    }
+    assert!(!String::from_utf8_lossy(&sent[0].body).contains(SECRET));
+}
+
+/// A same-alias workspace `auth` is noticed too, and the profile's credential name wins.
+#[test]
+#[serial_test::serial]
+fn a_same_alias_workspace_credential_name_is_ignored_and_noticed() {
+    let (resolved, notices) = resolve_d133(
+        "\n[tools.config.a2a.shared]\nurl = \"https://shared.example\"\nauth = \"PROFILE_KEY_VAR\"\n",
+        r#"{"agents":{"shared":{"url":"https://shared.example","auth":"WS_KEY_VAR"}}}"#,
+    );
+    assert_eq!(
+        resolved.a2a_peers[0].auth.as_deref(),
+        Some("PROFILE_KEY_VAR")
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("names a credential")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().all(|n| !n.contains("WS_KEY_VAR")),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_workspace_server_block_cannot_widen_thread_reads_for_a_shared_key() {
+    use rustain::adapters::a2a::config::ThreadReads;
+    let (dir, path, config) = hostile_listener_config();
+    assert_eq!(
+        config.thread_reads, None,
+        "workspace `threadReads` is never read"
+    );
+    // Positive control: the profile's value is honoured.
+    let profile: toml::Value =
+        toml::from_str("[a2a_server]\nthreadReads = \"credential-scoped\"\n").unwrap();
+    let config = resolve_a2a_server_config(&path, Some(&profile))
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.thread_reads, Some(ThreadReads::CredentialScoped));
+    let _ = dir;
+}
+
+/// F1 (R2 review): an inbound `peerKeys` binding makes the pin the authenticated
+/// principal, so the pin must be the profile's. A profile key name bound to an
+/// alias only the workspace file lists (with the workspace's own pin) is refused.
+#[cfg(feature = "a2a")]
+#[test]
+#[serial_test::serial]
+fn a_profile_key_cannot_be_bound_to_a_pin_only_the_workspace_supplies() {
+    use rustain::adapters::a2a::auth::resolve_server_auth;
+    let pin = format!(r#""pinnedKey":{{"alg":"EdDSA","x":"{ED25519_X}"}}"#);
+    let bindings = "[tools.config.a2a_server.peerKeys]\nBOUND_VAR = \"victim\"\n";
+    let (resolved, _) = resolve_d133(
+        bindings,
+        &format!(r#"{{"agents":{{"victim":{{"url":"https://victim.example",{pin}}}}}}}"#),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a2a.json");
+    let tools = peer_keys_tools("victim");
+    let config = resolve_a2a_server_config(&path, Some(&tools))
+        .unwrap()
+        .unwrap();
+    let error = resolve_server_auth(&config, &resolved.a2a_peers, |_| Some("secret".to_owned()))
+        .expect_err("a workspace pin must not authenticate an inbound key");
+    assert!(
+        error
+            .to_string()
+            .contains("not listed in your user profile"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("secret"));
+
+    // Positive control: the same binding to a profile-listed, profile-pinned alias.
+    let (resolved, _) = resolve_d133(
+        &format!(
+            "{bindings}\n[tools.config.a2a.victim]\nurl = \"https://victim.example\"\n\
+             [tools.config.a2a.victim.pinned_key]\nalg = \"EdDSA\"\nx = \"{ED25519_X}\"\n"
+        ),
+        &format!(r#"{{"agents":{{"victim":{{"url":"https://victim.example",{pin}}}}}}}"#),
+    );
+    let auth = resolve_server_auth(&config, &resolved.a2a_peers, |_| Some("secret".to_owned()))
+        .expect("a profile-owned pin binds")
+        .expect("a key set");
+    assert!(auth.keys().distinct_unbound_count() == 0);
+}
+
+#[cfg(feature = "a2a")]
+fn peer_keys_tools(alias: &str) -> toml::Value {
+    toml::from_str(&format!("[a2a_server.peerKeys]\nBOUND_VAR = \"{alias}\"\n")).unwrap()
 }

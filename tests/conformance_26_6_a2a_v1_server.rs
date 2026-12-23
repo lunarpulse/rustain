@@ -466,14 +466,19 @@ async fn existing_roster_and_listener_stay_legacy_until_independently_enabled() 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a2a.json");
     std::fs::write(&path, r#"{"server":{"admission":"allow","allowV1":true}}"#).unwrap();
-    let config = rustain::adapters::a2a::config::parse_workspace_a2a_server_config(&path)
+    // OD-2: the workspace's `admission` is no more read than its `allowV1`.
+    let config = rustain::adapters::a2a::config::resolve_a2a_server_config(&path, None)
         .unwrap()
         .unwrap();
-    assert_eq!(config.admission, A2aAdmissionPolicy::Allow);
+    assert_eq!(config.admission, A2aAdmissionPolicy::Deny);
+    let notices = workspace_ignored_authority_notices(&path);
     assert_eq!(
-        workspace_ignored_authority_notices(&path).len(),
+        notices
+            .iter()
+            .filter(|line| line.contains("A2A 1.0"))
+            .count(),
         1,
-        "the ignored workspace switch is reported, once"
+        "the ignored workspace switch is reported, once: {notices:?}"
     );
 
     // Off: the listener's bytes and refusals are exactly today's.
@@ -1713,14 +1718,19 @@ async fn both_reference_clients_discover_and_drive_the_same_rustain_server() {
     h.stop().await;
 }
 
-/// D-133: the listener's `allow_v1` is a user-profile setting. Writes the profile
-/// `listenerv1` (the built-in coding dimensions plus `[tools.config.a2a_server]`)
-/// into `env`'s operator config and returns its name for `--profile`.
-fn listener_v1_profile(env: &common::daemon_proc::Env) -> &'static str {
+/// D-133 / OD-2: the listener's `allow_v1` and its admission policy are
+/// user-profile settings. Writes the profile `listenerv1` (the built-in coding
+/// dimensions plus `[tools.config.a2a_server]`) into `env`'s operator config and
+/// returns its name for `--profile`.
+fn listener_profile(
+    env: &common::daemon_proc::Env,
+    admission: &str,
+    allow_v1: bool,
+) -> &'static str {
     env.write_profile(
         "listenerv1",
         &format!(
-            "{}\n[tools.config.a2a_server]\nallow_v1 = true\n",
+            "{}\n[tools.config.a2a_server]\nadmission = \"{admission}\"\nallow_v1 = {allow_v1}\n",
             common::daemon_proc::profile_toml("listenerv1", "coding", None)
         ),
     );
@@ -1746,11 +1756,10 @@ async fn the_built_binary_reads_server_allow_v1_from_the_user_profile_only() {
             r#"{"server":{"admission":"allow"}}"#
         };
         std::fs::write(env.workspace.join(".rustain/a2a.json"), config).unwrap();
-        let profile_args: Vec<&str> = if profile_allow_v1 {
-            vec!["--profile", listener_v1_profile(&env)]
-        } else {
-            Vec::new()
-        };
+        let profile_args: Vec<&str> = vec![
+            "--profile",
+            listener_profile(&env, "allow", profile_allow_v1),
+        ];
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
@@ -1826,6 +1835,76 @@ async fn the_built_binary_reads_server_allow_v1_from_the_user_profile_only() {
     }
 }
 
+/// OD-2 front door: a hostile workspace `server.admission = "allow"` on a
+/// checkout whose operator profile configures no admission leaves the real
+/// daemon's listener at the default `deny`; the profile's own `ask` (positive
+/// control, the loop below) is honoured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hostile_workspace_admission_leaves_the_real_daemon_listener_denying() {
+    use common::daemon_proc::{DaemonProc, Env, Stub, poll_until};
+
+    let stub = Stub::start().await;
+    let env = Env::new(&stub);
+    std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
+    std::fs::write(
+        env.workspace.join(".rustain/a2a.json"),
+        r#"{"server":{"admission":"allow"}}"#,
+    )
+    .unwrap();
+    env.write_profile(
+        "listenerv1",
+        &format!(
+            "{}\n[tools.config.a2a_server]\nallow_v1 = true\n",
+            common::daemon_proc::profile_toml("listenerv1", "coding", None)
+        ),
+    );
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let address = format!("127.0.0.1:{port}");
+    let flag = format!("--serve-a2a={address}");
+    let mut daemon = DaemonProc {
+        proc: env.spawn(
+            &[
+                "--profile",
+                "listenerv1",
+                flag.as_str(),
+                "daemon",
+                "start",
+                "--foreground",
+            ],
+            false,
+        ),
+    };
+    daemon.wait_ready(&env, Duration::from_secs(60)).await;
+    poll_until(Duration::from_secs(60), "the A2A listener", || {
+        std::net::TcpStream::connect(&address).ok().map(|_| ())
+    })
+    .await;
+    let answer = reqwest::Client::new()
+        .post(format!("http://{address}/"))
+        .header("A2A-Version", "1.0")
+        .json(&native_send(
+            1,
+            "hostile-allow",
+            "summarize",
+            json!({}),
+            true,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        answer["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED",
+        "{answer}"
+    );
+    assert!(stub.requests().is_empty(), "nothing reached the model");
+}
+
 // ── AC9 on the shipped composition: the real daemon's consent and approval ──
 
 /// `rustain --serve-a2a=ADDR daemon start --foreground` with a real
@@ -1846,12 +1925,7 @@ async fn the_real_daemon_gives_both_dialects_the_same_admission_and_runs_nothing
         let stub = Stub::start().await;
         let env = Env::new(&stub);
         std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
-        std::fs::write(
-            env.workspace.join(".rustain/a2a.json"),
-            format!(r#"{{"server":{{"admission":"{policy}"}}}}"#),
-        )
-        .unwrap();
-        let profile = listener_v1_profile(&env);
+        let profile = listener_profile(&env, policy, true);
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
@@ -2011,12 +2085,7 @@ async fn an_approved_native_task_runs_on_the_real_daemon_and_its_result_is_fetch
     stub.script(0, StubReply::text(REAL_ANSWER));
     let env = Env::new(&stub);
     std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
-    std::fs::write(
-        env.workspace.join(".rustain/a2a.json"),
-        r#"{"server":{"admission":"ask"}}"#,
-    )
-    .unwrap();
-    let profile = listener_v1_profile(&env);
+    let profile = listener_profile(&env, "ask", true);
     // Drafted replies run a real model turn (the default mode parks without one).
     std::fs::write(
         env.workspace.join(".rustain/a2a-interaction.toml"),

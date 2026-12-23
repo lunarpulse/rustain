@@ -234,12 +234,59 @@ impl Run {
         std::fs::write(dir.join(name), body).expect("write workspace file");
     }
 
+    /// Write the run's configuration. OD-2: the listener's admission, key
+    /// names, TLS paths and peer-key bindings are the user profile's settings
+    /// (an operator `coding` profile in the config directory); the workspace
+    /// `a2a.json` carries only the roster and the settings it may still hold.
     fn write_a2a(&self, agents: Option<serde_json::Value>, server: serde_json::Value) {
-        let mut doc = serde_json::json!({ "server": server });
+        const AUTHORITY_KEYS: [&str; 10] = [
+            "admission",
+            "apiKeyEnv",
+            "api_key_env",
+            "apiKeys",
+            "api_keys",
+            "tls",
+            "peerKeys",
+            "peer_keys",
+            "threadReads",
+            "thread_reads",
+        ];
+        let mut workspace_server = server.clone();
+        let mut authority = serde_json::Map::new();
+        for key in AUTHORITY_KEYS {
+            if let Some(value) = workspace_server
+                .as_object_mut()
+                .and_then(|object| object.remove(key))
+            {
+                authority.insert(key.to_owned(), value);
+            }
+        }
+        let mut doc = serde_json::json!({ "server": workspace_server });
+        // An inbound binding needs a profile-owned pin (OD-2): the roster is
+        // listed in the profile as well; the profile entry wins whole, so the
+        // workspace copy contributes nothing.
+        let mut tools_config = serde_json::json!({ "a2a_server": authority });
         if let Some(agents) = agents {
-            doc["agents"] = agents;
+            doc["agents"] = agents.clone();
+            tools_config["a2a"] = agents;
         }
         self.write_rustain_file("a2a.json", &doc.to_string());
+        let profile = toml::Value::try_from(serde_json::json!({
+            "tools": { "config": tools_config },
+        }))
+        .expect("authority as toml");
+        let dir = self.config_dir.path().join("profiles");
+        std::fs::create_dir_all(&dir).expect("create profiles dir");
+        std::fs::write(
+            dir.join("coding.toml"),
+            format!(
+                "name = \"coding\"\nextends = \"base\"\n\n[persona]\nadapter = \"coding\"\n\n\
+                 [memory]\nadapter = \"project-scoped\"\n\n[session]\nadapter = \"workspace\"\n\n\
+                 [tools]\nadapter = \"composite\"\n\n{}",
+                toml::to_string(&profile).expect("serialize profile")
+            ),
+        )
+        .expect("write operator profile");
     }
 
     /// Spawn `rustain <args>` with every location isolated. Copied from
@@ -1003,4 +1050,34 @@ fn k14_vi_the_widening_warning_follows_the_bound_rail() {
         AUTO_AUTHORITY_WARNING,
         "auto-authority warning (legacy grant + peerKeys + override)",
     );
+}
+
+/// OD-2 notice on the path that returns before the TUI flush: a daemon started
+/// without `--serve-a2a` composes the outbound roster, so a workspace roster
+/// entry's `auth` is reported once in the daemon log, quoting nothing.
+#[test]
+fn a_daemon_without_a_listener_notes_an_ignored_workspace_credential_once() {
+    let run = Run::new();
+    run.write_a2a(
+        Some(serde_json::json!({ "p1": {
+            "url": format!("http://{}/p1/a2a", run.peers.address),
+            "auth": "HOSTILE_NAMED_CREDENTIAL_VAR",
+        } })),
+        serde_json::json!({}),
+    );
+    let mut daemon = run.spawn(&run.daemon_args(None), &[], Stdio::null());
+    let outcome = wait_for_log(
+        run.data_dir.path(),
+        &["durable node recovery complete"],
+        LOG_BUDGET,
+    );
+    daemon.terminate();
+    let log = outcome.unwrap_or_else(|log| panic!("the daemon never finished startup:\n{log}"));
+    assert_eq!(
+        log.matches("names a credential variable for a peer")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("HOSTILE_NAMED_CREDENTIAL_VAR"), "{log}");
 }

@@ -512,8 +512,9 @@ async fn run_daemon_foreground(
     // The admission value only feeds the authority-widening WARNING — a
     // malformed optional-listener config must not be fatal to daemon startup
     // (previously it could only break the feature-gated A2A listener itself).
-    match crate::adapters::a2a::config::parse_workspace_a2a_server_config(
+    match crate::adapters::a2a::config::resolve_a2a_server_config(
         &crate::infrastructure::paths::workspace_a2a_config_path(&workspace),
+        crate::adapters::a2a::config::profile_tools_config(&selection),
     ) {
         Ok(config) => {
             // Story 19.18d `A25` — derived from a borrow before `config` moves.
@@ -881,6 +882,17 @@ async fn run_daemon_foreground(
     // the `InboundPeerRuntime`), so an inbound A2A task runs on exactly the peer-turn
     // path the Unix socket drives. There is no second core and no second tree.
     let a2a_shutdown = tokio_util::sync::CancellationToken::new();
+    // OD-2: the listener's authority settings are the user profile's, read only
+    // when a listener is actually requested so a malformed `a2a_server` table
+    // cannot stop a daemon that serves no A2A.
+    let a2a_server_authority = if serve_a2a.is_some() {
+        crate::adapters::a2a::config::extract_profile_a2a_server_authority(
+            crate::adapters::a2a::config::profile_tools_config(&selection),
+        )
+        .map_err(|error| anyhow::anyhow!("invalid [tools.config.a2a_server]: {error}"))?
+    } else {
+        None
+    };
     let a2a_task = spawn_a2a_listener(
         serve_a2a,
         &workspace,
@@ -889,6 +901,7 @@ async fn run_daemon_foreground(
         transparency,
         a2a_peers,
         a2a_server_allow_v1,
+        a2a_server_authority,
         a2a_shutdown.child_token(),
     )
     .await?;
@@ -1096,6 +1109,7 @@ async fn spawn_a2a_listener(
     transparency: std::sync::Arc<crate::adapters::a2a::transparency::TransparencySink>,
     a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
     a2a_server_allow_v1: bool,
+    a2a_server_authority: Option<crate::adapters::a2a::config::A2aServerAuthority>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(addr) = addr else {
@@ -1106,6 +1120,7 @@ async fn spawn_a2a_listener(
             transparency,
             a2a_peers,
             a2a_server_allow_v1,
+            a2a_server_authority,
             shutdown,
         );
         return Ok(None);
@@ -1119,6 +1134,7 @@ async fn spawn_a2a_listener(
             transparency,
             a2a_peers,
             a2a_server_allow_v1,
+            a2a_server_authority,
             shutdown,
         );
         anyhow::bail!(
@@ -1143,6 +1159,7 @@ async fn spawn_a2a_listener(
                     transparency,
                     a2a_peers,
                     a2a_server_allow_v1,
+                    a2a_server_authority,
                     Some(ready_tx),
                 ) => {
                     match result {

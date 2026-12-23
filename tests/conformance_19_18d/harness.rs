@@ -62,7 +62,8 @@ use rustain::adapters::a2a::auth::{
 };
 use rustain::adapters::a2a::card_cache::SignedCardCache;
 use rustain::adapters::a2a::config::{
-    parse_workspace_a2a_config, parse_workspace_a2a_server_config,
+    A2aServerAuthority, A2aServerConfig, parse_workspace_a2a_config,
+    parse_workspace_a2a_server_settings,
 };
 use rustain::adapters::a2a::egress::A2aEgress;
 use rustain::adapters::a2a::exec::INBOUND_SUBAGENT_TYPE;
@@ -835,10 +836,22 @@ impl BoundHost {
         .expect("a2a.json");
 
         // 2. Both production parsers, then the one production resolver.
-        let roster = parse_workspace_a2a_config(&config_path).expect("roster parses");
-        let config = parse_workspace_a2a_server_config(&config_path)
-            .expect("server block parses")
-            .expect("server block present");
+        let mut roster = parse_workspace_a2a_config(&config_path).expect("roster parses");
+        // OD-2: an inbound binding needs a profile-owned pin.
+        for spec in &mut roster {
+            spec.source = rustain::domain::models::A2aPeerSource::Profile {
+                profile_name: "test".to_owned(),
+            };
+        }
+        // OD-2: admission, key names, TLS and bindings are the user profile's;
+        // the same authored block feeds the profile-shaped authority here.
+        let authority: A2aServerAuthority =
+            serde_json::from_value(server_block.clone()).expect("authority parses");
+        let config = A2aServerConfig::compose(
+            parse_workspace_a2a_server_settings(&config_path).expect("server block parses"),
+            Some(authority),
+        )
+        .expect("server block present");
         let auth =
             resolve_server_auth(&config, &roster, key_env).expect("the written a2a.json resolves");
         let tls = match config.tls.as_ref() {
