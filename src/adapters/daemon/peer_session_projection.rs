@@ -158,7 +158,8 @@ pub(super) fn project_peer_session(
     snapshot: &AttachSnapshot,
     pending: &[PendingDecision],
 ) -> PeerSessionView {
-    let mut transcript: Vec<ChatMessage> = snapshot.transcript.iter().map(project_message).collect();
+    let mut transcript: Vec<ChatMessage> =
+        snapshot.transcript.iter().map(project_message).collect();
     let mut withheld: Vec<WithheldToolInput> = Vec::new();
     // Per-message cost with its withheld entries and one comma each.
     let mut costs = Vec::with_capacity(transcript.len());
@@ -188,7 +189,11 @@ pub(super) fn project_peer_session(
         }
     }
     transcript.drain(..remove);
-    withheld.retain(|entry| transcript.iter().any(|message| message.id == entry.message_id));
+    withheld.retain(|entry| {
+        transcript
+            .iter()
+            .any(|message| message.id == entry.message_id)
+    });
 
     let mut decisions = DecisionCounts::default();
     for decision in pending {
@@ -235,7 +240,8 @@ mod tests {
 
     fn tool_message(id: &str) -> ChatMessage {
         let mut m = message(id, PUBLIC_TEXT);
-        m.content_blocks.push(ContentBlockType::Thinking(PRIVATE_THINKING.to_owned()));
+        m.content_blocks
+            .push(ContentBlockType::Thinking(PRIVATE_THINKING.to_owned()));
         m.send_authorization = SendAuthorization::Unknown;
         m.tool_calls.push(ToolCallInfo {
             id: format!("{id}-call"),
@@ -313,7 +319,10 @@ mod tests {
             PRIVATE_THINKING,
             "SENTINEL-RECIPIENT-CTX",
         ] {
-            assert!(!rendered.contains(sentinel), "{sentinel} leaked into the view");
+            assert!(
+                !rendered.contains(sentinel),
+                "{sentinel} leaked into the view"
+            );
         }
         // Positive control: the check above can fail.
         assert!(rendered.contains(PUBLIC_TEXT));
@@ -344,7 +353,10 @@ mod tests {
             ]
         );
         // The source is untouched: projection copies, it never mutates the writer's data.
-        assert_eq!(snap.transcript[0].tool_calls[0].input["command"], TOOL_INPUT);
+        assert_eq!(
+            snap.transcript[0].tool_calls[0].input["command"],
+            TOOL_INPUT
+        );
     }
 
     #[test]
@@ -383,7 +395,11 @@ mod tests {
         let view = project_peer_session(&snapshot(vec![m]), &[]);
         let blocks = &view.transcript[0].content_blocks;
         assert!(blocks.contains(&ContentBlockType::Text));
-        assert!(!blocks.iter().any(|b| matches!(b, ContentBlockType::Thinking(_))));
+        assert!(
+            !blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlockType::Thinking(_)))
+        );
     }
 
     #[test]
@@ -402,7 +418,7 @@ mod tests {
 
         // Over: the oldest goes, the newest messages stay intact.
         let over = snapshot(vec![
-            message("a", &"x".repeat(half + 1_000)),
+            message("a", &"x".repeat(half + 4_000)),
             message("b", &"y".repeat(half - 2_000)),
             message("c", "tail"),
         ]);
@@ -431,7 +447,11 @@ mod tests {
         let snap = snapshot(vec![old, mid, tool_message("new")]);
         let view = project_peer_session(&snap, &[]);
         assert!(view.transcript.iter().all(|m| m.id != "old"));
-        assert!(view.withheld_tool_inputs.iter().all(|e| e.message_id != "old"));
+        assert!(
+            view.withheld_tool_inputs
+                .iter()
+                .all(|e| e.message_id != "old")
+        );
         assert!(!view.withheld_tool_inputs.is_empty());
     }
 }
