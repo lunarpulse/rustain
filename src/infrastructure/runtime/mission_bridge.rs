@@ -675,13 +675,7 @@ pub fn apply_roster(state: &mut TuiState, entries: Vec<AgentRowView>) {
 
 /// Read the roster from the registry and apply it.
 pub async fn refresh_roster_from(state: &mut TuiState, registry: &NodeTree) {
-    let entries = registry
-        .list()
-        .await
-        .into_iter()
-        .map(|entry| entry.to_view())
-        .collect();
-    apply_roster(state, entries);
+    apply_roster(state, registry.roster_views().await);
 }
 
 /// Refresh the roster the surfaces read and recompute the Agents tab's peer-thread offers
@@ -786,6 +780,76 @@ pub async fn open_agent_window_from(
     refresh_roster_from(state, registry).await;
     refresh_spool_tail_from(state, spool, agent_id.as_str()).await;
     crate::adapters::tui::agent_window::open(state, agent_id);
+}
+
+/// `Ctrl+X j` on `agent_id`, from the registry the roster is read from.
+///
+/// Every await comes first and the last one is a fresh roster read; the target is then checked
+/// and opened without another await, so what opens is what needs the operator now. A target
+/// that no longer does (answered, settled, gone) opens nothing and the jump cursor stays. A
+/// failed attempt opens its window (which settles it); an ask opens the decision that answers
+/// it, and one whose decision is not in the queue has no surface and opens nothing. The cursor
+/// moves on only after an open.
+pub async fn jump_attention_from(
+    state: &mut TuiState,
+    registry: &NodeTree,
+    spool: &SubagentSpool,
+    agent_id: AgentId,
+) {
+    use crate::adapters::tui::mission_control::attention::{self, Group};
+    refresh_roster_from(state, registry).await;
+    let failed = state
+        .agent_panel_state
+        .cached_entries
+        .iter()
+        .any(|entry| entry.agent_id == agent_id && entry.current_status == NodeState::Failed);
+    if failed {
+        refresh_spool_tail_from(state, spool, agent_id.as_str()).await;
+    }
+    refresh_roster_from(state, registry).await;
+    // No await below this line.
+    let target = state
+        .agent_panel_state
+        .cached_entries
+        .iter()
+        .find(|entry| entry.agent_id == agent_id)
+        .map(|entry| {
+            (
+                attention::group_of(entry, state.attention.settled()) == Group::NeedsYou,
+                entry.current_status == NodeState::Failed,
+            )
+        });
+    match target {
+        Some((true, true)) => crate::adapters::tui::agent_window::open(state, agent_id.clone()),
+        Some((true, false)) => {
+            if !crate::adapters::tui::decision_queue::open_list_at_agent(state, &agent_id) {
+                notifications::info(
+                    state,
+                    NoticeSource::Chord,
+                    "That agent's ask is not waiting in the queue",
+                );
+                return;
+            }
+        }
+        _ => {
+            notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
+            return;
+        }
+    }
+    attention::note_jump(state, &agent_id);
+}
+
+pub async fn jump_attention(state: &mut TuiState, app_state: &AppState, agent_id: AgentId) {
+    match get_subagent_provider(&app_state.agent_core) {
+        Some(provider) => {
+            jump_attention_from(state, provider.registry(), provider.spool(), agent_id).await;
+        }
+        None => {
+            apply_roster(state, Vec::new());
+            notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
+        }
+    }
+    super::agents_thread::refresh_offers(state, app_state).await;
 }
 
 pub async fn open_agent_window(state: &mut TuiState, app_state: &AppState, agent_id: AgentId) {

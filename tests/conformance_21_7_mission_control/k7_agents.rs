@@ -124,6 +124,9 @@ async fn effect(rig: &mut Rig, world: &World, action: InputAction, read_only: bo
         InputAction::OpenAgentWindow(id) => {
             mission_bridge::open_agent_window_from(state, &world.tree, &world.spool, id).await;
         }
+        InputAction::JumpAttention(id) => {
+            mission_bridge::jump_attention_from(state, &world.tree, &world.spool, id).await;
+        }
         InputAction::AgentPauseResume(id) => {
             mission_bridge::pause_resume(state, &world.tree, read_only, &id).await;
         }
@@ -882,7 +885,7 @@ async fn hub_copy_takes_the_selected_row_or_its_detail() {
         .map(|row| row.detail.clone())
         .expect("a selected row");
     assert!(
-        want_detail.starts_with("Agent: reviewer-agent"),
+        want_detail.starts_with("Group: WORKING\nAgent: reviewer-agent"),
         "{want_detail}"
     );
     rig.key(Key::Char('c'));
@@ -935,4 +938,214 @@ async fn hub_copy_refuses_above_the_bound_and_without_a_selection_copies_nothing
     assert!(!rail_line(&rig).contains("[c] Copy"), "{}", rail_line(&rig));
     rig.key(Key::Char('c'));
     assert_eq!(sink.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn story26_5_the_roster_groups_by_who_needs_you_and_says_local() {
+    let mut world = world().await;
+    world
+        .spawn("finished-one", NodeState::Completed, false)
+        .await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    world.spawn("asker-one", NodeState::Waiting, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    let rows = body_lines(&rig);
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {rows:?}"))
+    };
+    assert!(
+        at("asker-one") < at("worker-one") && at("worker-one") < at("finished-one"),
+        "NEEDS YOU, then WORKING, then FINISHED: {rows:?}"
+    );
+    for name in ["asker-one", "worker-one", "finished-one"] {
+        assert!(rows[at(name)].contains(" local "), "{name}: {rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn story26_5_jump_opens_each_agent_that_needs_you_and_inspecting_a_failure_settles_only_it() {
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let asker = world.spawn("asker-one", NodeState::Waiting, false).await;
+    let failed = world.spawn("failed-one", NodeState::Failed, false).await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    let mut rig = rig(80, 24).await;
+    raise_ticket_for(&mut rig, &asker, "r-asker", 9);
+    open_tab(&mut rig, &world).await;
+    assert_eq!(attention::count(&rig.f.h.state), 2);
+    rig.key(Key::Esc);
+    assert!(top_surface(&rig).is_none(), "the tab is closed");
+    let mut opened = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+        let action = rig.key(Key::Char('j'));
+        let id = match &action {
+            InputAction::JumpAttention(id) => id.clone(),
+            other => panic!("a jump targets an agent, not {other:?}"),
+        };
+        effect(&mut rig, &world, action, false).await;
+        rig.paint();
+        let want = if id == failed {
+            Surface::AgentWindow
+        } else {
+            Surface::DecisionQueue
+        };
+        assert_eq!(top_surface(&rig), Some(want), "an ask opens its decision");
+        opened.push(id);
+        assert_eq!(rig.key(Key::Esc), InputAction::Consumed);
+    }
+    opened.sort_by_key(|id| id.as_str().to_owned());
+    let mut expected = vec![asker.clone(), failed.clone()];
+    expected.sort_by_key(|id| id.as_str().to_owned());
+    assert_eq!(opened, expected, "each target is visited in turn");
+    // The failure was inspected: it no longer needs you but stays in the roster; the ask does.
+    assert_eq!(attention::count(&rig.f.h.state), 1);
+    assert_eq!(
+        attention::next_target(&rig.f.h.state),
+        Some(asker.clone()),
+        "only the ask is left to visit"
+    );
+    open_tab(&mut rig, &world).await;
+    assert!(painted_row(&rig, "failed-one").is_some_and(|row| row.contains("failed")));
+}
+
+#[tokio::test]
+async fn story26_5_jump_with_nothing_waiting_says_so_and_opens_nothing() {
+    let mut world = world().await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    world
+        .spawn("finished-one", NodeState::Completed, false)
+        .await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    assert_eq!(rig.key(Key::Char('j')), InputAction::Consumed);
+    assert!(top_surface(&rig).is_none());
+    assert!(
+        rig.f
+            .h
+            .state
+            .notifications
+            .records()
+            .any(|record| record.message.contains("Nothing needs you")),
+        "the Info toast"
+    );
+}
+
+#[tokio::test]
+async fn story26_5_a_jump_whose_target_stopped_needing_you_opens_nothing_and_does_not_advance() {
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let asker = world.spawn("asker-one", NodeState::Waiting, false).await;
+    let mut rig = rig(80, 24).await;
+    raise_ticket_for(&mut rig, &asker, "r-asker", 5);
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    let action = rig.key(Key::Char('j'));
+    assert_eq!(action, InputAction::JumpAttention(asker.clone()));
+    // The agent is answered (here: gone) between the key and the host acting on it.
+    world.tree.deregister(&asker).await;
+    effect(&mut rig, &world, action, false).await;
+    assert!(top_surface(&rig).is_none(), "nothing opened");
+    assert!(
+        rig.f
+            .h
+            .state
+            .notifications
+            .records()
+            .any(|record| record.message.contains("no longer needs you")),
+        "the Info toast"
+    );
+    assert_eq!(attention::count(&rig.f.h.state), 0);
+}
+
+fn raise_ticket_for(
+    rig: &mut Rig,
+    node: &AgentId,
+    key: &str,
+    seed: u8,
+) -> rustain::domain::models::ArtifactId {
+    use rustain::adapters::tui::decision_queue::{Responder, TicketPayload, raise_ticket};
+    use rustain::domain::models::{ArtifactId, ContentHash};
+    let artifact = ArtifactId::from(ContentHash::from_bytes([seed; 32]));
+    let payload = TicketPayload::new(
+        node.clone(),
+        artifact.clone(),
+        node.clone(),
+        1,
+        0,
+        serde_json::json!({"key": key, "request": {"params": {
+            "requestedSchema": {"type": "object", "properties": {}}
+        }}}),
+    )
+    .expect("ticket payload");
+    raise_ticket(&mut rig.f.h.state, payload, Responder::Local);
+    artifact
+}
+
+#[tokio::test]
+async fn story26_5_an_ask_opens_its_own_decision_among_unrelated_ones_and_a_withdrawn_one_opens_nothing()
+ {
+    use rustain::adapters::tui::decision_queue::{DecisionKind, resolve_ticket};
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let asker = world.spawn("asker-one", NodeState::Waiting, false).await;
+    let other = AgentId::new();
+    let mut rig = rig(80, 24).await;
+    raise_ticket_for(&mut rig, &other, "r-other", 1);
+    let artifact = raise_ticket_for(&mut rig, &asker, "r-asker", 2);
+    raise_ticket_for(&mut rig, &AgentId::new(), "r-last", 3);
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+
+    // Positive: the jump opens the Needs-you list on this agent's ticket, not an agent window.
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    let action = rig.key(Key::Char('j'));
+    assert_eq!(action, InputAction::JumpAttention(asker.clone()));
+    effect(&mut rig, &world, action, false).await;
+    rig.paint();
+    assert_eq!(top_surface(&rig), Some(Surface::DecisionQueue));
+    assert!(
+        rig.f.h.state.decisions.holds(DecisionKind::Ticket),
+        "the ticket is still queued: opening it decided nothing"
+    );
+    rig.key(Key::Esc);
+
+    // Withdrawal during dispatch: the key resolved this target, then its ask went away.
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    let action = rig.key(Key::Char('j'));
+    resolve_ticket(&mut rig.f.h.state, &asker, &artifact, true);
+    let before = rig.f.h.state.decisions.len();
+    effect(&mut rig, &world, action, false).await;
+    assert!(top_surface(&rig).is_none(), "nothing opened");
+    assert_eq!(rig.f.h.state.decisions.len(), before);
+    assert_eq!(
+        attention::next_target(&rig.f.h.state),
+        None,
+        "no surface, no target"
+    );
+}
+
+#[tokio::test]
+async fn story26_5_a_failure_inspected_during_dispatch_opens_nothing_and_does_not_advance() {
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let failed = world.spawn("failed-one", NodeState::Failed, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    let action = rig.key(Key::Char('j'));
+    assert_eq!(action, InputAction::JumpAttention(failed.clone()));
+    rig.f.h.state.attention.settle(&failed);
+    effect(&mut rig, &world, action, false).await;
+    assert!(top_surface(&rig).is_none(), "nothing opened");
+    // The cursor did not move: the failure is the first target again once unsettled state is
+    // re-read (a fresh state has no settled attempts).
+    assert_eq!(attention::count(&rig.f.h.state), 0);
 }

@@ -91,12 +91,18 @@ pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
         indent_for_depth(entry.depth),
         entry.subagent_type
     );
+    text.push(' ');
+    text.push_str(where_word(entry.ownership));
     if entry.isolated {
         text.push(' ');
         text.push_str(isolation_glyph());
     }
     text.push(' ');
     text.push_str(status_word(entry));
+    if let Some(spend) = spend_text(entry) {
+        text.push_str(" \u{B7} ");
+        text.push_str(&spend);
+    }
     let tail = last_line(tail);
     if !tail.is_empty() {
         text.push_str("  ");
@@ -109,20 +115,71 @@ pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
 /// status (a parked agent's typed reason must survive 60 columns).
 #[must_use]
 pub fn compact_text(entry: &AgentRowView) -> String {
+    // Status, whose agent it is and what it spent first; the label, which is untrusted and may
+    // be long, comes last and is what a narrow list cuts.
+    let spend = spend_text(entry).map_or_else(String::new, |spend| format!(" \u{B7} {spend}"));
     format!(
-        "{} · {} {} {}",
+        "{} \u{B7} {}{spend} \u{B7} {} {} {}",
         status_word(entry),
+        where_word(entry.ownership),
         node_state_glyph(entry.current_status),
         ownership_glyph(entry.ownership),
         entry.subagent_type
     )
 }
 
+/// Whose agent a row is: an owned child is `local`; an agent of a peer is `remote`.
+#[must_use]
+pub const fn where_word(kind: OwnershipKind) -> &'static str {
+    match kind {
+        OwnershipKind::Self_(_) | OwnershipKind::Owned => "local",
+        OwnershipKind::Peer => "remote",
+    }
+}
+
+/// The measured cost of an agent from its own reported usage, when its model is priced.
+fn priced_cost(entry: &AgentRowView) -> Option<f64> {
+    static PRICING: std::sync::LazyLock<
+        HashMap<String, crate::domain::models::pricing::PricingConfig>,
+    > = std::sync::LazyLock::new(crate::domain::models::AppConfig::default_pricing_catalog);
+    if entry.effective_model.is_empty() {
+        return None;
+    }
+    // A ledger row's arithmetic: cache and reasoning tokens at their own rates.
+    crate::domain::services::cost_calculator::cost_for_model_usage(
+        &entry.effective_model,
+        &crate::domain::models::TokenUsage {
+            tokens_in: entry.tokens_in,
+            tokens_out: entry.tokens_out,
+            parent_ctx: 0,
+            cache_creation_tokens: entry.cache_creation_tokens,
+            cache_read_tokens: entry.cache_read_tokens,
+            reasoning_tokens: entry.reasoning_tokens,
+        },
+        &PRICING,
+    )
+}
+
+/// What this agent has spent, for its row: dollars when its model is priced, else its token
+/// count; nothing while it has reported no usage. Never a guess and never a session total.
+#[must_use]
+pub fn spend_text(entry: &AgentRowView) -> Option<String> {
+    if let Some(cost) = priced_cost(entry)
+        && (cost > 0.0 || entry.tokens_in > 0 || entry.tokens_out > 0)
+    {
+        return Some(crate::adapters::tui::widgets::usage_panel::format_cost(
+            cost,
+        ));
+    }
+    let tokens = u64::from(entry.tokens_in) + u64::from(entry.tokens_out);
+    (tokens > 0).then(|| format!("{tokens} tok"))
+}
+
 fn ownership_word(kind: OwnershipKind) -> &'static str {
     match kind {
         OwnershipKind::Self_(_) => "this session",
         OwnershipKind::Owned => "owned subagent",
-        OwnershipKind::Peer => "peer",
+        OwnershipKind::Peer => "peer, not owned",
     }
 }
 
@@ -204,28 +261,7 @@ pub fn facts(entry: &AgentRowView, entries: &[AgentRowView]) -> String {
 }
 
 fn cost_text(entry: &AgentRowView) -> String {
-    static PRICING: std::sync::LazyLock<
-        HashMap<String, crate::domain::models::pricing::PricingConfig>,
-    > = std::sync::LazyLock::new(crate::domain::models::AppConfig::default_pricing_catalog);
-    let pricing = &*PRICING;
-    let cost = if entry.effective_model.is_empty() {
-        None
-    } else {
-        // A ledger row's arithmetic: cache and reasoning tokens at their own rates.
-        crate::domain::services::cost_calculator::cost_for_model_usage(
-            &entry.effective_model,
-            &crate::domain::models::TokenUsage {
-                tokens_in: entry.tokens_in,
-                tokens_out: entry.tokens_out,
-                parent_ctx: 0,
-                cache_creation_tokens: entry.cache_creation_tokens,
-                cache_read_tokens: entry.cache_read_tokens,
-                reasoning_tokens: entry.reasoning_tokens,
-            },
-            pricing,
-        )
-    };
-    crate::adapters::tui::widgets::usage_panel::cost_or_na(cost)
+    crate::adapters::tui::widgets::usage_panel::cost_or_na(priced_cost(entry))
 }
 
 fn collect_children<'a>(
@@ -307,18 +343,22 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 
     #[test]
     fn story21_7_a_row_names_state_ownership_type_and_status() {
         let row = row_text(&make_entry("code-reviewer", 1, NodeState::Created), "");
-        assert_eq!(row, "\u{25CB} \u{2666} code-reviewer queued");
+        assert_eq!(row, "\u{25CB} \u{2666} code-reviewer local queued");
         let peer = AgentRowView {
             ownership: OwnershipKind::Peer,
             ..make_entry("remote", 1, NodeState::Running)
         };
-        assert_eq!(row_text(&peer, ""), "\u{25B6} \u{25C7} remote running");
+        assert_eq!(
+            row_text(&peer, ""),
+            "\u{25B6} \u{25C7} remote remote running"
+        );
     }
 
     #[test]
@@ -391,7 +431,10 @@ mod tests {
     fn story21_7_the_tail_is_the_last_non_empty_line_and_comes_after_the_status() {
         let entry = make_entry("coder", 1, NodeState::Running);
         let row = row_text(&entry, "first\n  building the project  \n\n");
-        assert_eq!(row, "\u{25B6} \u{2666} coder running  building the project");
+        assert_eq!(
+            row,
+            "\u{25B6} \u{2666} coder local running  building the project"
+        );
         let long = "x".repeat(300);
         let row = row_text(&entry, &long);
         assert!(row.ends_with("..."), "{row}");
@@ -399,6 +442,36 @@ mod tests {
             geom::cells(&row) < 200,
             "the tail is bounded: {}",
             geom::cells(&row)
+        );
+    }
+
+    #[test]
+    fn story26_5_a_row_says_whose_agent_it_is_and_what_it_spent() {
+        let mut entry = make_entry("coder", 1, NodeState::Running);
+        assert_eq!(
+            spend_text(&entry),
+            None,
+            "no usage reported, no spend claimed"
+        );
+        entry.tokens_in = 700;
+        entry.tokens_out = 50;
+        assert_eq!(spend_text(&entry).as_deref(), Some("750 tok"));
+        assert_eq!(
+            row_text(&entry, "building"),
+            "\u{25B6} \u{2666} coder local running \u{B7} 750 tok  building"
+        );
+        let peer = AgentRowView {
+            ownership: OwnershipKind::Peer,
+            ..make_entry("srv", 1, NodeState::Running)
+        };
+        assert_eq!(where_word(peer.ownership), "remote");
+        assert!(
+            facts(&peer, std::slice::from_ref(&peer))
+                .contains("Ownership: \u{25C7} peer, not owned")
+        );
+        assert_eq!(
+            compact_text(&entry),
+            "running \u{B7} local \u{B7} 750 tok \u{B7} \u{25B6} \u{2666} coder"
         );
     }
 

@@ -209,6 +209,7 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         };
         let (live, gone) = (AgentId::new(), AgentId::new());
         let mut state = TuiState::new(80, 24);

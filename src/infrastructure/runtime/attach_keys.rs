@@ -2353,6 +2353,20 @@ pub(crate) mod tests {
         assert_eq!(rig.state.input_buffer, "keep me");
         exercised.insert("A".to_owned());
 
+        // `J`: the jump needs a window the attached host cannot open, so it answers with the
+        // Mission Control remedy and sends nothing.
+        let mut rig = Rig::new(false);
+        rig.type_text("keep me").await;
+        rig.ctrl('x').await;
+        assert_eq!(rig.ch('j').await, KeyFlow::Continue);
+        assert!(rig.frames().is_empty());
+        assert_eq!(rig.state.input_buffer, "keep me");
+        assert!(
+            rig.notice(NoticeSource::Chord)
+                .is_some_and(|text| text.contains("Messages only"))
+        );
+        exercised.insert("J".to_owned());
+
         // The painted menu inventory equals the exercised routes, so hiding an
         // attached chord (or painting one without a caller) fails here.
         let painted: BTreeSet<String> = leader_menu(&AvailCtx::attached(80, false))
@@ -5320,7 +5334,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn story21_3_attached_unknown_follow_up_posts_no_binding_toast() {
         let unknown = [
-            (Key::Char('j'), "j"),
+            (Key::Char('k'), "k"),
             (Key::Char('5'), "5"),
             (Key::Char('g'), "g"),
             (Key::Tab, "Tab"),
@@ -5437,6 +5451,7 @@ pub(crate) mod tests {
                 | LeaderCmd::Model
                 | LeaderCmd::SignIn
                 | LeaderCmd::Agents
+                | LeaderCmd::NextAttention
                 | LeaderCmd::Room
                 | LeaderCmd::Artifacts
                 | LeaderCmd::Tasks

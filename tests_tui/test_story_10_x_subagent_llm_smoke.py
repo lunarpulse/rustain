@@ -542,3 +542,43 @@ def _plan_card_leg(tmp_path, monkeypatch):
     assert last_users[7] == f"Now executing task 2: {TASK_TWO}.", last_users
     assert TASK_TWO_MARKER in last_users[8], last_users
     assert all("propose_plan" in row["tool_names"] for index, row in enumerate(turn_rows) if index != 5), turn_rows
+
+
+def test_story_26_5_local_roster_says_local_and_the_jump_is_quiet_while_nobody_asks(tmp_path, monkeypatch):
+    """Story 26.5 local slice, native 80x24: with no agent, `Ctrl+X j` says nothing needs the operator and
+    opens nothing; with a real child running behind the held provider request the Agents row says
+    `local` and `running`, the strip counts it without an ask, and the jump still opens nothing because a
+    working child is not a request for attention."""
+    with _session(tmp_path, monkeypatch, _task_scene) as (tui, stub, proxy):
+        tui.send(CTRL_X)
+        tui.wait_until(_leader_menu_open, "the Ctrl+X leader menu", timeout=15)
+        tui.send("j")
+        screen = tui.wait_until(lambda s: "Nothing needs you" in s, "the jump's Info toast with no agent", timeout=15)
+        assert HUB_TITLE not in screen and "Agent \u00b7" not in screen, screen
+
+        tui.send("\x1b[200~" + TASK_PROMPT + "\x1b[201~")
+        tui.send(ENTER)
+        tui.wait_until(lambda s: proxy.arrived.is_set(), "the child's provider request held at the forwarder",
+                       timeout=25)
+        tui.wait_until(lambda s: re.search(r"(?:Agents|A) 1/1", harness.strip_row(s)),
+                       "the mission strip counts one running agent", timeout=15)
+        assert "Ask" not in harness.strip_row(tui.get_screen_text())
+
+        _open_agents_hub(tui)
+        screen = tui.wait_until(
+            lambda s: any(all(part in row for part in ("\u25b6", "\u2666", "in-process", " local ", "running"))
+                          for row in _agent_rows(s)),
+            "the running child row says local and running", timeout=15)
+        assert len(_agent_rows(screen)) == 1, screen
+        tui.send(ESC)
+        tui.wait_until(lambda s: HUB_TITLE not in s, "the Agents hub closed", timeout=15)
+
+        tui.send(CTRL_X)
+        tui.wait_until(_leader_menu_open, "the Ctrl+X leader menu", timeout=15)
+        tui.send("j")
+        screen = tui.wait_until(lambda s: not _leader_menu_open(s), "the leader menu closed by the jump", timeout=15)
+        assert HUB_TITLE not in screen and "Agent \u00b7" not in screen, screen
+
+        proxy.release.set()
+        tui.wait_until(lambda s: PARENT_REPLY in s and "Ready" in harness.status_row(s),
+                       "the parent's exact reply and Ready", timeout=25)

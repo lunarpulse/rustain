@@ -241,6 +241,10 @@ pub enum InputAction {
     TaskReorderCancel,
     /// `Enter` on an Agents row: open the agent's window (the host refreshes its transcript).
     OpenAgentWindow(crate::domain::models::AgentId),
+    /// `Ctrl+X j`: go to the agent that needs the operator. The host re-reads the roster,
+    /// re-checks that it still needs them, routes to its pending decision or its window and
+    /// only then moves the jump cursor on (Story 26.5).
+    JumpAttention(crate::domain::models::AgentId),
     /// `t` on an Agents row with a verified peer exchange: resolve and open its sent thread
     /// (story `agents-thread`; the host owns the lookup and its generation).
     OpenAgentThread(crate::domain::models::AgentId),
@@ -871,6 +875,21 @@ pub(crate) fn handle_leader_key(
             InputAction::Consumed
         }
         LeaderCmd::Decisions => InputAction::FocusDecisions,
+        LeaderCmd::NextAttention => {
+            use crate::adapters::tui::mission_control::attention;
+            match attention::next_target(state) {
+                Some(id) => InputAction::JumpAttention(id),
+                None => {
+                    let words = if attention::count(state) > 0 {
+                        "An agent needs you, but there is nothing to open for it yet"
+                    } else {
+                        "Nothing needs you right now"
+                    };
+                    notifications::info(state, NoticeSource::Chord, words);
+                    InputAction::Consumed
+                }
+            }
+        }
         LeaderCmd::Effort => InputAction::CycleEffort,
         // Portable multi-line send: only from the originating Input (AC12 of 21-2).
         LeaderCmd::Send if origin == Context::Input => {

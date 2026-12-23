@@ -34,6 +34,8 @@ pub enum LeaderCmd {
     Notifications,
     ClearToasts,
     Decisions,
+    /// `Ctrl+X j`: open the next agent that needs the operator (Story 26.5).
+    NextAttention,
     /// `Ctrl+X f`: cycle the conversation's effort through the model's supported levels.
     Effort,
     Send,
@@ -345,6 +347,7 @@ const LEADER: &[Binding] = &[
     l(&[Key::Char('n')], LeaderCmd::Notifications, "Notifications").slash("/notifications").help(C, "Ctrl+X, N", "Notification Log (also /notifications); Log !N counts unseen warnings and errors").witness("Notifications"),
     l(&[Key::Char('x')], LeaderCmd::ClearToasts, "Clear toasts").help(C, "Ctrl+X, X", "Clear toasts (hides every visible toast; the log keeps them)"),
     l(&[Key::Char('q')], LeaderCmd::Decisions, "Decisions").help(C, "Ctrl+X, Q", "Decisions: open the Needs-you queue (status cue: Needs you)").witness("No decisions waiting"),
+    l(&[Key::Char('j')], LeaderCmd::NextAttention, "Jump").avail(attached_mission).help(C, "Ctrl+X, J", "Jump to the next agent that needs you (opens its window)").witness("Nothing needs you"),
     l(&[Key::Char('f')], LeaderCmd::Effort, "Effort").slash("/effort").avail(attached_effort).help(C, "Ctrl+X, F", "Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel)"),
     l(&[Key::Enter], LeaderCmd::Send, "Send").help(C, "Ctrl+X, Enter", "Send the composer from any terminal (multi-line safe send)"),
     l(&[Key::Esc], LeaderCmd::Cancel, "Cancel").does("Close the menu without doing anything"),

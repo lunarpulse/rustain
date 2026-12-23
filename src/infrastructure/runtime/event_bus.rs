@@ -94,6 +94,11 @@ pub enum RawEventKind {
         adapter: String,
         state: crate::domain::models::ChannelLinkState,
     },
+    /// Story 26.5 AC6 — the daemon's own agent roster, built from the daemon's registry and
+    /// never from the attaching client's working directory. TrustedLocal attachments only:
+    /// the writer receives the rows, a read-only mirror the counts. Not produced by
+    /// [`RawEvent::from_app_event`]; the attach server publishes it.
+    AgentRoster(crate::domain::models::subagent_view::AgentRosterView),
     /// Story 9.3a — Capability lifecycle event from the CapabilityRegistry.
     Capability(crate::domain::events::CapabilityEvent),
     /// Story 14.4 — attributed child→parent subagent event.

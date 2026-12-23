@@ -316,6 +316,7 @@ pub fn render(
                         crate::adapters::tui::widgets::status_bar::NoticeBadges {
                             unseen: state.notifications.unseen(),
                             decisions: state.decisions.len(),
+                            asks: crate::adapters::tui::mission_control::attention::count(state),
                             tail: leader_tail,
                             effort: state.effort_view.chip(),
                             ..Default::default()
