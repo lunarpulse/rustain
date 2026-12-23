@@ -379,6 +379,24 @@ pub async fn run() -> Result<()> {
         return Err(SubcommandExit(2).into());
     }
 
+    // Story 27.1 — `sessions list` reads the account's live-session directory only: it
+    // dispatches before logging, configuration, profile selection and any provider, and
+    // creates nothing.
+    if let Some(Command::Sessions { action }) = &cli.command {
+        let crate::adapters::cli::sessions::SessionsAction::List { json } = action;
+        let code = crate::adapters::cli::sessions::run_list(
+            *json,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .await;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        };
+    }
+
     // Story 23.8 AC4 — `export` dispatches before logging, config, paths,
     // provider or UI setup, and never records.
     if let Some(Command::Export {

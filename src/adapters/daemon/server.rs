@@ -2206,6 +2206,16 @@ impl AttachServer {
         self.peer_delivery.read().await.clone()
     }
 
+    /// Whether a daemon turn currently owns the turn mutex (an operator, channel,
+    /// cron, peer or A2A turn, including one parked on an approval). The mutex is
+    /// the single turn owner, so this is the actual state, not an activity guess.
+    ///
+    /// The probe briefly takes the mutex when it is free, so two concurrent probes
+    /// would read each other as busy: callers serialize their probes.
+    pub(crate) fn turn_owner_busy(&self) -> bool {
+        self.turn_serial.try_lock().is_err()
+    }
+
     /// Current count of connected channels for honest `status` reporting (AC4).
     pub fn channel_count(&self) -> usize {
         // best-effort, non-blocking read

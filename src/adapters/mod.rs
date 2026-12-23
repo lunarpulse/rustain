@@ -34,6 +34,7 @@ pub mod install_id;
 pub mod iroh;
 pub mod isolation;
 pub mod ledger;
+pub mod local_sessions;
 pub mod long_term_memory;
 #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
 pub mod lsp_diagnostics;

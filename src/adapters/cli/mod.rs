@@ -18,6 +18,7 @@ pub mod peer;
 pub mod profile;
 pub mod relay;
 pub mod session;
+pub mod sessions;
 pub mod team;
 #[cfg(feature = "openai")]
 pub mod update_catalog;
