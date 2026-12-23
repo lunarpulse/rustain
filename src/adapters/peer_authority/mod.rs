@@ -1,55 +1,67 @@
-//! The one current-authority accessor (Story 26.2, R8).
+//! The one current-authority accessor (Story 26.2, R8; owner decision 46=A).
 //!
-//! Every production consumer that needs to know **what a peer may do right now** — the
+//! Every production consumer that needs to know **what a peer may do right now**: the
 //! receiver's per-frame admission, the sender's dial and batch checks, relay scope and
 //! lazy binding, readiness, probe and ping, notices, the proof and revoke readers, startup,
-//! legacy migration and import — learns it here and nowhere else. Raw reads of the roster
-//! pin, the saved routes (the relay map's source) and the reach store live only in this
-//! module and in the storage modules it fronts (`p2p_config`, `p2p_reach`, `pair_journal`,
-//! `pin_provenance`, `migration_plan`). Those are **private modules of this one**: the
-//! compiler refuses any import, alias or path to them from the rest of the crate and from
-//! other crates (`tests/trybuild/peer_authority/`), and only the typed decisions,
+//! migration and import: learns it here and nowhere else. Raw reads of the roster pin, the
+//! saved routes (the relay map's source) and the reach store live only in this module and
+//! in the storage modules it fronts (`p2p_config`, `p2p_reach`, `pair_journal`, `migration`,
+//! `legacy_provenance`, `migration_plan`, `union`). Those are **private modules of this
+//! one**: the compiler refuses any import, alias or path to them from the rest of the crate
+//! and from other crates (`tests/trybuild/peer_authority/`), and only the typed decisions,
 //! transactions and plan types re-exported below leave. What the compiler cannot see (a
 //! hand-built file path, an `include!` or `#[path]` of the storage) the structural gate
-//! `conformance_26_2_peer_authority_gate` fails the build for, as it does for a writer that
-//! does not enter through the transaction functions below.
+//! `conformance_26_2_peer_authority_gate` fails the build for.
 //!
-//! # What an answer is
+//! # Two owners, one answer
 //!
-//! [`Standing`] is a typed, lock-held, barrier-confirmed join of the pairing ledger, the
-//! roster pin and the saved route:
+//! The **operator roster** (`p2p.json`) belongs to the operator: `peer add` writes it,
+//! `peer revoke` removes from it, and no pairing ceremony, promotion, cancellation or
+//! recovery ever does. **Pairing authority** belongs to the pairing journal: a committed,
+//! evidence-proven tuple joined to its own exact saved route. [`Standing`] is the typed,
+//! lock-held, barrier-confirmed **union** of the two:
 //!
-//! * [`Standing::Pairing`]: the exact current pairing tuple, whose marker, pin and route
-//!   revision joined in one snapshot;
-//! * [`Standing::Independent`]: a pin (and perhaps a route) the operator owns: an explicit
-//!   `peer add` or `peer reaffirm`, a pin stamped when provenance was first initialized,
-//!   or, while no pairing journal exists, one nothing could have claimed (a hand-edited
-//!   roster, an older writer). Usable within its own scope. Who owns a pin is the durable
-//!   provenance record (`pin_provenance`); beside a journal a pin without an owner is
-//!   `Unknown` until a current joined committed tuple or `peer reaffirm` establishes it;
+//! * [`Standing::Pairing`]: the exact current pairing tuple, joined to its exact route
+//!   revision, key and relay, with no conflict, hold or owed revoke naming it;
+//! * [`Standing::Independent`]: an operator pin, usable within its own scope. It never
+//!   carries the pairing-specific relay exception, even beside a same-key pairing;
 //! * [`Standing::Absent`]: confirmed absence, with the reason;
-//! * [`Standing::Unknown`]: a component that cannot be read, or whose durability cannot
-//!   be confirmed, or a ceremony that wrote its pin and has not durably committed. It
-//!   denies use and credit. It is **never** turned into absence, into an independent pin
-//!   or into a prior snapshot.
+//! * [`Standing::Unknown`]: a component that cannot be read or whose durability cannot be
+//!   confirmed, a cross-source conflict (one alias naming two keys, or one key under two
+//!   aliases, across the two owners), a pairing the migration holds for the operator, an
+//!   incomplete migration, or a revoke whose removal is still owed. It denies use and
+//!   credit. It is **never** turned into absence, into an operator pin or into a prior
+//!   snapshot, and it affects exactly the identities it names.
+//!
+//! The same alias and key in both owners is two independent authorities: ending the
+//! pairing leaves the operator pin and its ordinary policy, and a pin alone never gains the
+//! pairing exception. `peer revoke` removes both.
 //!
 //! # The decision fence (R8a)
 //!
 //! Every authority decision is a **fresh** join taken under the stable `p2p.json.lock`:
-//! the ledger, the roster and the saved routes are read together while the lock is held,
-//! the ledger's absence is established by that same read (never by a check before the
-//! lock), and the durability barrier is confirmed when a ledger exists, all before the
-//! lock is released. Every cooperating writer takes the same lock and finishes its
-//! durable mutation before it returns, so a decision made after a successful revoke or
-//! replacement command returned sees that mutation, or fails closed on state it cannot
-//! establish. A frame authorized before the command returned may still be delivered
-//! after it; the receiver's next decision observes the command.
+//! the ledger, the roster, the saved routes and the migration record are read together
+//! while the lock is held, the ledger's absence is established by that same read (never by
+//! a check before the lock), and the durability barrier is confirmed when a ledger or a
+//! migration record exists, all before the lock is released. Every cooperating writer takes
+//! the same lock and finishes its durable mutation before it returns, so a decision made
+//! after a successful revoke or replacement command returned sees that mutation, or fails
+//! closed on state it cannot establish. A frame authorized before the command returned may
+//! still be delivered after it; the receiver's next decision observes the command.
 //!
 //! Nothing is cached: no file fingerprint, no timer and no watcher supplies correctness.
-//! The cost is one cross-process lock acquisition, one read of the three files and (once
-//! a pairing exists) one directory sync per decision, with no fixed latency bound. A
-//! caller on an async worker takes the decision on a blocking worker (see
-//! `off_the_worker`, and the ingress' own `spawn_blocking`), never on the executor.
+//! The cost is one cross-process lock acquisition, one read of the files and (once a
+//! pairing exists) one directory sync per decision, with no fixed latency bound. A caller
+//! on an async worker takes the decision on a blocking worker (see `off_the_worker`, and
+//! the ingress' own `spawn_blocking`), never on the executor.
+//!
+//! # Older builds
+//!
+//! Once a workspace has paired under this format, older binaries are unsupported there:
+//! an older `peer revoke` does not know the journal's fence. This build recognises its own
+//! versioned format, refuses a newer or incomplete one, and refuses an incompatible running
+//! owner at the IPC handshake. It cannot stop an older executable that ignores the marker
+//! and edits the roster. See `docs/p2p.md`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,7 +73,15 @@ use std::time::Duration;
 //
 // Under `cfg(test)` they are crate-visible so this crate's unit tests can reach them through
 // `raw`; in every other build they are private.
-// Read-only planning of the move to journal-owned pairing authority.
+#[cfg(not(test))]
+mod legacy_provenance;
+#[cfg(test)]
+pub(crate) mod legacy_provenance;
+#[cfg(not(test))]
+mod migration;
+#[cfg(test)]
+pub(crate) mod migration;
+// Planning of the move to journal-owned pairing authority (applied by `migration`).
 mod migration_plan;
 #[cfg(not(test))]
 mod p2p_config;
@@ -75,28 +95,22 @@ pub(crate) mod p2p_reach;
 mod pair_journal;
 #[cfg(test)]
 pub(crate) mod pair_journal;
-#[cfg(not(test))]
-mod pin_provenance;
-#[cfg(test)]
-pub(crate) mod pin_provenance;
+// The union of the two authority owners.
+mod union;
 
+use self::migration::MigrationState;
 use self::p2p_config::{DecisionLock, P2pConfigWriteLock};
-use self::pair_journal::LedgerState;
-use self::pin_provenance::ProvenanceState;
+use self::pair_journal::{LedgerState, PairJournal as Journal};
 use crate::domain::models::{P2pConfigState, PeerId, PeerReachState, PinnedKey, RelaySet};
 use crate::domain::ports::PeerAddress;
-use crate::domain::services::pairing::{AuthorityTuple, GrantState};
+use crate::domain::services::pairing::AuthorityTuple;
+use crate::domain::services::peer_admission::RosterSource;
 use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
-pub use self::migration_plan::{
-    LeftAlone, MigrationPlan, MigrationStep, PinOwnership, PlanStatus, PlannedPairing, RosterAfter,
-    RouteStanding,
-};
 pub use self::p2p_reach::{OwnerRouting, PeerDialMap, RouteClear};
 pub use self::pair_journal::{
-    BoottimeClock, JournalError, Known, PairJournal, ReaffirmOutcome, RegistrarStore,
-    RevokeOutcome, Saved,
+    BoottimeClock, JournalError, Known, RegistrarStore, RevokeOutcome, Saved,
 };
 pub(crate) use self::pair_journal::{Snapshot, monotonic_reading};
 
@@ -105,16 +119,13 @@ pub(crate) use self::pair_journal::{Snapshot, monotonic_reading};
 /// build that is not `cfg(test)`, and the structural gate checks that.
 #[cfg(test)]
 pub(crate) mod raw {
-    pub(crate) use super::{p2p_config, p2p_reach, pair_journal, pin_provenance};
+    pub(crate) use super::{legacy_provenance, migration, p2p_config, p2p_reach, pair_journal};
 }
 
-/// What moving this workspace's pairings to journal-owned authority would do, read under the
-/// roster lock after the durability barrier and **without writing anything** (batch 1 of
-/// owner decision 46=A: planning only; nothing applies the plan yet).
-#[must_use]
-pub fn migration_plan(workspace: &Path) -> MigrationPlan {
-    self::migration_plan::plan_migration(workspace)
-}
+/// The handle of the unit tests' storage-level journal: in test builds the typed handle
+/// is the journal itself (see [`Pairings`]), so a test reaches its fault and clock hooks.
+#[cfg(test)]
+pub(crate) type PairJournal = Pairings;
 
 /// Whether the roster asks for the p2p listener. A failed read is an error, never "off".
 pub fn listener_requested(config_path: &Path) -> Result<bool, String> {
@@ -150,12 +161,13 @@ pub enum Component {
     Barrier,
     /// The roster lock could not be taken in time.
     Lock,
-    /// A ceremony wrote this peer's pin and its committed marker is not confirmed.
-    Marker,
-    /// Who owns the pin cannot be established (R8b): the provenance record is unreadable
-    /// or not initialized, the pin carries none and a pairing journal exists, or only a
-    /// pairing that is no longer current ever claimed it.
-    Provenance,
+    /// The migration to journal-owned authority: its record cannot be read, is incomplete
+    /// for this identity, or holds it for the operator.
+    Migration,
+    /// The two owners name one alias with two keys, or one key under two aliases.
+    Conflict,
+    /// A revoke of this identity is recorded and its removal is still owed.
+    Fence,
 }
 
 /// Why an answer is unknown, and what it concerns.
@@ -185,7 +197,7 @@ impl Unconfirmed {
         let component = match error {
             JournalError::DurabilityUnknown(_) => Component::Barrier,
             JournalError::Unreadable(_) => Component::Ledger,
-            JournalError::Provenance(_) => Component::Provenance,
+            JournalError::Conflict(_) => Component::Conflict,
             _ => Component::Lock,
         };
         Self::new(component, error.to_string())
@@ -277,6 +289,8 @@ pub(crate) mod trace {
         LazyLock::new(Default::default);
     static AFTER_DECISION: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Hook>>> =
         LazyLock::new(Default::default);
+    static WHILE_LOCKED: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Hook>>> =
+        LazyLock::new(Default::default);
 
     fn key(workspace: &Path) -> PathBuf {
         crate::infrastructure::paths::workspace_p2p_config_path(workspace)
@@ -309,6 +323,20 @@ pub(crate) mod trace {
         AFTER_DECISION.lock().insert(key(workspace), Arc::new(hook));
     }
 
+    /// Run `hook` (once) at the next decision on `workspace`, **while it still holds** the
+    /// roster lock, after its join was read: the point at which the kernel's own lock table
+    /// can be asked who holds the lock.
+    pub(crate) fn while_locked(workspace: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        WHILE_LOCKED.lock().insert(key(workspace), Arc::new(hook));
+    }
+
+    pub(super) fn run_while_locked(config_path: &Path) {
+        let hook = WHILE_LOCKED.lock().remove(config_path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub(super) fn run_before_lock(config_path: &Path) {
         let hook = BEFORE_LOCK.lock().remove(config_path);
         if let Some(hook) = hook {
@@ -329,7 +357,7 @@ pub(crate) mod trace {
 /// absence is what that read found, not what a check before the lock found; confirm the
 /// durability barrier when a ledger exists; release the lock. Nothing is kept.
 pub(crate) fn gather(workspace: &Path) -> Gathered {
-    let journal = PairJournal::for_workspace(workspace);
+    let journal = Journal::for_workspace(workspace);
     let config_path = workspace_p2p_config_path(workspace);
     #[cfg(test)]
     {
@@ -342,13 +370,16 @@ pub(crate) fn gather(workspace: &Path) -> Gathered {
                 ledger: LedgerState::Absent,
                 config: P2pConfigState::Absent,
                 reach: PeerReachState::Absent,
-                provenance: ProvenanceState::Absent,
+                migration: MigrationState::Absent,
             },
         })),
         Ok(DecisionLock::Held(lock)) => {
             #[cfg(test)]
             trace::bump(&config_path, |counts| counts.locks += 1);
-            match journal.decide_locked(&lock) {
+            let decided = journal.decide_locked(&lock);
+            #[cfg(test)]
+            trace::run_while_locked(&config_path);
+            match decided {
                 Ok(snapshot) => Gathered::Confirmed(Box::new(Confirmed { snapshot })),
                 Err((error, visible)) => Gathered::Unconfirmed {
                     why: Unconfirmed::of_journal(&error),
@@ -370,137 +401,109 @@ pub(crate) fn gather(workspace: &Path) -> Gathered {
     gathered
 }
 
-/// The alias the roster pins `peer` under, when it does.
-fn pinned_alias(config: &P2pConfigState, peer: &PeerId) -> Option<String> {
-    let P2pConfigState::Present(peers) = config else {
-        return None;
-    };
-    peers
-        .iter()
-        .find(|entry| entry.pinned_identity().as_ref() == Some(peer))
-        .map(|entry| entry.id.clone())
-}
-
-/// The words for a pin whose owner is not established: they name the one command that
-/// establishes it.
-fn unowned(alias: &str, why: &str) -> Unconfirmed {
-    Unconfirmed::new(
-        Component::Provenance,
-        format!(
-            "the pin for {alias} has no recorded operator owner ({why}), so it does not admit.              If it is yours, confirm it with `rustain peer reaffirm {alias}`"
-        ),
-    )
-}
-
-/// Whether the operator owns exactly this pin, and whether any pairing has claimed it, from
-/// the provenance the snapshot read.
-fn owners(snapshot: &Snapshot, alias: &str, peer: &PeerId) -> (bool, bool) {
-    snapshot
-        .provenance
-        .owners(alias, peer.as_str())
-        .map_or((false, false), |owners| {
-            (owners.operator, !owners.ceremonies.is_empty())
-        })
-}
-
 /// What `snapshot` says `peer` stands at (the snapshot was confirmed).
 ///
-/// A pin is admitted as the operator's own only when the operator owns that exact alias and
-/// key (R8b), or when nothing could ever have claimed it: no provenance entry and no pairing
-/// journal. With a journal present, a pin without an owner is unknown unless a current,
-/// fully joined, committed tuple establishes it as a pairing's.
+/// The union of the two owners: an operator pin of the roster, and a promoted pairing
+/// joined to its own exact route. Unreadable components, a cross-source conflict naming the
+/// peer, a held or incomplete migration and an owed revoke each answer *unknown*, for
+/// exactly the identities they name; a pin or a pairing nothing names is decided on its own.
 pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
     if let P2pConfigState::Malformed { reason } = &snapshot.config {
         return Standing::Unknown(Unconfirmed::new(Component::Roster, reason.clone()));
     }
-    if let PeerDialVerdict::Refuse(refusal) = peer_dial_verdict(peer, &snapshot.config) {
-        return Standing::Absent(refusal);
+    if let LedgerState::Unreadable(reason) = &snapshot.ledger {
+        return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
     }
-    let Some(alias) = pinned_alias(&snapshot.config, peer) else {
-        return Standing::Absent(PeerDialRefusal::NotAllowlisted {
-            peer_id: peer.clone(),
-        });
-    };
-    if let ProvenanceState::Unreadable(reason) = &snapshot.provenance {
-        return Standing::Unknown(Unconfirmed::new(
-            Component::Provenance,
-            format!("pin provenance is not readable ({reason}); nothing is admitted on it"),
-        ));
+    if let MigrationState::Unreadable(reason) = &snapshot.migration {
+        return Standing::Unknown(Unconfirmed::new(Component::Migration, reason.clone()));
     }
-    let (operator, claimed) = owners(snapshot, &alias, peer);
-    let ledger = match &snapshot.ledger {
-        // No journal: a pin nobody's ceremony can have claimed is the operator's own (a
-        // hand-edited roster, an older `peer add`). One a pairing recorded a claim on, whose
-        // journal is gone, is not independent.
-        LedgerState::Absent if operator || !claimed => return Standing::Independent { alias },
-        LedgerState::Absent => {
-            return Standing::Unknown(unowned(&alias, "its pairing's record is gone"));
+    let operator = snapshot.operator_alias_of(peer);
+    // Every identity this peer is named as, in either owner: a pairing's alias (joined to
+    // its route or not) and the roster's. An undecided state on any of them is on the peer.
+    let mut identities: Vec<String> = operator.iter().cloned().collect();
+    if let LedgerState::Present(ledger) = &snapshot.ledger {
+        identities.extend(
+            ledger
+                .grants()
+                .filter(|grant| grant.remote == peer.as_str())
+                .map(|grant| grant.alias.clone()),
+        );
+    }
+    identities.sort();
+    identities.dedup();
+    if let Some(why) = snapshot.conflict_naming(peer) {
+        return Standing::Unknown(Unconfirmed::new(Component::Conflict, why));
+    }
+    for alias in &identities {
+        if let Some((component, why)) = snapshot.undecided(alias, peer.as_str()) {
+            return Standing::Unknown(Unconfirmed::new(component, format!("{alias}: {why}")));
         }
-        LedgerState::Unreadable(reason) => {
-            return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
-        }
-        LedgerState::Present(ledger) => ledger,
-    };
-    // A ceremony that wrote this pin and has not recorded its committed marker has not
-    // made the pin ordinary authority: the pin is visible, the commit point is not. The
-    // operator's own pin of the same key is not suppressed by it.
-    if !operator
-        && ledger.grants().any(|grant| {
-            grant.alias == alias
-                && grant.remote == peer.as_str()
-                && grant.state == GrantState::Committing
-        })
+    }
+    if operator.is_none()
+        && let Some(held) = snapshot.migration.held_naming(None, Some(peer.as_str()))
     {
         return Standing::Unknown(Unconfirmed::new(
-            Component::Marker,
+            Component::Migration,
             format!(
-                "a pairing with {alias} wrote its pin but has not recorded its committed \
-                 marker; the pin does not admit until it does"
+                "{}: an earlier pairing of it is held for your decision ({})",
+                held.alias, held.reason
             ),
         ));
     }
     match snapshot
         .promoted()
-        .filter(|grant| grant.alias == alias && grant.remote == peer.as_str())
-        .max_by_key(|grant| grant.generation)
-    {
-        Some(grant) => Standing::Pairing {
-            alias,
+        .filter(|grant| grant.remote == peer.as_str())
+        .max_by_key(|grant| grant.generation);
+    match (pairing, operator) {
+        (Some(grant), _) => Standing::Pairing {
+            alias: grant.alias.clone(),
             tuple: Box::new(grant.tuple()),
         },
-        None if operator => Standing::Independent { alias },
-        None if claimed => Standing::Unknown(unowned(
-            &alias,
-            "the pairing that wrote it is revoked, cancelled or no longer joined to its route",
-        )),
-        None => Standing::Unknown(unowned(&alias, "no owner was ever recorded for it")),
+        (None, Some(alias)) => match peer_dial_verdict(peer, &snapshot.config) {
+            PeerDialVerdict::Refuse(refusal) => Standing::Absent(refusal),
+            PeerDialVerdict::Admit => Standing::Independent { alias },
+        },
+        (None, None) => Standing::Absent(match peer_dial_verdict(peer, &snapshot.config) {
+            PeerDialVerdict::Refuse(refusal) => refusal,
+            PeerDialVerdict::Admit => PeerDialRefusal::NotAllowlisted {
+                peer_id: peer.clone(),
+            },
+        }),
     }
 }
 
-/// [`judge`] for a snapshot whose barrier could **not** be taken: a pin the operator owns
-/// (or, with no journal, one nothing could have claimed) is judged as the operator's own
-/// (what the roster says, which every writer of it syncs itself); a pin a pairing claims,
-/// or one with no recorded owner beside a journal, is unknown.
+/// [`judge`] for a snapshot whose barrier could **not** be taken: what the roster says
+/// speaks for a peer no ledger, migration record or pairing names, and for nobody else.
+/// Anything a pairing or a migration claims, and everything when the ledger or the record
+/// is unreadable, is unknown.
 pub(crate) fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> Standing {
     if let LedgerState::Unreadable(reason) = &visible.ledger {
         return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
     }
-    if let ProvenanceState::Unreadable(reason) = &visible.provenance {
-        return Standing::Unknown(Unconfirmed::new(Component::Provenance, reason.clone()));
-    }
-    if let Some(alias) = pinned_alias(&visible.config, peer) {
-        let (operator, claimed) = owners(visible, &alias, peer);
-        if !operator && (claimed || !matches!(visible.ledger, LedgerState::Absent)) {
-            return Standing::Unknown(why.clone());
-        }
+    if let MigrationState::Unreadable(reason) = &visible.migration {
+        return Standing::Unknown(Unconfirmed::new(Component::Migration, reason.clone()));
     }
     if let P2pConfigState::Malformed { reason } = &visible.config {
         return Standing::Unknown(Unconfirmed::new(Component::Roster, reason.clone()));
     }
-    match (
-        peer_dial_verdict(peer, &visible.config),
-        pinned_alias(&visible.config, peer),
-    ) {
+    let alias = visible.operator_alias_of(peer);
+    let claimed_by_ledger = match &visible.ledger {
+        LedgerState::Present(ledger) => ledger.grants().any(|grant| {
+            grant.remote == peer.as_str() || alias.as_deref() == Some(grant.alias.as_str())
+        }),
+        _ => false,
+    };
+    let claimed_by_migration = visible
+        .migration
+        .held_naming(alias.as_deref(), Some(peer.as_str()))
+        .is_some()
+        || alias
+            .as_deref()
+            .is_some_and(|alias| visible.migration.names(alias, peer.as_str()));
+    if claimed_by_ledger || claimed_by_migration {
+        return Standing::Unknown(why.clone());
+    }
+    match (peer_dial_verdict(peer, &visible.config), alias) {
         (PeerDialVerdict::Refuse(refusal), _) => Standing::Absent(refusal),
         (PeerDialVerdict::Admit, Some(alias)) => Standing::Independent { alias },
         (PeerDialVerdict::Admit, None) => Standing::Unknown(why.clone()),
@@ -724,7 +727,7 @@ pub fn proving_lease(
     )>,
     JournalError,
 > {
-    PairJournal::for_workspace(workspace).proving_lease(ceremony)
+    Journal::for_workspace(workspace).proving_lease(ceremony)
 }
 
 /// The live probe-only grant of `ceremony`.
@@ -736,35 +739,32 @@ pub fn proving_grant(
     workspace: &Path,
     ceremony: &crate::domain::services::pairing::CeremonyId,
 ) -> Result<Option<crate::domain::services::pairing::Grant>, JournalError> {
-    PairJournal::for_workspace(workspace).proving_grant(ceremony)
+    Journal::for_workspace(workspace).proving_grant(ceremony)
 }
 
 /// Whether a live probe-only grant names `peer` (a liveness probe may be answered; no
 /// frame is admitted by it).
 #[must_use]
 pub fn proving_peer(workspace: &Path, peer: &PeerId) -> bool {
-    PairJournal::for_workspace(workspace).proving_peer(peer)
+    Journal::for_workspace(workspace).proving_peer(peer)
 }
 
 /// The one operator notice about an earlier build's unresolved pairing, if any.
 #[must_use]
 pub fn legacy_notice(workspace: &Path) -> Option<String> {
-    PairJournal::for_workspace(workspace).legacy_notice()
+    Journal::for_workspace(workspace).legacy_notice()
 }
 
 /// What a ceremony has durably left on this machine, from one confirmed join.
 #[must_use]
-pub fn saved(
-    journal: &PairJournal,
-    grant: &crate::domain::services::pairing::Grant,
-) -> crate::adapters::peer_authority::pair_journal::Saved {
-    journal.saved(grant)
+pub fn saved(pairings: &Pairings, grant: &crate::domain::services::pairing::Grant) -> Saved {
+    pairings.0.saved(grant)
 }
 
 /// The roster lock **and** one confirmed join taken under it, for a caller that must keep
 /// the lock until it has acted on what it read (the owner's handoff).
 pub(crate) fn hold_join(workspace: &Path) -> Result<(P2pConfigWriteLock, Snapshot), JournalError> {
-    PairJournal::for_workspace(workspace).hold_snapshot()
+    Journal::for_workspace(workspace).hold_snapshot()
 }
 
 /// The identity of `alias`'s saved route as it is now (a revision, a tombstone's, an
@@ -780,38 +780,20 @@ pub fn route_stamp(reach_path: &Path, alias: &str) -> Result<String, String> {
 
 // ── transactions: the writers, entered only here ─────────────────────────────
 
-/// Pin `key` under `alias` in the roster at `config_path`, under the roster lock.
+/// The operator's own pin of `key` under `alias` in the roster at `config_path`: one
+/// roster-locked transaction that settles every owed revoke first and refuses a collision
+/// with the pairing journal (the alias naming another key there, the key under another
+/// alias, or a held migration entry). The same alias and key as a pairing's is accepted:
+/// two independent owners.
 ///
 /// # Errors
 ///
 /// The reason; nothing was written.
 pub fn pin(config_path: &Path, alias: &str, key: &PinnedKey) -> Result<(), String> {
-    self::p2p_config::pin_peer_in_workspace_config(config_path, alias, key)
-}
-
-/// `rustain peer reaffirm`: the operator confirmed that exactly `confirmed` is the pin under
-/// `alias` and is theirs. One roster-locked transaction: it revalidates the exact key,
-/// settles owed revokes, puts back only that confirmed key if settlement removed it, and
-/// records the operator's ownership durably.
-///
-/// # Errors
-///
-/// The ledger, roster or provenance cannot be read, or a write failed.
-pub fn reaffirm(
-    workspace: &Path,
-    alias: &str,
-    confirmed: &PinnedKey,
-) -> Result<ReaffirmOutcome, JournalError> {
-    PairJournal::for_workspace(workspace).reaffirm(alias, confirmed)
-}
-
-/// Remove `alias`'s pin, under the roster lock.
-///
-/// # Errors
-///
-/// The reason; nothing was written.
-pub fn unpin(config_path: &Path, alias: &str) -> Result<(), String> {
-    self::p2p_config::remove_peer_from_workspace_config(config_path, alias)
+    let reach_path = config_path.with_file_name("p2p-reach.json");
+    Journal::for_paths(config_path, &reach_path)
+        .pin_operator(alias, key)
+        .map_err(|error| error.to_string())
 }
 
 /// Record an imported peer's reach under `alias`, re-checking the pin inside the
@@ -852,20 +834,6 @@ pub fn clear_route_if(
     identity: &str,
 ) -> Result<self::p2p_reach::RouteClear, String> {
     self::p2p_reach::clear_peer_reach_if(reach_path, config_path, alias, key, identity)
-}
-
-/// Drop every pairing route that belongs to `aliases` or names `peer`.
-///
-/// # Errors
-///
-/// The reason; nothing was written.
-pub fn clear_pairing_routes(
-    reach_path: &Path,
-    config_path: &Path,
-    aliases: &[String],
-    peer: Option<&PeerId>,
-) -> Result<(), String> {
-    self::p2p_reach::clear_paired_reach(reach_path, config_path, aliases, peer)
 }
 
 /// Record this host's own bound address.

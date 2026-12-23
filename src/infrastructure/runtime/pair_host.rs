@@ -209,29 +209,69 @@ fn readiness_of(
 pub struct IpcOwner {
     workspace: PathBuf,
     runtime: Handle,
+    /// Test builds: the socket and identity the preflight attaches with, for a real
+    /// daemon-protocol peer in a temporary directory (production names them from the
+    /// workspace and the host).
+    #[cfg(test)]
+    endpoint: Option<(PathBuf, crate::adapters::rap::AgentSigner)>,
 }
 
 impl IpcOwner {
     /// An owner for `workspace`, driven from a plain thread through `runtime`.
     #[must_use]
     pub fn new(workspace: PathBuf, runtime: Handle) -> Self {
-        Self { workspace, runtime }
+        Self {
+            workspace,
+            runtime,
+            #[cfg(test)]
+            endpoint: None,
+        }
+    }
+
+    /// The real owner transport, attached over `socket` as `signer` (test builds).
+    #[cfg(test)]
+    pub(crate) fn over_socket(
+        workspace: PathBuf,
+        runtime: Handle,
+        socket: PathBuf,
+        signer: crate::adapters::rap::AgentSigner,
+    ) -> Self {
+        Self {
+            workspace,
+            runtime,
+            endpoint: Some((socket, signer)),
+        }
+    }
+
+    /// The preflight's attach: the workspace's own daemon socket and the host's identity.
+    async fn observe(
+        &self,
+    ) -> Result<
+        (
+            tokio::net::unix::OwnedReadHalf,
+            tokio::net::unix::OwnedWriteHalf,
+        ),
+        crate::adapters::daemon::attach_client::OneShotAttachError,
+    > {
+        #[cfg(test)]
+        if let Some((socket, signer)) = &self.endpoint {
+            return crate::adapters::daemon::attach_client::attach_one_shot_observer_at(
+                socket, signer,
+            )
+            .await;
+        }
+        crate::adapters::daemon::attach_client::attach_one_shot_observer(&self.workspace).await
     }
 }
 
 impl OwnerPort for IpcOwner {
     fn preflight(&self) -> Result<(), String> {
-        use crate::adapters::daemon::attach_client::{
-            OneShotAttachError, attach_one_shot_observer,
-        };
+        use crate::adapters::daemon::attach_client::OneShotAttachError;
         // A real attach to the running agent: the exact-version handshake is the
         // compatibility check, made against the actual owner transport. No agent running
         // is not an *incompatible* one: that case keeps its own ending at the proof step
         // (`NoOwner`), as before.
-        match self
-            .runtime
-            .block_on(attach_one_shot_observer(&self.workspace))
-        {
+        match self.runtime.block_on(self.observe()) {
             Ok(_) | Err(OneShotAttachError::NoDaemon) => Ok(()),
             Err(error) => Err(error.to_string()),
         }

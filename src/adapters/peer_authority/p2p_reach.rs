@@ -37,8 +37,8 @@ use crate::adapters::peer_authority::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, write_config_atomically,
 };
 use crate::domain::models::{
-    P2pConfigState, PEER_REACH_SCHEMA_VERSION, PeerId, PeerReach, PeerReachState, PeerReachStore,
-    RelaySet,
+    P2pConfigState, P2pPeerSpec, PEER_REACH_SCHEMA_VERSION, PeerId, PeerReach, PeerReachState,
+    PeerReachStore, RelaySet,
 };
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::peer_reach_filter::{DialableReach, dialable_reach};
@@ -933,23 +933,30 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
     let Some(store) = snapshot.reach.store() else {
         return map;
     };
-    let P2pConfigState::Present(peers) = &snapshot.config else {
-        return map;
-    };
-    for peer in peers {
-        let Some(peer_id) = peer.pinned_identity() else {
-            continue;
-        };
-        match view.standing(&peer_id) {
-            crate::adapters::peer_authority::Standing::Pairing { .. }
-            | crate::adapters::peer_authority::Standing::Independent { .. } => {}
+    // One entry per distinct peer of the **union**: the operator's roster pins and the
+    // journal's current pairings. Standing (not the source) says what each may do.
+    let mut peers: Vec<PeerId> = Vec::new();
+    if let P2pConfigState::Present(pins) = &snapshot.config {
+        peers.extend(pins.iter().filter_map(P2pPeerSpec::pinned_identity));
+    }
+    peers.extend(
+        snapshot
+            .promoted()
+            .filter_map(|grant| PeerId::parse(&grant.remote).ok()),
+    );
+    peers.sort();
+    peers.dedup();
+    for peer_id in peers {
+        let alias = match view.standing(&peer_id) {
+            crate::adapters::peer_authority::Standing::Pairing { alias, .. }
+            | crate::adapters::peer_authority::Standing::Independent { alias } => alias,
             crate::adapters::peer_authority::Standing::Unknown(why) => {
                 map.unconfirmed.get_or_insert_with(|| why.to_string());
                 continue;
             }
             crate::adapters::peer_authority::Standing::Absent(_) => continue,
-        }
-        let Some(reach) = store.peer(&peer.id) else {
+        };
+        let Some(reach) = store.peer(&alias) else {
             continue;
         };
         // A route agreed in a confirmed pairing may use the relay it names, for this
@@ -961,7 +968,7 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         {
             continue;
         }
-        let promoted_route = reach.paired && promoted.contains(&peer.id);
+        let promoted_route = reach.paired && promoted.contains(&alias);
         let scoped;
         let relays = if promoted_route {
             scoped = relays_with(relays, &reach.address);
@@ -978,7 +985,7 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
                 map.dialable.insert(peer_id, address);
             }
             DialableReach::RelayNotConfigured => {
-                map.relay_not_configured.insert(peer.id.clone());
+                map.relay_not_configured.insert(alias.clone());
             }
             DialableReach::Nothing => {}
         }

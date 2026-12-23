@@ -1,20 +1,89 @@
-//! Owner decision 46=A, batch 1: the witnesses of the read-only migration plan. Real files,
-//! the real roster lock and a failure injected at the **actual** directory sync. Every case
-//! that reads the plan also compares the bytes of every authority file before and after.
+//! Owner decision 46=A: the witnesses of the migration plan. Real files, the real roster
+//! lock and a failure injected at the **actual** directory sync. A shared-roster-era
+//! workspace is built the way the earlier build left it (a ledger without its `format`, the
+//! ceremony's pin on the roster, the provenance file), and every case that reads the plan
+//! also compares the bytes of every authority file before and after.
 
 use std::path::PathBuf;
 
-use super::round6_tests::{Fx, id, peer};
+use super::round6_tests::{Fx, id, peer, pinned};
+use crate::adapters::peer_authority::legacy_provenance;
 use crate::adapters::peer_authority::migration_plan::{
     MigrationStep, PinOwnership, PlanStatus, RosterAfter, RouteStanding, plan_migration,
 };
-use crate::adapters::peer_authority::p2p_config::dir_sync_fault;
-use crate::adapters::peer_authority::pin_provenance;
+use crate::adapters::peer_authority::p2p_config::{dir_sync_fault, pin_peer_in_workspace_config};
 use crate::domain::services::pairing::GrantState;
 
-fn committed(fx: &Fx, n: u8, alias: &str, seed: u8) {
-    fx.pending(n, alias, seed);
-    assert_eq!(fx.journal.commit(&id(n)).unwrap(), GrantState::Committed);
+/// Who the earlier build's provenance file records as owning a pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    /// Only the ceremony's claim.
+    Ceremony,
+    /// The operator also owns exactly this alias and key.
+    OperatorToo,
+}
+
+/// Pair `alias` with seed `seed` and rewind the files to what the earlier build left.
+pub(super) fn in_the_shared_roster_era(fx: &Fx, n: u8, alias: &str, seed: u8, owner: Owner) {
+    in_the_shared_roster_era_all(fx, &[(n, alias, seed, owner)]);
+}
+
+/// Pair every `(ceremony, alias, seed, owner)` and rewind the files to what the earlier
+/// build left: the ledger without its `format` (rewound once, after every pairing, so no
+/// pairing runs against a ledger already in the old format), each ceremony's pin on the
+/// roster, and the provenance entry for it (appended to what is there).
+pub(super) fn in_the_shared_roster_era_all(fx: &Fx, pairings: &[(u8, &str, u8, Owner)]) {
+    let mut tuples = Vec::new();
+    for (n, alias, seed, _) in pairings {
+        fx.pending(*n, alias, *seed);
+        assert_eq!(fx.journal.commit(&id(*n)).unwrap(), GrantState::Committed);
+        tuples.push(fx.journal.grant(&id(*n)).unwrap().unwrap().tuple());
+    }
+    for ((_, alias, seed, owner), tuple) in pairings.iter().zip(tuples) {
+        pin_peer_in_workspace_config(&fx.config(), alias, &pinned(*seed)).unwrap();
+        add_provenance(
+            fx,
+            serde_json::json!({
+                "alias": alias,
+                "peer": peer(*seed).as_str(),
+                "operator": *owner == Owner::OperatorToo,
+                "ceremonies": [serde_json::to_value(tuple).unwrap()],
+            }),
+        );
+    }
+    rewind_ledger(fx);
+}
+
+/// Remove the ledger's `format`: the file an earlier build wrote.
+pub(super) fn rewind_ledger(fx: &Fx) {
+    let text = std::fs::read_to_string(&fx.journal.path).unwrap();
+    let mut ledger: serde_json::Value = serde_json::from_str(&text).unwrap();
+    ledger.as_object_mut().unwrap().remove("format");
+    std::fs::write(&fx.journal.path, ledger.to_string()).unwrap();
+}
+
+/// An operator pin the earlier build recorded as the operator's own.
+pub(super) fn operator_owned(fx: &Fx, alias: &str, seed: u8) {
+    pin_peer_in_workspace_config(&fx.config(), alias, &pinned(seed)).unwrap();
+    add_provenance(
+        fx,
+        serde_json::json!({
+            "alias": alias,
+            "peer": peer(seed).as_str(),
+            "operator": true,
+            "ceremonies": [],
+        }),
+    );
+}
+
+fn add_provenance(fx: &Fx, entry: serde_json::Value) {
+    let path = legacy_provenance::path_for(&fx.config());
+    let mut doc: serde_json::Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(_) => serde_json::json!({"version": 1, "initialized": true, "pins": []}),
+    };
+    doc["pins"].as_array_mut().unwrap().push(entry);
+    std::fs::write(&path, doc.to_string()).unwrap();
 }
 
 fn files(fx: &Fx) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -22,7 +91,8 @@ fn files(fx: &Fx) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         fx.journal.path.clone(),
         fx.config(),
         fx.reach(),
-        pin_provenance::path_for(&fx.config()),
+        legacy_provenance::path_for(&fx.config()),
+        crate::adapters::peer_authority::migration::path_for(&fx.config()),
     ]
     .into_iter()
     .map(|path| {
@@ -41,13 +111,13 @@ fn the_one_pairing(
     }
 }
 
-/// A pairing only its ceremony claims is planned for the full migration: journal authority,
-/// the exact route that is already there, then removal of exactly that alias and key. The
-/// plan names the tuple and the key it expects, and no authority file changes by a byte.
+/// A pairing only its ceremony claims is planned for the full migration: journal authority
+/// (its exact route is already there), then removal of exactly that alias and key. The plan
+/// names the tuple and the key it expects, and no authority file changes by a byte.
 #[test]
 fn a_ceremony_only_pin_is_planned_for_conditional_removal_and_nothing_is_written() {
     let fx = Fx::new();
-    committed(&fx, 1, "srv", 3);
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
     let before = files(&fx);
     let plan = plan_migration(fx.ws());
     assert_eq!(plan.status, PlanStatus::Confirmed);
@@ -62,11 +132,11 @@ fn a_ceremony_only_pin_is_planned_for_conditional_removal_and_nothing_is_written
     assert_eq!(pairing.expected_roster_key, key);
     assert_eq!(pairing.ownership, PinOwnership::CeremonyOnly);
     assert_eq!(pairing.route, RouteStanding::Exact);
+    assert!(!pairing.committing);
     assert_eq!(
         pairing.steps,
         vec![
             MigrationStep::EstablishJournalAuthority,
-            MigrationStep::RouteAlreadyExact,
             MigrationStep::RemoveCeremonyOnlyPin {
                 alias: "srv".to_owned(),
                 key: key.clone(),
@@ -89,9 +159,8 @@ fn a_ceremony_only_pin_is_planned_for_conditional_removal_and_nothing_is_written
 #[test]
 fn an_independent_same_key_pin_is_preserved_and_an_unrelated_pin_is_untouched() {
     let fx = Fx::new();
-    fx.independent("srv", 3);
-    fx.independent("mine", 4);
-    committed(&fx, 1, "srv", 3);
+    operator_owned(&fx, "mine", 4);
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::OperatorToo);
     let before = files(&fx);
     let plan = plan_migration(fx.ws());
     let pairing = the_one_pairing(&plan);
@@ -119,20 +188,23 @@ fn an_independent_same_key_pin_is_preserved_and_an_unrelated_pin_is_untouched() 
 }
 
 /// What the migration cannot prove it holds, and keeps: missing or unreadable old
-/// provenance, an owner record for another key, and a pin that is gone. None is planned
-/// for removal or for new authority, and the plan is not "decided".
+/// provenance, an owner record for another key, a pin that is gone, a route that is not the
+/// pairing's exact write, and a rival pairing. None is planned for removal or for new
+/// authority, and the plan is not "decided".
 #[test]
 fn what_the_old_provenance_cannot_prove_is_held_and_never_planned_for_removal() {
     type Damage = fn(&Fx);
-    let cases: [(&str, Damage, &str); 3] = [
+    let cases: [(&str, Damage, &str); 5] = [
         (
             "missing provenance",
-            |fx| std::fs::remove_file(pin_provenance::path_for(&fx.config())).unwrap(),
+            |fx| std::fs::remove_file(legacy_provenance::path_for(&fx.config())).unwrap(),
             "ever recorded",
         ),
         (
             "unreadable provenance",
-            |fx| std::fs::write(pin_provenance::path_for(&fx.config()), b"{not json").unwrap(),
+            |fx| {
+                std::fs::write(legacy_provenance::path_for(&fx.config()), b"{not json").unwrap();
+            },
             "unreadable",
         ),
         (
@@ -142,10 +214,24 @@ fn what_the_old_provenance_cannot_prove_is_held_and_never_planned_for_removal() 
             },
             "no longer pins",
         ),
+        (
+            "the saved route is gone",
+            |fx| std::fs::remove_file(fx.reach()).unwrap(),
+            "not this pairing's exact write",
+        ),
+        (
+            "a record for another key",
+            |fx| {
+                let path = legacy_provenance::path_for(&fx.config());
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, text.replace(peer(3).as_str(), peer(8).as_str())).unwrap();
+            },
+            "no record of this alias and key",
+        ),
     ];
     for (name, damage, expected) in cases {
         let fx = Fx::new();
-        committed(&fx, 1, "srv", 3);
+        in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
         damage(&fx);
         let before = files(&fx);
         let plan = plan_migration(fx.ws());
@@ -170,7 +256,7 @@ fn what_the_old_provenance_cannot_prove_is_held_and_never_planned_for_removal() 
 fn an_unconfirmed_snapshot_is_never_an_empty_plan() {
     for damage in ["ledger", "roster"] {
         let fx = Fx::new();
-        committed(&fx, 1, "srv", 3);
+        in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
         let path = if damage == "ledger" {
             fx.journal.path.clone()
         } else {
@@ -189,7 +275,7 @@ fn an_unconfirmed_snapshot_is_never_an_empty_plan() {
     }
 
     let fx = Fx::new();
-    committed(&fx, 1, "srv", 3);
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
     dir_sync_fault::inject(&fx.rustain(), None);
     for attempt in 0..2 {
         let plan = plan_migration(fx.ws());

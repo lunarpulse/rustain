@@ -451,7 +451,9 @@ impl Drop for P2pConfigWriteLock {
 /// Pin `key` under `alias` in `.rustain/p2p.json`, creating the file if absent.
 ///
 /// Refuses without writing when the existing file cannot be parsed: a file
-/// whose contents are unknown is not a file to overwrite.
+/// whose contents are unknown is not a file to overwrite. This is the roster's own writer:
+/// it knows nothing of pairing authority (the journal), so a caller that must refuse a
+/// collision with it goes through the authority's transaction.
 pub fn pin_peer_in_workspace_config(
     path: &Path,
     alias: &str,
@@ -460,53 +462,7 @@ pub fn pin_peer_in_workspace_config(
     // Validate before touching the filesystem, as the writer always has.
     let offered_id = offered_identity(alias, key)?;
     let lock = P2pConfigWriteLock::acquire(path)?;
-    pin_offered_by_operator(path, alias, key, &offered_id, &lock)
-}
-
-/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster lock and
-/// pins on the operator's behalf (a manual pin after owed revokes, a confirmed
-/// reaffirmation): the operator's ownership is durable before the pin is.
-pub(crate) fn pin_peer_operator_locked(
-    path: &Path,
-    alias: &str,
-    key: &PinnedKey,
-    lock: &P2pConfigWriteLock,
-) -> Result<(), String> {
-    pin_offered_by_operator(path, alias, key, &offered_identity(alias, key)?, lock)
-}
-
-/// The explicit operator pin (R8b): the operator owner of exactly this alias and key is
-/// recorded durably **before** the pin can appear, and also when the same key is already
-/// pinned (an explicit add of a key that is being paired makes an independent owner; the
-/// pairing never does).
-fn pin_offered_by_operator(
-    path: &Path,
-    alias: &str,
-    key: &PinnedKey,
-    offered_id: &PeerId,
-    lock: &P2pConfigWriteLock,
-) -> Result<(), String> {
-    rewrite_p2p_config(
-        path,
-        |agents, current| {
-            let decision =
-                decide_pin(alias, offered_id, current).map_err(|conflict| conflict.to_string())?;
-            crate::adapters::peer_authority::pin_provenance::record_operator(
-                path,
-                alias,
-                offered_id.as_str(),
-                lock,
-            )?;
-            match decision {
-                PinDecision::AlreadyPinned => Ok(false),
-                PinDecision::Pin => {
-                    apply_pin(agents, alias, key);
-                    Ok(true)
-                }
-            }
-        },
-        lock,
-    )
+    pin_offered(path, alias, key, &offered_id, &lock)
 }
 
 fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
@@ -517,9 +473,8 @@ fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
         .map_err(|error| format!("invalid offered transport key: {error}"))
 }
 
-/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster
-/// lock (the pairing journal stages a pin inside its own serialization; flock is
-/// not re-entrant across descriptors).
+/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster lock
+/// (flock is not re-entrant across descriptors).
 pub(crate) fn pin_peer_locked(
     path: &Path,
     alias: &str,
@@ -639,13 +594,38 @@ pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedK
     }
 }
 
-/// Remove `alias` from `.rustain/p2p.json`: the operator's own removal, which also ends
-/// every recorded owner of the pin (the ownership goes first, so a pin whose removal
-/// failed is never left owned by someone who revoked it).
+/// Remove `alias` from `.rustain/p2p.json`.
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
     let lock = P2pConfigWriteLock::acquire(path)?;
-    crate::adapters::peer_authority::pin_provenance::forget_alias(path, alias, &lock)?;
     remove_peer_locked(path, alias, &lock)
+}
+
+/// Remove the pin of exactly `alias` naming exactly `key` (a peer identity), and nothing
+/// else: an alias that now names another key, or no longer exists, is a successor's or
+/// somebody's own and is left alone. Under the roster lock the caller holds.
+pub(crate) fn remove_pin_if_locked(
+    path: &Path,
+    alias: &str,
+    key: &str,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| {
+            let exact = current.iter().any(|peer| {
+                peer.id == alias
+                    && peer
+                        .pinned_identity()
+                        .is_some_and(|identity| identity.as_str() == key)
+            });
+            if !exact {
+                return Ok(false);
+            }
+            agents.retain(|entry| entry.alias != alias);
+            Ok(true)
+        },
+        lock,
+    )
 }
 
 /// [`remove_peer_from_workspace_config`] for a caller that holds the roster lock.

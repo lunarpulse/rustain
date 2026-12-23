@@ -4,10 +4,13 @@
 //! This scan reads every production module (comments, string literals and `#[cfg(test)]`
 //! items masked) and fails for any direct roster-pin, saved-route (relay map source) or
 //! reach-store read, for any writer that does not enter through the accessor's transaction
-//! functions, and for the journal's joined-authority readers, outside the accessor and the
-//! private storage it fronts. It follows aliases (a renamed import), wrappers (a function
-//! that calls a raw read) and re-exports, because it matches the **identifier** wherever it
-//! appears in production text.
+//! functions, and for the pairing journal itself (`PairJournal`, whose every method is a
+//! raw read or a lock-held write of pairing authority) outside the accessor and the private
+//! storage it fronts. It follows aliases (a renamed import), wrappers (a function that calls
+//! a raw read) and re-exports, because it matches the **identifier** wherever it appears in
+//! production text. The journal type is private to the accessor (the compiler refuses any
+//! path to it, `tests/trybuild/peer_authority/`); the typed handle `Pairings` is the one
+//! public face of the ceremony's transactions, so no caller or method table is needed.
 //!
 //! The allow-list is explicit and named: the accessor, the three storage files and the path
 //! definitions, plus individual test-only files. A test-only entry must exist and must be
@@ -22,12 +25,14 @@ use std::sync::LazyLock;
 /// name the raw reads and writers.
 const ACCESSOR: &str = "src/adapters/peer_authority/mod.rs";
 const STORAGE: &[&str] = &[
+    "src/adapters/peer_authority/legacy_provenance.rs",
+    "src/adapters/peer_authority/migration.rs",
     "src/adapters/peer_authority/migration_plan.rs",
     "src/adapters/peer_authority/p2p_config.rs",
     "src/adapters/peer_authority/p2p_reach.rs",
     "src/adapters/peer_authority/pair_journal.rs",
-    // Who owns each pin: its own file, written only under the roster lock the storage takes.
-    "src/adapters/peer_authority/pin_provenance.rs",
+    // The union of the two owners: a join over the storage, with no file of its own.
+    "src/adapters/peer_authority/union.rs",
     // The definition of where the files are, with no read of them.
     "src/infrastructure/paths.rs",
 ];
@@ -37,21 +42,23 @@ const STORAGE: &[&str] = &[
 const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/iroh/route_probe_cases.rs",
     "src/adapters/iroh/route_publication_cases.rs",
+    "src/adapters/peer_authority/migration_apply_tests.rs",
     "src/adapters/peer_authority/migration_plan_tests.rs",
     "src/adapters/peer_authority/pair_journal_round4_tests.rs",
     "src/adapters/peer_authority/peer_authority_round6_tests.rs",
     "src/adapters/peer_authority/peer_authority_round8_tests.rs",
-    "src/adapters/peer_authority/pin_provenance_tests.rs",
 ];
 
 /// The storage modules the accessor declares. Outside `cfg(test)` each is a private
 /// `mod` of `peer_authority`: no `pub`, no `pub(crate)`, no re-export of the module.
 const STORAGE_MODULES: &[&str] = &[
+    "legacy_provenance",
+    "migration",
     "migration_plan",
     "p2p_config",
     "p2p_reach",
     "pair_journal",
-    "pin_provenance",
+    "union",
 ];
 
 /// The identifiers only the accessor and storage may name in production: the raw reads of
@@ -67,16 +74,9 @@ const FORBIDDEN: &[&str] = &[
     "write_config_atomically",
     "pin_peer_in_workspace_config",
     "pin_peer_locked",
-    "pin_peer_operator_locked",
-    "record_operator",
-    "claim_ceremony",
-    "drop_operator_covering",
-    "forget_alias",
-    "settle_revoke",
-    "operator_owns",
-    "ensure_initialized",
     "remove_peer_from_workspace_config",
     "remove_peer_locked",
+    "remove_pin_if_locked",
     "record_peer_reach",
     "record_peer_reach_locked",
     "stage_paired_reach_locked",
@@ -86,67 +86,12 @@ const FORBIDDEN: &[&str] = &[
     "clear_paired_reach_locked",
     "publish_self_reach",
     "publish_self_reach_on_change",
-];
-
-/// The joined-authority readers of the pairing journal: a call to one is a read of the
-/// pin, the route and the ledger together, so only the accessor makes it. Matched only in
-/// a file that names `PairJournal`.
-const JOURNAL_READS: &[&str] = &[
-    "is_paired",
-    "paired_with",
-    "promoted_aliases",
-    "any_paired",
-    "hold_snapshot",
-    "snapshot_locked",
-    "read_locked",
-    "snapshot",
-    "saved",
-    "legacy_notice",
-    "proving_lease",
-    "proving_grant",
-    "proving_peer",
-];
-
-/// The journal's ceremony transactions. Calling one is a write of the pin, the route and
-/// the ledger together, so it is allowed only in the files named in [`TRANSACTION_CALLERS`],
-/// and only for the transactions listed there. `UNAMBIGUOUS` names are matched on any
-/// receiver; the others (`cancel`, `grant`, `promote`, `revoke`, `recover`) are common
-/// method names and are matched on a journal-like receiver or a `PairJournal::..(..)` chain.
-const TRANSACTIONS_ANY_RECEIVER: &[&str] = &[
-    "begin_pending",
-    "begin_pending_routed",
-    "begin_proving",
-    "fence_revoke",
-    "fence_ceremonies",
-    "pin_after_owed_revokes",
-    "finish_revoke",
-    "recover_at_start",
-    "legacy_unproven_aliases",
-];
-const TRANSACTIONS_JOURNAL_RECEIVER: &[&str] = &["cancel", "grant", "promote", "revoke", "recover"];
-
-/// Production files that conduct a ceremony, a revoke or start-up recovery through the
-/// journal, and exactly the transactions each one may call. A new caller, or a new
-/// transaction in an old caller, is a violation until this table is edited in review.
-const TRANSACTION_CALLERS: &[(&str, &[&str])] = &[
-    (
-        "src/adapters/pair_session.rs",
-        &[
-            "begin_pending_routed",
-            "begin_proving",
-            "cancel",
-            "grant",
-            "promote",
-        ],
-    ),
-    (
-        "src/infrastructure/runtime/peer_bridge.rs",
-        &["pin_after_owed_revokes", "revoke"],
-    ),
-    (
-        "src/adapters/daemon/mod.rs",
-        &["recover", "recover_at_start"],
-    ),
+    // The pairing journal and its migration: private to the accessor, whose typed handle
+    // is `Pairings`. Any naming of the journal outside it, aliased or not, is the bypass.
+    "PairJournal",
+    "pin_operator",
+    "ensure_applied",
+    "release_held",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -331,27 +276,12 @@ fn line_of(code: &str, at: usize) -> usize {
 }
 
 static IDENT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\b(?:{})\b", FORBIDDEN.join("|"))));
-static JOURNAL_CALL: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"\.\s*(?:{})\s*\(", JOURNAL_READS.join("|"))));
-static TX_ANY: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        r"\.\s*({})\s*\(",
-        TRANSACTIONS_ANY_RECEIVER.join("|")
-    ))
-});
-static TX_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(
-        r"(?:\b\w*[jJ]ournal\w*|\bpairing|\bPairJournal\s*::\s*\w+\s*\([^;{{}}]*\))\s*\.\s*({})\s*\(",
-        TRANSACTIONS_JOURNAL_RECEIVER.join("|")
-    ))
-});
-static JOURNAL_TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"\bPairJournal\b"));
 static GLOB_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal|pin_provenance|raw)::\*")
 });
 static FILE_JOIN: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(?:join|push|with_file_name|set_file_name)\s*\(\s*"[^"]*p2p(?:-reach|-pairing|-provenance)?\.json(?:\.lock)?""#,
+        r#"(?:join|push|with_file_name|set_file_name)\s*\(\s*"[^"]*p2p(?:-reach|-pairing|-provenance|-migration)?\.json(?:\.lock)?""#,
     )
 });
 /// A path to the storage or its test seam spelled outside the accessor, in any form:
@@ -373,7 +303,7 @@ static PATH_ATTR: LazyLock<Regex> =
 /// or a test-only file.
 static PROTECTED_FILE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"p2p_config|p2p_reach|pair_journal|pin_provenance|peer_authority|route_probe_cases|route_publication_cases",
+        r"p2p_config|p2p_reach|pair_journal|legacy_provenance|migration|peer_authority|route_probe_cases|route_publication_cases",
     )
 });
 
@@ -432,35 +362,6 @@ fn scan(files: &[(String, String)], allowed: &[&str]) -> Vec<Violation> {
                         what: format!("{what} of `{}` in production code", target.trim()),
                     });
                 }
-            }
-        }
-        if JOURNAL_TYPE.is_match(&code) {
-            let permitted: &[&str] = TRANSACTION_CALLERS
-                .iter()
-                .find(|(file, _)| file == path)
-                .map_or(&[], |(_, names)| names);
-            for hit in TX_ANY
-                .captures_iter(&code)
-                .chain(TX_JOURNAL.captures_iter(&code))
-            {
-                let name = hit.get(1).unwrap().as_str();
-                if !permitted.contains(&name) {
-                    found.push(Violation {
-                        file: path.clone(),
-                        line: line_of(&code, hit.get(0).unwrap().start()),
-                        what: format!("journal transaction `{name}` outside its named callers"),
-                    });
-                }
-            }
-            for hit in JOURNAL_CALL.find_iter(&code) {
-                found.push(Violation {
-                    file: path.clone(),
-                    line: line_of(&code, hit.start()),
-                    what: format!(
-                        "journal read `{}` outside the accessor",
-                        hit.as_str().trim()
-                    ),
-                });
             }
         }
     }
@@ -696,7 +597,7 @@ fn conformance_26_2_w8_the_gate_catches_direct_reads_and_accepts_the_boundary() 
     assert_eq!(
         scan(&[journal], &allowed()).len(),
         1,
-        "a joined journal read is caught"
+        "the private journal named outside the accessor is caught"
     );
 
     let journal_free = file(
@@ -705,7 +606,7 @@ fn conformance_26_2_w8_the_gate_catches_direct_reads_and_accepts_the_boundary() 
     );
     assert!(
         scan(&[journal_free], &allowed()).is_empty(),
-        "positive control: a `.snapshot()` of another type in a file without PairJournal"
+        "positive control: a `.snapshot()` of another type is not the journal"
     );
 
     let join = file(
@@ -767,11 +668,11 @@ fn conformance_26_2_w8_the_gate_catches_direct_reads_and_accepts_the_boundary() 
     ));
 }
 
-/// A direct journal transaction (a write of the pin, route and ledger together) is caught
-/// in any file that is not a named caller, and a named caller cannot call one it is not
-/// listed for.
+/// The private journal cannot be named, aliased or called outside the accessor, whichever
+/// file does it (no caller is exempt), and the typed handle `Pairings`, whose methods are the
+/// ceremony's lock-scoped transactions, is accepted everywhere.
 #[test]
-fn conformance_26_2_w8_the_gate_catches_direct_journal_transactions() {
+fn conformance_26_2_w8_the_gate_catches_the_private_journal_and_accepts_the_typed_handle() {
     let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
     for (path, text) in [
         (
@@ -784,19 +685,23 @@ fn conformance_26_2_w8_the_gate_catches_direct_journal_transactions() {
         ),
         (
             "src/adapters/foo.rs",
-            "fn f(journal: &PairJournal) { let _ = journal\n    .revoke(\"a\"); }\n",
+            "use crate::adapters::peer_authority::PairJournal as Handle;\n",
         ),
         (
-            "src/adapters/iroh/ingress.rs",
-            "fn f(j: &PairJournal) { let _ = j.begin_pending_routed(c, \"a\", k, None); }\n",
-        ),
-        (
-            "src/adapters/pair_session.rs",
-            "fn f(j: &PairJournal) { let _ = j.fence_revoke(1); }\n",
+            "src/adapters/foo.rs",
+            "type Handle = crate::adapters::peer_authority::PairJournal;\n",
         ),
         (
             "src/adapters/pair_session.rs",
             "fn f(journal: &PairJournal) { let _ = journal.revoke(\"a\"); }\n",
+        ),
+        (
+            "src/adapters/daemon/mod.rs",
+            "fn f(pairing: &PairJournal) { let _ = pairing.recover(); }\n",
+        ),
+        (
+            "src/infrastructure/runtime/peer_bridge.rs",
+            "fn f(w: &Path) { let _ = PairJournal::for_workspace(w).pin_operator(\"a\", &k); }\n",
         ),
     ] {
         assert_eq!(
@@ -808,15 +713,11 @@ fn conformance_26_2_w8_the_gate_catches_direct_journal_transactions() {
     for (path, text) in [
         (
             "src/adapters/pair_session.rs",
-            "fn f(journal: &PairJournal) { let _ = journal.begin_proving(&c); let _ = journal.promote(&p); }\n",
+            "fn f(journal: &Pairings) { let _ = journal.begin_proving(&c); let _ = journal.promote(&p); }\n",
         ),
         (
             "src/adapters/daemon/mod.rs",
-            "fn f(pairing: &PairJournal, shutdown: &Token) { let _ = pairing.recover(); shutdown.cancel(); }\n",
-        ),
-        (
-            "src/adapters/foo.rs",
-            "fn f(t: &Token, j: &PairJournal) { t.cancel(); }\n",
+            "fn f(pairing: &Pairings, shutdown: &Token) { let _ = pairing.recover(); shutdown.cancel(); }\n",
         ),
         (
             "src/adapters/foo.rs",

@@ -437,10 +437,11 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
         (evidence / "hq.receipt.screen.txt").write_text(final)
         # The composer and its draft stayed where they were; no frame is open.
         assert "a draft that must survive" in final
-        # Both sides' rosters: one pin each, the other's key; the relay holds exactly the pair.
+        # Both sides' operator rosters are untouched: a pairing is the pairing journal's, and
+        # no ceremony writes `p2p.json`. The effective list (checked below) names the other.
         srv_roster, hq_roster = run.srv.roster(), run.hq.roster()
-        assert list(srv_roster.get("agents", {})) == [f"agent-{run.hq_id[:8]}"], srv_roster
-        assert list(hq_roster.get("agents", {})) == [f"agent-{run.srv_id[:8]}"], hq_roster
+        assert srv_roster.get("agents", {}) == {}, srv_roster
+        assert hq_roster.get("agents", {}) == {}, hq_roster
         # R3-262-01: each running daemon took the pairing's ordinary route in the
         # pairing's own handoff, before anything below (a probe, a ping, a restart, a
         # route step) could have staged one.
@@ -461,6 +462,11 @@ def test_writer_pairs_with_the_server_in_one_exchange(monkeypatch, short_root, a
             assert "is reachable" in probe.stdout and "relay" in probe.stdout, probe.stdout
             listed = world.run(["peer", "list", "--json"])
             (evidence / (world.name + ".peer-list.json")).write_text(listed.stdout)
+            # AC1: the effective list names the other, labelled as a pairing's, although the
+            # operator roster is unchanged.
+            effective = {row["alias"]: row for row in json.loads(listed.stdout)["peers"]}
+            row = effective[f"agent-{other[:8]}"]
+            assert row["source"] == "pairing" and row["pinned"] is True, effective
         relay_agents = run.run.roster().get("agents", {})
         assert len(relay_agents) == 2, relay_agents
         # Nothing above ever had to stage a route: the handoff installed it, continuously.
@@ -573,6 +579,13 @@ def _stop_daemon(world: World):
     _wait(lambda: world.daemon.poll() is not None, world.name + " daemon exit", 30)
 
 
+def _pin_of(key_hex: str) -> dict:
+    """The roster entry that pins the Ed25519 key `key_hex` (64 hex characters)."""
+    import base64
+    x = base64.urlsafe_b64encode(bytes.fromhex(key_hex)).rstrip(b"=").decode()
+    return {"pinnedKey": {"alg": "EdDSA", "x": x}}
+
+
 def _rewrite(path: Path, edit):
     data = json.loads(path.read_text())
     edit(data)
@@ -610,15 +623,16 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
                 assert grant["state"] == "Committed" and grant["proven"] is True, grant
                 grant["state"] = "Committing"
         _rewrite(ledger, crash)
-        _rewrite(run.hq.config / "p2p.json", lambda data: data["agents"].pop(alias))
         _rewrite(reach, lambda data: data["peers"].pop(alias))
-        assert run.hq.roster().get("agents", {}) == {}, "premise: the crash left no pin"
+        assert run.hq.roster().get("agents", {}) == {}, "premise: a pairing never wrote the roster"
         assert "listen" not in run.hq.roster(), "premise: listen is unset"
 
         run._daemon(run.hq)
-        _wait(lambda: alias in run.hq.roster().get("agents", {}),
+        _wait(lambda: alias in json.loads(reach.read_text()).get("peers", {})
+              and all(grant["state"] == "Committed"
+                      for grant in json.loads(ledger.read_text())["grants"].values()),
               "the restart finishing the proven promotion")
-        assert alias in json.loads(reach.read_text())["peers"], "the route came back with it"
+        assert run.hq.roster().get("agents", {}) == {}, "recovery wrote the operator roster"
         probe = run.hq.run(["peer", "probe", alias])
         (evidence / "hq.probe-after-restart.txt").write_text(probe.stdout + probe.stderr)
         assert probe.returncode == 0 and "is reachable" in probe.stdout, probe.stdout + probe.stderr
@@ -633,6 +647,10 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
             for grant in data["grants"].values():
                 grant["proven"] = False
         _rewrite(ledger, unproven)
+        # The earlier build had also pinned the peer on the roster: that pin is the operator's
+        # own now (it grants no pairing relay exception), and the notice says what it holds.
+        _rewrite(run.hq.config / "p2p.json",
+                 lambda data: data.setdefault("agents", {}).__setitem__(alias, _pin_of(run.srv_id)))
         run._daemon(run.hq)
         _wait(lambda: _logged(run, run.hq, LEGACY), "the legacy notice at start (listen unset)")
         assert "still pins that peer" in (run.evidence / "hq.daemon.log").read_text(errors="replace") \
@@ -660,7 +678,7 @@ def test_a_real_restart_finishes_a_proven_promotion_and_reports_old_state_truthf
 
         # The notice states what the roster holds now: no pin, then another key, each in
         # the daemon (listen unset again) and nowhere does it claim all traffic is lost.
-        other_key = run.srv.roster()["agents"][f"agent-{run.hq_id[:8]}"]
+        other_key = _pin_of(run.hq_id)
         for label, edit, expected in (
                 ("the pin is gone", lambda data: data["agents"].pop(alias),
                  "no pin for that peer is on this machine's roster"),
@@ -777,9 +795,10 @@ def test_the_first_ordinary_frame_is_delivered_to_a_listening_receiver_through_t
         # The receiver listens from its first start, before any pairing exists.
         _stop_daemon(run.hq)
         (run.hq.config / "p2p.json").write_text(json.dumps({"listen": True, "agents": {}}) + "\n")
-        # A receiver that listens through the run's relay (as the server is configured).
-        (run.hq.config / "relay.json").write_text(
-            json.dumps({"mode": "configured", "relays": [run.run.relay]}) + "\n")
+        # The receiver is NOT configured with the run's relay (no `relay.json`): the only thing
+        # that can give it that relay is the pairing, owning it continuously from the proof
+        # lease through the handoff and for as long as the pairing stands.
+        assert not (run.hq.config / "relay.json").exists(), "the receiver was preconfigured"
         run.hq.env["RUSTAIN_CONFIG_DIR"] = harness.operator_config_copy(run.hq.config)
         run._daemon(run.hq)
         srv = run.server_cli()

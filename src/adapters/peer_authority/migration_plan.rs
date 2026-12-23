@@ -1,33 +1,35 @@
-//! Read-only migration planning for the separated pairing authority (owner decision 46=A,
-//! batch 1 of the route-revision memo).
+//! Migration planning for the separated pairing authority (owner decision 46=A).
 //!
 //! An unreleased workspace may hold pairings whose ceremony wrote its **pin on the shared
-//! operator roster** (`p2p.json`), with the pin's owner recorded in the provenance store. The
-//! next batch moves pairing authority into the journal and removes only a pin that is proved
-//! to belong to the ceremony alone. This module answers, **without writing anything**, what
-//! that migration would do for the files as they are now:
+//! operator roster** (`p2p.json`), with the pin's owner recorded in the earlier provenance
+//! file (`legacy_provenance`, read-only). The migration (`migration`) moves pairing
+//! authority into the journal and removes only a pin that is proved to belong to the
+//! ceremony alone. This module answers, **without writing anything**, what that migration
+//! does for the files as they are now, and `migration` applies exactly this plan:
 //!
-//! * the exact authority tuple of every promoted pairing, the roster key the migration
-//!   expects to find, and who owns that pin according to the old provenance;
-//! * for each, the ordered steps and the post-image the migration intent would record;
+//! * the exact authority tuple of every promoted (or proven, still committing) pairing, the
+//!   roster key the migration expects to find, and who owns that pin according to the old
+//!   provenance;
+//! * for each, the ordered steps and the post-image the migration intent records;
 //! * which pairings the migration cannot decide (ambiguous, missing or unreadable
-//!   provenance, a pin that is gone, another committed pairing naming the same alias or key),
-//!   so they are held and their old provenance kept read-only;
+//!   provenance, a pin that is gone, a route that is not the pairing's exact write, another
+//!   pairing naming the same alias or key), so they are **held** for the operator's explicit
+//!   resolution (`rustain peer revoke`) and their old provenance is kept read-only;
 //! * whether the files can be trusted at all: a lock that cannot be taken, a directory sync
-//!   that fails, or an unreadable ledger, roster, route store or provenance store yields
+//!   that fails, or an unreadable ledger, roster, route store or migration record yields
 //!   [`PlanStatus::Unconfirmed`] and no entries, never an empty plan.
 //!
 //! The plan takes the roster lock and the durability barrier a decision takes (so it reads
 //! one confirmed snapshot), creates no file other than that lock, and changes no byte of the
-//! ledger, roster, routes or provenance. It decides nothing about collisions or revoke
-//! scope: those are owner question 47, and a same-key pin owned by both is reported as it is.
+//! ledger, roster, routes or provenance. A same-key pin the operator owns is reported as it
+//! is and always preserved: the roster is the operator's, the journal is the pairing's.
 
 use std::path::Path;
 
+use super::legacy_provenance::{self, PinOwners, ProvenanceState};
 use super::pair_journal::{Known, LedgerState, PairJournal, Snapshot};
-use super::pin_provenance::{PinOwners, ProvenanceState};
 use crate::domain::models::{P2pConfigState, PeerReachState};
-use crate::domain::services::pairing::{AuthorityTuple, Grant, GrantState};
+use crate::domain::services::pairing::{AuthorityTuple, Grant};
 
 /// Who owns the roster pin a promoted pairing wrote, from the old provenance record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub enum PinOwnership {
         /// A ceremony (this one or another) also claims the same pin.
         also_claimed_by_a_ceremony: bool,
     },
+    /// A proven pairing that was still committing when the old build stopped and had not
+    /// written its pin: there is nothing on the roster to classify.
+    NoPinYet,
     /// The provenance cannot say: held, with the reason.
     Undecidable(String),
 }
@@ -63,12 +68,9 @@ pub enum RouteStanding {
 /// One step of the migration, in the order it would run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationStep {
-    /// Record the exact tuple as committed pairing authority in the journal.
+    /// Keep the exact tuple as pairing authority in the journal (its saved route already
+    /// is that tuple's exact write), and mark the journal as journal-owned.
     EstablishJournalAuthority,
-    /// Write the pairing's exact route (the saved route is not that write yet).
-    StageExactRoute,
-    /// The saved route is already the exact write; nothing to stage.
-    RouteAlreadyExact,
     /// Remove the roster pin, conditionally on exactly this alias and key still being there.
     RemoveCeremonyOnlyPin {
         /// The roster alias.
@@ -106,6 +108,9 @@ pub enum RosterAfter {
 pub struct PlannedPairing {
     /// The exact tuple the journal would hold as authority.
     pub tuple: AuthorityTuple,
+    /// The pairing was still `Committing` (proven, marker not recorded): recovery finishes
+    /// it after the migration; only the pin classification applies to it here.
+    pub committing: bool,
     /// The key the roster must still name under the alias for the migration to proceed.
     pub expected_roster_key: String,
     /// Who owns that pin.
@@ -193,14 +198,16 @@ pub fn plan_migration(workspace: &Path) -> MigrationPlan {
         Ok(held) => held,
         Err(error) => return MigrationPlan::unconfirmed(error.to_string()),
     };
-    let plan = plan_from(&snapshot);
+    let provenance = legacy_provenance::load(&legacy_provenance::path_for(journal.config_path()));
+    let plan = plan_from(&snapshot, &provenance);
     drop(lock);
     plan
 }
 
-fn plan_from(snapshot: &Snapshot) -> MigrationPlan {
+/// The plan for a snapshot read under the roster lock after the barrier.
+pub(super) fn plan_from(snapshot: &Snapshot, provenance: &ProvenanceState) -> MigrationPlan {
     // The ledger, the roster and the saved routes must be readable for any plan. An
-    // unreadable provenance store is not: it holds every pairing, read-only.
+    // unreadable provenance file is not: it holds every pairing, read-only.
     if let P2pConfigState::Malformed { reason } = &snapshot.config {
         return MigrationPlan::unconfirmed(reason.clone());
     }
@@ -221,10 +228,16 @@ fn plan_from(snapshot: &Snapshot) -> MigrationPlan {
         LedgerState::Unreadable(reason) => return MigrationPlan::unconfirmed(reason.clone()),
     };
 
-    let promoted: Vec<&Grant> = ledger.committed().collect();
-    let mut pairings: Vec<PlannedPairing> = promoted
+    // Promoted pairings, and proven ones whose marker was not yet recorded.
+    let committing = ledger.committing();
+    let mut candidates: Vec<&Grant> = ledger.committed().collect();
+    candidates.extend(committing.iter());
+    let mut pairings: Vec<PlannedPairing> = candidates
         .iter()
-        .map(|grant| plan_pairing(snapshot, grant, &promoted))
+        .map(|grant| {
+            let is_committing = committing.iter().any(|c| c.ceremony == grant.ceremony);
+            plan_pairing(snapshot, provenance, grant, &candidates, is_committing)
+        })
         .collect();
     pairings.sort_by(|a, b| {
         (&a.tuple.alias, &a.tuple.peer, a.tuple.generation).cmp(&(
@@ -243,7 +256,7 @@ fn plan_from(snapshot: &Snapshot) -> MigrationPlan {
         })
         .collect();
 
-    let named: Vec<(&str, &str)> = promoted
+    let named: Vec<(&str, &str)> = candidates
         .iter()
         .map(|grant| (grant.alias.as_str(), grant.remote.as_str()))
         .collect();
@@ -277,11 +290,16 @@ fn roster_pin_count(snapshot: &Snapshot) -> usize {
     }
 }
 
-fn plan_pairing(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> PlannedPairing {
-    debug_assert_eq!(grant.state, GrantState::Committed);
+fn plan_pairing(
+    snapshot: &Snapshot,
+    provenance: &ProvenanceState,
+    grant: &Grant,
+    candidates: &[&Grant],
+    committing: bool,
+) -> PlannedPairing {
     let tuple = grant.tuple();
     let route = route_standing(snapshot, grant, &tuple);
-    let ownership = ownership_of(snapshot, grant, promoted);
+    let ownership = ownership_of(snapshot, provenance, grant, candidates, committing, route);
 
     let (steps, roster_after) = match &ownership {
         PinOwnership::Undecidable(reason) => (
@@ -290,12 +308,6 @@ fn plan_pairing(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> Plan
         ),
         owned => {
             let mut steps = vec![MigrationStep::EstablishJournalAuthority];
-            steps.push(match route {
-                RouteStanding::Exact | RouteStanding::NotApplicable => {
-                    MigrationStep::RouteAlreadyExact
-                }
-                RouteStanding::Missing | RouteStanding::Different => MigrationStep::StageExactRoute,
-            });
             let (alias, key) = (grant.alias.clone(), grant.remote.clone());
             match owned {
                 PinOwnership::CeremonyOnly => {
@@ -305,6 +317,7 @@ fn plan_pairing(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> Plan
                     });
                     (steps, RosterAfter::WithoutPin { alias, key })
                 }
+                PinOwnership::NoPinYet => (steps, RosterAfter::Unchanged),
                 _ => {
                     steps.push(MigrationStep::PreserveOperatorPin { alias, key });
                     (steps, RosterAfter::Unchanged)
@@ -315,6 +328,7 @@ fn plan_pairing(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> Plan
     PlannedPairing {
         expected_roster_key: grant.remote.clone(),
         tuple,
+        committing,
         ownership,
         route,
         roster_after,
@@ -342,10 +356,26 @@ fn route_standing(snapshot: &Snapshot, grant: &Grant, tuple: &AuthorityTuple) ->
     }
 }
 
-fn ownership_of(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> PinOwnership {
+fn ownership_of(
+    snapshot: &Snapshot,
+    provenance: &ProvenanceState,
+    grant: &Grant,
+    candidates: &[&Grant],
+    committing: bool,
+    route: RouteStanding,
+) -> PinOwnership {
     let hold = |why: &str| PinOwnership::Undecidable(why.to_owned());
+    // A pairing the old contract did not count as joined to its route gains no authority
+    // from the migration: the exact write it needs is not there (or not its own). A
+    // committing grant has not written its route yet; recovery does.
+    if !committing && matches!(route, RouteStanding::Missing | RouteStanding::Different) {
+        return hold(
+            "the saved route is not this pairing's exact write: the old contract did not count              it as paired, and the migration will not grant it new authority",
+        );
+    }
     match snapshot.pinned(&grant.alias, &grant.remote) {
         Known::Unknown => return hold("the roster cannot be read"),
+        Known::No if committing => return PinOwnership::NoPinYet,
         Known::No => {
             return hold(
                 "the roster no longer pins this alias and key: the old contract did not count \
@@ -354,16 +384,16 @@ fn ownership_of(snapshot: &Snapshot, grant: &Grant, promoted: &[&Grant]) -> PinO
         }
         Known::Yes => {}
     }
-    // Another promoted pairing naming the same alias under another key, or the same key
-    // under another alias, makes the pin's owner a collision (owner question 47), not a fact.
-    let rivals = promoted.iter().any(|other| {
+    // Another pairing naming the same alias under another key, or the same key under
+    // another alias, makes the pin's owner a collision, not a fact.
+    let rivals = candidates.iter().any(|other| {
         other.ceremony != grant.ceremony
             && ((other.alias == grant.alias) != (other.remote == grant.remote))
     });
     if rivals {
-        return hold("another promoted pairing names this alias or key differently");
+        return hold("another pairing names this alias or key differently");
     }
-    match &snapshot.provenance {
+    match provenance {
         ProvenanceState::Unreadable(reason) => {
             PinOwnership::Undecidable(format!("the pin provenance is unreadable: {reason}"))
         }

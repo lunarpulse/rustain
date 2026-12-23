@@ -1,4 +1,4 @@
-// A transaction of the handle the authority module exposes, named by its exposed path.
+// A transaction of the typed handle the authority module exposes, named by its exposed path.
 fn main() {
-    let _transaction = rustain::adapters::peer_authority::PairJournal::recover;
+    let _transaction = rustain::adapters::peer_authority::Pairings::recover;
 }

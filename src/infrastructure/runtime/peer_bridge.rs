@@ -28,11 +28,11 @@ use std::io::Write as _;
 
 use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
-use crate::adapters::cli::peer::{add, invite, list, ping, reaffirm, revoke, show};
+use crate::adapters::cli::peer::{add, invite, list, ping, revoke, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::peer_authority;
 use crate::adapters::peer_authority::RouteClear;
-use crate::adapters::peer_authority::{JournalError, PairJournal, RevokeOutcome};
+use crate::adapters::peer_authority::{JournalError, Pairings, RevokeOutcome};
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::{
@@ -42,7 +42,7 @@ use crate::domain::ports::PeerAddress;
 #[cfg(all(unix, feature = "p2p"))]
 use crate::domain::services::pairing::AuthorityTuple;
 use crate::domain::services::peer_admission::{
-    PeerImportVerdict, PeerRevokeVerdict, peer_import_verdict, peer_revoke_verdict, peer_roster,
+    PeerImportVerdict, PeerRevokeVerdict, peer_import_verdict,
 };
 use crate::domain::services::peer_reach_filter::{ReachRefusal, imported_reach};
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
@@ -131,7 +131,7 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             // and the saved routes says where this peer is reached and whether that
             // route is a pairing's. A pairing committed a moment later cannot turn
             // an ordinary decision into a bind of the paired route.
-            match resolve_ping_route(&workspace, &config_path, alias) {
+            match resolve_ping_route(&workspace, alias) {
                 Err(refusal) => {
                     writeln!(stdout, "{}", rows::ping_refusal_text(alias, &refusal))?;
                     anyhow::bail!("peer ping refused before anything was sent");
@@ -139,7 +139,6 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
                 Ok((_, _, _, true)) => {
                     run_cli_via_owner(
                         &workspace,
-                        &config_path,
                         alias,
                         PeerOwnerRequest::Ping {
                             alias: alias.clone(),
@@ -166,7 +165,6 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
         PeerAction::Probe { alias } => {
             run_cli_via_owner(
                 &workspace,
-                &config_path,
                 alias,
                 PeerOwnerRequest::Probe {
                     alias: alias.clone(),
@@ -203,20 +201,8 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             )
         }
         PeerAction::Show { alias } => {
-            let config = peer_authority::roster_at(&config_path);
-            show::render_peer_show(alias, &config, &relay, &mut stdout)
-        }
-        PeerAction::Reaffirm { alias } => {
-            let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-            let mut stdin = std::io::BufReader::new(std::io::stdin());
-            run_cli_reaffirm(
-                &workspace,
-                &config_path,
-                alias,
-                interactive,
-                &mut stdin,
-                &mut stdout,
-            )
+            let peers = peer_authority::effective_peers(&workspace);
+            show::render_peer_show(alias, &peers, &relay, &mut stdout)
         }
         PeerAction::Revoke { target, now } => {
             if *now {
@@ -228,72 +214,6 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
                 anyhow::bail!("peer revoke did not complete");
             }
             Ok(())
-        }
-    }
-}
-
-/// `peer reaffirm` on the CLI (R8b): show the fingerprint **already pinned** under `alias`,
-/// take an explicit confirm, and record the operator's ownership of exactly that key in one
-/// roster-locked transaction ([`peer_authority::reaffirm`]). No ticket is taken. It writes
-/// no room-journal event: it adds no pin and no revocation, and the allowlist's bytes do not
-/// change unless settling an owed revoke removed the confirmed pin and it is put back.
-///
-/// ⛔ Without a terminal it refuses and writes nothing, exactly as `peer add` does. `input`
-/// and `interactive` are what the terminal would be, so the refusal and the confirm are
-/// testable without one.
-pub(crate) fn run_cli_reaffirm(
-    workspace: &std::path::Path,
-    config_path: &std::path::Path,
-    alias: &str,
-    interactive: bool,
-    input: &mut impl std::io::BufRead,
-    out: &mut impl std::io::Write,
-) -> anyhow::Result<()> {
-    let config = peer_authority::roster_at(config_path);
-    let key = match &config {
-        P2pConfigState::Malformed { reason } => {
-            writeln!(out, "{}", reaffirm::unreadable_text(reason))?;
-            anyhow::bail!("peer reaffirm refused an unreadable allowlist");
-        }
-        P2pConfigState::Absent => None,
-        P2pConfigState::Present(peers) => peers
-            .iter()
-            .find(|peer| peer.id == alias)
-            .and_then(|peer| peer.pinned_key.clone()),
-    };
-    let Some(key) = key else {
-        writeln!(out, "{}", reaffirm::not_pinned_text(alias))?;
-        anyhow::bail!("peer reaffirm found no pin under that alias");
-    };
-    let peer_id = key
-        .peer_id()
-        .map_err(|error| anyhow::anyhow!("the pinned key does not derive a peer id: {error}"))?;
-    // ⛔ No terminal is not permission to proceed.
-    if !interactive {
-        writeln!(out, "{}", reaffirm::NO_TERMINAL_REFUSAL)?;
-        anyhow::bail!("peer reaffirm needs an interactive terminal");
-    }
-    let card = rows::reaffirm_card_text(alias, &peer_id);
-    if !add::confirm_on_terminal(&card, input, out)? {
-        writeln!(out, "{}", reaffirm::DECLINED)?;
-        anyhow::bail!("peer reaffirm was cancelled at the confirm");
-    }
-    match peer_authority::reaffirm(workspace, alias, &key) {
-        Ok(peer_authority::ReaffirmOutcome::Recorded { restored }) => {
-            writeln!(
-                out,
-                "{}",
-                reaffirm::recorded_text(alias, &peer_id, restored)
-            )?;
-            Ok(())
-        }
-        Ok(peer_authority::ReaffirmOutcome::Changed(why)) => {
-            writeln!(out, "{}", reaffirm::changed_text(alias, &why))?;
-            anyhow::bail!("peer reaffirm refused: the pinned key changed");
-        }
-        Err(error) => {
-            writeln!(out, "{}", reaffirm::unreadable_text(&error.to_string()))?;
-            anyhow::bail!("peer reaffirm could not complete");
         }
     }
 }
@@ -331,6 +251,12 @@ async fn run_cli_add(
             anyhow::bail!("peer add refused the ticket's network address");
         }
     };
+    // Question 47, option A: a pairing that names this alias or key differently refuses
+    // the import (the transaction re-decides it under the lock).
+    if let Some(reason) = peer_authority::pairing_conflict(workspace, alias, &offered_id) {
+        writeln!(out, "{}", add::AddRefusal::Conflict { reason }.message())?;
+        anyhow::bail!("peer add refused: a pairing on this host disagrees");
+    }
     match peer_import_verdict(alias, &decoded.offered_key, &config) {
         // Ruling P7 — the shipped flow early-returned here, and every daemon
         // restart changes the ephemeral port, so a restarted peer would have been
@@ -598,10 +524,9 @@ async fn run_cli_reach_refresh(
 /// from one read of the roster and of the saved routes.
 pub(crate) fn resolve_ping_route(
     workspace: &std::path::Path,
-    config_path: &std::path::Path,
     alias: &str,
 ) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode, bool), ping::PingRefusal> {
-    resolve_ping(workspace, config_path, alias)
+    resolve_ping(workspace, alias)
         .map(|(peer, address, relay, paired, _)| (peer, address, relay, paired))
 }
 
@@ -611,7 +536,6 @@ pub(crate) fn resolve_ping_route(
 /// unknown or unpinned alias must never produce a socket.
 pub(crate) fn resolve_ping_target(
     workspace: &std::path::Path,
-    config_path: &std::path::Path,
     alias: &str,
 ) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode), ping::PingRefusal> {
     resolve_ping(workspace, config_path, alias)
@@ -640,11 +564,6 @@ fn resolve_ping(
             return Err(ping::PingRefusal::LocalFault { reason });
         }
     };
-    let entry = peers
-        .iter()
-        .find(|peer| peer.id == alias)
-        .ok_or(ping::PingRefusal::UnknownAlias)?;
-    let peer_id = entry.pinned_identity().ok_or(ping::PingRefusal::Unpinned)?;
     // The one builder (AC4). ⛔ Never an inline map: the daemon listener and this
     // verb must read reach through the same symbol or they can disagree about who
     // is dialable.
@@ -767,7 +686,6 @@ pub(crate) async fn owner_call(
 /// the work and print exactly what it rendered.
 async fn run_cli_via_owner(
     workspace: &std::path::Path,
-    config_path: &std::path::Path,
     alias: &str,
     request: PeerOwnerRequest,
     out: &mut impl std::io::Write,
@@ -775,7 +693,7 @@ async fn run_cli_via_owner(
     use crate::adapters::cli::peer::probe;
 
     let probing = matches!(request, PeerOwnerRequest::Probe { .. });
-    if let Err(refusal) = resolve_ping_target(workspace, config_path, alias) {
+    if let Err(refusal) = resolve_ping_target(workspace, alias) {
         let text = if probing {
             probe::probe_refusal_text(alias, &refusal)
         } else {
@@ -923,7 +841,7 @@ struct StagedLease {
 /// carries and the reading a lease is judged by are the same boot and the same clock.
 #[cfg(all(unix, feature = "p2p"))]
 #[derive(Debug)]
-struct JournalClock(PairJournal);
+struct JournalClock(Pairings);
 
 #[cfg(all(unix, feature = "p2p"))]
 impl crate::adapters::iroh::LeaseClock for JournalClock {
@@ -991,9 +909,7 @@ impl OwnerCore {
         let workspace = self.workspace.clone();
         let alias = alias.to_owned();
         tokio::task::spawn_blocking(move || {
-            let config_path = workspace_p2p_config_path(&workspace);
-            let (peer, address, _relay, _paired, rev) =
-                resolve_ping(&workspace, &config_path, &alias)?;
+            let (peer, address, _relay, _paired, rev) = resolve_ping(&workspace, &alias)?;
             Ok((peer, address, rev))
         })
         .await
@@ -2237,7 +2153,7 @@ pub(crate) async fn record_pin(
             event: None,
         };
     }
-    if let Err(error) = pin_manually(workspace, config_path, alias, key) {
+    if let Err(error) = peer_authority::pin(config_path, alias, key) {
         return PeerOutcome {
             text: format!(
                 "The pin was recorded but .rustain/p2p.json could not be updated ({error}). \
@@ -2252,25 +2168,6 @@ pub(crate) async fn record_pin(
         text: add::pinned_text(alias, peer_id),
         failed: false,
         event: Some(event),
-    }
-}
-
-/// The operator's own pin. In a workspace that has paired it runs under the roster
-/// lock after every owed revoke is settled, so a revoke interrupted before its
-/// bookkeeping can never erase the pin the operator adds next.
-fn pin_manually(
-    workspace: &std::path::Path,
-    config_path: &std::path::Path,
-    alias: &str,
-    key: &PinnedKey,
-) -> Result<(), String> {
-    let journal = PairJournal::for_workspace(workspace);
-    if journal.exists() {
-        journal
-            .pin_after_owed_revokes(alias, key)
-            .map_err(|error| error.to_string())
-    } else {
-        peer_authority::pin(config_path, alias, key)
     }
 }
 
@@ -2316,21 +2213,21 @@ pub(crate) async fn record_key_mismatch(
     }
 }
 
-/// Journal a revocation, then remove the entry. Durable-first.
+/// Journal a revocation, then remove the peer. Durable-first.
 ///
-/// In a workspace that has paired, the removal is one locked journal transaction
-/// ([`PairJournal::revoke`]): the target is resolved against the roster **as it is
-/// under the lock** (never a snapshot taken before it), the fence is durable before
-/// anything is removed, and the pin and the pairing's saved route go together. A
-/// workspace that never paired takes the original path, byte for byte.
+/// The removal is one locked journal transaction ([`Pairings::revoke`]): the target is
+/// resolved against the **union** of the operator roster and the pairing journal as it is
+/// under the lock (never a snapshot taken before it, and the journal's own absence is
+/// established under that lock), the fence is durable before anything is removed, and the
+/// operator pin, the pairing's authority and its saved route go together. Success is
+/// reported only after the fence and both removals are durable. A source that cannot be
+/// read, or a target that names two peers, refuses and removes nothing.
 pub(crate) async fn revoke_peer(
     workspace: &std::path::Path,
-    config_path: &std::path::Path,
+    _config_path: &std::path::Path,
     target: &str,
 ) -> PeerOutcome {
-    let config = peer_authority::roster_at(config_path);
-    let journal = PairJournal::for_workspace(workspace);
-    let verdict = peer_revoke_verdict(target, &config);
+    let verdict = peer_authority::revoke_target(workspace, target);
     if let PeerRevokeVerdict::RefuseUnreadable { reason } = &verdict {
         return PeerOutcome {
             text: revoke::unreadable_text(reason),
@@ -2352,44 +2249,32 @@ pub(crate) async fn revoke_peer(
             }
         }
     }
-    if !journal.exists() {
-        return match verdict {
-            PeerRevokeVerdict::Remove { alias, peer_id } => {
-                if let Err(error) = peer_authority::unpin(config_path, &alias) {
-                    return PeerOutcome {
-                        text: format!(
-                            "The revocation was recorded but .rustain/p2p.json could not be \
-                             updated ({error}). This peer is STILL admitted. Re-run once the \
-                             file is writable."
-                        ),
-                        failed: true,
-                        event,
-                    };
-                }
-                PeerOutcome {
-                    text: rows::revocation_text(&alias, peer_id.as_ref()),
-                    failed: false,
-                    event,
-                }
-            }
-            _ => PeerOutcome {
-                text: revoke::nothing_recorded_text(target),
-                failed: false,
-                event: None,
-            },
-        };
-    }
+    let journal = Pairings::for_workspace(workspace);
     match journal.revoke(target) {
-        Ok(RevokeOutcome::Removed { alias, peer }) => {
-            // A pin that appeared after the first look (a crashed commit finished
-            // by the recovery of this very revoke's predecessors) is removed too,
-            // and is recorded like any other revocation.
+        Ok(RevokeOutcome::Removed {
+            alias,
+            peer,
+            operator_pin,
+            pairing,
+        }) => {
+            // A target that appeared after the first look (a crashed commit finished by
+            // the recovery of this very revoke's predecessors) is removed too, and is
+            // recorded like any other revocation.
             if event.is_none() {
                 event = record_revocation(workspace, &alias, &peer).await.ok();
             }
-            // The pin is gone, so admission already refuses; now this host's own
+            // Both owners are gone, so admission already refuses; now this host's own
             // route and warm connection go too.
             let mut text = rows::revocation_text(&alias, peer.as_ref());
+            text.push_str(&format!(
+                "\nRemoved: {}.",
+                match (operator_pin, pairing) {
+                    (true, true) => "the operator pin and the pairing",
+                    (true, false) => "the operator pin",
+                    (false, true) => "the pairing (no operator pin was recorded for it)",
+                    (false, false) => "the held earlier pairing",
+                }
+            ));
             if let Some(peer) = peer.as_ref()
                 && let Some(reason) = drop_owner_route(workspace, peer).await
             {
@@ -2409,87 +2294,34 @@ pub(crate) async fn revoke_peer(
             failed: false,
             event: None,
         },
-        Ok(RevokeOutcome::RosterUnreadable(reason)) => PeerOutcome {
-            text: revoke::unreadable_text(&reason),
+        Ok(RevokeOutcome::Refused(reason)) => PeerOutcome {
+            text: revoke::refused_text(&reason),
             failed: true,
             event: None,
         },
-        Err(JournalError::Unreadable(error)) => {
-            // An unreadable journal never blocks a revoke (removing trust must
-            // always be possible); it is said aloud: pairings still waiting stay
-            // refused until it is repaired.
-            let note = format!(
-                "\nPairing state could not be updated ({error}); pairings still waiting stay \
-                 refused until it is repaired."
-            );
-            // The saved route of a pairing goes too: by alias and by endpoint, so a
-            // pairing interrupted before its pin existed is covered as well.
-            let (route_aliases, route_peer) = match &verdict {
-                PeerRevokeVerdict::Remove { alias, peer_id } => {
-                    (vec![alias.clone()], peer_id.clone())
-                }
-                _ => (vec![target.to_owned()], PeerId::parse(target).ok()),
-            };
-            let route_note = peer_authority::clear_pairing_routes(
-                &workspace_p2p_reach_path(workspace),
-                config_path,
-                &route_aliases,
-                route_peer.as_ref(),
-            )
-            .err()
-            .map(|error| {
-                format!("\nThe pairing's saved route could not be removed yet ({error}); it is inert without the pin.")
-            })
-            .unwrap_or_default();
-            let note = format!("{note}{route_note}");
-            match verdict {
-                PeerRevokeVerdict::Remove { alias, peer_id } => {
-                    if let Err(error) = peer_authority::unpin(config_path, &alias) {
-                        return PeerOutcome {
-                            text: format!(
-                                "The revocation was recorded but .rustain/p2p.json could not be \
-                                 updated ({error}). This peer is STILL admitted. Re-run once \
-                                 the file is writable."
-                            ),
-                            failed: true,
-                            event,
-                        };
-                    }
-                    PeerOutcome {
-                        text: format!("{}{note}", rows::revocation_text(&alias, peer_id.as_ref())),
-                        failed: false,
-                        event,
-                    }
-                }
-                _ => PeerOutcome {
-                    text: format!("{}{note}", revoke::nothing_recorded_text(target)),
-                    failed: false,
-                    event: None,
-                },
-            }
-        }
         Err(error) => {
-            // The fence may be recorded and the removal still owed. Say which
-            // half stands, from the roster as it is now.
-            let still_pinned = matches!(
-                peer_revoke_verdict(target, &peer_authority::roster_at(config_path)),
-                PeerRevokeVerdict::Remove { .. }
+            // The fence may be recorded and the removal still owed. Say which half
+            // stands, from the union as it is now.
+            let still_named = matches!(
+                peer_authority::revoke_target(workspace, target),
+                PeerRevokeVerdict::Remove { .. } | PeerRevokeVerdict::RefuseUnreadable { .. }
             );
-            let text = if still_pinned {
+            let text = if still_named {
                 format!(
-                    "The revocation was recorded but it could not be completed ({error}). This \
-                     peer is STILL admitted. Re-run once the files are writable."
+                    "The revocation could not be completed ({error}). The peer may STILL be \
+                     admitted; the fence, if it was recorded, refuses it as soon as the state \
+                     can be read. Re-run `rustain peer revoke` once the files are writable."
                 )
             } else {
                 format!(
-                    "The peer is no longer admitted, but the saved route of its pairing could \
-                     not be removed yet ({error}). It is inert without the pin and will be \
-                     removed by the next pairing command; re-run `peer revoke` to retry now."
+                    "The peer is no longer admitted, but part of the removal could not be \
+                     completed yet ({error}). The rest is owed and is settled by the next \
+                     pairing command; re-run `peer revoke` to retry now."
                 )
             };
             PeerOutcome {
                 text,
-                failed: still_pinned,
+                failed: still_named,
                 event,
             }
         }
@@ -2591,7 +2423,7 @@ pub(crate) async fn peer_command(
         PeerCommandArgs::List { json } => {
             let mut buffer = Vec::new();
             let rendered = list::render_peer_list(
-                &peer_roster(&peer_authority::roster_at(&config_path)),
+                &peer_authority::effective_peers(&workspace).into_roster(),
                 list::listen_flag(&config_path),
                 &relay,
                 json,
@@ -2601,8 +2433,8 @@ pub(crate) async fn peer_command(
         }
         PeerCommandArgs::Show { alias } => {
             let mut buffer = Vec::new();
-            let config = peer_authority::roster_at(&config_path);
-            let rendered = show::render_peer_show(&alias, &config, &relay, &mut buffer);
+            let peers = peer_authority::effective_peers(&workspace);
+            let rendered = show::render_peer_show(&alias, &peers, &relay, &mut buffer);
             handler::show_peer_message(state, render_or_error(rendered, buffer));
         }
         PeerCommandArgs::Invite { ttl, name } => {
@@ -2694,6 +2526,14 @@ async fn raise_peer_add_confirm(
         Ok(reach) => reach,
         Err(refusal) => return handler::show_peer_message(state, refusal.message()),
     };
+    // Question 47, option A: a pairing that names this alias or key differently refuses
+    // the import before a card is raised.
+    if let Some(reason) = peer_authority::pairing_conflict(&workspace, alias, &offered_id) {
+        return handler::show_peer_message(
+            state,
+            crate::adapters::cli::peer::add::AddRefusal::Conflict { reason }.message(),
+        );
+    }
     match peer_import_verdict(alias, &ticket.offered_key, &config) {
         // Ruling P7 — an already-pinned key whose address changed gets a
         // reach-only refresh card. ⛔ Not a re-pin: the key is not up for
@@ -3372,7 +3212,7 @@ mod tests {
             journal.commit(&ceremony(1)).unwrap();
             pin_peer_in_workspace_config(&config_path, "plain", &test_key(5)).unwrap();
             let (_, address, _, paired) =
-                resolve_ping_route(workspace.path(), &config_path, "srv").expect("resolves");
+                resolve_ping_route(workspace.path(), "srv").expect("resolves");
             assert!(paired, "a paired route resolves as paired");
 
             // A refresh naming the same key must not turn it into an ordinary route.
@@ -3392,7 +3232,7 @@ mod tests {
             )
             .unwrap();
             let (_, after, _, still_paired) =
-                resolve_ping_route(workspace.path(), &config_path, "srv").expect("resolves");
+                resolve_ping_route(workspace.path(), "srv").expect("resolves");
             assert!(still_paired, "the refresh made the route ordinary");
             assert_eq!(
                 after, address,
@@ -3700,6 +3540,7 @@ mod tests {
 /// is felt on the very next probe over the same warm connection.
 #[cfg(all(test, unix, feature = "p2p"))]
 mod owner_tests {
+    use crate::adapters::peer_authority::PairJournal;
     use crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -5306,7 +5147,11 @@ mod owner_tests {
                 pause.reached.notified().await;
                 match change {
                     "revoke" => {
-                        peer_authority::unpin(&a.config(), "b").expect("revoke");
+                        crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
+                            &a.config(),
+                            "b",
+                        )
+                        .expect("revoke");
                     }
                     "replace" | "replace-after-answer" => {
                         if change == "replace-after-answer" {
@@ -5373,7 +5218,6 @@ mod owner_tests {
                 std::time::Duration::from_secs(30),
                 run_cli_via_owner(
                     a.dir.path(),
-                    &a.config(),
                     "b",
                     PeerOwnerRequest::Probe {
                         alias: "b".to_owned(),

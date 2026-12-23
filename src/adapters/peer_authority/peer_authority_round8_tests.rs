@@ -313,9 +313,9 @@ fn an_already_made_decision_stands_and_the_next_decision_sees_the_revoke() {
 }
 
 /// Journal creation races a reader that began with no journal: the reader is parked before
-/// its lock while **another process** pairs from nothing (journal, route and pin). Its
-/// answer is one coherent locked snapshot: the pairing, never the ceremony's pin with an
-/// absent ledger (an independent pin).
+/// its lock while **another process** pairs from nothing (journal and route). Its answer
+/// is one coherent locked snapshot: the pairing or nothing, never a half-made one (a route
+/// with an absent ledger).
 #[test]
 fn a_decision_that_began_before_the_first_journal_reads_one_coherent_snapshot() {
     let fx = Fx::new();
@@ -329,7 +329,7 @@ fn a_decision_that_began_before_the_first_journal_reads_one_coherent_snapshot() 
     let standing = decided.join().expect("join");
     assert!(
         matches!(standing, Standing::Pairing { .. }),
-        "the first ceremony's pin was read with an absent ledger: {standing:?}"
+        "the first ceremony's route was read with an absent ledger: {standing:?}"
     );
 }
 
@@ -385,7 +385,10 @@ fn decision_cost() {
                 let mut writes = 0_usize;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     authority::pin(&config, "noise", &key).expect("pin");
-                    authority::unpin(&config, "noise").expect("unpin");
+                    crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(
+                        &config, "noise",
+                    )
+                    .expect("unpin");
                     writes += 2;
                     std::thread::sleep(pause);
                 }

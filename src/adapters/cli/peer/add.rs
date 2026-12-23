@@ -36,6 +36,9 @@ pub enum AddRefusal {
     AlreadyPinnedAs { alias: String },
     /// The allowlist could not be parsed, so it is not a file to overwrite.
     Unreadable { reason: String },
+    /// A pairing (or a held earlier pairing) names this alias or key differently, or the
+    /// pairing state could not be confirmed: the two owners must not disagree.
+    Conflict { reason: String },
 }
 
 impl AddRefusal {
@@ -63,6 +66,12 @@ impl AddRefusal {
                 "Refusing to change .rustain/p2p.json: its current contents did not parse \
                  ({}). Nothing was written — fix the file first so nothing hand-edited is \
                  overwritten.",
+                sanitize_for_terminal(reason)
+            ),
+            Self::Conflict { reason } => format!(
+                "Refusing to pin: a pairing on this host disagrees ({}). Nothing was written. \
+                 `rustain peer list` shows both sources; `rustain peer revoke` removes a peer \
+                 from both.",
                 sanitize_for_terminal(reason)
             ),
         }

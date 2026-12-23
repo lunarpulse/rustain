@@ -14,11 +14,11 @@
 //! pairing only after it has verified **both** signed votes itself against what it
 //! saved when it showed the words ([`approvals`]) and this machine's own *yes*.
 //! From then until the evidence exists the peer is **not trusted**: the grant is a
-//! durable *probe-only* state outside ordinary admission (`PairJournal::begin_proving`:
+//! durable *probe-only* state outside ordinary admission (`Pairings::begin_proving`:
 //! no pin, no saved route, nothing message admission or the conversation reads). The
 //! peer must answer a probe through the agreed relay, and that answer is bound to the
 //! saved grant (ceremony, key, relay, generation); only then does
-//! `PairJournal::promote` write the paired route and the pin. The session then says
+//! `Pairings::promote` write the paired route and the committed marker. The session then says
 //! the pair is *currently admitted*, with the key, relay and generation that were
 //! proved; it never says this ceremony was published.
 //!
@@ -42,7 +42,7 @@ use crate::adapters::pair_client::{
 };
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
-use crate::adapters::peer_authority::{JournalError, Known, PairJournal, Saved};
+use crate::adapters::peer_authority::{JournalError, Known, Pairings, Saved};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
 use crate::domain::services::pairing::{
     AuthorityTuple, CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase,
@@ -259,7 +259,7 @@ impl Session {
         let (commands, inbox) = mpsc::channel();
         let worker = Worker {
             api: PairApi::new(env.rendezvous.clone()),
-            journal: PairJournal::for_workspace(&env.workspace),
+            journal: Pairings::for_workspace(&env.workspace),
             env,
             role,
             ceremony,
@@ -354,7 +354,7 @@ pub fn alias_for(key: &PublicKey) -> String {
 
 struct Worker {
     api: PairApi,
-    journal: PairJournal,
+    journal: Pairings,
     env: SessionEnv,
     role: Role,
     ceremony: CeremonyId,
@@ -849,11 +849,11 @@ enum Conclusion {
 /// key answered over the granted relay (the peer's probe path answers it from its
 /// own probe-only grant); the evidence must be for this grant's exact authority tuple
 /// (a candidate for the route revision it proposed), and only then does
-/// [`PairJournal::promote`] write the route and the pin under the roster lock. A
-/// failure before that ends the probe-only grant and nothing else: a pin or route this
-/// ceremony did not write is never touched.
+/// [`Pairings::promote`] write the route and the committed marker under the roster lock
+/// (the operator roster is never written). A failure before that ends the probe-only grant
+/// and nothing else: a pin or route this ceremony did not write is never touched.
 fn conclude(
-    journal: &PairJournal,
+    journal: &Pairings,
     owner: &dyn OwnerPort,
     ceremony: &CeremonyId,
     budget: Duration,
@@ -988,7 +988,7 @@ fn paired(proof: &Proof, rtt_ms: u64) -> Conclusion {
 /// confirmed ready, confirmed saved but not installed, or readiness unknown are three
 /// different sentences.
 fn handoff(
-    journal: &PairJournal,
+    journal: &Pairings,
     owner: &dyn OwnerPort,
     grant: &Grant,
     proof: &Proof,
@@ -1023,7 +1023,7 @@ fn handoff(
 /// barrier-confirmed snapshot and, where the pairing still stands, the owner's own
 /// answer about this exact tuple.
 fn settle_handoff(
-    journal: &PairJournal,
+    journal: &Pairings,
     owner: &dyn OwnerPort,
     grant: &Grant,
     proof: &Proof,
@@ -1097,15 +1097,15 @@ fn settle_handoff(
 /// read now. A fact that could not be read is said to be unknown, never absent.
 fn saved_facts(grant: &Grant, saved: &Saved) -> String {
     let alias = &grant.alias;
-    let pin = match saved.pin {
+    let pin = match saved.operator_pin {
         Known::Yes => format!(
-            "A pin for {alias} naming this peer IS on this machine's roster and still admits it \
-             (the roster's pin, whoever wrote it; not this pairing's)"
+            "A pin for {alias} naming this peer IS on this machine's operator roster and still \
+             admits it (your own pin; a pairing never writes it and ending one never removes it)"
         ),
         Known::No => format!("No pin for {alias} naming this peer is on this machine's roster"),
         Known::Unknown => format!(
-            "Whether a pin for {alias} naming this peer is on this machine's roster, and so \
-             whether it admits that peer, is unknown (the roster could not be read)"
+            "Whether an operator pin for {alias} naming this peer is on this machine's roster, \
+             and so whether it admits that peer, is unknown (the roster could not be read)"
         ),
     };
     let route = match saved.route {
@@ -1131,7 +1131,7 @@ fn saved_facts(grant: &Grant, saved: &Saved) -> String {
 /// stayed; anything partial, unreadable or not confirmed durable says it is uncertain
 /// and never "nothing was trusted".
 fn after_proof(
-    journal: &PairJournal,
+    journal: &Pairings,
     owner: &dyn OwnerPort,
     grant: &Grant,
     (proof, rtt_ms): (&Proof, u64),
@@ -1183,7 +1183,7 @@ fn after_proof(
 /// the grant this ceremony recorded is ended: a pin, a route or a later replacement that
 /// exists independently is never removed. When the end cannot be recorded the surface is
 /// told so (an unproven grant lapses on its own).
-fn withdraw(journal: &PairJournal, grant: &Grant, why: String) -> Conclusion {
+fn withdraw(journal: &Pairings, grant: &Grant, why: String) -> Conclusion {
     let mut detail = why;
     let ended = journal.cancel(&grant.ceremony);
     let mut unresolved = false;

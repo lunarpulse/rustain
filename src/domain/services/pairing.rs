@@ -952,9 +952,11 @@ pub enum GrantState {
     /// is ended by recovery when it is not proven in time.
     Proving,
     /// Matching evidence was bound to this grant and the promotion to ordinary
-    /// trust (route, then pin) is being staged (durable intent, evidence-gated).
+    /// trust (the paired route, then the committed marker) is being staged (durable
+    /// intent, evidence-gated). Nothing is admitted by it.
     Committing,
-    /// Promoted: the pin and the paired route are in place.
+    /// Promoted: the paired route is in place and the marker that records it is the
+    /// commit point of the pairing's authority. The operator roster is never written.
     Committed,
     /// Ended: revoked (even after it was committed), superseded or refused.
     /// Terminal.
@@ -1154,13 +1156,21 @@ pub enum LedgerRefusal {
     ProofMismatch,
 }
 
+/// The ledger's on-disk format. A ledger without the field (`0`) was written while a
+/// ceremony still wrote its pin on the shared roster; `1` is journal-owned pairing
+/// authority (owner decision 46=A), reached only through the crash-safe migration.
+pub const LEDGER_FORMAT: u32 = 1;
+
 /// One endpoint's private pairing state: grants, the revoke fences that
-/// supersede them, and revokes whose pin removal may still be outstanding.
+/// supersede them, and revokes whose removal (the operator pin and the pairing's
+/// route) may still be outstanding.
 ///
 /// The adapter persists it under the same lock as `p2p.json`, so a finalizer and
 /// a revoke are ordered by one serialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointLedger {
+    #[serde(default)]
+    format: u32,
     generation: u64,
     next_seq: u64,
     fences: Vec<Fence>,
@@ -1169,6 +1179,37 @@ pub struct EndpointLedger {
 }
 
 impl EndpointLedger {
+    /// A ledger created by this build: journal-owned authority from its first byte.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self {
+            format: LEDGER_FORMAT,
+            ..Self::default()
+        }
+    }
+
+    /// The on-disk format this ledger was written in (`0`: the shared-roster era).
+    #[must_use]
+    pub fn format(&self) -> u32 {
+        self.format
+    }
+
+    /// The migration to journal-owned authority is complete for this ledger.
+    pub fn mark_migrated(&mut self) {
+        self.format = LEDGER_FORMAT;
+    }
+
+    /// End a grant that the migration holds for an operator's decision: a promoted or
+    /// proven-committing grant becomes `Cancelled` and carries no authority. Live grants
+    /// are not touched.
+    pub fn end_authority(&mut self, ceremony: &CeremonyId) {
+        if let Some(grant) = self.grants.get_mut(&hex::encode(ceremony.0))
+            && matches!(grant.state, GrantState::Committed | GrantState::Committing)
+        {
+            grant.state = GrantState::Cancelled;
+        }
+    }
+
     fn superseded(&self, grant: &Grant) -> bool {
         self.fences
             .iter()
@@ -1426,9 +1467,9 @@ impl EndpointLedger {
         grant.state == GrantState::Proving && Self::unexpired(grant, now) && !self.superseded(grant)
     }
 
-    /// The route and the pin are in place: the **committed marker**, the commit point of
-    /// ordinary authority. The grant it replaces for the same alias or the same peer is
-    /// retired here (a replacement retires its predecessor, and nothing else does).
+    /// The route is in place: the **committed marker**, the commit point of the pairing's
+    /// authority. The grant it replaces for the same alias or the same peer is retired
+    /// here (a replacement retires its predecessor, and nothing else does).
     pub fn finish_commit(&mut self, ceremony: &CeremonyId) {
         let key = hex::encode(ceremony.0);
         let Some((alias, remote)) = self
@@ -1533,8 +1574,8 @@ impl EndpointLedger {
     /// Committed records that are not pairings here: no evidence ever promoted them (a
     /// predecessor's pin-on-votes commit that survived a crash before its probe), or
     /// they promoted a route without recording its revision. They grant no relay
-    /// exception and no owner routing; the pin and route they left are the operator's
-    /// to keep or revoke, and the operator is told to pair again.
+    /// exception and no owner routing; the roster pin they left is an ordinary operator
+    /// pin, to keep or revoke, and the operator is told to pair again.
     pub fn legacy_unproven(&self) -> impl Iterator<Item = &Grant> {
         self.grants
             .values()

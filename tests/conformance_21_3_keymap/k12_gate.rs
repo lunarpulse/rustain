@@ -98,7 +98,7 @@ const ALLOWLIST: &[Allow] = &[
     ("src/domain/services/team_policy.rs", &["Standing trust is granted from a sender's consent card ([a] Always allow)"], OWNER_PERMANENT, "standing-trust doctrine text, truth-checked against the consent card"),
     // `Tab` here is a browser-style tab (P2 matches the word), not a key
     ("src/infrastructure/runtime/event_loop.rs", &["Tab save timed out"], OWNER_PERMANENT, "a tab warning, not a key"),
-    ("src/adapters/cli/peer/rows.rs", &["         Awaiting your decision.  [y] Confirm and pin", "         Awaiting your decision.  [y] Update the address", "         Awaiting your decision.  [y] Confirm  [n] Cancel"], OWNER_PERMANENT, "shared CLI/TUI peer-add card copy: `cli` may not import `tui` (adapter ratchet); the keys are truth-checked against the Confirm rows by K11; the last is the CLI-only `peer reaffirm` card (a terminal prompt with no TUI counterpart)"),
+    ("src/adapters/cli/peer/rows.rs", &["         Awaiting your decision.  [y] Confirm and pin", "         Awaiting your decision.  [y] Update the address"], OWNER_PERMANENT, "shared CLI/TUI peer-add card copy: `cli` may not import `tui` (adapter ratchet); the keys are truth-checked against the Confirm rows by K11"),
     ("src/adapters/github_copilot/plan.rs", &["Model availability can depend on your Copilot plan or policy; if a model is refused, choose another with Ctrl+X, M."], OWNER_PERMANENT, "shared CLI/TUI Copilot hint: `github_copilot` may not import `tui` (adapter ratchet); `Ctrl+X, M` is the Model selector (docs/keyboard.md)"),
     // `[x]` / `[ ]` are checkbox markers, not keys
     ("src/adapters/tui/widgets/consolidation_card.rs", &["  [x] "], OWNER_PERMANENT, "checkbox markers, not keys"),
@@ -475,11 +475,11 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/filesystem/scratch_tests.rs",
     "src/adapters/hooks/tests.rs",
     "src/adapters/lsp_diagnostics/tests.rs",
+    "src/adapters/peer_authority/migration_apply_tests.rs",
     "src/adapters/peer_authority/migration_plan_tests.rs",
     "src/adapters/peer_authority/pair_journal_round4_tests.rs",
     "src/adapters/peer_authority/peer_authority_round6_tests.rs",
     "src/adapters/peer_authority/peer_authority_round8_tests.rs",
-    "src/adapters/peer_authority/pin_provenance_tests.rs",
     "src/adapters/responses/tests.rs",
     "src/adapters/tui/auth_outcome_tests.rs",
     "src/adapters/tui/decision_queue/cards_tests.rs",

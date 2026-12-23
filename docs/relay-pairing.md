@@ -130,20 +130,25 @@ Story 26.2, not the two-machine target):
    it ends with the grant). This machine composes its peer transport in place if the daemon
    had none (no restart, no roster edit), and probes the peer through the agreed
    relay. Only when the peer's signed answer arrives, from **that key**, over **that
-   relay**, for **that ceremony and generation**, are the route and the pin written
-   (together, under the roster lock) and the pair called *currently admitted*. If the
+   relay**, for **that ceremony and generation**, are the pairing's route written and its
+   committed marker recorded in the pairing journal (under the roster lock; the operator
+   roster `p2p.json` is never written) and the pair called *currently admitted*. If the
    daemon, the relay or the probe fails, or the grant expires, nothing was ever
    trusted: the pending grant is ended (only that grant: a pin or route you made
    yourself, even for the same peer, is never touched) and the screen says the pairing
    did not finish. When this machine cannot record that the pending grant ended, the
    screen says the cleanup is **unresolved** and what to check; the grant answers
-   probes only and lapses by itself. A crash anywhere in this window leaves no pin and
-   no route, and recovery ends the grant instead of finishing it. If the saved route
+   probes only and lapses by itself. A crash anywhere in this window leaves no authority,
+   and recovery ends the grant instead of finishing it (a proven promotion interrupted
+   after its evidence was recorded is finished, never repeated). If the saved route
    for the peer was changed by someone else while the proof ran (an address refresh),
    this pairing ends rather than overwrite it. A pairing recorded by an earlier build
    without that proof is not treated as paired: you are told to pair again, and its
-   pin is left for you to keep or revoke. The peer may still
-   list this machine; revoke it there with `rustain peer revoke`. A non-modal receipt
+   pin is left for you to keep or revoke. A pairing whose alias or key the operator roster
+   (or another pairing) names differently is refused: the two owners must not disagree, and
+   an existing disagreement is shown by `rustain peer list` and fails closed for exactly
+   those peers. The peer may still list this machine; revoke it there with `rustain peer
+   revoke`, which removes both your pin and the pairing. A non-modal receipt
    names the peer, relay, round trip, words, the proved key, the relay the answer took
    and the generation, and where to revoke (`rustain peer revoke <alias>`; a Mission
    Control roster `R` is 26.5's).
@@ -179,9 +184,10 @@ Which requests the daemon serves, and how far it will go:
   socket is not enough, and the same holds for the pairing frames of an attached
   writer: a client that attached with another key is shown one bit (*a pairing waits*),
   never the words, and cannot vote.
-- A paired peer's route comes from the route the pairing saved. A revoke removes the
-  pin **and** that saved route in one step, so putting the same alias and key back
-  by hand does not bring the route back. If the saved routes cannot be read in a
+- A paired peer's route comes from the route the pairing saved. A revoke fences the
+  pairing durably, then removes your pin (when you have one), the pairing and that saved
+  route under one lock, so putting the same alias and key back by hand does not bring
+  the route back. If the saved routes cannot be read in a
   workspace that has paired, `peer ping` sends nothing (it never falls back to a
   second endpoint).
 - `peer probe` reports a paired peer reached only when the answer came over the

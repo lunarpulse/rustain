@@ -46,7 +46,6 @@ pub mod invite;
 pub mod list;
 pub mod ping;
 pub mod probe;
-pub mod reaffirm;
 pub mod revoke;
 pub mod rows;
 pub mod share;
@@ -174,24 +173,14 @@ pub enum PeerAction {
         /// The alias to show.
         alias: String,
     },
-    /// Confirm that a pin on this host's roster is yours.
+    /// Remove a peer from this host: its operator pin and its pairing, together.
     ///
-    /// Shows the fingerprint **already pinned** under the alias and, on an explicit
-    /// confirm, records you as that pin's owner, independent of any pairing: a pairing's
-    /// revoke then never removes it. Needed for a pin typed into `.rustain/p2p.json` by
-    /// hand, or written by an older `peer add`, after a pairing journal exists here: such
-    /// a pin has no owner on record and is not admitted until reaffirmed. Takes no ticket.
-    ///
-    /// Requires an interactive terminal; there is no flag that skips the confirm. A key
-    /// that changed since the card was shown is refused and nothing is written.
-    Reaffirm {
-        /// The alias whose currently pinned key you confirm.
-        alias: String,
-    },
-    /// Remove a peer from the transport allowlist and record it.
-    ///
-    /// Their next frame is refused with no restart. It does not close an open
-    /// connection and does not reach anything already delivered.
+    /// The target is resolved against both owners under one lock and a fence is
+    /// recorded before anything is removed; success is reported only after the
+    /// fence and both removals are durable. Their next frame is refused with no
+    /// restart. It does not close an open connection and does not reach anything
+    /// already delivered. A source that cannot be read, or a target that names two
+    /// peers, refuses and writes nothing.
     Revoke {
         /// An alias, or a peer id that a configured entry derives.
         target: String,

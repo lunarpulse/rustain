@@ -2,6 +2,7 @@
 //! (R1–R3, R6) at the journal's shipped boundary: real files, real locks, and a
 //! failure injected at the **actual** parent-directory sync after a rename.
 
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 
 use super::*;
@@ -688,7 +689,7 @@ fn a_failed_directory_sync_after_the_intent_blocks_every_consumer_until_the_real
     assert!(!fx.restarted().recover_at_start());
     let saved = fx.journal.saved(&grant);
     assert!(
-        saved.unknown.is_some() && !saved.joined && saved.pin == Known::Unknown,
+        saved.unknown.is_some() && !saved.joined && saved.operator_pin == Known::Unknown,
         "{saved:?}"
     );
     assert_eq!(ledger_bytes(&fx), visible, "a blocked consumer wrote");
@@ -734,7 +735,10 @@ fn a_failed_directory_sync_after_the_marker_is_never_a_durable_success() {
         GrantState::Committed,
         "premise: the marker reads"
     );
-    assert!(fx.pinned_aliases().contains(&"srv".to_owned()));
+    assert!(
+        fx.pinned_aliases().is_empty(),
+        "the pairing never wrote the operator roster"
+    );
     assert!(
         fx.entry("srv")
             .is_some_and(|entry| entry.rev == grant.route_new)
@@ -768,7 +772,7 @@ fn unreadable_files_are_unknown_not_absent() {
         std::fs::write(&path, "{ not json").unwrap();
         let saved = fx.journal.saved(&grant);
         match damaged {
-            "pin" => assert_eq!(saved.pin, Known::Unknown, "{saved:?}"),
+            "pin" => assert_eq!(saved.operator_pin, Known::Unknown, "{saved:?}"),
             "route" => assert_eq!(saved.route, Known::Unknown, "{saved:?}"),
             _ => assert_eq!(saved.state, None, "{saved:?}"),
         }

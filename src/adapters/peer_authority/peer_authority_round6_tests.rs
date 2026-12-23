@@ -2,6 +2,7 @@
 //! at its shipped boundary: real files, real locks, a failure injected at the **actual**
 //! parent-directory sync after a rename, and the accessor every consumer goes through.
 
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 
 use super::*;
@@ -87,6 +88,14 @@ impl Fx {
         .unwrap();
     }
 
+    /// The revision of the saved route under `alias`.
+    pub(super) fn entry_rev(&self, alias: &str) -> Option<String> {
+        match load_workspace_p2p_reach(&self.reach()) {
+            PeerReachState::Present(store) => store.peer(alias).map(|reach| reach.rev.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn verdict(&self, seed: u8) -> PeerDialVerdict {
         authority::admission(self.ws(), &peer(seed))
     }
@@ -110,21 +119,21 @@ pub(super) fn configured() -> RelaySet {
     [RELAY.to_owned()].into_iter().collect()
 }
 
-// ── R5-262-01: a ceremony's pin is not ordinary authority before its marker ──────────
+// ── R5-262-01: a pairing is not authority before its marker ──────────────────────────
 
-/// The crash image after the route and the pin were written and before the committed
-/// marker was: the pin is on the roster and the ledger still says `Committing`. Nothing
-/// admits it, nothing dials it, and the accessor names the marker as what is missing.
-/// The operator's own pin beside it is usable throughout. The exact join (the recovery
-/// that records the marker) admits it, as the pairing, with its route revision.
+/// The crash image after the exact route was written and before the committed marker was:
+/// the route is on file and the ledger still says `Committing`. Nothing admits the peer,
+/// nothing dials it, and the operator roster was never written. The operator's own pin
+/// beside it is usable throughout. The exact join (the recovery that records the marker)
+/// admits it, as the pairing, with its route revision.
 #[test]
-fn a_ceremony_pin_without_its_committed_marker_admits_no_frame_until_the_exact_join() {
+fn a_route_without_its_committed_marker_admits_no_frame_until_the_exact_join() {
     let fx = Fx::new();
     fx.independent("mine", 4);
     fx.pending(1, "srv", 3);
     let grant = fx.journal.stage_commit(&id(1)).unwrap();
-    // The marker's write fails before anything reaches the disk: route and pin are in
-    // place, the ledger on disk still says `Committing`.
+    // The marker's write fails before anything reaches the disk: the route is in place,
+    // the ledger on disk still says `Committing`.
     fx.journal.fail_saves(0, false);
     assert!(matches!(fx.journal.recover(), Err(JournalError::Write(_))));
     fx.journal.heal_saves();
@@ -134,27 +143,29 @@ fn a_ceremony_pin_without_its_committed_marker_admits_no_frame_until_the_exact_j
     );
     assert!(
         matches!(&authority::roster(fx.ws()), P2pConfigState::Present(peers)
-            if peers.iter().any(|p| p.id == "srv" && p.pinned_identity() == Some(peer(3)))),
-        "premise: the ceremony's pin is visible"
+            if peers.iter().all(|p| p.id != "srv")),
+        "premise: a ceremony never writes the operator roster"
+    );
+    assert!(
+        fx.entry_rev("srv").as_deref() == Some(grant.route_new.as_str()),
+        "premise: the exact route is on file"
     );
 
     // Receiver admission, the dial map, owner routing and the route's identity.
     assert!(
-        matches!(&authority::standing(fx.ws(), &peer(3)),
-            Standing::Unknown(why) if why.component == Component::Marker),
+        matches!(&authority::standing(fx.ws(), &peer(3)), Standing::Absent(_)),
         "{:?}",
         authority::standing(fx.ws(), &peer(3))
     );
     assert!(
         !fx.admitted(3),
-        "a pin with no committed marker admitted a frame"
+        "a route with no committed marker admitted a frame"
     );
     let map = authority::dial_map(fx.ws(), &configured());
     assert!(
         map.get(&peer(3)).is_none(),
-        "an uncommitted pin was dialable"
+        "an uncommitted pairing was dialable"
     );
-    assert!(map.unconfirmed().is_some(), "and the map said why");
     assert!(authority::current_route(fx.ws(), &peer(3)).is_none());
     assert!(!authority::is_paired(fx.ws(), "srv"));
     // Control: the operator's own pin and route are untouched.
@@ -183,13 +194,19 @@ fn a_ceremony_pin_without_its_committed_marker_admits_no_frame_until_the_exact_j
     assert!(map.get(&peer(3)).is_some() && map.is_pairing_route(&peer(3)));
     assert_eq!(map.revision(&peer(3)), Some(grant.route_new.as_str()));
     assert!(fx.admitted(4));
+    assert!(
+        matches!(&authority::roster(fx.ws()), P2pConfigState::Present(peers)
+            if peers.iter().all(|p| p.id != "srv")),
+        "and the roster still has no pairing in it"
+    );
 }
 
 /// R2 / R5-262-01 at the **actual** directory sync, at each of the three writes: the
 /// proving record, the intent and the committed marker. While the sync stays failed the
 /// proof reader, the dial map, the manual pin and ordinary admission refuse anything the
-/// unconfirmed write would have made true; an operator-owned pin stays admitted and an
-/// explicit revoke stays possible; a successful real sync restores exactly the joined state.
+/// unconfirmed write would have made true; an operator pin nothing names stays admitted
+/// and an explicit revoke stays possible; a successful real sync restores exactly the
+/// joined state.
 #[test]
 fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_admission() {
     // ── Proving: the record is visible, not durable.
@@ -212,7 +229,7 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
     assert!(!authority::proving_peer(fx.ws(), &peer(3)));
     // Manual authority consumes owed revokes only after the barrier.
     assert!(matches!(
-        fx.journal.pin_after_owed_revokes("manual", &pinned(5)),
+        fx.journal.pin_operator("manual", &pinned(5)),
         Err(JournalError::DurabilityUnknown(_))
     ));
     // The operator's own pin and route, and an explicit revoke, keep working.
@@ -240,11 +257,9 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
     ));
     assert!(authority::proving_lease(fx.ws(), &id(1)).unwrap().is_some());
     assert!(authority::proving_peer(fx.ws(), &peer(3)));
-    fx.journal
-        .pin_after_owed_revokes("manual", &pinned(5))
-        .unwrap();
+    fx.journal.pin_operator("manual", &pinned(5)).unwrap();
 
-    // ── Intent: visible `Committing`, no pin yet; nothing is admitted or dialed on it.
+    // ── Intent: visible `Committing`, no marker yet; nothing is admitted or dialed on it.
     let fx = Fx::new();
     fx.independent("mine", 4);
     fx.pending(1, "srv", 3);
@@ -274,7 +289,7 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
     fx.journal.recover().unwrap();
     assert!(fx.admitted(3) && fx.admitted(4));
 
-    // ── Marker: the marker, the pin and the exact route are visible; none is durable.
+    // ── Marker: the marker and the exact route are visible; neither is durable.
     let syncs = Fx::recovery_syncs();
     let fx = Fx::new();
     fx.independent("mine", 4);
@@ -376,24 +391,23 @@ fn a_replacement_changes_metadata_before_the_final_file_sync() {
     );
 }
 
-/// R8b: the operator's ownership is its own complete replacement (marker and entry
-/// together), durable **before** the replacement that writes the pin.
+/// The operator's pin is one complete replacement of the roster and nothing else: no
+/// second file records an owner (the roster is the operator's, the journal the pairing's).
 #[test]
-fn an_operator_pin_writes_its_ownership_in_a_complete_replacement_before_the_pin() {
+fn an_operator_pin_is_one_complete_replacement_and_writes_no_ownership_file() {
     let fx = Fx::new();
     let _ = atomic_trace::take();
     pin_peer_in_workspace_config(&fx.config(), "mine", &pinned(4)).unwrap();
     let steps = atomic_trace::take();
-    let one = ["write", "metadata", "file-sync", "rename", "dir-sync"];
-    assert_eq!(steps, [one, one].concat(), "{steps:?}");
-    let owners = crate::adapters::peer_authority::pin_provenance::load(
-        &crate::adapters::peer_authority::pin_provenance::path_for(&fx.config()),
+    assert_eq!(
+        steps,
+        ["write", "metadata", "file-sync", "rename", "dir-sync"],
+        "{steps:?}"
     );
     assert!(
-        owners
-            .owners("mine", peer(4).as_str())
-            .is_some_and(|owners| owners.operator),
-        "{owners:?}"
+        !crate::adapters::peer_authority::legacy_provenance::path_for(&fx.config()).exists()
+            && !fx.journal.path.exists(),
+        "an operator pin created a second store"
     );
 }
 
@@ -428,10 +442,13 @@ fn an_exact_tuple_is_current_only_until_its_successor_commits() {
         authority::pairing_route_rev(fx.ws(), &peer(3)).as_deref(),
         Some(second.route_rev.as_str())
     );
-    remove_peer_from_workspace_config(&fx.config(), "srv").unwrap();
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Removed { pairing: true, .. })
+    ));
     assert!(
         !authority::is_current(fx.ws(), &second),
-        "a removed pin kept its tuple current"
+        "a revoked pairing kept its tuple current"
     );
     assert!(authority::pairing_route_rev(fx.ws(), &peer(3)).is_none());
 }

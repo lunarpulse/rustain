@@ -746,13 +746,26 @@ fn the_writer_is_atomic_and_not_world_readable() {
     }
 }
 
+/// The operator's removal, as `rustain peer revoke` makes it: the workspace is the
+/// roster's grandparent (`<workspace>/.rustain/p2p.json`).
+fn remove_peer_from_workspace_config(path: &std::path::Path, alias: &str) -> Result<(), String> {
+    use rustain::adapters::peer_authority::{Pairings, RevokeOutcome};
+    let workspace = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("a workspace");
+    match Pairings::for_workspace(workspace).revoke(alias) {
+        Ok(RevokeOutcome::Refused(why)) => Err(why),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// A file that does not parse is not a file to overwrite — the writer refuses
 /// and leaves it byte-identical.
 #[test]
 fn the_writer_refuses_an_unparseable_file_without_touching_it() {
-    use rustain::adapters::peer_authority::{
-        pin as pin_peer_in_workspace_config, unpin as remove_peer_from_workspace_config,
-    };
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let original = "{ this is not json";

@@ -1250,12 +1250,13 @@ async fn compose_p2p_listener(
     use crate::domain::ports::PeerTransport;
 
     // Story 26.2 — finish any interrupted pairing BEFORE this transport binds or
-    // admits a frame: an accepted decision whose pin and route were being staged is
-    // completed, and a revoke that was owed is finished before any finalizer. A
+    // admits a frame: the move to journal-owned pairing authority is finished, an accepted
+    // decision whose route and committed marker were being staged is completed, and a
+    // revoke that was owed is finished before any finalizer. A
     // workspace that never paired has no journal and this does nothing. An
     // unreadable journal does not take the listener down: pairings recorded there
     // simply stay unable to commit until it is repaired.
-    let pairing = crate::adapters::peer_authority::PairJournal::for_workspace(workspace);
+    let pairing = crate::adapters::peer_authority::Pairings::for_workspace(workspace);
     if pairing.exists()
         && let Err(error) = pairing.recover()
     {

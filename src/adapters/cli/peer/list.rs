@@ -1,6 +1,7 @@
 //! `rustain peer list` — the transport roster (Story 18.4b, AC5).
 //!
-//! Read-only over `.rustain/p2p.json`. ⛔ Not the room: a peer is a transport
+//! Read-only over the **effective** list: the operator roster (`.rustain/p2p.json`) and the
+//! current pairings, each row labelled with its source. ⛔ Not the room: a peer is a transport
 //! principal, never a room row, and this surface asserts no binding between a
 //! room node and a peer.
 
@@ -20,8 +21,8 @@ use crate::domain::services::peer_admission::PeerRoster;
 struct PeerListJson<'a> {
     schema_version: &'a str,
     config_path: &'a str,
-    /// One of `absent`, `empty`, `unreadable`, `populated` — the four allowlist
-    /// input states, kept distinct here for the same reason the human render
+    /// One of `absent`, `empty`, `unreadable`, `populated` — the four input
+    /// states, kept distinct here for the same reason the human render
     /// keeps them distinct.
     state: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,6 +51,14 @@ struct PeerRowJson {
     /// never zeroed and never inferred.
     peer_id: Option<String>,
     pinned: bool,
+    /// Who names the peer: `operator` (the roster), `pairing` (the pairing journal) or
+    /// `operator+pairing` (both, exactly this alias and key). The effective list includes
+    /// pairing authority even when `p2p.json` is unchanged.
+    source: &'static str,
+    /// Why the peer cannot be used now (a conflict between the owners, a held earlier
+    /// pairing, an owed revoke); absent when it is decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unresolved: Option<String>,
 }
 
 const CONFIG_PATH: &str = ".rustain/p2p.json";
@@ -82,6 +91,8 @@ pub fn render_peer_list(
                     alias: sanitize_for_terminal(&row.alias),
                     peer_id: row.peer_id.as_ref().map(|id| id.as_str().to_owned()),
                     pinned: row.is_pinned(),
+                    source: row.source.label(),
+                    unresolved: row.unresolved.as_deref().map(sanitize_for_terminal),
                 })
                 .collect(),
         ),

@@ -3425,12 +3425,9 @@ impl AttachServer {
         };
 
         let workspace = self.core.workspace.clone();
-        let config_path = crate::infrastructure::paths::workspace_p2p_config_path(&workspace);
         let (peer_id, _address, _relay) =
             match crate::infrastructure::runtime::peer_bridge::resolve_ping_target(
-                &workspace,
-                &config_path,
-                alias,
+                &workspace, alias,
             ) {
                 Ok(target) => target,
                 Err(crate::adapters::cli::peer::ping::PingRefusal::UnknownAlias) => {

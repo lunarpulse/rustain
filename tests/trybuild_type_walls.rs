@@ -49,8 +49,9 @@ const WALLS: &[(&str, Option<&str>)] = &[
         Some("tests/trybuild/execution_sandbox/sibling_fails.rs"),
     ),
     // Story 26.2 W8 — the storage behind `peer_authority` is private: a raw storage import,
-    // a renamed alias of it, a transaction called through its path, and its former public
-    // path all fail to compile; the exposed boundary compiles (`boundary_pass`).
+    // a renamed alias of it, a transaction called through its path, its former public path
+    // and the private journal type itself all fail to compile; the exposed boundary (the
+    // typed `Pairings` handle) compiles (`boundary_pass`).
     (
         "tests/trybuild/peer_authority/boundary_pass.rs",
         Some("tests/trybuild/peer_authority/raw_module_import_fails.rs"),
@@ -66,6 +67,10 @@ const WALLS: &[(&str, Option<&str>)] = &[
     (
         "tests/trybuild/peer_authority/removed_public_path_pass.rs",
         Some("tests/trybuild/peer_authority/removed_public_path_fails.rs"),
+    ),
+    (
+        "tests/trybuild/peer_authority/journal_handle_pass.rs",
+        Some("tests/trybuild/peer_authority/journal_handle_fails.rs"),
     ),
 ];
 

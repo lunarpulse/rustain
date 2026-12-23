@@ -117,19 +117,34 @@ pub(crate) async fn attach_one_shot_observer(
     OneShotAttachError,
 > {
     let socket = crate::infrastructure::paths::daemon_socket_path(workspace)?;
+    let signer = IdentityKeyStore::new(crate::infrastructure::paths::data_dir()?)
+        .load_or_generate()
+        .map_err(|error| anyhow::anyhow!("this host's identity key did not load: {error}"))?;
+    attach_one_shot_observer_at(&socket, &signer).await
+}
+
+/// [`attach_one_shot_observer`] over an explicit socket and identity: the same connect and
+/// handshake, with the two things the workspace and the host would otherwise name given.
+pub(crate) async fn attach_one_shot_observer_at(
+    socket: &Path,
+    signer: &crate::adapters::rap::AgentSigner,
+) -> std::result::Result<
+    (
+        tokio::net::unix::OwnedReadHalf,
+        tokio::net::unix::OwnedWriteHalf,
+    ),
+    OneShotAttachError,
+> {
     let stream = UnixStream::connect(socket)
         .await
         .map_err(|_| OneShotAttachError::NoDaemon)?;
     let (mut reader, mut writer) = stream.into_split();
-    let signer = IdentityKeyStore::new(crate::infrastructure::paths::data_dir()?)
-        .load_or_generate()
-        .map_err(|error| anyhow::anyhow!("this host's identity key did not load: {error}"))?;
     answer_attach_challenge(
         &mut reader,
         &mut writer,
         true,
         ConnectionTier::TrustedLocal,
-        &signer,
+        signer,
     )
     .await
     .context("observer attach handshake")?;

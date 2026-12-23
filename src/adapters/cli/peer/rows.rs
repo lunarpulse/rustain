@@ -25,7 +25,9 @@ use crate::domain::models::{
     FrameOutcome, PathObservation, PeerAdmissionOutcome, PeerId, PeerTicket, PinnedKey,
     RelayConfigState, RelayMode, peer_fingerprint,
 };
-use crate::domain::services::peer_admission::{PeerRoster, PeerRosterRow, ROTATED_KEY_DOCTRINE};
+use crate::domain::services::peer_admission::{
+    PeerRoster, PeerRosterRow, ROTATED_KEY_DOCTRINE, RosterSource,
+};
 
 /// Schema version for `peer list --json`, following the `session list` idiom.
 ///
@@ -247,8 +249,21 @@ pub fn roster_line(row: &PeerRosterRow, alias_width: usize) -> String {
     let alias = sanitize_for_terminal(&row.alias);
     let pad = alias_width.saturating_sub(alias.chars().count());
     let id = short_peer_id(row.peer_id.as_ref());
-    if row.is_pinned() {
-        format!("- {alias}{:pad$} ({id}): pinned", "", pad = pad)
+    // The operator's own pin keeps its plain word; a pairing's authority says whose it is.
+    let source = match row.source {
+        RosterSource::Operator => "",
+        RosterSource::Pairing => " by pairing",
+        RosterSource::Both => " (operator and pairing)",
+    };
+    if let Some(why) = &row.unresolved {
+        format!(
+            "- {alias}{:pad$} ({id}): unresolved{source} — {}",
+            "",
+            sanitize_for_terminal(why),
+            pad = pad
+        )
+    } else if row.is_pinned() {
+        format!("- {alias}{:pad$} ({id}): pinned{source}", "", pad = pad)
     } else {
         format!(
             "- {alias}{:pad$} ({id}): no pinned key — admits nobody",
@@ -305,26 +320,6 @@ pub fn confirm_card_text(alias: &str, ticket: &PeerTicket, peer_id: &PeerId) -> 
          Confirming pins this key. It says who may reach this host — not that\n\
          what they send is true.\n\n\
          Awaiting your decision.  [y] Confirm and pin  [n] Cancel\n",
-    );
-    out
-}
-
-/// The confirm card of `peer reaffirm`: the fingerprint **already pinned** under `alias`.
-/// Nothing on it is new or claimed: no ticket, no address, no expiry.
-#[must_use]
-pub fn reaffirm_card_text(alias: &str, peer_id: &PeerId) -> String {
-    let alias = sanitize_for_terminal(alias);
-    let fingerprint = peer_fingerprint(peer_id);
-    let mut out = format!("Reaffirm peer — {alias}\n\n");
-    let _ = writeln!(
-        out,
-        "  fingerprint    {fingerprint}   ({FINGERPRINT_ENCODING})   (pinned now)"
-    );
-    out.push_str(
-        "\nThis key is already pinned under that alias and is not changing.\n\
-         Confirming records you as its owner, independent of any pairing: a pairing's\n\
-         revoke will no longer remove it. It does not say what the peer sends is true.\n\n\
-         Awaiting your decision.  [y] Confirm  [n] Cancel\n",
     );
     out
 }
