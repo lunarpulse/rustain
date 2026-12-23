@@ -46,11 +46,10 @@ When enabled, protocol 19 has trusted-local current-writer frames to list
 held messages and release or discard one. Decisions are tied to the listed
 generation, and release rechecks pairing authority; stale, expired, revoked,
 or otherwise invalid releases are refused. Read-only, non-writer and peer-tier
-attachments cannot use these frames. **The interactive held-message writer UI
-and S-THREAD conversation read/compose UI are not wired at this revision**:
-the protocol frames and inert widget are not an operator-facing workflow.
-Do not treat opt-in as ready to land until both writer surfaces exist.
-The sender's [CLI](p2p.md#paired-conversation) cannot release a held item.
+attachments cannot use these frames. The standalone and attached writer TUI
+surfaces provide held-message decisions and a conversation read/compose view;
+use `/talk <peer>` to open a peer conversation. The sender's
+[CLI](p2p.md#paired-conversation) cannot release a held item.
 
 The daemon keeps a private sender attempt record under the user data directory.
 If it cannot open that record safely, conversation stays off. Receipts report

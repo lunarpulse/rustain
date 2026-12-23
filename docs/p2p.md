@@ -28,7 +28,7 @@ The conversation path is separate from `ping` and `share`. A confirmed current
 pairing, a running peer-transport daemon and explicit conversation opt-in on
 **both** hosts are required; a pin alone is not a pairing. See
 [daemon configuration](daemon.md#paired-conversation-policy) for the
-operator-owned policy and the current writer-surface limitation.
+operator-owned policy and writer surfaces.
 
 ```sh
 printf '%s' 'Please check the deployment' | rustain peer send server
