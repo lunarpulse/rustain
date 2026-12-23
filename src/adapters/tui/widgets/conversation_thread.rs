@@ -334,8 +334,20 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
         }
         // The newest turn alone can be taller than the room: keep its head and tail.
         if visible_rows.len() > room && room > 0 {
+            // Its head names who said it, from the typed origin, so it always stays; the
+            // rest is the tail of the body (the part nearest the reply field).
+            let head = visible_rows
+                .iter()
+                .rposition(|row| row.kind == RowKind::TurnHead)
+                .map(|at| visible_rows[at].clone());
             let cut = visible_rows.len() - room;
             visible_rows.drain(..cut);
+            if let Some(head) = head
+                && room >= 2
+                && visible_rows.first().is_some_and(|row| row != &head)
+            {
+                visible_rows[0] = head;
+            }
         }
     }
     let _ = earlier;

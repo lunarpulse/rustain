@@ -30,7 +30,8 @@ use crate::adapters::daemon::protocol::{
     PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
 };
 use crate::adapters::tui::conversation_thread::{
-    Compose, ComposeRefusal, Lease, SendPlan, SendResult, ThreadModel, receipt_words, stage_line,
+    Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, ThreadModel, receipt_words,
+    stage_line,
 };
 use crate::adapters::tui::decision_queue::peer_message::{self, PeerMessagePayload};
 use crate::adapters::tui::keymap::Key;
@@ -382,11 +383,16 @@ pub fn decide(state: &mut TuiState, payload: &PeerMessagePayload, release: bool)
     });
 }
 
-fn frame_for(request: &Request, tracked: &[Tracked]) -> Option<ClientFrame> {
+fn frame_for(
+    request: &Request,
+    tracked: &[Tracked],
+    models: &BTreeMap<String, ThreadModel>,
+) -> Option<ClientFrame> {
     Some(match request {
         Request::Thread(alias) => ClientFrame::HeldPeerMessages {
             action: HeldPeerAction::Thread {
                 alias: alias.clone(),
+                cursor: models.get(alias).and_then(|model| model.cursor().cloned()),
             },
         },
         Request::HeldList => ClientFrame::HeldPeerMessages {
@@ -517,7 +523,7 @@ fn tick_pump(state: &mut TuiState, now: Instant) {
     } else {
         return;
     };
-    let Some(frame) = frame_for(&request, &ui.tracked) else {
+    let Some(frame) = frame_for(&request, &ui.tracked, &ui.models) else {
         return;
     };
     ui.in_flight = Some(InFlight {
@@ -573,7 +579,11 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
             model.set_host(&host);
             host.clone_into(&mut ui.host);
             let first = model.cursor().is_none();
-            model.apply(watch, now_ms);
+            // A refused read (a cursor of another session, or one no longer served) is read
+            // again from scratch; nothing was applied.
+            if let Applied::Refused(_) = model.apply(watch, now_ms) {
+                model.forget_cursor();
+            }
             model.set_open_asks(open_asks, now_ms);
             ui.asks.insert(alias.clone(), model.open_asks().len());
             // An ask waiting for a reply is selected the first time the thread is read, never

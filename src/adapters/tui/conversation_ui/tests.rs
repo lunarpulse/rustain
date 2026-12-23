@@ -56,7 +56,7 @@ fn opened() -> TuiState {
     assert!(matches!(
         tick(&mut state).as_slice(),
         [ClientFrame::HeldPeerMessages {
-            action: HeldPeerAction::Thread { alias }
+            action: HeldPeerAction::Thread { alias, .. }
         }] if alias == "srv"
     ));
     on_held(&mut state, empty_thread("srv"));
@@ -82,6 +82,8 @@ fn enter_is_a_newline_and_only_ctrl_x_enter_sends_once_with_the_chosen_delivery(
             .all(|frame| !matches!(frame, ClientFrame::PeerOwner { .. })),
         "a bare Enter sent"
     );
+    // The held-list read that went out meanwhile is answered.
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
     // The Delivery row: Tab, Right (queue), back to the text.
     press(&mut state, &[Key::Tab, Key::Right, Key::Tab]);
     press(&mut state, &[Key::Ctrl('x'), Key::Enter]);

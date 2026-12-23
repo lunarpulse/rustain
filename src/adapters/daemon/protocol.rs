@@ -1196,6 +1196,10 @@ pub enum HeldPeerAction {
     /// held text is the writer's to read.
     Thread {
         alias: String,
+        /// Where the reader's view stands; `None` reads a reset snapshot. A cursor that is
+        /// foreign, from another session or no longer retained is answered with a reset or
+        /// a refusal, never with a gap.
+        cursor: Option<crate::domain::models::conversation_delivery::Cursor>,
     },
     /// Release or discard one message at the generation the decision was prepared
     /// against; a message that changed since is refused, never decided.

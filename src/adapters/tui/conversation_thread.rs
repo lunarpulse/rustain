@@ -169,6 +169,11 @@ impl ThreadModel {
         self.cursor.as_ref()
     }
 
+    /// The next read starts from a reset: the view's cursor is no longer served.
+    pub fn forget_cursor(&mut self) {
+        self.cursor = None;
+    }
+
     #[must_use]
     pub fn omitted(&self) -> u64 {
         self.omitted + self.dropped_from_view

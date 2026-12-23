@@ -413,6 +413,12 @@ impl ConversationReceiver {
         std::sync::Arc::clone(&self.changed)
     }
 
+    /// The local alias of `peer` while its pairing stands (a fresh decision, never a cache).
+    #[must_use]
+    pub fn alias_of(&self, peer: &PeerId) -> Option<String> {
+        self.authority.qualified(peer).map(|grant| grant.alias)
+    }
+
     /// The grant `key`'s item was admitted under, while it is still held.
     #[must_use]
     pub fn grant_of(&self, key: &ItemKey) -> Option<GrantId> {

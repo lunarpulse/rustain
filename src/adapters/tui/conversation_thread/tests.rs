@@ -624,3 +624,42 @@ fn an_answer_on_the_stage_keeps_its_verified_label_outside_the_escaped_text() {
     );
     assert!(block.iter().all(|row| !row.contains('\u{1b}')));
 }
+
+#[test]
+fn a_peer_turn_taller_than_the_room_keeps_its_verified_head_and_the_tail_of_its_body() {
+    let body = (1..=12)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut view = model();
+    view.apply(
+        reset(
+            vec![from_peer("m1", DeliveryIntent::Text, &body)],
+            Vec::new(),
+            1,
+        ),
+        1_000,
+    );
+    let compose = Compose::new(Lease::Writer);
+    let frame = ThreadFrame {
+        model: &view,
+        compose: &compose,
+        peer: PeerState {
+            words: "working".to_owned(),
+            idle: false,
+        },
+        now_ms: 2_000,
+    };
+    let rows = layout(&frame, 56, 9);
+    let text: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
+    assert!(rows.len() <= 9, "{text:?}");
+    assert!(
+        text.iter()
+            .any(|row| row.contains("srv (peer, unverified) -> you")),
+        "the label is the turn's own, and it stays: {text:?}"
+    );
+    assert!(
+        text.iter().any(|row| row.contains("line 12")),
+        "the tail of the body is what shows: {text:?}"
+    );
+}

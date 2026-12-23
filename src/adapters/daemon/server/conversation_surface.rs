@@ -12,8 +12,9 @@ use crate::adapters::daemon::protocol::{
 };
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
-    DecisionOutcome, DeliveryReceipt, HeldDecision, HeldReason, ItemKey, MessageId, Origin,
-    PrincipalKey, QuotaScope, ReadHandle, ReadScope, ThreadId, WatchResult, WriterLease,
+    Cursor, DecisionOutcome, DeliveryReceipt, EventKind, HeldDecision, HeldReason, ItemKey,
+    MessageId, Origin, Principal, PrincipalKey, QuotaScope, ReadHandle, ReadScope, ThreadId,
+    WatchResult, WriterLease,
 };
 
 /// Called when a released reply consumed its ask: `(peer, thread, ask, reply)`, so the
@@ -120,43 +121,62 @@ impl ConversationSurface {
         HeldPeerOutcome::Items { items }
     }
 
-    /// One peer's conversation: a fresh reset snapshot of what `alias` sent (held items
-    /// included, with their receipts) and the asks still waiting for this side. Every read
-    /// is a reset, so a late reader neither misses nor double-counts an event. Attempts of
-    /// the sender's own record are body-free and carry no peer, so they are not part of
-    /// this read; the sender's receipts come from `Observe`.
-    fn thread(&self, alias: &str) -> HeldPeerOutcome {
-        let handle = ReadHandle::authorize(ReadScope::Session, self.receiver.incarnation());
-        let read = self
-            .receiver
-            .with_mailbox(|mailbox| match mailbox.watch(&handle, None) {
-                WatchResult::Reset { snapshot, next } => {
-                    Some((snapshot, next, mailbox.reply_wanted()))
-                }
-                _ => None,
-            });
-        let Some((mut snapshot, next, wanted)) = read else {
-            return HeldPeerOutcome::Refused {
-                reason: "The conversation could not be read.".to_owned(),
-            };
-        };
-        let from_peer =
+    /// One peer's conversation from `cursor` (the beginning of what is retained when there is
+    /// none): the events since, or a reset snapshot of what `alias` sent (held items included,
+    /// with their receipts) when the mailbox no longer holds that far back. Only an arrival carries a body, and only the arrivals of `alias` are passed;
+    /// every other event is ids and receipts, which the reader matches against what it
+    /// holds. A reader that keeps its cursor sees a message after the scheduler took it,
+    /// which a snapshot of the waiting items alone would never show again. The asks still
+    /// waiting for this side are those of `alias`'s pairing. The sender's own attempts are
+    /// body-free and carry no peer, so their receipts come from `Observe`, not from here.
+    fn thread(&self, alias: &str, cursor: Option<Cursor>) -> HeldPeerOutcome {
+        let incarnation = self.receiver.incarnation();
+        let handle = ReadHandle::authorize(ReadScope::Session, incarnation);
+        // A first read starts from the beginning of what the mailbox still retains: the
+        // events carry every arrival, so a message the scheduler already took is still in the
+        // thread. Only when history reaches back no further does the mailbox answer a reset
+        // snapshot, and it says how much it no longer holds.
+        let cursor = cursor.unwrap_or(Cursor {
+            incarnation,
+            scope: ReadScope::Session,
+            seq: 0,
+        });
+        let (result, wanted) = self.receiver.with_mailbox(|mailbox| {
+            (
+                mailbox.watch(&handle, Some(&cursor)),
+                mailbox.reply_wanted(),
+            )
+        });
+        let from_alias =
             |origin: &Origin| matches!(origin, Origin::Peer { alias: a, .. } if a == alias);
-        snapshot.items.retain(|held| from_peer(held.item.origin()));
-        snapshot.attempts.clear();
-        let wanted_here: Vec<_> = wanted
+        let watch = match result {
+            WatchResult::Reset { mut snapshot, next } => {
+                snapshot.items.retain(|held| from_alias(held.item.origin()));
+                snapshot.attempts.clear();
+                WatchResult::Reset { snapshot, next }
+            }
+            WatchResult::Events { mut events, next } => {
+                events.retain(|event| match &event.kind {
+                    EventKind::Arrived(item) => from_alias(item.origin()),
+                    EventKind::Item { .. } => true,
+                    EventKind::Attempt { .. } => false,
+                });
+                WatchResult::Events { events, next }
+            }
+            refused @ WatchResult::Refused(_) => refused,
+        };
+        let open_asks = wanted
             .into_iter()
             .filter(|(ask, _)| {
-                snapshot.items.iter().any(|held| {
-                    held.item.message() == &ask.message && held.item.thread() == &ask.thread
-                })
+                matches!(&ask.asker, Principal::Paired { peer, .. }
+                    if self.receiver.alias_of(peer).as_deref() == Some(alias))
             })
             .collect();
         HeldPeerOutcome::Thread {
             alias: alias.to_owned(),
             host: self.receiver.local().as_str().to_owned(),
-            watch: WatchResult::Reset { snapshot, next },
-            open_asks: wanted_here,
+            watch,
+            open_asks,
         }
     }
 
@@ -165,7 +185,7 @@ impl ConversationSurface {
     pub async fn handle(&self, epoch: u64, action: HeldPeerAction) -> HeldPeerOutcome {
         match action {
             HeldPeerAction::List => self.list(),
-            HeldPeerAction::Thread { alias } => self.thread(&alias),
+            HeldPeerAction::Thread { alias, cursor } => self.thread(&alias, cursor),
             HeldPeerAction::Decide {
                 peer,
                 message,
@@ -281,6 +301,11 @@ mod tests {
             crate::adapters::daemon::server::monotonic_ms(),
             standing.clone(),
         ));
+        arrive(&receiver, &peer, id).await;
+        (receiver, peer)
+    }
+
+    async fn arrive(receiver: &Arc<ConversationReceiver>, peer: &PeerId, id: &str) {
         receiver
             .admit(
                 &Allow,
@@ -295,13 +320,12 @@ mod tests {
                     source_incarnation: SessionIncarnation::from_bytes([2; 16]),
                     destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
                     grant: GrantId::parse("g1").unwrap(),
-                    body: "please look".into(),
+                    body: format!("please look {id}"),
                     valid_for_ms: 600_000,
                     arrived: std::time::Instant::now(),
                 },
             )
             .await;
-        (receiver, peer)
     }
 
     fn surface(receiver: &Arc<ConversationReceiver>) -> ConversationSurface {
@@ -371,11 +395,12 @@ mod tests {
         let surface = surface(&receiver);
         let read = |alias: &str| HeldPeerAction::Thread {
             alias: alias.to_owned(),
+            cursor: None,
         };
         let HeldPeerOutcome::Thread {
             alias,
             host,
-            watch: WatchResult::Reset { snapshot, .. },
+            watch: WatchResult::Events { events, .. },
             open_asks,
         } = surface.handle(7, read("srv")).await
         else {
@@ -383,21 +408,105 @@ mod tests {
         };
         assert_eq!((alias.as_str(), host.as_str()), ("srv", "hq"));
         assert!(open_asks.is_empty());
-        assert_eq!(snapshot.items.len(), 1);
-        assert!(matches!(
-            snapshot.items[0].receipt,
-            DeliveryReceipt::Held(_)
-        ));
-        assert_eq!(snapshot.items[0].item.body(), "please look");
-        // Another alias reads none of it.
+        let arrived: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Arrived(item) => Some((item.message().as_str(), item.body())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrived, [("m1", "please look m1")]);
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::Item {
+                    receipt: DeliveryReceipt::Held(_),
+                    ..
+                }
+            )),
+            "the held receipt travels with it"
+        );
+        // Another alias reads none of the text.
         let HeldPeerOutcome::Thread {
-            watch: WatchResult::Reset { snapshot, .. },
+            watch: WatchResult::Events { events, .. },
             ..
         } = surface.handle(7, read("other")).await
         else {
             panic!("a thread");
         };
-        assert!(snapshot.items.is_empty());
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::Arrived(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_keeps_its_cursor_sees_a_message_after_it_was_taken_and_only_its_own_peers()
+     {
+        let standing = Arc::new(Standing(parking_lot::Mutex::new(true)));
+        let (receiver, peer) = held("m1", &standing).await;
+        let surface = surface(&receiver);
+        let read = |alias: &str, cursor| HeldPeerAction::Thread {
+            alias: alias.to_owned(),
+            cursor,
+        };
+        let first = surface.handle(7, read("srv", None)).await;
+        let HeldPeerOutcome::Thread {
+            watch: WatchResult::Events { next, .. },
+            ..
+        } = first
+        else {
+            panic!("a first read: {first:?}");
+        };
+        // The writer discards the first message: it leaves the mailbox's waiting items.
+        let HeldPeerOutcome::Items { items } = surface.handle(7, HeldPeerAction::List).await else {
+            panic!("a list");
+        };
+        assert_eq!(
+            surface
+                .handle(
+                    7,
+                    HeldPeerAction::Decide {
+                        peer: peer.as_str().to_owned(),
+                        message: "m1".to_owned(),
+                        generation: items[0].generation,
+                        release: false,
+                    },
+                )
+                .await,
+            HeldPeerOutcome::Discarded
+        );
+        arrive(&receiver, &peer, "m2").await;
+        let HeldPeerOutcome::Thread {
+            watch: WatchResult::Events { events, .. },
+            ..
+        } = surface.handle(7, read("srv", Some(next.clone()))).await
+        else {
+            panic!("newer events");
+        };
+        let arrivals: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Arrived(item) => Some(item.message().as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrivals, ["m2"], "only the newer arrival, with its body");
+        // Another alias, same cursor: no arrival of this peer's text.
+        let HeldPeerOutcome::Thread {
+            watch: WatchResult::Events { events, .. },
+            ..
+        } = surface.handle(7, read("other", Some(next))).await
+        else {
+            panic!("newer events");
+        };
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::Arrived(_))),
+            "another peer's text crossed"
+        );
     }
 
     fn surface_for(receiver: &Arc<ConversationReceiver>) -> ConversationSurface {
