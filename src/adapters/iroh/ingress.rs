@@ -616,7 +616,7 @@ pub enum PeerIngressError {
 mod gate_tests {
     use super::*;
     use crate::adapters::iroh::probe::{ProbeAdmission, ProbeGate};
-    use crate::adapters::p2p_config::{
+    use crate::adapters::peer_authority::raw::p2p_config::{
         pin_peer_in_workspace_config, remove_peer_from_workspace_config,
     };
     use crate::domain::models::{PeerTicket, PinnedKey};
@@ -717,7 +717,7 @@ mod gate_tests {
         tokio::time::timeout(std::time::Duration::from_secs(120), async {
             let dir = tempfile::tempdir().expect("dir");
             let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
-            let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
+            let journal = crate::adapters::peer_authority::PairJournal::for_workspace(dir.path());
             let ceremony = crate::domain::services::pairing::Hex([1_u8; 16]);
             let remote = crate::domain::services::pairing::Hex(
                 ed25519_dalek::SigningKey::from_bytes(&[7; 32])

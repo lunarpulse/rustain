@@ -28,10 +28,11 @@ const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/daemon/server/turn_interrupt/tests/steer_tests.rs",
     "src/adapters/filesystem/fence_tests.rs",
     "src/adapters/filesystem/scratch_tests.rs",
-    "src/adapters/pair_journal_round4_tests.rs",
-    "src/adapters/peer_authority_round6_tests.rs",
-    "src/adapters/peer_authority_round8_tests.rs",
-    "src/adapters/pin_provenance_tests.rs",
+    "src/adapters/peer_authority/migration_plan_tests.rs",
+    "src/adapters/peer_authority/pair_journal_round4_tests.rs",
+    "src/adapters/peer_authority/peer_authority_round6_tests.rs",
+    "src/adapters/peer_authority/peer_authority_round8_tests.rs",
+    "src/adapters/peer_authority/pin_provenance_tests.rs",
     "src/adapters/tui/auth_outcome_tests.rs",
     "src/adapters/tui/decision_queue/cards_tests.rs",
     "src/adapters/tui/story21_2_slash_tests.rs",
@@ -186,7 +187,7 @@ fn k11_production_code_of_both_hosts_carries_no_deleted_mechanism_and_one_view_w
 #[test]
 fn k11_only_the_named_test_modules_are_skipped_not_every_file_ending_in_tests() {
     assert!(is_named_test_only(
-        "src/adapters/peer_authority_round6_tests.rs"
+        "src/adapters/peer_authority/peer_authority_round6_tests.rs"
     ));
     // Positive control: production code that happens to end in `_tests.rs` is scanned.
     assert!(!is_named_test_only("src/adapters/sneaky_tests.rs"));

@@ -1,0 +1,13 @@
+error[E0603]: module `pair_journal` is private
+  --> tests/trybuild/peer_authority/raw_transaction_call_fails.rs:3:59
+   |
+ 3 |     let _transaction = rustain::adapters::peer_authority::pair_journal::PairJournal::recover;
+   |                                                           ^^^^^^^^^^^^  ----------- struct `PairJournal` is not publicly re-exported
+   |                                                           |
+   |                                                           private module
+   |
+note: the module `pair_journal` is defined here
+  --> src/adapters/peer_authority/mod.rs
+   |
+   | mod pair_journal;
+   | ^^^^^^^^^^^^^^^^

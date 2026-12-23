@@ -1,0 +1,5 @@
+error[E0432]: unresolved import `rustain::adapters::pair_journal`
+ --> tests/trybuild/peer_authority/removed_public_path_fails.rs:2:24
+  |
+2 | use rustain::adapters::pair_journal::PairJournal;
+  |                        ^^^^^^^^^^^^ could not find `pair_journal` in `adapters`

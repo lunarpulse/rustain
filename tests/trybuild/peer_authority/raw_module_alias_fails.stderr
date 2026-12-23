@@ -1,0 +1,11 @@
+error[E0603]: module `pair_journal` is private
+  --> tests/trybuild/peer_authority/raw_module_alias_fails.rs:2:40
+   |
+ 2 | use rustain::adapters::peer_authority::pair_journal as journal;
+   |                                        ^^^^^^^^^^^^ private module
+   |
+note: the module `pair_journal` is defined here
+  --> src/adapters/peer_authority/mod.rs
+   |
+   | mod pair_journal;
+   | ^^^^^^^^^^^^^^^^

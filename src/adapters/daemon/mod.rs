@@ -889,7 +889,7 @@ async fn run_daemon_foreground(
     // by an earlier build (the listener's own recovery composes later and says nothing).
     #[cfg(feature = "p2p")]
     let p2p_listen = {
-        let paired = crate::adapters::pair_journal::PairJournal::for_workspace(&workspace)
+        let paired = crate::adapters::peer_authority::PairJournal::for_workspace(&workspace)
             .recover_at_start();
         p2p_listen || paired
     };
@@ -1255,7 +1255,7 @@ async fn compose_p2p_listener(
     // workspace that never paired has no journal and this does nothing. An
     // unreadable journal does not take the listener down: pairings recorded there
     // simply stay unable to commit until it is repaired.
-    let pairing = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
+    let pairing = crate::adapters::peer_authority::PairJournal::for_workspace(workspace);
     if pairing.exists()
         && let Err(error) = pairing.recover()
     {
@@ -1647,7 +1647,7 @@ mod p2p_listener_composition_tests {
 
         let reach_path = crate::infrastructure::paths::workspace_p2p_reach_path(workspace.path());
         assert_eq!(
-            crate::adapters::p2p_reach::load_workspace_p2p_reach(&reach_path),
+            crate::adapters::peer_authority::raw::p2p_reach::load_workspace_p2p_reach(&reach_path),
             crate::domain::models::PeerReachState::Absent,
             "positive control: nothing has published reach yet"
         );
@@ -1676,7 +1676,7 @@ mod p2p_listener_composition_tests {
         .await
         .expect("compose the production listener");
 
-        let state = crate::adapters::p2p_reach::load_workspace_p2p_reach(&reach_path);
+        let state = crate::adapters::peer_authority::raw::p2p_reach::load_workspace_p2p_reach(&reach_path);
         let own = state
             .own()
             .expect("binding the listener must publish this host's reach");

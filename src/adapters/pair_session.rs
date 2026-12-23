@@ -40,7 +40,7 @@ use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
 };
-use crate::adapters::pair_journal::{JournalError, Known, PairJournal, Saved};
+use crate::adapters::peer_authority::{JournalError, Known, PairJournal, Saved};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
@@ -1502,7 +1502,7 @@ mod tests {
     const PAUSE: Duration = Duration::from_millis(5);
 
     fn pinned_aliases(dir: &std::path::Path) -> Vec<String> {
-        match crate::adapters::p2p_config::load_workspace_p2p_config(
+        match crate::adapters::peer_authority::raw::p2p_config::load_workspace_p2p_config(
             &crate::infrastructure::paths::workspace_p2p_config_path(dir),
         ) {
             crate::domain::models::P2pConfigState::Present(peers) => peers
@@ -1792,14 +1792,14 @@ mod tests {
                 public_key(&key(5)).0,
             );
             let pinned = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
-            crate::adapters::p2p_config::pin_peer_in_workspace_config(&config, "agent-x", &pinned)
+            crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(&config, "agent-x", &pinned)
                 .expect("pin");
             let newer = crate::adapters::iroh::relay_only_address(
                 &public_key(&key(5)).0,
                 "https://refreshed.example/",
             )
             .expect("address");
-            crate::adapters::p2p_reach::record_peer_reach(
+            crate::adapters::peer_authority::raw::p2p_reach::record_peer_reach(
                 &reach, &config, "agent-x", &peer, &newer, 2,
             )
             .expect("refresh");
@@ -1826,7 +1826,7 @@ mod tests {
         let peer = public_key(&key(5));
         let x = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, peer.0);
         let mine = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
-        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
             &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
             "agent-x",
             &mine,
@@ -1926,7 +1926,7 @@ mod tests {
             journal.promote(&proof).expect("promoted"),
             GrantState::Committed
         );
-        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
             &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
             "agent-x",
         )
@@ -2159,7 +2159,7 @@ mod tests {
     /// handed off; the outcome says what is unknown.
     #[test]
     fn a_failed_directory_sync_after_the_marker_is_uncertain_and_never_paired() {
-        use crate::adapters::p2p_config::dir_sync_fault;
+        use crate::adapters::peer_authority::raw::p2p_config::dir_sync_fault;
         // How many directory syncs the work after the probe makes on a twin that succeeds.
         let twin = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(twin.path());

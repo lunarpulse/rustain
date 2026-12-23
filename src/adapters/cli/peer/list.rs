@@ -105,5 +105,5 @@ pub fn render_peer_list(
 /// security-relevant claim.
 #[must_use]
 pub fn listen_flag(path: &std::path::Path) -> Option<bool> {
-    crate::adapters::p2p_config::p2p_listener_requested(path).ok()
+    crate::adapters::peer_authority::listener_requested(path).ok()
 }

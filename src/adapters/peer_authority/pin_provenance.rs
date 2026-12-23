@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::p2p_config::{
+use crate::adapters::peer_authority::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, write_config_atomically,
 };
 use crate::domain::models::P2pConfigState;

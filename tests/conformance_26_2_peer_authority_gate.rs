@@ -1,6 +1,6 @@
 //! W8 (Story 26.2, R8): the structural gate of the one current-authority accessor.
 //!
-//! Production code learns what a peer may do **only** through `src/adapters/peer_authority.rs`.
+//! Production code learns what a peer may do **only** through `src/adapters/peer_authority/mod.rs`.
 //! This scan reads every production module (comments, string literals and `#[cfg(test)]`
 //! items masked) and fails for any direct roster-pin, saved-route (relay map source) or
 //! reach-store read, for any writer that does not enter through the accessor's transaction
@@ -20,13 +20,14 @@ use std::sync::LazyLock;
 
 /// The accessor and the private storage it fronts: the only production files that may
 /// name the raw reads and writers.
-const ACCESSOR: &str = "src/adapters/peer_authority.rs";
+const ACCESSOR: &str = "src/adapters/peer_authority/mod.rs";
 const STORAGE: &[&str] = &[
-    "src/adapters/p2p_config.rs",
-    "src/adapters/p2p_reach.rs",
-    "src/adapters/pair_journal.rs",
+    "src/adapters/peer_authority/migration_plan.rs",
+    "src/adapters/peer_authority/p2p_config.rs",
+    "src/adapters/peer_authority/p2p_reach.rs",
+    "src/adapters/peer_authority/pair_journal.rs",
     // Who owns each pin: its own file, written only under the roster lock the storage takes.
-    "src/adapters/pin_provenance.rs",
+    "src/adapters/peer_authority/pin_provenance.rs",
     // The definition of where the files are, with no read of them.
     "src/infrastructure/paths.rs",
 ];
@@ -36,10 +37,21 @@ const STORAGE: &[&str] = &[
 const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/iroh/route_probe_cases.rs",
     "src/adapters/iroh/route_publication_cases.rs",
-    "src/adapters/pair_journal_round4_tests.rs",
-    "src/adapters/peer_authority_round6_tests.rs",
-    "src/adapters/peer_authority_round8_tests.rs",
-    "src/adapters/pin_provenance_tests.rs",
+    "src/adapters/peer_authority/migration_plan_tests.rs",
+    "src/adapters/peer_authority/pair_journal_round4_tests.rs",
+    "src/adapters/peer_authority/peer_authority_round6_tests.rs",
+    "src/adapters/peer_authority/peer_authority_round8_tests.rs",
+    "src/adapters/peer_authority/pin_provenance_tests.rs",
+];
+
+/// The storage modules the accessor declares. Outside `cfg(test)` each is a private
+/// `mod` of `peer_authority`: no `pub`, no `pub(crate)`, no re-export of the module.
+const STORAGE_MODULES: &[&str] = &[
+    "migration_plan",
+    "p2p_config",
+    "p2p_reach",
+    "pair_journal",
+    "pin_provenance",
 ];
 
 /// The identifiers only the accessor and storage may name in production: the raw reads of
@@ -334,10 +346,36 @@ static TX_JOURNAL: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static JOURNAL_TYPE: LazyLock<Regex> = LazyLock::new(|| re(r"\bPairJournal\b"));
-static GLOB_IMPORT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal)::\*"));
-static FILE_JOIN: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"join\s*\(\s*"p2p(?:-reach|-pairing)?\.json""#));
+static GLOB_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal|pin_provenance|raw)::\*")
+});
+static FILE_JOIN: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?:join|push|with_file_name|set_file_name)\s*\(\s*"[^"]*p2p(?:-reach|-pairing|-provenance)?\.json(?:\.lock)?""#,
+    )
+});
+/// A path to the storage or its test seam spelled outside the accessor, in any form:
+/// through `raw` (which exists only under `cfg(test)`), or through one of the storage
+/// modules by name.
+static RAW_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"\bpeer_authority\s*::\s*(?:raw\b|(?:{})\b)",
+        STORAGE_MODULES.join("|")
+    ))
+});
+/// A textual inclusion of a source file: `include!`, `include_str!`, `include_bytes!`.
+static INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"\binclude(?:_str|_bytes)?\s*!\s*\(\s*([^)]*)\)"));
+/// A `#[path = "..."]` attribute.
+static PATH_ATTR: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"#\s*!?\s*\[\s*path\s*=\s*"([^"]*)"\s*\]"#));
+/// What a production `#[path]` or an `include*!` may never name: the storage, the accessor
+/// or a test-only file.
+static PROTECTED_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"p2p_config|p2p_reach|pair_journal|pin_provenance|peer_authority|route_probe_cases|route_publication_cases",
+    )
+});
 
 /// Scan `(path, source)` pairs; `allowed` names every file the scan skips.
 fn scan(files: &[(String, String)], allowed: &[&str]) -> Vec<Violation> {
@@ -370,6 +408,31 @@ fn scan(files: &[(String, String)], allowed: &[&str]) -> Vec<Violation> {
                 line: line_of(&with_strings, hit.start()),
                 what: "a roster, route or ledger file name built outside paths.rs".to_owned(),
             });
+        }
+        for hit in RAW_PATH.find_iter(&code) {
+            found.push(Violation {
+                file: path.clone(),
+                line: line_of(&code, hit.start()),
+                what: format!(
+                    "`{}`: a path to the raw storage outside the accessor",
+                    hit.as_str().split_whitespace().collect::<String>()
+                ),
+            });
+        }
+        // A production-capable inclusion of the storage or of a test-only file: a `#[path]`
+        // module or an `include*!` that production compiles (an item under `cfg(test)` was
+        // already removed). `include*!` takes a string literal, so the strings are read.
+        for (regex, what) in [(&*PATH_ATTR, "`#[path]`"), (&*INCLUDE, "an `include*!`")] {
+            for hit in regex.captures_iter(&with_strings) {
+                let target = hit.get(1).unwrap().as_str();
+                if PROTECTED_FILE.is_match(target) {
+                    found.push(Violation {
+                        file: path.clone(),
+                        line: line_of(&with_strings, hit.get(0).unwrap().start()),
+                        what: format!("{what} of `{}` in production code", target.trim()),
+                    });
+                }
+            }
         }
         if JOURNAL_TYPE.is_match(&code) {
             let permitted: &[&str] = TRANSACTION_CALLERS
@@ -763,6 +826,121 @@ fn conformance_26_2_w8_the_gate_catches_direct_journal_transactions() {
         assert!(
             scan(&[file(path, text)], &allowed()).is_empty(),
             "accepted: {path}: {text}"
+        );
+    }
+}
+
+/// The storage modules are private to `peer_authority` in every build that is not
+/// `cfg(test)`: declared `mod x;` with no visibility, and never named by a `pub` re-export.
+/// (The `cfg(test)` declarations make them crate-visible for unit tests only; the compile-fail
+/// walls in `tests/trybuild/peer_authority/` check the same from outside the crate.)
+#[test]
+fn conformance_26_2_w8_storage_modules_are_private_outside_cfg_test() {
+    let tree = production_tree();
+    let (_, source) = tree
+        .iter()
+        .find(|(path, _)| path == ACCESSOR)
+        .expect("the accessor exists");
+    let code = production_part(source);
+    for module in STORAGE_MODULES {
+        let private = re(&format!(r"(?m)^\s*mod\s+{module}\s*;"));
+        assert!(
+            private.is_match(&code),
+            "positive control: `{module}` is declared as a private `mod` in production"
+        );
+        let visible = re(&format!(r"\bpub(?:\s*\([^)]*\))?\s+mod\s+{module}\b"));
+        assert!(
+            !visible.is_match(&code),
+            "`{module}` must not be declared `pub` or `pub(..)` in production"
+        );
+        let re_exported = re(&format!(
+            r"\bpub(?:\s*\([^)]*\))?\s+use\s+[^;]*\b{module}\b\s*(?:[,;}}]|as\b)"
+        ));
+        assert!(
+            !re_exported.is_match(&code),
+            "`{module}` must not be re-exported as a module in production"
+        );
+    }
+    // Every file in the module directory is a named, scanned-for exception: a new file
+    // there cannot silently join the exempt set.
+    for (path, _) in &tree {
+        if path.starts_with("src/adapters/peer_authority/") {
+            assert!(
+                allowed().contains(&path.as_str()),
+                "{path} is in the authority module but not on the named allow-list"
+            );
+        }
+    }
+    // No module of the old public paths is left behind.
+    for module in STORAGE_MODULES {
+        assert!(
+            !tree
+                .iter()
+                .any(|(path, _)| path == &format!("src/adapters/{module}.rs")),
+            "src/adapters/{module}.rs must not exist: the storage lives under peer_authority/"
+        );
+    }
+}
+
+/// The scan catches the bypasses a compiler cannot: a path to the raw storage, a renamed
+/// alias of it, an inclusion of a storage or test-only file that production compiles, and a
+/// roster path built by hand; and it accepts the same text under `cfg(test)`.
+#[test]
+fn conformance_26_2_w8_the_gate_catches_raw_paths_inclusions_and_hand_built_paths() {
+    let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
+    for (text, why) in [
+        (
+            "use crate::adapters::peer_authority::raw::p2p_config as cfg;\n",
+            "the test seam named from production",
+        ),
+        (
+            "use crate::adapters::peer_authority::pair_journal as journal;\n",
+            "an aliased storage module",
+        ),
+        (
+            "fn f() { crate::adapters::peer_authority::p2p_reach::some_function(p); }\n",
+            "a transaction through the module path",
+        ),
+        (
+            "#[path = \"peer_authority/pair_journal.rs\"]\nmod journal;\n",
+            "a production `#[path]` module of the storage",
+        ),
+        (
+            "#[cfg(not(test))]\n#[path = \"peer_authority_round8_tests.rs\"]\nmod cases;\n",
+            "a production-capable inclusion of a test-only file",
+        ),
+        (
+            "const S: &str = include_str!(\"peer_authority/pair_journal.rs\");\n",
+            "an `include_str!` of the storage",
+        ),
+        (
+            "include!(\"peer_authority/p2p_reach.rs\");\n",
+            "an `include!` of the storage",
+        ),
+        (
+            "fn p(d: &Path) -> PathBuf { d.join(\".rustain\").join(\"p2p-reach.json\") }\n",
+            "a hand-built reach path",
+        ),
+        (
+            "fn p(d: &Path) -> PathBuf { d.join(\"p2p.json.lock\") }\n",
+            "a hand-built lock path",
+        ),
+    ] {
+        assert_eq!(
+            scan(&[file("src/adapters/foo.rs", text)], &allowed()).len(),
+            1,
+            "caught ({why}): {text}"
+        );
+    }
+    for text in [
+        "#[cfg(test)]\nmod t { use crate::adapters::peer_authority::raw::p2p_config as c; }\n",
+        "#[cfg(test)]\n#[path = \"peer_authority/pair_journal_round4_tests.rs\"]\nmod cases;\n",
+        "fn f() { let _ = \"peer_authority::pair_journal\"; } // peer_authority::raw\n",
+        "fn f() -> &'static str { include_str!(\"../README.md\") }\n",
+    ] {
+        assert!(
+            scan(&[file("src/adapters/foo.rs", text)], &allowed()).is_empty(),
+            "accepted: {text}"
         );
     }
 }

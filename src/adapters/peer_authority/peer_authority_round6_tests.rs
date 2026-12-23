@@ -5,10 +5,10 @@
 use ed25519_dalek::SigningKey;
 
 use super::*;
-use crate::adapters::p2p_config::{
+use crate::adapters::peer_authority::p2p_config::{
     atomic_trace, dir_sync_fault, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
 };
-use crate::adapters::p2p_reach::record_peer_reach;
+use crate::adapters::peer_authority::p2p_reach::record_peer_reach;
 use crate::adapters::peer_authority::{self as authority, Component, Standing};
 use crate::domain::models::RelaySet;
 use crate::domain::ports::PeerAddress;
@@ -386,7 +386,7 @@ fn an_operator_pin_writes_its_ownership_in_a_complete_replacement_before_the_pin
     let steps = atomic_trace::take();
     let one = ["write", "metadata", "file-sync", "rename", "dir-sync"];
     assert_eq!(steps, [one, one].concat(), "{steps:?}");
-    let owners = crate::adapters::pin_provenance::load(&crate::adapters::pin_provenance::path_for(
+    let owners = crate::adapters::peer_authority::pin_provenance::load(&crate::adapters::peer_authority::pin_provenance::path_for(
         &fx.config(),
     ));
     assert!(

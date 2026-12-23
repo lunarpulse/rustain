@@ -8,6 +8,18 @@ mod route_publication_cases;
 pub use ingress::{IrohPeerIngress, PeerIngressError, WorkspaceProbeGate};
 pub use probe::{PROBE_TIMEOUT, ProbeAdmission, ProbeFailure, ProbeGate, ProbeOutcome};
 
+/// The decision a probe makes after its stream is open and before it writes the
+/// challenge.
+struct WriteGate<'a> {
+    /// Whether the exact route (and path) the probe started under still holds.
+    authorized: &'a (dyn Fn() -> bool + Sync),
+    /// The test pause point reached just before the decision.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pause: &'static str,
+    /// What the refusal says.
+    refusal: &'static str,
+}
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +61,7 @@ struct HostLeaseClock;
 
 impl LeaseClock for HostLeaseClock {
     fn now(&self) -> ClockReading {
-        crate::adapters::pair_journal::monotonic_reading()
+        crate::adapters::peer_authority::monotonic_reading()
     }
 }
 
@@ -1487,7 +1499,15 @@ impl IrohPeerTransport {
         // tuple, judged again after the stream is opened (that await can outlast it).
         let authorized = || self.proof_lease_authorized(peer, ceremony);
         let outcome = self
-            .probe_exchange_core(&connection, &observe_path, Some(&authorized))
+            .probe_exchange_core(
+                &connection,
+                &observe_path,
+                Some(WriteGate {
+                    authorized: &authorized,
+                    pause: "proof-before-write",
+                    refusal: "the proof lease ended before the challenge was written",
+                }),
+            )
             .await;
         connection.close(0u32.into(), b"proof probe done");
         let outcome = outcome?;
@@ -1587,14 +1607,41 @@ impl IrohPeerTransport {
             return Err(ProbeFailure::Outstanding);
         }
         let _slot = Slot(&self.probing, peer.clone());
-        let connection = tokio::time::timeout(Duration::from_secs(15), self.connection(peer))
-            .await
-            .map_err(|_| ProbeFailure::Unreachable("the dial timed out".to_owned()))?
-            .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
-        self.probe_exchange(&connection).await
+        let (connection, generation) =
+            tokio::time::timeout(Duration::from_secs(15), self.connection_at(peer))
+                .await
+                .map_err(|_| ProbeFailure::Unreachable("the dial timed out".to_owned()))?
+                .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
+        // The challenge is written only while the route this connection was made under is
+        // still the peer's current authorized one and the path is still permitted, judged
+        // again after the stream is open (R3a, R3b, R7); and the answer is credited only
+        // if that is still so when it is in (a successor under the same key is another
+        // route).
+        let authorized =
+            || self.route_is_current(peer, generation) && self.path_permitted(peer, &connection);
+        let outcome = self
+            .probe_exchange_core(
+                &connection,
+                &observe_path,
+                Some(WriteGate {
+                    authorized: &authorized,
+                    pause: "probe-before-write",
+                    refusal: "the route changed before the challenge was written",
+                }),
+            )
+            .await?;
+        #[cfg(test)]
+        self.pause_point("probe-before-credit").await;
+        if !authorized() {
+            return Err(ProbeFailure::Unreachable(
+                "the route changed while the probe was in flight".to_owned(),
+            ));
+        }
+        Ok(outcome)
     }
 
     /// The probe itself, over `connection`: one fixed challenge and its answer.
+    #[cfg(test)]
     async fn probe_exchange(&self, connection: &Connection) -> Result<ProbeOutcome, ProbeFailure> {
         self.probe_exchange_observing(connection, &observe_path)
             .await
@@ -1604,6 +1651,7 @@ impl IrohPeerTransport {
     /// once as the challenge is sent and **again after the answer is in**, and the
     /// outcome carries the later one, with whether the two agreed. A reply is credited
     /// to the path observed for it, never to one sampled before it.
+    #[cfg(test)]
     async fn probe_exchange_observing(
         &self,
         connection: &Connection,
@@ -1613,13 +1661,13 @@ impl IrohPeerTransport {
     }
 
     /// [`Self::probe_exchange_observing`] with an optional gate on the **write**: after
-    /// the stream is open and before the challenge is written, `authorized` must still
+    /// the stream is open and before the challenge is written, the gate must still
     /// hold, or nothing is written.
     async fn probe_exchange_core(
         &self,
         connection: &Connection,
         observe: &(dyn Fn(&Connection) -> PathObservation + Sync),
-        authorized: Option<&(dyn Fn() -> bool + Sync)>,
+        gate: Option<WriteGate<'_>>,
     ) -> Result<ProbeOutcome, ProbeFailure> {
         let mut nonce = [0_u8; 16];
         rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce)
@@ -1634,13 +1682,13 @@ impl IrohPeerTransport {
                 .await
                 .map_err(|error| ProbeFailure::Unreachable(error.to_string()))?;
             #[cfg(test)]
-            if authorized.is_some() {
-                self.pause_point("proof-before-write").await;
+            if let Some(gate) = &gate {
+                self.pause_point(gate.pause).await;
             }
-            if authorized.is_some_and(|authorized| !authorized()) {
-                return Err(ProbeFailure::Unreachable(
-                    "the proof lease ended before the challenge was written".to_owned(),
-                ));
+            if let Some(gate) = &gate {
+                if !(gate.authorized)() {
+                    return Err(ProbeFailure::Unreachable(gate.refusal.to_owned()));
+                }
             }
             send.write_all(&probe::challenge_bytes(&nonce))
                 .await

@@ -491,7 +491,7 @@ fn pin_offered_by_operator(
         |agents, current| {
             let decision =
                 decide_pin(alias, offered_id, current).map_err(|conflict| conflict.to_string())?;
-            crate::adapters::pin_provenance::record_operator(
+            crate::adapters::peer_authority::pin_provenance::record_operator(
                 path,
                 alias,
                 offered_id.as_str(),
@@ -644,7 +644,7 @@ pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedK
 /// failed is never left owned by someone who revoked it).
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
     let lock = P2pConfigWriteLock::acquire(path)?;
-    crate::adapters::pin_provenance::forget_alias(path, alias, &lock)?;
+    crate::adapters::peer_authority::pin_provenance::forget_alias(path, alias, &lock)?;
     remove_peer_locked(path, alias, &lock)
 }
 

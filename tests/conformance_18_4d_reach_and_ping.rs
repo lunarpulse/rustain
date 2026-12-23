@@ -16,9 +16,10 @@ use rustain::adapters::cli::peer::ping::{
     validate_count,
 };
 use rustain::adapters::cli::peer::rows;
-use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
-use rustain::adapters::p2p_reach::{
-    load_workspace_p2p_reach, peer_dial_map_from_workspace, publish_self_reach, record_peer_reach,
+use rustain::adapters::peer_authority::{
+    dial_map as peer_dial_map_from_workspace, pin as pin_peer_in_workspace_config,
+    publish_own_address as publish_self_reach, record_route as record_peer_reach,
+    saved_routes_at as load_workspace_p2p_reach,
 };
 use rustain::domain::models::{
     Direction, FrameOutcome, FrameRefusal, FrameVerdict, JournalEntry, JournalRecord,
@@ -99,7 +100,7 @@ fn address(seed: u8, sockets: &[&str]) -> PeerAddress {
 /// reach key inside the allowlist schema.
 #[test]
 fn ac4_ratchet_the_allowlist_loader_knows_nothing_about_reach() {
-    let allowlist = source("src/adapters/p2p_config.rs");
+    let allowlist = source("src/adapters/peer_authority/p2p_config.rs");
     for reach_token in ["p2p-reach", "PeerReach", "peer_dial_map", "reach:"] {
         assert!(
             !allowlist.contains(reach_token),
@@ -137,7 +138,7 @@ fn ac4_ratchet_the_allowlist_loader_knows_nothing_about_reach() {
         "the reach write belongs to the bind path, not the gate"
     );
 
-    let reach = source("src/adapters/p2p_reach.rs");
+    let reach = source("src/adapters/peer_authority/p2p_reach.rs");
     assert_eq!(
         reach.matches("pub fn peer_dial_map_from_workspace").count(),
         1,
@@ -167,7 +168,7 @@ fn ac4_ratchet_the_allowlist_loader_knows_nothing_about_reach() {
         bridge.contains("peer_authority::dial_map(workspace, &relay_set)"),
         "`peer ping` must resolve reach through the same builder"
     );
-    let authority = source("src/adapters/peer_authority.rs");
+    let authority = source("src/adapters/peer_authority/mod.rs");
     assert!(
         authority.contains("peer_dial_map_from_workspace(workspace, relays)"),
         "the accessor's dial map is the one builder, not a second one"

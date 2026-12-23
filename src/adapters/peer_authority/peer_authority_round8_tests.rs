@@ -8,7 +8,7 @@
 
 use super::round6_tests::{Fx, RELAY, id, key_bytes, peer};
 use super::*;
-use crate::adapters::p2p_config::dir_sync_fault;
+use crate::adapters::peer_authority::p2p_config::dir_sync_fault;
 use crate::adapters::peer_authority::{self as authority, Component, Standing, trace};
 use crate::domain::services::peer_dial::PeerDialVerdict;
 
@@ -93,7 +93,7 @@ fn process_scenario() {
                 panic!("a route");
             };
             let entry = store.peer(&alias).expect("an entry");
-            crate::adapters::p2p_reach::record_peer_reach(
+            crate::adapters::peer_authority::p2p_reach::record_peer_reach(
                 &reach,
                 &config,
                 &alias,

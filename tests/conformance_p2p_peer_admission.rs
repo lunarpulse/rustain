@@ -25,8 +25,9 @@ use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 
-use rustain::adapters::p2p_config::{
-    load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
+use rustain::adapters::peer_authority::{
+    pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
+    unpin as remove_peer_from_workspace_config,
 };
 use rustain::domain::models::{P2pConfigState, PeerTicket};
 use rustain::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};

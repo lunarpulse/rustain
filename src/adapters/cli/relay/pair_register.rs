@@ -36,7 +36,7 @@ use zeroize::Zeroizing;
 use crate::adapters::cli::relay::pair_publish::{
     self, Evidence, PublishRefusal, Registration, Reply, Request,
 };
-use crate::adapters::pair_journal::RegistrarStore;
+use crate::adapters::peer_authority::RegistrarStore;
 use crate::adapters::pair_rendezvous::Handler;
 use crate::adapters::pair_wire::{
     CancelRequest, ClaimRequest, CommitRequest, ErrorCode, ErrorReply, MintChallengeReply,

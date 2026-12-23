@@ -288,7 +288,7 @@ mod tests {
     /// `deny_unknown_fields` root decides admission.
     #[test]
     fn the_admission_loader_knows_nothing_about_relays() {
-        let source = include_str!("p2p_config.rs");
+        let source = include_str!("peer_authority/p2p_config.rs");
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         let lowered = production.to_ascii_lowercase();
         for forbidden in ["relay", "relay.json"] {

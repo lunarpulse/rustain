@@ -33,7 +33,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::p2p_config::{
+use crate::adapters::peer_authority::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, write_config_atomically,
 };
 use crate::domain::models::{
@@ -442,7 +442,7 @@ fn pairing_route_stands(
     alias: &str,
     lock: &P2pConfigWriteLock,
 ) -> PairingStanding {
-    let journal = crate::adapters::pair_journal::PairJournal::for_paths(config_path, reach_path);
+    let journal = crate::adapters::peer_authority::pair_journal::PairJournal::for_paths(config_path, reach_path);
     if !journal.exists() {
         return PairingStanding::NotPaired;
     }
@@ -654,7 +654,7 @@ pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
     let snapshot = &confirmed.snapshot;
     if matches!(
         snapshot.ledger,
-        crate::adapters::pair_journal::LedgerState::Absent
+        crate::adapters::peer_authority::pair_journal::LedgerState::Absent
     ) {
         return OwnerRouting::Ordinary;
     }
@@ -1009,7 +1009,7 @@ mod tests {
         );
         clear_paired_reach(&path, &config, &["srv".to_owned()], None).expect("clear");
         // A promoted pairing: its saved route is the owner's.
-        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
+        let journal = crate::adapters::peer_authority::pair_journal::PairJournal::for_workspace(dir.path());
         let key = Hex(ed25519_dalek::SigningKey::from_bytes(&[3; 32])
             .verifying_key()
             .to_bytes());
@@ -1070,7 +1070,7 @@ mod tests {
         );
         // The pin itself is untouched and still admits.
         assert_eq!(
-            crate::adapters::p2p_config::peer_dial_verdict_from_workspace(dir.path(), &peer),
+            crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(dir.path(), &peer),
             crate::domain::services::peer_dial::PeerDialVerdict::Admit
         );
         // Control: the operator names that relay themselves, so it is an ordinary route.
@@ -1078,7 +1078,7 @@ mod tests {
         let map = peer_dial_map_from_workspace(dir.path(), &named);
         assert!(map.get(&peer).is_some() && !map.is_pairing_route(&peer));
         // Control: a promoted pairing behind the same route restores the exception.
-        let journal = crate::adapters::pair_journal::PairJournal::for_workspace(dir.path());
+        let journal = crate::adapters::peer_authority::pair_journal::PairJournal::for_workspace(dir.path());
         journal
             .begin_pending_routed(Hex([2; 16]), "srv", Hex(key_bytes), Some(RELAY.to_owned()))
             .expect("pending");
@@ -1127,7 +1127,7 @@ mod tests {
                 .contains("paired")
         );
     }
-    use crate::adapters::p2p_config::pin_peer_in_workspace_config;
+    use crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config;
     use crate::domain::models::{PeerTicket, PinnedKey};
 
     fn key(seed: u8) -> PinnedKey {
@@ -1283,7 +1283,7 @@ mod tests {
     /// one entry for a pinned alias, and none once the pin is gone.
     #[test]
     fn the_builder_maps_only_pinned_aliases() {
-        use crate::adapters::p2p_config::remove_peer_from_workspace_config;
+        use crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = workspace_p2p_config_path(dir.path());

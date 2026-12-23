@@ -1,10 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use rustain::adapters::p2p_config::{
-    P2pConfigState, load_workspace_p2p_config, peer_dial_verdict_from_workspace,
-};
-use rustain::domain::models::PeerId;
+use rustain::adapters::peer_authority::roster_at as load_workspace_p2p_config;
+use rustain::domain::models::{P2pConfigState, PeerId};
 use rustain::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 use rustain::infrastructure::paths::{workspace_a2a_config_path, workspace_p2p_config_path};
 
@@ -164,7 +162,10 @@ fn a2a_http_allow_policy_never_relaxes_the_peer_transport_allowlist() {
     );
 
     assert_eq!(
-        peer_dial_verdict_from_workspace(tmp.path(), &drive_by),
+        peer_dial_verdict(
+            &drive_by,
+            &load_workspace_p2p_config(&workspace_p2p_config_path(tmp.path())),
+        ),
         PeerDialVerdict::Refuse(PeerDialRefusal::ConfigAbsent),
         "HTTP admission policy must not open the QUIC peer transport"
     );

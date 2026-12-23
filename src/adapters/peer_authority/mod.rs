@@ -5,10 +5,14 @@
 //! lazy binding, readiness, probe and ping, notices, the proof and revoke readers, startup,
 //! legacy migration and import — learns it here and nowhere else. Raw reads of the roster
 //! pin, the saved routes (the relay map's source) and the reach store live only in this
-//! module and in the three storage files it fronts (`p2p_config`, `p2p_reach`,
-//! `pair_journal`); the structural gate `conformance_26_2_peer_authority_gate` fails the
-//! build for a read anywhere else, and for a writer that does not enter through the
-//! transaction functions below.
+//! module and in the storage modules it fronts (`p2p_config`, `p2p_reach`, `pair_journal`,
+//! `pin_provenance`, `migration_plan`). Those are **private modules of this one**: the
+//! compiler refuses any import, alias or path to them from the rest of the crate and from
+//! other crates (`tests/trybuild/peer_authority/`), and only the typed decisions,
+//! transactions and plan types re-exported below leave. What the compiler cannot see (a
+//! hand-built file path, an `include!` or `#[path]` of the storage) the structural gate
+//! `conformance_26_2_peer_authority_gate` fails the build for, as it does for a writer that
+//! does not enter through the transaction functions below.
 //!
 //! # What an answer is
 //!
@@ -50,17 +54,83 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::adapters::p2p_config::{DecisionLock, P2pConfigWriteLock};
-use crate::adapters::pair_journal::{JournalError, LedgerState, PairJournal, Snapshot};
-use crate::adapters::pin_provenance::ProvenanceState;
+// The private storage this module fronts. Nothing outside `peer_authority` can name these
+// modules, their types, their paths or their functions: the compiler refuses the import
+// (see `tests/trybuild/peer_authority/`). What leaves is re-exported below, by name, and
+// is either a typed decision or a lock-scoped transaction.
+//
+// Under `cfg(test)` they are crate-visible so this crate's unit tests can reach them through
+// `raw`; in every other build they are private.
+// Read-only planning of the move to journal-owned pairing authority.
+mod migration_plan;
+#[cfg(not(test))]
+mod p2p_config;
+#[cfg(not(test))]
+mod p2p_reach;
+#[cfg(not(test))]
+mod pair_journal;
+#[cfg(not(test))]
+mod pin_provenance;
+#[cfg(test)]
+pub(crate) mod p2p_config;
+#[cfg(test)]
+pub(crate) mod p2p_reach;
+#[cfg(test)]
+pub(crate) mod pair_journal;
+#[cfg(test)]
+pub(crate) mod pin_provenance;
+
+use self::p2p_config::{DecisionLock, P2pConfigWriteLock};
+use self::pair_journal::LedgerState;
+use self::pin_provenance::ProvenanceState;
 use crate::domain::models::{P2pConfigState, PeerId, PeerReachState, PinnedKey, RelaySet};
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::pairing::{AuthorityTuple, GrantState};
 use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
-pub use crate::adapters::p2p_reach::{OwnerRouting, PeerDialMap};
-pub use crate::adapters::pair_journal::ReaffirmOutcome;
+pub use self::p2p_reach::{OwnerRouting, PeerDialMap, RouteClear};
+pub use self::pair_journal::{
+    BoottimeClock, JournalError, Known, PairJournal, ReaffirmOutcome, RegistrarStore,
+    RevokeOutcome, Saved,
+};
+pub use self::migration_plan::{
+    LeftAlone, MigrationPlan, MigrationStep, PinOwnership, PlanStatus, PlannedPairing,
+    RosterAfter, RouteStanding,
+};
+pub(crate) use self::pair_journal::{Snapshot, monotonic_reading};
+
+/// The raw storage, by module, **for this crate's unit tests only**: a test seeds or
+/// corrupts the files and locks the production boundary hides. It does not exist in any
+/// build that is not `cfg(test)`, and the structural gate checks that.
+#[cfg(test)]
+pub(crate) mod raw {
+    pub(crate) use super::{p2p_config, p2p_reach, pair_journal, pin_provenance};
+}
+
+/// What moving this workspace's pairings to journal-owned authority would do, read under the
+/// roster lock after the durability barrier and **without writing anything** (batch 1 of
+/// owner decision 46=A: planning only; nothing applies the plan yet).
+#[must_use]
+pub fn migration_plan(workspace: &Path) -> MigrationPlan {
+    self::migration_plan::plan_migration(workspace)
+}
+
+/// Whether the roster asks for the p2p listener. A failed read is an error, never "off".
+pub fn listener_requested(config_path: &Path) -> Result<bool, String> {
+    self::p2p_config::p2p_listener_requested(config_path)
+}
+
+/// The roster's **file format** (parse, emit, ordered capped read, the pin plan) for the
+/// relay server's own admission roster, whose publisher writes the same format under its
+/// own workspace and lock. It names no workspace path and takes no endpoint authority
+/// decision; the endpoint's roster is read only through the decisions above.
+pub(crate) mod roster_codec {
+    pub(crate) use super::p2p_config::{
+        AgentEntry, PinConflict, PinDecision, SourceFacts, apply_pin, decide_pin, emit_p2p_config,
+        parse_workspace_p2p_config, plan_write, read_ordered,
+    };
+}
 
 /// How long a reader on a worker thread waits for the roster lock before it answers
 /// *unknown*: a holder across an await (the owner's handoff) can only make a frame
@@ -535,7 +605,7 @@ pub(crate) fn route_in(view: &View<'_>, peer: &PeerId) -> Option<CurrentRoute> {
         return None;
     }
     Some(CurrentRoute {
-        rev: crate::adapters::p2p_reach::route_revision(reach),
+        rev: self::p2p_reach::route_revision(reach),
         pairing: pairing && reach.paired,
     })
 }
@@ -572,13 +642,13 @@ pub fn promoted_tuples(workspace: &Path) -> Option<Vec<AuthorityTuple>> {
 /// [`PeerDialMap`]: what this host may dial, from one confirmed join.
 #[must_use]
 pub fn dial_map(workspace: &Path, relays: &RelaySet) -> PeerDialMap {
-    crate::adapters::p2p_reach::peer_dial_map_from_workspace(workspace, relays)
+    self::p2p_reach::peer_dial_map_from_workspace(workspace, relays)
 }
 
 /// How `alias` routes: the owner's, the ordinary path, or unreadable.
 #[must_use]
 pub fn owner_route(workspace: &Path, alias: &str) -> OwnerRouting {
-    crate::adapters::p2p_reach::owner_routing(workspace, alias)
+    self::p2p_reach::owner_routing(workspace, alias)
 }
 
 /// The roster as a **view**: its entries, for listing, showing and alias lookup. Never
@@ -591,7 +661,7 @@ pub fn roster(workspace: &Path) -> P2pConfigState {
 /// [`roster`] for a caller that names the file.
 #[must_use]
 pub fn roster_at(config_path: &Path) -> P2pConfigState {
-    crate::adapters::p2p_config::load_workspace_p2p_config(config_path)
+    self::p2p_config::load_workspace_p2p_config(config_path)
 }
 
 /// The saved routes as a **view** (see [`roster`]).
@@ -603,7 +673,7 @@ pub fn saved_routes(workspace: &Path) -> PeerReachState {
 /// [`saved_routes`] for a caller that names the file.
 #[must_use]
 pub fn saved_routes_at(reach_path: &Path) -> PeerReachState {
-    crate::adapters::p2p_reach::load_workspace_p2p_reach(reach_path)
+    self::p2p_reach::load_workspace_p2p_reach(reach_path)
 }
 
 /// Whether a promoted pairing joined to its pin and route stands for `alias`. Never
@@ -687,7 +757,7 @@ pub fn legacy_notice(workspace: &Path) -> Option<String> {
 pub fn saved(
     journal: &PairJournal,
     grant: &crate::domain::services::pairing::Grant,
-) -> crate::adapters::pair_journal::Saved {
+) -> crate::adapters::peer_authority::pair_journal::Saved {
     journal.saved(grant)
 }
 
@@ -705,7 +775,7 @@ pub(crate) fn hold_join(workspace: &Path) -> Result<(P2pConfigWriteLock, Snapsho
 ///
 /// The reason the saved routes cannot be read.
 pub fn route_stamp(reach_path: &Path, alias: &str) -> Result<String, String> {
-    crate::adapters::p2p_reach::route_identity(reach_path, alias)
+    self::p2p_reach::route_identity(reach_path, alias)
 }
 
 // ── transactions: the writers, entered only here ─────────────────────────────
@@ -716,7 +786,7 @@ pub fn route_stamp(reach_path: &Path, alias: &str) -> Result<String, String> {
 ///
 /// The reason; nothing was written.
 pub fn pin(config_path: &Path, alias: &str, key: &PinnedKey) -> Result<(), String> {
-    crate::adapters::p2p_config::pin_peer_in_workspace_config(config_path, alias, key)
+    self::p2p_config::pin_peer_in_workspace_config(config_path, alias, key)
 }
 
 /// `rustain peer reaffirm`: the operator confirmed that exactly `confirmed` is the pin under
@@ -741,7 +811,7 @@ pub fn reaffirm(
 ///
 /// The reason; nothing was written.
 pub fn unpin(config_path: &Path, alias: &str) -> Result<(), String> {
-    crate::adapters::p2p_config::remove_peer_from_workspace_config(config_path, alias)
+    self::p2p_config::remove_peer_from_workspace_config(config_path, alias)
 }
 
 /// Record an imported peer's reach under `alias`, re-checking the pin inside the
@@ -758,7 +828,7 @@ pub fn record_route(
     address: &PeerAddress,
     captured_at: i64,
 ) -> Result<(), String> {
-    crate::adapters::p2p_reach::record_peer_reach(
+    self::p2p_reach::record_peer_reach(
         reach_path,
         config_path,
         alias,
@@ -780,8 +850,8 @@ pub fn clear_route_if(
     alias: &str,
     key: &PeerId,
     identity: &str,
-) -> Result<crate::adapters::p2p_reach::RouteClear, String> {
-    crate::adapters::p2p_reach::clear_peer_reach_if(reach_path, config_path, alias, key, identity)
+) -> Result<self::p2p_reach::RouteClear, String> {
+    self::p2p_reach::clear_peer_reach_if(reach_path, config_path, alias, key, identity)
 }
 
 /// Drop every pairing route that belongs to `aliases` or names `peer`.
@@ -795,7 +865,7 @@ pub fn clear_pairing_routes(
     aliases: &[String],
     peer: Option<&PeerId>,
 ) -> Result<(), String> {
-    crate::adapters::p2p_reach::clear_paired_reach(reach_path, config_path, aliases, peer)
+    self::p2p_reach::clear_paired_reach(reach_path, config_path, aliases, peer)
 }
 
 /// Record this host's own bound address.
@@ -808,7 +878,7 @@ pub fn publish_own_address(
     address: &PeerAddress,
     captured_at: i64,
 ) -> Result<(), String> {
-    crate::adapters::p2p_reach::publish_self_reach(reach_path, address, captured_at)
+    self::p2p_reach::publish_self_reach(reach_path, address, captured_at)
 }
 
 /// Re-record this host's own address only when it changed.
@@ -821,7 +891,7 @@ pub fn publish_own_address_on_change(
     address: &PeerAddress,
     captured_at: i64,
 ) -> Result<bool, String> {
-    crate::adapters::p2p_reach::publish_self_reach_on_change(reach_path, address, captured_at)
+    self::p2p_reach::publish_self_reach_on_change(reach_path, address, captured_at)
 }
 
 /// Create a run's private, empty roster (`0600`, exclusively: an existing file is an
@@ -852,7 +922,7 @@ pub(crate) type RosterGuard = P2pConfigWriteLock;
 ///
 /// The reason; nothing was replaced.
 pub fn write_atomically(path: &Path, prefix: &str, body: &str) -> Result<(), String> {
-    crate::adapters::p2p_config::write_config_atomically(path, prefix, body)
+    self::p2p_config::write_config_atomically(path, prefix, body)
 }
 
 /// Run a lookup that may, on a miss, wait up to [`LOCK_WAIT`] for the roster lock and take the

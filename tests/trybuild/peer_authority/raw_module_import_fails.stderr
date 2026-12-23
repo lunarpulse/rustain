@@ -1,0 +1,13 @@
+error[E0603]: module `p2p_config` is private
+  --> tests/trybuild/peer_authority/raw_module_import_fails.rs:2:40
+   |
+ 2 | use rustain::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config;
+   |                                        ^^^^^^^^^^  ---------------------------- function `pin_peer_in_workspace_config` is not publicly re-exported
+   |                                        |
+   |                                        private module
+   |
+note: the module `p2p_config` is defined here
+  --> src/adapters/peer_authority/mod.rs
+   |
+   | mod p2p_config;
+   | ^^^^^^^^^^^^^^

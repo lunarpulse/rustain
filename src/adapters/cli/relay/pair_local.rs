@@ -51,7 +51,7 @@ use crate::adapters::cli::relay::pair_publish::{
     serve_socket,
 };
 use crate::adapters::cli::relay::pair_register::{Registrar, RegistrarConfig, SocketLink};
-use crate::adapters::pair_journal::{BoottimeClock, RegistrarStore};
+use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
 use crate::adapters::pair_rendezvous::{ServerHandle, serve};
 use crate::adapters::pair_tls::{RunAuthority, TlsScope, ca_digest};
 use crate::adapters::relay_admission::safe;
@@ -1005,7 +1005,7 @@ mod tests {
                     None,
                 )
                 .expect("pin");
-                crate::adapters::p2p_config::pin_peer_in_workspace_config(
+                crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
                     &crate::infrastructure::paths::workspace_p2p_config_path(&roster_root),
                     "srv",
                     &srv_pin,

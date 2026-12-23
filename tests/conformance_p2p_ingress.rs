@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::Engine as _;
 use rustain::adapters::iroh::{IrohPeerIngress, IrohPeerTransport, PeerIngressError};
-use rustain::adapters::p2p_config::p2p_listener_requested;
+use rustain::adapters::peer_authority::listener_requested as p2p_listener_requested;
 use rustain::adapters::rap::{
     AgentSigner, VerifiedPeerConsent, VerifiedPeerConsumer, VerifiedPeerFrameHandler, entry_hash,
 };
@@ -451,7 +451,7 @@ async fn allowlist_removal_refuses_the_next_frame_on_the_same_open_connection() 
 /// nothing but a probe.
 #[tokio::test]
 async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
-    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::adapters::peer_authority::PairJournal;
     use rustain::domain::services::pairing::{GrantState, Hex, Proof};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -519,7 +519,7 @@ async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
 /// restores the first.
 #[tokio::test]
 async fn a_ceremony_pin_without_its_committed_marker_delivers_no_frame_until_the_marker() {
-    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::adapters::peer_authority::PairJournal;
     use rustain::domain::services::pairing::{GrantState, Hex, Proof};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -630,7 +630,7 @@ async fn a_ceremony_pin_without_its_committed_marker_delivers_no_frame_until_the
 /// removal keeps it refused. The operator's other pin is delivered throughout.
 #[tokio::test]
 async fn a_pairing_whose_revoke_is_owed_is_refused_before_and_after_a_restart() {
-    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::adapters::peer_authority::PairJournal;
     use rustain::domain::services::pairing::{GrantState, Hex, Proof};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -763,7 +763,7 @@ async fn a_pairing_whose_revoke_is_owed_is_refused_before_and_after_a_restart() 
 /// it, `Committing`, and a revoke of the pairing alone never refuse its frames or remove it.
 #[tokio::test]
 async fn an_independent_same_key_pin_keeps_delivering_through_a_pairing_only_revoke() {
-    use rustain::adapters::pair_journal::PairJournal;
+    use rustain::adapters::peer_authority::PairJournal;
     use rustain::domain::services::pairing::{GrantState, Hex, Proof};
 
     let tmp = tempfile::tempdir().expect("tempdir");

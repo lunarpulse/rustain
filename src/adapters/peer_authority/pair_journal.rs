@@ -57,14 +57,14 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 
-use crate::adapters::p2p_config::{
+use crate::adapters::peer_authority::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, pin_peer_locked, pin_peer_operator_locked,
     remove_peer_locked, sync_directory_of, write_config_atomically,
 };
-use crate::adapters::p2p_reach::{
+use crate::adapters::peer_authority::p2p_reach::{
     fresh_revision, legacy_entry_digest, load_workspace_p2p_reach, route_base_of,
 };
-use crate::adapters::pin_provenance::{self, ProvenanceState};
+use crate::adapters::peer_authority::pin_provenance::{self, ProvenanceState};
 use crate::domain::models::PeerId;
 use crate::domain::models::{P2pConfigState, PeerReachState, PinnedKey};
 use crate::domain::services::pairing::{
@@ -810,7 +810,7 @@ impl PairJournal {
         aliases.sort();
         aliases.dedup();
         let peer = fence.peer.as_deref().and_then(|id| PeerId::parse(id).ok());
-        crate::adapters::p2p_reach::clear_paired_reach_locked(
+        crate::adapters::peer_authority::p2p_reach::clear_paired_reach_locked(
             &self.reach_path,
             &aliases,
             peer.as_ref(),
@@ -1013,7 +1013,7 @@ impl PairJournal {
             } else {
                 grant.route_stamp
             };
-            crate::adapters::p2p_reach::stage_paired_reach_locked(
+            crate::adapters::peer_authority::p2p_reach::stage_paired_reach_locked(
                 &self.reach_path,
                 &grant.alias,
                 &address,
@@ -1180,7 +1180,7 @@ impl PairJournal {
     pub fn proving_peer(&self, peer: &PeerId) -> bool {
         // A decision (R8a): the ledger's absence is what the read under the lock finds, not
         // what a check before it found; a directory nobody ever wrote has no grant.
-        let Ok(crate::adapters::p2p_config::DecisionLock::Held(_lock)) =
+        let Ok(crate::adapters::peer_authority::p2p_config::DecisionLock::Held(_lock)) =
             P2pConfigWriteLock::acquire_for_decision(
                 &self.config_path,
                 std::time::Duration::from_secs(2),
@@ -1721,6 +1721,10 @@ impl PairJournal {
 }
 
 #[cfg(all(test, feature = "p2p"))]
+#[path = "migration_plan_tests.rs"]
+mod migration_tests;
+
+#[cfg(all(test, feature = "p2p"))]
 #[path = "pair_journal_round4_tests.rs"]
 mod round4_tests;
 
@@ -1837,7 +1841,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::adapters::p2p_config::pin_peer_in_workspace_config;
+    use crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config;
     use crate::domain::models::PeerId;
     use crate::domain::services::pairing::{ClockReading, Hex};
 
@@ -2055,7 +2059,7 @@ mod tests {
             .begin_pending(id(1), "srv", key_bytes(3))
             .unwrap();
         ws.journal.fence_revoke(Some("srv"), None).unwrap().unwrap();
-        crate::adapters::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
+        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
             .unwrap();
         // Crash here: the pin is gone, the revoke is still owed.
         ws.restarted()
@@ -2370,7 +2374,7 @@ mod tests {
     }
 
     fn ordinarily_admitted(ws: &Workspace, seed: u8) -> bool {
-        crate::adapters::p2p_config::peer_dial_verdict_from_workspace(ws.dir.path(), &peer_of(seed))
+        crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(ws.dir.path(), &peer_of(seed))
             == crate::domain::services::peer_dial::PeerDialVerdict::Admit
     }
 
@@ -2536,7 +2540,7 @@ mod tests {
         let (alias, _generation) = ws.journal.paired_with(&peer_of(3)).expect("paired");
         assert_eq!(alias, "srv");
         // Replaced under the same alias by another key.
-        crate::adapters::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
+        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
             .unwrap();
         pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(9)).unwrap();
         assert!(
@@ -2676,8 +2680,8 @@ mod route_tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::adapters::p2p_config::remove_peer_from_workspace_config;
-    use crate::adapters::p2p_reach::{
+    use crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config;
+    use crate::adapters::peer_authority::p2p_reach::{
         load_workspace_p2p_reach, peer_dial_map_from_workspace, record_peer_reach,
     };
     use crate::domain::models::{PeerId, PeerReachState, RelaySet};
@@ -2823,7 +2827,7 @@ mod route_tests {
             .unwrap();
         f.journal.commit(&id(1)).unwrap();
         remove_peer_from_workspace_config(&f.config_path(), "srv").unwrap();
-        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+        crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config(
             &f.config_path(),
             "srv",
             &PinnedKey::parse(
@@ -2901,7 +2905,7 @@ mod route_tests {
             .unwrap();
         f.journal.commit(&id(1)).unwrap();
         assert!(f.journal.is_paired("srv") && f.journal.paired_with(&peer(3)).is_some());
-        crate::adapters::p2p_reach::clear_paired_reach(
+        crate::adapters::peer_authority::p2p_reach::clear_paired_reach(
             &f.reach_path(),
             &f.config_path(),
             &["srv".to_owned()],
@@ -2936,7 +2940,7 @@ mod route_tests {
     fn a_route_refresh_after_proving_began_is_never_overwritten() {
         let run = |refresh: bool| {
             let f = Fixture::new();
-            crate::adapters::p2p_config::pin_peer_in_workspace_config(
+            crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config(
                 &f.config_path(),
                 "srv",
                 &PinnedKey::parse(
@@ -3069,9 +3073,9 @@ mod route_tests {
             let rev = if stamp_shift == 0 {
                 grant.route_new.clone()
             } else {
-                crate::adapters::p2p_reach::fresh_revision()
+                crate::adapters::peer_authority::p2p_reach::fresh_revision()
             };
-            crate::adapters::p2p_reach::stage_paired_reach_locked(
+            crate::adapters::peer_authority::p2p_reach::stage_paired_reach_locked(
                 &f.reach_path(),
                 "srv",
                 &address,
@@ -3105,7 +3109,7 @@ mod route_tests {
             "left as it was"
         );
         assert!(
-            crate::adapters::p2p_config::peer_dial_verdict_from_workspace(f.dir.path(), &peer(3))
+            crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(f.dir.path(), &peer(3))
                 != crate::domain::services::peer_dial::PeerDialVerdict::Admit,
             "and nobody was admitted"
         );
@@ -3154,7 +3158,7 @@ mod route_tests {
         // Where an entry exists for the alias, it is the operator's or another
         // ceremony's, and is never overwritten.
         let f = Fixture::new();
-        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+        crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config(
             &f.config_path(),
             "srv",
             &PinnedKey::parse(
@@ -3199,7 +3203,7 @@ mod route_tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (reach, config) = (f.reach_path(), f.config_path());
         let import = std::thread::spawn(move || {
-            let outcome = crate::adapters::p2p_reach::clear_peer_reach(&reach, &config, "srv");
+            let outcome = crate::adapters::peer_authority::p2p_reach::clear_peer_reach(&reach, &config, "srv");
             done_tx.send(()).unwrap();
             outcome
         });

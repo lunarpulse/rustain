@@ -167,7 +167,7 @@ impl PeerOwnerPort for LazyPeerOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::pair_journal::PairJournal;
+    use crate::adapters::peer_authority::PairJournal;
     use crate::domain::services::pairing::Hex;
 
     fn key(seed: u8) -> Hex<32> {
