@@ -197,6 +197,11 @@ rustain session delete --all      # delete all sessions in this workspace
 rustain session delete --all-workspaces --force --dry-run
 ```
 
+`rustain sessions list [--json]` (plural) is different: it lists the **running**
+daemons of your account that were started with `RUSTAIN_LOCAL_SESSIONS=1`, as an
+opaque selector and `busy` or `idle`. Off by default, Linux only; see
+[`docs/daemon.md`](docs/daemon.md#live-local-sessions-story-271).
+
 `session delete` is the first destructive CLI operation: it removes sessions
 permanently with no trash/undo. It deletes by stable `id` only; the positional
 `#` index from `list` is not accepted. The command is interactive by default;

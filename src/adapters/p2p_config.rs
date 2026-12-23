@@ -97,18 +97,66 @@ pub fn load_workspace_p2p_config(path: &Path) -> P2pConfigState {
             };
         }
     };
-    let root: WorkspaceRoot = match serde_json::from_str(&content) {
+    parse_workspace_p2p_config(&content, path)
+}
+
+/// Judge one already-read `.rustain/p2p.json` document with the strict loader's
+/// rules (unknown fields, duplicate aliases and duplicate identities are
+/// `Malformed`). `origin` only names the file in a `Malformed` reason.
+///
+/// A forwarding service that admits by this roster (Story 26.1) reads one
+/// bounded snapshot through a safe descriptor and judges it here, so that
+/// service and the peer transport can never disagree about what a roster says.
+pub fn parse_workspace_p2p_config(content: &str, origin: &Path) -> P2pConfigState {
+    let root: WorkspaceRoot = match serde_json::from_str(content) {
         Ok(root) => root,
         Err(error) => {
             return P2pConfigState::Malformed {
-                reason: format!("invalid JSON in {}: {error}", path.display()),
+                reason: format!("invalid JSON in {}: {error}", origin.display()),
             };
         }
     };
+    if let Some(reason) = non_object_boundary(content) {
+        return P2pConfigState::Malformed {
+            reason: format!("invalid roster shape in {}: {reason}", origin.display()),
+        };
+    }
     match peers_from_root(root) {
         Ok(peers) => P2pConfigState::Present(peers),
         Err(reason) => P2pConfigState::Malformed { reason },
     }
+}
+
+/// serde's derived structs also accept a JSON **array** (positionally), so an
+/// array-shaped peer entry would decode as a peer with no pin while its valid
+/// siblings stay admitted. The roster is a document of objects: the root, the
+/// `agents` map, every peer entry and every pinned key must be one. (Duplicate
+/// fields and duplicate aliases are still rejected by the typed parse.)
+fn non_object_boundary(content: &str) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    let Some(root) = value.as_object() else {
+        return Some("the document is not an object");
+    };
+    let agents = root.get("agents")?;
+    let Some(agents) = agents.as_object() else {
+        return Some("`agents` is not an object");
+    };
+    for entry in agents.values() {
+        let Some(entry) = entry.as_object() else {
+            return Some("a peer entry is not an object");
+        };
+        for key in ["pinnedKey", "pinned_key"] {
+            // `null` (like an absent key) is an unpinned alias, which the
+            // loader, the writer and the dial verdict have always accepted.
+            if entry
+                .get(key)
+                .is_some_and(|pin| !pin.is_object() && !pin.is_null())
+            {
+                return Some("a pinned key is not an object");
+            }
+        }
+    }
+    None
 }
 
 fn peers_from_root(root: WorkspaceRoot) -> Result<Vec<P2pPeerSpec>, String> {
@@ -218,7 +266,7 @@ enum PinValue {
 }
 
 /// One `agents` entry, carrying enough to re-emit it faithfully.
-struct AgentEntry {
+pub(crate) struct AgentEntry {
     alias: String,
     /// The operator's spelling of the pinned-key field. `None` for an entry that
     /// carried none; a new field then uses [`DEFAULT_PIN_FIELD`].
@@ -340,67 +388,174 @@ pub fn pin_peer_in_workspace_config(
     alias: &str,
     key: &PinnedKey,
 ) -> Result<(), String> {
+    // Validate before touching the filesystem, as the writer always has.
+    let offered_id = offered_identity(alias, key)?;
+    let lock = P2pConfigWriteLock::acquire(path)?;
+    pin_offered(path, alias, key, &offered_id, &lock)
+}
+
+fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
     if alias.trim().is_empty() {
         return Err("transport peer alias must not be empty or whitespace".to_owned());
     }
-    let offered_id = key
-        .peer_id()
-        .map_err(|error| format!("invalid offered transport key: {error}"))?;
-    rewrite_p2p_config(path, |agents, current| {
-        if let Some(existing) = current.iter().find(|peer| peer.id == alias) {
-            match existing.pinned_identity() {
-                Some(on_file) if on_file == offered_id => return Ok(false),
-                Some(on_file) => {
-                    return Err(format!(
-                        "alias {alias:?} now pins {on_file}; refusing to replace it with \
-                         {offered_id}"
-                    ));
-                }
-                None => {}
-            }
-        }
-        if let Some(existing) = current
-            .iter()
-            .find(|peer| peer.id != alias && peer.pinned_identity().as_ref() == Some(&offered_id))
+    key.peer_id()
+        .map_err(|error| format!("invalid offered transport key: {error}"))
+}
+
+/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster
+/// lock (the pairing journal stages a pin inside its own serialization; flock is
+/// not re-entrant across descriptors).
+pub(crate) fn pin_peer_locked(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    pin_offered(path, alias, key, &offered_identity(alias, key)?, lock)
+}
+
+fn pin_offered(
+    path: &Path,
+    alias: &str,
+    key: &PinnedKey,
+    offered_id: &PeerId,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| match decide_pin(alias, offered_id, current)
+            .map_err(|conflict| conflict.to_string())?
         {
-            return Err(format!(
-                "identity {offered_id} is already pinned as {:?}; one peer must have one alias",
-                existing.id
-            ));
-        }
-        match agents.iter_mut().find(|entry| entry.alias == alias) {
-            Some(entry) => entry.set_pin(key),
-            None => {
-                let mut entry = AgentEntry {
-                    alias: alias.to_owned(),
-                    pin_field: None,
-                    pin: None,
-                };
-                entry.set_pin(key);
-                agents.push(entry);
+            PinDecision::AlreadyPinned => Ok(false),
+            PinDecision::Pin => {
+                apply_pin(agents, alias, key);
+                Ok(true)
             }
+        },
+        lock,
+    )
+}
+
+/// Why a key cannot be pinned into a roster snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinConflict {
+    /// The alias already pins a different identity.
+    AliasPinsOther {
+        alias: String,
+        on_file: PeerId,
+        offered: PeerId,
+    },
+    /// The identity is already pinned under a different alias.
+    IdentityPinnedAs { offered: PeerId, alias: String },
+}
+
+impl std::fmt::Display for PinConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AliasPinsOther {
+                alias,
+                on_file,
+                offered,
+            } => write!(
+                f,
+                "alias {alias:?} now pins {on_file}; refusing to replace it with {offered}"
+            ),
+            Self::IdentityPinnedAs { offered, alias } => write!(
+                f,
+                "identity {offered} is already pinned as {alias:?}; one peer must have one alias"
+            ),
         }
-        Ok(true)
-    })
+    }
+}
+
+/// What pinning one key into a roster snapshot comes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinDecision {
+    /// The alias already carries exactly this identity: nothing to write.
+    AlreadyPinned,
+    /// Add the pin (new alias, or an alias that had no pin).
+    Pin,
+}
+
+/// The single rule for adding a pin to a roster, shared by `peer add` and the
+/// two-pin transaction so the two can never disagree about a conflict.
+pub(crate) fn decide_pin(
+    alias: &str,
+    offered_id: &PeerId,
+    current: &[P2pPeerSpec],
+) -> Result<PinDecision, PinConflict> {
+    if let Some(existing) = current.iter().find(|peer| peer.id == alias) {
+        match existing.pinned_identity() {
+            Some(on_file) if on_file == *offered_id => return Ok(PinDecision::AlreadyPinned),
+            Some(on_file) => {
+                return Err(PinConflict::AliasPinsOther {
+                    alias: alias.to_owned(),
+                    on_file,
+                    offered: offered_id.clone(),
+                });
+            }
+            None => {}
+        }
+    }
+    if let Some(existing) = current
+        .iter()
+        .find(|peer| peer.id != alias && peer.pinned_identity().as_ref() == Some(offered_id))
+    {
+        return Err(PinConflict::IdentityPinnedAs {
+            offered: offered_id.clone(),
+            alias: existing.id.clone(),
+        });
+    }
+    Ok(PinDecision::Pin)
+}
+
+pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedKey) {
+    match agents.iter_mut().find(|entry| entry.alias == alias) {
+        Some(entry) => entry.set_pin(key),
+        None => {
+            let mut entry = AgentEntry {
+                alias: alias.to_owned(),
+                pin_field: None,
+                pin: None,
+            };
+            entry.set_pin(key);
+            agents.push(entry);
+        }
+    }
 }
 
 /// Remove `alias` from `.rustain/p2p.json`.
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
-    rewrite_p2p_config(path, |agents, current| {
-        if !current.iter().any(|peer| peer.id == alias) {
-            return Ok(false);
-        }
-        agents.retain(|entry| entry.alias != alias);
-        Ok(true)
-    })
+    let lock = P2pConfigWriteLock::acquire(path)?;
+    remove_peer_locked(path, alias, &lock)
 }
 
-/// Parse, mutate the ordered `agents` list, then re-emit and rename into place.
+/// [`remove_peer_from_workspace_config`] for a caller that holds the roster lock.
+pub(crate) fn remove_peer_locked(
+    path: &Path,
+    alias: &str,
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| {
+            if !current.iter().any(|peer| peer.id == alias) {
+                return Ok(false);
+            }
+            agents.retain(|entry| entry.alias != alias);
+            Ok(true)
+        },
+        lock,
+    )
+}
+
+/// Parse, mutate the ordered `agents` list, then re-emit and rename into place,
+/// under the roster lock the caller holds.
 fn rewrite_p2p_config(
     path: &Path,
     mutate: impl FnOnce(&mut Vec<AgentEntry>, &[P2pPeerSpec]) -> Result<bool, String>,
+    _lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
-    let _lock = P2pConfigWriteLock::acquire(path)?;
     let content = match std::fs::read_to_string(path) {
         Ok(content) => Some(content),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -416,21 +571,37 @@ fn rewrite_p2p_config(
         }
         None => Vec::new(),
     };
+    let (root_keys, mut agents) = read_ordered(content.as_deref(), path)?;
+    if !mutate(&mut agents, &current)? {
+        return Ok(());
+    }
+
+    let body = emit_p2p_config(&root_keys, &agents)?;
+    write_config_atomically_planned(path, ".p2p-config-", &body, source_facts(path))
+}
+
+/// A roster's top-level keys and `agents` entries in their source order, each
+/// carrying enough to be re-emitted faithfully.
+type OrderedRoster = (Vec<(String, Option<String>)>, Vec<AgentEntry>);
+
+/// Read the roster text (if any) into its ordered form. `origin` only names the
+/// file in a refusal.
+pub(crate) fn read_ordered(content: Option<&str>, origin: &Path) -> Result<OrderedRoster, String> {
     let mut root_keys: Vec<(String, Option<String>)> = Vec::new();
     let mut agents: Vec<AgentEntry> = Vec::new();
-    if let Some(content) = content.as_deref() {
+    if let Some(content) = content {
         let root: Ordered<Box<RawValue>> = serde_json::from_str(content)
-            .map_err(|error| format!("invalid JSON in {}: {error}", path.display()))?;
+            .map_err(|error| format!("invalid JSON in {}: {error}", origin.display()))?;
         for (field, raw) in root.0 {
             if field == "agents" {
                 let listed: Ordered<Box<RawValue>> =
                     serde_json::from_str(raw.get()).map_err(|error| {
-                        format!("invalid \"agents\" object in {}: {error}", path.display())
+                        format!("invalid \"agents\" object in {}: {error}", origin.display())
                     })?;
                 for (alias, entry_raw) in listed.0 {
                     let fields: Ordered<Box<RawValue>> = serde_json::from_str(entry_raw.get())
                         .map_err(|error| {
-                            format!("invalid entry {alias:?} in {}: {error}", path.display())
+                            format!("invalid entry {alias:?} in {}: {error}", origin.display())
                         })?;
                     let mut pin_field = None;
                     let mut pin = None;
@@ -439,7 +610,7 @@ fn rewrite_p2p_config(
                             return Err(format!(
                                 "entry {alias:?} in {} carries an unrecognised field {name:?}; \
                                  refusing to rewrite it",
-                                path.display()
+                                origin.display()
                             ));
                         }
                         pin_field = Some(name);
@@ -471,12 +642,131 @@ fn rewrite_p2p_config(
     if !root_keys.iter().any(|(field, _)| field == "agents") {
         root_keys.push(("agents".to_owned(), None));
     }
-    if !mutate(&mut agents, &current)? {
-        return Ok(());
-    }
+    Ok((root_keys, agents))
+}
 
-    let body = emit_p2p_config(&root_keys, &agents)?;
-    write_config_atomically(path, ".p2p-config-", &body)
+/// Facts about the roster being replaced, read from ONE opened descriptor so
+/// the mode, the group and the ACL cannot describe three different files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceFacts {
+    pub(crate) mode: u32,
+    pub(crate) gid: u32,
+    /// A POSIX ACL attribute exists (or could not be ruled out).
+    pub(crate) acl: bool,
+}
+
+/// How a replacement roster is made: the final mode, and the group to give it
+/// before it is exposed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WritePlan {
+    pub(crate) mode: u32,
+    pub(crate) chown: Option<u32>,
+}
+
+/// Decide the replacement's mode and group from the old file's facts (pure, so
+/// every branch is testable with any ids).
+///
+/// A file with no group bits to keep is the ordinary case and changes nothing
+/// (`0600`, the writer's own group). When group bits are kept, the group must
+/// carry over, and a file with an ACL cannot be replaced faithfully at all, so
+/// that is refused and the old file is left alone.
+pub(crate) fn plan_write(
+    source: Option<SourceFacts>,
+    new_file_gid: u32,
+) -> Result<WritePlan, String> {
+    let Some(source) = source else {
+        return Ok(WritePlan {
+            mode: 0o600,
+            chown: None,
+        });
+    };
+    // The existing **read** bits (`0o644` at most: a rewrite never adds write
+    // access for anyone), owner read/write forced.
+    let mode = (source.mode & 0o644) | 0o600;
+    if mode & 0o070 == 0 {
+        return Ok(WritePlan { mode, chown: None });
+    }
+    if source.acl {
+        return Err(
+            "the existing file carries a POSIX ACL that a replacement would silently drop; it \
+             was left unchanged. Remove the ACL (or its group bits) and run this again."
+                .to_owned(),
+        );
+    }
+    let chown = match group_action(Some(source.gid), mode, new_file_gid) {
+        GroupAction::Chown(gid) => Some(gid),
+        GroupAction::Keep => None,
+    };
+    Ok(WritePlan { mode, chown })
+}
+
+/// Open the roster once (never following a symlink) and read its facts.
+/// `None` when there is no regular file to take them from.
+fn source_facts(path: &Path) -> Option<SourceFacts> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let acl = {
+            // SAFETY: live descriptor, NUL-terminated name, size query.
+            let returned = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    c"system.posix_acl_access".as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // Only "no such attribute" / "no ACLs here" rule an ACL out.
+            returned >= 0 || !matches!(errno, libc::ENODATA | libc::ENOTSUP)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let acl = false;
+        Some(SourceFacts {
+            mode: metadata.mode() & 0o7777,
+            gid: metadata.gid(),
+            acl,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// What a replacement roster must do about its group.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum GroupAction {
+    /// The new file's group is already right, or no group can read it anyway.
+    Keep,
+    /// Give the new file this group before it replaces the old one.
+    Chown(u32),
+}
+
+/// Mode bits alone do not keep a service group able to read: a `0640` roster
+/// owned by group `G` replaced by a file in the writer's own group would hand
+/// the read bit to the wrong group. So whenever group bits are kept, the old
+/// file's group must carry over (decision made here, pure so it can be tested
+/// with any pair of ids).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn group_action(old_gid: Option<u32>, mode: u32, new_file_gid: u32) -> GroupAction {
+    match old_gid {
+        Some(old) if mode & 0o070 != 0 && old != new_file_gid => GroupAction::Chown(old),
+        _ => GroupAction::Keep,
+    }
 }
 
 /// Re-emit the document.
@@ -485,7 +775,7 @@ fn rewrite_p2p_config(
 /// spelling and pinned-key leaf order, and omits any key they never wrote —
 /// notably `listen`, whose absence is not the same claim as `"listen": false`.
 /// Indentation is normalized to two spaces; nothing else about the file changes.
-fn emit_p2p_config(
+pub(crate) fn emit_p2p_config(
     root_keys: &[(String, Option<String>)],
     agents: &[AgentEntry],
 ) -> Result<String, String> {
@@ -582,6 +872,21 @@ fn json_string(value: &str) -> String {
 /// `prefix` names the temporary file so a directory listing during a write says
 /// which store is being replaced.
 pub(crate) fn write_config_atomically(path: &Path, prefix: &str, body: &str) -> Result<(), String> {
+    write_config_atomically_planned(path, prefix, body, None)
+}
+
+/// The atomic writer, with the replaced file's facts when its read bits and
+/// group are to be kept (the roster). Order matters and is the point: the
+/// temporary file is created owner-only (`0600`), given its final group, filled,
+/// and only then given its final mode, so group bits never exist on a file whose
+/// group is wrong or whose content is half-written. A failure to carry the group
+/// over aborts before anything is replaced.
+fn write_config_atomically_planned(
+    path: &Path,
+    prefix: &str,
+    body: &str,
+    source: Option<SourceFacts>,
+) -> Result<(), String> {
     use std::io::Write as _;
 
     let parent = path
@@ -601,12 +906,27 @@ pub(crate) fn write_config_atomically(path: &Path, prefix: &str, body: &str) -> 
         .tempfile_in(parent)
         .map_err(|error| format!("creating a temporary file: {error}"))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
+    let new_file_gid = {
+        use std::os::unix::fs::MetadataExt as _;
         temporary
             .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("chmod 0600: {error}"))?;
+            .metadata()
+            .map_err(|error| format!("reading the temporary file's group: {error}"))?
+            .gid()
+    };
+    #[cfg(not(unix))]
+    let new_file_gid = 0;
+    let plan = plan_write(source, new_file_gid)?;
+    #[cfg(unix)]
+    if let Some(gid) = plan.chown {
+        // Refuse, leaving the old file in place, rather than expose a roster
+        // whose group differs from the one that could read the old one.
+        std::os::unix::fs::fchown(temporary.as_file(), None, Some(gid)).map_err(|error| {
+            format!(
+                "could not keep the group of the existing file ({error}); it was left \
+                 unchanged. Run this as an account in that group, or as root."
+            )
+        })?;
     }
     temporary
         .write_all(body.as_bytes())
@@ -615,6 +935,18 @@ pub(crate) fn write_config_atomically(path: &Path, prefix: &str, body: &str) -> 
         .as_file()
         .sync_all()
         .map_err(|error| format!("fsync: {error}"))?;
+    // Last: only now may group or other read bits appear.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = plan.mode;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|error| format!("chmod {mode:o}: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = plan;
     temporary
         .persist(path)
         .map_err(|error| format!("rename: {}", error.error))?;
@@ -623,4 +955,238 @@ pub(crate) fn write_config_atomically(path: &Path, prefix: &str, body: &str) -> 
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("syncing config directory: {error}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_group_read_bit_needs_the_old_files_group() {
+        // Same group, or no group bits to keep: nothing to do.
+        assert_eq!(group_action(Some(50), 0o640, 50), GroupAction::Keep);
+        assert_eq!(group_action(Some(50), 0o600, 99), GroupAction::Keep);
+        assert_eq!(group_action(None, 0o640, 99), GroupAction::Keep);
+        // A service group reads the old file; the writer's own group must not
+        // silently take over.
+        assert_eq!(group_action(Some(50), 0o640, 99), GroupAction::Chown(50));
+        assert_eq!(group_action(Some(50), 0o644, 99), GroupAction::Chown(50));
+        assert_eq!(group_action(Some(50), 0o660, 99), GroupAction::Chown(50));
+    }
+
+    const KEY: &str = "Er3I-w3X6BYuien3GHWnGU-eTCPXdvxWk3AC5mN_EFo";
+
+    fn facts(mode: u32, gid: u32, acl: bool) -> Option<SourceFacts> {
+        Some(SourceFacts { mode, gid, acl })
+    }
+
+    /// Every branch of the replacement plan (SEC-04), with any ids.
+    #[test]
+    fn the_write_plan_covers_new_ordinary_group_and_acl_files() {
+        // A new file: owner-only, nothing to carry over.
+        assert_eq!(
+            plan_write(None, 99),
+            Ok(WritePlan {
+                mode: 0o600,
+                chown: None
+            })
+        );
+        // The ordinary workspace (no group bits): unchanged, even with another
+        // group, and an ACL there changes nothing (no group bits are kept).
+        for acl in [false, true] {
+            assert_eq!(
+                plan_write(facts(0o100600, 50, acl), 99),
+                Ok(WritePlan {
+                    mode: 0o600,
+                    chown: None
+                })
+            );
+        }
+        assert_eq!(
+            plan_write(facts(0o100604, 50, false), 99),
+            Ok(WritePlan {
+                mode: 0o604,
+                chown: None
+            }),
+            "other-read only: no group to preserve"
+        );
+        // Group bits kept, same group: just the mode.
+        assert_eq!(
+            plan_write(facts(0o100640, 50, false), 50),
+            Ok(WritePlan {
+                mode: 0o640,
+                chown: None
+            })
+        );
+        // Group bits kept, different group: the group must be carried over.
+        assert_eq!(
+            plan_write(facts(0o100640, 50, false), 99),
+            Ok(WritePlan {
+                mode: 0o640,
+                chown: Some(50)
+            })
+        );
+        // Write bits are never added or kept.
+        assert_eq!(
+            plan_write(facts(0o100666, 50, false), 99),
+            Ok(WritePlan {
+                mode: 0o644,
+                chown: Some(50)
+            })
+        );
+        // Group bits plus an ACL: refuse (the ACL would silently vanish).
+        let refused = plan_write(facts(0o100640, 50, true), 50).unwrap_err();
+        assert!(refused.contains("left unchanged"), "{refused}");
+    }
+
+    /// CE-261-07: `pinnedKey: null` is an unpinned alias, as before. It loads,
+    /// admits only the valid pin, and the writer keeps it.
+    #[test]
+    fn an_alias_with_a_null_pinned_key_still_loads_and_the_writer_keeps_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(".rustain").join("p2p.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let roster = format!(
+            r#"{{"agents":{{"hq":{{"pinnedKey":{{"alg":"EdDSA","x":"{KEY}"}}}},"idle":{{"pinnedKey":null}},"bare":{{}}}}}}"#
+        );
+        std::fs::write(&path, &roster).unwrap();
+        let P2pConfigState::Present(peers) = load_workspace_p2p_config(&path) else {
+            panic!("a roster with an unpinned alias must still load");
+        };
+        assert_eq!(peers.len(), 3);
+        assert_eq!(
+            peers
+                .iter()
+                .filter(|peer| peer.pinned_identity().is_some())
+                .count(),
+            1,
+            "only the valid pin is an identity"
+        );
+        // The writer round-trips the unpinned alias untouched.
+        let other = PinnedKey::parse(
+            "EdDSA",
+            "WgImFpAIj_s5ljtP-DQTS5N0crERV19_GVuipT8jau4".to_owned(),
+            None,
+        )
+        .unwrap();
+        pin_peer_in_workspace_config(&path, "second", &other).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(r#""idle": {"#) && text.contains("null"),
+            "{text}"
+        );
+        let P2pConfigState::Present(after) = load_workspace_p2p_config(&path) else {
+            panic!("the rewritten roster must load");
+        };
+        assert_eq!(after.len(), 4);
+        // Still strict: a non-null, non-object pinned key is refused.
+        for bad in [r#"[]"#, r#""x""#, r#"1"#, r#"true"#] {
+            let doc = format!(r#"{{"agents":{{"x":{{"pinnedKey":{bad}}}}}}}"#);
+            assert!(
+                matches!(
+                    parse_workspace_p2p_config(&doc, Path::new("p2p.json")),
+                    P2pConfigState::Malformed { .. }
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// SEC-04: an old roster with group bits and a POSIX ACL is not replaced
+    /// (the replacement would drop the ACL); the file stays byte for byte.
+    /// Mutant M11 skips that refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_roster_with_group_bits_and_an_acl_is_left_unchanged_not_rewritten() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(".rustain").join("p2p.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"agents":{}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let entry = |tag: u16, perm: u16, id: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(perm.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+            bytes
+        };
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01, 6, u32::MAX),
+            (0x02, 4, 12_345),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend(entry(tag, perm, id));
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings and a live buffer.
+        let set = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            set,
+            0,
+            "this filesystem refuses POSIX ACL attributes: {}",
+            std::io::Error::last_os_error()
+        );
+        let key = PinnedKey::parse("EdDSA", KEY.to_owned(), None).unwrap();
+        let error = pin_peer_in_workspace_config(&path, "hq", &key).unwrap_err();
+        assert!(error.contains("left unchanged"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"agents":{}}"#);
+        // No half-written temporary file is left behind either.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_keeps_the_read_bits_and_the_group_and_adds_no_write() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(".rustain").join("p2p.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"agents":{}}"#).unwrap();
+        for (bits, expected) in [
+            (0o640, 0o640),
+            (0o644, 0o644),
+            (0o666, 0o644),
+            (0o600, 0o600),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+            let key = PinnedKey::parse(
+                "EdDSA",
+                "Er3I-w3X6BYuien3GHWnGU-eTCPXdvxWk3AC5mN_EFo".to_owned(),
+                None,
+            )
+            .unwrap();
+            let alias = format!("peer{bits:o}");
+            // Re-pinning needs a fresh key per run: remove, then pin again.
+            let _ = remove_peer_from_workspace_config(&path, &alias);
+            pin_peer_in_workspace_config(&path, &alias, &key).unwrap();
+            remove_peer_from_workspace_config(&path, &alias).unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(
+                after.permissions().mode() & 0o777,
+                expected,
+                "from {bits:o}"
+            );
+            assert_eq!(after.gid(), before.gid(), "the group carries over");
+            assert_eq!(after.permissions().mode() & 0o022, 0, "no write added");
+        }
+    }
 }

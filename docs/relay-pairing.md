@@ -1,0 +1,178 @@
+# Pairing through a relay: two deployments
+
+Pairing lets a server agent and a second agent trust each other with one link and
+three words compared on two screens (see [p2p.md](p2p.md)). It needs a relay that
+carries **only** paired agents (`relay serve --admission-workspace`, never
+`--open`) and two small services next to it. Nothing here runs unless you start
+it: `relay serve` alone, with `--admission-workspace` or with `--open`, exposes no
+registrar and no publisher.
+
+There are two deployments. They share one ceremony and one roster writer, and
+they are **not** interchangeable.
+
+| | Installed (Linux, root) | Local run (`relay pair-local`) |
+|---|---|---|
+| For | A relay on a host other people reach | One machine, one account: a try-it run |
+| Principals | Three accounts: the relay (`DynamicUser`, reads the roster), the registrar (unprivileged, no write access), the publisher (root, Unix socket only) | One account for everything |
+| Isolation | An operating-system boundary between the three | **None**: every process of your account is trusted |
+| Roster | Root-owned `0644`, in a root-owned, traversable `0755` directory chain | Yours, `0600`, in a `0700` run directory |
+| TLS | Your TLS origin; the registrar sits behind it | A fresh CA and loopback certificates made for this run, kept in memory |
+| Starts as | Three systemd units | `rustain relay pair-local` |
+| Proves | The installed contract, only when run on a host with the three accounts | Only the local one: never the installed, two-machine or forced-relay setup |
+
+A local run is labelled `LOCAL ONLY — single OS user` on start and in `--help`.
+
+## Installed deployment
+
+1. Create the admission workspace as root: a root-owned `0755` directory chain
+   including `.rustain`, and a root-owned **`0644`** roster containing exactly
+   `{"agents":{}}`. No ACL, symlink, group or other write, or unsupported mount.
+   Public keys are not secrets. Never create the roster as `0600`.
+2. Run `relay serve --admission-workspace <dir>` as before (it reads the roster at
+   every new connection and needs no restart when pairing adds keys).
+3. Install the templates from `dist/`: `rustain-pair.sysusers` (the registrar's
+   account), `rustain-pair-publish.service.template` (root, no network),
+   `rustain-pair-register.socket.template` and
+   `rustain-pair-register.service.template` (unprivileged, behind your TLS origin,
+   which forwards only `/pair/v1/` to the loopback port). **The loopback listener
+   belongs to the socket unit**, not to the registrar: systemd holds
+   `127.0.0.1:8480` from boot, also while the registrar is stopped or restarting,
+   so no other local account can take the address and read the claims (which carry
+   the link secret) your TLS origin forwards. The registrar takes the listener
+   systemd hands it (`--systemd-socket`) and refuses a non-loopback one.
+4. Delegate the server that may invite: its public endpoint ID is `--issuer` in
+   both units, and your canonical https origin is `--relay` in both. The publisher
+   takes the origin from its own unit, never from the registrar: evidence signed
+   for any other origin is refused, whatever the registrar claims. Delegation is a
+   deployment decision made once, not at first contact. An issuer that was not
+   delegated is refused clearly.
+
+Per pair there is no deployment work: one command on the server, one link at the
+second agent, three words compared.
+
+The publisher refuses to start unless the roster is exactly what step 1
+describes, **including every directory on the way to it**: each must be
+traversable by the relay's account (a `0644` roster behind a `0700` directory is a
+roster the relay cannot read, and is refused, not acknowledged). It never trusts the registrar's word: it re-verifies the issuer, the
+registered ceremony, both signed commitments, both openings, both transcript-bound
+confirmations and the deadline (on its own reading of the registrar's monotonic
+clock, taken after it holds the roster lock), and only then replaces the roster
+with both keys in one atomic step. `peer add` and `peer revoke` run in that
+directory take the same lock and are never lost. A decision is applied only as the
+exact transition it recorded (the roster digest it was prepared from and the one
+it produces): a restart after the replacement recognizes the result and syncs the
+directory before it says "published"; a roster that someone changed since (a
+revoke, an edit) ends the decision with no grant, so a key you removed is never put
+back by an old record.
+
+## Local run
+
+```
+rustain relay pair-local --run-dir /tmp/pair-run --issuer <server endpoint id>
+```
+
+The directory must not exist; it is created `0700` and removed when the run
+stops. The relay starts with an empty roster and carries no key until both people
+confirm. A participating process joins with
+`--pair-local-run <dir> --pair-local-ca-fd <fd>` before its subcommand, where the
+descriptor is a read-only handle on the run's public `ca.pem`. The live
+supervisor confirms the CA before any client is built, and that trust is given to
+exactly two clients: the registrar requester and the relay client of each
+endpoint. Nothing is installed or changed process-wide, and a stale or foreign run
+or a flag outside a live run is refused before any network traffic.
+
+## What the registrar and publisher can and cannot do
+
+- The registrar speaks eight fixed `POST` routes under `/pair/v1/`, with bodies of
+  at most 4 KiB. No redirects, no proxying, no file or path in any field, no secret
+  in a URL, header or log.
+- Six invitations per issuer in any rolling 600 seconds, charged before the link
+  exists and surviving a restart; one live ceremony per issuer, 64 in total; at most
+  eight connections between accept and a parsed request, each cut at five seconds
+  in total, and 32 new connections per second.
+- Invitations last 600 seconds on the registrar's own suspend-inclusive monotonic
+  clock. A restart burns every undecided link; a committed pair stays inspectable
+  and is never applied twice.
+
+## Pairing from the two ends: `rustain pair` and the pasted link
+
+Per pair, two people each do two things (this is the one-host measurement of
+Story 26.2, not the two-machine target):
+
+1. **On the server**, in an interactive terminal, run `rustain pair`. It names the
+   relay from `.rustain/relay.json`, prints a single-use link (valid 10 minutes) on
+   that terminal and nowhere else, and waits. `rustain pair --id` prints the server's
+   public endpoint ID (what the relay operator delegates as `--issuer`). The command
+   refuses to start without a terminal: the question "do the three words match?" is
+   answered by a person, never by a script.
+2. **At the control centre** (the standalone TUI or an attached writer), paste the
+   link. It is taken before anything inserts it: the composer draft, the transcript,
+   the input history, notifications and logs never see it (the Pair frame shows
+   `Link: ********`). `/pair` opens the same frame empty. A read-only client refuses
+   the paste and never opens a pairing.
+3. Both screens show the same **three words** (derived by each end itself from the
+   signed exchange). Compare them in another channel. `y` says they match, `n` that
+   they differ; keys count 500 ms after the words are drawn, and an answer belongs to
+   the comparison it was made for (a late answer from an earlier one counts for nothing). `Esc` is *Later*: the frame
+   closes, the pairing stays counted in *Needs you* until its ten minutes end, and the
+   draft stays. After `n` the screen says only `Cancellation requested`; it says
+   `Pairing cancelled. Nothing was trusted and the link is used up.` only when the
+   registrar acknowledged the abort before any decision.
+4. When both said yes, each end verifies both signed votes itself and that the
+   ceremony is its own (its key, the link's issuer, the contacted relay, its own
+   commitment), saves the pin and a route that names the agreed relay, composes its
+   peer transport in place if the daemon had none (no restart, no roster edit), and
+   measures one round trip through the relay. Until that round trip is answered the
+   pin is provisional: if the daemon, the route or the probe fails, this machine
+   removes it again and says the pairing did not finish (the peer may still list this
+   machine; revoke it there with `rustain peer revoke`). Only a measured pairing says
+   it is currently admitted. A non-modal receipt names the peer, relay, round trip,
+   words and where to revoke (`rustain peer revoke <alias>`; a Mission Control roster
+   `R` is 26.5's).
+
+The control centre's peer label is `agent-<first 8 hex of its key>`: derived locally,
+never taken from the link, always unverified. Both ends need a running `rustain daemon`
+to carry the route; the terminal says so when none runs. A joined local run
+(`--pair-local-run`/`--pair-local-ca-fd`) composes its daemons relay-only (no IP socket),
+so a one-host witness can only travel through the run's relay.
+
+What this does **not** show: nothing here authorizes the peer to run work; messages
+still need the receiver's consent. A fresh relay admission proves the pair is
+*currently admitted*; no surface claims "this ceremony was published".
+
+## Probing and pinging a paired peer
+
+`rustain peer probe <alias>` sends one fixed, content-free challenge and reports
+reach only for an answer the peer signed, with the round trip and the relay it
+took. It opens no dialog, asks for no consent and reaches no model. `peer ping`
+is still the ordinary message and still needs the receiver's consent. For a paired
+peer both go through the running daemon (read-only local connection, no writer
+lease, no second endpoint); with no daemon running nothing is sent. The daemon
+bounds a paired `peer ping` to 1-1000 frames, at most 10 minutes apart, and runs at
+most four owner requests at once. A probe is answered at most four times a second
+per peer, and only for a peer that is pinned at that moment. A host that has never
+paired has no probe responder until its first pairing is staged.
+
+Which requests the daemon serves, and how far it will go:
+
+- Only this host's own identity key may drive it. Being able to reach the local
+  socket is not enough.
+- A paired peer's route comes from the route the pairing saved. A revoke removes the
+  pin **and** that saved route in one step, so putting the same alias and key back
+  by hand does not bring the route back. If the saved routes cannot be read in a
+  workspace that has paired, `peer ping` sends nothing (it never falls back to a
+  second endpoint).
+- `peer probe` reports a paired peer reached only when the answer came over the
+  relay the pairing agreed; a direct path or another relay is reported as exactly
+  that, with reach through the paired relay not shown.
+- A request ends when its client goes away and in any case after about five
+  minutes. A batch of pings re-checks, before each frame, that the peer is still
+  pinned and its route unchanged, so a revoke stops it. Stage and remove steps have
+  capacity of their own: a revoke is never refused because probes and pings are busy.
+- The responder evaluates at most 256 probes a second in total and eight a second on
+  one connection (a stranger's probes included) before it reads the roster, closes a
+  connection that repeats a challenge, and sheds the rest.
+- A relay that only one peer's pairing named is never offered to another peer, in
+  either direction, and never appears in the address this host gives out as its own.
+  Inside a `pair-local` run every route (saved, staged or live) may name only the
+  run's relay and loopback sockets.

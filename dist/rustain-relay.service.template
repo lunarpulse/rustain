@@ -41,6 +41,21 @@
 #  * AmbientCapabilities=CAP_NET_BIND_SERVICE — ports below 1024 for a user
 #    that has nothing else.
 #
+#  * Admission (Story 26.1, FR197). ExecStart carries the operator's explicit
+#    choice, never a default: either an absolute admission workspace, or the
+#    literal open flag, which carries anyone who knows the relay's URL and says
+#    so in a warning comment below. The workspace is the operator-managed
+#    directory whose `.rustain/p2p.json` lists the endpoints this relay carries;
+#    `rustain peer add` and `rustain peer revoke` run in it change the list and
+#    the relay reads it again at every new connection, so no restart is needed.
+#    Provision it so the dynamic service user can READ and TRAVERSE it and
+#    nothing else: root-owned directories with mode 0755 and a root-owned roster
+#    with mode 0644 (run the peer commands as root; `chmod 0644` the roster
+#    once, later `peer add` and `peer revoke` keep its read bits) - never a
+#    writable workspace, and never a copy taken at start. A directory or roster
+#    that another account can write, or that is reached through a symlink,
+#    admits nobody.
+#
 #  * ⛔ NEGATIVE TWIN: the dev flag must NEVER appear in this file. Dev mode
 #    serves plain HTTP on loopback; a service unit carrying it would silently
 #    serve a plaintext relay on a host the operator believes is running TLS.
@@ -49,13 +64,14 @@
 # `adapters::template::render_template`. ⛔ Never `str::replace`.
 [Unit]
 Description=Rustain relay ({hostname})
+{admission_note}
 After=network.target
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart={exe} relay serve --http-addr {http_addr} --https-addr {https_addr} --quic-addr {quic_addr} --hostname {hostname} --cert %d/relay.crt --key %d/relay.key
+ExecStart={exe} relay serve --http-addr {http_addr} --https-addr {https_addr} --quic-addr {quic_addr} --hostname {hostname} --cert %d/relay.crt --key %d/relay.key {admission_flags}
 DynamicUser=yes
 LoadCredential=relay.crt:{cert}
 LoadCredential=relay.key:{key}

@@ -1,0 +1,23 @@
+# Rustain pairing registrar listener — systemd socket unit (Story 26.2, ADR-26-2-01 §2).
+#
+# The loopback address the operator's TLS origin forwards `/pair/v1/` to is owned
+# by systemd, not by the registrar process: it is bound from boot and stays bound
+# while `rustain-pair-register.service` is stopped, restarting or crashed. Another
+# local account therefore cannot occupy it and receive claim bodies (which carry
+# the link secret) or answer status polls in the registrar's place. Connections
+# queue until the registrar runs; none is ever answered by anything else.
+#
+# LOAD-BEARING TOKENS (each has a content assertion in the repository's tests):
+#
+#  * ListenStream= is a loopback address; the registrar refuses any other.
+#  * Accept=no: one listener handed whole to the one service.
+[Unit]
+Description=Rustain pairing registrar listener (loopback, for the TLS origin)
+
+[Socket]
+ListenStream=127.0.0.1:8480
+Accept=no
+Service=rustain-pair-register.service
+
+[Install]
+WantedBy=sockets.target

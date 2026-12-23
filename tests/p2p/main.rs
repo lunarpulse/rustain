@@ -15,6 +15,9 @@ mod conformance_18_4a_p2p_topic;
 #[path = "../conformance_18_10_p2p_topic_received.rs"]
 mod conformance_18_10_p2p_topic_received;
 
+#[path = "../conformance_26_3_slice3_wire.rs"]
+mod conformance_26_3_slice3_wire;
+
 #[path = "../conformance_p2p_architecture.rs"]
 mod conformance_p2p_architecture;
 
@@ -38,3 +41,6 @@ mod conformance_p2p_relay_server;
 
 #[path = "../conformance_p2p_transport.rs"]
 mod conformance_p2p_transport;
+
+#[path = "../conformance_p2p_relay_admission.rs"]
+mod conformance_p2p_relay_admission;

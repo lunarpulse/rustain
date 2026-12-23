@@ -2260,6 +2260,9 @@ pub struct TuiState {
     /// keyed `(kind, source, conversation)`; its items own the payloads the old
     /// per-kind slots held (a large image, a delete target).
     pub decisions: crate::adapters::tui::decision_queue::DecisionQueue,
+    /// The pairing front door's state (Story 26.2): the host's control, the last
+    /// view, the countdown bases. Never holds a link.
+    pub pair: crate::adapters::tui::pair_ui::PairUi,
     /// When the last printable key was typed, from the injected clock (RU-6: an
     /// arriving decision never takes focus from someone who is typing).
     pub last_printable_at: Option<Instant>,
@@ -2824,6 +2827,7 @@ impl TuiState {
             agent_threads: AgentThreads::default(),
             thread_follow_ups: BTreeMap::new(),
             decisions: Default::default(),
+            pair: Default::default(),
             last_printable_at: None,
             pending_z: false,
             pending_bracket: None,

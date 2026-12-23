@@ -29,6 +29,7 @@ mod content;
 pub mod context_bundle;
 pub mod context_ref;
 pub mod conversation;
+pub mod conversation_delivery;
 pub mod credential;
 pub mod cron_config;
 pub mod daemon_crash;
@@ -56,6 +57,7 @@ mod notice;
 pub mod orchestration;
 pub mod orchestration_room;
 pub mod p2p_peer_spec;
+pub mod pair_view;
 pub mod palette;
 pub mod peer_frame;
 pub mod peer_identity;
@@ -244,12 +246,13 @@ pub use orchestration_room::{
 };
 #[allow(unused_imports)]
 pub use p2p_peer_spec::{P2pConfigState, P2pPeerSpec};
+pub use pair_view::{PairEnding, PairReceipt, PairStage, PairView, PasteKind, classify_paste};
 #[allow(unused_imports)]
 pub use palette::{PaletteAction, PaletteEntry, PaletteScope};
 #[allow(unused_imports)]
 pub use peer_frame::{
     FEED_ENTRY_HASH_BYTES, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, FrameVerdict,
-    MAX_GUIDED_SEQUENCE_JUMP, PathObservation,
+    MAX_FRAME_ANSWER_BYTES, MAX_GUIDED_SEQUENCE_JUMP, PathObservation,
 };
 pub use peer_identity::{Ed25519Sig, PeerId, PeerIdentity, PeerIdentityError};
 #[allow(unused_imports)]
@@ -261,8 +264,8 @@ pub use peer_ticket::{
 };
 #[allow(unused_imports)]
 pub use permission::{
-    FileContextProvenance, FileOperation, PathAccessType, PermissionMode, PlanApprovalOutcome,
-    ToolRisk, risk_for_builtin,
+    FileContextProvenance, FileOperation, LIST_SESSIONS_TOOL_NAME, PathAccessType, PermissionMode,
+    PlanApprovalOutcome, ToolRisk, risk_for_builtin,
 };
 #[allow(unused_imports)]
 pub use plan::{

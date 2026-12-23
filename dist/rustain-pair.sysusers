@@ -1,0 +1,3 @@
+# The unprivileged account the pairing registrar runs as (Story 26.2).
+# Install as /usr/lib/sysusers.d/rustain-pair.conf and run systemd-sysusers.
+u rustain-pair - "Rustain pairing registrar" /nonexistent /usr/sbin/nologin

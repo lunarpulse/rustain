@@ -1562,6 +1562,8 @@ fn the_surface_names_no_tier() {
         "src/adapters/cli/relay/mod.rs",
         "src/adapters/cli/relay/serve.rs",
         "src/adapters/relay_server.rs",
+        // Story 26.1's own module.
+        "src/adapters/relay_admission.rs",
     ] {
         let source = std::fs::read_to_string(relative).expect(relative);
         // Code only: a comment may explain WHY the shipped `TrustTier` spelling

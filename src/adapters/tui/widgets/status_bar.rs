@@ -377,7 +377,12 @@ pub fn render(
     }
     let reminder = log_reminder_text(log_awareness);
     let cue = decision_queue::status_cue_with_asks(badges.decisions, badges.asks)
-        .or_else(|| decision_queue::mirror_cue(badges.mirror_waiting));
+        .or_else(|| decision_queue::mirror_cue(badges.mirror_waiting))
+        .or_else(|| {
+            badges
+                .pair_waiting
+                .then(|| "1 pairing waiting for the writer".to_owned())
+        });
     let reserved_width = reminder.as_deref().map_or(0, |text| geom::cells(text) + 1)
         + cue.as_deref().map_or(0, |text| geom::cells(text) + 1);
     // The focused tool's `[Enter] Inspect` cue (one gap cell included) is reserved against
@@ -684,6 +689,8 @@ pub struct NoticeBadges {
     pub mirror_waiting: usize,
     /// Story 26.5: agents that need the operator (the cue offers `^X j next`).
     pub asks: usize,
+    /// Story 26.2: a read-only mirror was told a pairing waits for the writer.
+    pub pair_waiting: bool,
     /// Story 21.3 A10: the rightmost segment (`^X menu` / pending prefix).
     pub tail: crate::adapters::tui::keymap::render::StatusTail,
     /// Story 22.2: the conversation's effort, when it is not the provider's own.
@@ -697,6 +704,7 @@ impl From<u64> for NoticeBadges {
             decisions: 0,
             mirror_waiting: 0,
             asks: 0,
+            pair_waiting: false,
             tail: Default::default(),
             effort: None,
         }

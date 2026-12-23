@@ -1019,3 +1019,52 @@ projection and persistence fold run (no partial answer is committed). Detach
 never cancels the turn. Channel-origin turns are tracked but never exposed to
 interruption.
 
+
+## Live local sessions (Story 27.1)
+
+Opt-in discovery of the daemons that one account runs on one machine. **Off by
+default**: a daemon publishes nothing, listens on nothing new and registers no tool
+unless it was launched with `RUSTAIN_LOCAL_SESSIONS=1` in its own environment (the
+exact value `1`; never enabled from project config or peer traffic). Linux only:
+it needs kernel peer credentials (`SO_PEERCRED`); elsewhere the opt-in and the
+`sessions` command refuse rather than weaken authentication.
+
+```
+RUSTAIN_LOCAL_SESSIONS=1 rustain daemon start --foreground   # in each folder
+rustain sessions list                                        # from anywhere
+rustain sessions list --json
+```
+
+`sessions` (plural) lists **running** opted-in daemons; `session list` (singular)
+still lists saved conversations and is unchanged. Each row is an opaque selector and
+`busy` or `idle`, read from the daemon's actual turn owner (a turn waiting on an
+approval is busy; detaching does not change it). Nothing else is shown: no folder,
+name, model, PID, path or history. The same projection is returned to a model
+through the registered read-only `list_sessions` tool, with the asking session's own
+row marked `"self": true`. An unreachable or unsafe directory is not an empty list:
+an incomplete listing (more than 256 entries, a responder at capacity or past its
+one-second deadline, or the three-second total) prints what it found, says so on
+stderr and exits 1; `--json` carries `"complete": false`.
+
+Where it lives: `$XDG_RUNTIME_DIR/rustain/sessions/`, else `run/sessions/` under
+the rustain data directory. Each daemon start creates its own random `s-<id>/`
+directory holding a `0600` signing seed (`token`), a `0600` socket (`mesh.sock`), a
+`0600` lock held for its lifetime and a bounded `registration.json` renamed into
+place only after the listener can answer. The registry and every entry directory
+are `0700`, owned by the effective UID, free of ACLs and links; the whole path is walked without following any link (a
+symlinked `$XDG_RUNTIME_DIR` or data directory is refused); every ancestor must
+be owned by that UID or root and not replaceable by others. A violation fails
+closed with a local error (the daemon refuses to start; `sessions list` exits 1)
+and nothing outside the registry is read or deleted. A graceful stop withdraws the
+entry; a crash leaves at most an unlisted stale entry that the next daemon reaps.
+
+Authority is never a name or path. The listener checks the kernel peer UID before
+reading or writing anything and drops other UIDs silently. The lister opens each
+entry through held directory descriptors, requires the socket's kernel credentials
+to name the registered process, and verifies an Ed25519 signature over a fresh
+nonce against the key pinned from the opened registration; an impostor, a replayed
+reply, an old incarnation or a changed endpoint yields no row. At most 16
+connections are handled per daemon (a further one is closed at accept with no
+bytes); a lister inspects at most 256 entries with 8 probes at once. The operation
+carries no content and cannot attach, send, wake, take a lease or change policy.
+Messaging between listed sessions is not part of this surface.

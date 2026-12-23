@@ -21,6 +21,7 @@ mod keys;
 mod kinds;
 mod list;
 mod memory;
+pub mod pair;
 mod permission;
 mod plan;
 mod proposal;

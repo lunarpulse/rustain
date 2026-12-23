@@ -132,6 +132,13 @@ fn parse_ask_duration(value: &str) -> Result<Duration, &'static str> {
 /// the parse matches, never stored in `Cli`, config, env or a profile.
 pub const RECORD_LOCAL_TRACES: &str = "record-local-traces";
 
+/// Long names of the two flags that join a running `relay pair-local` run
+/// (Story 26.2, ADR-26-2-01 Amendment 1). Like the consent flag above they are
+/// read from the parse matches and never stored in `Cli`, config, env or a
+/// profile; they are valid only together and only before the subcommand.
+pub const PAIR_LOCAL_RUN: &str = "pair-local-run";
+pub const PAIR_LOCAL_CA_FD: &str = "pair-local-ca-fd";
+
 /// Fixed usage for any `export` argument error; never echoes arguments.
 pub const EXPORT_USAGE: &str = "usage: rustain export --session-id ID (--file PATH | --otlp-endpoint HTTPS_ORIGIN)\nrun `rustain export --help` for details";
 
@@ -142,7 +149,28 @@ pub const RECORD_USAGE: &str = "usage: rustain --record-local-traces [ask QUERY 
 /// here (a root-only, non-global flag) so it exists only before the subcommand.
 pub fn cli_command() -> clap::Command {
     use clap::CommandFactory;
-    Cli::command().arg(
+    Cli::command()
+        .arg(
+            clap::Arg::new(PAIR_LOCAL_RUN)
+                .long(PAIR_LOCAL_RUN)
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(PathBuf))
+                .requires(PAIR_LOCAL_CA_FD)
+                .help(
+                    "LOCAL ONLY: join the running `relay pair-local` run in this directory (needs --pair-local-ca-fd)",
+                ),
+        )
+        .arg(
+            clap::Arg::new(PAIR_LOCAL_CA_FD)
+                .long(PAIR_LOCAL_CA_FD)
+                .value_name("FD")
+                .value_parser(clap::value_parser!(i32))
+                .requires(PAIR_LOCAL_RUN)
+                .help(
+                    "LOCAL ONLY: a read-only descriptor of that run's public CA certificate (needs --pair-local-run)",
+                ),
+        )
+        .arg(
         clap::Arg::new(RECORD_LOCAL_TRACES)
             .long(RECORD_LOCAL_TRACES)
             .action(clap::ArgAction::SetTrue)
@@ -163,6 +191,10 @@ pub fn cli_command() -> clap::Command {
 pub struct ParsedCli {
     pub cli: Cli,
     pub record_local_traces: bool,
+    /// `--pair-local-run`, when given (always with `pair_local_ca_fd`).
+    pub pair_local_run: Option<PathBuf>,
+    /// `--pair-local-ca-fd`, when given (always with `pair_local_run`).
+    pub pair_local_ca_fd: Option<i32>,
 }
 
 /// Why parsing did not yield a command line.
@@ -202,6 +234,8 @@ where
     Ok(ParsedCli {
         cli,
         record_local_traces,
+        pair_local_run: matches.get_one::<PathBuf>(PAIR_LOCAL_RUN).cloned(),
+        pair_local_ca_fd: matches.get_one::<i32>(PAIR_LOCAL_CA_FD).copied(),
     })
 }
 
@@ -465,6 +499,14 @@ pub enum Command {
         #[command(subcommand)]
         action: SessionAction,
     },
+    /// List the live rustain sessions of this account on this machine.
+    /// `sessions list` shows daemons started with `RUSTAIN_LOCAL_SESSIONS=1`
+    /// as an opaque selector and `busy` or `idle`. It is distinct from
+    /// `session list` (saved conversations) and is read-only.
+    Sessions {
+        #[command(subcommand)]
+        action: crate::adapters::cli::sessions::SessionsAction,
+    },
     /// Inspect A2A team activity, manage consent, or send through the daemon.
     /// `team log`, `team status`, and `team untrust` operate offline on the
     /// durable room journal. `team send` requires a running daemon and its
@@ -494,6 +536,21 @@ pub enum Command {
     Relay {
         #[command(subcommand)]
         action: RelayAction,
+    },
+    /// Pair this server with a control centre in one exchange.
+    ///
+    /// Makes a single-use link (printed on this terminal only, valid for ten
+    /// minutes), waits for the control centre to read it, shows three words, and
+    /// asks you whether they match what the other operator sees. Nothing is
+    /// trusted until you both say yes. Needs an interactive terminal, a relay named
+    /// in `.rustain/relay.json` that delegates this server, and a running
+    /// `rustain daemon` to carry the paired route.
+    Pair {
+        /// Print this server's public endpoint ID (64 hex characters, not a secret)
+        /// and exit: the value an operator delegates as `--issuer` when deploying a
+        /// relay's pairing service. Makes no link and needs no terminal.
+        #[arg(long)]
+        id: bool,
     },
 }
 

@@ -787,6 +787,19 @@ pub enum ClientFrame {
         /// A ≤240-byte human summary; `None` derives one from the artifact.
         summary: Option<String>,
     },
+    /// Ask the running transport owner to act for a paired peer (Story 26.2,
+    /// ADR-26-2-01 §5): probe it, send an ordinary consent-bearing ping through the
+    /// owner's own connection, stage its route, or take it back. TrustedLocal, in
+    /// **any** mode: it is not a writer operation, takes no lease, and answers no
+    /// dialog. An observer's connection may carry it; nothing it can do needs, or
+    /// grants, write access.
+    PeerOwner { request: PeerOwnerRequest },
+    /// A pairing act on the control centre's writer surface (Story 26.2): read a
+    /// pasted link, say *the words match* / *they differ*, or ask where the
+    /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
+    /// every frame: an observer, a peer connection or a connection that lost the
+    /// lease is refused, so no hidden control can vote.
+    Pair { action: PairAction },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1030,6 +1043,153 @@ impl From<TeamSendOutcome> for crate::domain::models::RecipientOutcome {
     }
 }
 
+/// A pasted pair link on its way to the daemon. It is a bearer secret: its
+/// `Debug` shows nothing, so no log line, panic message or test failure can carry
+/// it, and the daemon hands it to the pairing reader once and keeps nothing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PairSecret(String);
+
+impl PairSecret {
+    /// Wrap a pasted token.
+    #[must_use]
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    /// The text, for the one reader.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PairSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairSecret(********)")
+    }
+}
+
+/// What a writer surface may do to the pairing of its host (Story 26.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PairAction {
+    /// Read this link and start presenting it.
+    Open { link: PairSecret },
+    /// `true`: the words match. `false`: they differ (requests cancellation). A
+    /// `true` names the one-use decision token of the comparison it answers; a frame
+    /// without a matching token authorizes nothing.
+    Vote {
+        yes: bool,
+        #[serde(default)]
+        decision: u64,
+    },
+    /// Report the current state again (a surface that just attached or resumed).
+    Sync,
+}
+
+/// What a CLI process may ask the transport owner to do (Story 26.2). Every
+/// request names a peer by the operator's alias (or, for a removal, by the
+/// identity the pin had); the owner resolves everything else from the files on
+/// disk, so nothing here can name a path, an address or a relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeerOwnerRequest {
+    /// A content-free liveness probe: no message, no consent, no model.
+    Probe { alias: String },
+    /// The ordinary `peer ping` frame, sent through the owner's transport. It
+    /// carries real message semantics and still needs the receiver's consent.
+    Ping {
+        alias: String,
+        /// Frames on one connection (the owner bounds it).
+        count: u32,
+        /// Milliseconds between frames (the owner bounds it).
+        interval_ms: u64,
+    },
+    /// Persisted route to live route: stage `alias`'s route in the running owner.
+    StageRoute { alias: String },
+    /// Drop the route and any warm connection of a peer whose pin was removed.
+    RemoveRoute { peer: String },
+    /// One paired-conversation message (Story 26.3). The text rides this local
+    /// socket to the owner and nowhere else; every answer about it is body-free.
+    Converse {
+        alias: String,
+        mode: crate::domain::models::conversation_delivery::DeliveryMode,
+        intent: ConverseIntent,
+        /// A thread of the operator's naming for an ask or plain text.
+        thread: Option<String>,
+        body: RedactedText,
+    },
+    /// Follow one attempt: body-free events after `after`, waiting up to
+    /// `wait_ms` for news.
+    Observe {
+        attempt: String,
+        after: u32,
+        wait_ms: u64,
+    },
+}
+
+/// What a conversation message is, as the operator typed it. A reply names its
+/// ask by `thread/message`; the owner finds the full handle in its own mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConverseIntent {
+    Text,
+    Ask(crate::domain::models::conversation_delivery::AskAddressee),
+    Reply { thread: String, message: String },
+}
+
+/// Message text on the local socket. Its `Debug` says how long it is and nothing
+/// else, so no log of a request can carry a message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedText(String);
+
+impl RedactedText {
+    #[must_use]
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes of message text>", self.0.len())
+    }
+}
+
+/// The answer to a [`ClientFrame::PeerOwner`].
+///
+/// `Rendered` carries the operator text exactly as the CLI prints it, so the
+/// words are the same whichever process did the work. `Refused` is a refusal made
+/// **before** anything was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PeerOwnerOutcome {
+    /// What happened, as text, and whether it is a failure.
+    Rendered { text: String, failed: bool },
+    /// The route step finished.
+    Done,
+    /// Nothing was sent; `reason` is the operator-ready line.
+    Refused { reason: String },
+    /// A conversation message was handed to the conversation link (Story 26.3).
+    /// Ids only; this says nothing about delivery.
+    Submitted {
+        attempt: String,
+        thread: String,
+        message: String,
+    },
+    /// Body-free events of one conversation attempt.
+    Events {
+        observation: crate::adapters::rap::Observation,
+    },
+}
+
 /// The outcome of a [`ClientFrame::PeerShare`] (Story 18.4a).
 ///
 /// ⛔ `Advertised` says the handle was advertised, ⛔ never that the peer took
@@ -1205,6 +1365,16 @@ pub enum DaemonFrame {
     PeerAccepted { sequence: u64 },
     /// The outcome of a [`ClientFrame::PeerShare`] (Story 18.4a).
     PeerShareResult { outcome: PeerShareOutcome },
+    /// The answer to a [`ClientFrame::PeerOwner`] (Story 26.2).
+    PeerOwnerResult { outcome: PeerOwnerOutcome },
+    /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
+    /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
+    PairState {
+        view: Option<crate::domain::models::PairView>,
+    },
+    /// What an observer may know: whether a pairing waits for the writer. No
+    /// words, no peer name, no relay.
+    PairNotice { waiting: bool },
     /// Correlated result of a deliberate recipient action. Every request is answered
     /// with its exact action and target, including refusals and idempotent no-ops.
     RecipientActionResult {

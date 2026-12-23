@@ -449,6 +449,7 @@ pub async fn run(
     crate::adapters::tui::handlers::config::apply_markdown_config(&mut state, &config.markdown);
     handlers::config::apply_onboarding_config(&mut state, &config.onboarding);
     launchpad_facts::install(&mut state, &workspace_path, &app_state.provider_registry);
+    crate::adapters::tui::pair_ui::install_local(&mut state, &workspace_path); // Story 26.2
 
     // P-23: Initialize active_profile snapshot from resolved profile
     {
@@ -1289,7 +1290,10 @@ pub async fn run(
                             !tab_manager.active_tab().read_only && !app_state.session_cancel.is_cancelled(),
                         );
                         task_panel_bridge::settle_reorder_origin(&mut state, &conversation, tab_manager.tabs_mut());
-                        if let crossterm::event::Event::Paste(text) = &event
+                        // Story 26.2 — a pasted pair link is taken before anything inserts it.
+                        if matches!(&event, crossterm::event::Event::Paste(text) if crate::adapters::tui::pair_ui::intercept_paste(&mut state, text)) {
+                            state.needs_redraw = true;
+                        } else if let crossterm::event::Event::Paste(text) = &event
                             && apply_query_paste(&mut tab_manager, &mut state, &conversation, text, &storage, &session_index, &domain_tx).is_some()
                         {
                             if state.pending_leader.is_none() && !presentation::too_small(&state)
@@ -2239,6 +2243,8 @@ pub async fn run(
                                         state.needs_redraw = true;
                                     } else if cmd_name == "notifications" {
                                         notification_log::open(&mut state);
+                                    } else if cmd_name == "pair" {
+                                        crate::adapters::tui::pair_ui::open_empty(&mut state);
                                     } else if cmd_name == "tour" {
                                         crate::adapters::tui::tour::command(&mut state);
                                     } else if cmd_name == "quit" {
@@ -2722,10 +2728,8 @@ pub async fn run(
                                             // No image: try text
                                             match clipboard.read_text().await {
                                                 Ok(Some(text)) => {
-                                                    handle_input(
-                                                        &mut state,
-                                                        &DomainInputEvent::Paste(text),
-                                                    );
+                                                    // A link on the clipboard is taken like a paste.
+                                                    if !crate::adapters::tui::pair_ui::intercept_paste(&mut state, &text) { handle_input(&mut state, &DomainInputEvent::Paste(text)); }
                                                 }
                                                 Ok(None) => {
                                                     notifications::info(&mut state, NoticeSource::Clipboard, "Clipboard is empty");
@@ -6708,6 +6712,7 @@ pub async fn run(
                     crate::adapters::tui::decision_queue::reply::journal_counts(&mut state, counts);
                 }
                 crate::adapters::tui::decision_queue::tick(&mut state);
+                crate::adapters::tui::pair_ui::tick(&mut state);
                 crate::infrastructure::runtime::panel_bridge::tick_status(
                     &mut state, &conversation, tick_ms,
                 );

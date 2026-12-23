@@ -60,6 +60,14 @@ pub trait StreamingProvider: Send + Sync {
         None
     }
 
+    /// Whether this adapter reports, for the exact serialized request, that no
+    /// byte left the host, that it may have been delivered, and that the provider
+    /// accepted it (Story 26.3). Only then may a peer conversation item ride a
+    /// request: no other signal earns `admitted`.
+    fn supports_request_evidence(&self) -> bool {
+        false
+    }
+
     /// Why this provider's request body cannot carry a reasoning effort
     /// (Story 22.1a), or `None` when it can. The turn publishes that adjustment
     /// instead of an effort the request would drop: `NotSelectable` for a backend

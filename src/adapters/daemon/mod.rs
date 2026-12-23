@@ -32,8 +32,12 @@ pub(crate) mod channel_approvals;
 pub(crate) mod consent;
 #[cfg(unix)]
 mod crash;
+#[cfg(all(unix, feature = "p2p"))]
+mod lazy_owner;
 #[cfg(unix)]
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod local_sessions;
 #[cfg(unix)]
 pub mod mcp_admission;
 #[cfg(unix)]
@@ -641,6 +645,23 @@ async fn run_daemon_foreground(
     let config_dir =
         crate::infrastructure::paths::config_dir().unwrap_or_else(|_| PathBuf::from(".rustain"));
 
+    // Story 27.1 — same-user session discovery exists only when the operator's
+    // launch environment opted in (`RUSTAIN_LOCAL_SESSIONS=1`); never from project
+    // config or peer traffic. The plan is identity only (no I/O) so the tool set
+    // can mark its own row; nothing is published until the server is built.
+    #[cfg(target_os = "linux")]
+    let local_sessions_plan = local_sessions::Plan::from_launch_environment()?;
+    #[cfg(not(target_os = "linux"))]
+    if crate::adapters::local_sessions::opt_in_enabled() {
+        anyhow::bail!(crate::adapters::local_sessions::UNSUPPORTED);
+    }
+    #[cfg(target_os = "linux")]
+    let sessions_binding = local_sessions_plan
+        .as_ref()
+        .map(local_sessions::Plan::binding);
+    #[cfg(not(target_os = "linux"))]
+    let sessions_binding: Option<crate::adapters::local_sessions::SessionsBinding> = None;
+
     let core = std::sync::Arc::new(
         crate::infrastructure::composition::build_daemon_core(
             &workspace,
@@ -656,6 +677,7 @@ async fn run_daemon_foreground(
             a2a_egress,
             team_proposals.clone(),
             resolved_mcp,
+            sessions_binding,
         )
         .map_err(|e| anyhow::anyhow!("composing daemon core: {e}"))?,
     );
@@ -872,13 +894,40 @@ async fn run_daemon_foreground(
     .await?;
 
     let p2p_shutdown = tokio_util::sync::CancellationToken::new();
+    // Story 26.2 — the transport owner exists on every daemon that can pair. It
+    // answers nothing until a transport does; a confirmed pairing's route step is
+    // what composes one in place (no restart, no roster edit first).
+    #[cfg(all(unix, feature = "p2p"))]
+    let lazy_owner = lazy_owner::LazyPeerOwner::new(&server, &workspace, p2p_shutdown.clone());
+    #[cfg(all(unix, feature = "p2p"))]
+    if !server.set_peer_owner(lazy_owner.clone()) {
+        tracing::warn!("a peer transport owner was already set; this one was not installed");
+    }
+    #[cfg(all(unix, target_os = "linux", feature = "relay-server", feature = "p2p"))]
+    install_pairing(&server, &workspace, &lazy_owner);
+    // A workspace that has paired keeps its transport across a restart: the route a
+    // pairing agreed is live again without anyone enabling `listen` by hand.
+    #[cfg(feature = "p2p")]
+    let p2p_listen = p2p_listen
+        || crate::adapters::pair_journal::PairJournal::for_workspace(&workspace).any_paired();
     let p2p_task = spawn_p2p_listener(
         p2p_listen,
         &workspace,
         server.clone(),
         p2p_shutdown.child_token(),
+        #[cfg(feature = "p2p")]
+        &lazy_owner,
     )
     .await?;
+
+    // Publish presence LAST among the listeners: the mesh listener can answer
+    // before its registration becomes visible. A refused registry stops startup
+    // before the PID readiness marker is written.
+    #[cfg(target_os = "linux")]
+    let local_sessions = match local_sessions_plan {
+        Some(plan) => Some(plan.start(server.clone())?),
+        None => None,
+    };
 
     let rt = DaemonRuntime {
         config: config.clone(),
@@ -935,6 +984,14 @@ async fn run_daemon_foreground(
     });
 
     let result = lifecycle::run_lifecycle(rt).await;
+
+    // Graceful exit withdraws presence before anything else stops, so no lister
+    // selects a daemon that is going away; a crash leaves at most an unlisted
+    // stale entry that the next publisher reaps.
+    #[cfg(target_os = "linux")]
+    if let Some(sessions) = local_sessions {
+        sessions.shutdown().await;
+    }
 
     // Signal every listener FIRST, then await them. Cancelling in the same pass
     // that awaits lets an earlier listener's five-second grace run while a later
@@ -1112,6 +1169,30 @@ async fn spawn_a2a_listener(
     }
 }
 
+/// Give the daemon the pairing of its host (Story 26.2): the one live pairing, its
+/// transport owner (the lazy one: pairing is what brings a transport up) and the
+/// port the attach dispatcher judges writer frames against.
+#[cfg(all(unix, target_os = "linux", feature = "relay-server", feature = "p2p"))]
+fn install_pairing(
+    server: &std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
+    workspace: &std::path::Path,
+    owner: &std::sync::Arc<lazy_owner::LazyPeerOwner>,
+) {
+    let owner: std::sync::Arc<dyn crate::adapters::daemon::server::PeerOwnerPort> = owner.clone();
+    let host = crate::infrastructure::runtime::pair_host::PairHost::new(
+        workspace.to_path_buf(),
+        std::sync::Arc::new(
+            crate::infrastructure::runtime::pair_host::InProcessOwner::new(
+                owner,
+                tokio::runtime::Handle::current(),
+            ),
+        ),
+    );
+    if !server.set_pair_port(std::sync::Arc::new(host)) {
+        tracing::warn!("a pairing port was already set; this one was not installed");
+    }
+}
+
 /// Compose the config-gated QUIC listener beside the daemon's existing peer
 /// front door. The disabled path allocates nothing and binds no endpoint.
 #[cfg(unix)]
@@ -1120,6 +1201,7 @@ async fn spawn_p2p_listener(
     workspace: &std::path::Path,
     server: std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
     shutdown: tokio_util::sync::CancellationToken,
+    #[cfg(feature = "p2p")] lazy: &std::sync::Arc<lazy_owner::LazyPeerOwner>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if !enabled {
         let _ = (workspace, server, shutdown);
@@ -1149,6 +1231,14 @@ async fn spawn_p2p_listener(
             shutdown,
         )
         .await?;
+        // The transport's owner answers the local IPC (probe, ping, route steps)
+        // from this daemon's own transport and identity; it takes no writer lease.
+        let owner = crate::infrastructure::runtime::peer_bridge::TransportOwner::new(
+            listener.transport.clone(),
+            workspace.to_path_buf(),
+            signer.clone(),
+        );
+        lazy.install(owner);
         tracing::info!(
             address = listener.address,
             "{}",
@@ -1175,6 +1265,7 @@ struct P2pListener {
     address: String,
     relay: crate::domain::models::RelayConfigState,
     task: tokio::task::JoinHandle<()>,
+    transport: std::sync::Arc<crate::adapters::iroh::IrohPeerTransport>,
 }
 
 /// Everything the listener is, minus the two lookups that reach outside this
@@ -1191,6 +1282,23 @@ async fn compose_p2p_listener(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<P2pListener> {
     use crate::domain::ports::PeerTransport;
+
+    // Story 26.2 — finish any interrupted pairing BEFORE this transport binds or
+    // admits a frame: an accepted decision whose pin and route were being staged is
+    // completed, and a revoke that was owed is finished before any finalizer. A
+    // workspace that never paired has no journal and this does nothing. An
+    // unreadable journal does not take the listener down: pairings recorded there
+    // simply stay unable to commit until it is repaired.
+    let pairing = crate::adapters::pair_journal::PairJournal::for_workspace(workspace);
+    if pairing.exists()
+        && let Err(error) = pairing.recover()
+    {
+        tracing::warn!(
+            %error,
+            "pairing state could not be recovered; pairings still waiting stay refused until \
+             it is repaired"
+        );
+    }
 
     // ⚑ The relay mode is read **before** the bind and reaches the composition
     // itself, not a log line about it. Absent means `disabled`, which is
@@ -1211,6 +1319,21 @@ async fn compose_p2p_listener(
         );
     }
     let relay_mode = relay.mode();
+    // A process that joined a local pairing run reaches that run's relay and nothing
+    // else: a host with no relay of its own (the control centre) is composed with the
+    // run's relay, exactly what the joined scope admits.
+    #[cfg(all(target_os = "linux", feature = "relay-server"))]
+    let relay_mode = match (
+        &relay_mode,
+        crate::adapters::cli::relay::pair_local::process_scope(),
+    ) {
+        (crate::domain::models::RelayMode::Disabled, Some(scope)) => {
+            crate::domain::models::RelayMode::Configured {
+                urls: vec![scope.relay_url.clone()],
+            }
+        }
+        _ => relay_mode,
+    };
     // The set of relay hosts this process may contact is exactly the set the
     // endpoint was composed with (D13) — so the dial map is filtered by the
     // same value the bind uses, never by a second reading of the file.
@@ -1231,6 +1354,14 @@ async fn compose_p2p_listener(
         .await
         .context("binding the P2P listener")?,
     );
+    // Probes are answered only on a host that has paired: the gate is the same
+    // per-frame pin check every frame gets, and a host with no pairing state has
+    // no probe responder at all (a probe is then an unreadable frame, as before).
+    if pairing.exists() {
+        transport.set_probe_gate(std::sync::Arc::new(
+            crate::adapters::iroh::WorkspaceProbeGate::new(workspace.to_path_buf()),
+        ));
+    }
     let local_address = transport.local_address()?;
     let address = String::from_utf8(local_address.as_bytes().to_vec())
         .context("rendering the P2P listener address")?;
@@ -1339,6 +1470,7 @@ async fn compose_p2p_listener(
         handler,
         workspace.to_path_buf(),
     )?);
+    let owned = transport.clone();
     let task = tokio::spawn(async move {
         if let Err(error) = ingress.run(shutdown).await {
             tracing::error!(error = %error, "P2P listener stopped");
@@ -1351,6 +1483,7 @@ async fn compose_p2p_listener(
         address,
         relay,
         task,
+        transport: owned,
     })
 }
 

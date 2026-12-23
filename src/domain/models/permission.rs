@@ -30,6 +30,10 @@ pub enum ToolRisk {
     Blocked,
 }
 
+/// The read-only live-session listing tool a daemon registers only when launched
+/// with `RUSTAIN_LOCAL_SESSIONS=1` (Story 27.1).
+pub const LIST_SESSIONS_TOOL_NAME: &str = "list_sessions";
+
 /// Map a built-in tool name to its risk category (AC1).
 /// Unknown tools (including MCP/skill tools sharing names with builtins in different case)
 /// default to `Elevated` (fail-safe) — matching is exact on the canonical capitalized builtin IDs.
@@ -42,6 +46,9 @@ pub fn risk_for_builtin(tool_name: &str) -> ToolRisk {
         // Raising has no recipient I/O. Safe never authorizes sending; the
         // operator's explicit proposal decision remains the only send boundary.
         "propose_team_message" => ToolRisk::Safe,
+        // Reads only the account's own live-session directory (opaque selector and
+        // busy/idle); it sends, wakes and discloses nothing else.
+        LIST_SESSIONS_TOOL_NAME => ToolRisk::Safe,
         "Write" | "Edit" | "edit" | "apply_patch" => ToolRisk::Standard,
         "Bash" | "WebFetch" => ToolRisk::Elevated,
         _ => ToolRisk::Elevated,

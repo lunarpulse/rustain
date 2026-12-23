@@ -85,6 +85,8 @@ fn self_signed_pems() -> (tempfile::TempDir, PathBuf, PathBuf) {
 }
 
 /// The flags an operator would type for a loopback relay on assigned ports.
+/// Story 26.1: every relay needs an explicit choice, so this one is `--open`
+/// (the shape the older, always-open relay had) unless a workspace is named.
 fn loopback_tls_args(cert: &Path, key: &Path) -> ServeArgs {
     ServeArgs {
         http_addr: Some("127.0.0.1:0".to_owned()),
@@ -95,7 +97,84 @@ fn loopback_tls_args(cert: &Path, key: &Path) -> ServeArgs {
         key: Some(key.to_path_buf()),
         dev: false,
         print_service_unit: false,
+        admission_workspace: None,
+        open: true,
     }
+}
+
+/// `loopback_tls_args` under `--admission-workspace <root>` instead of `--open`.
+#[cfg(target_os = "linux")]
+fn admitting_tls_args(cert: &Path, key: &Path, root: &Path) -> ServeArgs {
+    ServeArgs {
+        admission_workspace: Some(root.to_path_buf()),
+        open: false,
+        ..loopback_tls_args(cert, key)
+    }
+}
+
+/// A safely provisioned admission root (owner-only, no group or other write)
+/// pinning the endpoints whose ed25519 seeds are `pinned`, written in the
+/// shape `peer add` writes.
+#[cfg(target_os = "linux")]
+fn admission_root(pinned: &[u8]) -> tempfile::TempDir {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    // A canonical path: the relay refuses a root with a symlink on it.
+    let root = tempfile::Builder::new()
+        .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir"))
+        .expect("admission root");
+    let state = root.path().join(".rustain");
+    std::fs::create_dir_all(&state).expect("state dir");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let agents = pinned
+        .iter()
+        .map(|seed| {
+            let x = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(signing_key(*seed).verifying_key().to_bytes());
+            format!(r#""peer{seed}":{{"pinnedKey":{{"alg":"EdDSA","x":"{x}"}}}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let roster = state.join("p2p.json");
+    std::fs::write(&roster, format!(r#"{{"agents":{{{agents}}}}}"#)).expect("roster");
+    std::fs::set_permissions(&roster, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    root
+}
+
+/// Where admission is unavailable (it needs Linux's ownership, mode and ACL
+/// checks) the traffic witnesses keep their old open-relay controls.
+#[cfg(not(target_os = "linux"))]
+async fn admitting_relay(
+    cert: &Path,
+    key: &Path,
+    _pinned: &[u8],
+) -> (iroh_relay::server::Server, String, tempfile::TempDir) {
+    let (server, url) = our_relay(cert, key).await;
+    (server, url, tempfile::tempdir().expect("placeholder"))
+}
+
+/// A relay under an admission workspace that pins `pinned`; the guard keeps the
+/// workspace alive.
+#[cfg(target_os = "linux")]
+async fn admitting_relay(
+    cert: &Path,
+    key: &Path,
+    pinned: &[u8],
+) -> (iroh_relay::server::Server, String, tempfile::TempDir) {
+    let root = admission_root(pinned);
+    let plan =
+        ServePlan::resolve(&admitting_tls_args(cert, key, root.path())).expect("a valid plan");
+    let server = spawn_relay(&plan).await.expect("our own relay starts");
+    let https = server.https_addr().expect("the relay listener is bound");
+    let observed = ServePlan::resolve(&ServeArgs {
+        https_addr: Some(https.to_string()),
+        ..admitting_tls_args(cert, key, root.path())
+    })
+    .expect("a plan naming the bound port");
+    let url = observed
+        .shareable_url()
+        .expect("the bound relay must have a URL its own client would keep");
+    (server, url, root)
 }
 
 /// A relay this product built, plus the URL its own client will accept.
@@ -252,6 +331,7 @@ async fn the_tls_path_binds_two_tcp_sockets_and_one_udp_socket() {
 async fn the_dev_path_binds_one_loopback_socket_and_nothing_else() {
     let plan = ServePlan::resolve(&ServeArgs {
         dev: true,
+        open: true,
         http_addr: Some("127.0.0.1:0".to_owned()),
         ..ServeArgs::default()
     })
@@ -369,7 +449,10 @@ async fn the_printed_url_is_one_this_builds_client_keeps() {
 #[tokio::test]
 async fn a_signed_envelope_round_trips_through_our_own_relay_and_it_says_so() {
     let (_dir, cert, key) = self_signed_pems();
-    let (relay, url) = our_relay(&cert, &key).await;
+    // Story 26.1: the relay carries only the two endpoints pinned in its
+    // admission workspace (seeds 71 and 72); the byte-count witnesses below are
+    // unchanged.
+    let (relay, url, _admission) = admitting_relay(&cert, &key, &[71, 72]).await;
 
     let workspace = tempfile::tempdir().expect("workspace");
     let mode = relay_config(workspace.path(), &[url.as_str()]).mode();
@@ -509,7 +592,7 @@ async fn a_relay_nobody_configured_stays_at_zero_while_its_twin_carries_the_traf
     let (_dir_a, cert_a, key_a) = self_signed_pems();
     let (_dir_b, cert_b, key_b) = self_signed_pems();
     let (unused, _unused_url) = our_relay(&cert_a, &key_a).await;
-    let (chosen, chosen_url) = our_relay(&cert_b, &key_b).await;
+    let (chosen, chosen_url, _admission) = admitting_relay(&cert_b, &key_b, &[73, 74]).await;
 
     let workspace = tempfile::tempdir().expect("workspace");
     let mode = relay_config(workspace.path(), &[chosen_url.as_str()]).mode();
@@ -584,7 +667,7 @@ async fn a_relay_nobody_configured_stays_at_zero_while_its_twin_carries_the_traf
 #[tokio::test]
 async fn the_same_exchange_with_a_direct_path_bypasses_the_relay_entirely() {
     let (_dir, cert, key) = self_signed_pems();
-    let (relay, url) = our_relay(&cert, &key).await;
+    let (relay, url, _admission) = admitting_relay(&cert, &key, &[75, 76]).await;
     let workspace = tempfile::tempdir().expect("workspace");
     let mode = relay_config(workspace.path(), &[url.as_str()]).mode();
 
@@ -644,6 +727,7 @@ async fn the_same_exchange_with_a_direct_path_bypasses_the_relay_entirely() {
 async fn a_cancelled_serve_loop_returns_success_after_shutting_the_relay_down() {
     let plan = ServePlan::resolve(&ServeArgs {
         dev: true,
+        open: true,
         http_addr: Some("127.0.0.1:0".to_owned()),
         ..ServeArgs::default()
     })
@@ -752,7 +836,10 @@ async fn a_relay_that_terminates_on_its_own_exits_non_zero() {
 /// ⚑ Each names a MECHANISM rather than denying a property (constraint 13).
 #[test]
 fn the_disclosure_states_membership_reach_and_the_restart_effect() {
-    let block = rustain::adapters::cli::relay::serve::disclosure_lines().join(" ");
+    let block = rustain::adapters::cli::relay::serve::disclosure_lines(
+        &rustain::adapters::cli::relay::serve::Admission::Open,
+    )
+    .join(" ");
 
     // 1 — D13 membership. Without this an operator stands up a relay, hands out
     // the URL and watches nothing connect: the relay set is configuration on the
@@ -760,7 +847,7 @@ fn the_disclosure_states_membership_reach_and_the_restart_effect() {
     assert!(block.contains(".rustain/relay.json"), "{block}");
     assert!(block.contains("dropped before dial"), "{block}");
 
-    // 2 — this cut ships `AllowAll`. Silence here would let an operator assume
+    // 2 — `--open` keeps `AllowAll`. Silence here would let an operator assume
     // the relay is restricted to their own peers, which it is not.
     assert!(
         block.contains("carries traffic for anyone holding its URL"),

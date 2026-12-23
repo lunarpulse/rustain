@@ -326,6 +326,25 @@ async fn an_unchanged_roster_is_not_sent_again() {
     daemon.stop().await;
 }
 
+/// The `Event` frames received before the witness, decoded.
+async fn events_until_witness(stream: &mut UnixStream) -> Vec<DaemonFrame> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = next_frame(stream).await;
+        if let DaemonFrame::Event(RawEvent {
+            kind: RawEventKind::SystemNotice { message, .. },
+            ..
+        }) = &frame
+            && message == WITNESS
+        {
+            return frames;
+        }
+        if matches!(frame, DaemonFrame::Event(_)) {
+            frames.push(frame);
+        }
+    }
+}
+
 /// Every byte (as the frames' own JSON) of the `Event` frames received before the witness.
 /// Other frame kinds (peer row operations) have their own audience rules and are not read here.
 async fn event_bytes_until_witness(stream: &mut UnixStream) -> String {
@@ -472,10 +491,31 @@ async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_
     );
     daemon.witness();
 
-    let writer_bytes = event_bytes_until_witness(&mut writer).await;
+    // Positive control: exactly one decoded delivery receipt, for this recipient and this
+    // correlation id, reaches the writer.
+    let receipts: Vec<_> = events_until_witness(&mut writer)
+        .await
+        .into_iter()
+        .filter_map(|frame| match frame {
+            DaemonFrame::Event(RawEvent {
+                kind: RawEventKind::Subagent(envelope),
+                ..
+            }) => Some(envelope),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 1, "one receipt: {receipts:?}");
+    assert_eq!(
+        receipts[0].agent_id.as_str().rsplit('/').next(),
+        Some(recipient_label)
+    );
     assert!(
-        writer_bytes.contains("MessageDelivered") && writer_bytes.contains(recipient_label),
-        "control: the production handler's receipt reached the writer: {writer_bytes}"
+        matches!(
+            &receipts[0].event,
+            rustain::domain::models::SubagentEvent::MessageDelivered { correlation_id }
+                if correlation_id.0 == "s265-corr"
+        ),
+        "{receipts:?}"
     );
     for (who, stream) in [("mirror", &mut mirror), ("peer", &mut peer)] {
         let bytes = event_bytes_until_witness(stream).await;
