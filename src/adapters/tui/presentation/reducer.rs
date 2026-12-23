@@ -57,6 +57,7 @@ pub fn open(state: &mut TuiState, surface: Surface) -> Opened {
                 | Surface::AgentWindow
                 | Surface::TaskWindow
                 | Surface::Adapters
+                | Surface::PeerThread
                 | Surface::History
                 | Surface::Tour
         ),
@@ -234,6 +235,16 @@ pub fn open_adapters(
 ) -> Opened {
     state.adapters_window = Some(payload);
     let opened = open_frame(state, Surface::Adapters, None, None);
+    state.needs_redraw = true;
+    debug_assert!(super::consistent(state));
+    opened
+}
+
+/// S-THREAD · peer conversation: one frame at a time; opening it again retitles it in place.
+/// The payload (read models, drafts) lives in `state.conversation` and outlives the frame; the
+/// opening writes no base focus.
+pub fn open_peer_thread(state: &mut TuiState, title: String) -> Opened {
+    let opened = open_frame(state, Surface::PeerThread, None, Some(title));
     state.needs_redraw = true;
     debug_assert!(super::consistent(state));
     opened
@@ -749,6 +760,7 @@ fn prepare_payload(state: &mut TuiState, surface: Surface) {
         | Surface::AgentWindow
         | Surface::TaskWindow
         | Surface::Adapters
+        | Surface::PeerThread
         | Surface::History
         | Surface::Tour => {}
         #[cfg(feature = "session-visit")]
@@ -980,6 +992,8 @@ fn release_payload(state: &mut TuiState, surface: Surface, was_top: bool) {
             state.adapters_window = None;
             None
         }
+        // The drafts and read models are the conversation's own; closing parks them.
+        Surface::PeerThread => None,
         Surface::History => {
             state.history_window = None;
             None

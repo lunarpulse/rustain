@@ -1251,6 +1251,7 @@ fn execute(
         | CommandId::Card(_)
         | CommandId::Thread(_)
         | CommandId::Mission(_)
+        | CommandId::Conversation(_)
         | CommandId::Tour(_) => InputAction::Consumed,
     })
 }

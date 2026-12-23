@@ -14,6 +14,7 @@ pub mod table;
 pub mod table_block;
 pub mod table_card;
 pub mod table_chat;
+pub mod table_conversation;
 pub mod table_input;
 pub mod table_mission;
 pub mod table_nav;

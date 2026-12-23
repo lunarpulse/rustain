@@ -450,6 +450,13 @@ pub async fn run(
     handlers::config::apply_onboarding_config(&mut state, &config.onboarding);
     launchpad_facts::install(&mut state, &workspace_path, &app_state.provider_registry);
     crate::adapters::tui::pair_ui::install_local(&mut state, &workspace_path); // Story 26.2
+    // Story 26.3 — the paired conversation: no daemon connection (and no writer lease) until
+    // the operator opens a conversation.
+    crate::adapters::tui::conversation_ui::install_local(&mut state);
+    let mut conversation_host = super::conversation_host::LocalConversationHost::new(
+        workspace_path.clone(),
+        tokio::runtime::Handle::current(),
+    );
 
     // P-23: Initialize active_profile snapshot from resolved profile
     {
@@ -2245,6 +2252,8 @@ pub async fn run(
                                         notification_log::open(&mut state);
                                     } else if cmd_name == "pair" {
                                         crate::adapters::tui::pair_ui::open_empty(&mut state);
+                                    } else if cmd_name == "talk" {
+                                        crate::adapters::tui::conversation_ui::command(&mut state, cmd_arg);
                                     } else if cmd_name == "tour" {
                                         crate::adapters::tui::tour::command(&mut state);
                                     } else if cmd_name == "quit" {
@@ -6713,6 +6722,7 @@ pub async fn run(
                 }
                 crate::adapters::tui::decision_queue::tick(&mut state);
                 crate::adapters::tui::pair_ui::tick(&mut state);
+                conversation_host.pump(&mut state);
                 crate::infrastructure::runtime::panel_bridge::tick_status(
                     &mut state, &conversation, tick_ms,
                 );

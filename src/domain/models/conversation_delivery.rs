@@ -853,14 +853,14 @@ pub enum HeldDecision {
 }
 
 /// A retained item as the reset snapshot presents it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotItem {
     pub item: ConversationItem,
     pub receipt: DeliveryReceipt,
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptMilestone {
     pub attempt: AttemptId,
     pub thread: ThreadId,
@@ -868,7 +868,7 @@ pub struct AttemptMilestone {
     pub receipt: DeliveryReceipt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub items: Vec<SnapshotItem>,
     pub attempts: Vec<AttemptMilestone>,
@@ -877,7 +877,7 @@ pub struct Snapshot {
     pub watermark: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Arrived(Box<ConversationItem>),
     Item {
@@ -891,20 +891,20 @@ pub enum EventKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationEvent {
     pub seq: u64,
     pub thread: ThreadId,
     pub kind: EventKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchRefusal {
     StaleHandle,
     ForeignCursor,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WatchResult {
     Events {
         events: Vec<ConversationEvent>,

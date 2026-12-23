@@ -257,14 +257,27 @@ impl ThreadModel {
             .filter(|turn| !matches!(turn.speaker, Speaker::Peer(_)))
             .cloned()
             .collect();
+        // A peer turn this view already showed keeps the moment it was first seen, so its age
+        // is its own and a periodic re-read does not make it new again.
+        let known: BTreeMap<MessageId, u64> = self
+            .turns
+            .iter()
+            .filter(|turn| matches!(turn.speaker, Speaker::Peer(_)))
+            .map(|turn| (turn.message.clone(), turn.seen_ms))
+            .collect();
         self.turns.clear();
         self.dropped_from_view = 0;
         self.omitted = snapshot.omitted;
         self.asks.clear();
         for held in &snapshot.items {
-            let turn = self.turn_from_item(&held.item, Some(held.receipt.clone()), now_ms);
+            let mut turn = self.turn_from_item(&held.item, Some(held.receipt.clone()), now_ms);
+            if let Some(seen) = known.get(&turn.message) {
+                turn.seen_ms = *seen;
+            }
+            if known.is_empty() || !known.contains_key(&turn.message) {
+                self.last_heard_ms = Some(now_ms);
+            }
             self.push(turn);
-            self.last_heard_ms = Some(now_ms);
         }
         for turn in own {
             let order = self.next_order;
@@ -309,6 +322,18 @@ impl ThreadModel {
         {
             turn.receipt = Some(receipt);
         }
+    }
+
+    /// The label of this host's own agent in `<host> agent` turns, as the daemon names it.
+    pub fn set_host(&mut self, host: &str) {
+        if self.host != host {
+            host.clone_into(&mut self.host);
+        }
+    }
+
+    /// What the sender's own record now says about a message this view composed.
+    pub fn note_receipt(&mut self, message: &MessageId, receipt: DeliveryReceipt) {
+        self.note_attempt(message, receipt);
     }
 
     /// The operator (or this host's agent) composed and handed over a message. Its body is

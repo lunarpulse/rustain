@@ -320,6 +320,10 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
         DecisionSubject::Pair(payload) => Some(payload.rail),
         _ => None,
     };
+    let held_message = match &item.subject {
+        DecisionSubject::PeerMessage(payload) => Some((**payload).clone()),
+        _ => None,
+    };
     let recipient_ready = matches!(&item.subject, DecisionSubject::RecipientDraft(payload)
         if matches!(payload.stage, super::recipient::RecipientDraftStage::Ready(_)));
     let context = context_of(item);
@@ -422,6 +426,20 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
                 crate::adapters::tui::pair_ui::answer(state, true)
             }
             Cmd::No | Cmd::Card(CardCmd::No) => crate::adapters::tui::pair_ui::answer(state, false),
+            _ => {}
+        }
+        return PaneOutcome::Consumed;
+    }
+    if let Some(held) = held_message {
+        // A held peer message answers through the conversation front door: the act is a
+        // frame the daemon judges at dispatch (current writer), never a local effect.
+        match command {
+            Cmd::Yes | Cmd::Card(CardCmd::Yes) => {
+                crate::adapters::tui::conversation_ui::decide(state, &held, true)
+            }
+            Cmd::No | Cmd::Card(CardCmd::No) => {
+                crate::adapters::tui::conversation_ui::decide(state, &held, false)
+            }
             _ => {}
         }
         return PaneOutcome::Consumed;

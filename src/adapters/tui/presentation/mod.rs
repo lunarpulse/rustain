@@ -189,6 +189,7 @@ pub fn consistent(state: &TuiState) -> bool {
                     | Surface::MissionControl
                     | Surface::ArtifactWindow
                     | Surface::AgentWindow
+                    | Surface::PeerThread
                     | Surface::Tour => frame.tool_title.is_some(),
                     _ => frame.tool_title.is_none(),
                 }

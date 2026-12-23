@@ -1600,6 +1600,8 @@ enum LocalSlash {
     Notifications,
     /// `/pair`: the pairing frame, empty and waiting for a paste (Story 26.2).
     Pair,
+    /// `/talk <alias>`: a paired peer's conversation (Story 26.3).
+    Talk(Option<String>),
     /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
     Steer(Option<String>),
     /// A known built-in this client does not handle: refused, never model input.
@@ -1615,6 +1617,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "quit" => Some(LocalSlash::Quit),
         "notifications" => Some(LocalSlash::Notifications),
         "pair" => Some(LocalSlash::Pair),
+        "talk" => Some(LocalSlash::Talk(args.map(str::to_owned))),
         other if builtin_commands::attached_unavailable(other) => {
             builtin_commands::find(other).map(|builtin| LocalSlash::Unavailable(builtin.name))
         }
@@ -1649,6 +1652,10 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
         }
         LocalSlash::Pair => {
             crate::adapters::tui::pair_ui::open_empty(ctx.state);
+            KeyFlow::Continue
+        }
+        LocalSlash::Talk(alias) => {
+            crate::adapters::tui::conversation_ui::command(ctx.state, alias.as_deref());
             KeyFlow::Continue
         }
         LocalSlash::Quit => request_quit(ctx),
@@ -6889,6 +6896,9 @@ pub(crate) mod tests {
                     Surface::SessionVisit => unreachable!("Visit is never offered attached"),
                     Surface::ThreadInspector => unreachable!(
                         "the thread frame owns its keys by value: story21_8_attached_thread_frame_keys_act_by_value"
+                    ),
+                    Surface::PeerThread => unreachable!(
+                        "the conversation frame owns every key: the conversation_ui tests drive it"
                     ),
                 }
                 let before = (

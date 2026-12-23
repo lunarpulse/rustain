@@ -1282,6 +1282,7 @@ fn attached_notice_badges(
         // The attached host cannot open an agent's window, so its cue offers no `^X j` (26.5).
         asks: 0,
         pair_waiting: state.pair.observer_waiting(),
+        stage: crate::adapters::tui::conversation_ui::stage_receipt(state),
         tail: attach_keys::status_tail(state),
         effort: None,
     }
@@ -2294,6 +2295,9 @@ pub async fn run_attached(
         }),
         !read_only,
     );
+    // Story 26.3 — the paired conversation: its requests are frames the daemon judges at
+    // dispatch (writer lease, same host); a read-only client holds no drafts it can send.
+    crate::adapters::tui::conversation_ui::set_writer(&mut state, !read_only);
     if read_only {
         // AC6 #2 — one-time, never-silent notice.
         notifications::info(
@@ -2431,6 +2435,13 @@ pub async fn run_attached(
                         }
                         Ok(Some(DaemonFrame::PairNotice { waiting })) => {
                             crate::adapters::tui::pair_ui::on_notice(&mut state, waiting);
+                        }
+                        // Story 26.3 — the paired conversation's answers to this writer.
+                        Ok(Some(DaemonFrame::HeldPeerMessages { outcome })) => {
+                            crate::adapters::tui::conversation_ui::on_held(&mut state, outcome);
+                        }
+                        Ok(Some(DaemonFrame::PeerOwnerResult { outcome })) => {
+                            crate::adapters::tui::conversation_ui::on_owner(&mut state, outcome);
                         }
                         Ok(Some(DaemonFrame::PeerRowOperation(operation))) => {
                             let refresh_item = state.thread_inspector.as_ref().is_some_and(|inspector| {
@@ -2594,6 +2605,10 @@ pub async fn run_attached(
             Wake::Tick(_) => {
                 crate::adapters::tui::decision_queue::tick(&mut state);
                 crate::adapters::tui::pair_ui::tick(&mut state);
+                crate::adapters::tui::conversation_ui::tick(&mut state);
+                for frame in crate::adapters::tui::conversation_ui::take_outbox(&mut state) {
+                    let _ = frame_tx.send(frame);
+                }
                 log_awareness.tick(&mut state.log_awareness);
                 ticket_bridge
                     .observe(

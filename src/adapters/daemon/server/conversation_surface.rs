@@ -120,11 +120,52 @@ impl ConversationSurface {
         HeldPeerOutcome::Items { items }
     }
 
+    /// One peer's conversation: a fresh reset snapshot of what `alias` sent (held items
+    /// included, with their receipts) and the asks still waiting for this side. Every read
+    /// is a reset, so a late reader neither misses nor double-counts an event. Attempts of
+    /// the sender's own record are body-free and carry no peer, so they are not part of
+    /// this read; the sender's receipts come from `Observe`.
+    fn thread(&self, alias: &str) -> HeldPeerOutcome {
+        let handle = ReadHandle::authorize(ReadScope::Session, self.receiver.incarnation());
+        let read = self
+            .receiver
+            .with_mailbox(|mailbox| match mailbox.watch(&handle, None) {
+                WatchResult::Reset { snapshot, next } => {
+                    Some((snapshot, next, mailbox.reply_wanted()))
+                }
+                _ => None,
+            });
+        let Some((mut snapshot, next, wanted)) = read else {
+            return HeldPeerOutcome::Refused {
+                reason: "The conversation could not be read.".to_owned(),
+            };
+        };
+        let from_peer =
+            |origin: &Origin| matches!(origin, Origin::Peer { alias: a, .. } if a == alias);
+        snapshot.items.retain(|held| from_peer(held.item.origin()));
+        snapshot.attempts.clear();
+        let wanted_here: Vec<_> = wanted
+            .into_iter()
+            .filter(|(ask, _)| {
+                snapshot.items.iter().any(|held| {
+                    held.item.message() == &ask.message && held.item.thread() == &ask.thread
+                })
+            })
+            .collect();
+        HeldPeerOutcome::Thread {
+            alias: alias.to_owned(),
+            host: self.receiver.local().as_str().to_owned(),
+            watch: WatchResult::Reset { snapshot, next },
+            open_asks: wanted_here,
+        }
+    }
+
     /// Serve one act for the connection `epoch` (its id), which the caller has already
     /// proved is the current writer.
     pub async fn handle(&self, epoch: u64, action: HeldPeerAction) -> HeldPeerOutcome {
         match action {
             HeldPeerAction::List => self.list(),
+            HeldPeerAction::Thread { alias } => self.thread(&alias),
             HeldPeerAction::Decide {
                 peer,
                 message,
@@ -321,6 +362,42 @@ mod tests {
             surface.handle(9, action(true)).await,
             HeldPeerOutcome::Released
         );
+    }
+
+    #[tokio::test]
+    async fn a_thread_read_is_one_peers_items_with_their_receipts_and_no_other_peers() {
+        let standing = Arc::new(Standing(parking_lot::Mutex::new(true)));
+        let (receiver, _peer) = held("m1", &standing).await;
+        let surface = surface(&receiver);
+        let read = |alias: &str| HeldPeerAction::Thread {
+            alias: alias.to_owned(),
+        };
+        let HeldPeerOutcome::Thread {
+            alias,
+            host,
+            watch: WatchResult::Reset { snapshot, .. },
+            open_asks,
+        } = surface.handle(7, read("srv")).await
+        else {
+            panic!("a thread");
+        };
+        assert_eq!((alias.as_str(), host.as_str()), ("srv", "hq"));
+        assert!(open_asks.is_empty());
+        assert_eq!(snapshot.items.len(), 1);
+        assert!(matches!(
+            snapshot.items[0].receipt,
+            DeliveryReceipt::Held(_)
+        ));
+        assert_eq!(snapshot.items[0].item.body(), "please look");
+        // Another alias reads none of it.
+        let HeldPeerOutcome::Thread {
+            watch: WatchResult::Reset { snapshot, .. },
+            ..
+        } = surface.handle(7, read("other")).await
+        else {
+            panic!("a thread");
+        };
+        assert!(snapshot.items.is_empty());
     }
 
     fn surface_for(receiver: &Arc<ConversationReceiver>) -> ConversationSurface {

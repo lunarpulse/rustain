@@ -95,6 +95,9 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     // Story 26.2: the pairing frame, offered in both hosts (a writer opens it; an
     // observer is told why it cannot).
     cmd("pair", true, Offered, false),
+    // Story 26.3: one paired peer's conversation (S-THREAD), offered in both hosts; the
+    // argument is the peer's alias. An observer is told why it cannot.
+    cmd("talk", true, Offered, true),
     // Story 21.14: the onboarding tour, local only (the attached host has no tour).
     cmd("tour", true, Unavailable, false),
     // Attached-only: cleanly detach (never cancels daemon work).
@@ -197,6 +200,7 @@ mod tests {
                 "quit",
                 "notifications",
                 "pair",
+                "talk",
                 "detach"
             ]
         );

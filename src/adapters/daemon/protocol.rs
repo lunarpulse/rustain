@@ -1191,6 +1191,12 @@ pub enum PeerOwnerRequest {
 #[serde(rename_all = "camelCase")]
 pub enum HeldPeerAction {
     List,
+    /// Read one peer's conversation (Story 26.3): what that peer sent, held or not, and
+    /// the asks still waiting for this side's reply. The same writer gate as a decision:
+    /// held text is the writer's to read.
+    Thread {
+        alias: String,
+    },
     /// Release or discard one message at the generation the decision was prepared
     /// against; a message that changed since is refused, never decided.
     Decide {
@@ -1232,6 +1238,19 @@ impl std::fmt::Debug for HeldPeerItem {
 pub enum HeldPeerOutcome {
     Items {
         items: Vec<HeldPeerItem>,
+    },
+    /// One peer's conversation as the receiving mailbox holds it now: a reset snapshot
+    /// of that peer's items (every read is a reset, so no event is missed or counted
+    /// twice) and the asks waiting for this side.
+    Thread {
+        alias: String,
+        /// The label of this host's own agent in `<host> agent` turns.
+        host: String,
+        watch: crate::domain::models::conversation_delivery::WatchResult,
+        open_asks: Vec<(
+            crate::domain::models::conversation_delivery::AskHandle,
+            crate::domain::models::conversation_delivery::AskAddressee,
+        )>,
     },
     Released,
     Discarded,

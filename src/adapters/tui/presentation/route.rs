@@ -449,6 +449,16 @@ pub fn route(
             );
             RouteEffect::Consumed
         }
+        // The conversation frame is state-only on both hosts: a key edits the draft or queues a
+        // request, and the host's tick carries it to the daemon, which judges it.
+        Surface::PeerThread => {
+            if crate::adapters::tui::conversation_ui::on_key(state, key)
+                == crate::adapters::tui::conversation_ui::KeyOutcome::Leave
+            {
+                super::reducer::back(state);
+            }
+            RouteEffect::Consumed
+        }
         Surface::History if host == Host::Local => RouteEffect::Action(
             crate::adapters::tui::history_window::on_key(state, key, host),
         ),

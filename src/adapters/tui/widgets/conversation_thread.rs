@@ -56,7 +56,7 @@ pub enum RowKind {
 /// Replace what could repaint, reorder or forge: C0/C1 controls (a newline is the row
 /// break and is handled by the wrapper) and the bidirectional and invisible format
 /// characters.
-fn visible(text: &str) -> String {
+pub(crate) fn visible(text: &str) -> String {
     text.chars()
         .map(|c| {
             let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200d}' | '\u{feff}');

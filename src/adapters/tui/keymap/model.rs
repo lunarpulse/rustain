@@ -11,6 +11,7 @@ use super::table::{GlobalCmd, LeaderCmd};
 use super::table_block::{BlockCmd, BodyCmd};
 use super::table_card::CardCmd;
 use super::table_chat::ChatCmd;
+use super::table_conversation::ConversationCmd;
 use super::table_input::{FieldCmd, InputCmd};
 use super::table_mission::MissionCmd;
 use super::table_nav::{BookmarkCmd, SearchCmd};
@@ -393,6 +394,9 @@ pub enum Context {
     EngageEditor,
     /// The Adapters window (Story 21.7 A21): the port and MCP health rows, read-only.
     Adapters,
+    /// S-THREAD · peer conversation (Story 26.3): one paired peer's thread, its draft and
+    /// Delivery row; it owns every key.
+    PeerThread,
     /// The Mission Control hub (S-MC): the tab row, the list/detail focus and the RU-25
     /// scroll rows of `InspectorBody`; a frame of its own, never the composer.
     MissionControl,
@@ -465,7 +469,7 @@ const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
 const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
 
 impl Context {
-    pub const ALL: [Context; 62 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
+    pub const ALL: [Context; 63 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -492,6 +496,7 @@ impl Context {
         #[cfg(feature = "local-engage")]
         Context::EngageEditor,
         Context::Adapters,
+        Context::PeerThread,
         Context::MissionControl,
         Context::ArtifactWindow,
         Context::Tour,
@@ -563,6 +568,7 @@ impl Context {
             #[cfg(feature = "local-engage")]
             Context::EngageEditor => "Engage editor",
             Context::Adapters => "Adapters",
+            Context::PeerThread => "Peer conversation",
             Context::MissionControl => "Mission Control",
             Context::ArtifactWindow => "Artifact window",
             Context::Tour => "Tour card",
@@ -658,6 +664,8 @@ impl Context {
             Context::EngageEditor => &[],
             // The Adapters window: the RU-25 scroll rows only.
             Context::Adapters => &[Context::InspectorBody],
+            // The conversation frame owns every key: no Global, leader or window row reaches it.
+            Context::PeerThread => &[],
             // The block viewport's chain excludes the thread rows: `l` moves columns there.
             Context::BodyViewport => &[Context::MarkdownBody],
             // The reply field is a caret field of its own, never the composer.
@@ -817,6 +825,7 @@ pub enum CommandId {
     Tool(ToolCmd),
     Thread(ThreadCmd),
     Mission(MissionCmd),
+    Conversation(ConversationCmd),
     Block(BlockCmd),
     Body(BodyCmd),
     Tour(TourCmd),
@@ -847,6 +856,7 @@ command_from!(
     Tool(ToolCmd),
     Thread(ThreadCmd),
     Mission(MissionCmd),
+    Conversation(ConversationCmd),
     Block(BlockCmd),
     Body(BodyCmd),
     Tour(TourCmd),
