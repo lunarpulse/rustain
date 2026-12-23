@@ -115,6 +115,9 @@ mod live {
                 return 1;
             }
         };
+        if let Some(notice) = crate::adapters::peer_authority::legacy_notice(&workspace) {
+            eprintln!("rustain pair: {notice}");
+        }
         let runtime = tokio::runtime::Handle::current();
         let owner = Arc::new(IpcOwner::new(workspace.clone(), runtime));
         let env = match issuer_env(&workspace, owner) {
@@ -199,7 +202,9 @@ mod live {
                                 }
                             }
                             "n" | "no" => {
-                                session.send(Command::No);
+                                if let PairStage::Comparing { decision, .. } = view.stage {
+                                    session.send(Command::No { decision });
+                                }
                             }
                             _ => {}
                         }

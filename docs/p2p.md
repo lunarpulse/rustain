@@ -19,14 +19,16 @@ cargo build --features p2p
 
 The verbs themselves compile in every build. In a build without the feature,
 `peer ping` and `peer share` refuse with "this build was compiled without the
-peer transport", while `peer invite`, `peer add`, `peer list`, `peer show`,
-and `peer revoke` are transport-independent and work normally.
+peer transport", while `peer invite`, `peer add`, `peer list`,
+`peer show`, and `peer revoke` are transport-independent and work normally.
 
 ## What `peer` manages
 
-Every verb in this family uses `.rustain/p2p.json` as the transport allowlist.
-Admission-changing verbs write it; the rest read it without rewriting it. The
-file is deliberately independent of
+Every verb in this family uses `.rustain/p2p.json` as the operator's transport
+allowlist, together with the pairings `rustain pair` records beside it (see
+[Two owners](#two-owners-the-roster-and-the-pairings)). `peer add` writes the
+roster; `peer revoke` removes from both; the rest read. The roster file is
+deliberately independent of
 `.rustain/a2a.json`, the HTTP A2A allowlist: an A2A `allow` never opens the
 transport, and an alias that exists only in the A2A config never resolves to
 a transport target. The two rosters share no resolver.
@@ -36,7 +38,9 @@ never misread one file's keys as another's:
 
 | File | Role |
 |---|---|
-| `.rustain/p2p.json` | Transport allowlist: which pinned keys may reach this host |
+| `.rustain/p2p.json` | Transport allowlist: the pins **you** added with `peer add` (a pairing never writes it) |
+| `.rustain/p2p-pairing.json` | Pairing journal: the pairings `rustain pair` completed, and the revoke fences (a versioned file; do not edit it) |
+| `.rustain/p2p-migration.json` | Present only after an earlier build's pairings were moved here; do not edit it |
 | `.rustain/p2p-reach.json` | Reach store: this host's own advertised address, and addresses imported from peers' tickets |
 | `.rustain/relay.json` | Relay mode: `disabled` (default), n0's default relay, or a relay you configured |
 
@@ -167,11 +171,11 @@ configuration, not a network observation.
 
 | Verb | Purpose | Requirements |
 |---|---|---|
-| `list` | Show the transport roster | none; read-only |
-| `show` | Print one entry's key and peer id whole | none; read-only |
+| `list` | Show the effective peers: your roster and the pairings, each labelled with its source | none; read-only |
+| `show` | Print one entry's key and peer id whole, and its source | none; read-only |
 | `invite` | Mint a ticket that lets one person reach this host | none; read-only, offline-safe |
 | `add` | Import a ticket after a fingerprint confirm | interactive terminal |
-| `revoke` | Remove a peer and journal it | none |
+| `revoke` | Remove a peer (its pin and its pairing) and journal it | none |
 | `ping` | Send one signed frame and report the answer | pinned peer with an address on file |
 | `share` | Advertise an artifact's signed handle into a Topic | pinned peer with an address, running daemon |
 
@@ -181,11 +185,16 @@ configuration, not a network observation.
 rustain peer list [--json]
 ```
 
-Read-only roster of `.rustain/p2p.json`, headed `Transport peers` with the
-listener flag (`on`/`off`) when it could be read. Four input states render
+Read-only **effective** list, headed `Transport peers` with the listener flag
+(`on`/`off`) when it could be read: the pins in `.rustain/p2p.json` **and** the
+pairings `rustain pair` recorded, each row labelled with its source (`pinned` is
+your pin, `pinned by pairing` is a pairing's, `pinned (operator and pairing)`
+means both name exactly that alias and key). A pairing shows here even though
+`p2p.json` is unchanged. A row the two owners disagree about, or that an earlier
+pairing's migration holds, reads `unresolved` and says why. Four input states render
 distinctly: no allowlist at all ("this host admits no peer"), a present and
 empty allowlist ("admits nobody" — a deliberate posture, not an error), an
-unreadable allowlist, and a populated roster. The footer states the count,
+unreadable list, and a populated one. The footer states the count,
 that admission is checked per frame, the reach limit, and — on a
 relay-composed host — the relay disclosure.
 
@@ -196,16 +205,86 @@ and reports no last-seen, connection state, or tier. Absent facts render as
 `--json` emits schema version `1.1`: `schema_version`, `config_path`,
 `state` (`absent` | `empty` | `unreadable` | `populated`), `reason` (only
 when unreadable), `peers` (each with `alias`, `peer_id` — `null` when the
-entry carries no pinned key — and `pinned`), `reach`, `relay_disclosure`
-(only on a relay-composed host), and
+entry carries no pinned key — `pinned`, `source` — `operator`, `pairing` or
+`operator+pairing` — and, when the peer cannot be used now, `unresolved`),
+`reach`, `relay_disclosure` (only on a relay-composed host), and
 `configuration_not_connection_status: true`.
 
 ### `rustain peer show <alias>`
 
-Prints one entry's pinned key and peer id **in full**. The short
-head…tail form used in roster rows is a recognition aid, not a comparison
+Prints one entry's pinned key and peer id **in full**, and which owner names it.
+The short head…tail form used in roster rows is a recognition aid, not a comparison
 aid, so fingerprint comparisons happen here. An unknown alias prints the
 same four-state copy as `peer list` plus the configured count.
+
+## Two owners: the roster and the pairings
+
+A peer can be authorised by two owners, each kept in its own file:
+
+- **You** — the roster, `.rustain/p2p.json`. `peer add` writes it and nothing else
+  does. A pin of yours is usable within its own scope and never carries a
+  pairing's relay.
+- **A pairing** — the journal, `.rustain/p2p-pairing.json`. `rustain pair`
+  records the pairing there, bound to the exact route (and relay) it agreed. It
+  never writes `p2p.json`: completing, cancelling or recovering a pairing leaves
+  your roster exactly as it was.
+
+The same alias and key in both is two independent owners: ending the pairing
+leaves your pin, and a pin of yours alone never gains a pairing's relay
+exception. `peer revoke` removes **both** (see below).
+
+**A collision is refused.** A new pairing or `peer add` is refused when its alias
+already names a different key, or its key already has another alias, in either
+owner. If the two ever disagree (for example after a hand edit of `p2p.json`),
+`peer list` shows both sources as `unresolved`, and exactly the peers they name
+are refused until you resolve it with `rustain peer revoke`; unrelated peers are
+unaffected.
+
+### Upgrading from a build that pinned pairings on the roster
+
+An earlier, unreleased build wrote a pairing's pin into `p2p.json` and tracked
+who owned it in `.rustain/p2p-provenance.json`. This build moves such a
+workspace on its first pairing command or daemon start, under the roster lock,
+in a crash-safe order (it records the plan in `.rustain/p2p-migration.json`
+first, and a restart finishes it):
+
+- a pin the old record proves belongs to the pairing alone is removed from the
+  roster, and the pairing stays authorised by the journal;
+- a pin you also owned (one you added, or one that was on the roster before
+  pairing existed) is kept, as yours;
+- anything the old record cannot decide — missing or unreadable provenance, a
+  route that is not the pairing's exact write, another pairing naming the same
+  alias or key — is **held**: it grants nothing, `peer list` shows it as
+  `unresolved`, and `rustain peer revoke <alias>` resolves it. Nothing is guessed
+  and nothing is deleted. An earlier revoke of the old build that was still
+  owed when the move started is settled by that build's rule where its record
+  decides it; where the record is missing or unreadable, the pin it covered is
+  held, never removed. The move removes a pin only while the roster is still
+  exactly the one it planned from; if the roster changed in between, nothing is
+  removed on the old plan.
+- If the old journal was already deleted before the move started, nothing says
+  a pin was a pairing's: it stays as a pin of yours. If it is deleted after the
+  move started but before it finished, the workspace is refused (nothing is
+  authorised from it) until the journal is restored. If it is deleted after the
+  move finished, the journal's pairings are gone with it, and your roster is
+  untouched.
+
+A migration record from a newer build, or one that cannot be read, is refused,
+and nothing is authorised from it.
+
+### Do not use an older build in a paired workspace
+
+Once a workspace has paired with this format, **older binaries are unsupported
+there**: their `peer revoke` knows only `p2p.json` and cannot fence a pairing the
+journal owns, so it can leave a pairing authorised after you believed it revoked.
+That covers every older executable: the `peer` commands, the daemon and any
+background process. This build recognises its own versioned files, refuses a
+newer or incomplete format, and refuses a running daemon that is not compatible
+(`rustain pair` checks before it mints anything). It **cannot** stop an older
+executable that ignores the markers and edits `p2p.json`, and a hand edit that
+bypasses the lock cannot be ordered against a concurrent revoke. Stop or exclude
+older processes before pairing, before upgrading a paired workspace, and before
+any revoke you rely on.
 
 ### `rustain peer invite`
 
@@ -338,8 +417,18 @@ or `/artifacts` for ids), an unusable summary, or a local fault.
 
 ### `rustain peer revoke <alias-or-peer-id> [--now]`
 
-Removes a peer from the transport allowlist and journals the removal.
-Accepts an alias, or a peer id that a configured entry derives.
+Removes a peer from this host and journals the removal. Accepts an alias, or a
+peer id that a roster pin or a pairing names. The target is resolved under one
+lock against **both owners**; a fence is recorded durably before anything is
+removed (so a pairing that is still being completed cannot save itself
+afterwards), and then your pin, the pairing and its saved route are removed
+together. Success is reported only after the fence and both removals are
+durable. If the roster, the pairing journal or the migration record cannot be
+read, or the target is the alias of one peer and the key of another, it refuses
+and changes nothing. A revoke interrupted by a crash is finished by the next
+pairing command or daemon start. There is no way to remove only your pin while
+a pairing stands; ending a pairing that is still being set up (an abort or a
+*no* at the comparison) removes nothing of yours.
 
 Because admission is re-evaluated per inbound frame, the revoked peer's
 **next frame is refused, with no restart**. That is all revocation does: it
@@ -349,7 +438,7 @@ and does not rotate keys.
 `--now` is accepted for compatibility with the planning text and changes
 nothing — the CLI prints a note saying so. An unrecorded target writes
 nothing: revocation never manufactures a record of removing something that
-was not there. An unreadable allowlist refuses the write.
+was not there.
 
 > One-exchange pairing through a relay (`rustain pair`, paste a link, compare three
 > words) is described in [relay-pairing.md](relay-pairing.md).

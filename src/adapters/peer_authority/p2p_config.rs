@@ -305,7 +305,76 @@ pub(crate) struct P2pConfigWriteLock {
     path: std::path::PathBuf,
 }
 
+/// What an authority decision's attempt on the roster lock came to.
+pub(crate) enum DecisionLock {
+    /// The lock, held.
+    Held(P2pConfigWriteLock),
+    /// The directory the roster, the routes and the ledger live in does not exist: no
+    /// writer has ever created any of them. Every writer creates it *before* it takes the
+    /// lock, so a decision that finds it absent precedes every mutation.
+    NothingWritten,
+    /// The holder kept the lock for the whole wait.
+    Busy,
+}
+
 impl P2pConfigWriteLock {
+    /// [`Self::acquire`] for an authority **decision** (a reader): gives up after `within`
+    /// instead of waiting for the holder, so a long holder (the owner's handoff, held
+    /// across an await) can only make that decision answer *unknown*; and creates nothing
+    /// when nothing was ever written. Always one attempt at least.
+    #[cfg(unix)]
+    pub(crate) fn acquire_for_decision(
+        path: &Path,
+        within: std::time::Duration,
+    ) -> Result<DecisionLock, String> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        match std::fs::metadata(parent) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DecisionLock::NothingWritten);
+            }
+            Err(error) => return Err(format!("reading {}: {error}", parent.display())),
+        }
+        let lock_path = path.with_extension("json.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|error| format!("opening config lock {}: {error}", lock_path.display()))?;
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: `file` owns this descriptor for the guard's lifetime.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(DecisionLock::Held(Self { file: Some(file) }));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(format!("locking config {}: {error}", lock_path.display()));
+            }
+            if started.elapsed() >= within {
+                return Ok(DecisionLock::Busy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// [`Self::acquire_for_decision`] where no bounded wait exists: the plain lock.
+    #[cfg(not(unix))]
+    pub(crate) fn acquire_for_decision(
+        path: &Path,
+        _within: std::time::Duration,
+    ) -> Result<DecisionLock, String> {
+        Self::acquire(path).map(DecisionLock::Held)
+    }
+
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let parent = path
             .parent()
@@ -382,7 +451,9 @@ impl Drop for P2pConfigWriteLock {
 /// Pin `key` under `alias` in `.rustain/p2p.json`, creating the file if absent.
 ///
 /// Refuses without writing when the existing file cannot be parsed: a file
-/// whose contents are unknown is not a file to overwrite.
+/// whose contents are unknown is not a file to overwrite. This is the roster's own writer:
+/// it knows nothing of pairing authority (the journal), so a caller that must refuse a
+/// collision with it goes through the authority's transaction.
 pub fn pin_peer_in_workspace_config(
     path: &Path,
     alias: &str,
@@ -402,9 +473,8 @@ fn offered_identity(alias: &str, key: &PinnedKey) -> Result<PeerId, String> {
         .map_err(|error| format!("invalid offered transport key: {error}"))
 }
 
-/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster
-/// lock (the pairing journal stages a pin inside its own serialization; flock is
-/// not re-entrant across descriptors).
+/// [`pin_peer_in_workspace_config`] for a caller that already holds the roster lock
+/// (flock is not re-entrant across descriptors).
 pub(crate) fn pin_peer_locked(
     path: &Path,
     alias: &str,
@@ -528,6 +598,76 @@ pub(crate) fn apply_pin(agents: &mut Vec<AgentEntry>, alias: &str, key: &PinnedK
 pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(), String> {
     let lock = P2pConfigWriteLock::acquire(path)?;
     remove_peer_locked(path, alias, &lock)
+}
+
+/// One roster entry to remove, exactly: `alias` carrying exactly `key` (a peer identity), or
+/// carrying no pin at all when `key` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExactEntry {
+    pub(crate) alias: String,
+    pub(crate) key: Option<String>,
+}
+
+impl ExactEntry {
+    fn is(&self, peer: &P2pPeerSpec) -> bool {
+        peer.id == self.alias
+            && match (&self.key, peer.pinned_identity()) {
+                (Some(key), Some(identity)) => identity.as_str() == key,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// Whether the roster at `path` still carries any of `entries` exactly.
+pub(crate) fn carries_any(path: &Path, entries: &[ExactEntry]) -> Result<bool, String> {
+    match load_workspace_p2p_config(path) {
+        P2pConfigState::Absent => Ok(false),
+        P2pConfigState::Malformed { reason } => Err(reason),
+        P2pConfigState::Present(peers) => Ok(peers
+            .iter()
+            .any(|peer| entries.iter().any(|entry| entry.is(peer)))),
+    }
+}
+
+/// A digest of the roster file's exact bytes (`absent` when there is no file): the
+/// pre- and post-image a migration step records.
+pub(crate) fn roster_digest(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("absent".to_owned()),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
+    }
+}
+
+/// Remove exactly `entries` (an alias that now names another key, or no longer exists, is a
+/// successor's or somebody's own and is left alone), in one rewrite, under the roster lock
+/// the caller holds.
+pub(crate) fn remove_exact_locked(
+    path: &Path,
+    entries: &[ExactEntry],
+    lock: &P2pConfigWriteLock,
+) -> Result<(), String> {
+    rewrite_p2p_config(
+        path,
+        |agents, current| {
+            let doomed: Vec<&str> = current
+                .iter()
+                .filter(|peer| entries.iter().any(|entry| entry.is(peer)))
+                .map(|peer| peer.id.as_str())
+                .collect();
+            if doomed.is_empty() {
+                return Ok(false);
+            }
+            agents.retain(|entry| !doomed.contains(&entry.alias.as_str()));
+            Ok(true)
+        },
+        lock,
+    )
 }
 
 /// [`remove_peer_from_workspace_config`] for a caller that holds the roster lock.
@@ -931,11 +1071,11 @@ fn write_config_atomically_planned(
     temporary
         .write_all(body.as_bytes())
         .map_err(|error| format!("writing a temporary file: {error}"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| format!("fsync: {error}"))?;
-    // Last: only now may group or other read bits appear.
+    atomic_trace::note("write");
+    // Every metadata change lands **before** the final file sync, so the sync makes
+    // the file's content and its final mode durable together (R2). Group and other read
+    // bits appear only now, after the content, and the file is still unreachable under
+    // its name until the rename.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -947,14 +1087,139 @@ fn write_config_atomically_planned(
     }
     #[cfg(not(unix))]
     let _ = plan;
+    atomic_trace::note("metadata");
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("fsync: {error}"))?;
+    atomic_trace::note("file-sync");
     temporary
         .persist(path)
         .map_err(|error| format!("rename: {}", error.error))?;
+    atomic_trace::note("rename");
+    // From here the file is visible but not yet durable: an error below leaves it
+    // **durability-unknown**, and the pairing journal's barrier (taken before any
+    // transition consumes the file) is what settles that, never the fact that the
+    // bytes read back.
+    sync_directory_of(path)
+}
+
+/// The order of one atomic replacement's steps (test builds), so a test can assert
+/// that metadata precedes the final file sync, and that the directory sync is last.
+#[cfg(test)]
+pub(crate) mod atomic_trace {
+    thread_local! {
+        static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn note(step: &'static str) {
+        STEPS.with(|steps| steps.borrow_mut().push(step));
+    }
+    /// The steps this thread's replacements took since the last call.
+    pub(crate) fn take() -> Vec<&'static str> {
+        STEPS.with(|steps| std::mem::take(&mut *steps.borrow_mut()))
+    }
+}
+
+/// Non-test builds record nothing.
+#[cfg(not(test))]
+mod atomic_trace {
+    pub(super) fn note(_step: &'static str) {}
+}
+
+/// The durability barrier for a file's directory entry: open the directory afresh
+/// and sync it. Atomic replacement is the temp file's sync, the rename and **this**;
+/// a reader that sees the new bytes has not established the last step. Called after
+/// every rename, and again, by the pairing journal, before any transition consumes a
+/// file whose earlier write may have failed here.
+pub(crate) fn sync_directory_of(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    #[cfg(test)]
+    if let Some(error) = dir_sync_fault::check(parent) {
+        return Err(error);
+    }
     #[cfg(unix)]
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| format!("syncing config directory: {error}"))?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    atomic_trace::note("dir-sync");
     Ok(())
+}
+
+/// Failure injection at the **actual** parent-directory sync (test builds): the call
+/// every atomic replacement and every durability barrier makes returns an error
+/// while a fault is armed for that directory, exactly where a failed `fsync(dir)`
+/// would, and succeeds again once it is healed.
+#[cfg(test)]
+pub(crate) mod dir_sync_fault {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Default)]
+    struct Fault {
+        /// Syncs that still succeed before the failures begin.
+        skip: usize,
+        /// Failures left; `None`: until healed.
+        remaining: Option<usize>,
+        armed: bool,
+        attempts: usize,
+    }
+
+    static FAULTS: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, Fault>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Fail the directory sync of `dir` `times` times (`None`: until [`heal`]).
+    pub(crate) fn inject(dir: &Path, times: Option<usize>) {
+        inject_after(dir, 0, times);
+    }
+
+    /// Let the next `skip` syncs of `dir` succeed, then fail `times` of them (`None`:
+    /// until [`heal`]): the way a test makes one particular write's directory sync, the
+    /// one after its rename, the one that fails.
+    pub(crate) fn inject_after(dir: &Path, skip: usize, times: Option<usize>) {
+        let mut faults = FAULTS.lock();
+        let fault = faults.entry(dir.to_path_buf()).or_default();
+        fault.skip = skip;
+        fault.remaining = times;
+        fault.armed = true;
+    }
+
+    /// Stop failing `dir`'s sync.
+    pub(crate) fn heal(dir: &Path) {
+        if let Some(fault) = FAULTS.lock().get_mut(dir) {
+            fault.armed = false;
+        }
+    }
+
+    /// How many syncs of `dir` have been attempted since the first fault was armed.
+    pub(crate) fn attempts(dir: &Path) -> usize {
+        FAULTS.lock().get(dir).map_or(0, |fault| fault.attempts)
+    }
+
+    pub(super) fn check(dir: &Path) -> Option<String> {
+        let mut faults = FAULTS.lock();
+        let fault = faults.entry(dir.to_path_buf()).or_default();
+        fault.attempts += 1;
+        if !fault.armed {
+            return None;
+        }
+        if fault.skip > 0 {
+            fault.skip -= 1;
+            return None;
+        }
+        match fault.remaining.as_mut() {
+            Some(0) => {
+                fault.armed = false;
+                return None;
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+        Some("syncing config directory: input/output error (injected at the sync)".to_owned())
+    }
 }
 
 #[cfg(test)]

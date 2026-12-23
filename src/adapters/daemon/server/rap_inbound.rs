@@ -925,8 +925,10 @@ impl crate::adapters::rap::ConversationHost for DaemonConversationHost {
         let workspace = self.workspace.clone();
         let peer = peer.clone();
         tokio::task::spawn_blocking(move || {
-            crate::adapters::pair_journal::PairJournal::for_workspace(&workspace)
-                .paired_with(&peer)
+            // The typed union decision, never a read of the journal alone: a conflict, a
+            // held migration entry, an owed revoke or a route that is not the pairing's
+            // exact one answers "not paired", and an operator-only pin never is.
+            crate::adapters::peer_authority::paired_with(&workspace, &peer)
                 .map(|(alias, generation)| crate::adapters::rap::PairedPeer { alias, generation })
         })
         .await

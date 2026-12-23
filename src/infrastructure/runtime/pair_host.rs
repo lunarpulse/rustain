@@ -22,17 +22,18 @@ use ed25519_dalek::SigningKey;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::adapters::cli::peer::probe::reached_rtt_ms;
 use crate::adapters::cli::relay::pair_local::process_scope;
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::daemon::server::PeerOwnerPort;
 use crate::adapters::pair_rendezvous::Rendezvous;
 use crate::adapters::pair_session::{
-    Command, OwnerPort, OwnerProbe, OwnerStep, Session, SessionEnv, relay_label,
+    Command, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session, SessionEnv,
+    relay_label,
 };
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
-use crate::domain::models::{PairEnding, PairView, RelayConfigState, RelayMode};
+use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
+use crate::domain::services::pairing::AuthorityTuple;
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -122,39 +123,87 @@ fn env_for(
     })
 }
 
-fn step_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerStep {
-    match outcome {
-        Ok(PeerOwnerOutcome::Done) => OwnerStep::Done,
-        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerStep::Refused(reason),
-        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerStep::Refused(text),
-        Ok(PeerOwnerOutcome::Submitted { .. } | PeerOwnerOutcome::Events { .. }) => {
-            OwnerStep::Refused(
-                "the owner answered a pairing step with a conversation result".to_owned(),
-            )
-        }
-        Err(OwnerCallError::NoDaemon) => OwnerStep::NoOwner,
-        Err(OwnerCallError::Failed(reason)) => OwnerStep::Refused(reason),
+fn request_of(request: &ProofRequest) -> PeerOwnerRequest {
+    PeerOwnerRequest::PairProbe {
+        tuple: request.tuple.clone(),
     }
 }
 
-fn probe_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerProbe {
+/// The owner's answer as evidence: a proof is accepted only when it names the very
+/// tuple that was asked about (the journal checks the stored grant again at
+/// promotion); every other answer is "not yet", with its words. The evidence is a
+/// candidate for the tuple's route revision, never proof that revision is committed.
+fn proof_of(
+    request: &ProofRequest,
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+) -> OwnerProof {
     match outcome {
-        Ok(PeerOwnerOutcome::Rendered {
-            text,
-            failed: false,
-        }) => match reached_rtt_ms(&text) {
-            Some(rtt_ms) => OwnerProbe::Reached { rtt_ms },
-            None => OwnerProbe::NotYet(text),
-        },
-        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProbe::NotYet(text),
-        Ok(PeerOwnerOutcome::Refused { reason }) => OwnerProbe::NotYet(reason),
+        Ok(PeerOwnerOutcome::Proved {
+            tuple,
+            relay,
+            rtt_ms,
+        }) => {
+            if *tuple != request.tuple {
+                return OwnerProof::NotYet("the owner answered for another pairing".to_owned());
+            }
+            OwnerProof::Proved {
+                tuple: *tuple,
+                relay,
+                rtt_ms,
+            }
+        }
+        Ok(PeerOwnerOutcome::Rendered { text, .. }) => OwnerProof::NotYet(text),
+        Ok(PeerOwnerOutcome::Refused { reason } | PeerOwnerOutcome::Unknown { reason }) => {
+            OwnerProof::NotYet(reason)
+        }
         Ok(
             PeerOwnerOutcome::Done
+            | PeerOwnerOutcome::Handed { .. }
             | PeerOwnerOutcome::Submitted { .. }
             | PeerOwnerOutcome::Events { .. },
-        ) => OwnerProbe::NotYet("the owner answered no probe".to_owned()),
-        Err(OwnerCallError::NoDaemon) => OwnerProbe::NoOwner,
-        Err(OwnerCallError::Failed(reason)) => OwnerProbe::NotYet(reason),
+        ) => OwnerProof::NotYet("the owner answered no probe".to_owned()),
+        Err(OwnerCallError::NoDaemon) => OwnerProof::NoOwner,
+        Err(OwnerCallError::Failed(reason)) => OwnerProof::NotYet(reason),
+    }
+}
+
+/// The owner's answer to a handoff: `Done` only when it acknowledges **exactly** this
+/// tuple; a refusal is a refusal, and a lost or unreadable reply is *unknown* (the
+/// owner may have acted), never a refusal.
+fn handed_off(
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+    tuple: &AuthorityTuple,
+) -> HandOff {
+    match outcome {
+        Ok(PeerOwnerOutcome::Handed {
+            tuple: acknowledged,
+        }) if *acknowledged == *tuple => HandOff::Done,
+        Ok(PeerOwnerOutcome::Handed { .. }) => {
+            HandOff::Refused("the owner acknowledged another pairing".to_owned())
+        }
+        Ok(PeerOwnerOutcome::Refused { reason }) => HandOff::Refused(reason),
+        Ok(_) => HandOff::Unknown("the owner answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => {
+            HandOff::Refused("no rustain daemon is running".to_owned())
+        }
+        Err(OwnerCallError::Failed(reason)) => HandOff::Unknown(reason),
+    }
+}
+
+/// The owner's answer to "do you hold this tuple's route".
+fn readiness_of(
+    outcome: Result<PeerOwnerOutcome, OwnerCallError>,
+    tuple: &AuthorityTuple,
+) -> Readiness {
+    match outcome {
+        Ok(PeerOwnerOutcome::Handed { tuple: held }) if *held == *tuple => Readiness::Ready,
+        Ok(PeerOwnerOutcome::Refused { reason }) => Readiness::NotInstalled(reason),
+        Ok(PeerOwnerOutcome::Unknown { reason }) => Readiness::Unknown(reason),
+        Ok(_) => Readiness::Unknown("the owner answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => {
+            Readiness::NotInstalled("no rustain daemon is running".to_owned())
+        }
+        Err(OwnerCallError::Failed(reason)) => Readiness::Unknown(reason),
     }
 }
 
@@ -163,36 +212,107 @@ fn probe_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> OwnerProbe {
 pub struct IpcOwner {
     workspace: PathBuf,
     runtime: Handle,
+    /// Test builds: the socket and identity the preflight attaches with, for a real
+    /// daemon-protocol peer in a temporary directory (production names them from the
+    /// workspace and the host).
+    #[cfg(test)]
+    endpoint: Option<(PathBuf, crate::adapters::rap::AgentSigner)>,
 }
 
 impl IpcOwner {
     /// An owner for `workspace`, driven from a plain thread through `runtime`.
     #[must_use]
     pub fn new(workspace: PathBuf, runtime: Handle) -> Self {
-        Self { workspace, runtime }
+        Self {
+            workspace,
+            runtime,
+            #[cfg(test)]
+            endpoint: None,
+        }
+    }
+
+    /// The real owner transport, attached over `socket` as `signer` (test builds).
+    #[cfg(test)]
+    pub(crate) fn over_socket(
+        workspace: PathBuf,
+        runtime: Handle,
+        socket: PathBuf,
+        signer: crate::adapters::rap::AgentSigner,
+    ) -> Self {
+        Self {
+            workspace,
+            runtime,
+            endpoint: Some((socket, signer)),
+        }
+    }
+
+    /// The preflight's attach: the workspace's own daemon socket and the host's identity.
+    async fn observe(
+        &self,
+    ) -> Result<
+        (
+            tokio::net::unix::OwnedReadHalf,
+            tokio::net::unix::OwnedWriteHalf,
+        ),
+        crate::adapters::daemon::attach_client::OneShotAttachError,
+    > {
+        #[cfg(test)]
+        if let Some((socket, signer)) = &self.endpoint {
+            return crate::adapters::daemon::attach_client::attach_one_shot_observer_at(
+                socket, signer,
+            )
+            .await;
+        }
+        crate::adapters::daemon::attach_client::attach_one_shot_observer(&self.workspace).await
     }
 }
 
 impl OwnerPort for IpcOwner {
-    fn stage_route(&self, alias: &str) -> OwnerStep {
-        let request = PeerOwnerRequest::StageRoute {
-            alias: alias.to_owned(),
-        };
-        step_of(self.runtime.block_on(owner_call(&self.workspace, request)))
+    fn preflight(&self) -> Result<(), String> {
+        use crate::adapters::daemon::attach_client::OneShotAttachError;
+        // A real attach to the running agent: the exact-version handshake is the
+        // compatibility check, made against the actual owner transport. No agent running
+        // is not an *incompatible* one: that case keeps its own ending at the proof step
+        // (`NoOwner`), as before.
+        match self.runtime.block_on(self.observe()) {
+            Ok(_) | Err(OneShotAttachError::NoDaemon) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
-    fn probe(&self, alias: &str) -> OwnerProbe {
-        let request = PeerOwnerRequest::Probe {
-            alias: alias.to_owned(),
-        };
-        probe_of(self.runtime.block_on(owner_call(&self.workspace, request)))
+    fn prove(&self, request: &ProofRequest) -> OwnerProof {
+        proof_of(
+            request,
+            self.runtime
+                .block_on(owner_call(&self.workspace, request_of(request))),
+        )
     }
 
-    fn remove_route(&self, peer: &str) {
-        let request = PeerOwnerRequest::RemoveRoute {
-            peer: peer.to_owned(),
+    fn end_proof(&self, tuple: &AuthorityTuple) {
+        let request = PeerOwnerRequest::EndProof {
+            tuple: tuple.clone(),
         };
         let _ = self.runtime.block_on(owner_call(&self.workspace, request));
+    }
+
+    fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff {
+        let request = PeerOwnerRequest::FinishProof {
+            tuple: tuple.clone(),
+        };
+        handed_off(
+            self.runtime.block_on(owner_call(&self.workspace, request)),
+            tuple,
+        )
+    }
+
+    fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
+        let request = PeerOwnerRequest::Ready {
+            tuple: tuple.clone(),
+        };
+        readiness_of(
+            self.runtime.block_on(owner_call(&self.workspace, request)),
+            tuple,
+        )
     }
 }
 
@@ -211,25 +331,39 @@ impl InProcessOwner {
 }
 
 impl OwnerPort for InProcessOwner {
-    fn stage_route(&self, alias: &str) -> OwnerStep {
-        let request = PeerOwnerRequest::StageRoute {
-            alias: alias.to_owned(),
-        };
-        step_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    fn preflight(&self) -> Result<(), String> {
+        // The daemon's own owner, in this process: always this build.
+        Ok(())
     }
 
-    fn probe(&self, alias: &str) -> OwnerProbe {
-        let request = PeerOwnerRequest::Probe {
-            alias: alias.to_owned(),
-        };
-        probe_of(Ok(self.runtime.block_on(self.owner.handle(request))))
+    fn prove(&self, request: &ProofRequest) -> OwnerProof {
+        proof_of(
+            request,
+            Ok(self
+                .runtime
+                .block_on(self.owner.handle(request_of(request)))),
+        )
     }
 
-    fn remove_route(&self, peer: &str) {
-        let request = PeerOwnerRequest::RemoveRoute {
-            peer: peer.to_owned(),
+    fn end_proof(&self, tuple: &AuthorityTuple) {
+        let request = PeerOwnerRequest::EndProof {
+            tuple: tuple.clone(),
         };
         let _ = self.runtime.block_on(self.owner.handle(request));
+    }
+
+    fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff {
+        let request = PeerOwnerRequest::FinishProof {
+            tuple: tuple.clone(),
+        };
+        handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
+    }
+
+    fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
+        let request = PeerOwnerRequest::Ready {
+            tuple: tuple.clone(),
+        };
+        readiness_of(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
     }
 }
 
@@ -240,6 +374,9 @@ pub struct PairHost {
     workspace: PathBuf,
     owner: Arc<dyn OwnerPort>,
     live: parking_lot::Mutex<Option<Session>>,
+    /// This host's own identity, once it has been read (an identity that does not
+    /// exist yet is never created by asking; see [`PairPort::principal`]).
+    principal: parking_lot::Mutex<Option<PeerId>>,
 }
 
 impl PairHost {
@@ -250,6 +387,7 @@ impl PairHost {
             workspace,
             owner,
             live: parking_lot::Mutex::new(None),
+            principal: parking_lot::Mutex::new(None),
         }
     }
 
@@ -338,7 +476,7 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
             if yes {
                 Command::Yes { decision }
             } else {
-                Command::No
+                Command::No { decision }
             },
         )
     }
@@ -357,6 +495,17 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
 
     fn clear_if_final(&self, generation: u64) -> bool {
         PairHost::clear_if_final(self, generation)
+    }
+
+    fn principal(&self) -> Option<PeerId> {
+        let mut known = self.principal.lock();
+        if known.is_none() {
+            *known = crate::infrastructure::paths::data_dir()
+                .ok()
+                .and_then(|dir| crate::adapters::rap::IdentityKeyStore::new(dir).load().ok())
+                .map(|signer| signer.identity().peer_id.clone());
+        }
+        known.clone()
     }
 }
 
@@ -393,7 +542,7 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
         self.host.command(if yes {
             Command::Yes { decision }
         } else {
-            Command::No
+            Command::No { decision }
         })
     }
 
@@ -414,5 +563,301 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
             }
         }
         Some(Some(view))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::services::pairing::Hex;
+
+    fn tuple(ceremony: [u8; 16], peer: &str, generation: u64, rev: &str) -> AuthorityTuple {
+        AuthorityTuple {
+            ceremony: Hex(ceremony),
+            generation,
+            alias: "agent-a".to_owned(),
+            peer: peer.to_owned(),
+            relay: "https://relay.example/".to_owned(),
+            route_rev: rev.to_owned(),
+        }
+    }
+
+    fn request() -> ProofRequest {
+        ProofRequest {
+            tuple: tuple([3; 16], "peer-a", 4, "rev-1"),
+        }
+    }
+
+    fn answer(ceremony: [u8; 16], peer: &str, generation: u64) -> PeerOwnerOutcome {
+        PeerOwnerOutcome::Proved {
+            tuple: Box::new(tuple(ceremony, peer, generation, "rev-1")),
+            relay: "https://relay.example/".to_owned(),
+            rtt_ms: 7,
+        }
+    }
+
+    /// R7a / W7, the real mixed-build direction: this build's pairing entries (issuer and
+    /// presenter) over the **real owner transport** (`IpcOwner`, the exact-version attach
+    /// handshake) against a real daemon socket whose agent is of another build, older or
+    /// newer, stop before any side effect: no link is minted, none is claimed, no pairing
+    /// state is written, and nothing is sent after the refusal. (The registrar here is
+    /// unreachable, so any attempt to mint or claim would end as something else.) The control
+    /// is the same entries with no agent running: not an incompatible owner, so they get past
+    /// the preflight.
+    #[test]
+    fn the_real_owner_transport_stops_both_entries_against_another_build_before_any_side_effect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use tokio::io::AsyncWriteExt as _;
+
+        use crate::adapters::daemon::protocol::{
+            ClientFrame, DaemonFrame, PROTOCOL_VERSION, read_frame, write_frame,
+        };
+        use crate::adapters::pair_session::{Session, SessionEnv};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = crate::adapters::rap::IdentityKeyStore::new(dir.path())
+            .load_or_generate()
+            .expect("identity");
+        let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+        let env = |owner: Arc<IpcOwner>| SessionEnv {
+            workspace: dir.path().to_path_buf(),
+            key: key(1),
+            rendezvous: Rendezvous::new("https://127.0.0.1:9", TlsScope::Normal, true)
+                .expect("origin"),
+            relay_url: "https://relay.example/".to_owned(),
+            owner,
+        };
+        let link = PairLink {
+            origin: "https://127.0.0.1:9".to_owned(),
+            issuer: crate::adapters::pair_client::public_key(&key(2)),
+            ceremony: Hex([1; 16]),
+            secret: Hex([2; 32]),
+        };
+        let incompatible = |ending: &PairEnding, daemon: u32| {
+            matches!(ending, PairEnding::OwnerIncompatible { detail }
+            if detail.contains(&format!(
+                "daemon speaks v{daemon}, client speaks v{PROTOCOL_VERSION}"
+            )))
+        };
+        let ended = |session: &Session| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let crate::domain::models::PairStage::Ended(ending) = session.view().stage {
+                    return ending;
+                }
+                assert!(Instant::now() < deadline, "the session never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        for daemon_version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let socket = dir.path().join(format!("agent-v{daemon_version}.sock"));
+            let _guard = runtime.enter();
+            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+            let attaches = Arc::new(AtomicUsize::new(0));
+            let followed_up = Arc::new(AtomicUsize::new(0));
+            let (seen, after) = (Arc::clone(&attaches), Arc::clone(&followed_up));
+            runtime.spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (seen, after) = (Arc::clone(&seen), Arc::clone(&after));
+                    tokio::spawn(async move {
+                        write_frame(
+                            &mut stream,
+                            &DaemonFrame::AttachChallenge { nonce: vec![7; 32] },
+                        )
+                        .await
+                        .expect("challenge");
+                        if let Ok(Some(ClientFrame::Attach { .. })) =
+                            read_frame::<_, ClientFrame>(&mut stream).await
+                        {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // The exact bytes an agent of another build writes to a client that
+                        // declared this build's version.
+                        let body = format!(
+                            r#"{{"error":{{"versionMismatch":{{"daemon":{daemon_version},"client":{PROTOCOL_VERSION}}}}}}}"#
+                        );
+                        stream
+                            .write_all(&(body.len() as u32).to_be_bytes())
+                            .await
+                            .expect("length");
+                        stream.write_all(body.as_bytes()).await.expect("body");
+                        stream.flush().await.expect("flush");
+                        if matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(300),
+                                read_frame::<_, ClientFrame>(&mut stream)
+                            )
+                            .await,
+                            Ok(Ok(Some(_)))
+                        ) {
+                            after.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            let owner = Arc::new(IpcOwner::over_socket(
+                dir.path().to_path_buf(),
+                runtime.handle().clone(),
+                socket,
+                signer.clone(),
+            ));
+            // The issuer mints no link.
+            let issued = match Session::issue(env(Arc::clone(&owner))) {
+                Err(ending) => ending,
+                Ok(_) => panic!("a link was minted for an agent of another build"),
+            };
+            assert!(incompatible(&issued, daemon_version), "{issued:?}");
+            // The presenter claims none and votes for nothing.
+            let presented = Session::present(env(Arc::clone(&owner)), link.clone());
+            let presented = ended(&presented);
+            assert!(incompatible(&presented, daemon_version), "{presented:?}");
+            assert!(
+                !crate::adapters::peer_authority::Pairings::for_workspace(dir.path()).exists(),
+                "v{daemon_version}: an incompatible owner left pairing state"
+            );
+            assert_eq!(
+                attaches.load(Ordering::SeqCst),
+                2,
+                "v{daemon_version}: each entry made its one real handshake"
+            );
+            assert_eq!(
+                followed_up.load(Ordering::SeqCst),
+                0,
+                "v{daemon_version}: a request followed the refusal"
+            );
+        }
+
+        // Control: no agent at all is not an incompatible one.
+        let none = Arc::new(IpcOwner::over_socket(
+            dir.path().to_path_buf(),
+            runtime.handle().clone(),
+            dir.path().join("nobody.sock"),
+            signer,
+        ));
+        let ending = match Session::issue(env(none)) {
+            Err(ending) => ending,
+            Ok(_) => panic!("an unreachable registrar minted a link"),
+        };
+        assert!(
+            !matches!(ending, PairEnding::OwnerIncompatible { .. }),
+            "{ending:?}"
+        );
+    }
+
+    /// U262-07: only a confirmed absence is "no daemon". A socket that exists and cannot be
+    /// connected to (here: no permission) says nothing about whether an agent of another
+    /// build runs there, so the preflight refuses; no socket at all, or one nothing listens
+    /// on, is the absence it always was.
+    #[test]
+    fn only_a_confirmed_absence_of_the_agent_passes_the_preflight() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = crate::adapters::rap::IdentityKeyStore::new(dir.path())
+            .load_or_generate()
+            .expect("identity");
+        let owner = |socket: std::path::PathBuf| {
+            IpcOwner::over_socket(
+                dir.path().to_path_buf(),
+                runtime.handle().clone(),
+                socket,
+                signer.clone(),
+            )
+        };
+        // No socket: absent.
+        assert_eq!(owner(dir.path().join("nobody.sock")).preflight(), Ok(()));
+        // A socket nothing listens on any more: absent.
+        let stale = dir.path().join("stale.sock");
+        {
+            let _guard = runtime.enter();
+            drop(tokio::net::UnixListener::bind(&stale).expect("bind"));
+        }
+        assert_eq!(owner(stale).preflight(), Ok(()));
+        // A socket that exists and refuses this user: not a confirmed absence.
+        let locked = dir.path().join("locked.sock");
+        let _listener = {
+            let _guard = runtime.enter();
+            tokio::net::UnixListener::bind(&locked).expect("bind")
+        };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let refused = owner(locked).preflight();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("connecting to the daemon socket")),
+            "{refused:?}"
+        );
+    }
+
+    /// RR-262-34: a proof is the owner's answer **for the grant that was asked about**;
+    /// an answer naming another ceremony, peer or generation is not evidence.
+    #[test]
+    fn an_owner_answer_for_another_grant_is_not_evidence() {
+        match proof_of(&request(), Ok(answer([3; 16], "peer-a", 4))) {
+            OwnerProof::Proved {
+                tuple: proof,
+                relay,
+                rtt_ms,
+            } => {
+                assert_eq!(
+                    (
+                        proof.peer.as_str(),
+                        proof.generation,
+                        relay.as_str(),
+                        rtt_ms
+                    ),
+                    ("peer-a", 4, "https://relay.example/", 7),
+                    "control: the answer for the asked grant is carried as evidence"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        for wrong in [
+            answer([9; 16], "peer-a", 4),
+            answer([3; 16], "peer-b", 4),
+            answer([3; 16], "peer-a", 5),
+            PeerOwnerOutcome::Proved {
+                tuple: Box::new(tuple([3; 16], "peer-a", 4, "rev-2")),
+                relay: "https://relay.example/".to_owned(),
+                rtt_ms: 7,
+            },
+        ] {
+            assert!(
+                matches!(
+                    proof_of(&request(), Ok(wrong.clone())),
+                    OwnerProof::NotYet(_)
+                ),
+                "{wrong:?}"
+            );
+        }
+        assert!(
+            matches!(
+                proof_of(
+                    &request(),
+                    Ok(PeerOwnerOutcome::Rendered {
+                        text: "x is reachable: it answered a probe in 5 ms.".to_owned(),
+                        failed: false,
+                    })
+                ),
+                OwnerProof::NotYet(_)
+            ),
+            "a rendered line is words, never evidence"
+        );
     }
 }

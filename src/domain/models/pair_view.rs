@@ -60,6 +60,13 @@ pub struct PairReceipt {
     pub rtt_ms: u64,
     /// The words both sides confirmed.
     pub words: PairWords,
+    /// The peer identity whose signed probe answer was verified (the key that was
+    /// proved, not the one the registrar presented).
+    pub peer_key: String,
+    /// The canonical relay URL the proving answer travelled over.
+    pub proved_relay: String,
+    /// The grant generation the proof was made and promoted under.
+    pub generation: u64,
 }
 
 /// How a pairing ended without completing, or completed without reach.
@@ -70,6 +77,10 @@ pub enum PairEnding {
     Expired,
     /// The link was already used.
     AlreadyUsed,
+    /// The running agent cannot take part in a pairing of this build (another protocol
+    /// version, or no answer): refused before any link was minted, any pairing state was
+    /// written or any vote was sent.
+    OwnerIncompatible { detail: String },
     /// Not a link this build can use (damaged, or the registrar does not know it).
     Invalid,
     /// A link of another protocol version.
@@ -94,9 +105,35 @@ pub enum PairEnding {
     /// The cancel got no answer (or the relay no longer knows the ceremony): the
     /// pairing may still be live or decided.
     Unknown,
-    /// Both confirmed, but this machine could not show the peer admitted through
-    /// the relay, so it kept nothing: the grant was provisional and was withdrawn.
-    NotReached { detail: String },
+    /// Both confirmed, but this machine could not show the peer answer through the
+    /// relay, so the peer was never trusted: the grant was probe-only and ended.
+    /// `unresolved`: this machine could not record that it ended (the detail says
+    /// what to check).
+    NotReached {
+        detail: String,
+        #[serde(default)]
+        unresolved: bool,
+    },
+    /// The peer answered the probe, but this pairing was not promoted (revoked, a
+    /// roster conflict, a route another writer changed): it granted nothing of its
+    /// own. `detail` says what is on this machine now, read from the files.
+    NotPromoted {
+        detail: String,
+        #[serde(default)]
+        unresolved: bool,
+    },
+    /// The peer answered, but what was durably saved is partial or cannot be read
+    /// back. This machine may trust the peer; `detail` says which part exists.
+    Uncertain { detail: String },
+    /// Promoted and saved (confirmed from the files), so the peer is trusted, but the
+    /// running daemon confirmed it does not hold the route: the pairing is not ready.
+    SavedNotLive { detail: String },
+    /// Promoted and saved (confirmed from the files), but whether the running daemon
+    /// holds the route could not be established: readiness is **unknown**.
+    ReadinessUnknown { detail: String },
+    /// The pairing was saved or acknowledged and then replaced or revoked: `detail` says
+    /// what this machine holds now. The old pairing is not trusted.
+    Ended { detail: String },
     /// A failure with its own sentence (a write that was refused, no entropy).
     Failed { detail: String },
 }
@@ -253,15 +290,58 @@ impl PairEnding {
                  the relay admits it, is not verified. If {peer} lists this machine, revoke it \
                  there (`rustain peer revoke`)."
             ),
+            Self::OwnerIncompatible { detail } => format!(
+                "Pairing did not start: this agent's own transport could not be used ({detail}). \
+                 Nothing was made, saved or sent. Restart the agent with this build, then try \
+                 again."
+            ),
             Self::Unknown => format!(
                 "Unknown: the relay did not confirm the cancel, so this pairing may still be \
                  live or already decided. This machine pinned nothing. Check `rustain peer \
                  list` on {peer} and revoke this machine there if it is listed."
             ),
-            Self::NotReached { detail } => format!(
-                "Pairing did not finish: both of you confirmed, but this machine could not show \
-                 {peer} admitted through the relay, so it kept nothing. {detail} If {peer} lists \
-                 this machine, revoke it there (`rustain peer revoke`), or ask for a new link."
+            Self::NotReached { detail, unresolved } => format!(
+                "Pairing did not finish: both of you confirmed, but {peer} did not answer a \
+                 probe through the relay, so this pairing granted it nothing. {detail} {} If \
+                 {peer} lists this machine, revoke it there (`rustain peer revoke`), or ask for \
+                 a new link.",
+                if *unresolved {
+                    "Cleanup is unresolved on this machine."
+                } else {
+                    "Cleanup is complete."
+                }
+            ),
+            Self::NotPromoted { detail, unresolved } => format!(
+                "Pairing did not finish: both of you confirmed and {peer} answered a probe \
+                 through the relay, but this pairing was not saved, so it granted nothing of its \
+                 own. {detail} {} If {peer} lists this machine, revoke it there (`rustain peer \
+                 revoke`), or ask for a new link.",
+                if *unresolved {
+                    "Cleanup is unresolved on this machine."
+                } else {
+                    "Cleanup is complete."
+                }
+            ),
+            Self::Uncertain { detail } => format!(
+                "Pairing is not settled: both of you confirmed and {peer} answered a probe \
+                 through the relay, but this machine could not finish saving the pairing. {detail} \
+                 If {peer} lists this machine, revoke it there (`rustain peer revoke`)."
+            ),
+            Self::ReadinessUnknown { detail } => format!(
+                "Pairing saved, readiness unknown: {peer} is trusted on this machine and the \
+                 pairing is on file. {detail} Run `rustain peer probe {peer}` to find out, or \
+                 `rustain daemon start` (or restart it) first. Revoke any time with `rustain peer \
+                 revoke {peer}`."
+            ),
+            Self::Ended { detail } => format!(
+                "Pairing ended: both of you confirmed and {peer} answered a probe through the \
+                 relay, but the pairing no longer stands. {detail} If {peer} lists this machine, \
+                 revoke it there (`rustain peer revoke`), or ask for a new link."
+            ),
+            Self::SavedNotLive { detail } => format!(
+                "Pairing saved but not ready: {peer} is trusted on this machine and the pairing \
+                 is on file. {detail} Run `rustain daemon start` (or restart it), then `rustain \
+                 peer probe {peer}`. Revoke any time with `rustain peer revoke {peer}`."
             ),
             Self::Failed { detail } => {
                 format!("Pairing did not complete: {detail} Nothing was trusted.")
@@ -318,6 +398,28 @@ mod tests {
         assert_eq!(
             PairEnding::PeerDeclined.statement("srv"),
             "srv did not confirm. Nothing was trusted."
+        );
+    }
+
+    /// RR-262-33: a cleanup that could not be recorded is never reported as "it kept
+    /// nothing"; one that was recorded says so.
+    #[test]
+    fn an_unresolved_cleanup_is_never_reported_as_complete() {
+        let done = PairEnding::NotReached {
+            detail: "No answer.".into(),
+            unresolved: false,
+        }
+        .statement("srv");
+        let open = PairEnding::NotReached {
+            detail: "No answer. Check `rustain peer list`.".into(),
+            unresolved: true,
+        }
+        .statement("srv");
+        assert!(done.contains("Cleanup is complete."), "{done}");
+        assert!(open.contains("Cleanup is unresolved"), "{open}");
+        assert!(
+            !open.contains("complete") && !open.contains("kept nothing"),
+            "{open}"
         );
     }
 

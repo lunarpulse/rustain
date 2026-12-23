@@ -33,12 +33,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::p2p_config::{
+use crate::adapters::peer_authority::p2p_config::{
     P2pConfigWriteLock, load_workspace_p2p_config, write_config_atomically,
 };
 use crate::domain::models::{
-    P2pConfigState, PEER_REACH_SCHEMA_VERSION, PeerId, PeerReach, PeerReachState, PeerReachStore,
-    RelaySet,
+    P2pConfigState, P2pPeerSpec, PEER_REACH_SCHEMA_VERSION, PeerId, PeerReach, PeerReachState,
+    PeerReachStore, RelaySet,
 };
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::peer_reach_filter::{DialableReach, dialable_reach};
@@ -55,6 +55,9 @@ struct ReachDocument {
     own: Option<ReachEntry>,
     #[serde(default)]
     peers: BTreeMap<String, ReachEntry>,
+    /// The identity of the clear that removed each alias's entry (R1).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tombstones: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +71,9 @@ struct ReachEntry {
     /// Set only by a confirmed pairing; absent for every ticket import.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     paired: bool,
+    /// The identity of this write (R1); absent only in an earlier build's entry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    rev: String,
 }
 
 impl ReachEntry {
@@ -76,6 +82,7 @@ impl ReachEntry {
             address: URL_SAFE_NO_PAD.encode(reach.address.as_bytes()),
             captured_at: reach.captured_at,
             paired: reach.paired,
+            rev: reach.rev.clone(),
         }
     }
 
@@ -87,6 +94,7 @@ impl ReachEntry {
             address: PeerAddress::from_bytes(bytes).map_err(|error| error.to_string())?,
             captured_at: self.captured_at,
             paired: self.paired,
+            rev: self.rev,
         })
     }
 }
@@ -101,6 +109,7 @@ impl ReachDocument {
                 .iter()
                 .map(|(alias, reach)| (alias.clone(), ReachEntry::from_reach(reach)))
                 .collect(),
+            tombstones: store.tombstones.clone(),
         }
     }
 
@@ -122,7 +131,11 @@ impl ReachDocument {
             }
             peers.insert(alias, entry.into_reach()?);
         }
-        Ok(PeerReachStore { own, peers })
+        Ok(PeerReachStore {
+            own,
+            peers,
+            tombstones: self.tombstones,
+        })
     }
 }
 
@@ -152,6 +165,118 @@ pub fn load_workspace_p2p_reach(path: &Path) -> PeerReachState {
             reason: format!("invalid JSON in {}: {reason}", path.display()),
         },
     }
+}
+
+/// An entry the way a build before route revisions wrote it: marked paired, with no
+/// identity of its write (test builds).
+#[cfg(test)]
+pub(crate) fn legacy_paired_entry(path: &Path, alias: &str, address: &PeerAddress, stamp: i64) {
+    rewrite_reach(path, |store| {
+        put_entry(
+            store,
+            alias,
+            PeerReach {
+                address: address.clone(),
+                captured_at: stamp,
+                paired: true,
+                rev: String::new(),
+            },
+        );
+        Ok(true)
+    })
+    .expect("a legacy entry");
+}
+
+/// Change what an entry holds **without** changing its revision (test builds): the way a
+/// test makes an authorized route carry something its write did not, which a real writer
+/// never can (every real mutation takes a fresh revision).
+#[cfg(test)]
+pub(crate) fn edit_entry_keeping_revision(
+    path: &Path,
+    alias: &str,
+    edit: impl FnOnce(&mut PeerReach),
+) {
+    rewrite_reach(path, |store| {
+        let entry = store.peers.get_mut(alias).expect("an entry to edit");
+        edit(entry);
+        Ok(true)
+    })
+    .expect("the edit");
+}
+
+/// A fresh, never-reused route revision (R1): 128 random bits from the operating
+/// system, opaque, derived from nothing a writer, a peer or a ceremony chooses.
+pub(crate) fn fresh_revision() -> String {
+    let mut bytes = [0_u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+    hex::encode(bytes)
+}
+
+/// The legacy digest of one entry: what builds before route revisions identified it by
+/// (address, whole-second stamp, paired bit). Used only to recognize a predecessor's
+/// recorded intent when it is migrated; never as an identity of a write.
+pub(crate) fn legacy_entry_digest(reach: &PeerReach) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(reach.address.as_bytes());
+    hash.update(reach.captured_at.to_le_bytes());
+    hash.update([u8::from(reach.paired)]);
+    hex::encode(hash.finalize())
+}
+
+/// The revision a reader may compare for one entry. A modern entry carries the write it
+/// was made by. An entry an earlier build wrote carries none: it is identified by the
+/// digest of what it holds (address, stamp, paired bit), never by the empty revision, so
+/// two different legacy addresses can never share a live identity and a live route staged
+/// from one is never reused for the other.
+pub(crate) fn route_revision(reach: &PeerReach) -> String {
+    if reach.rev.is_empty() {
+        format!("legacy:{}", legacy_entry_digest(reach))
+    } else {
+        reach.rev.clone()
+    }
+}
+
+/// What a route's identity reads for `alias` in a store: **never** its content.
+///
+/// * `none`: nothing was ever recorded, or nothing is left of a cleared file;
+/// * `rev:<R>`: the entry written as `R`;
+/// * `tomb:<R>`: the entry was cleared, and the clear was write `R`;
+/// * `legacy:<digest>`: an entry an earlier build wrote (identity unknown).
+pub(crate) fn route_base_in(store: &PeerReachStore, alias: &str) -> String {
+    match store.peer(alias) {
+        Some(reach) if !reach.rev.is_empty() => format!("rev:{}", reach.rev),
+        Some(reach) => format!("legacy:{}", legacy_entry_digest(reach)),
+        None => store
+            .tombstones
+            .get(alias)
+            .map_or_else(|| "none".to_owned(), |rev| format!("tomb:{rev}")),
+    }
+}
+
+/// [`route_base_in`] for a state that was read: an unreadable store has no base.
+pub(crate) fn route_base_of(state: &PeerReachState, alias: &str) -> Result<String, String> {
+    match state {
+        PeerReachState::Absent => Ok("none".to_owned()),
+        PeerReachState::Present(store) => Ok(route_base_in(store, alias)),
+        PeerReachState::Malformed { reason } => Err(reason.clone()),
+    }
+}
+
+/// Write `alias`'s entry as the write `rev`: any tombstone is replaced by it.
+fn put_entry(store: &mut PeerReachStore, alias: &str, reach: PeerReach) {
+    store.tombstones.remove(alias);
+    store.peers.insert(alias.to_owned(), reach);
+}
+
+/// Clear `alias`'s entry. The clear is a write: it leaves a tombstone carrying a
+/// fresh revision, so the absence it makes is not the absence of a file never written.
+fn clear_entry(store: &mut PeerReachStore, alias: &str) -> bool {
+    if store.peers.remove(alias).is_none() {
+        return false;
+    }
+    store.tombstones.insert(alias.to_owned(), fresh_revision());
+    true
 }
 
 /// One read-modify-write transaction over the reach store.
@@ -198,6 +323,7 @@ pub fn publish_self_reach(
             address: address.clone(),
             captured_at,
             paired: false,
+            rev: String::new(),
         });
         Ok(true)
     })
@@ -251,6 +377,7 @@ pub fn publish_self_reach_on_change(
             address: address.clone(),
             captured_at,
             paired: false,
+            rev: String::new(),
         });
         wrote = true;
         Ok(true)
@@ -293,6 +420,45 @@ pub fn record_peer_reach(
     )
 }
 
+/// Whether a promoted pairing stands behind `alias`'s saved route.
+enum PairingStanding {
+    /// A promoted pairing, joined now to its pin and to this very entry.
+    Stands,
+    /// Established: none does.
+    NotPaired,
+    /// It cannot be established (the ledger, the roster or the routes are unreadable, or a
+    /// barrier fails): the caller refuses, it never guesses either way.
+    Unknown(String),
+}
+
+/// Whether a promoted pairing, joined **now** to its pin and to this very entry, stands
+/// behind `alias`'s saved route. Asked under the roster lock the caller holds. An
+/// answer that cannot be established is [`PairingStanding::Unknown`], and the refresh is
+/// refused: a route that might be a pairing's is never overwritten on a guess, whether
+/// the barrier failed or the snapshot itself carries an unreadable file.
+fn pairing_route_stands(
+    reach_path: &Path,
+    config_path: &Path,
+    alias: &str,
+    lock: &P2pConfigWriteLock,
+) -> PairingStanding {
+    let journal = crate::adapters::peer_authority::pair_journal::PairJournal::for_paths(
+        config_path,
+        reach_path,
+    );
+    if !journal.exists() {
+        return PairingStanding::NotPaired;
+    }
+    match journal.snapshot_locked(lock) {
+        Err(error) => PairingStanding::Unknown(error.to_string()),
+        Ok(snapshot) => match snapshot.unreadable() {
+            Some(reason) => PairingStanding::Unknown(reason),
+            None if snapshot.alias_is_paired(alias) => PairingStanding::Stands,
+            None => PairingStanding::NotPaired,
+        },
+    }
+}
+
 /// [`record_peer_reach`] for a caller that **already holds** the config lock.
 pub(crate) fn record_peer_reach_locked(
     reach_path: &Path,
@@ -301,7 +467,7 @@ pub(crate) fn record_peer_reach_locked(
     expected: &PeerId,
     address: &PeerAddress,
     captured_at: i64,
-    _config_lock: &P2pConfigWriteLock,
+    config_lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
     if alias.trim().is_empty() {
         return Err("a reach alias must not be empty or whitespace".to_owned());
@@ -319,15 +485,26 @@ pub(crate) fn record_peer_reach_locked(
                 ));
             }
         };
-        // A route a pairing agreed is the pairing's: a ticket's address for the same key
-        // does not replace it (that would hand a ticket's relay the pairing's relay
-        // exception) and does not turn it into an ordinary route either.
+        // A route a **current** pairing agreed is the pairing's: a ticket's address for
+        // the same key does not replace it (that would hand a ticket's relay the
+        // pairing's relay exception) and does not turn it into an ordinary route
+        // either. The raw `paired` bit is not that authority: a route an earlier build
+        // left with no joined pairing behind it is refreshed like any ordinary one.
         if store
             .peers
             .get(alias)
             .is_some_and(|existing| existing.paired)
         {
-            return Ok(false);
+            match pairing_route_stands(reach_path, config_path, alias, config_lock) {
+                PairingStanding::Stands => return Ok(false),
+                PairingStanding::NotPaired => {}
+                PairingStanding::Unknown(why) => {
+                    return Err(format!(
+                        "refusing to refresh a saved pairing route whose pairing cannot be \
+                         established ({why})"
+                    ));
+                }
+            }
         }
         match pinned {
             Some(on_file) if &on_file == expected => {}
@@ -342,12 +519,14 @@ pub(crate) fn record_peer_reach_locked(
                 ));
             }
         }
-        store.peers.insert(
-            alias.to_owned(),
+        put_entry(
+            store,
+            alias,
             PeerReach {
                 address: address.clone(),
                 captured_at,
                 paired: false,
+                rev: fresh_revision(),
             },
         );
         Ok(true)
@@ -355,26 +534,39 @@ pub(crate) fn record_peer_reach_locked(
 }
 
 /// Stage the route a confirmed pairing agreed, **before** its pin becomes
-/// visible. It needs no pin to exist and is inert without one: the dial map joins
-/// reach to the roster, and only to a pin on the very endpoint the route names. The
-/// caller holds the roster lock (config → reach, as everywhere).
+/// visible, as the write `rev` the pairing recorded for it (R1). It needs no pin to
+/// exist and is inert without one: the dial map joins reach to the roster, and only
+/// to a pin on the very endpoint the route names. The caller holds the roster lock
+/// (config → reach, as everywhere). Writing the same `rev` again changes nothing.
 pub(crate) fn stage_paired_reach_locked(
     reach_path: &Path,
     alias: &str,
     address: &PeerAddress,
     captured_at: i64,
+    rev: &str,
     _config_lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
     if alias.trim().is_empty() {
         return Err("a reach alias must not be empty or whitespace".to_owned());
     }
+    if rev.is_empty() {
+        return Err("a paired route is written under a recorded revision".to_owned());
+    }
     rewrite_reach(reach_path, |store| {
-        store.peers.insert(
-            alias.to_owned(),
+        if store
+            .peer(alias)
+            .is_some_and(|existing| existing.rev == rev)
+        {
+            return Ok(false);
+        }
+        put_entry(
+            store,
+            alias,
             PeerReach {
                 address: address.clone(),
                 captured_at,
                 paired: true,
+                rev: rev.to_owned(),
             },
         );
         Ok(true)
@@ -410,7 +602,7 @@ pub(crate) fn clear_paired_reach_locked(
             .map(|(alias, _)| alias.clone())
             .collect();
         for alias in &doomed {
-            store.peers.remove(alias);
+            clear_entry(store, alias);
         }
         Ok(!doomed.is_empty())
     })
@@ -432,7 +624,8 @@ pub fn clear_paired_reach(
 }
 
 /// How `peer ping` must route for `alias`, from the durable **current** route
-/// authority (the persisted paired route), never from prunable history.
+/// authority (a persisted paired route that a promoted pairing stands behind), never
+/// from prunable history and never from the saved flag alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerRouting {
     /// No pairing route is recorded for this alias: the ordinary path.
@@ -444,22 +637,43 @@ pub enum OwnerRouting {
     Unreadable(String),
 }
 
-/// Decide the routing for `alias`. `ever_paired` is whether this workspace has any
-/// pairing state: an unreadable reach store in such a workspace must never fall
-/// back to binding a fresh endpoint of this process for a peer that may be paired.
+/// Decide the routing for `alias` in `workspace`. A saved paired route is the owner's
+/// only while a **promoted** pairing for that alias is joined to it: a route a build
+/// without proof left behind keeps its pin (the roster's) but not the pairing's relay
+/// exception, so it routes as any ordinary entry. A workspace with any pairing state
+/// whose reach store cannot be read must never fall back to binding a fresh endpoint
+/// of this process for a peer that may be paired.
 #[must_use]
-pub fn owner_routing(reach_path: &Path, alias: &str, ever_paired: bool) -> OwnerRouting {
-    match load_workspace_p2p_reach(reach_path) {
+pub fn owner_routing(workspace: &Path, alias: &str) -> OwnerRouting {
+    // One lock-held, barrier-confirmed snapshot of the ledger, the pin and the route:
+    // the decision is made on what was read together, never on two reads, and the
+    // ledger's absence is what that same read found (R8a).
+    let confirmed = match crate::adapters::peer_authority::gather(workspace) {
+        crate::adapters::peer_authority::Gathered::Confirmed(confirmed) => confirmed,
+        crate::adapters::peer_authority::Gathered::Unconfirmed { why, .. } => {
+            return OwnerRouting::Unreadable(why.to_string());
+        }
+    };
+    let snapshot = &confirmed.snapshot;
+    if matches!(
+        snapshot.ledger,
+        crate::adapters::peer_authority::pair_journal::LedgerState::Absent
+    ) {
+        return OwnerRouting::Ordinary;
+    }
+    match &snapshot.reach {
         PeerReachState::Present(store) => {
-            if store.peer(alias).is_some_and(|reach| reach.paired) {
+            // A tombstone (or any non-paired entry) is no saved pairing route.
+            if store.peer(alias).is_some_and(|reach| reach.paired)
+                && snapshot.alias_is_paired(alias)
+            {
                 OwnerRouting::Owner
             } else {
                 OwnerRouting::Ordinary
             }
         }
         PeerReachState::Absent => OwnerRouting::Ordinary,
-        PeerReachState::Malformed { reason } if ever_paired => OwnerRouting::Unreadable(reason),
-        PeerReachState::Malformed { .. } => OwnerRouting::Ordinary,
+        PeerReachState::Malformed { reason } => OwnerRouting::Unreadable(reason.clone()),
     }
 }
 
@@ -471,14 +685,112 @@ pub fn owner_routing(reach_path: &Path, alias: &str, ever_paired: bool) -> Owner
 /// ticket, so keeping it would let a stale address outlive the trust decision
 /// that justified it. Absent entry is not an error.
 ///
+/// Under the roster lock, like every other writer of a peer's entry (config → reach):
+/// a pairing's route fence compares the entry under that same lock, so a clear cannot
+/// land between the fence and the write it protects.
+///
 /// # Errors
 ///
 /// Returns the reason. Every error means nothing was written.
-pub fn clear_peer_reach(reach_path: &Path, alias: &str) -> Result<(), String> {
+pub fn clear_peer_reach(reach_path: &Path, config_path: &Path, alias: &str) -> Result<(), String> {
     if alias.trim().is_empty() {
         return Err("a reach alias must not be empty or whitespace".to_owned());
     }
-    rewrite_reach(reach_path, |store| Ok(store.peers.remove(alias).is_some()))
+    let _config_lock = P2pConfigWriteLock::acquire(config_path)?;
+    rewrite_reach(reach_path, |store| Ok(clear_entry(store, alias)))
+}
+
+/// The identity of `alias`'s route as it is now (see [`route_base_in`]): what a caller
+/// that means to clear a *stale* entry later takes before it decides anything, so the
+/// clear can tell the entry it judged from a successor's write.
+///
+/// # Errors
+///
+/// The reason the store cannot be read.
+pub fn route_identity(reach_path: &Path, alias: &str) -> Result<String, String> {
+    route_base_of(&load_workspace_p2p_reach(reach_path), alias)
+}
+
+/// What one conditional clear of a stale route found and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteClear {
+    /// The entry was the one judged, under the key judged, and is gone.
+    Cleared,
+    /// Under the key judged, the route is still what was judged, and that was no entry.
+    NothingFiled,
+    /// The route under the alias is no longer the write that was judged (a pairing's, a
+    /// refresh, anyone's): it is somebody's newer decision and was left alone.
+    RouteChanged,
+    /// The alias no longer pins the key the import confirmed (a revoke, a re-pin): the
+    /// judgement no longer belongs to this alias and nothing was cleared.
+    KeyChanged,
+    /// The route under the alias is a pairing's and names exactly the key the import
+    /// confirmed: it is that peer's live route, not a stale one, and was left alone.
+    PairingRoute,
+}
+
+/// Clear `alias`'s entry **only if** the alias still pins `expected_key` **and** its
+/// route is still the write `identity` names (as [`route_identity`] read it). The key
+/// check, the route check and the clear are one roster-locked transaction, so an empty
+/// import that decided against an old entry cannot remove a replacement written since
+/// (a pairing's, a refresh, anyone's), nor clear for an alias that now names another key.
+///
+/// # Errors
+///
+/// The reason (the roster or the routes cannot be read); nothing was written.
+pub fn clear_peer_reach_if(
+    reach_path: &Path,
+    config_path: &Path,
+    alias: &str,
+    expected_key: &PeerId,
+    identity: &str,
+) -> Result<RouteClear, String> {
+    if alias.trim().is_empty() {
+        return Err("a reach alias must not be empty or whitespace".to_owned());
+    }
+    let _config_lock = P2pConfigWriteLock::acquire(config_path)?;
+    match load_workspace_p2p_config(config_path) {
+        P2pConfigState::Present(peers) => {
+            let pinned = peers
+                .iter()
+                .find(|peer| peer.id == alias)
+                .and_then(|peer| peer.pinned_identity());
+            if pinned.as_ref() != Some(expected_key) {
+                return Ok(RouteClear::KeyChanged);
+            }
+        }
+        P2pConfigState::Absent => return Ok(RouteClear::KeyChanged),
+        P2pConfigState::Malformed { reason } => {
+            return Err(format!(
+                "refusing to clear reach: the allowlist did not parse ({reason})"
+            ));
+        }
+    }
+    let mut outcome = RouteClear::RouteChanged;
+    rewrite_reach(reach_path, |store| {
+        if route_base_in(store, alias) != identity {
+            return Ok(false);
+        }
+        // A pairing's route for exactly this key is the peer's live route (an import that
+        // carries no address says nothing about it), not an address of a previous key.
+        if store.peer(alias).is_some_and(|reach| {
+            reach.paired
+                && crate::domain::services::peer_reach_filter::names_peer(
+                    &reach.address,
+                    expected_key,
+                )
+        }) {
+            outcome = RouteClear::PairingRoute;
+            return Ok(false);
+        }
+        outcome = if clear_entry(store, alias) {
+            RouteClear::Cleared
+        } else {
+            RouteClear::NothingFiled
+        };
+        Ok(outcome == RouteClear::Cleared)
+    })?;
+    Ok(outcome)
 }
 
 /// What the dial map builder produced.
@@ -493,9 +805,32 @@ pub struct PeerDialMap {
     /// Dialable peers whose route a confirmed pairing agreed, from the same read of
     /// the reach store as `dialable`: routing mode and target cannot disagree.
     paired: BTreeSet<PeerId>,
+    /// The identity (write revision) of the saved route each dialable peer's address
+    /// came from: what a live route is compared with to know it is still current.
+    revisions: HashMap<PeerId, String>,
+    /// Why nothing could be built: the join of the pairing state could not be confirmed.
+    /// Nothing is dialable then, and that is unknown, not "no reach on file".
+    unconfirmed: Option<String>,
 }
 
 impl PeerDialMap {
+    /// The revision of the saved route `peer`'s address came from.
+    #[must_use]
+    pub fn revision(&self, peer: &PeerId) -> Option<&str> {
+        self.revisions.get(peer).map(String::as_str)
+    }
+
+    /// The route revisions of every dialable peer.
+    #[must_use]
+    pub fn revisions(&self) -> HashMap<PeerId, String> {
+        self.revisions.clone()
+    }
+
+    /// Why the map could not be built, when the pairing state was not confirmed.
+    #[must_use]
+    pub fn unconfirmed(&self) -> Option<&str> {
+        self.unconfirmed.as_deref()
+    }
     /// The addresses the transport binds with.
     #[must_use]
     pub fn addresses(&self) -> HashMap<PeerId, PeerAddress> {
@@ -504,7 +839,7 @@ impl PeerDialMap {
 
     /// Whether this peer's dialable route is a pairing's (owner-only) route.
     #[must_use]
-    pub fn is_paired(&self, peer: &PeerId) -> bool {
+    pub fn is_pairing_route(&self, peer: &PeerId) -> bool {
         self.paired.contains(peer)
     }
 
@@ -586,20 +921,57 @@ fn relays_with(relays: &RelaySet, address: &PeerAddress) -> RelaySet {
 #[must_use]
 pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> PeerDialMap {
     let mut map = PeerDialMap::default();
-    let reach = load_workspace_p2p_reach(&workspace_p2p_reach_path(workspace));
-    let Some(store) = reach.store() else {
+    // The pairing's relay exception belongs to a promoted pairing only, and a promoted
+    // pairing is one whose grant, pin and **this very route entry** join in one
+    // lock-held, barrier-confirmed snapshot: the map is built from that snapshot, so
+    // the exception and the entry it is granted to cannot come from two reads. A paired
+    // route with no promoted grant joined to it (an earlier build's, which pinned and
+    // routed without proof) is judged as an ordinary entry: the pin it sits beside is
+    // the roster's and stays, the extra relay is not. A pin a ceremony wrote and has not
+    // durably committed is **not dialable**, and a pairing state that cannot be confirmed
+    // yields no map at all (and says why): neither is turned into "reach on file".
+    let gathered = crate::adapters::peer_authority::gather(workspace);
+    // A join that could not be confirmed still speaks for the operator's own pins (nobody's
+    // ceremony claims them); it never speaks for a claimed one.
+    let view = match gathered.view() {
+        Ok(view) => view,
+        Err(why) => {
+            map.unconfirmed = Some(why.to_string());
+            return map;
+        }
+    };
+    if let crate::adapters::peer_authority::View::Unconfirmed { why, .. } = &view {
+        map.unconfirmed = Some(why.to_string());
+    }
+    let snapshot = view.snapshot();
+    let promoted = snapshot.promoted_aliases();
+    let Some(store) = snapshot.reach.store() else {
         return map;
     };
-    let P2pConfigState::Present(peers) =
-        load_workspace_p2p_config(&workspace_p2p_config_path(workspace))
-    else {
-        return map;
-    };
-    for peer in &peers {
-        let Some(peer_id) = peer.pinned_identity() else {
-            continue;
+    // One entry per distinct peer of the **union**: the operator's roster pins and the
+    // journal's current pairings. Standing (not the source) says what each may do.
+    let mut peers: Vec<PeerId> = Vec::new();
+    if let P2pConfigState::Present(pins) = &snapshot.config {
+        peers.extend(pins.iter().filter_map(P2pPeerSpec::pinned_identity));
+    }
+    peers.extend(
+        snapshot
+            .promoted()
+            .filter_map(|grant| PeerId::parse(&grant.remote).ok()),
+    );
+    peers.sort();
+    peers.dedup();
+    for peer_id in peers {
+        let alias = match view.standing(&peer_id) {
+            crate::adapters::peer_authority::Standing::Pairing { alias, .. }
+            | crate::adapters::peer_authority::Standing::Independent { alias } => alias,
+            crate::adapters::peer_authority::Standing::Unknown(why) => {
+                map.unconfirmed.get_or_insert_with(|| why.to_string());
+                continue;
+            }
+            crate::adapters::peer_authority::Standing::Absent(_) => continue,
         };
-        let Some(reach) = store.peer(&peer.id) else {
+        let Some(reach) = store.peer(&alias) else {
             continue;
         };
         // A route agreed in a confirmed pairing may use the relay it names, for this
@@ -611,8 +983,9 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         {
             continue;
         }
+        let promoted_route = reach.paired && promoted.contains(&alias);
         let scoped;
-        let relays = if reach.paired {
+        let relays = if promoted_route {
             scoped = relays_with(relays, &reach.address);
             &scoped
         } else {
@@ -620,13 +993,14 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
         };
         match dialable_reach(&reach.address, relays) {
             DialableReach::Dialable(address) => {
-                if reach.paired {
+                if promoted_route {
                     map.paired.insert(peer_id.clone());
                 }
+                map.revisions.insert(peer_id.clone(), route_revision(reach));
                 map.dialable.insert(peer_id, address);
             }
             DialableReach::RelayNotConfigured => {
-                map.relay_not_configured.insert(peer.id.clone());
+                map.relay_not_configured.insert(alias.clone());
             }
             DialableReach::Nothing => {}
         }
@@ -638,30 +1012,114 @@ pub fn peer_dial_map_from_workspace(workspace: &Path, relays: &RelaySet) -> Peer
 mod tests {
     use super::*;
 
-    /// SEC-B-05: owner-only routing comes from the persisted current route, not
-    /// from history, and an unreadable store in a workspace that paired sends
-    /// nothing instead of falling back to an endpoint of this process.
+    /// SEC-B-05: owner-only routing comes from the persisted current route **of a
+    /// promoted pairing**, not from history and not from the saved flag alone, and an
+    /// unreadable store in a workspace that paired sends nothing instead of falling
+    /// back to an endpoint of this process.
     #[test]
     fn owner_routing_follows_the_saved_route_and_fails_closed() {
+        use crate::domain::services::pairing::Hex;
         let dir = tempfile::tempdir().expect("tempdir");
         let config = workspace_p2p_config_path(dir.path());
         let path = workspace_p2p_reach_path(dir.path());
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Ordinary);
-        let lock = P2pConfigWriteLock::acquire(&config).expect("lock");
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Ordinary);
+        // A paired entry nothing stands behind (an earlier build's) is not the owner's.
         let address = PeerAddress::from_bytes(b"x".to_vec()).expect("address");
-        stage_paired_reach_locked(&path, "srv", &address, 1, &lock).expect("stage");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Owner);
-        assert_eq!(owner_routing(&path, "other", true), OwnerRouting::Ordinary);
-        clear_paired_reach_locked(&path, &["srv".to_owned()], None, &lock).expect("clear");
-        assert_eq!(owner_routing(&path, "srv", true), OwnerRouting::Ordinary);
-        drop(lock);
+        legacy_paired_entry(&path, "srv", &address, 1);
+        assert_eq!(
+            owner_routing(dir.path(), "srv"),
+            OwnerRouting::Ordinary,
+            "a flag with no promoted pairing behind it keeps no owner routing"
+        );
+        clear_paired_reach(&path, &config, &["srv".to_owned()], None).expect("clear");
+        // A promoted pairing: its saved route is the owner's.
+        let journal =
+            crate::adapters::peer_authority::pair_journal::PairJournal::for_workspace(dir.path());
+        let key = Hex(ed25519_dalek::SigningKey::from_bytes(&[3; 32])
+            .verifying_key()
+            .to_bytes());
+        journal
+            .begin_pending_routed(
+                Hex([1; 16]),
+                "srv",
+                key,
+                Some("https://relay.example/".to_owned()),
+            )
+            .expect("pending");
+        journal.commit(&Hex([1; 16])).expect("promoted");
+        // A build without the transport stages no route of its own; the saved route is
+        // still what owner routing reads.
+        #[cfg(not(feature = "p2p"))]
+        {
+            let lock = P2pConfigWriteLock::acquire(&config).expect("lock");
+            stage_paired_reach_locked(&path, "srv", &address, 1, "test-rev", &lock).expect("stage");
+        }
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Owner);
+        assert_eq!(owner_routing(dir.path(), "other"), OwnerRouting::Ordinary);
+        clear_paired_reach(&path, &config, &["srv".to_owned()], None).expect("clear");
+        assert_eq!(owner_routing(dir.path(), "srv"), OwnerRouting::Ordinary);
         std::fs::write(&path, "garbage").expect("damage");
         assert!(matches!(
-            owner_routing(&path, "srv", true),
+            owner_routing(dir.path(), "srv"),
             OwnerRouting::Unreadable(_)
         ));
-        assert_eq!(owner_routing(&path, "srv", false), OwnerRouting::Ordinary);
+    }
+
+    /// R3-262-04: a paired route an earlier build left, with a pin beside it and no
+    /// promoted grant, keeps its pin and loses the pairing's relay exception: the dial
+    /// map does not extend the relay set for it and does not call it paired. The
+    /// control, the same workspace once a promoted pairing stands behind the route,
+    /// is dialable through the same relay and paired.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_legacy_paired_route_keeps_its_pin_and_loses_the_relay_exception() {
+        use crate::domain::services::pairing::Hex;
+        const RELAY: &str = "https://relay.example/";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = workspace_p2p_config_path(dir.path());
+        let path = workspace_p2p_reach_path(dir.path());
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let key_bytes = signing.verifying_key().to_bytes();
+        let peer = PeerId::from_public_key(&key_bytes).expect("peer");
+        pin_peer_in_workspace_config(&config, "srv", &key(5)).expect("the operator's pin");
+        let relay_only = crate::adapters::iroh::relay_only_address(&key_bytes, RELAY).expect("a");
+        legacy_paired_entry(&path, "srv", &relay_only, 1);
+        let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
+        assert!(
+            map.get(&peer).is_none() && !map.is_pairing_route(&peer),
+            "the legacy route kept the pairing's relay exception"
+        );
+        assert!(
+            map.excluded_by_relay_set("srv"),
+            "it reads as outside the set"
+        );
+        // The pin itself is untouched and still admits.
+        assert_eq!(
+            crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(
+                dir.path(),
+                &peer
+            ),
+            crate::domain::services::peer_dial::PeerDialVerdict::Admit
+        );
+        // Control: the operator names that relay themselves, so it is an ordinary route.
+        let named: RelaySet = [RELAY.to_owned()].into_iter().collect();
+        let map = peer_dial_map_from_workspace(dir.path(), &named);
+        assert!(map.get(&peer).is_some() && !map.is_pairing_route(&peer));
+        // Control: a promoted pairing behind the same route restores the exception.
+        let journal =
+            crate::adapters::peer_authority::pair_journal::PairJournal::for_workspace(dir.path());
+        journal
+            .begin_pending_routed(Hex([2; 16]), "srv", Hex(key_bytes), Some(RELAY.to_owned()))
+            .expect("pending");
+        // The saved route is an earlier build's: promotion would overwrite it only if
+        // proving began on it, which is exactly the upgrade case.
+        journal.commit(&Hex([2; 16])).expect("promoted");
+        let map = peer_dial_map_from_workspace(dir.path(), &RelaySet::empty());
+        assert!(
+            map.get(&peer).is_some() && map.is_pairing_route(&peer),
+            "a promoted pairing carries the relay exception"
+        );
     }
 
     /// A reach file that carries a field a reader does not know is `Malformed`: the
@@ -691,6 +1149,7 @@ mod tests {
             address: address.clone(),
             captured_at: 1,
             paired: false,
+            rev: String::new(),
         };
         assert!(
             !serde_json::to_string(&plain)
@@ -698,7 +1157,7 @@ mod tests {
                 .contains("paired")
         );
     }
-    use crate::adapters::p2p_config::pin_peer_in_workspace_config;
+    use crate::adapters::peer_authority::p2p_config::pin_peer_in_workspace_config;
     use crate::domain::models::{PeerTicket, PinnedKey};
 
     fn key(seed: u8) -> PinnedKey {
@@ -854,7 +1313,7 @@ mod tests {
     /// one entry for a pinned alias, and none once the pin is gone.
     #[test]
     fn the_builder_maps_only_pinned_aliases() {
-        use crate::adapters::p2p_config::remove_peer_from_workspace_config;
+        use crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = workspace_p2p_config_path(dir.path());
@@ -903,7 +1362,7 @@ mod tests {
         )
         .expect("record");
 
-        clear_peer_reach(&reach_path, "b").expect("clear");
+        clear_peer_reach(&reach_path, &config_path, "b").expect("clear");
         assert!(
             load_workspace_p2p_reach(&reach_path)
                 .store()
@@ -912,7 +1371,7 @@ mod tests {
             "the stale entry must be gone"
         );
         // Clearing twice is a no-op, and the store still parses.
-        clear_peer_reach(&reach_path, "b").expect("clearing nothing is fine");
+        clear_peer_reach(&reach_path, &config_path, "b").expect("clearing nothing is fine");
         assert!(matches!(
             load_workspace_p2p_reach(&reach_path),
             PeerReachState::Present(_)

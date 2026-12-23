@@ -43,3 +43,15 @@ pub fn unreadable_text(reason: &str) -> String {
         sanitize_for_terminal(reason)
     )
 }
+
+/// Copy for a revocation refused without writing: a source that decides the target cannot
+/// be read, or the target names two peers.
+#[must_use]
+pub fn refused_text(reason: &str) -> String {
+    format!(
+        "Refusing to revoke: {}.\nNothing was fenced or removed. Older rustain builds are \
+         unsupported in a workspace that has paired (see docs/p2p.md, \"Do not use an older build \
+         in a paired workspace\").",
+        sanitize_for_terminal(reason)
+    )
+}

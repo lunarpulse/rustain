@@ -12,10 +12,15 @@
 //!
 //! The registrar's `publication` field is a claim (RR-262-18). A session finishes a
 //! pairing only after it has verified **both** signed votes itself against what it
-//! saved when it showed the words ([`approvals`]), has made the pin and the route
-//! under the roster lock (`PairJournal::commit`), and has seen the peer answer a
-//! probe through the route's relay: a fresh relay admission of the pair. It then says the
-//! pair is *currently admitted*; it never says this ceremony was published.
+//! saved when it showed the words ([`approvals`]) and this machine's own *yes*.
+//! From then until the evidence exists the peer is **not trusted**: the grant is a
+//! durable *probe-only* state outside ordinary admission (`Pairings::begin_proving`:
+//! no pin, no saved route, nothing message admission or the conversation reads). The
+//! peer must answer a probe through the agreed relay, and that answer is bound to the
+//! saved grant (ceremony, key, relay, generation); only then does
+//! `Pairings::promote` write the paired route and the committed marker. The session then says
+//! the pair is *currently admitted*, with the key, relay and generation that were
+//! proved; it never says this ceremony was published.
 //!
 //! # No presence inferred from status
 //!
@@ -35,11 +40,14 @@ use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
 };
-use crate::adapters::pair_journal::{PairJournal, RevokeOutcome};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
+use crate::adapters::peer_authority::{JournalError, Known, Pairings, Saved};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
-use crate::domain::services::pairing::{CeremonyId, GrantState, Phase, PublicKey, Role};
+use crate::domain::services::pairing::{
+    AuthorityTuple, CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase,
+    Proof, PublicKey, Role,
+};
 
 /// How often a session asks the registrar where the ceremony stands.
 const POLL: Duration = Duration::from_millis(250);
@@ -60,39 +68,89 @@ pub enum Command {
         /// The comparison's token.
         decision: u64,
     },
-    /// *They differ* (or: leave now). Requests cancellation; claims nothing.
-    No,
+    /// *They differ* (or: leave now). Requests cancellation; claims nothing. Bound to
+    /// the comparison it answers exactly like a *yes*: a delayed *no* for an earlier
+    /// comparison cancels nothing. Before any words exist there is no comparison and
+    /// the token is zero.
+    No {
+        /// The comparison's token, or zero before the words are shown.
+        decision: u64,
+    },
+}
+
+/// What a session asks of the transport owner: probe the peer of **this** probe-only
+/// grant. The request is the grant's whole authority tuple; the owner reads the grant
+/// itself and refuses a request that is not exactly what it stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofRequest {
+    /// The tuple the grant carries (ceremony, generation, alias, peer, agreed relay and
+    /// the route revision it proposes).
+    pub tuple: AuthorityTuple,
+}
+
+/// How the owner answered a handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandOff {
+    /// The owner acknowledged exactly this tuple as installed.
+    Done,
+    /// The owner (or the local IPC before it) refused: nothing was installed for this
+    /// tuple.
+    Refused(String),
+    /// No answer arrived: whether the owner installed the route is **unknown**.
+    Unknown(String),
+}
+
+/// What the owner says about holding the ordinary route of one tuple.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// The owner holds exactly this tuple's ordinary route.
+    Ready,
+    /// The owner answered that it does not.
+    NotInstalled(String),
+    /// The owner could not be asked or did not answer.
+    Unknown(String),
 }
 
 /// The running transport owner, as a session needs it: blocking, because a session
 /// runs on its own thread.
 pub trait OwnerPort: Send + Sync + 'static {
-    /// Turn the saved route into a live one.
-    fn stage_route(&self, alias: &str) -> OwnerStep;
-    /// One content-free probe through the paired route.
-    fn probe(&self, alias: &str) -> OwnerProbe;
-    /// Drop the live route and any warm connection of a peer whose provisional
-    /// grant was withdrawn (best effort: the pin is already gone).
-    fn remove_route(&self, peer: &str);
+    /// Whether this owner can serve a pairing of this build at all, asked **before** any
+    /// link is minted, any pairing state is written or any vote is sent. `Err` carries
+    /// the reason (an older agent, or none running).
+    fn preflight(&self) -> Result<(), String>;
+    /// One content-free probe of the grant's peer through the grant's relay.
+    fn prove(&self, request: &ProofRequest) -> OwnerProof;
+    /// End the **proof lease** of `tuple` for a peer whose probe-only grant ended
+    /// without being promoted (best effort; it also lapses by itself at the grant's own
+    /// deadline). A proof lease is never an ordinary route, so this never depends on
+    /// whether the peer is independently pinned, and a late end for another tuple is a
+    /// no-op.
+    fn end_proof(&self, tuple: &AuthorityTuple);
+    /// The handoff of a **promoted** pairing, one sequenced step in the running owner:
+    /// install `tuple`'s ordinary route in the live transport, then end its proof lease.
+    /// `Done` only when the owner acknowledges exactly this tuple; a pairing that was
+    /// replaced or revoked first is refused, never acknowledged.
+    fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff;
+    /// Whether the owner holds `tuple`'s ordinary route now: the query that tells a lost
+    /// acknowledgement from a refusal.
+    fn ready(&self, tuple: &AuthorityTuple) -> Readiness;
 }
 
-/// The answer to a route request.
+/// The answer to a proof probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnerStep {
-    /// The route is live.
-    Done,
-    /// No daemon carries this host's peer transport.
-    NoOwner,
-    /// The owner (or the exchange) refused, with its words.
-    Refused(String),
-}
-
-/// The answer to a probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnerProbe {
-    /// A matched answer over the agreed relay.
-    Reached { rtt_ms: u64 },
-    /// Not (yet) reached, with the owner's words.
+pub enum OwnerProof {
+    /// The granted key answered over the granted relay: what was proved for this tuple
+    /// (a candidate for its route revision, not proof that revision is committed), the
+    /// relay observed (stable at send and reply) for the exchange, and the measured round trip.
+    Proved {
+        /// The tuple the owner proved.
+        tuple: AuthorityTuple,
+        /// The canonical relay URL observed for the exchange (an observation, not proof of every byte).
+        relay: String,
+        /// The round trip in milliseconds.
+        rtt_ms: u64,
+    },
+    /// Not (yet) proved, with the owner's words.
     NotYet(String),
     /// No daemon carries this host's peer transport.
     NoOwner,
@@ -160,6 +218,9 @@ impl Session {
     /// when someone presents it. The link is returned **once**, here, and is held
     /// by nothing else.
     pub fn issue(env: SessionEnv) -> Result<(Self, PairLink), PairEnding> {
+        env.owner
+            .preflight()
+            .map_err(|detail| PairEnding::OwnerIncompatible { detail })?;
         let api = PairApi::new(env.rendezvous.clone());
         let relay = relay_label(env.rendezvous.origin());
         let link = api
@@ -198,7 +259,7 @@ impl Session {
         let (commands, inbox) = mpsc::channel();
         let worker = Worker {
             api: PairApi::new(env.rendezvous.clone()),
-            journal: PairJournal::for_workspace(&env.workspace),
+            journal: Pairings::for_workspace(&env.workspace),
             env,
             role,
             ceremony,
@@ -293,7 +354,7 @@ pub fn alias_for(key: &PublicKey) -> String {
 
 struct Worker {
     api: PairApi,
-    journal: PairJournal,
+    journal: Pairings,
     env: SessionEnv,
     role: Role,
     ceremony: CeremonyId,
@@ -339,6 +400,11 @@ impl Worker {
     }
 
     fn run(mut self, link: Option<PairLink>) {
+        if let Err(detail) = self.env.owner.preflight() {
+            // Before the claim, the words, a vote or any pairing state.
+            self.end(PairEnding::OwnerIncompatible { detail });
+            return;
+        }
         if let Some(link) = link {
             if let Some(ending) = self.claim(&link) {
                 self.end(ending);
@@ -377,7 +443,9 @@ impl Worker {
     fn left_before_words(&self) -> bool {
         let mut left = false;
         while let Ok(command) = self.inbox.try_recv() {
-            left |= command == Command::No;
+            // Only an answer that names no comparison: before the words there is none,
+            // and a *no* for a comparison that exists is not this one.
+            left |= cancels(command, 0);
         }
         left
     }
@@ -590,10 +658,13 @@ impl Worker {
                 // A decision for another comparison, or one already used, counts for
                 // nothing and is never replayed.
                 Ok(Command::Yes { .. }) => {}
-                Ok(Command::No) => {
+                Ok(command) if cancels(command, self.token) => {
                     self.set(PairStage::Cancelling);
                     return Concluded::Ended(self.cancel_request());
                 }
+                // A *no* for another comparison (or from before the words) is as stale
+                // as a stale *yes*: it cancels nothing.
+                Ok(Command::No { .. }) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 // Every surface is gone. Nobody can decide for this side: a pairing
                 // nobody confirmed ends; one already confirmed waits for its answer.
@@ -688,8 +759,8 @@ impl Worker {
     }
 
     /// Both approvals are verified against what this side saved **and** this
-    /// session said yes. The grant is *provisional* from here until the evidence
-    /// exists (see [`conclude`]); only a concluded pairing is "paired".
+    /// session said yes. The grant is *probe-only* from here until the evidence
+    /// exists (see [`conclude`]); only a promoted pairing is "paired".
     fn finalize(&mut self) {
         self.set(PairStage::Finalizing);
         let alias = self.alias.clone().unwrap_or_default();
@@ -701,18 +772,36 @@ impl Worker {
             &self.journal,
             self.env.owner.as_ref(),
             &self.ceremony,
-            &alias,
             REACH_BUDGET,
             REACH_PAUSE,
         ) {
-            Conclusion::Paired { rtt_ms } => self.set(PairStage::Paired(PairReceipt {
+            Conclusion::Paired {
+                rtt_ms,
+                peer,
+                relay,
+                generation,
+            } => self.set(PairStage::Paired(PairReceipt {
                 alias,
                 relay: self.relay.clone(),
                 rtt_ms,
                 words,
+                peer_key: peer,
+                proved_relay: relay,
+                generation,
             })),
             Conclusion::NotSaved(ending) => self.end(ending),
-            Conclusion::Withdrawn { detail } => self.end(PairEnding::NotReached { detail }),
+            Conclusion::Withdrawn { detail, unresolved } => {
+                self.end(PairEnding::NotReached { detail, unresolved });
+            }
+            Conclusion::NotPromoted { detail, unresolved } => {
+                self.end(PairEnding::NotPromoted { detail, unresolved });
+            }
+            Conclusion::Uncertain { detail } => self.end(PairEnding::Uncertain { detail }),
+            Conclusion::SavedNotLive { detail } => self.end(PairEnding::SavedNotLive { detail }),
+            Conclusion::ReadinessUnknown { detail } => {
+                self.end(PairEnding::ReadinessUnknown { detail });
+            }
+            Conclusion::Ended { detail } => self.end(PairEnding::Ended { detail }),
         }
     }
 }
@@ -720,33 +809,59 @@ impl Worker {
 /// How a finalization ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Conclusion {
-    /// The route is live and the peer answered through the relay: the pair is
-    /// currently admitted.
-    Paired { rtt_ms: u64 },
+    /// The granted key answered a probe over the granted relay, the grant was promoted,
+    /// the owner acknowledged **this tuple's** handoff and a current joined snapshot
+    /// agrees: the pair is currently admitted. Carries what was proved.
+    Paired {
+        rtt_ms: u64,
+        peer: String,
+        relay: String,
+        generation: u64,
+    },
     /// The roster would not take the grant: nothing was made.
     NotSaved(PairEnding),
-    /// The grant was made provisionally and **withdrawn**: no pin, no route.
-    Withdrawn { detail: String },
+    /// The peer never answered, or its answer was not for this grant: the grant never
+    /// reached ordinary trust. `unresolved`: this machine could not record that it
+    /// ended (it expires by itself and trusts nothing meanwhile).
+    Withdrawn { detail: String, unresolved: bool },
+    /// The peer answered and the answer was for this grant, but the promotion did not
+    /// happen (a revoke, a roster conflict, a route another writer changed): the
+    /// grant ended. `detail` says what stayed on this machine, read from the files.
+    NotPromoted { detail: String, unresolved: bool },
+    /// The peer answered but what was durably saved is partial, cannot be read back or
+    /// could not be confirmed durable: `detail` says what is known and what is not.
+    Uncertain { detail: String },
+    /// Promoted and durable (confirmed by a barrier-confirmed snapshot), but the running
+    /// daemon confirmed it does not hold the ordinary route: the pairing is on file and
+    /// the peer is trusted, and it is not live.
+    SavedNotLive { detail: String },
+    /// Promoted and durable, but whether the running daemon holds the route could not be
+    /// established (the acknowledgement was lost and the owner could not be asked).
+    ReadinessUnknown { detail: String },
+    /// The pairing was saved or acknowledged and then replaced or revoked: `detail` says
+    /// what the files hold now, never that the old pairing is trusted.
+    Ended { detail: String },
 }
 
-/// Make the grant, then require the evidence before it stays. The pin and the route
-/// are made first because the proof needs them (the peer's frames must be admitted
-/// for a probe to be answered); from then until the probe is answered the grant is
-/// provisional. The owner must stage the route and the peer must answer a probe
-/// through the relay within `budget`. Any step that fails withdraws the pin and the
-/// route under the roster lock (a revoke, which also fences the grant) and drops the
-/// live route, so a pairing that did not finish never stays admitted.
+/// Make the grant probe-only, require the evidence, then promote. The peer is **not
+/// trusted** while the evidence is outstanding: no pin, no saved route, nothing
+/// ordinary admission reads. The owner must prove, within `budget`, that the granted
+/// key answered over the granted relay (the peer's probe path answers it from its
+/// own probe-only grant); the evidence must be for this grant's exact authority tuple
+/// (a candidate for the route revision it proposed), and only then does
+/// [`Pairings::promote`] write the route and the committed marker under the roster lock
+/// (the operator roster is never written). A failure before that ends the probe-only grant
+/// and nothing else: a pin or route this ceremony did not write is never touched.
 fn conclude(
-    journal: &PairJournal,
+    journal: &Pairings,
     owner: &dyn OwnerPort,
     ceremony: &CeremonyId,
-    alias: &str,
     budget: Duration,
     pause: Duration,
 ) -> Conclusion {
-    match journal.commit(ceremony) {
-        Ok(GrantState::Committed) => {}
-        Ok(_) => {
+    let grant = match journal.begin_proving(ceremony) {
+        Ok(Some(grant)) => grant,
+        Ok(None) => {
             return Conclusion::NotSaved(PairEnding::Failed {
                 detail: "This machine's roster did not accept the peer.".to_owned(),
             });
@@ -756,62 +871,348 @@ fn conclude(
                 detail: format!("This machine could not save the pairing ({error})."),
             });
         }
-    }
-    match owner.stage_route(alias) {
-        OwnerStep::Done => {}
-        OwnerStep::NoOwner => {
-            return withdraw(
-                journal,
-                owner,
-                alias,
-                "No running rustain daemon carries this machine's peer transport, so no route \
-                 could be made. Start it (`rustain daemon start`)."
-                    .to_owned(),
-            );
-        }
-        OwnerStep::Refused(reason) => return withdraw(journal, owner, alias, reason),
-    }
+    };
+    let tuple = grant.tuple();
+    let request = ProofRequest {
+        tuple: tuple.clone(),
+    };
     let started = Instant::now();
-    loop {
-        let last = match owner.probe(alias) {
-            OwnerProbe::Reached { rtt_ms } => return Conclusion::Paired { rtt_ms },
-            OwnerProbe::NoOwner => {
+    let (relay, rtt_ms) = loop {
+        let last = match owner.prove(&request) {
+            OwnerProof::Proved {
+                tuple: proved,
+                relay,
+                rtt_ms,
+            } => {
+                // The evidence is for the tuple this session saved, and is adopted as a
+                // candidate for it, never from a later lookup by alias.
+                if proved != tuple {
+                    owner.end_proof(&tuple);
+                    return withdraw(
+                        journal,
+                        &grant,
+                        "The probe answer was for another pairing.".to_owned(),
+                    );
+                }
+                break (relay, rtt_ms);
+            }
+            OwnerProof::NoOwner => {
+                owner.end_proof(&tuple);
                 return withdraw(
                     journal,
-                    owner,
-                    alias,
-                    "The running daemon went away.".to_owned(),
+                    &grant,
+                    "No running rustain daemon carries this machine's peer transport, so the \
+                     peer could not be probed. Start it (`rustain daemon start`)."
+                        .to_owned(),
                 );
             }
-            OwnerProbe::NotYet(reason) => reason,
+            OwnerProof::NotYet(reason) => reason,
         };
         if started.elapsed() > budget {
-            return withdraw(journal, owner, alias, last);
+            owner.end_proof(&tuple);
+            return withdraw(journal, &grant, last);
         }
         std::thread::sleep(pause);
+    };
+    let proof = Proof {
+        ceremony: tuple.ceremony,
+        peer: tuple.peer.clone(),
+        relay,
+        generation: tuple.generation,
+        alias: tuple.alias.clone(),
+        route_rev: tuple.route_rev.clone(),
+    };
+    match journal.promote(&proof) {
+        Ok(GrantState::Committed) => handoff(journal, owner, &grant, &proof, rtt_ms),
+        Ok(_) | Err(JournalError::Ledger(LedgerRefusal::Terminal | LedgerRefusal::Superseded)) => {
+            after_proof(
+                journal,
+                owner,
+                &grant,
+                (&proof, rtt_ms),
+                "The pairing was ended (revoked, or this machine's roster now names another key \
+                 for this peer) before it could be saved."
+                    .to_owned(),
+            )
+        }
+        Err(JournalError::Ledger(LedgerRefusal::Expired)) => after_proof(
+            journal,
+            owner,
+            &grant,
+            (&proof, rtt_ms),
+            "The pairing ran out of time before it could be saved.".to_owned(),
+        ),
+        // Evidence the stored grant does not match (another relay, another revision):
+        // not an answer for this pairing, so nothing was proven.
+        Err(JournalError::Ledger(LedgerRefusal::ProofMismatch)) => {
+            owner.end_proof(&tuple);
+            withdraw(
+                journal,
+                &grant,
+                "The probe answer was not for the relay this pairing agreed.".to_owned(),
+            )
+        }
+        Err(JournalError::Ledger(LedgerRefusal::RouteChanged)) => after_proof(
+            journal,
+            owner,
+            &grant,
+            (&proof, rtt_ms),
+            "The saved route for this peer changed while the pairing was being proven, so this \
+             pairing did not overwrite it. Pair again."
+                .to_owned(),
+        ),
+        Err(error) => after_proof(
+            journal,
+            owner,
+            &grant,
+            (&proof, rtt_ms),
+            format!("The proven pairing could not be saved ({error})."),
+        ),
     }
 }
 
-/// Withdraw a provisional grant and say what is and is not true.
-fn withdraw(journal: &PairJournal, owner: &dyn OwnerPort, alias: &str, why: String) -> Conclusion {
-    let mut detail = why;
-    match journal.revoke(alias) {
-        Ok(RevokeOutcome::Removed { peer, .. }) => {
-            if let Some(peer) = peer {
-                owner.remove_route(peer.as_str());
-            }
-        }
-        Ok(RevokeOutcome::NothingRecorded) => {}
-        Ok(RevokeOutcome::RosterUnreadable(reason)) => detail.push_str(&format!(
-            " The saved pairing could not be removed ({reason}): run `rustain peer revoke \
-             {alias}`."
-        )),
-        Err(error) => detail.push_str(&format!(
-            " The saved pairing could not be removed ({error}): run `rustain peer revoke \
-             {alias}`."
-        )),
+fn paired(proof: &Proof, rtt_ms: u64) -> Conclusion {
+    Conclusion::Paired {
+        rtt_ms,
+        peer: proof.peer.clone(),
+        relay: proof.relay.clone(),
+        generation: proof.generation,
     }
-    Conclusion::Withdrawn { detail }
+}
+
+/// The promoted pairing is durable: hand its ordinary route to the running owner and
+/// end the proof lease in one sequenced step. "Paired" needs **both** the owner's
+/// acknowledgement of exactly this tuple **and** a current joined, barrier-confirmed
+/// snapshot afterwards. A refusal or a lost reply is settled from one such snapshot and,
+/// where possible, from asking the owner whether it holds exactly this tuple's route:
+/// confirmed ready, confirmed saved but not installed, or readiness unknown are three
+/// different sentences.
+fn handoff(
+    journal: &Pairings,
+    owner: &dyn OwnerPort,
+    grant: &Grant,
+    proof: &Proof,
+    rtt_ms: u64,
+) -> Conclusion {
+    let tuple = grant.tuple();
+    let acknowledged = match owner.hand_off(&tuple) {
+        HandOff::Done => {
+            let saved = crate::adapters::peer_authority::saved(journal, grant);
+            if saved.unknown.is_none() && saved.joined {
+                return paired(proof, rtt_ms);
+            }
+            None
+        }
+        HandOff::Refused(reason) => Some(format!(
+            "The running daemon refused to install its route ({reason})."
+        )),
+        HandOff::Unknown(reason) => Some(format!(
+            "The running daemon did not answer the handoff ({reason}), so whether it installed \
+             the route is not known from that."
+        )),
+    };
+    let cause = acknowledged.unwrap_or_else(|| {
+        "The running daemon acknowledged the handoff, but the pairing is no longer joined to its \
+         pin and route."
+            .to_owned()
+    });
+    settle_handoff(journal, owner, grant, proof, rtt_ms, &cause)
+}
+
+/// What is true after a handoff that did not end in a confirmed pairing, from one
+/// barrier-confirmed snapshot and, where the pairing still stands, the owner's own
+/// answer about this exact tuple.
+fn settle_handoff(
+    journal: &Pairings,
+    owner: &dyn OwnerPort,
+    grant: &Grant,
+    proof: &Proof,
+    rtt_ms: u64,
+    cause: &str,
+) -> Conclusion {
+    let tuple = grant.tuple();
+    let saved = crate::adapters::peer_authority::saved(journal, grant);
+    if let Some(why) = &saved.unknown {
+        return Conclusion::Uncertain {
+            detail: format!(
+                "{cause} What this machine saved could not be confirmed ({why}): whether the \
+                 pairing is saved, and whether any pin for {alias} admits {peer}, is unknown. \
+                 Check `rustain peer list`; starting the daemon again settles a half-saved \
+                 pairing.",
+                alias = grant.alias,
+                peer = grant.remote
+            ),
+        };
+    }
+    if !saved.joined {
+        // Replaced or revoked: the current pin and route facts, never the old pairing as
+        // trusted.
+        owner.end_proof(&tuple);
+        return Conclusion::Ended {
+            detail: format!("{cause} {}", saved_facts(grant, &saved)),
+        };
+    }
+    let readiness = owner.ready(&tuple);
+    // The files were read before the owner was asked: a revoke or a replacement between
+    // the two observations must not be reported as a pairing, **nor as saved and trusted**
+    // beside a refusal or a daemon that could not be asked. Every reply, positive,
+    // negative or unknown, is followed by a fresh barrier-confirmed read of the exact tuple,
+    // and the words come from that read, never from the earlier one.
+    let after = crate::adapters::peer_authority::saved(journal, grant);
+    if let Some(why) = &after.unknown {
+        return Conclusion::Uncertain {
+            detail: format!(
+                "{cause} What this machine saved could not be confirmed ({why}) after the \
+                 daemon answered: whether the pairing stands is unknown."
+            ),
+        };
+    }
+    if !after.joined {
+        owner.end_proof(&tuple);
+        return Conclusion::Ended {
+            detail: format!("{cause} {}", saved_facts(grant, &after)),
+        };
+    }
+    match readiness {
+        Readiness::Ready => paired(proof, rtt_ms),
+        Readiness::NotInstalled(reason) => Conclusion::SavedNotLive {
+            detail: format!(
+                "The pairing with {alias} is saved (confirmed from the files) and this machine \
+                 trusts it, but the running daemon does not hold its route ({reason}). {cause}",
+                alias = grant.alias
+            ),
+        },
+        Readiness::Unknown(reason) => Conclusion::ReadinessUnknown {
+            detail: format!(
+                "The pairing with {alias} is saved (confirmed from the files) and this machine \
+                 trusts it. Whether the running daemon holds its route is unknown: it could not \
+                 be asked ({reason}). {cause}",
+                alias = grant.alias
+            ),
+        },
+    }
+}
+
+/// What the files hold for a grant, in words: the pin, the route and the ledger, as
+/// read now. A fact that could not be read is said to be unknown, never absent.
+fn saved_facts(grant: &Grant, saved: &Saved) -> String {
+    let alias = &grant.alias;
+    let pin = match saved.operator_pin {
+        Known::Yes => format!(
+            "A pin for {alias} naming this peer IS on this machine's operator roster and still \
+             admits it (your own pin; a pairing never writes it and ending one never removes it)"
+        ),
+        Known::No => {
+            format!("No operator pin for {alias} naming this peer is on this machine's roster")
+        }
+        Known::Unknown => format!(
+            "Whether an operator pin for {alias} naming this peer is on this machine's roster, \
+             and so whether it admits that peer, is unknown (the roster could not be read)"
+        ),
+    };
+    let route = match saved.route {
+        Known::Yes => "a paired route for it is on file",
+        Known::No => "no paired route for it is on file",
+        Known::Unknown => "whether a paired route for it is on file is unknown",
+    };
+    let ledger = match saved.state {
+        Some(GrantState::Committed) => "the pairing is recorded as saved",
+        Some(GrantState::Cancelled) => "the pairing is recorded as ended",
+        Some(GrantState::Committing) => "the pairing is recorded as half saved",
+        Some(GrantState::Proving | GrantState::Pending) => "the pairing is recorded as not saved",
+        None => "the pairing record cannot be read",
+    };
+    format!("{pin}; {route}; {ledger}.")
+}
+
+/// Report a failure **after** the peer answered, from what is durably there: end
+/// whatever is still live (which runs recovery first, so a promotion that was only
+/// partly written is finished, never reported as withdrawn), then read the pin, the
+/// route and the ledger back through one barrier-confirmed snapshot. A pairing that
+/// recovery finished is handed off and reported as it is; an ended grant says what
+/// stayed; anything partial, unreadable or not confirmed durable says it is uncertain
+/// and never "nothing was trusted".
+fn after_proof(
+    journal: &Pairings,
+    owner: &dyn OwnerPort,
+    grant: &Grant,
+    (proof, rtt_ms): (&Proof, u64),
+    cause: String,
+) -> Conclusion {
+    let ended = journal.cancel(&grant.ceremony);
+    let saved = crate::adapters::peer_authority::saved(journal, grant);
+    if let Some(why) = &saved.unknown {
+        return Conclusion::Uncertain {
+            detail: format!(
+                "{cause} What this machine saved could not be confirmed ({why}): whether the \
+                 pairing is saved, and whether any pin for {alias} admits {peer}, is unknown. \
+                 Check `rustain peer list`; starting the daemon again finishes or ends a \
+                 half-saved pairing.",
+                alias = grant.alias,
+                peer = grant.remote
+            ),
+        };
+    }
+    if saved.joined {
+        return handoff(journal, owner, grant, proof, rtt_ms);
+    }
+    owner.end_proof(&grant.tuple());
+    let facts = saved_facts(grant, &saved);
+    let alias = &grant.alias;
+    match (saved.state, ended) {
+        (Some(GrantState::Cancelled), Ok(())) => Conclusion::NotPromoted {
+            detail: format!("{cause} {facts}"),
+            unresolved: false,
+        },
+        (Some(GrantState::Cancelled), Err(error)) => Conclusion::NotPromoted {
+            detail: format!(
+                "{cause} {facts} This machine could not record that the pending pairing ended \
+                 ({error}); check `rustain peer list`."
+            ),
+            unresolved: true,
+        },
+        _ => Conclusion::Uncertain {
+            detail: format!(
+                "{cause} {facts} Check `rustain peer list`: if {alias} appears it is trusted now, \
+                 and `rustain peer revoke {alias}` removes it. Starting the daemon again \
+                 finishes or ends a half-saved pairing."
+            ),
+        },
+    }
+}
+
+/// End a probe-only grant the peer never proved and say what is and is not true. Only
+/// the grant this ceremony recorded is ended: a pin, a route or a later replacement that
+/// exists independently is never removed. When the end cannot be recorded the surface is
+/// told so (an unproven grant lapses on its own).
+fn withdraw(journal: &Pairings, grant: &Grant, why: String) -> Conclusion {
+    let mut detail = why;
+    let ended = journal.cancel(&grant.ceremony);
+    let mut unresolved = false;
+    if let Err(error) = ended {
+        unresolved = true;
+        detail.push_str(&format!(
+            " This machine could not record that the pending pairing ended ({error}). A pairing \
+             that was never proven grants nothing and lapses by itself within {PROVING_WINDOW_SECS} \
+             seconds; check `rustain peer list`, and if {alias} appears run `rustain peer \
+             revoke {alias}`.",
+            alias = grant.alias,
+        ));
+    }
+    Conclusion::Withdrawn { detail, unresolved }
+}
+
+/// Whether `command` is a *no* for the comparison whose token is `token` (zero: none
+/// exists yet). A *no* for another comparison, or a stray one, cancels nothing.
+///
+/// Before any words there is no comparison to name, so that leave carries the shared
+/// token zero and is **not** a per-session capability. Why that is acceptable: a host
+/// runs one session at a time and a new one starts only after the last is final, so
+/// the only stray zero is a delayed leave of an earlier session, and its effect is to
+/// cancel a pairing that has not shown its words yet. That fails closed: nothing was
+/// voted, nothing is trusted, and the person simply pairs again.
+fn cancels(command: Command, token: u64) -> bool {
+    command == Command::No { decision: token }
 }
 
 /// Consume the comparison's one-use token: true only for the token of the comparison
@@ -852,7 +1253,74 @@ mod tests {
 
     use super::*;
     use crate::adapters::pair_client::testing::{key, status};
+    use crate::adapters::peer_authority::PairJournal;
     use crate::domain::services::pairing::{Hex, Vote, vote_message};
+
+    /// R5-262-07 / R7a: an owner that cannot serve a pairing of this build (an older agent
+    /// that answers the version handshake with a refusal) stops **both** entries before any
+    /// side effect: the issuer mints no link, the presenter claims none, no pairing state is
+    /// written and no vote is sent. (The registrar here is unreachable, so any attempt to
+    /// mint or claim would end as "unreachable", never as this refusal.)
+    #[test]
+    fn an_incompatible_owner_stops_both_entries_before_any_side_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = Arc::new(FakeOwner::new(vec![]));
+        *owner.preflight.lock() = Err(
+            "attach protocol version mismatch: daemon speaks v17, client speaks v18".to_owned(),
+        );
+        let env = |owner: Arc<FakeOwner>| SessionEnv {
+            workspace: dir.path().to_path_buf(),
+            key: key(1),
+            rendezvous: crate::adapters::pair_rendezvous::Rendezvous::new(
+                "https://127.0.0.1:9",
+                crate::adapters::pair_tls::TlsScope::Normal,
+                true,
+            )
+            .expect("origin"),
+            relay_url: "https://relay.example/".to_owned(),
+            owner,
+        };
+        let refused = |ending: &PairEnding| matches!(ending, PairEnding::OwnerIncompatible { detail } if detail.contains("v17"));
+        // The issuer.
+        let ending = match Session::issue(env(Arc::clone(&owner))) {
+            Err(ending) => ending,
+            Ok(_) => panic!("a link was minted for an incompatible owner"),
+        };
+        assert!(refused(&ending), "{ending:?}");
+        // The presenter.
+        let link = PairLink {
+            origin: "https://127.0.0.1:9".to_owned(),
+            issuer: crate::adapters::pair_client::public_key(&key(2)),
+            ceremony: Hex([1; 16]),
+            secret: Hex([2; 32]),
+        };
+        let session = Session::present(env(Arc::clone(&owner)), link);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            if let PairStage::Ended(ending) = session.view().stage {
+                break ending;
+            }
+            assert!(Instant::now() < deadline, "the session never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(refused(&ended), "{ended:?}");
+        assert!(
+            !PairJournal::for_workspace(dir.path()).exists(),
+            "an incompatible owner left pairing state"
+        );
+        assert!(
+            owner.requests.lock().is_empty(),
+            "the owner was asked to prove"
+        );
+        // Control: a compatible owner gets past the preflight (and then fails at the
+        // unreachable registrar, which is a different ending).
+        *owner.preflight.lock() = Ok(());
+        let ending = match Session::issue(env(Arc::clone(&owner))) {
+            Err(ending) => ending,
+            Ok(_) => panic!("an unreachable registrar minted a link"),
+        };
+        assert!(!refused(&ending), "{ending:?}");
+    }
 
     /// Two valid signed votes with no yes from this session never finish a pairing:
     /// a registrar that presented both identities cannot pin anything here.
@@ -914,79 +1382,874 @@ mod tests {
         );
     }
 
+    /// The owner's evidence for `proof`: the tuple it names and the relay the exchange
+    /// was observed on.
+    fn proved(proof: Proof, rtt_ms: u64) -> OwnerProof {
+        OwnerProof::Proved {
+            tuple: AuthorityTuple {
+                ceremony: proof.ceremony,
+                generation: proof.generation,
+                alias: proof.alias,
+                peer: proof.peer,
+                relay: proof.relay.clone(),
+                route_rev: proof.route_rev,
+            },
+            relay: proof.relay,
+            rtt_ms,
+        }
+    }
+
+    /// A scripted owner: what each probe answers, and what was asked to be removed.
     struct FakeOwner {
-        step: OwnerStep,
-        probe: OwnerProbe,
+        answers: parking_lot::Mutex<std::collections::VecDeque<OwnerProof>>,
+        requests: parking_lot::Mutex<Vec<ProofRequest>>,
         removed: parking_lot::Mutex<Vec<String>>,
+        /// Each handoff asked for, and what the owner answers.
+        handoffs: parking_lot::Mutex<Vec<AuthorityTuple>>,
+        handoff: parking_lot::Mutex<HandOff>,
+        /// What the owner says when asked whether it holds the route.
+        readiness: parking_lot::Mutex<Readiness>,
+        /// What the owner says to the preflight compatibility check.
+        preflight: parking_lot::Mutex<Result<(), String>>,
+        /// Runs on each probe (a test's way to act while the probe is in flight).
+        during: Box<dyn Fn() + Send + Sync>,
+        /// Runs when the handoff is asked for, before the owner answers.
+        before_handoff: Box<dyn Fn() + Send + Sync>,
+        /// Runs when readiness is asked for, before the owner answers.
+        during_ready: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl FakeOwner {
+        fn new(answers: Vec<OwnerProof>) -> Self {
+            Self {
+                answers: parking_lot::Mutex::new(answers.into()),
+                requests: parking_lot::Mutex::new(Vec::new()),
+                removed: parking_lot::Mutex::new(Vec::new()),
+                handoffs: parking_lot::Mutex::new(Vec::new()),
+                handoff: parking_lot::Mutex::new(HandOff::Done),
+                preflight: parking_lot::Mutex::new(Ok(())),
+                readiness: parking_lot::Mutex::new(Readiness::Ready),
+                during: Box::new(|| {}),
+                before_handoff: Box::new(|| {}),
+                during_ready: Box::new(|| {}),
+            }
+        }
     }
 
     impl OwnerPort for FakeOwner {
-        fn stage_route(&self, _: &str) -> OwnerStep {
-            self.step.clone()
+        fn preflight(&self) -> Result<(), String> {
+            self.preflight.lock().clone()
         }
-        fn probe(&self, _: &str) -> OwnerProbe {
-            self.probe.clone()
+
+        fn prove(&self, request: &ProofRequest) -> OwnerProof {
+            self.requests.lock().push(request.clone());
+            (self.during)();
+            let mut answers = self.answers.lock();
+            let answer = if answers.len() > 1 {
+                answers.pop_front().expect("scripted")
+            } else {
+                answers.front().cloned().expect("scripted")
+            };
+            // The owner proves for what it is asked: a scripted answer for this ceremony
+            // that names no route revision (the script was written before the grant
+            // proposed one) carries the revision the request names.
+            match answer {
+                OwnerProof::Proved {
+                    mut tuple,
+                    relay,
+                    rtt_ms,
+                } if tuple.ceremony == request.tuple.ceremony && tuple.route_rev.is_empty() => {
+                    tuple.route_rev = request.tuple.route_rev.clone();
+                    OwnerProof::Proved {
+                        tuple,
+                        relay,
+                        rtt_ms,
+                    }
+                }
+                other => other,
+            }
         }
-        fn remove_route(&self, peer: &str) {
-            self.removed.lock().push(peer.to_owned());
+        fn end_proof(&self, tuple: &AuthorityTuple) {
+            self.removed.lock().push(tuple.peer.clone());
+        }
+        fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff {
+            self.handoffs.lock().push(tuple.clone());
+            (self.before_handoff)();
+            self.handoff.lock().clone()
+        }
+        fn ready(&self, _tuple: &AuthorityTuple) -> Readiness {
+            (self.during_ready)();
+            self.readiness.lock().clone()
         }
     }
+
+    const RELAY: &str = "https://relay.example/";
 
     fn provisional(dir: &std::path::Path) -> (PairJournal, CeremonyId) {
         let journal = PairJournal::for_workspace(dir);
         let id = Hex([3_u8; 16]);
         let peer = public_key(&key(5));
         journal
-            .begin_pending_routed(
-                id,
-                "agent-x",
-                peer,
-                Some("https://relay.example".to_owned()),
-            )
+            .begin_pending_routed(id, "agent-x", peer, Some(RELAY.to_owned()))
             .expect("pending");
         (journal, id)
     }
 
-    /// B02: a finalization that lacks any evidence leaves no admitted pin; the
-    /// control (everything succeeds) keeps it.
+    /// What a correct owner proves for the grant `provisional` records.
+    fn evidence(journal: &PairJournal, id: &CeremonyId) -> Proof {
+        let grant = journal.grant(id).expect("read").expect("grant");
+        PairJournal::proof_for(&grant)
+    }
+
+    const BUDGET: Duration = Duration::from_millis(30);
+    const PAUSE: Duration = Duration::from_millis(5);
+
+    fn pinned_aliases(dir: &std::path::Path) -> Vec<String> {
+        match crate::adapters::peer_authority::raw::p2p_config::load_workspace_p2p_config(
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir),
+        ) {
+            crate::domain::models::P2pConfigState::Present(peers) => peers
+                .iter()
+                .filter(|peer| peer.pinned_identity().is_some())
+                .map(|peer| peer.id.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// B02 / RR-262-32: the peer is not admitted while the evidence is outstanding.
+    /// The owner is asked to prove while the roster still has no pin; the control (a
+    /// proof for the exact grant) promotes, and the receipt data is what was proved.
     #[test]
-    fn a_grant_without_its_evidence_is_withdrawn_and_one_with_it_stays() {
-        let budget = Duration::from_millis(30);
-        let pause = Duration::from_millis(5);
-        let owner = |step, probe| FakeOwner {
-            step,
-            probe,
-            removed: parking_lot::Mutex::new(Vec::new()),
-        };
-        // Control: owner stages, the peer answers: paired, pin stays.
+    fn the_peer_is_admitted_only_after_the_proof_and_the_receipt_is_what_was_proved() {
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
-        let good = owner(OwnerStep::Done, OwnerProbe::Reached { rtt_ms: 4 });
+        let proof = evidence(&journal, &id);
+        let seen_pins = Arc::new(parking_lot::Mutex::new(None));
+        let mut owner = FakeOwner::new(vec![proved(proof.clone(), 4)]);
+        let probe_dir = dir.path().to_path_buf();
+        let slot = Arc::clone(&seen_pins);
+        owner.during = Box::new(move || {
+            *slot.lock() = Some(pinned_aliases(&probe_dir));
+        });
         assert_eq!(
-            conclude(&journal, &good, &id, "agent-x", budget, pause),
-            Conclusion::Paired { rtt_ms: 4 }
+            conclude(&journal, &owner, &id, BUDGET, PAUSE),
+            Conclusion::Paired {
+                rtt_ms: 4,
+                peer: proof.peer.clone(),
+                relay: proof.relay.clone(),
+                generation: proof.generation,
+            }
         );
-        assert!(journal.paired_route_ready("agent-x"), "control: pinned");
-        // Failing evidence, one case each: the pin and the route are gone.
-        for (step, probe) in [
-            (OwnerStep::NoOwner, OwnerProbe::NoOwner),
-            (OwnerStep::Refused("no".into()), OwnerProbe::NoOwner),
-            (OwnerStep::Done, OwnerProbe::NotYet("not yet".into())),
-            (OwnerStep::Done, OwnerProbe::NoOwner),
+        assert_eq!(
+            seen_pins.lock().clone(),
+            Some(Vec::new()),
+            "while the probe was in flight nothing was pinned"
+        );
+        assert!(
+            journal.is_paired("agent-x"),
+            "control: promoted after the proof"
+        );
+        assert!(
+            pinned_aliases(dir.path()).is_empty(),
+            "a pairing never writes the operator roster"
+        );
+        assert_eq!(owner.requests.lock()[0].tuple.generation, proof.generation);
+        assert_eq!(
+            owner
+                .handoffs
+                .lock()
+                .iter()
+                .map(|t| (t.ceremony, t.alias.clone()))
+                .collect::<Vec<_>>(),
+            [(id, "agent-x".to_owned())],
+            "the ordinary route was handed to the running owner before the pairing was reported"
+        );
+    }
+
+    /// R3-262-01: "paired" is reported only once the running owner has installed the
+    /// ordinary route. When it cannot, the pairing is saved and trusted and is reported
+    /// as exactly that (never as ready, never as "nothing was trusted").
+    #[test]
+    fn a_pairing_is_not_ready_before_the_running_owner_has_its_route() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let owner = FakeOwner::new(vec![proved(proof, 3)]);
+        *owner.handoff.lock() = HandOff::Refused("the daemon is stopping".to_owned());
+        *owner.readiness.lock() = Readiness::NotInstalled("the daemon is stopping".to_owned());
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::SavedNotLive { detail } = &outcome else {
+            panic!("a route that was never installed was reported ready: {outcome:?}");
+        };
+        assert!(detail.contains("the daemon is stopping"), "{detail}");
+        assert!(
+            journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty(),
+            "the pairing itself is durable, in the journal and not in the roster"
+        );
+        let statement = PairEnding::SavedNotLive {
+            detail: detail.clone(),
+        }
+        .statement("agent-x");
+        assert!(
+            statement.contains("not ready") && !statement.contains("Nothing was trusted"),
+            "{statement}"
+        );
+    }
+
+    /// B02: a finalization that lacks any evidence never pins, and says so.
+    #[test]
+    fn a_grant_without_its_evidence_is_never_admitted() {
+        for (label, answers) in [
+            ("no owner", vec![OwnerProof::NoOwner]),
+            ("not yet", vec![OwnerProof::NotYet("not yet".into())]),
         ] {
             let dir = tempfile::tempdir().expect("dir");
             let (journal, id) = provisional(dir.path());
-            let bad = owner(step.clone(), probe.clone());
-            let outcome = conclude(&journal, &bad, &id, "agent-x", budget, pause);
+            let owner = FakeOwner::new(answers);
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+            assert!(
+                matches!(
+                    outcome,
+                    Conclusion::Withdrawn {
+                        unresolved: false,
+                        ..
+                    }
+                ),
+                "{label}: {outcome:?}"
+            );
+            assert!(
+                pinned_aliases(dir.path()).is_empty() && !journal.is_paired("agent-x"),
+                "{label}: the peer was left admitted"
+            );
+            assert!(!journal.any_paired(), "{label}: nothing is paired");
+            assert!(
+                !journal.proving_peer(
+                    &crate::domain::models::PeerId::parse(
+                        &journal.grant(&id).unwrap().unwrap().remote
+                    )
+                    .unwrap()
+                ),
+                "{label}: the probe-only grant ended too"
+            );
+        }
+    }
+
+    /// RR-262-34: an answer that is not for this grant's key, relay or generation never
+    /// yields "Paired", whatever the owner says about the round trip.
+    #[test]
+    fn an_answer_for_another_key_relay_or_generation_is_not_a_pairing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (probe, id) = provisional(dir.path());
+        let right = evidence(&probe, &id);
+        let other_peer = crate::domain::models::PeerId::from_public_key(&public_key(&key(8)).0)
+            .expect("peer")
+            .as_str()
+            .to_owned();
+        for wrong in [
+            Proof {
+                peer: other_peer,
+                ..right.clone()
+            },
+            Proof {
+                relay: "https://elsewhere.example/".into(),
+                ..right.clone()
+            },
+            Proof {
+                generation: right.generation + 1,
+                ..right.clone()
+            },
+            Proof {
+                ceremony: Hex([9; 16]),
+                ..right.clone()
+            },
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let owner = FakeOwner::new(vec![proved(wrong.clone(), 1)]);
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
             assert!(
                 matches!(outcome, Conclusion::Withdrawn { .. }),
-                "{step:?}/{probe:?}: {outcome:?}"
+                "{wrong:?}: {outcome:?}"
             );
             assert!(
-                !journal.paired_route_ready("agent-x") && !journal.is_paired("agent-x"),
-                "{step:?}/{probe:?}: the pin was left admitted"
+                pinned_aliases(dir.path()).is_empty() && !journal.any_paired(),
+                "{wrong:?} produced trust"
             );
-            assert!(!journal.any_paired(), "nothing is paired");
         }
+    }
+
+    /// RR-262-34: a revoke that lands between the probe and the promotion cannot be
+    /// overtaken by the proof: the grant is fenced, the proof is refused, nothing is
+    /// pinned.
+    #[test]
+    fn a_revoke_during_the_probe_leaves_nothing_paired() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![proved(proof, 2)]);
+        let racing = PairJournal::for_workspace(dir.path());
+        owner.during = Box::new(move || {
+            racing.revoke("agent-x").expect("revoke");
+        });
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        // The peer did answer, so this is not "never answered": it is a proven pairing
+        // that was ended before it could be saved.
+        let Conclusion::NotPromoted { detail, unresolved } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!unresolved, "{detail}");
+        assert!(
+            detail.contains("No operator pin for agent-x") && detail.contains("recorded as ended"),
+            "the detail is read from the files: {detail}"
+        );
+        assert!(pinned_aliases(dir.path()).is_empty() && !journal.any_paired());
+        assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
+    }
+
+    /// R3-262-05: a promotion that wrote the route and then could not record its marker
+    /// (the ledger write fails from then on) is reported from what is actually on disk: the
+    /// route is there, no pin is (a pairing never writes one), the ledger says half saved,
+    /// and nothing is authority until the marker. Never "nothing was trusted", never
+    /// "paired".
+    #[test]
+    fn a_route_that_landed_before_its_marker_failed_is_reported_as_uncertain_never_paired() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![proved(proof, 5)]);
+        let racing = journal.clone();
+        // The promotion's intent (the next write) is recorded; the write that marks it
+        // done, and every one after it, fails with nothing written.
+        owner.during = Box::new(move || racing.fail_saves(1, false));
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::Uncertain { detail } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            detail.contains("No operator pin for agent-x naming this peer")
+                && detail.contains("a paired route for it is on file")
+                && detail.contains("half saved")
+                && detail.contains("rustain peer revoke agent-x"),
+            "{detail}"
+        );
+        assert!(
+            pinned_aliases(dir.path()).is_empty(),
+            "no pin is ever written"
+        );
+        assert!(
+            !journal.is_paired("agent-x"),
+            "and the ledger never said so"
+        );
+        let statement = PairEnding::Uncertain {
+            detail: detail.clone(),
+        }
+        .statement("agent-x");
+        assert!(
+            !statement.contains("Nothing was trusted") && !statement.contains("kept nothing"),
+            "{statement}"
+        );
+        assert!(
+            owner.handoffs.lock().is_empty(),
+            "not ready, so not handed off"
+        );
+        // Control: once writes work again the next recovery finishes it.
+        journal.heal_saves();
+        journal.recover().expect("recovery");
+        assert!(journal.is_paired("agent-x"));
+    }
+
+    /// R3-262-05: a write that reached the disk and still reported an error (the
+    /// directory sync after the rename) is recognized from the files as the saved
+    /// pairing it is: reported paired after the handoff, not withdrawn.
+    #[test]
+    fn a_marker_that_landed_despite_its_error_is_recognized_as_saved() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![proved(proof, 6)]);
+        let racing = journal.clone();
+        owner.during = Box::new(move || racing.fail_saves(1, true));
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        assert!(
+            matches!(outcome, Conclusion::Paired { rtt_ms: 6, .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.handoffs.lock().len(), 1);
+        journal.heal_saves();
+        assert!(journal.is_paired("agent-x"));
+    }
+
+    /// R3-262-05: a route another writer changed while the pairing was proven ends the
+    /// grant, and the report says what is on file: the independent route stands, no pin
+    /// was written, nothing is trusted by this pairing.
+    #[test]
+    fn a_route_that_changed_is_reported_with_what_stays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![proved(proof, 2)]);
+        let (reach, config) = (
+            crate::infrastructure::paths::workspace_p2p_reach_path(dir.path()),
+            crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+        );
+        let peer =
+            crate::domain::models::PeerId::from_public_key(&public_key(&key(5)).0).expect("peer");
+        owner.during = Box::new(move || {
+            // The operator's own pin and a refreshed address for the same peer.
+            let x = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                public_key(&key(5)).0,
+            );
+            let pinned = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
+            crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
+                &config, "agent-x", &pinned,
+            )
+            .expect("pin");
+            let newer = crate::adapters::iroh::relay_only_address(
+                &public_key(&key(5)).0,
+                "https://refreshed.example/",
+            )
+            .expect("address");
+            crate::adapters::peer_authority::raw::p2p_reach::record_peer_reach(
+                &reach, &config, "agent-x", &peer, &newer, 2,
+            )
+            .expect("refresh");
+        });
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::NotPromoted { detail, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            detail.contains("route for this peer changed")
+                && detail.contains(
+                    "A pin for agent-x naming this peer IS on this machine's operator roster"
+                )
+                && detail.contains("no paired route for it is on file"),
+            "{detail}"
+        );
+        assert!(!journal.is_paired("agent-x"));
+    }
+
+    /// RR-262-33: a failed proof removes only what this ceremony wrote. A pin the
+    /// operator already had for the same key stays, and so does one that replaced it.
+    #[test]
+    fn a_failed_proof_never_removes_a_pin_it_did_not_write() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let peer = public_key(&key(5));
+        let x = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, peer.0);
+        let mine = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
+        crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            "agent-x",
+            &mine,
+        )
+        .expect("the operator's own pin");
+        let owner = FakeOwner::new(vec![OwnerProof::NotYet("no answer".into())]);
+        assert!(matches!(
+            conclude(&journal, &owner, &id, BUDGET, PAUSE),
+            Conclusion::Withdrawn {
+                unresolved: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            pinned_aliases(dir.path()),
+            ["agent-x"],
+            "the operator's pin stays"
+        );
+    }
+
+    /// RR-262-33: when the end of the pending grant cannot be recorded the surface
+    /// says so, and the peer is still not trusted with anything.
+    #[test]
+    fn a_cleanup_that_cannot_be_recorded_is_reported_unresolved() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let mut owner = FakeOwner::new(vec![OwnerProof::NotYet("no answer".into())]);
+        let ledger = crate::infrastructure::paths::workspace_p2p_pairing_path(dir.path());
+        owner.during = Box::new(move || {
+            std::fs::write(&ledger, "{ not json").expect("damage the journal");
+        });
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::Withdrawn { detail, unresolved } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            unresolved,
+            "cleanup failure is not 'it kept nothing': {detail}"
+        );
+        assert!(detail.contains("could not record"), "{detail}");
+        assert!(
+            pinned_aliases(dir.path()).is_empty() && !journal.any_paired(),
+            "an unreadable journal admits nobody"
+        );
+    }
+
+    /// Item 6: ending a grant runs recovery, which can finish a proven promotion that
+    /// was only partly written. The reconciled durable state is what is reported: the
+    /// pairing is then paired, never "withdrawn" while its marker and route are in place.
+    #[test]
+    fn a_withdrawal_reports_the_reconciled_durable_state() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        let proof = PairJournal::proof_for(&grant);
+        // The promotion's intent is recorded and the process died before the pin.
+        journal.stage_commit(&id).expect("intent");
+        assert!(pinned_aliases(dir.path()).is_empty());
+        let owner = FakeOwner::new(vec![OwnerProof::NoOwner]);
+        let outcome = after_proof(
+            &journal,
+            &owner,
+            &grant,
+            (&proof, 9),
+            "later failure".into(),
+        );
+        assert!(
+            matches!(outcome, Conclusion::Paired { rtt_ms: 9, .. }),
+            "recovery finished the promotion; reporting withdrawn would be false: {outcome:?}"
+        );
+        assert!(journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty());
+        assert_eq!(owner.handoffs.lock().len(), 1, "and it was handed off");
+        // Control: a grant nothing proved is withdrawn.
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        assert!(matches!(
+            withdraw(&journal, &grant, "no answer".into()),
+            Conclusion::Withdrawn {
+                unresolved: false,
+                ..
+            }
+        ));
+        assert!(pinned_aliases(dir.path()).is_empty());
+    }
+
+    /// R3-262-05: "recorded as saved" is not "paired". A promoted grant whose route is no
+    /// longer on file (removed by hand while the failure was being handled) is not reported
+    /// paired, is not handed off, and the report says what is on file.
+    #[test]
+    fn a_promoted_grant_that_lost_its_route_is_not_reported_paired() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let grant = journal.begin_proving(&id).expect("proving").expect("grant");
+        let proof = PairJournal::proof_for(&grant);
+        assert_eq!(
+            journal.promote(&proof).expect("promoted"),
+            GrantState::Committed
+        );
+        let peer =
+            crate::domain::models::PeerId::from_public_key(&public_key(&key(5)).0).expect("peer");
+        crate::adapters::peer_authority::raw::p2p_reach::clear_paired_reach(
+            &crate::infrastructure::paths::workspace_p2p_reach_path(dir.path()),
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            &["agent-x".to_owned()],
+            Some(&peer),
+        )
+        .expect("the saved route is removed by hand");
+        let owner = FakeOwner::new(vec![OwnerProof::NoOwner]);
+        let outcome = after_proof(
+            &journal,
+            &owner,
+            &grant,
+            (&proof, 4),
+            "later failure".into(),
+        );
+        let Conclusion::Uncertain { detail } = &outcome else {
+            panic!("a pairing with no route behind it was reported paired: {outcome:?}");
+        };
+        assert!(
+            detail.contains("no paired route for it is on file")
+                && detail.contains("recorded as saved"),
+            "{detail}"
+        );
+        assert!(owner.handoffs.lock().is_empty(), "nothing was handed off");
+    }
+
+    /// R3-262-01 / R6: the handoff's outcome is exact. A reply that never arrived is
+    /// **unknown** and is settled by asking the owner about this very tuple: confirmed
+    /// ready is paired, confirmed not installed is saved-not-live, an unanswered question is
+    /// readiness unknown. A refusal is a refusal. The sentences differ from one another.
+    #[test]
+    fn a_lost_acknowledgement_is_unknown_and_distinguished_from_a_refusal() {
+        let cases = [
+            (
+                HandOff::Unknown("the connection closed".into()),
+                Readiness::Ready,
+                "paired",
+            ),
+            (
+                HandOff::Unknown("the connection closed".into()),
+                Readiness::NotInstalled("no route held".into()),
+                "saved-not-live",
+            ),
+            (
+                HandOff::Unknown("the connection closed".into()),
+                Readiness::Unknown("the daemon did not answer".into()),
+                "readiness-unknown",
+            ),
+            (
+                HandOff::Refused("the daemon is stopping".into()),
+                Readiness::NotInstalled("the daemon is stopping".into()),
+                "saved-not-live",
+            ),
+        ];
+        let mut texts = Vec::new();
+        for (answer, readiness, expected) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let proof = evidence(&journal, &id);
+            let owner = FakeOwner::new(vec![proved(proof, 3)]);
+            *owner.handoff.lock() = answer.clone();
+            *owner.readiness.lock() = readiness;
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+            let (kind, detail) = match &outcome {
+                Conclusion::Paired { .. } => ("paired", String::new()),
+                Conclusion::SavedNotLive { detail } => ("saved-not-live", detail.clone()),
+                Conclusion::ReadinessUnknown { detail } => ("readiness-unknown", detail.clone()),
+                other => panic!("{answer:?}: {other:?}"),
+            };
+            assert_eq!(kind, expected, "{answer:?}: {outcome:?}");
+            assert!(
+                journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty(),
+                "in every case the pairing itself is saved and joined, with no roster pin"
+            );
+            texts.push(detail);
+        }
+        // A lost reply says the reply was lost; a refusal says it was refused.
+        assert!(
+            texts[1].contains("did not answer the handoff"),
+            "{}",
+            texts[1]
+        );
+        assert!(texts[3].contains("refused to install"), "{}", texts[3]);
+        assert!(
+            texts[2].contains("unknown") && !texts[2].contains("does not hold"),
+            "{}",
+            texts[2]
+        );
+    }
+
+    /// R3-262-01: a refusal because the pairing was revoked (or replaced) first is
+    /// settled from one snapshot and describes what the files hold **now**; the old
+    /// pairing is never reported saved, trusted, ready or paired, and its lease ends.
+    #[test]
+    fn a_handoff_refused_after_a_revoke_describes_the_current_facts_not_the_old_pairing() {
+        for acknowledged in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let proof = evidence(&journal, &id);
+            let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+            // The revoke lands after the promotion and before the handoff is judged.
+            let racing = PairJournal::for_workspace(dir.path());
+            owner.before_handoff = Box::new(move || {
+                racing.revoke("agent-x").expect("revoke");
+            });
+            *owner.handoff.lock() = if acknowledged {
+                // Even an owner that acknowledged cannot make a revoked pairing paired.
+                HandOff::Done
+            } else {
+                HandOff::Refused("that pairing is no longer current".into())
+            };
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+            let Conclusion::Ended { detail } = &outcome else {
+                panic!("acknowledged {acknowledged}: {outcome:?}");
+            };
+            assert!(
+                detail.contains("No operator pin for agent-x")
+                    && detail.contains("recorded as ended"),
+                "{detail}"
+            );
+            assert!(!journal.is_paired("agent-x") && pinned_aliases(dir.path()).is_empty());
+            assert_eq!(
+                owner.removed.lock().len(),
+                1,
+                "the ended pairing's lease was not ended"
+            );
+            let statement = PairEnding::Ended {
+                detail: detail.clone(),
+            }
+            .statement("agent-x");
+            assert!(
+                statement.contains("no longer stands") && !statement.contains("is trusted"),
+                "{statement}"
+            );
+        }
+    }
+
+    /// R5-262-04: a revoke that lands **between** the saved-facts read and the owner's
+    /// "ready" answer (after a lost acknowledgement) is never reported as a pairing: the
+    /// exact tuple is revalidated at the final boundary. Control: nothing changed.
+    #[test]
+    fn a_revoke_between_the_facts_and_the_ready_answer_is_not_reported_paired() {
+        for revoke in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let (journal, id) = provisional(dir.path());
+            let proof = evidence(&journal, &id);
+            let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+            let racing = PairJournal::for_workspace(dir.path());
+            if revoke {
+                owner.during_ready = Box::new(move || {
+                    racing.revoke("agent-x").expect("revoke");
+                });
+            }
+            *owner.handoff.lock() = HandOff::Unknown("the connection closed".into());
+            *owner.readiness.lock() = Readiness::Ready;
+            let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+            if revoke {
+                assert!(matches!(outcome, Conclusion::Ended { .. }), "{outcome:?}");
+                assert!(!journal.is_paired("agent-x"));
+            } else {
+                assert!(
+                    matches!(outcome, Conclusion::Paired { .. }),
+                    "control: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// R6-262-05: a refusal or an unanswered readiness question is not followed by words
+    /// from the earlier read either: a revoke between the facts and the reply is
+    /// reported from the files as they are then, never as "saved and trusted".
+    #[test]
+    fn a_revoke_during_a_negative_or_unknown_readiness_reply_is_not_reported_saved_and_trusted() {
+        for reply in [
+            Readiness::NotInstalled("not held".into()),
+            Readiness::Unknown("no answer".into()),
+        ] {
+            for revoke in [true, false] {
+                let dir = tempfile::tempdir().expect("dir");
+                let (journal, id) = provisional(dir.path());
+                let proof = evidence(&journal, &id);
+                let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+                let racing = PairJournal::for_workspace(dir.path());
+                if revoke {
+                    owner.during_ready = Box::new(move || {
+                        racing.revoke("agent-x").expect("revoke");
+                    });
+                }
+                *owner.handoff.lock() = HandOff::Unknown("the connection closed".into());
+                *owner.readiness.lock() = reply.clone();
+                let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+                if revoke {
+                    assert!(
+                        matches!(outcome, Conclusion::Ended { .. }),
+                        "{reply:?}: {outcome:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            Conclusion::SavedNotLive { .. } | Conclusion::ReadinessUnknown { .. }
+                        ),
+                        "control {reply:?}: {outcome:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// R2 / R6: a roster that cannot be read after the handoff is **unknown**: neither
+    /// "trusted" nor "no pin".
+    #[test]
+    fn a_roster_that_cannot_be_read_after_the_handoff_is_unknown_never_absent() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let mut owner = FakeOwner::new(vec![proved(proof, 3)]);
+        let config = crate::infrastructure::paths::workspace_p2p_config_path(dir.path());
+        owner.before_handoff = Box::new(move || {
+            std::fs::write(&config, "{ not json").expect("damage the roster");
+        });
+        *owner.handoff.lock() = HandOff::Unknown("the connection closed".into());
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let (Conclusion::Ended { detail } | Conclusion::Uncertain { detail }) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            detail.contains("is unknown") && !detail.contains("No operator pin for agent-x"),
+            "an unreadable roster was reported as absence: {detail}"
+        );
+    }
+
+    /// R3-262-05 / R2 at the session: the marker's directory sync fails after its rename.
+    /// The ledger reads `Committed`, and still nothing may be reported saved, paired or
+    /// handed off; the outcome says what is unknown.
+    #[test]
+    fn a_failed_directory_sync_after_the_marker_is_uncertain_and_never_paired() {
+        use crate::adapters::peer_authority::raw::p2p_config::dir_sync_fault;
+        // How many directory syncs the work after the probe makes on a twin that succeeds.
+        let twin = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(twin.path());
+        let rustain = twin.path().join(".rustain");
+        let mut owner = FakeOwner::new(vec![proved(evidence(&journal, &id), 3)]);
+        let started = Arc::new(parking_lot::Mutex::new(0_usize));
+        let slot = Arc::clone(&started);
+        let counted = rustain.clone();
+        owner.during = Box::new(move || *slot.lock() = dir_sync_fault::attempts(&counted));
+        assert!(matches!(
+            conclude(&journal, &owner, &id, BUDGET, PAUSE),
+            Conclusion::Paired { .. }
+        ));
+        let total = dir_sync_fault::attempts(&rustain) - *started.lock();
+        // After the probe: barrier and intent, barrier, route, marker, the barrier that
+        // reads the result back, and the snapshot the handoff is judged on.
+        assert_eq!(total, 7, "the sequence of syncs changed: {total}");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let rustain = dir.path().join(".rustain");
+        let mut owner = FakeOwner::new(vec![proved(evidence(&journal, &id), 3)]);
+        let armed = rustain.clone();
+        // The marker's sync is the fifth after the probe: four succeed, then every sync
+        // fails until it is healed.
+        owner.during = Box::new(move || dir_sync_fault::inject_after(&armed, 4, None));
+        let outcome = conclude(&journal, &owner, &id, BUDGET, PAUSE);
+        let Conclusion::Uncertain { detail } = &outcome else {
+            panic!("an undurable marker was reported as {outcome:?}");
+        };
+        assert!(
+            detail.contains("could not be confirmed")
+                && detail.contains("is unknown")
+                && !detail.contains("is recorded as saved"),
+            "{detail}"
+        );
+        assert!(
+            owner.handoffs.lock().is_empty(),
+            "handed off on unconfirmed state"
+        );
+        assert!(!journal.is_paired("agent-x"));
+        // Control: the real barrier succeeds, and the same files are the pairing.
+        dir_sync_fault::heal(&rustain);
+        assert!(journal.is_paired("agent-x"));
+    }
+
+    /// RR-262-36: a *no* names the comparison it answers; a delayed one for an earlier
+    /// comparison, or a stray zero, is not a cancellation of the next.
+    #[test]
+    fn a_no_cancels_only_the_comparison_it_names() {
+        assert!(
+            cancels(Command::No { decision: 13 }, 13),
+            "control: its own comparison"
+        );
+        assert!(
+            !cancels(Command::No { decision: 11 }, 13),
+            "a delayed no for the first"
+        );
+        assert!(!cancels(Command::No { decision: 0 }, 13), "a stray zero");
+        assert!(
+            !cancels(Command::No { decision: 13 }, 0),
+            "a no for words not yet shown"
+        );
+        assert!(
+            cancels(Command::No { decision: 0 }, 0),
+            "before the words: a leave"
+        );
+        assert!(
+            !cancels(Command::Yes { decision: 13 }, 13),
+            "a yes is not a no"
+        );
     }
 }

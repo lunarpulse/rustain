@@ -25,12 +25,27 @@ use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 
-use rustain::adapters::p2p_config::{
-    load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
+use rustain::adapters::peer_authority::{
+    pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
 };
 use rustain::domain::models::{P2pConfigState, PeerTicket};
 use rustain::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 use rustain::infrastructure::paths::workspace_p2p_config_path;
+
+/// The operator's removal, as `rustain peer revoke` makes it: the workspace is the
+/// roster's grandparent (`<workspace>/.rustain/p2p.json`).
+fn remove_peer_from_workspace_config(path: &std::path::Path, alias: &str) -> Result<(), String> {
+    use rustain::adapters::peer_authority::{Pairings, RevokeOutcome};
+    let workspace = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("a workspace");
+    match Pairings::for_workspace(workspace).revoke(alias) {
+        Ok(RevokeOutcome::Refused(why)) => Err(why),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 const NOW: i64 = 1_760_000_000;
 

@@ -637,7 +637,7 @@ fn write_config(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 /// `listen` key the operator never wrote, or reorders `agents`.
 #[test]
 fn the_writer_preserves_spelling_defaults_and_order() {
-    use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = write_config(
@@ -685,7 +685,7 @@ fn the_writer_preserves_spelling_defaults_and_order() {
         "leaf order inside an untouched key must survive: {entry}"
     );
     // And the file still parses through the SHIPPED loader.
-    match rustain::adapters::p2p_config::load_workspace_p2p_config(&path) {
+    match rustain::adapters::peer_authority::roster_at(&path) {
         rustain::domain::models::P2pConfigState::Present(peers) => {
             assert_eq!(peers.len(), 3);
         }
@@ -696,7 +696,7 @@ fn the_writer_preserves_spelling_defaults_and_order() {
 /// An explicit `"listen": true` the operator DID write survives, in place.
 #[test]
 fn the_writer_preserves_a_listen_flag_the_operator_wrote() {
-    use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = write_config(dir.path(), "{\n  \"listen\": true,\n  \"agents\": {}\n}\n");
@@ -708,7 +708,7 @@ fn the_writer_preserves_a_listen_flag_the_operator_wrote() {
         "top-level key order must survive: {after}"
     );
     assert!(
-        rustain::adapters::p2p_config::p2p_listener_requested(&path).expect("read listen"),
+        rustain::adapters::peer_authority::listener_requested(&path).expect("read listen"),
         "the listener flag must still read as true"
     );
 }
@@ -721,7 +721,7 @@ fn the_writer_preserves_a_listen_flag_the_operator_wrote() {
 /// behind.
 #[test]
 fn the_writer_is_atomic_and_not_world_readable() {
-    use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join(".rustain").join("p2p.json");
@@ -746,13 +746,26 @@ fn the_writer_is_atomic_and_not_world_readable() {
     }
 }
 
+/// The operator's removal, as `rustain peer revoke` makes it: the workspace is the
+/// roster's grandparent (`<workspace>/.rustain/p2p.json`).
+fn remove_peer_from_workspace_config(path: &std::path::Path, alias: &str) -> Result<(), String> {
+    use rustain::adapters::peer_authority::{Pairings, RevokeOutcome};
+    let workspace = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("a workspace");
+    match Pairings::for_workspace(workspace).revoke(alias) {
+        Ok(RevokeOutcome::Refused(why)) => Err(why),
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// A file that does not parse is not a file to overwrite — the writer refuses
 /// and leaves it byte-identical.
 #[test]
 fn the_writer_refuses_an_unparseable_file_without_touching_it() {
-    use rustain::adapters::p2p_config::{
-        pin_peer_in_workspace_config, remove_peer_from_workspace_config,
-    };
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let original = "{ this is not json";
@@ -770,7 +783,7 @@ fn the_writer_refuses_an_unparseable_file_without_touching_it() {
 
 #[test]
 fn the_writer_refuses_well_formed_but_invalid_config_without_touching_it() {
-    use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     for (case, original) in [
         (
@@ -804,7 +817,7 @@ fn the_writer_refuses_well_formed_but_invalid_config_without_touching_it() {
 
 #[test]
 fn the_writer_rejects_blank_aliases_and_treats_kid_as_metadata() {
-    use rustain::adapters::p2p_config::pin_peer_in_workspace_config;
+    use rustain::adapters::peer_authority::pin as pin_peer_in_workspace_config;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join(".rustain").join("p2p.json");
@@ -833,7 +846,9 @@ fn the_writer_rejects_blank_aliases_and_treats_kid_as_metadata() {
 
 #[test]
 fn the_loader_and_writer_refuse_one_identity_under_two_aliases() {
-    use rustain::adapters::p2p_config::{load_workspace_p2p_config, pin_peer_in_workspace_config};
+    use rustain::adapters::peer_authority::{
+        pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
+    };
     use rustain::domain::models::P2pConfigState;
 
     let key = pinned_key_of(&fresh_ticket(153));
@@ -866,7 +881,9 @@ fn the_loader_and_writer_refuse_one_identity_under_two_aliases() {
 fn concurrent_config_rewrites_preserve_every_successful_update() {
     use std::sync::{Arc, Barrier};
 
-    use rustain::adapters::p2p_config::{load_workspace_p2p_config, pin_peer_in_workspace_config};
+    use rustain::adapters::peer_authority::{
+        pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
+    };
     use rustain::domain::models::P2pConfigState;
 
     const WRITERS: usize = 8;
@@ -1542,7 +1559,7 @@ fn the_surface_names_no_tier() {
         "src/domain/models/peer_reach.rs",
         "src/domain/services/peer_reach_filter.rs",
         "src/domain/services/refusal_quota.rs",
-        "src/adapters/p2p_reach.rs",
+        "src/adapters/peer_authority/p2p_reach.rs",
         // Story 18.4c's own modules.
         "src/domain/models/relay.rs",
         "src/adapters/relay_config.rs",

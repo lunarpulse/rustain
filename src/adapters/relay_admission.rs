@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::adapters::p2p_config::parse_workspace_p2p_config;
+use crate::adapters::peer_authority::roster_codec::parse_workspace_p2p_config;
 use crate::domain::models::PeerId;
 use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 
@@ -958,7 +958,7 @@ mod pair_transaction {
     use sha2::{Digest as _, Sha256};
 
     use super::{ROSTER_MAX_BYTES, safe};
-    use crate::adapters::p2p_config::{
+    use crate::adapters::peer_authority::roster_codec::{
         AgentEntry, PinConflict, PinDecision, SourceFacts, apply_pin, decide_pin, emit_p2p_config,
         parse_workspace_p2p_config, plan_write, read_ordered,
     };
@@ -1389,7 +1389,7 @@ mod pair_transaction {
         use base64::Engine as _;
 
         use super::*;
-        use crate::adapters::p2p_config::{
+        use crate::adapters::peer_authority::raw::p2p_config::{
             P2pConfigWriteLock, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
         };
         use crate::adapters::relay_admission::{ReasonClass, decide};

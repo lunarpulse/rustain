@@ -39,6 +39,7 @@ use crate::domain::models::{
     PeerIdentity, PermissionMode, SemanticMessageType, SendActionId, TeamProposalDecision,
     ToolRisk,
 };
+use crate::domain::services::pairing::AuthorityTuple;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 /// Current wire protocol version. Bump on ANY breaking frame-shape change so an
@@ -60,7 +61,23 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// Story 22.5 — `AttachSnapshot.effort`, `SetEffort` / `InspectEffort` and `EffortResult`;
 /// Story 23.9 — `Steer` and `SteerOutcome`. The version stays exact-match: a v16 peer on
 /// either side is refused with `VersionMismatch` before proof, registration or any grant.
-pub const PROTOCOL_VERSION: u32 = 17;
+/// v18 (Story 26.2, R7): the pairing owner IPC carries the whole authority tuple
+/// (`PairProbe`, `EndProof`, `FinishProof` and the new `Ready` name it; `Proved` and the
+/// new `Handed` return it). A v17 candidate built before the tuple spoke different shapes
+/// on the same version and failed *after* local persistence; the exact-match version makes
+/// either combination fail before any affected operation. Local IPC only: no peer wire
+/// changes.
+/// v19 (Story 26.2, route revision 46=A): the pairing authority moved from the operator
+/// roster to the pairing journal. The owner IPC keeps its shapes, but a v18 owner promotes a
+/// pairing by writing a roster pin and answers `Proved`, `Handed` and `Ready` from that pin,
+/// while this build's owner answers from the journal's union with the roster; two builds on
+/// either side of that change would agree on the frame and disagree on who may be paired,
+/// admitted or revoked. The exact-match version makes the combination fail at the handshake,
+/// before any affected operation. The same version carries the paired-conversation owner
+/// requests (Story 26.3: `Converse`, `Observe`, `Submitted`, `Events`), which no earlier build
+/// speaks: they ride with the first number that has them. Local IPC only: no peer wire
+/// changes.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1110,6 +1127,40 @@ pub enum PeerOwnerRequest {
     StageRoute { alias: String },
     /// Drop the route and any warm connection of a peer whose pin was removed.
     RemoveRoute { peer: String },
+    /// Probe the peer of a **probe-only** pairing grant (RR-262-32/34). The owner
+    /// reads the grant from the pairing journal (never from the roster or the saved
+    /// routes), stages a live route from it, probes, and answers [`PeerOwnerOutcome::Proved`]
+    /// only for a reply that verified against that key over that grant's relay. The
+    /// caller names the grant's `peer` and `generation`; a request that does not
+    /// match the stored grant is refused.
+    PairProbe {
+        /// The authority tuple the caller holds.
+        tuple: AuthorityTuple,
+    },
+    /// End the **proof lease** of `tuple` (its probe-only grant ended without being
+    /// promoted), pinned or not. A proof lease is never an ordinary route; this never
+    /// touches one, nor another ceremony's lease, and a late end for another tuple is a
+    /// no-op.
+    EndProof {
+        /// The tuple whose lease ends.
+        tuple: AuthorityTuple,
+    },
+    /// The handoff of a **promoted** pairing: install the ordinary route of exactly
+    /// `tuple` in the running transport (the roster lock is held from the durable joined
+    /// snapshot through the installation and the ownership transfer), then end that
+    /// tuple's proof lease. Answers `Handed` for the same tuple only when it is live; a
+    /// pairing that was replaced or revoked first is refused, never acknowledged.
+    FinishProof {
+        /// The tuple handed off.
+        tuple: AuthorityTuple,
+    },
+    /// Whether the owner holds the ordinary route of exactly `tuple` right now: the
+    /// query that tells a lost acknowledgement from a refusal. `Handed` if so,
+    /// `Refused` if the owner has no such route.
+    Ready {
+        /// The tuple asked about.
+        tuple: AuthorityTuple,
+    },
     /// One paired-conversation message (Story 26.3). The text rides this local
     /// socket to the owner and nowhere else; every answer about it is body-free.
     Converse {
@@ -1177,6 +1228,26 @@ pub enum PeerOwnerOutcome {
     Done,
     /// Nothing was sent; `reason` is the operator-ready line.
     Refused { reason: String },
+    /// A [`PeerOwnerRequest::PairProbe`] was answered by the granted key over the
+    /// granted relay: what was proved, for the grant it was made for.
+    #[serde(rename_all = "camelCase")]
+    Proved {
+        /// The tuple the probe was made for (the evidence is a candidate for its route
+        /// revision, not proof that revision is committed).
+        tuple: Box<AuthorityTuple>,
+        /// The canonical relay URL observed for this exchange (an observation, not proof of every byte).
+        relay: String,
+        /// The measured round trip, in milliseconds.
+        rtt_ms: u64,
+    },
+    /// The owner could not observe what was asked (a busy control slot, an unreadable
+    /// file, a failed barrier): neither held nor refused.
+    Unknown { reason: String },
+    /// The handoff of exactly this tuple is done (or, for `Ready`, the owner holds it).
+    Handed {
+        /// The tuple acknowledged.
+        tuple: Box<AuthorityTuple>,
+    },
     /// A conversation message was handed to the conversation link (Story 26.3).
     /// Ids only; this says nothing about delivery.
     Submitted {
@@ -2706,7 +2777,7 @@ mod selection_version_tests {
 
     #[test]
     fn story19_23_selection_frame_round_trips_under_the_current_attach_protocol() {
-        assert_eq!(PROTOCOL_VERSION, 17);
+        assert_eq!(PROTOCOL_VERSION, 19);
         let frame = ClientFrame::TeamSend {
             request: "selection".into(),
             recipients: vec![],

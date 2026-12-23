@@ -203,10 +203,14 @@ pub enum PeerAction {
         /// The alias to show.
         alias: String,
     },
-    /// Remove a peer from the transport allowlist and record it.
+    /// Remove a peer from this host: its operator pin and its pairing, together.
     ///
-    /// Their next frame is refused with no restart. It does not close an open
-    /// connection and does not reach anything already delivered.
+    /// The target is resolved against both owners under one lock and a fence is
+    /// recorded before anything is removed; success is reported only after the
+    /// fence and both removals are durable. Their next frame is refused with no
+    /// restart. It does not close an open connection and does not reach anything
+    /// already delivered. A source that cannot be read, or a target that names two
+    /// peers, refuses and writes nothing.
     Revoke {
         /// An alias, or a peer id that a configured entry derives.
         target: String,

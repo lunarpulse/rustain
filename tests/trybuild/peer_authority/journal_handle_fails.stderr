@@ -1,0 +1,20 @@
+error[E0432]: unresolved import `rustain::adapters::peer_authority::PairJournal`
+   --> tests/trybuild/peer_authority/journal_handle_fails.rs:2:5
+    |
+  2 | use rustain::adapters::peer_authority::PairJournal;
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-----------
+    |                                        |
+    |                                        no `PairJournal` in `adapters::peer_authority`
+    |
+note: found an item that was configured out
+   --> src/adapters/peer_authority/mod.rs
+    |
+    | #[cfg(test)]
+    |       ---- the item is gated here
+    | pub(crate) type PairJournal = Pairings;
+    |                 ^^^^^^^^^^^
+help: a similar name exists in the module
+    |
+  2 - use rustain::adapters::peer_authority::PairJournal;
+  2 + use rustain::adapters::peer_authority::pair_journal;
+    |

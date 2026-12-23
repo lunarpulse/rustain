@@ -45,9 +45,7 @@ pub mod model_filter;
 #[cfg(feature = "models-dev")]
 pub mod models_dev;
 pub mod noop;
-pub mod p2p_config;
-pub mod p2p_reach;
-pub mod pair_journal;
+pub mod peer_authority;
 // Story 26.2 — the pairing rendezvous: wire types, TLS scopes, the registrar and
 // publisher services, the endpoint client. Linux-only (peer credentials, the
 // suspend-inclusive clock) and only in a build that can both serve a relay and

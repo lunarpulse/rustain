@@ -259,10 +259,7 @@ fn workspace_attempts_policy(workspace: &Path) -> bool {
     {
         return true;
     }
-    std::fs::read_to_string(dir.join("p2p.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|value| value.get("conversation").is_some())
+    crate::adapters::peer_authority::roster_has_root_key(workspace, "conversation")
 }
 
 #[cfg(test)]

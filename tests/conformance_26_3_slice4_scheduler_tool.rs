@@ -20,7 +20,7 @@ use rustain::adapters::daemon::server::conversation_scheduler::{
 use rustain::adapters::daemon::server::{
     Admission, ConversationReceiver, DaemonConversationHost, SenderConsent, VerifiedArrival,
 };
-use rustain::adapters::pair_journal::PairJournal;
+use rustain::adapters::peer_authority::Pairings;
 use rustain::adapters::rap::{
     AgentSigner, Answer, CONVERSATION_TOOL_NAME, ConversationHost, ConversationLink,
     ConversationTool, VerifiedPeerConsent, WIRE_VERSION, WorkspacePeerDirectory,
@@ -38,7 +38,7 @@ use rustain::domain::ports::{
     conversation_delivery::AttemptStore,
 };
 use rustain::domain::services::conversation_mailbox::{Boundary, IngestOutcome, Startup};
-use rustain::domain::services::pairing::Hex;
+use rustain::domain::services::pairing::{Hex, Proof};
 use rustain::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -640,6 +640,72 @@ impl PeerTransport for Scripted {
     }
 }
 
+/// A promoted pairing with `alias` for the peer holding `key`, made the way a ceremony makes it:
+/// recorded, proving, then promoted on matching evidence.
+fn pair(dir: &std::path::Path, ceremony: Hex<16>, alias: &str, key: [u8; 32]) {
+    let journal = Pairings::for_workspace(dir);
+    journal
+        .begin_pending(ceremony, alias, Hex(key))
+        .expect("begin pairing");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster accepts the peer");
+    journal
+        .promote(&Proof {
+            ceremony,
+            peer: grant.remote.clone(),
+            relay: String::new(),
+            generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
+        })
+        .expect("promote");
+}
+
+/// The conversation host answers "paired" from the typed union decision of the pairing
+/// authority, never from the journal alone: a pairing whose alias the operator roster now pins
+/// to another key is a conflict, unknown for both identities, and is no pairing here; so is
+/// one that was revoked. Remote conversation stays refused for both.
+#[tokio::test]
+async fn the_conversation_host_asks_the_union_decision_and_refuses_a_conflicted_or_revoked_pairing()
+{
+    use base64::Engine as _;
+    let rig = rig(false);
+    let remote = PeerId::from_public_key(&[3_u8; 32]).unwrap();
+    let ws = rig._dir.path().to_path_buf();
+    assert!(
+        rig.host.paired(&remote).await.is_some(),
+        "control: a promoted pairing is a pairing"
+    );
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    std::fs::write(
+        ws.join(".rustain/p2p.json"),
+        format!(r#"{{"agents":{{"srv":{{"pinnedKey":{{"alg":"EdDSA","x":"{x}"}}}}}}}}"#),
+    )
+    .unwrap();
+    assert!(
+        rig.host.paired(&remote).await.is_none(),
+        "a pairing the roster contradicts was served as paired"
+    );
+    // Remove the contradiction by the operator's own revoke of the other key, then revoke
+    // the pairing itself.
+    std::fs::remove_file(ws.join(".rustain/p2p.json")).unwrap();
+    assert!(
+        rig.host.paired(&remote).await.is_some(),
+        "the conflict healed"
+    );
+    Pairings::for_workspace(&ws).revoke("srv").unwrap();
+    assert!(
+        rig.host.paired(&remote).await.is_none(),
+        "a revoked pairing was served as paired"
+    );
+}
+
 struct Rig {
     _dir: tempfile::TempDir,
     _store: tempfile::TempDir,
@@ -654,11 +720,7 @@ fn rig(agent_sends: bool) -> Rig {
     let store = tempfile::tempdir().unwrap();
     let remote_key = [3_u8; 32];
     let remote = PeerId::from_public_key(&remote_key).unwrap();
-    let journal = PairJournal::for_workspace(dir.path());
-    journal
-        .begin_pending(Hex([1; 16]), "srv", Hex(remote_key))
-        .unwrap();
-    journal.commit(&Hex([1; 16])).unwrap();
+    pair(dir.path(), Hex([1; 16]), "srv", remote_key);
     let text = format!(
         "[tools.config.conversation]\nenabled = true\n[tools.config.conversation.peers.{}]\n\
          accept = \"allow\"\nagent_sends = {agent_sends}\n",

@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::Engine as _;
 use rustain::adapters::iroh::{IrohPeerIngress, IrohPeerTransport, PeerIngressError};
-use rustain::adapters::p2p_config::p2p_listener_requested;
+use rustain::adapters::peer_authority::listener_requested as p2p_listener_requested;
 use rustain::adapters::rap::{
     AgentSigner, VerifiedPeerConsent, VerifiedPeerConsumer, VerifiedPeerFrameHandler, entry_hash,
 };
@@ -443,6 +443,430 @@ async fn allowlist_removal_refuses_the_next_frame_on_the_same_open_connection() 
 
     client.shutdown().await.expect("shutdown client");
     server.shutdown().await.expect("shutdown server");
+}
+
+/// Story 26.2 RR-262-32: after both votes the peer is only *probe-only*. Its key is in
+/// no pin set, so ordinary inbound admission refuses its frames (the very frame that
+/// is accepted once matching evidence promoted the grant); a probe-only grant admits
+/// nothing but a probe.
+#[tokio::test]
+async fn a_probe_only_pairing_grant_admits_no_frame_until_it_is_promoted() {
+    use rustain::adapters::peer_authority::Pairings;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_allowlist_pins(tmp.path(), &[]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let signer = AgentSigner::from_signing_key(signing_key(23));
+    let peer = signer.identity().peer_id.clone();
+    let journal = Pairings::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster accepts the peer");
+    assert!(
+        journal.proving_peer(&peer),
+        "control: the probe path knows it"
+    );
+
+    let frame = signed_envelope(&signer, 1, Vec::new(), "probe-only", "while probe-only");
+    frames
+        .send(inbound(frame.clone(), &peer))
+        .await
+        .expect("queue frame");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a probe-only grant admitted a frame"
+    );
+    assert!(consumer.bodies().await.is_empty(), "nothing was delivered");
+
+    // Matching evidence promotes it; the same frame is then an ordinary pinned peer's.
+    let promoted = journal
+        .promote(&Proof {
+            ceremony,
+            peer: grant.remote.clone(),
+            relay: String::new(),
+            generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
+        })
+        .expect("promote");
+    assert_eq!(promoted, GrantState::Committed);
+    frames
+        .send(inbound(frame, &peer))
+        .await
+        .expect("queue frame");
+    assert_eq!(ingress.accept_next().await.expect("admitted"), 1);
+    assert_eq!(consumer.bodies().await.as_slice(), &["while probe-only"]);
+}
+
+/// Story 26.2 R5-262-01 at the receiver: a pairing is not authority until its committed
+/// marker is recorded. The crash image is the one a restart between the route and the marker
+/// leaves (the ledger still says `Committing`; the operator roster was never written): the
+/// very frame the committed pairing delivers is refused, an operator's own pin beside it is
+/// delivered throughout, and the recovery that records the marker restores the first.
+#[tokio::test]
+async fn a_pairing_without_its_committed_marker_delivers_no_frame_until_the_marker() {
+    use rustain::adapters::peer_authority::Pairings;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // An operator-owned pin first (seed 41): nobody's ceremony claims it.
+    write_allowlist_pins(tmp.path(), &[41]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let paired = AgentSigner::from_signing_key(signing_key(23));
+    let own = AgentSigner::from_signing_key(signing_key(41));
+    let (paired_peer, own_peer) = (
+        paired.identity().peer_id.clone(),
+        own.identity().peer_id.clone(),
+    );
+    let journal = Pairings::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("roster accepts");
+    assert_eq!(
+        journal
+            .promote(&Proof {
+                ceremony,
+                peer: grant.remote.clone(),
+                relay: String::new(),
+                generation: grant.generation,
+                alias: grant.alias.clone(),
+                route_rev: grant.route_new.clone(),
+            })
+            .expect("promote"),
+        GrantState::Committed
+    );
+    // Control: the committed pairing's frame is delivered.
+    let first = signed_envelope(&paired, 1, Vec::new(), "committed-1", "committed");
+    frames
+        .send(inbound(first.clone(), &paired_peer))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("admitted"), 1);
+
+    // The crash image: the marker is not recorded.
+    let ledger = tmp.path().join(".rustain/p2p-pairing.json");
+    let text = std::fs::read_to_string(&ledger).expect("ledger");
+    assert!(
+        text.contains("\"Committed\""),
+        "premise: the ledger's own spelling"
+    );
+    std::fs::write(&ledger, text.replace("\"Committed\"", "\"Committing\"")).expect("crash image");
+    let second = signed_envelope(
+        &paired,
+        2,
+        entry_hash(&first.header).expect("hash"),
+        "committed-2",
+        "after the crash",
+    );
+    frames
+        .send(inbound(second.clone(), &paired_peer))
+        .await
+        .expect("queue");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a pairing with no committed marker admitted a frame"
+    );
+    assert_eq!(consumer.bodies().await.as_slice(), &["committed"]);
+    // The operator's own pin is delivered throughout.
+    frames
+        .send(inbound(
+            signed_envelope(&own, 1, Vec::new(), "own-1", "own"),
+            &own_peer,
+        ))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("own pin admitted"), 1);
+
+    // The recovery records the marker: the same frame is then the pairing's.
+    journal.recover().expect("recover");
+    assert_eq!(
+        journal
+            .grant(&ceremony)
+            .expect("read")
+            .expect("grant")
+            .state,
+        GrantState::Committed
+    );
+    frames
+        .send(inbound(second, &paired_peer))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("admitted again"), 2);
+    assert_eq!(
+        consumer.bodies().await.as_slice(),
+        &["committed", "own", "after the crash"]
+    );
+}
+
+/// The crash image of a revoke: its fence is durable (every grant it covers ended, the removal
+/// owed) and the removal never ran.
+fn owe_revoke(workspace: &Path, alias: &str) {
+    let ledger = workspace.join(".rustain/p2p-pairing.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).expect("ledger")).expect("json");
+    let generation = doc["generation"].as_u64().expect("generation") + 1;
+    doc["generation"] = generation.into();
+    let fence = serde_json::json!({"alias": alias, "peer": null, "generation": generation});
+    doc["fences"]
+        .as_array_mut()
+        .expect("fences")
+        .push(fence.clone());
+    doc["revoking"]
+        .as_array_mut()
+        .expect("revoking")
+        .push(fence);
+    for grant in doc["grants"].as_object_mut().expect("grants").values_mut() {
+        if grant["alias"] == alias {
+            grant["state"] = "Cancelled".into();
+        }
+    }
+    std::fs::write(&ledger, doc.to_string()).expect("write ledger");
+}
+
+/// Story 26.2 R8b at the receiver: a peer whose revoke is **owed** (the fence is durable and
+/// the removal of its operator pin was interrupted) is refused on the very next frame, and
+/// again by a restarted receiver before any recovery ran; the recovery that finishes the
+/// removal keeps it refused. The operator's other pin is delivered throughout.
+#[tokio::test]
+async fn a_peer_whose_revoke_is_owed_is_refused_before_and_after_a_restart() {
+    use rustain::adapters::peer_authority::Pairings;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // The operator pins both peers; the pairing is the same alias and key as one of them:
+    // two independent owners, and one revoke removes both.
+    write_allowlist_pins(tmp.path(), &[41, 23]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let paired = AgentSigner::from_signing_key(signing_key(23));
+    let own = AgentSigner::from_signing_key(signing_key(41));
+    let (paired_peer, own_peer) = (
+        paired.identity().peer_id.clone(),
+        own.identity().peer_id.clone(),
+    );
+    let journal = Pairings::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster's identical pin is no conflict");
+    assert_eq!(
+        journal
+            .promote(&Proof {
+                ceremony,
+                peer: grant.remote.clone(),
+                relay: String::new(),
+                generation: grant.generation,
+                alias: grant.alias.clone(),
+                route_rev: grant.route_new.clone(),
+            })
+            .expect("promote"),
+        GrantState::Committed
+    );
+    let first = signed_envelope(&paired, 1, Vec::new(), "owed-1", "before the revoke");
+    frames
+        .send(inbound(first.clone(), &paired_peer))
+        .await
+        .expect("queue");
+    assert_eq!(
+        ingress.accept_next().await.expect("control: admitted"),
+        1,
+        "control"
+    );
+
+    // The revoke's fence is durable; the removal never ran (the interruption).
+    owe_revoke(tmp.path(), "client-23");
+    assert!(
+        std::fs::read_to_string(workspace_p2p_config_path(tmp.path()))
+            .expect("roster")
+            .contains("client-23"),
+        "premise: the operator pin is still on the roster"
+    );
+    let refused = |text: &'static str, sequence: u64, prev: Vec<u8>| {
+        signed_envelope(&paired, sequence, prev, text, text)
+    };
+    let second = refused("while owed", 2, entry_hash(&first.header).expect("hash"));
+    frames
+        .send(inbound(second, &paired_peer))
+        .await
+        .expect("queue");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a peer whose revoke is owed was admitted"
+    );
+    frames
+        .send(inbound(
+            signed_envelope(&own, 1, Vec::new(), "own-1", "own"),
+            &own_peer,
+        ))
+        .await
+        .expect("queue");
+    assert_eq!(ingress.accept_next().await.expect("own pin admitted"), 1);
+
+    // A restarted receiver (nothing remembered), before any recovery ran.
+    drop(ingress);
+    drop(frames);
+    let restarted = Pairings::for_workspace(tmp.path());
+    let (ingress, frames, consumer_after, _domain_rx) = hermetic_ingress(tmp.path());
+    frames
+        .send(inbound(
+            refused("after restart", 1, Vec::new()),
+            &paired_peer,
+        ))
+        .await
+        .expect("queue");
+    assert!(
+        matches!(
+            ingress.accept_next().await,
+            Err(PeerIngressError::Transport(_))
+        ),
+        "a restarted receiver admitted a peer whose revoke is owed"
+    );
+    // The recovery finishes the removal; the pin is gone and it stays refused.
+    restarted.recover().expect("recover");
+    assert!(
+        !std::fs::read_to_string(workspace_p2p_config_path(tmp.path()))
+            .expect("roster")
+            .contains("client-23"),
+        "the owed removal ran"
+    );
+    frames
+        .send(inbound(
+            refused("after recovery", 2, Vec::new()),
+            &paired_peer,
+        ))
+        .await
+        .expect("queue");
+    assert!(matches!(
+        ingress.accept_next().await,
+        Err(PeerIngressError::Transport(_))
+    ));
+    assert_eq!(
+        consumer.bodies().await.as_slice(),
+        &["before the revoke", "own"]
+    );
+    assert!(consumer_after.bodies().await.is_empty());
+}
+
+/// The control: the operator's own pin of the **same key** is an independent owner of the
+/// peer. Ending a pairing ceremony for it (an aborted re-pair, a replacement) never refuses
+/// its frames or removes the pin; only `peer revoke`, which removes both owners, does.
+#[tokio::test]
+async fn an_independent_same_key_pin_keeps_delivering_until_the_revoke_removes_both_owners() {
+    use rustain::adapters::peer_authority::Pairings;
+    use rustain::domain::services::pairing::{GrantState, Hex, Proof};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_allowlist_pins(tmp.path(), &[23]);
+    let (ingress, frames, consumer, _domain_rx) = hermetic_ingress(tmp.path());
+    let signer = AgentSigner::from_signing_key(signing_key(23));
+    let peer = signer.identity().peer_id.clone();
+    let journal = Pairings::for_workspace(tmp.path());
+    let ceremony = Hex([1_u8; 16]);
+    journal
+        .begin_pending(
+            ceremony,
+            "client-23",
+            Hex(signing_key(23).verifying_key().to_bytes()),
+        )
+        .expect("pending");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("roster accepts");
+    assert_eq!(
+        journal
+            .promote(&Proof {
+                ceremony,
+                peer: grant.remote.clone(),
+                relay: String::new(),
+                generation: grant.generation,
+                alias: grant.alias.clone(),
+                route_rev: grant.route_new.clone(),
+            })
+            .expect("promote"),
+        GrantState::Committed
+    );
+    let mut previous = Vec::new();
+    for (sequence, body) in [(1_u64, "paired"), (2, "re-pair aborted"), (3, "settled")] {
+        if sequence == 2 {
+            // A second ceremony for the same peer begins and is abandoned.
+            let again = Hex([2_u8; 16]);
+            journal
+                .begin_pending(
+                    again,
+                    "client-23",
+                    Hex(signing_key(23).verifying_key().to_bytes()),
+                )
+                .expect("pending");
+            journal.cancel(&again).expect("cancel");
+        }
+        if sequence == 3 {
+            journal.recover().expect("recover");
+        }
+        let frame = signed_envelope(&signer, sequence, previous.clone(), body, body);
+        previous = entry_hash(&frame.header).expect("hash");
+        frames.send(inbound(frame, &peer)).await.expect("queue");
+        assert_eq!(
+            ingress
+                .accept_next()
+                .await
+                .unwrap_or_else(|error| panic!("{body}: the independent pin was refused: {error}")),
+            sequence
+        );
+    }
+    assert!(
+        std::fs::read_to_string(workspace_p2p_config_path(tmp.path()))
+            .expect("roster")
+            .contains("client-23"),
+        "the operator's pin was removed by a pairing's end"
+    );
+    // The revoke removes both owners: the next frame is refused.
+    journal.revoke("client-23").expect("revoke");
+    let frame = signed_envelope(&signer, 4, previous, "after the revoke", "after the revoke");
+    frames.send(inbound(frame, &peer)).await.expect("queue");
+    assert!(matches!(
+        ingress.accept_next().await,
+        Err(PeerIngressError::Transport(_))
+    ));
+    assert_eq!(
+        consumer.bodies().await.as_slice(),
+        &["paired", "re-pair aborted", "settled"]
+    );
 }
 
 #[test]

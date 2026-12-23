@@ -19,7 +19,7 @@
 //! the same whichever process did the work.
 
 use crate::adapters::cli::peer::ping::PingRefusal;
-use crate::adapters::cli::peer::rows::{ping_path_text, ping_refusal_text, sanitize_for_terminal};
+use crate::adapters::cli::peer::rows::{ping_refusal_text, sanitize_for_terminal};
 use crate::domain::models::PathObservation;
 
 /// What one probe came to, in the terms an operator can act on.
@@ -40,6 +40,20 @@ pub enum ProbeReport {
         expected: String,
         /// How the challenge actually travelled.
         path: PathObservation,
+    },
+    /// A matched, authenticated answer from a **paired** peer whose observed path was not
+    /// stable: the selected path changed while the answer was awaited. Reach through the
+    /// agreed relay is not credited.
+    PathUnknown {
+        /// The relay(s) the pairing agreed, as saved.
+        expected: String,
+    },
+    /// A matched, authenticated answer from a peer that is **not** paired, whose observed
+    /// path was not stable (it changed while the answer was awaited): reached, with no
+    /// path credited.
+    ReachedPathUnstable {
+        /// Challenge written to answer read, in milliseconds.
+        rtt_ms: u128,
     },
     /// The peer answered that it does not admit this host.
     NotAdmitted,
@@ -62,7 +76,30 @@ impl ProbeReport {
     /// Whether this is a failure to report the peer reached.
     #[must_use]
     pub fn failed(&self) -> bool {
-        !matches!(self, Self::Reached { .. })
+        !matches!(
+            self,
+            Self::Reached { .. } | Self::ReachedPathUnstable { .. }
+        )
+    }
+}
+
+/// The path a probe **observed**, in words: what was seen at the moments the challenge
+/// was sent and its answer arrived, never a claim about every byte.
+#[must_use]
+pub fn probe_path_text(path: &PathObservation) -> String {
+    match path {
+        PathObservation::Direct => {
+            "The path observed during the exchange was direct between the two hosts.".to_owned()
+        }
+        PathObservation::Relayed { host } => format!(
+            "The path observed during the exchange was through the relay {host}, which can \
+             see that these two endpoints exchange traffic. This is an observation, not proof \
+             that every byte took that path."
+        ),
+        PathObservation::Other => {
+            "The path observed during the exchange was a transport this build does not name."
+                .to_owned()
+        }
     }
 }
 
@@ -73,13 +110,24 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
     match report {
         ProbeReport::Reached { rtt_ms, path } => format!(
             "{alias} is reachable: it answered a probe in {rtt_ms} ms. {} No message was sent.",
-            ping_path_text(path)
+            probe_path_text(path)
+        ),
+        ProbeReport::ReachedPathUnstable { rtt_ms } => format!(
+            "{alias} is reachable: it answered a probe in {rtt_ms} ms. The selected path \
+             changed while the answer was awaited, so no path is reported for it. No message \
+             was sent."
         ),
         ProbeReport::OffRoute { expected, path } => format!(
             "{alias} answered a probe, but not through the relay agreed when you paired \
              ({}). {} Reach through the paired relay is not shown. No message was sent.",
             sanitize_for_terminal(expected),
-            ping_path_text(path)
+            probe_path_text(path)
+        ),
+        ProbeReport::PathUnknown { expected } => format!(
+            "{alias} answered a probe, but the selected path changed while the answer was \
+             awaited, so no path was observed for it and reach through the relay agreed when \
+             you paired ({}) is not shown. No message was sent.",
+            sanitize_for_terminal(expected)
         ),
         ProbeReport::NotAdmitted => {
             format!("{alias} did not admit this frame. Nothing was delivered.")
@@ -103,18 +151,6 @@ pub fn probe_text(alias: &str, report: &ProbeReport) -> String {
             sanitize_for_terminal(reason)
         ),
     }
-}
-
-/// The round trip a [`ProbeReport::Reached`] text states, read back from the text
-/// the transport owner sends over IPC (the outcome carries text only). `None` for
-/// every text that does not claim reach, so a failure can never read as a round
-/// trip; [`tests::the_round_trip_reads_back_only_from_a_reach_text`] pins the pair.
-#[must_use]
-pub fn reached_rtt_ms(text: &str) -> Option<u64> {
-    let (_, rest) = text.split_once(" is reachable: it answered a probe in ")?;
-    let (digits, tail) = rest.split_once(" ms.")?;
-    let _ = tail;
-    digits.parse().ok()
 }
 
 /// A probe refused before anything was sent (unknown alias, no key, no address).
@@ -171,34 +207,6 @@ mod tests {
             let text = probe_text("hq", &failure);
             assert!(failure.failed());
             assert!(!text.contains("is reachable:"), "{failure:?}: {text}");
-        }
-    }
-
-    #[test]
-    fn the_round_trip_reads_back_only_from_a_reach_text() {
-        let reached = ProbeReport::Reached {
-            rtt_ms: 137,
-            path: PathObservation::Relayed {
-                host: "https://relay.example/".to_owned(),
-            },
-        };
-        assert_eq!(reached_rtt_ms(&probe_text("hq", &reached)), Some(137));
-        for report in [
-            ProbeReport::NotAdmitted,
-            ProbeReport::NoReply,
-            ProbeReport::OffRoute {
-                expected: "https://relay.example/".to_owned(),
-                path: PathObservation::Direct,
-            },
-            ProbeReport::Unreachable {
-                reason: "answered a probe in 5 ms.".to_owned(),
-            },
-        ] {
-            assert_eq!(
-                reached_rtt_ms(&probe_text("hq", &report)),
-                None,
-                "{report:?}"
-            );
         }
     }
 

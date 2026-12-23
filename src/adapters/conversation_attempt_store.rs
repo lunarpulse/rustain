@@ -23,7 +23,7 @@ use parking_lot::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::adapters::p2p_config::write_config_atomically;
+use crate::adapters::peer_authority::write_atomically;
 use crate::domain::models::conversation_delivery::{AttemptId, AttemptRecord};
 use crate::domain::ports::conversation_delivery::{AttemptStore, AttemptStoreError, AttemptUpdate};
 
@@ -156,7 +156,7 @@ impl FileAttemptStore {
 
     fn persist(&self, records: &[AttemptRecord]) -> Result<(), AttemptStoreError> {
         let body = serde_json::to_string(records).map_err(|_| AttemptStoreError::Unwritable)?;
-        write_config_atomically(&self.path, ".conv-attempts-", &body)
+        write_atomically(&self.path, ".conv-attempts-", &body)
             .map_err(|_| AttemptStoreError::Unwritable)
     }
 }

@@ -25,7 +25,9 @@ use crate::domain::models::{
     FrameOutcome, PathObservation, PeerAdmissionOutcome, PeerId, PeerTicket, PinnedKey,
     RelayConfigState, RelayMode, peer_fingerprint,
 };
-use crate::domain::services::peer_admission::{PeerRoster, PeerRosterRow, ROTATED_KEY_DOCTRINE};
+use crate::domain::services::peer_admission::{
+    PeerRoster, PeerRosterRow, ROTATED_KEY_DOCTRINE, RosterSource,
+};
 
 /// Schema version for `peer list --json`, following the `session list` idiom.
 ///
@@ -247,8 +249,21 @@ pub fn roster_line(row: &PeerRosterRow, alias_width: usize) -> String {
     let alias = sanitize_for_terminal(&row.alias);
     let pad = alias_width.saturating_sub(alias.chars().count());
     let id = short_peer_id(row.peer_id.as_ref());
-    if row.is_pinned() {
-        format!("- {alias}{:pad$} ({id}): pinned", "", pad = pad)
+    // The operator's own pin keeps its plain word; a pairing's authority says whose it is.
+    let source = match row.source {
+        RosterSource::Operator => "",
+        RosterSource::Pairing => " by pairing",
+        RosterSource::Both => " (operator and pairing)",
+    };
+    if let Some(why) = &row.unresolved {
+        format!(
+            "- {alias}{:pad$} ({id}): unresolved{source} — {}",
+            "",
+            sanitize_for_terminal(why),
+            pad = pad
+        )
+    } else if row.is_pinned() {
+        format!("- {alias}{:pad$} ({id}): pinned{source}", "", pad = pad)
     } else {
         format!(
             "- {alias}{:pad$} ({id}): no pinned key — admits nobody",

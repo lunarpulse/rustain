@@ -4,10 +4,10 @@
 //! A workspace that never enabled `listen` in `.rustain/p2p.json` has no peer
 //! transport, and a first pairing must not need a restart or a roster edit first.
 //! This owner is installed on every daemon that can pair. It answers nothing
-//! until a transport exists; the one request that brings one into being is
-//! `StageRoute` for an alias that already has a confirmed pairing route on disk
-//! (the owner itself refuses anything else), which composes the transport exactly
-//! as the configured listener would, once. A daemon that never pairs composes
+//! until a transport exists; the requests that bring one into being are the proof
+//! probe of a live probe-only grant (`PairProbe`) and `StageRoute` for an alias that
+//! is a promoted pairing (the owner itself refuses anything else), which compose the
+//! transport exactly as the configured listener would, once. A daemon that never pairs composes
 //! nothing and behaves as before.
 
 use std::sync::{Arc, Weak};
@@ -82,6 +82,25 @@ impl LazyPeerOwner {
     }
 }
 
+/// Whether `request` is a step of a pairing that may bring the peer transport up now: a
+/// route step for a promoted pairing, the handoff of the **exact** current tuple, or the
+/// proof probe of the exact live probe-only grant.
+///
+/// The exact tuple, never the alias: a successor's pairing, a revoke, or a state that
+/// cannot be confirmed brings no transport up for a stale intent.
+pub(super) fn may_bring_up(workspace: &std::path::Path, request: &PeerOwnerRequest) -> bool {
+    use crate::adapters::peer_authority as authority;
+    match request {
+        PeerOwnerRequest::StageRoute { alias } => authority::is_paired(workspace, alias),
+        PeerOwnerRequest::FinishProof { tuple } => authority::is_current(workspace, tuple),
+        PeerOwnerRequest::PairProbe { tuple } => {
+            authority::proving_grant(workspace, &tuple.ceremony)
+                .is_ok_and(|grant| grant.is_some_and(|grant| grant.tuple() == *tuple))
+        }
+        _ => false,
+    }
+}
+
 #[async_trait::async_trait]
 impl PeerOwnerPort for LazyPeerOwner {
     /// This host's own identity once it exists; before it does, nothing has paired.
@@ -103,25 +122,34 @@ impl PeerOwnerPort for LazyPeerOwner {
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
         }
-        // Only a route step for a confirmed pairing may bring the transport up.
-        if !matches!(request, PeerOwnerRequest::StageRoute { .. }) {
+        // Only a step of a pairing may bring the transport up, and it is judged before
+        // anything is composed: a route step for a **promoted** pairing (matching key
+        // and saved paired route joined to its pin), or the proof probe of a live
+        // probe-only grant. An invalid alias or an expired grant binds nothing.
+        // The questions read files under the roster lock, so they run on a blocking
+        // thread, never on a runtime worker.
+        let workspace = self.workspace.clone();
+        let asked = request.clone();
+        let allowed = tokio::task::spawn_blocking(move || may_bring_up(&workspace, &asked))
+            .await
+            .unwrap_or(false);
+        if !allowed {
             return PeerOwnerOutcome::Refused {
-                reason: crate::adapters::cli::peer::probe::no_owner_text(),
-            };
-        }
-        // Judged before anything is composed: the alias must be a confirmed pairing
-        // whose pin is in the roster now. An invalid alias binds nothing.
-        let PeerOwnerRequest::StageRoute { alias } = &request else {
-            unreachable!("only a route step reaches here");
-        };
-        if !crate::adapters::pair_journal::PairJournal::for_workspace(&self.workspace)
-            .paired_route_ready(alias)
-        {
-            return PeerOwnerOutcome::Refused {
-                reason: format!(
-                    "{alias} is not a confirmed pairing on this machine, so no peer transport \
-                     was brought up. Nothing was sent."
-                ),
+                reason: match &request {
+                    PeerOwnerRequest::StageRoute { alias } => format!(
+                        "{alias} is not a confirmed pairing on this machine, so no peer \
+                         transport was brought up. Nothing was sent."
+                    ),
+                    PeerOwnerRequest::FinishProof { tuple } => format!(
+                        "{} is not a confirmed pairing on this machine, so no peer \
+                         transport was brought up. Nothing was sent.",
+                        tuple.alias
+                    ),
+                    PeerOwnerRequest::PairProbe { .. } => "No live pending pairing matches that \
+                         request, so no peer transport was brought up. Nothing was sent."
+                        .to_owned(),
+                    _ => crate::adapters::cli::peer::probe::no_owner_text(),
+                },
             };
         }
         match self.cell.get_or_try_init(|| self.compose()).await {
@@ -133,5 +161,85 @@ impl PeerOwnerPort for LazyPeerOwner {
                 ),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::peer_authority::PairJournal;
+    use crate::domain::services::pairing::Hex;
+
+    fn key(seed: u8) -> Hex<32> {
+        Hex(ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes())
+    }
+
+    /// R5-262-02 (lazy bind): the transport is brought up for the **exact** tuple that is
+    /// current, never for an alias. A pairing replaced by the same key through another relay
+    /// leaves the predecessor's handoff intent refused; the successor's is accepted; and
+    /// a roster that cannot be read, or a pairing that is gone, brings nothing up.
+    #[test]
+    fn a_stale_intent_does_not_bring_the_transport_up_and_the_current_one_does() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = PairJournal::for_workspace(dir.path());
+        let ask = |tuple: &crate::domain::services::pairing::AuthorityTuple| {
+            may_bring_up(
+                dir.path(),
+                &PeerOwnerRequest::FinishProof {
+                    tuple: tuple.clone(),
+                },
+            )
+        };
+        journal
+            .begin_pending_routed(
+                Hex([1; 16]),
+                "srv",
+                key(3),
+                Some("https://relay-one.example/".to_owned()),
+            )
+            .expect("pending");
+        journal.commit(&Hex([1; 16])).expect("promoted");
+        let first = journal
+            .grant(&Hex([1; 16]))
+            .expect("read")
+            .expect("grant")
+            .tuple();
+        assert!(ask(&first), "control: the current tuple brings it up");
+        assert!(may_bring_up(
+            dir.path(),
+            &PeerOwnerRequest::StageRoute {
+                alias: "srv".to_owned()
+            }
+        ));
+        journal
+            .begin_pending_routed(
+                Hex([2; 16]),
+                "srv",
+                key(3),
+                Some("https://relay-two.example/".to_owned()),
+            )
+            .expect("pending");
+        journal.commit(&Hex([2; 16])).expect("replaced");
+        let second = journal
+            .grant(&Hex([2; 16]))
+            .expect("read")
+            .expect("grant")
+            .tuple();
+        assert!(
+            !ask(&first),
+            "a replaced pairing's intent (same alias, same key) brought the transport up"
+        );
+        assert!(ask(&second));
+        std::fs::write(
+            crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            "{ not json",
+        )
+        .expect("damage");
+        assert!(
+            !ask(&second),
+            "an unreadable roster brought the transport up"
+        );
     }
 }

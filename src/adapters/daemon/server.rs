@@ -887,6 +887,9 @@ struct ConnRegistry {
     agent_roster: Vec<crate::domain::models::subagent_view::AgentRowView>,
     /// Story 26.2: where this host's pairing stands, the late-attach snapshot.
     pair: Option<crate::domain::models::PairView>,
+    /// The identity each attachment proved at attach (possession of the key it
+    /// presented). Pairing frames and the words are judged against the host's own key.
+    principals: std::collections::HashMap<u64, crate::domain::models::PeerId>,
     /// Story 24.2: see `ApprovalGate::writer_removed`. The wake is sent here, at
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
@@ -936,6 +939,7 @@ impl ConnRegistry {
             c.id == id && c.mode == AttachMode::ReadWrite && c.tier == ConnectionTier::TrustedLocal
         });
         self.conns.retain(|c| c.id != id);
+        self.principals.remove(&id);
         if was_writer && let Some(wake) = self.removal_wake.get() {
             wake.send_modify(|generation| *generation += 1);
         }
@@ -2594,6 +2598,9 @@ impl AttachServer {
         let row_guard = self.peer_row_serial.lock().await;
         // Story 26.5 AC6: the registry the retained roster is read from is this daemon's, now.
         self.publish_agent_roster().await;
+        // The host identity pairing frames are judged against (read before the
+        // registry lock is taken).
+        let pair_host = self.pair_port.get().and_then(|port| port.principal());
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(test, feature = "test-instrumentation"))]
         let outbound_queue_capacity = self
@@ -2625,10 +2632,11 @@ impl AttachServer {
                 tier,
                 approval_ready: false,
             });
+            reg.principals.insert(conn_id, principal.clone());
             reg.project_active_turn_to(conn_id);
             reg.project_channel_link_to(conn_id);
             reg.project_agent_roster_to(conn_id);
-            reg.project_pair_to(conn_id);
+            reg.project_pair_to(conn_id, pair_host.as_ref());
             granted
         };
 
@@ -3489,12 +3497,9 @@ impl AttachServer {
         };
 
         let workspace = self.core.workspace.clone();
-        let config_path = crate::infrastructure::paths::workspace_p2p_config_path(&workspace);
         let (peer_id, _address, _relay) =
             match crate::infrastructure::runtime::peer_bridge::resolve_ping_target(
-                &workspace,
-                &config_path,
-                alias,
+                &workspace, alias,
             ) {
                 Ok(target) => target,
                 Err(crate::adapters::cli::peer::ping::PingRefusal::UnknownAlias) => {
@@ -13303,7 +13308,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 17);
+                assert_eq!(daemon, 19);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }
@@ -13361,7 +13366,9 @@ mod tests {
         stream.read_exact(&mut body).await.unwrap();
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
-            r#"{"error":{"versionMismatch":{"daemon":17,"client":16}}}"#
+            format!(
+                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":16}}}}}}"#
+            )
         );
         // Then the daemon closes: nothing is granted, registered or read further.
         let mut rest = Vec::new();
@@ -13375,6 +13382,118 @@ mod tests {
         );
         shutdown.cancel();
         h.await.unwrap();
+    }
+
+    /// A client of another build, older than this one, is refused **before** any affected
+    /// operation: the owner is never asked, no pairing state is created, and the connection
+    /// is closed. The refusal names both versions, so neither side finds out after
+    /// persisting.
+    async fn an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(
+        client_version: u32,
+    ) {
+        use tokio::io::AsyncReadExt as _;
+        struct CountingOwner(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl PeerOwnerPort for CountingOwner {
+            async fn handle(&self, _request: PeerOwnerRequest) -> PeerOwnerOutcome {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                PeerOwnerOutcome::Done
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let (core, _storage) = mock_core(ws, vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "v".into(),
+            ..Default::default()
+        }));
+        let (bus, domain_rx) = EventBus::new(16);
+        let socket = ws.join("v17.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = AttachServer::new(core, conversation, bus.domain_tx.clone());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        assert!(server.set_peer_owner(Arc::new(CountingOwner(Arc::clone(&calls)))));
+        let shutdown = CancellationToken::new();
+        let srv = server.clone();
+        let sd = shutdown.clone();
+        let h = tokio::spawn(async move { srv.run(listener, domain_rx, None, None, sd).await });
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let signer = test_signer(1);
+        let nonce = read_attach_challenge(&mut stream).await;
+        // The older build's attach, correctly signed for its own version.
+        let proof = signer.attach_proof(
+            &nonce,
+            client_version,
+            ConnectionTier::TrustedLocal.proof_tag(),
+            false,
+        );
+        write_frame(
+            &mut stream,
+            &ClientFrame::Attach {
+                protocol_version: client_version,
+                read_only_ok: false,
+                tier: ConnectionTier::TrustedLocal,
+                challenge_nonce: nonce,
+                identity: signer.identity().clone(),
+                proof,
+            },
+        )
+        .await
+        .unwrap();
+        let mut prefix = [0u8; 4];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            format!(
+                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":{client_version}}}}}}}"#
+            )
+        );
+        // What the older build would have sent next (its handoff) is never read.
+        let _ = write_frame(
+            &mut stream,
+            &ClientFrame::PeerOwner {
+                request: PeerOwnerRequest::StageRoute {
+                    alias: "agent-b".to_owned(),
+                },
+            },
+        )
+        .await;
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+        assert!(
+            rest.is_empty(),
+            "the daemon kept talking to a refused candidate"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the owner was asked by a refused connection"
+        );
+        assert!(
+            !crate::infrastructure::paths::workspace_p2p_pairing_path(ws).exists()
+                && !crate::infrastructure::paths::workspace_p2p_config_path(ws).exists(),
+            "a refused candidate persisted pairing state"
+        );
+        shutdown.cancel();
+        h.await.unwrap();
+    }
+
+    /// R4-262-07 / R7: a v17 candidate (built before the owner IPC carried its authority
+    /// tuple, on the same version number) is refused at the handshake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto19_a_v17_candidate_is_refused_before_any_owner_operation_and_nothing_persists() {
+        an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(17).await;
+    }
+
+    /// U262-07, the real mixed-build direction (older client, this daemon): the build before
+    /// the route revision (v18, a pairing wrote its own roster pin) is refused at the
+    /// handshake by this build's real attach server, and never reaches the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto19_the_build_before_the_route_revision_is_refused_before_any_owner_operation() {
+        an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(18).await;
     }
 
     /// AC4: an in-flight turn completes + persists even if the client detaches
@@ -13732,6 +13851,16 @@ mod tests {
     // ── Story 12.2d gauntlet tests (G1-G14, G16) ────────────────────────────
 
     /// Helper: set up an AttachServer + a fake writer conn + inject a retained proposal.
+    /// The host identity the pairing test ports serve.
+    fn test_host() -> crate::domain::models::PeerId {
+        crate::domain::models::PeerId::from_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .expect("peer id")
+    }
+
     async fn setup_consolidation_test(
         ws: &Path,
     ) -> (
@@ -13771,6 +13900,7 @@ mod tests {
                 tier: ConnectionTier::TrustedLocal,
                 approval_ready: true,
             });
+            reg.principals.insert(conn_id, test_host());
         }
         (server, rx, conn_id)
     }
@@ -14100,6 +14230,9 @@ mod tests {
         fn clear_if_final(&self, _generation: u64) -> bool {
             false
         }
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_host())
+        }
     }
 
     /// A port whose current pairing the test moves: for the retirement of an old
@@ -14133,6 +14266,9 @@ mod tests {
         }
         fn clear_if_final(&self, generation: u64) -> bool {
             generation as usize == self.current() && self.views[self.current()].1
+        }
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_host())
         }
     }
 
@@ -14170,7 +14306,11 @@ mod tests {
         // A newer pairing starts before the old one's retention runs out.
         port.generation
             .store(1, std::sync::atomic::Ordering::SeqCst);
-        server.registry.lock().await.fanout_pair(Some(&live));
+        server
+            .registry
+            .lock()
+            .await
+            .fanout_pair(Some(&live), Some(&test_host()));
         let _ = rx.recv().await;
         tokio::time::sleep(std::time::Duration::from_secs(130)).await;
         tokio::task::yield_now().await;
@@ -14225,6 +14365,58 @@ mod tests {
         })
         .await;
         assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
+    }
+
+    /// RR-262-35: the writer must be this host. A writer that attached with another
+    /// key (attach verifies possession of the presented key only) reaches nothing.
+    #[tokio::test]
+    async fn a_writer_that_proved_another_key_reaches_no_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
+        };
+        let send = |frame| {
+            server.handle_client_frame_tiered(
+                frame,
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+        };
+        send(vote()).await;
+        assert_eq!(
+            seen.votes.lock().as_slice(),
+            [true],
+            "control: the host's own key"
+        );
+        let other = crate::domain::models::PeerId::from_public_key(
+            &ed25519_dalek::SigningKey::from_bytes(&[4; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .unwrap();
+        server
+            .registry
+            .lock()
+            .await
+            .principals
+            .insert(conn_id, other);
+        send(vote()).await;
+        send(ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Sync,
+        })
+        .await;
+        assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
     }
 
     /// Story 26.2 AC5: a pairing frame is judged **at dispatch, on every frame**. An

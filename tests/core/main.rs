@@ -34,6 +34,9 @@ mod compaction;
 #[path = "../conformance.rs"]
 mod conformance;
 
+#[path = "../conformance_26_2_peer_authority_gate.rs"]
+mod conformance_26_2_peer_authority_gate;
+
 #[path = "../conformance_cancel_race.rs"]
 mod conformance_cancel_race;
 

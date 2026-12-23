@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use rustain::adapters::cli::peer::rows;
 use rustain::adapters::iroh::{IrohPeerTransport, derive_peer_endpoint_identity};
-use rustain::adapters::p2p_reach::peer_dial_map_from_workspace;
+use rustain::adapters::peer_authority::dial_map as peer_dial_map_from_workspace;
 use rustain::adapters::rap::{AgentSigner, ReplayWindow, verify_envelope};
 use rustain::adapters::relay_config::{load_workspace_relay_config, relay_url_set};
 use rustain::domain::models::{
@@ -423,10 +423,9 @@ fn ac4_an_entry_recorded_before_the_mode_changed_is_not_dialed_after_it() {
     let key = PeerTicket::mint(&signing_key(3), Vec::new(), i64::MAX, None)
         .expect("ticket")
         .offered_key;
-    rustain::adapters::p2p_config::pin_peer_in_workspace_config(&config_path, "b", &key)
-        .expect("pin");
+    rustain::adapters::peer_authority::pin(&config_path, "b", &key).expect("pin");
     let id = key.peer_id().expect("peer id");
-    rustain::adapters::p2p_reach::record_peer_reach(
+    rustain::adapters::peer_authority::record_route(
         &reach_path,
         &config_path,
         "b",
@@ -886,7 +885,7 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
     // (a) the shipped bind-time publish, exactly as 18.4d wrote it. On a
     // relay-enabled host it is honest and incomplete at this instant.
     let at_bind = transport.local_address().expect("bind-time address");
-    rustain::adapters::p2p_reach::publish_self_reach(&reach_path, &at_bind, 0)
+    rustain::adapters::peer_authority::publish_own_address(&reach_path, &at_bind, 0)
         .expect("bind-time publish");
 
     // …and then the re-publish corrects it, through the same two production
@@ -894,9 +893,12 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
     let established = tokio::time::timeout(DEADLINE, await_relay_address(&transport))
         .await
         .expect("the endpoint adopts the configured relay");
-    let wrote =
-        rustain::adapters::p2p_reach::publish_self_reach_on_change(&reach_path, &established, 1)
-            .expect("re-publish");
+    let wrote = rustain::adapters::peer_authority::publish_own_address_on_change(
+        &reach_path,
+        &established,
+        1,
+    )
+    .expect("re-publish");
     assert!(wrote, "an address that changed must be written");
 
     // (e) ⚑ WRITE-ON-CHANGE, the bound the word "bounded" was not holding. A
@@ -904,9 +906,12 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
     // store is rewritten and fsynced each time, and a `peer invite` landing
     // mid-flap mints a freshly signed, unexpired ticket naming a dead relay.
     let bytes_after_write = std::fs::read(&reach_path).expect("read store");
-    let again =
-        rustain::adapters::p2p_reach::publish_self_reach_on_change(&reach_path, &established, 2)
-            .expect("idempotent re-publish");
+    let again = rustain::adapters::peer_authority::publish_own_address_on_change(
+        &reach_path,
+        &established,
+        2,
+    )
+    .expect("idempotent re-publish");
     assert!(!again, "an unchanged address must not rewrite the store");
     assert_eq!(
         std::fs::read(&reach_path).expect("read store"),
@@ -916,7 +921,7 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
 
     // (b) what landed is the relay the ENDPOINT adopted, and `peer invite`
     // carries it — through the shipped `self` record, ⛔ never a mint-time bind.
-    let stored = rustain::adapters::p2p_reach::load_workspace_p2p_reach(&reach_path);
+    let stored = rustain::adapters::peer_authority::saved_routes_at(&reach_path);
     let own = stored.own().expect("a self record").address.clone();
     let rendered = describe_reach(&own);
     assert!(
@@ -959,11 +964,12 @@ async fn ac3_a_disabled_host_writes_the_record_it_always_wrote() {
     .await
     .expect("bind");
     let address = transport.local_address().expect("address");
-    rustain::adapters::p2p_reach::publish_self_reach(&reach_path, &address, 0).expect("publish");
+    rustain::adapters::peer_authority::publish_own_address(&reach_path, &address, 0)
+        .expect("publish");
     let shipped = std::fs::read(&reach_path).expect("read store");
 
     assert!(
-        !rustain::adapters::p2p_reach::publish_self_reach_on_change(&reach_path, &address, 1)
+        !rustain::adapters::peer_authority::publish_own_address_on_change(&reach_path, &address, 1)
             .expect("re-publish"),
         "nothing changed, so nothing may be written"
     );

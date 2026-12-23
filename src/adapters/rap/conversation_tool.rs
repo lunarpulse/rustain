@@ -39,27 +39,27 @@ pub trait PeerDirectory: Send + Sync {
     fn resolve(&self, alias: &str) -> Option<PeerId>;
 }
 
-/// The workspace roster (`.rustain/p2p.json`): the pinned identity of an alias.
+/// The workspace's effective peers (the operator roster and the pairings, one union): the
+/// identity of an alias, and only when the union decides it. An alias the sources disagree
+/// about, that a held migration entry or an owed revoke leaves unknown, or that names no
+/// peer, resolves to nothing.
 pub struct WorkspacePeerDirectory {
-    config: std::path::PathBuf,
+    workspace: std::path::PathBuf,
 }
 
 impl WorkspacePeerDirectory {
     #[must_use]
     pub fn new(workspace: &std::path::Path) -> Self {
         Self {
-            config: crate::infrastructure::paths::workspace_p2p_config_path(workspace),
+            workspace: workspace.to_path_buf(),
         }
     }
 }
 
 impl PeerDirectory for WorkspacePeerDirectory {
     fn resolve(&self, alias: &str) -> Option<PeerId> {
-        match crate::adapters::p2p_config::load_workspace_p2p_config(&self.config) {
-            crate::domain::models::P2pConfigState::Present(peers) => peers
-                .iter()
-                .find(|peer| peer.id == alias)
-                .and_then(|peer| peer.pinned_identity()),
+        match crate::adapters::peer_authority::resolve_alias(&self.workspace, alias) {
+            crate::adapters::peer_authority::AliasResolution::Peer(peer) => Some(peer),
             _ => None,
         }
     }

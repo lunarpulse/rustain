@@ -24,7 +24,7 @@ use rustain::adapters::daemon::server::{
     ConversationReceiver, DaemonConversationHost, SenderConsent, monotonic_ms,
 };
 use rustain::adapters::iroh::IrohPeerIngress;
-use rustain::adapters::pair_journal::PairJournal;
+use rustain::adapters::peer_authority::Pairings;
 use rustain::adapters::rap::{
     AgentSigner, Answer, ConversationHost, ConversationLink, ConversationWire, Frame,
     OBSERVE_HORIZON_MS, Observed, ReceiptBody, SendRequest, Settle, VerifiedPeerConsent,
@@ -50,6 +50,7 @@ use rustain::domain::ports::{
 };
 use rustain::domain::services::conversation_mailbox::Startup;
 use rustain::domain::services::pairing::Hex;
+use rustain::domain::services::pairing::Proof;
 use rustain::infrastructure::subagent::{LocalMessageBus, NodeTree};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -58,6 +59,29 @@ const BOUND: Duration = Duration::from_secs(30);
 
 fn signing_key(seed: u8) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+}
+
+/// A promoted pairing with `alias` for the peer holding `key`, made the way a ceremony makes it:
+/// recorded, proving, then promoted on matching evidence.
+fn pair(dir: &std::path::Path, ceremony: Hex<16>, alias: &str, key: [u8; 32]) {
+    let journal = Pairings::for_workspace(dir);
+    journal
+        .begin_pending(ceremony, alias, Hex(key))
+        .expect("begin pairing");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster accepts the peer");
+    journal
+        .promote(&Proof {
+            ceremony,
+            peer: grant.remote.clone(),
+            relay: String::new(),
+            generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
+        })
+        .expect("promote");
 }
 
 fn peer_of(seed: u8) -> PeerId {
@@ -378,13 +402,7 @@ async fn node(
     let other = peer_of(spec.other_seed);
     let other_key = signing_key(spec.other_seed).verifying_key().to_bytes();
     if spec.paired {
-        let journal = PairJournal::for_workspace(dir.path());
-        journal
-            .begin_pending(Hex([spec.other_seed; 16]), spec.name, Hex(other_key))
-            .expect("begin pairing");
-        journal
-            .commit(&Hex([spec.other_seed; 16]))
-            .expect("commit pairing");
+        pair(dir.path(), Hex([spec.other_seed; 16]), spec.name, other_key);
     } else {
         // A manual pin: admitted by the transport roster, never a conversation.
         let x =
@@ -903,7 +921,7 @@ async fn a_revoked_pairing_is_a_definitive_refusal_on_the_very_next_content_fram
     tokio::time::timeout(BOUND, async {
         let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
         let destination = hq.link.negotiate(&srv.peer).await.expect("negotiated");
-        PairJournal::for_workspace(&srv.dir)
+        Pairings::for_workspace(&srv.dir)
             .revoke("hq")
             .expect("srv revokes hq");
         let item = ConversationItem::new(ItemParts {
@@ -1679,7 +1697,7 @@ async fn over_real_quic_the_conversation_negotiates_asks_answers_and_reports_eac
         // Revoked between negotiation and content: a fresh admission denial.
         let q = quic(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
         let dest = q.hq.link.negotiate(&q.srv.peer).await.unwrap();
-        PairJournal::for_workspace(&q.srv.dir).revoke("hq").unwrap();
+        Pairings::for_workspace(&q.srv.dir).revoke("hq").unwrap();
         let item = ConversationItem::new(ItemParts {
             intent: DeliveryIntent::Text,
             thread: ThreadId::parse("t-rev").unwrap(),

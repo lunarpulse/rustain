@@ -51,9 +51,9 @@ use crate::adapters::cli::relay::pair_publish::{
     serve_socket,
 };
 use crate::adapters::cli::relay::pair_register::{Registrar, RegistrarConfig, SocketLink};
-use crate::adapters::pair_journal::{BoottimeClock, RegistrarStore};
 use crate::adapters::pair_rendezvous::{ServerHandle, serve};
 use crate::adapters::pair_tls::{RunAuthority, TlsScope, ca_digest};
+use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
 use crate::adapters::relay_admission::safe;
 use crate::domain::services::pairing::{Hex, PublicKey};
 
@@ -427,30 +427,8 @@ fn prepare(args: &LocalArgs) -> Result<(PathBuf, PathBuf, (u64, u64)), LocalRefu
     make_dir(&workspace)?;
     make_dir(&workspace.join(".rustain"))?;
     make_dir(&state)?;
-    let roster = workspace.join(".rustain").join("p2p.json");
-    {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode_0600()
-            .open(&roster)
-            .map_err(io)?;
-        file.write_all(b"{\"agents\":{}}\n").map_err(io)?;
-        file.sync_all().map_err(io)?;
-    }
+    crate::adapters::peer_authority::create_private_roster(&workspace).map_err(io)?;
     Ok((workspace, state, identity))
-}
-
-trait Mode0600 {
-    fn mode_0600(&mut self) -> &mut Self;
-}
-
-impl Mode0600 for std::fs::OpenOptions {
-    fn mode_0600(&mut self) -> &mut Self {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        self.mode(0o600)
-    }
 }
 
 fn start_control(
@@ -1027,7 +1005,7 @@ mod tests {
                     None,
                 )
                 .expect("pin");
-                crate::adapters::p2p_config::pin_peer_in_workspace_config(
+                crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
                     &crate::infrastructure::paths::workspace_p2p_config_path(&roster_root),
                     "srv",
                     &srv_pin,

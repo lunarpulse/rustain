@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::IrohPeerTransport;
-use crate::adapters::p2p_config::peer_dial_verdict_from_workspace;
+use crate::adapters::peer_authority;
 use crate::adapters::rap::{
     ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
     VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
@@ -286,10 +286,8 @@ impl IrohPeerIngress {
         // Blocking file I/O, off the async worker thread — the same discipline
         // `admit_frame` uses for the same read.
         matches!(
-            tokio::task::spawn_blocking(move || peer_dial_verdict_from_workspace(
-                &workspace, &presented
-            ))
-            .await,
+            tokio::task::spawn_blocking(move || peer_authority::admission(&workspace, &presented))
+                .await,
             Ok(PeerDialVerdict::Admit)
         )
     }
@@ -393,11 +391,10 @@ impl IrohPeerIngress {
         // the async worker thread.
         let workspace = self.workspace.clone();
         let presented = frame.peer_id.clone();
-        let verdict = tokio::task::spawn_blocking(move || {
-            peer_dial_verdict_from_workspace(&workspace, &presented)
-        })
-        .await
-        .map_err(|error| PeerTransportError::Shutdown(error.to_string()))?;
+        let verdict =
+            tokio::task::spawn_blocking(move || peer_authority::admission(&workspace, &presented))
+                .await
+                .map_err(|error| PeerTransportError::Shutdown(error.to_string()))?;
         match verdict {
             PeerDialVerdict::Admit => {}
             PeerDialVerdict::Refuse(reason) => return Err(refusal_error(reason).into()),
@@ -614,7 +611,8 @@ fn refusal_error(reason: PeerDialRefusal) -> PeerTransportError {
 
 /// The receiver-side probe decision: the **same** per-frame pin check an ordinary
 /// frame gets (the roster is re-read on every probe, so a revoked peer is refused
-/// on a warm connection), then a cap of
+/// on a warm connection) **or** a live probe-only pairing grant naming the peer
+/// (the pending state of a pairing: it admits a probe and no frame), then a cap of
 /// [`PROBES_PER_PEER_PER_SECOND`](super::probe::PROBES_PER_PEER_PER_SECOND)
 /// answers per peer per second.
 ///
@@ -670,14 +668,18 @@ impl super::probe::ProbeGate for WorkspaceProbeGate {
         let presented = peer.clone();
         // Blocking file I/O off the async worker thread, as `admit_frame` does.
         let verdict = tokio::task::spawn_blocking(move || {
-            peer_dial_verdict_from_workspace(&workspace, &presented)
+            // The ordinary pin check, or (and only for a probe) a live probe-only
+            // pairing grant that names this peer: the pending state of a pairing
+            // that has not yet been proven. Ordinary frames never read it.
+            matches!(
+                peer_authority::admission(&workspace, &presented),
+                PeerDialVerdict::Admit
+            ) || peer_authority::proving_peer(&workspace, &presented)
         })
         .await;
         match verdict {
-            Ok(PeerDialVerdict::Admit) if self.within_rate(peer) => {
-                super::probe::ProbeAdmission::Admit
-            }
-            Ok(PeerDialVerdict::Admit) => super::probe::ProbeAdmission::Busy,
+            Ok(true) if self.within_rate(peer) => super::probe::ProbeAdmission::Admit,
+            Ok(true) => super::probe::ProbeAdmission::Busy,
             _ => super::probe::ProbeAdmission::NotAdmitted,
         }
     }
@@ -699,7 +701,7 @@ pub enum PeerIngressError {
 mod gate_tests {
     use super::*;
     use crate::adapters::iroh::probe::{ProbeAdmission, ProbeGate};
-    use crate::adapters::p2p_config::{
+    use crate::adapters::peer_authority::raw::p2p_config::{
         pin_peer_in_workspace_config, remove_peer_from_workspace_config,
     };
     use crate::domain::models::{PeerTicket, PinnedKey};
@@ -787,6 +789,47 @@ mod gate_tests {
                 f.gate.windows.lock().len() <= 1,
                 "only the admitted peer ever has a rate entry"
             );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// RR-262-32: a peer whose pairing is only probe-only is answered a probe and
+    /// nothing else; the same key is refused by the ordinary admission every frame
+    /// gets. It stops being answered when the grant ends.
+    #[tokio::test]
+    async fn a_probe_only_pairing_grant_is_answered_a_probe_but_admits_no_frame() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let dir = tempfile::tempdir().expect("dir");
+            let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
+            let journal = crate::adapters::peer_authority::PairJournal::for_workspace(dir.path());
+            let ceremony = crate::domain::services::pairing::Hex([1_u8; 16]);
+            let remote = crate::domain::services::pairing::Hex(
+                ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            );
+            journal
+                .begin_pending_routed(ceremony, "srv", remote, None)
+                .expect("pending");
+            assert_eq!(
+                gate.admit(&peer(7)).await,
+                ProbeAdmission::NotAdmitted,
+                "pending"
+            );
+            journal
+                .begin_proving(&ceremony)
+                .expect("proving")
+                .expect("roster accepts");
+            assert_eq!(gate.admit(&peer(7)).await, ProbeAdmission::Admit);
+            assert_ne!(
+                peer_authority::admission(dir.path(), &peer(7)),
+                PeerDialVerdict::Admit,
+                "ordinary frame admission refuses the very same peer"
+            );
+            assert_eq!(gate.admit(&peer(8)).await, ProbeAdmission::NotAdmitted);
+            journal.cancel(&ceremony).expect("end");
+            assert_eq!(gate.admit(&peer(7)).await, ProbeAdmission::NotAdmitted);
         })
         .await
         .expect("the test must finish in bounded time");

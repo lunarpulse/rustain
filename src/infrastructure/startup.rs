@@ -1557,11 +1557,11 @@ pub async fn run() -> Result<()> {
         let starts_listener = matches!(&action, DaemonAction::Start { .. } | DaemonAction::Run);
         let p2p_listen = if starts_listener {
             let p2p_config_path = paths::workspace_p2p_config_path(&workspace);
-            let p2p_listen = crate::adapters::p2p_config::p2p_listener_requested(&p2p_config_path)
+            let p2p_listen = crate::adapters::peer_authority::listener_requested(&p2p_config_path)
                 .map_err(anyhow::Error::msg)?;
             if p2p_listen {
                 if let crate::domain::models::P2pConfigState::Malformed { reason } =
-                    crate::adapters::p2p_config::load_workspace_p2p_config(&p2p_config_path)
+                    crate::adapters::peer_authority::roster_at(&p2p_config_path)
                 {
                     anyhow::bail!(
                         "P2P listener configuration in {} is malformed: {reason}",

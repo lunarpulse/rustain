@@ -150,6 +150,8 @@ pub enum PeerRevokeVerdict {
     NothingRecorded,
     /// The roster could not be parsed. Refuse.
     RefuseUnreadable { reason: String },
+    /// The target names more than one peer. Refuse; nothing is recorded or written.
+    Ambiguous { reason: String },
 }
 
 /// Decide what revoking `target` should do. `target` is an alias or a
@@ -203,6 +205,35 @@ pub struct PeerRosterRow {
     /// `None` when the entry carries no pinned key: *unanswerable*, so this
     /// entry admits nobody.
     pub peer_id: Option<PeerId>,
+    /// Which owner names the entry (owner decision 46=A): the operator roster, a
+    /// pairing, or both with exactly this alias and key.
+    pub source: RosterSource,
+    /// Why the entry cannot be used now (a conflict between the owners, a held earlier
+    /// pairing, an owed revoke, a component that could not be confirmed), in words.
+    pub unresolved: Option<String>,
+}
+
+/// Which owner names a roster row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RosterSource {
+    /// The operator roster (`peer add`).
+    Operator,
+    /// A pairing: authority the pairing journal owns, written by no roster edit.
+    Pairing,
+    /// Both name exactly this alias and key: two independent owners.
+    Both,
+}
+
+impl RosterSource {
+    /// The stable word `peer list --json` carries.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Pairing => "pairing",
+            Self::Both => "operator+pairing",
+        }
+    }
 }
 
 impl PeerRosterRow {
@@ -243,6 +274,8 @@ pub fn peer_roster(config: &P2pConfigState) -> PeerRoster {
                 .map(|peer| PeerRosterRow {
                     alias: peer.id.clone(),
                     peer_id: peer.pinned_identity(),
+                    source: RosterSource::Operator,
+                    unresolved: None,
                 })
                 .collect(),
         ),

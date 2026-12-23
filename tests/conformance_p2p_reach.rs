@@ -25,7 +25,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use base64::Engine as _;
 use rustain::adapters::iroh::{IrohPeerIngress, IrohPeerTransport, derive_peer_endpoint_identity};
-use rustain::adapters::p2p_reach::load_workspace_p2p_reach;
+use rustain::adapters::peer_authority::saved_routes_at as load_workspace_p2p_reach;
 use rustain::adapters::rap::{
     AgentSigner, PeerDeliveryError, VerifiedPeerConsent, VerifiedPeerConsumer,
     VerifiedPeerFrameHandler,
@@ -305,7 +305,7 @@ async fn the_invite_verb_publishes_the_reach_the_listener_recorded() {
     .await
     .expect("bind");
     let address = transport.local_address().expect("address");
-    rustain::adapters::p2p_reach::publish_self_reach(
+    rustain::adapters::peer_authority::publish_own_address(
         &workspace_p2p_reach_path(host.workspace.path()),
         &address,
         1,
@@ -388,7 +388,7 @@ async fn two_successive_ping_invocations_are_both_accepted() {
     // the interactive `peer add` path is AC7's capture to drive.
     write_allowlist(sender.workspace.path(), &[("b", base64_key(91))], false);
     let reach_path = workspace_p2p_reach_path(sender.workspace.path());
-    rustain::adapters::p2p_reach::record_peer_reach(
+    rustain::adapters::peer_authority::record_route(
         &reach_path,
         &workspace_p2p_config_path(sender.workspace.path()),
         "b",

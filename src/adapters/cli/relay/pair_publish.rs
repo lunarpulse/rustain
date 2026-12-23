@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::adapters::p2p_config::write_config_atomically;
 use crate::adapters::pair_wire::Publication;
+use crate::adapters::peer_authority::write_atomically;
 use crate::adapters::relay_admission::{
     PairPin, PairWriteRefusal, PreparedPair, RosterTransaction,
 };
@@ -338,7 +338,7 @@ impl Publisher {
     fn persist(&self, state: &State) -> Result<(), PublishRefusal> {
         let body = serde_json::to_string_pretty(&state.persisted)
             .map_err(|_| PublishRefusal::Unavailable)?;
-        write_config_atomically(
+        write_atomically(
             &self.config.state_dir.join(STATE_FILE),
             ".pair-publisher-",
             &format!("{body}\n"),
@@ -1481,7 +1481,7 @@ mod tests {
         let (registration, evidence) = crash_after_the_rename(&publisher, &root, false);
         drop(publisher);
         let config = root.join(".rustain/p2p.json");
-        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
             &config,
             &alias_of(&evidence.presenter),
         )
@@ -1514,7 +1514,7 @@ mod tests {
         let (publisher, root) = open_in(dir.path(), 1);
         let config = root.join(".rustain/p2p.json");
         let (registration, _) = honest(0);
-        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
             &config,
             &alias_of(&registration.issuer),
             &pinned(&registration.issuer).expect("key"),
@@ -1524,7 +1524,7 @@ mod tests {
         let (registration, evidence) = crash_after_the_rename(&publisher, &root, false);
         assert!(roster_text(&root).contains(&alias_of(&evidence.presenter)));
         drop(publisher);
-        crate::adapters::p2p_config::remove_peer_from_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
             &config,
             &alias_of(&evidence.presenter),
         )
@@ -1603,7 +1603,7 @@ mod tests {
             None,
         )
         .expect("key");
-        crate::adapters::p2p_config::pin_peer_in_workspace_config(
+        crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
             &root.join(".rustain/p2p.json"),
             "operator",
             &other,

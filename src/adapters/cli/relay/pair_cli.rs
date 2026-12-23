@@ -95,9 +95,9 @@ mod live {
         Publisher, PublisherConfig, RosterPolicy, bind_socket, check_private_dir, serve_socket,
     };
     use crate::adapters::cli::relay::pair_register::{Registrar, RegistrarConfig, SocketLink};
-    use crate::adapters::pair_journal::{BoottimeClock, RegistrarStore};
     use crate::adapters::pair_rendezvous::serve;
     use crate::adapters::pair_wire::canonical_origin;
+    use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
     use crate::domain::services::pairing::{Hex, PublicKey};
 
     fn issuer(text: &str) -> Result<PublicKey, String> {

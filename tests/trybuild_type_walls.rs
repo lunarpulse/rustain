@@ -12,6 +12,7 @@
 //!   compile-pass assertion whose marker would turn ambiguous if it did.
 //! - Story 17.1a AC1 — the `AgentId` field is sealed (E0423).
 //! - Story 17.3a AC1 — `ExecutionSandbox` is a sibling of `IsolationProvider` (E0308).
+//! - Story 26.2 W8 — the pairing storage is private to `peer_authority` (E0603, E0432).
 //!
 //! Feature independence: none of the named items, and none of the lists the
 //! diagnostics print, is behind `cfg(feature)`, so the snapshots do not change with
@@ -46,6 +47,30 @@ const WALLS: &[(&str, Option<&str>)] = &[
     (
         "tests/trybuild/execution_sandbox/sibling_pass.rs",
         Some("tests/trybuild/execution_sandbox/sibling_fails.rs"),
+    ),
+    // Story 26.2 W8 — the storage behind `peer_authority` is private: a raw storage import,
+    // a renamed alias of it, a transaction called through its path, its former public path
+    // and the private journal type itself all fail to compile; the exposed boundary (the
+    // typed `Pairings` handle) compiles (`boundary_pass`).
+    (
+        "tests/trybuild/peer_authority/boundary_pass.rs",
+        Some("tests/trybuild/peer_authority/raw_module_import_fails.rs"),
+    ),
+    (
+        "tests/trybuild/peer_authority/raw_module_alias_pass.rs",
+        Some("tests/trybuild/peer_authority/raw_module_alias_fails.rs"),
+    ),
+    (
+        "tests/trybuild/peer_authority/raw_transaction_call_pass.rs",
+        Some("tests/trybuild/peer_authority/raw_transaction_call_fails.rs"),
+    ),
+    (
+        "tests/trybuild/peer_authority/removed_public_path_pass.rs",
+        Some("tests/trybuild/peer_authority/removed_public_path_fails.rs"),
+    ),
+    (
+        "tests/trybuild/peer_authority/journal_handle_pass.rs",
+        Some("tests/trybuild/peer_authority/journal_handle_fails.rs"),
     ),
 ];
 
