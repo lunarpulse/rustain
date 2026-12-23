@@ -177,9 +177,20 @@ async fn probe(root: &File, name: &str) -> Outcome {
     if fsx::check_socket(&socket).is_err() {
         return Outcome::Skipped;
     }
-    // A dead daemon leaves a socket nobody listens on: connection refused, stale.
-    let Ok(mut stream) = UnixStream::connect(&socket).await else {
-        return Outcome::Skipped;
+    // A dead daemon leaves a socket nobody listens on: missing or refused is stale.
+    // Anything else (a full backlog, descriptor exhaustion) says nothing about the
+    // daemon, so the listing cannot claim to be complete.
+    let mut stream = match UnixStream::connect(&socket).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Outcome::Skipped;
+        }
+        Err(_) => return Outcome::Incomplete(Incomplete::Refused),
     };
     // The server must be this UID and the very process the registration pinned.
     match stream.peer_cred() {

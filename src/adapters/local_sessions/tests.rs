@@ -978,3 +978,72 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     .unwrap();
     a.exit().await;
 }
+
+// ── Review fixes: reaper provenance, redirectable prefixes, connect errors ──
+
+#[tokio::test]
+async fn a_link_anywhere_in_the_registry_path_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    private_dir(&real.join("rustain"));
+    symlink(&real, tmp.path().join("link")).unwrap();
+    let through_link = tmp.path().join("link").join("rustain").join("sessions");
+    assert!(listing_is_refused(&through_link).await);
+    assert!(Publication::create(&through_link, &Incarnation::new()).is_err());
+    assert!(!real.join("rustain").join("sessions").exists());
+}
+
+#[tokio::test]
+async fn the_reaper_leaves_an_entry_that_only_looks_like_a_stale_incarnation() {
+    let (_tmp, base) = base();
+    let live = Live::start(&base).await;
+    let lookalike = base.join(format!("s-{}", Incarnation::new().selector()));
+    std::fs::create_dir(&lookalike).unwrap();
+    chmod(&lookalike, 0o700);
+    // Unlocked, empty, private lock; plus unrelated files at the reserved names.
+    let reserved = [
+        ("lock", b"".as_slice()),
+        ("token", b"this is somebody else's file".as_slice()),
+        ("registration.json", b"{\"mine\":true}".as_slice()),
+        ("mesh.sock", b"not a socket".as_slice()),
+    ];
+    for (name, body) in reserved {
+        std::fs::write(lookalike.join(name), body).unwrap();
+        chmod(&lookalike.join(name), 0o600);
+    }
+    let _next = Live::start(&base).await;
+    for (name, body) in reserved {
+        assert_eq!(
+            std::fs::read(lookalike.join(name)).unwrap(),
+            body,
+            "{name} must survive a reap pass"
+        );
+    }
+    assert_eq!(list(&base).await.rows.len(), 2);
+    live.exit().await;
+}
+
+#[tokio::test]
+async fn a_full_backlog_is_an_incomplete_listing_not_a_complete_empty_one() {
+    let (_tmp, base) = base();
+    let incarnation = Arc::new(Incarnation::new());
+    let (publication, listener) = Publication::create(&base, &incarnation).unwrap();
+    publication.publish(&incarnation, std::process::id()).unwrap();
+    // Never accepted: fill the listen backlog until connect reports it is full.
+    let mut filler = Vec::new();
+    let socket = base.join(format!("s-{}", incarnation.selector())).join("mesh.sock");
+    loop {
+        match UnixStream::connect(&socket).await {
+            Ok(stream) => filler.push(stream),
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error:?}");
+                break;
+            }
+        }
+        assert!(filler.len() < 100_000, "the backlog never filled");
+    }
+    let listing = list(&base).await;
+    assert!(listing.rows.is_empty());
+    assert_eq!(listing.incomplete, vec![Incomplete::Refused], "{listing:?}");
+    drop((filler, listener, publication));
+}

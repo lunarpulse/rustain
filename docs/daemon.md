@@ -1027,7 +1027,8 @@ the rustain data directory. Each daemon start creates its own random `s-<id>/`
 directory holding a `0600` signing seed (`token`), a `0600` socket (`mesh.sock`), a
 `0600` lock held for its lifetime and a bounded `registration.json` renamed into
 place only after the listener can answer. The registry and every entry directory
-are `0700`, owned by the effective UID, free of ACLs and links; every ancestor must
+are `0700`, owned by the effective UID, free of ACLs and links; the whole path is walked without following any link (a
+symlinked `$XDG_RUNTIME_DIR` or data directory is refused); every ancestor must
 be owned by that UID or root and not replaceable by others. A violation fails
 closed with a local error (the daemon refuses to start; `sessions list` exits 1)
 and nothing outside the registry is read or deleted. A graceful stop withdraws the

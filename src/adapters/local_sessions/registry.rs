@@ -124,12 +124,12 @@ pub fn base_from(xdg_runtime_dir: Option<&str>, data_dir: &Path) -> Result<PathB
 /// `Ok(None)` when it does not exist and `create` is false: absence is an empty
 /// list, never permission to create anything.
 ///
-/// The registry location is `<prefix>/<parent>/<leaf>` (`rustain/sessions` or
-/// `run/sessions`). The prefix (`$XDG_RUNTIME_DIR` or the data directory) is the
-/// operator's own spelling, so the system's links in it (`/var/run`, a symlinked
-/// home) are resolved once. Every component of the result, and the two
-/// below it, is then opened without following links and judged on the open
-/// descriptor; the two below it must not be links at all.
+/// Every component of `base`, from `/`, is opened through the previous held
+/// descriptor without following links and judged on the open descriptor, so a
+/// link anywhere in the path (including `$XDG_RUNTIME_DIR` itself or the data
+/// directory) is refused rather than resolved. The last component is the
+/// registry (owned, 0700, no ACL); earlier ones must not be replaceable by
+/// other accounts.
 pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
     if !base.is_absolute()
         || !base
@@ -150,46 +150,13 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
     if parts.len() < 3 {
         return Err(Refusal("the registry location is too shallow"));
     }
-    let split = parts.len() - 2;
-    let mut existing = PathBuf::from("/");
-    existing.extend(&parts[..split]);
-    let tail = &parts[split..];
-
-    // Longest existing prefix, with its own links resolved.
-    let mut missing: Vec<OsString> = Vec::new();
-    let canonical = loop {
-        match std::fs::canonicalize(&existing) {
-            Ok(path) => break path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = existing
-                    .file_name()
-                    .ok_or(Refusal("the registry location does not exist"))?
-                    .to_owned();
-                missing.push(name);
-                existing.pop();
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    if !missing.is_empty() && !create {
-        return Ok(None);
-    }
-    missing.reverse();
-
+    // Walk the supplied path itself from `/`, one verified descriptor at a time.
+    // A link anywhere in it is refused rather than resolved: a redirectable prefix
+    // could send the registry (or a lister) somewhere the checks never saw.
     let mut dir = fsx::open_dir(Path::new("/"))?;
     fsx::check_dir(&dir, DirPolicy::Ancestor)?;
-    for part in canonical.components() {
-        let Component::Normal(name) = part else {
-            continue;
-        };
-        let next = fsx::open_dir(&fsx::through(&dir, name))?;
-        fsx::check_dir(&next, DirPolicy::Ancestor)?;
-        dir = next;
-    }
-
-    let strict: Vec<&OsString> = missing.iter().chain(tail.iter()).collect();
-    for (index, name) in strict.iter().enumerate() {
-        let last = index + 1 == strict.len();
+    for (index, name) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
         let child = fsx::through(&dir, name);
         let mut made_here = false;
         if create {
@@ -411,8 +378,68 @@ fn reap_stale(root: &File) {
         if !matches!(fsx::try_lock_exclusive(&lock), Ok(true)) {
             continue;
         }
+        // Held lock or not, only an entry that proves it is one of ours is touched.
+        if !is_own_incarnation(&dir, &name) {
+            continue;
+        }
         remove_known_files(&dir);
         let _ = std::fs::remove_dir(fsx::through(root, &name));
+    }
+}
+
+/// Whether every reserved name in `dir` is what an incarnation named `name`
+/// creates: a private token holding a 32-byte hex seed, a private socket (if
+/// present), and a registration (if present) that parses and is bound to that
+/// seed and to `name`. A reserved name of another type, owner, mode or content
+/// means this is not ours to delete from.
+fn is_own_incarnation(dir: &File, name: &str) -> bool {
+    let Some(selector) = name.strip_prefix(INCARNATION_PREFIX) else {
+        return false;
+    };
+    let Ok(mut token) = fsx::open_regular(&fsx::through(dir, TOKEN_FILE)) else {
+        return false;
+    };
+    if fsx::check_private_file(&token, 65).is_err() {
+        return false;
+    }
+    let mut text = String::new();
+    if std::io::Read::read_to_string(&mut token, &mut text).is_err() {
+        return false;
+    }
+    let Some(seed) = super::wire::decode_hex::<32>(text.trim_end()) else {
+        return false;
+    };
+    let public = hex::encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+
+    match fsx::open_regular(&fsx::through(dir, REGISTRATION_FILE)) {
+        Ok(mut file) => {
+            if fsx::check_private_file(&file, MAX_REGISTRATION_BYTES).is_err() {
+                return false;
+            }
+            let mut body = Vec::new();
+            if std::io::Read::read_to_end(&mut file, &mut body).is_err() {
+                return false;
+            }
+            match serde_json::from_slice::<Record>(&body) {
+                Ok(record) if record.selector == selector && record.public_key == public => {}
+                _ => return false,
+            }
+        }
+        Err(refusal) if refusal == fsx::MISSING => {}
+        Err(_) => return false,
+    }
+    match fsx::open_regular(&fsx::through(dir, REGISTRATION_TMP)) {
+        Ok(file) => {
+            if fsx::check_private_file(&file, MAX_REGISTRATION_BYTES).is_err() {
+                return false;
+            }
+        }
+        Err(refusal) if refusal == fsx::MISSING => {}
+        Err(_) => return false,
+    }
+    match std::fs::symlink_metadata(fsx::through(dir, SOCKET_FILE)) {
+        Ok(_) => fsx::check_socket(&fsx::through(dir, SOCKET_FILE)).is_ok(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
