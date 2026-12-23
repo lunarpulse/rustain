@@ -1032,11 +1032,11 @@ fn ac3_the_listener_wires_the_watcher_and_never_awaits_online() {
         "the listener must drive the address watcher"
     );
     assert!(
-        compose.contains("publish_self_reach_on_change"),
+        compose.contains("publish_own_address_on_change"),
         "and it must write on change, never on tick"
     );
     assert!(
-        compose.contains("publish_self_reach("),
+        compose.contains("publish_own_address("),
         "positive control: 18.4d's bind-time publish stays exactly as shipped"
     );
 }
