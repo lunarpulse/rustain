@@ -457,9 +457,18 @@ impl AttemptRecord {
             (None, _) => true,
             // The same milestone again is not a transition.
             (Some(prev), _) if *prev == next => false,
+            // Same rank: only a held item becoming queued (its release) is a step
+            // forward. Queued -> held or one hold reason -> another is not, so a peer
+            // cannot flip an attempt between them without bound.
+            (Some(prev), _) if prev.rank().is_some() && prev.rank() == next.rank() => {
+                matches!(
+                    (prev, &next),
+                    (DeliveryReceipt::Held(_), DeliveryReceipt::Queued)
+                )
+            }
             (Some(prev), _) => match prev.rank() {
                 None => false,
-                Some(from) => next.rank().is_none_or(|to| to >= from),
+                Some(from) => next.rank().is_none_or(|to| to > from),
             },
         };
         if !allowed {
@@ -482,11 +491,21 @@ impl AttemptRecord {
     /// Whether `evidence` adds something to the late evidence already held: a
     /// repeat, or anything weaker than what is held, adds nothing.
     fn late_improves(&self, evidence: &DeliveryReceipt) -> bool {
-        self.late.as_ref().is_none_or(|old| {
-            old != evidence
-                && old.rank().is_some()
-                && evidence.rank().is_none_or(|r| Some(r) >= old.rank())
-        })
+        let confirmed = match self.last_confirmed() {
+            LastConfirmed::Nothing => 0,
+            LastConfirmed::Queued | LastConfirmed::Held => 1,
+            LastConfirmed::Admitted => 2,
+        };
+        match evidence.rank() {
+            // A milestone adds news only past what is already confirmed and past any
+            // late milestone already held.
+            Some(rank) => {
+                let held = self.late.as_ref().and_then(DeliveryReceipt::rank).unwrap_or(0);
+                self.late.as_ref().is_none_or(|old| old.rank().is_some()) && rank > confirmed.max(held)
+            }
+            // A final outcome improves anything that is not itself final.
+            None => self.late.as_ref().is_none_or(|old| old.rank().is_some()),
+        }
     }
 
     /// Record authenticated late evidence for an attempt already `Unknown`.

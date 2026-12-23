@@ -70,3 +70,22 @@ fn serve_a2a_flag_parses_alongside_a_subcommand_but_is_not_composable_yet() {
         Some(rustain::adapters::cli::commands::Command::Daemon { .. })
     ));
 }
+
+/// NEW-263-01: the offline `session work-record verify` returns before the pairing-run join,
+/// so the two local-run flags used to be silently ignored. The combination is refused with
+/// exit 2 and the flag's own message, before any supervisor is contacted or file is read.
+#[test]
+fn work_record_verify_refuses_the_pair_local_flags_instead_of_ignoring_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-receipt.json");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .args(["--pair-local-run"])
+        .arg(dir.path())
+        .args(["--pair-local-ca-fd", "9", "session", "work-record", "verify"])
+        .arg(&missing)
+        .output()
+        .expect("run rustain");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("do not apply to"), "{stderr}");
+}

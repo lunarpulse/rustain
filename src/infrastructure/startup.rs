@@ -344,6 +344,16 @@ pub async fn run() -> Result<()> {
             },
     }) = &cli.command
     {
+        // The offline check returns before the pairing-run join below, so the two
+        // local-run flags would be silently ignored. Refuse the combination here,
+        // without contacting any supervisor.
+        if pair_local_run.is_some() || pair_local_ca_fd.is_some() {
+            eprintln!(
+                "rustain: --pair-local-run and --pair-local-ca-fd do not apply to \
+                 `session work-record verify`, which is an offline check"
+            );
+            return Err(SubcommandExit(2).into());
+        }
         let code = crate::adapters::cli::session::work_receipt::run_verify(
             file,
             expect_peer.as_deref(),

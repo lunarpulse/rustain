@@ -250,6 +250,8 @@ struct Staged {
 pub struct TurnScope {
     pub generation: u64,
     pub wake_for: Option<PrincipalKey>,
+    /// The exact staged wake (its injection id) this turn was started for.
+    pub wake_id: Option<u64>,
 }
 
 struct ReceiverState {
@@ -268,8 +270,8 @@ struct ReceiverState {
     /// bound to the one turn that may carry it.
     staged: Option<Staged>,
     /// An interrupt cancelled a running turn and its cleanup is not yet proved: the
-    /// staged replacement may not start.
-    cleanup_pending: bool,
+    /// staged replacement (this injection id) may not start.
+    cleanup_pending: Option<u64>,
 }
 
 /// What one scheduling decision did (Story 26.3, slice 4). Everything in it already
@@ -286,6 +288,9 @@ pub struct Scheduled {
     pub held: Vec<crate::domain::services::conversation_mailbox::NewlyHeld>,
     /// Items refused before delivery (stale step, permission withdrawn).
     pub refused: Vec<(ItemKey, RefusalReason)>,
+    /// The staged replacement an interrupt's cancel is waiting on: judge its cleanup
+    /// with [`ConversationReceiver::cleanup_settled`].
+    pub replacement: Option<u64>,
 }
 
 /// One receiving session: operator-owned policy in front of the mailbox, and the
@@ -334,7 +339,7 @@ impl ConversationReceiver {
                 next_take: 0,
                 taken: std::collections::HashMap::new(),
                 staged: None,
-                cleanup_pending: false,
+                cleanup_pending: None,
             }),
             policy,
             local,
@@ -400,7 +405,7 @@ impl ConversationReceiver {
         // observed. A consent card that stays open neither extends the first nor
         // retargets an interrupt to a later step.
         let valid_until_ms = (self.now_ms)().saturating_add(arrival.valid_for_ms);
-        let arrival_step = self.state.lock().mailbox.current_step();
+        let seen = self.state.lock().mailbox.observe_step();
         let item = match ConversationItem::new(ItemParts {
             intent: arrival.intent,
             thread: arrival.thread,
@@ -448,7 +453,7 @@ impl ConversationReceiver {
         Admission::Decided(
             state
                 .mailbox
-                .ingest_at_step(verified, &verdict, now, arrival_step),
+                .ingest_at_step(verified, &verdict, now, seen),
         )
     }
 
@@ -477,6 +482,7 @@ impl ConversationReceiver {
         let Some(wake) = activation.wake else {
             return out;
         };
+        let mut gated = false;
         let mut binding = match running {
             // A steer rides the turn that was running when it was staged. A turn that
             // already ended (a stale sample) cannot carry it: it starts its own wake.
@@ -503,7 +509,7 @@ impl ConversationReceiver {
                     // The replacement is a wake turn of its own, and it may not start
                     // until the cancelled turn's cleanup is proved.
                     binding = WakeBinding::Wake;
-                    state.cleanup_pending = true;
+                    gated = true;
                 }
                 _ => {
                     for item in &wake.items {
@@ -518,23 +524,69 @@ impl ConversationReceiver {
             }
         }
         let injection = Self::injection_for(&mut state, &wake.items);
+        if gated {
+            // Bound to this exact replacement from the instant the cancel fired.
+            state.cleanup_pending = Some(injection.id);
+            out.replacement = Some(injection.id);
+        }
         state.staged = Some(Staged { injection, binding });
         out.staged = true;
         out
     }
 
-    /// Who the staged wake turn is for, so the turn that carries it runs as that
-    /// peer. `None` unless a wake (not a steer for a running turn) is staged and free
-    /// to start.
+    /// Retire a staged wake whose items have outlived their signed validity: an item
+    /// past its horizon is refused as expired, the rest as never dispatched. A wake
+    /// is only ever started or carried on authority the sender still signed for.
+    fn drop_stale_staged(&self, state: &mut ReceiverState) {
+        let now = (self.now_ms)();
+        let Some(staged) = state.staged.as_ref() else {
+            return;
+        };
+        let id = staged.injection.id;
+        let keys = state.taken.get(&id).cloned().unwrap_or_default();
+        let stale = keys.iter().any(|key| {
+            state
+                .mailbox
+                .valid_until(key)
+                .is_some_and(|until| until <= now)
+        });
+        if !stale {
+            return;
+        }
+        state.staged = None;
+        state.taken.remove(&id);
+        if state.cleanup_pending == Some(id) {
+            state.cleanup_pending = None;
+        }
+        for key in keys {
+            let expired = state
+                .mailbox
+                .valid_until(&key)
+                .is_some_and(|until| until <= now);
+            let reason = if expired {
+                RefusalReason::Expired
+            } else {
+                RefusalReason::NotDispatched
+            };
+            let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
+        }
+    }
+
+    /// The staged wake turn, if a wake (not a steer for a running turn) is staged and
+    /// free to start: who it is for and its exact injection id.
     #[must_use]
-    pub fn staged_wake_principal(&self) -> Option<PrincipalKey> {
-        let state = self.state.lock();
-        Self::wake_principal(&state)
+    pub fn staged_wake(&self) -> Option<(PrincipalKey, u64)> {
+        let mut state = self.state.lock();
+        self.drop_stale_staged(&mut state);
+        Self::wake_principal(&state).map(|principal| {
+            let id = state.staged.as_ref().map_or(0, |staged| staged.injection.id);
+            (principal, id)
+        })
     }
 
     fn wake_principal(state: &ReceiverState) -> Option<PrincipalKey> {
         let staged = state.staged.as_ref()?;
-        if staged.binding != WakeBinding::Wake || state.cleanup_pending {
+        if staged.binding != WakeBinding::Wake || state.cleanup_pending.is_some() {
             return None;
         }
         state
@@ -547,14 +599,14 @@ impl ConversationReceiver {
     /// Whether a wake is staged and free to start a turn of its own.
     #[must_use]
     pub fn wake_staged(&self) -> bool {
-        self.staged_wake_principal().is_some()
+        self.staged_wake().is_some()
     }
 
-    /// Whether the wake staged now is the one for `peer`, checked by the turn that
+    /// Whether the wake staged now is exactly `(peer, id)`, checked by the turn that
     /// would carry it *after* it holds the turn lock.
     #[must_use]
-    pub fn staged_wake_for(&self, peer: &PrincipalKey) -> bool {
-        self.staged_wake_principal().as_ref() == Some(peer)
+    pub fn staged_wake_for(&self, peer: &PrincipalKey, id: u64) -> bool {
+        self.staged_wake().is_some_and(|(p, staged)| &p == peer && staged == id)
     }
 
     /// Turn generation `generation` ended. A steer staged for it that never rode a
@@ -570,12 +622,17 @@ impl ConversationReceiver {
         }
     }
 
-    /// The cancelled turn's cleanup was judged: proved (`true`) frees the staged
-    /// replacement to start; anything else refuses it as never dispatched.
-    pub fn cleanup_settled(&self, proved: bool) {
-        self.state.lock().cleanup_pending = false;
-        if !proved {
-            self.unstage();
+    /// The cancelled turn's cleanup was judged for exactly the replacement `id`: proved
+    /// frees it to start; anything else refuses it as never dispatched. The gate and
+    /// the refusal change under one lock, so no nudge can start the replacement in
+    /// between, and a different staged wake is never touched.
+    pub fn cleanup_settled(&self, id: u64, proved: bool) {
+        let mut state = self.state.lock();
+        if state.cleanup_pending == Some(id) {
+            state.cleanup_pending = None;
+        }
+        if !proved && state.staged.as_ref().is_some_and(|s| s.injection.id == id) {
+            Self::unstage_locked(&mut state);
         }
     }
 
@@ -592,9 +649,16 @@ impl ConversationReceiver {
     /// reached a request): refuse its items as never dispatched.
     pub fn unstage(&self) -> usize {
         let mut state = self.state.lock();
+        Self::unstage_locked(&mut state)
+    }
+
+    fn unstage_locked(state: &mut ReceiverState) -> usize {
         let Some(staged) = state.staged.take() else {
             return 0;
         };
+        if state.cleanup_pending == Some(staged.injection.id) {
+            state.cleanup_pending = None;
+        }
         let keys = state.taken.remove(&staged.injection.id).unwrap_or_default();
         for key in &keys {
             let _ = state
@@ -696,6 +760,7 @@ impl ConversationReceiver {
     ) -> Option<ConversationInjection> {
         let now = (self.now_ms)();
         let mut state = self.state.lock();
+        self.drop_stale_staged(&mut state);
         // Work the scheduler already activated (its meters are spent) goes first, and
         // only to the turn it was bound to; never to a destination that cannot prove
         // acceptance. Another turn leaves it, and everything queued behind it, alone.
@@ -704,7 +769,8 @@ impl ConversationReceiver {
                 let rides = match staged.binding {
                     WakeBinding::Turn(generation) => scope.generation == generation,
                     WakeBinding::Wake => {
-                        !state.cleanup_pending
+                        state.cleanup_pending.is_none()
+                            && scope.wake_id == Some(staged.injection.id)
                             && scope.wake_for.is_some()
                             && scope.wake_for == Self::wake_principal(&state)
                     }
@@ -778,8 +844,11 @@ impl ConversationRequestHook for ScopedHook {
     fn staged(&self) -> bool {
         // Only this turn's own first request may take a wake: a steer bound to a
         // running turn waits for a step result, and another turn's wake is not ours.
-        let state = self.receiver.state.lock();
+        let mut state = self.receiver.state.lock();
+        self.receiver.drop_stale_staged(&mut state);
         self.scope.wake_for.is_some()
+            && self.scope.wake_id
+                == state.staged.as_ref().map(|staged| staged.injection.id)
             && self.scope.wake_for == ConversationReceiver::wake_principal(&state)
     }
 

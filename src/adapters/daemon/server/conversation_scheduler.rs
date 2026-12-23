@@ -159,13 +159,14 @@ impl ConversationScheduler {
             refused: scheduled.refused.len(),
             ..Ran::default()
         };
-        if scheduled.cancelled {
+        if let (true, Some(replacement)) = (scheduled.cancelled, scheduled.replacement) {
             // The receiver gates the staged replacement from the moment it fired the
             // cancel; it opens only when the cancelled generation's cleanup is proved,
             // for this run and for any concurrent turn-end nudge alike. If this run is
             // dropped before it judges, the gate closes on the failure side.
             let mut judge = CleanupJudge {
                 receiver: &self.receiver,
+                replacement,
                 judged: false,
             };
             let generation = running.as_ref().map_or(0, |turn| turn.generation);
@@ -196,20 +197,22 @@ impl ConversationScheduler {
 /// opened it never got to judge.
 struct CleanupJudge<'a> {
     receiver: &'a ConversationReceiver,
+    /// The exact staged replacement this run's cancel is waiting on.
+    replacement: u64,
     judged: bool,
 }
 
 impl CleanupJudge<'_> {
     fn settle(&mut self, proved: bool) {
         self.judged = true;
-        self.receiver.cleanup_settled(proved);
+        self.receiver.cleanup_settled(self.replacement, proved);
     }
 }
 
 impl Drop for CleanupJudge<'_> {
     fn drop(&mut self) {
         if !self.judged {
-            self.receiver.cleanup_settled(false);
+            self.receiver.cleanup_settled(self.replacement, false);
         }
     }
 }

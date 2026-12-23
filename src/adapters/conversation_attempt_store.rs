@@ -125,21 +125,36 @@ impl FileAttemptStore {
         self.records.lock()
     }
 
-    /// Make sure this process owns the directory before it writes there.
-    fn ensure_owner(&self) -> Result<(), AttemptStoreError> {
+    /// Make sure this process owns the directory before it writes there. When the
+    /// lock is taken only now (the directory did not exist at open), another process
+    /// may have written records since: they are reloaded *under the lock*, recovered
+    /// as crashed (their owner is gone, or it would hold the lock), and replace the
+    /// in-memory snapshot, so the first write never overwrites them with a stale one.
+    fn ensure_owner(&self, records: &mut Vec<AttemptRecord>) -> Result<(), AttemptStoreError> {
         if self.owned.load(Ordering::Acquire) {
             return Ok(());
         }
         let dir = self.path.parent().ok_or(AttemptStoreError::Unwritable)?;
         std::fs::create_dir_all(dir).map_err(|_| AttemptStoreError::Unwritable)?;
         let lock = acquire_owner_lock(dir)?;
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                let mut loaded: Vec<AttemptRecord> =
+                    serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?;
+                for record in &mut loaded {
+                    record.recover_after_crash();
+                }
+                *records = loaded;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(AttemptStoreError::Unreadable),
+        }
         *self.owner_lock.lock() = lock;
         self.owned.store(true, Ordering::Release);
         Ok(())
     }
 
     fn persist(&self, records: &[AttemptRecord]) -> Result<(), AttemptStoreError> {
-        self.ensure_owner()?;
         let body = serde_json::to_string(records).map_err(|_| AttemptStoreError::Unwritable)?;
         write_config_atomically(&self.path, ".conv-attempts-", &body)
             .map_err(|_| AttemptStoreError::Unwritable)
@@ -149,6 +164,7 @@ impl FileAttemptStore {
 impl AttemptStore for FileAttemptStore {
     fn begin(&self, record: &AttemptRecord, now_unix_ms: u64) -> Result<(), AttemptStoreError> {
         let mut guard = self.lock();
+        self.ensure_owner(&mut guard)?;
         if guard.iter().any(|r| r.id == record.id) {
             return Err(AttemptStoreError::Regression);
         }
@@ -171,6 +187,7 @@ impl AttemptStore for FileAttemptStore {
         update: AttemptUpdate,
     ) -> Result<AttemptRecord, AttemptStoreError> {
         let mut guard = self.lock();
+        self.ensure_owner(&mut guard)?;
         let mut next = guard.clone();
         let record = next
             .iter_mut()

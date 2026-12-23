@@ -1157,3 +1157,28 @@ async fn an_interrupt_that_waited_on_consent_binds_to_the_step_it_arrived_in() {
         "step B is never named by the interrupt"
     );
 }
+
+// ---- CE-263-07: a staged wake expires like any pending item --------------------------------
+
+#[tokio::test]
+async fn a_staged_wake_whose_item_outlived_its_signed_validity_is_refused_not_started_or_taken() {
+    let (rx, clock) = receiver(policy(&[(1, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let mut short = arrival(1, "old", DeliveryMode::Steer, "stale by now");
+    short.valid_for_ms = 2_000;
+    admit(&rx, short).await;
+    // Activated and staged, but the turn that would carry it has not started.
+    session.start_ok.store(false, Ordering::SeqCst);
+    assert!(rx.schedule(Boundary::Idle, None).staged);
+    assert!(rx.wake_staged());
+    clock.advance(5_000);
+    assert!(!rx.wake_staged(), "an expired wake is not started");
+    assert!(rx.take(true).is_none(), "nor carried by a request");
+    assert_eq!(
+        receipt(&rx, &key(1, "old")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Expired))
+    );
+    assert_eq!(run(&sched, Boundary::TurnEnd).await, Ran::default());
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+}

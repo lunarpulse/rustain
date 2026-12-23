@@ -61,9 +61,6 @@ pub const OBSERVE_HORIZON_MS: u64 = 300_000;
 /// Attempts this process keeps observable; a live uncertainty is never evicted
 /// before its observation horizon.
 const MAX_TRACKED: usize = 256;
-/// Events retained for one attempt. Repeats and weaker evidence change nothing, so a
-/// peer cannot grow this by resending the same milestone.
-const MAX_EVENTS_PER_ATTEMPT: usize = 32;
 /// Content frames of one peer being decided at once (an open consent card included).
 /// Past this the frame is refused as unavailable before any card or mailbox effect.
 const MAX_CONTENT_IN_FLIGHT_PER_PEER: usize = 4;
@@ -245,6 +242,23 @@ pub trait ConversationHost: Send + Sync {
     /// Asks addressed to this side still waiting for a reply.
     fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)>;
     fn watch(&self, handle: &ReadHandle, cursor: Option<&Cursor>) -> WatchResult;
+}
+
+/// The validity left of a frame signed for `signed_ms` after `elapsed` has passed since
+/// it arrived. Time spent before the decision starts is never given back.
+fn remaining_validity_ms(signed_ms: u64, elapsed: Duration) -> u64 {
+    signed_ms.saturating_sub(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod validity_tests {
+    use super::*;
+
+    #[test]
+    fn time_spent_after_arrival_comes_off_the_signed_validity() {
+        assert_eq!(remaining_validity_ms(60_000, Duration::from_millis(250)), 59_750);
+        assert_eq!(remaining_validity_ms(1_000, Duration::from_secs(5)), 0);
+    }
 }
 
 // ---- verdict proof ---------------------------------------------------------------------
@@ -770,14 +784,9 @@ impl ConversationLink {
     /// published, as what was *stored*. A repeat, weaker evidence or anything after
     /// a final receipt is refused and changes, persists and notifies nothing.
     fn evidence(&self, attempt: &AttemptId, evidence: DeliveryReceipt) -> bool {
-        {
-            let attempts = self.attempts.lock();
-            if attempts.by_id.get(attempt).is_some_and(|tracked| {
-                tracked.events.len() >= MAX_EVENTS_PER_ATTEMPT && !evidence.is_terminal()
-            }) {
-                return false;
-            }
-        }
+        // No event cap: the record admits only strictly stronger milestones (rank
+        // rises; the one same-rank step is held -> queued) and one final outcome, so
+        // an attempt's events are bounded by that order and a flood is all no-ops.
         let Ok(stored) = self
             .store
             .update(attempt, AttemptUpdate::Evidence(evidence))
@@ -812,9 +821,7 @@ impl ConversationLink {
                 ) {
                     replies_to = tracked.replies_to.clone();
                 }
-                if tracked.events.len() < MAX_EVENTS_PER_ATTEMPT || receipt.is_terminal() {
-                    tracked.events.push(Observed { receipt, late });
-                }
+                tracked.events.push(Observed { receipt, late });
             }
         }
         // The asker accepted our reply: only that ask's waiting marker is retired.
@@ -1126,6 +1133,9 @@ impl ConversationWire {
         envelope: AgentEnvelope<Value>,
         now_ms: i64,
     ) -> Handled {
+        // The signed validity runs from here: nothing later (the pairing lookup, the
+        // spawn) restarts it.
+        let arrived = std::time::Instant::now();
         let Ok(frame) = serde_json::from_value::<Frame>(envelope.body.clone()) else {
             return Handled::refuse(FrameRefusal::Malformed);
         };
@@ -1164,8 +1174,15 @@ impl ConversationWire {
                 }
             }
             Frame::Content(content) => {
-                self.content(peer, paired, content, envelope.header.not_after, now_ms)
-                    .await
+                self.content(
+                    peer,
+                    paired,
+                    content,
+                    envelope.header.not_after,
+                    now_ms,
+                    arrived,
+                )
+                .await
             }
         }
     }
@@ -1177,6 +1194,7 @@ impl ConversationWire {
         content: ContentBody,
         not_after: i64,
         now_ms: i64,
+        arrived: std::time::Instant,
     ) -> Handled {
         if content.v != WIRE_VERSION
             || content.to != self.link.local_peer().as_str()
@@ -1213,7 +1231,7 @@ impl ConversationWire {
         let Some(in_flight) = self.begin_content(&peer) else {
             return Handled::refuse(FrameRefusal::Unavailable);
         };
-        let arrival = ContentArrival {
+        let mut arrival = ContentArrival {
             peer: peer.clone(),
             paired,
             intent,
@@ -1231,6 +1249,8 @@ impl ConversationWire {
         let issuer = host.incarnation();
         tokio::spawn(async move {
             let _slot = in_flight;
+            // What is left of the signed validity *now*, measured from arrival.
+            arrival.valid_for_ms = remaining_validity_ms(arrival.valid_for_ms, arrived.elapsed());
             let verdict = host.arrival(arrival).await;
             if let ArrivalVerdict::Decided {
                 answered: Some((thread, ask, reply)),

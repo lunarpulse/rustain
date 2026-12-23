@@ -935,10 +935,12 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
     let operator = |generation| TurnScope {
         generation,
         wake_for: None,
+        wake_id: None,
     };
-    let wake_of = |generation, n| TurnScope {
+    let wake_of = |generation, n, id| TurnScope {
         generation,
         wake_for: Some(PrincipalKey::Peer(pid(n))),
+        wake_id: Some(id),
     };
 
     // A wake staged at idle: a new operator turn (its first request included) cannot
@@ -951,9 +953,13 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
     assert!(operator_hook.take(true).is_none());
     assert!(rx.wake_staged(), "the wake is still waiting, untouched");
     assert_eq!(receipt(&rx, &key(1, "w1")), Some(DeliveryReceipt::Queued));
-    let other_peer_hook = rx.scoped(wake_of(3, 2));
+    let (_, wake_id) = rx.staged_wake().expect("a wake is staged");
+    let other_peer_hook = rx.scoped(wake_of(3, 2, wake_id));
     assert!(!other_peer_hook.staged() && other_peer_hook.take(true).is_none());
-    let wake_hook = rx.scoped(wake_of(4, 1));
+    // The right peer but another wake's id is not this wake either.
+    let other_wake_hook = rx.scoped(wake_of(3, 1, wake_id + 1));
+    assert!(!other_wake_hook.staged() && other_wake_hook.take(true).is_none());
+    let wake_hook = rx.scoped(wake_of(4, 1, wake_id));
     assert!(wake_hook.staged());
     assert!(
         wake_hook
@@ -976,7 +982,7 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
         "a steer bound to a running turn is no wake"
     );
     assert!(rx.scoped(operator(6)).take(true).is_none());
-    assert!(rx.scoped(wake_of(7, 1)).take(true).is_none());
+    assert!(rx.scoped(wake_of(7, 1, 0)).take(true).is_none());
     assert!(
         rx.scoped(operator(5))
             .take(true)
@@ -991,13 +997,15 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
     steer_item(&rx, "s2", "late steer").await;
     assert!(rx.schedule(Boundary::StepResult, Some(&running)).staged);
     rx.turn_finished(5);
-    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1))));
+    let (_, rebound) = rx.staged_wake().expect("now a wake of its own");
+    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound));
+    assert!(!rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound + 1));
     assert!(rx.scoped(operator(6)).take(true).is_none());
     // A stale sample of the finished turn cannot bind new work to it either.
     steer_item(&rx, "s3", "after").await;
     assert_eq!(rx.unstage(), 1);
     assert!(!rx.schedule(Boundary::StepResult, Some(&running)).cancelled);
-    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1))));
+    assert!(rx.wake_staged());
 }
 
 // ---- SEC-263-01: carrying a peer block taints the turn before any tool can dispatch ---------

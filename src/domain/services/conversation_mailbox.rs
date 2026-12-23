@@ -109,6 +109,15 @@ impl StepToken {
     }
 }
 
+/// What an arrival saw of the session's steps at the moment it was verified: the step
+/// then running and how many steps had ever begun. The count is what separates "idle,
+/// then" from "idle again after a whole turn came and went".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepObservation {
+    step: Option<StepToken>,
+    epoch: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DroppedItem {
     pub key: ItemKey,
@@ -383,6 +392,21 @@ impl ConversationMailbox {
         self.step
     }
 
+    /// Observe the steps now, for [`Self::ingest_at_step`].
+    #[must_use]
+    pub fn observe_step(&self) -> StepObservation {
+        StepObservation {
+            step: self.step,
+            epoch: self.step_seq,
+        }
+    }
+
+    /// The signed validity horizon of an item still held by the mailbox.
+    #[must_use]
+    pub fn valid_until(&self, key: &ItemKey) -> Option<u64> {
+        self.position(key).map(|at| self.entries[at].valid_until_ms)
+    }
+
     /// The writer front door installs the authenticated lease epoch; `None`
     /// withdraws it. Decisions recheck it themselves.
     pub fn set_writer_epoch(&mut self, epoch: Option<u64>) {
@@ -571,8 +595,8 @@ impl ConversationMailbox {
         policy: &IngestPolicy,
         now_ms: u64,
     ) -> IngestOutcome {
-        let step = self.step;
-        self.ingest_at_step(verified, policy, now_ms, step)
+        let seen = self.observe_step();
+        self.ingest_at_step(verified, policy, now_ms, seen)
     }
 
     /// [`Self::ingest`] for an arrival whose step was observed when it was
@@ -584,7 +608,7 @@ impl ConversationMailbox {
         verified: VerifiedItem,
         policy: &IngestPolicy,
         now_ms: u64,
-        arrival_step: Option<StepToken>,
+        seen: StepObservation,
     ) -> IngestOutcome {
         self.observe_clock(now_ms);
         self.purge(now_ms);
@@ -636,7 +660,7 @@ impl ConversationMailbox {
                 valid_until_ms,
             );
         }
-        if item.mode() == DeliveryMode::Interrupt && arrival_step != self.step {
+        if item.mode() == DeliveryMode::Interrupt && seen != self.observe_step() {
             return self.refuse_new(&item, digest, RefusalReason::StaleStep, valid_until_ms);
         }
         let expected = match self.match_reply(&item) {
@@ -706,7 +730,7 @@ impl ConversationMailbox {
             state,
             generation: 1,
             bound_step: (item.mode() == DeliveryMode::Interrupt)
-                .then_some(arrival_step)
+                .then_some(seen.step)
                 .flatten(),
             released: false,
             consumed_parent: answered.is_some(),

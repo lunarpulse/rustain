@@ -1761,15 +1761,17 @@ fn an_interrupt_binds_to_the_step_observed_at_arrival_not_the_one_running_at_dec
     };
     let mut mb = mailbox();
     let step_a = mb.begin_step();
+    let seen_in_a = mb.observe_step();
     // The decision lands after step A ended and step B began.
     mb.end_step(step_a);
-    let step_b = mb.begin_step();
+    mb.begin_step();
+    let seen_in_b = mb.observe_step();
     assert_eq!(
         mb.ingest_at_step(
             ok(text(2, "i1", DeliveryMode::Interrupt)),
             &may,
             1,
-            Some(step_a)
+            seen_in_a
         ),
         IngestOutcome::Refused(RefusalReason::StaleStep),
         "never retargeted at the step that happens to run"
@@ -1783,8 +1785,36 @@ fn an_interrupt_binds_to_the_step_observed_at_arrival_not_the_one_running_at_dec
             ok(text(2, "i2", DeliveryMode::Interrupt)),
             &may,
             2,
-            Some(step_b)
+            seen_in_b
         ),
+        IngestOutcome::Accepted { .. }
+    ));
+}
+
+#[test]
+fn an_idle_arrival_is_not_the_same_observation_after_a_whole_turn_came_and_went() {
+    let may = IngestPolicy {
+        can_interrupt: true,
+        ..ALLOW
+    };
+    let mut mb = mailbox();
+    let seen_idle = mb.observe_step();
+    // Idle -> a step -> idle again: no step is running, but it is not the same moment.
+    let step = mb.begin_step();
+    mb.end_step(step);
+    assert_eq!(mb.current_step(), None);
+    assert_eq!(
+        mb.ingest_at_step(
+            ok(text(2, "i1", DeliveryMode::Interrupt)),
+            &may,
+            1,
+            seen_idle
+        ),
+        IngestOutcome::Refused(RefusalReason::StaleStep)
+    );
+    let seen_now = mb.observe_step();
+    assert!(matches!(
+        mb.ingest_at_step(ok(text(2, "i2", DeliveryMode::Interrupt)), &may, 2, seen_now),
         IngestOutcome::Accepted { .. }
     ));
 }
@@ -1846,21 +1876,49 @@ fn evidence_is_classified_in_order_and_a_repeat_or_weaker_milestone_changes_noth
             AttemptUpdate::Receipt(DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
         )
         .expect("unknown");
-    let late = evidence(DeliveryReceipt::Queued).expect("late evidence");
-    assert_eq!(
-        late.receipt,
-        Some(DeliveryReceipt::Unknown(LastConfirmed::Admitted))
-    );
-    assert_eq!(late.late, Some(DeliveryReceipt::Queued));
-    assert_eq!(
-        evidence(DeliveryReceipt::Queued),
-        Err(AttemptStoreError::Regression)
-    );
+    // Late evidence is compared with what is already confirmed: `queued` and
+    // `admitted` are no news for an attempt confirmed up to `admitted`.
+    for stale in [DeliveryReceipt::Queued, DeliveryReceipt::Admitted] {
+        assert_eq!(evidence(stale), Err(AttemptStoreError::Regression));
+    }
     let answered = evidence(DeliveryReceipt::Answered(m("r1"))).expect("a matched answer");
     assert_eq!(answered.late, Some(DeliveryReceipt::Answered(m("r1"))));
+    assert_eq!(
+        evidence(DeliveryReceipt::Answered(m("r1"))),
+        Err(AttemptStoreError::Regression)
+    );
     assert_eq!(
         answered.receipt,
         Some(DeliveryReceipt::Unknown(LastConfirmed::Admitted)),
         "the unknown itself is never rewritten"
+    );
+}
+
+#[test]
+fn a_store_that_takes_ownership_late_reloads_what_another_owner_wrote_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let target = dir.path().join("state");
+    // Both stores open before the directory exists: neither can own it yet.
+    let late = FileAttemptStore::open(&target).expect("open late");
+    let early = FileAttemptStore::open(&target).expect("open early");
+    early
+        .begin(&attempt("a1", "m1", "b", FAR), 1_000)
+        .expect("the first writer creates and owns the directory");
+    // While it owns it, the other cannot write at all.
+    assert_eq!(
+        late.begin(&attempt("a2", "m2", "b", FAR), 1_000),
+        Err(AttemptStoreError::Busy)
+    );
+    drop(early);
+    // Taking ownership afterwards reloads the first writer's record under the lock; it
+    // is not overwritten by this store's stale (empty) snapshot.
+    late.begin(&attempt("a2", "m2", "b", FAR), 1_000)
+        .expect("ownership taken");
+    let kept: Vec<_> = late.records().into_iter().map(|r| r.id).collect();
+    assert_eq!(kept, vec![aid("a1"), aid("a2")]);
+    assert_eq!(
+        late.get(&aid("a1")).unwrap().receipt,
+        Some(DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
+        "the departed owner's live attempt is recovered, not lost"
     );
 }

@@ -1952,9 +1952,22 @@ async fn receipts_are_ordered_deduplicated_bounded_and_a_peer_cannot_assert_an_a
             };
             srv.link.send_receipt(&hq.peer, flooded).await;
         }
-        assert!(
-            events_of(&hq, &flood).await.len() <= 32,
-            "events per attempt are bounded"
+        let flooded = events_of(&hq, &flood).await.len();
+        assert!(flooded <= 2, "a flood of same-rank flips adds nothing: {flooded}");
+        // ... and the flood has not used up room that stronger evidence needs.
+        let admitted = ReceiptBody {
+            v: WIRE_VERSION,
+            to: hq.peer.as_str().to_owned(),
+            thread: flood.thread.clone(),
+            message: flood.message.clone(),
+            from_incarnation: srv.host.incarnation(),
+            to_incarnation: hq.host.incarnation(),
+            receipt: DeliveryReceipt::Admitted,
+        };
+        assert!(srv.link.send_receipt(&hq.peer, admitted).await);
+        assert_eq!(
+            events_of(&hq, &flood).await.last().map(|e| e.receipt.clone()),
+            Some(DeliveryReceipt::Admitted)
         );
     })
     .await

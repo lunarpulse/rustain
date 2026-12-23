@@ -52,7 +52,7 @@ pub(super) enum TurnInput {
     User(String),
     /// The wake the scheduler staged for this peer; the turn re-checks, under the turn
     /// lock, that exactly that wake is still staged for it.
-    PeerWake(PrincipalKey),
+    PeerWake(PrincipalKey, u64),
 }
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
@@ -639,7 +639,7 @@ impl AttachServer {
         let Some(session) = self.conversation_session.get() else {
             return false;
         };
-        let Some(principal @ PrincipalKey::Peer(_)) = session.receiver.staged_wake_principal()
+        let Some((principal @ PrincipalKey::Peer(_), wake_id)) = session.receiver.staged_wake()
         else {
             return false;
         };
@@ -650,7 +650,7 @@ impl AttachServer {
             principal: PolicyPrincipal::rap(peer),
         };
         self.drive_turn_inner(
-            TurnInput::PeerWake(principal),
+            TurnInput::PeerWake(principal, wake_id),
             ChannelKind::Terminal,
             None,
             origin,
@@ -709,11 +709,11 @@ impl AttachServer {
         // The wake is claimed under the turn lock: another turn may already have
         // carried it while this one waited, and what is staged now must be the wake
         // this turn was started for, never whatever happens to be staged.
-        if let TurnInput::PeerWake(peer) = &input
+        if let TurnInput::PeerWake(peer, id) = &input
             && !self
                 .conversation_session
                 .get()
-                .is_some_and(|session| session.receiver.staged_wake_for(peer))
+                .is_some_and(|session| session.receiver.staged_wake_for(peer, *id))
         {
             return Ok(());
         }
@@ -722,7 +722,7 @@ impl AttachServer {
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
         // A wake turn's token lives in the slot too, so the scheduler (and the writer)
         // can stop it; only an operator turn is steerable.
-        let cancellable = terminal || matches!(input, TurnInput::PeerWake(_));
+        let cancellable = terminal || matches!(input, TurnInput::PeerWake(..));
         // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
         // bound to that connection; its outcomes go to that connection's queue and nowhere else.
         let mailbox = match steer_origin.filter(|_| terminal) {
@@ -899,7 +899,11 @@ impl AttachServer {
         let scope = TurnScope {
             generation: generation.0,
             wake_for: match &input {
-                TurnInput::PeerWake(peer) => Some(peer.clone()),
+                TurnInput::PeerWake(peer, _) => Some(peer.clone()),
+                TurnInput::User(_) => None,
+            },
+            wake_id: match &input {
+                TurnInput::PeerWake(_, id) => Some(*id),
                 TurnInput::User(_) => None,
             },
         };
@@ -924,7 +928,7 @@ impl AttachServer {
                     )
                     .await
                 }
-                TurnInput::PeerWake(_) => match hook {
+                TurnInput::PeerWake(..) => match hook {
                     Some(hook) => rt.drive_wake_turn(
                         &mut conv,
                         &self.domain_tx,
