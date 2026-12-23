@@ -1465,10 +1465,13 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
             continue;
         };
         // An entry without a lock file is never inferred to be ours, empty or
-        // not: it may be another allocator's work in progress.
+        // not: it may be another allocator's work in progress. Our own probe
+        // lock is released explicitly too: a child spawned meanwhile would
+        // otherwise hold it and make the next pass read a live owner.
         let Ok(lock) = std::fs::OpenOptions::new()
             .read(true)
             .open(path.join(LOCK_FILE))
+            .map(OwnerLock::new)
         else {
             report.ambiguous.push(path);
             continue;
