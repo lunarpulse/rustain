@@ -140,7 +140,7 @@ struct Run {
     base_oid: String,
     target_ref: Option<String>,
     live: usize,
-    _lock: std::fs::File,
+    _lock: OwnerLock,
 }
 
 #[derive(Default)]
@@ -1309,7 +1309,7 @@ fn create_run_dir(
     source: &str,
     base_oid: &str,
     created_at_ms: u64,
-) -> Result<(PathBuf, std::fs::File), IsolationError> {
+) -> Result<(PathBuf, OwnerLock), IsolationError> {
     use std::io::Write as _;
 
     let fail = |what: &str| IsolationError::FailClosed {
@@ -1319,11 +1319,15 @@ fn create_run_dir(
     let root = std::fs::canonicalize(root).map_err(|_| fail("resolve the worktree root"))?;
     let pending = root.join(format!("{PENDING_PREFIX}{id}"));
     std::fs::create_dir(&pending).map_err(|_| fail("create the run directory"))?;
-    let mut lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(pending.join(LOCK_FILE))
-        .map_err(|_| fail("create the owner lock"))?;
+    // Registered before it is locked: a concurrent pass of this process must
+    // never see the flock held by an owner it cannot yet recognise.
+    let mut lock = OwnerLock::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(pending.join(LOCK_FILE))
+            .map_err(|_| fail("create the owner lock"))?,
+    );
     if !try_lock_exclusive(&lock).map_err(|_| fail("lock the run"))? {
         return Err(fail("lock a fresh run directory"));
     }
@@ -1391,6 +1395,95 @@ fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
     ))
 }
 
+/// The owner lock of a run this process created: the descriptor holding the
+/// `flock`, registered by the lock file's identity for as long as the run lives.
+struct OwnerLock {
+    file: std::fs::File,
+    identity: Option<(u64, u64)>,
+}
+
+static OWNED_LOCKS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn lock_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn lock_identity(_file: &std::fs::File) -> Option<(u64, u64)> {
+    None
+}
+
+impl OwnerLock {
+    fn new(file: std::fs::File) -> Self {
+        let identity = lock_identity(&file);
+        if let Some(identity) = identity {
+            OWNED_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(identity);
+        }
+        Self {
+            file,
+            identity,
+        }
+    }
+}
+
+impl std::ops::Deref for OwnerLock {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &std::fs::File {
+        &self.file
+    }
+}
+
+impl std::ops::DerefMut for OwnerLock {
+    fn deref_mut(&mut self) -> &mut std::fs::File {
+        &mut self.file
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        if let Some(identity) = self.identity {
+            let mut owned = OWNED_LOCKS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(at) = owned.iter().position(|held| *held == identity) {
+                owned.swap_remove(at);
+            }
+        }
+    }
+}
+
+/// True when a held `lock` is provably not an owner: its recorded owner is this
+/// very process, but no live run of this process owns it. A fork in flight
+/// (any thread's spawn between fork and exec) shares every open description,
+/// so such a copy can hold the flock briefly after the owner has released it.
+/// A lock recorded by another process, or one this process owns, is live.
+fn is_inherited_copy(lock: &std::fs::File) -> bool {
+    use std::io::Read as _;
+
+    let Some(identity) = lock_identity(lock) else {
+        return false;
+    };
+    if OWNED_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&identity)
+    {
+        return false;
+    }
+    let mut text = String::new();
+    let mut reader = lock;
+    reader.read_to_string(&mut text).is_ok()
+        && text.trim().parse::<u32>().ok() == Some(std::process::id())
+}
+
 /// True when `dir`'s intent names exactly this run (the directory name's
 /// suffix) and this directory's own `(dev, ino)`: a copied marker in another
 /// directory never matches.
@@ -1441,16 +1534,13 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         // entry whose intent names exactly this run and directory is ever a
         // "live run" or removable; anything else is ambiguous on every pass.
         let identified = intent_identifies(&path, &suffix);
-        // A lock held only by a process being spawned elsewhere in this process
-        // (the fork-to-exec window shares the descriptor) clears in microseconds;
-        // a live run holds it for good, so a short bounded retry never frees one.
         let mut locked = try_lock_exclusive(&lock);
-        for _ in 0..5 {
-            if !matches!(locked, Ok(false)) || !identified {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            locked = try_lock_exclusive(&lock);
+        if matches!(locked, Ok(false)) && identified && is_inherited_copy(&lock) {
+            // The recorded owner is this process, yet none of its live runs
+            // owns this lock: the owner is gone and the descriptor is only a
+            // copy held by a child between fork and exec, which drops it on
+            // exec. It is not an owner, so the run is dead.
+            locked = Ok(true);
         }
         match locked {
             Ok(false) if identified => report.preserved_live += 1,
