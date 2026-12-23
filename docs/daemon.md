@@ -28,18 +28,21 @@ session_wakes = 20
 
 [tools.config.conversation.peers."<peer id>"]
 accept = "hold"       # hold (default), allow, or refuse
-can_interrupt = false # separate permission, default false
+can_interrupt = false # accepted but inert: interrupt cancellation is not available
 agent_sends = false   # local agent's permission to send to this peer, default false
 ```
 
 Use the peer ID, not its alias, for the policy key. `allow` permits automatic
-queueing; it does not grant interrupt permission. `hold` parks unsolicited
+queueing. A peer interrupt never cancels a running step: it is refused as not
+permitted whatever `can_interrupt` says, and a profile that sets it to `true`
+raises one fixed notice that the setting has no effect. `hold` parks unsolicited
 content for the writer; `refuse` refuses it. An unlisted peer defaults to hold
-with neither interrupt nor agent-send permission. Sender consent is enforced
+with no agent-send permission. Sender consent is enforced
 separately; without an enforcing consent manager conversation is refused.
 A local agent's `converse_with_peer` tool also needs `agent_sends` for its
 target and ordinary tool permission; the operator's `peer send` does not need
-that agent permission. Peer text is attributed, untrusted content, not
+that agent permission. A message the agent sends is not shown on the writer's
+Stage or thread; only the operator's own sends are. Peer text is attributed, untrusted content, not
 approval or permission.
 
 When enabled, protocol 19 has trusted-local current-writer frames to list

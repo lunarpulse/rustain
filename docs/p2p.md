@@ -45,10 +45,10 @@ writer lease, decide a held message, or automatically resend.
 
 Delivery choices are `steer` (default: after the current step, in the next
 request), `queue` (after the current turn), `hold` (wait for the receiving
-writer), and `interrupt` (cancel the current step only with the receiving
-operator's separate permission). The receiver can hold even other modes:
-its policy, wake limits or cold start may require it. A refused interrupt
-does not cancel the step. A pending consent decision can initially appear as
+writer), and `interrupt`. Interrupt cancellation is not available in this
+build: the receiver refuses an interrupt as not permitted, whatever its
+policy says, and the running step finishes. The receiver can hold even other
+modes: its policy, wake limits or cold start may require it. A pending consent decision can initially appear as
 `unavailable`, not a typed pending result.
 
 The body-free status lines distinguish `queued` or `held` in the receiver's

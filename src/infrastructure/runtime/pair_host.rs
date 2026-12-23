@@ -160,8 +160,7 @@ fn proof_of(
             PeerOwnerOutcome::Done
             | PeerOwnerOutcome::Handed { .. }
             | PeerOwnerOutcome::Submitted { .. }
-            | PeerOwnerOutcome::Events { .. }
-            | PeerOwnerOutcome::AgentSends { .. },
+            | PeerOwnerOutcome::Events { .. },
         ) => OwnerProof::NotYet("the owner answered no probe".to_owned()),
         Err(OwnerCallError::NoDaemon) => OwnerProof::NoOwner,
         Err(OwnerCallError::Failed(reason)) => OwnerProof::NotYet(reason),

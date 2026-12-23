@@ -412,11 +412,11 @@ async fn a_block_whose_signed_validity_runs_out_during_the_blocking_check_is_not
     }
 }
 
-// ---- SEC-263-6: the cancellation is bound to the exact item selected --------------------
+// ---- SEC-263-6: interrupt cancellation is gated off -------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoke_that_completes_after_the_selection_fires_no_cancellation() {
-    for (revoked, fired) in [(false, true), (true, false)] {
+async fn an_interrupt_fires_no_cancellation_whether_or_not_the_pairing_is_revoked() {
+    for revoked in [false, true] {
         let authority = Authority::new();
         let (rx, _) = receiver(policy(&[(1, "allow", true)]), Arc::clone(&authority));
         let token = CancellationToken::new();
@@ -429,11 +429,13 @@ async fn a_revoke_that_completes_after_the_selection_fires_no_cancellation() {
         });
         let sched = scheduler(&rx, &port);
         rx.step_began();
-        assert!(accepted(
-            &admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await
-        ));
-        // The run's reads, in order: the fence (still qualified), then the decision about
-        // the very item it selected for the cancellation, which a revoke has since beaten.
+        // The profile sets `can_interrupt = true`; the gate ignores it, so the interrupt is
+        // refused at ingest, before any pairing decision about a cancellation exists.
+        let admission = admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+        assert_eq!(
+            admission,
+            Admission::Decided(IngestOutcome::Refused(RefusalReason::InterruptNotPermitted))
+        );
         authority.answers(vec![
             Some(grant("g1")),
             if revoked { None } else { Some(grant("g1")) },
@@ -441,16 +443,16 @@ async fn a_revoke_that_completes_after_the_selection_fires_no_cancellation() {
         let ran = tokio::time::timeout(BOUND, sched.run(Boundary::StepResult))
             .await
             .expect("bounded");
-        assert_eq!(token.is_cancelled(), fired, "{ran:?}");
-        assert_eq!(ran.cancelled, fired, "{ran:?}");
-        if revoked {
-            assert_eq!(
-                receipt(&rx, &key(1, "i1")),
-                Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
-            );
-            assert!(!ConversationRequestHook::staged(rx.as_ref()));
-            assert_eq!(port.starts.load(Ordering::SeqCst), 0);
-        }
+        assert!(!token.is_cancelled(), "{ran:?}");
+        assert!(!ran.cancelled && !ran.started, "{ran:?}");
+        assert_eq!(
+            receipt(&rx, &key(1, "i1")),
+            Some(DeliveryReceipt::Refused(
+                RefusalReason::InterruptNotPermitted
+            ))
+        );
+        assert!(!ConversationRequestHook::staged(rx.as_ref()));
+        assert_eq!(port.starts.load(Ordering::SeqCst), 0);
     }
 }
 

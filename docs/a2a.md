@@ -16,7 +16,9 @@ entry does not enable it. It is default-off and governed by each daemon
 operator's user profile; see [paired conversation policy](daemon.md#paired-conversation-policy)
 and [`peer send`](p2p.md#paired-conversation). Its receipts describe mailbox
 and provider milestones, not an A2A task result. The writer TUI provides
-conversation and held-message screens for this separate path.
+conversation and held-message screens for this separate path. It shows the operator's own
+sends and their receipts, not messages a local agent sent, and no peer
+interrupt cancels a running step.
 
 ## Workspace configuration
 

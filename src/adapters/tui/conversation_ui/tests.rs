@@ -452,66 +452,21 @@ fn an_ordinary_attached_writer_is_not_told_about_a_conversation_it_never_asked_f
     );
 }
 
-fn agent_send(message: &str, age_ms: u64) -> AgentSendNotice {
-    AgentSendNotice {
-        alias: "srv".to_owned(),
-        attempt: format!("a-{message}"),
-        thread: "t7".to_owned(),
-        message: message.to_owned(),
-        mode: DeliveryMode::Queue,
-        in_reply_to: None,
-        body: RedactedText::new("the agent asks".to_owned()),
-        age_ms,
-    }
-}
-
 #[test]
-fn a_message_the_agent_sent_shows_on_the_stage_and_in_the_thread_and_is_followed_like_a_typed_one()
-{
-    let mut state = rig();
-    // The background read asks from the start and, once answered, from where it got to.
-    let frames = tick(&mut state);
-    assert!(matches!(
-        frames.as_slice(),
-        [ClientFrame::HeldPeerMessages {
-            action: HeldPeerAction::List
-        }]
-    ));
-    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
-    let frames = tick(&mut state);
-    assert!(matches!(
-        converse(&frames),
-        PeerOwnerRequest::AgentSends { after: 0 }
-    ));
+fn an_answer_to_the_operators_own_send_raises_one_age_toast() {
+    let mut state = opened();
+    type_text(&mut state, "which disk is full?");
+    press(&mut state, &[Key::Ctrl('x'), Key::Enter]);
+    assert_eq!(tick(&mut state).len(), 1);
     on_owner(
         &mut state,
-        PeerOwnerOutcome::AgentSends {
-            sends: vec![agent_send("m5", 0)],
-            next: 1,
+        PeerOwnerOutcome::Submitted {
+            attempt: "a1".to_owned(),
+            thread: "t1".to_owned(),
+            message: "m1".to_owned(),
         },
     );
-    assert_eq!(
-        stage_receipt(&state).as_deref(),
-        Some("-> srv [queue] sending 0s"),
-        "the model's send is on the Stage line"
-    );
-    open(&mut state, "srv");
-    with_frame(&state, |view| {
-        let turn = &view.model.turns()[0];
-        assert!(
-            turn.speaker.label().ends_with(" agent"),
-            "{}",
-            turn.speaker.label()
-        );
-        assert_eq!(turn.body, "the agent asks");
-    })
-    .unwrap();
-    // Its receipts are followed through the same attempt, and the answer raises the toast.
-    let frames = tick(&mut state);
-    assert!(matches!(
-        converse_or_observe(&frames),
-        PeerOwnerRequest::Observe { attempt, after: 0, .. } if attempt == "a-m5"
-    ));
+    let _ = tick(&mut state);
     on_owner(
         &mut state,
         PeerOwnerOutcome::Events {
@@ -539,20 +494,4 @@ fn a_message_the_agent_sent_shows_on_the_stage_and_in_the_thread_and_is_followed
         toasts[0].severity,
         crate::adapters::tui::notifications::NoticeSeverity::Info
     );
-}
-
-#[test]
-fn an_agent_send_older_than_the_stage_lingers_is_history_and_is_not_announced() {
-    let mut state = rig();
-    let _ = tick(&mut state);
-    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
-    let _ = tick(&mut state);
-    on_owner(
-        &mut state,
-        PeerOwnerOutcome::AgentSends {
-            sends: vec![agent_send("m1", 3_600_000)],
-            next: 1,
-        },
-    );
-    assert_eq!(stage_receipt(&state), None);
 }

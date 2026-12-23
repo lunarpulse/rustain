@@ -1,7 +1,7 @@
 //! Operator-owned conversation policy (Story 26.3, ADR-26-3-01 §1; RR-263-7).
 //!
-//! Per-peer accept/hold/refuse, the separate default-off interrupt permission
-//! and the wake allowances come from the *resolved user profile* only
+//! Per-peer accept/hold/refuse, the interrupt permission (gated off: a peer interrupt
+//! never cancels a running step, whatever the profile says) and the wake allowances come from the *resolved user profile* only
 //! (`[tools.config.conversation]` of the profile file under the user's config
 //! directory), the same seam that carries A2A authority (D-133). A file in the
 //! workspace can neither enable conversation, nor accept a peer, nor grant
@@ -16,7 +16,7 @@
 //! session_wakes = 20        # optional, per session per 60 s
 //! [tools.config.conversation.peers.<peer id>]
 //! accept = "allow"          # "hold" (default) | "allow" | "refuse"
-//! can_interrupt = false     # default false, independent of accept
+//! can_interrupt = false     # accepted but inert: interrupt cancellation is gated off
 //! agent_sends = false       # default false: this host's agent may send to this peer
 //! ```
 
@@ -42,7 +42,8 @@ pub enum Accept {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeerRule {
     pub accept: Accept,
-    /// `CanInterrupt(peer, session)`: ordinary acceptance never implies it.
+    /// What the profile wrote for `can_interrupt`. It is read only to tell the operator it
+    /// is inert ([`INTERRUPT_GATED`]); [`ConversationPolicy::can_interrupt`] never consults it.
     pub can_interrupt: bool,
     /// Target-scoped permission for this host's *agent* to send to the peer (ADR §1).
     /// Independent of what the peer may send here, and never implied by it: an
@@ -73,6 +74,10 @@ pub struct LoadedPolicy {
 
 /// Fixed text: a workspace file tried to set policy. It names no path content.
 pub const WORKSPACE_POLICY_IGNORED: &str = "A workspace file tries to set conversation policy; it was ignored. Conversation policy comes from your user profile only.";
+
+/// Fixed text: the profile sets `can_interrupt = true` and interrupt cancellation is gated off
+/// in this build. It names no peer, alias, value or path.
+pub const INTERRUPT_GATED: &str = "A profile sets can_interrupt for a peer. Interrupt cancellation is not available in this build; a peer interrupt is refused and the running step finishes.";
 
 fn bad(what: &str) -> PolicyError {
     PolicyError(what.to_owned())
@@ -207,6 +212,7 @@ impl ConversationPolicy {
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
+        notices.extend(policy.interrupt_notice());
         LoadedPolicy { policy, notices }
     }
 
@@ -223,6 +229,7 @@ impl ConversationPolicy {
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
+        notices.extend(policy.interrupt_notice());
         LoadedPolicy { policy, notices }
     }
 
@@ -249,18 +256,27 @@ impl ConversationPolicy {
         Some(IngestPolicy {
             allow_unsolicited: rule.accept == Accept::Allow,
             deny: false,
-            can_interrupt: rule.can_interrupt,
+            can_interrupt: self.can_interrupt(&PrincipalKey::Peer(peer.clone())),
         })
     }
 
-    /// The interrupt gate: asked at ingest, at activation and again at a held
-    /// release, never answered from message content.
+    /// The interrupt gate, the one authorization point: asked at ingest, at activation and
+    /// again at a held release, never answered from message content. Interrupt cancellation
+    /// is gated off, so the answer is always no, whatever a profile's `can_interrupt` says:
+    /// a peer interrupt is refused as not permitted and the running step finishes. The
+    /// capability returns only when expiry and revocation are re-checked at the pairing
+    /// read in `ConversationReceiver::commit_cancel` (registered as a deferred capability).
     #[must_use]
-    pub fn can_interrupt(&self, principal: &PrincipalKey) -> bool {
-        match principal {
-            PrincipalKey::Peer(peer) => self.rule(peer).is_some_and(|rule| rule.can_interrupt),
-            PrincipalKey::Local(_) => false,
-        }
+    pub fn can_interrupt(&self, _principal: &PrincipalKey) -> bool {
+        false
+    }
+
+    /// The fixed notice owed when a profile asks for what the gate withholds.
+    fn interrupt_notice(&self) -> Option<String> {
+        self.peers
+            .values()
+            .any(|rule| rule.can_interrupt)
+            .then(|| INTERRUPT_GATED.to_owned())
     }
 
     #[must_use]
@@ -356,7 +372,22 @@ mod tests {
         let one = policy.ingest_policy(&peer(1)).unwrap();
         assert!(one.allow_unsolicited && !one.can_interrupt);
         let two = policy.ingest_policy(&peer(2)).unwrap();
-        assert!(!two.allow_unsolicited && two.can_interrupt);
+        assert!(
+            !two.allow_unsolicited && !two.can_interrupt,
+            "interrupt cancellation is gated off: the profile's can_interrupt grants nothing"
+        );
+        assert!(
+            policy.rule(&peer(2)).unwrap().can_interrupt,
+            "it is read, so the notice can be owed"
+        );
+        assert!(!policy.can_interrupt(&PrincipalKey::Peer(peer(2))));
+        assert_eq!(policy.interrupt_notice().as_deref(), Some(INTERRUPT_GATED));
+        assert!(
+            parse("[tools.config.conversation]\nenabled = true\n")
+                .unwrap()
+                .interrupt_notice()
+                .is_none()
+        );
         let stranger = policy.ingest_policy(&peer(3)).unwrap();
         assert!(!stranger.allow_unsolicited && !stranger.can_interrupt);
     }

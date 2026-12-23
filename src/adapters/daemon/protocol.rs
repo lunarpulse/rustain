@@ -74,8 +74,8 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// either side of that change would agree on the frame and disagree on who may be paired,
 /// admitted or revoked. The exact-match version makes the combination fail at the handshake,
 /// before any affected operation. The same version carries the paired-conversation owner
-/// requests (Story 26.3: `Converse`, `Observe`, `AgentSends`, `Submitted`, `Events`), which no
-/// earlier build speaks: they ride with the first number that has them. Local IPC only: no peer wire
+/// requests (Story 26.3: `Converse`, `Observe`, `Submitted`, `Events`), which no earlier build
+/// speaks: they ride with the first number that has them. Local IPC only: no peer wire
 /// changes.
 pub const PROTOCOL_VERSION: u32 = 19;
 
@@ -1184,27 +1184,6 @@ pub enum PeerOwnerRequest {
         after: u32,
         wait_ms: u64,
     },
-    /// The messages this host's own agent handed over after `after` (0 reads all that are
-    /// kept), so the writer's front shows them on the Stage as it shows its own sends.
-    AgentSends { after: u64 },
-}
-
-/// One message this host's agent handed over (the `converse_with_peer` tool), as the
-/// writer's front is told. The text is this host's own agent's and rides the local socket
-/// to the trusted-local client only; the peer's replies are never carried here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentSendNotice {
-    pub alias: String,
-    pub attempt: String,
-    pub thread: String,
-    pub message: String,
-    pub mode: crate::domain::models::conversation_delivery::DeliveryMode,
-    /// The message id of the ask a reply answers.
-    pub in_reply_to: Option<String>,
-    pub body: RedactedText,
-    /// How long ago it was handed over, in milliseconds.
-    pub age_ms: u64,
 }
 
 /// What the writer asks of the held peer messages.
@@ -1371,12 +1350,6 @@ pub enum PeerOwnerOutcome {
     /// Body-free events of one conversation attempt.
     Events {
         observation: crate::adapters::rap::Observation,
-    },
-    /// What this host's agent sent after the position asked from, and the position to ask
-    /// from next.
-    AgentSends {
-        sends: Vec<AgentSendNotice>,
-        next: u64,
     },
 }
 

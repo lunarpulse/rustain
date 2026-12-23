@@ -755,8 +755,7 @@ async fn run_cli_via_owner(
             | PeerOwnerOutcome::Handed { .. }
             | PeerOwnerOutcome::Unknown { .. }
             | PeerOwnerOutcome::Submitted { .. }
-            | PeerOwnerOutcome::Events { .. }
-            | PeerOwnerOutcome::AgentSends { .. },
+            | PeerOwnerOutcome::Events { .. },
         ) => {
             writeln!(
                 out,
@@ -1220,30 +1219,6 @@ impl OwnerCore {
                 ))
             }
         }
-    }
-
-    /// What this host's agent sent after `after`, for the writer's front.
-    fn agent_sends(&self, after: u64) -> PeerOwnerOutcome {
-        let Some(link) = &self.conversation else {
-            return PeerOwnerOutcome::Refused {
-                reason: send::not_enabled_text(),
-            };
-        };
-        let (sends, next) = link.agent_sends_after(after);
-        let sends = sends
-            .into_iter()
-            .map(|send| crate::adapters::daemon::protocol::AgentSendNotice {
-                alias: send.alias,
-                attempt: send.attempt.as_str().to_owned(),
-                thread: send.thread.as_str().to_owned(),
-                message: send.message.as_str().to_owned(),
-                mode: send.mode,
-                in_reply_to: send.in_reply_to.map(|message| message.as_str().to_owned()),
-                body: crate::adapters::daemon::protocol::RedactedText::new(send.body),
-                age_ms: u64::try_from(send.at.elapsed().as_millis()).unwrap_or(u64::MAX),
-            })
-            .collect();
-        PeerOwnerOutcome::AgentSends { sends, next }
     }
 
     /// Body-free events of one attempt, waiting up to `wait_ms` for news.
@@ -1731,9 +1706,7 @@ impl OwnerCore {
             | PeerOwnerRequest::Ping { .. }
             | PeerOwnerRequest::PairProbe { .. }
             | PeerOwnerRequest::Converse { .. } => &self.slots,
-            PeerOwnerRequest::Observe { .. } | PeerOwnerRequest::AgentSends { .. } => {
-                &self.observers
-            }
+            PeerOwnerRequest::Observe { .. } => &self.observers,
             PeerOwnerRequest::StageRoute { .. }
             | PeerOwnerRequest::RemoveRoute { .. }
             | PeerOwnerRequest::EndProof { .. }
@@ -1778,7 +1751,6 @@ impl OwnerCore {
                 after,
                 wait_ms,
             } => self.observe(&attempt, after, wait_ms).await,
-            PeerOwnerRequest::AgentSends { after } => self.agent_sends(after),
             PeerOwnerRequest::StageRoute { alias } => {
                 let _reconcile = self.reconcile.lock().await;
                 // Only a durable promoted pairing is reconciled: an alias with no
