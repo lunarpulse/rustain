@@ -61,6 +61,8 @@ class ConversationScenario(Scenario):
     # Both operators accept each other's messages and let their own agent send to the other
     # (their profiles, written before the daemons start: a restart would hold for a window).
     agents_allowed = False
+    # ... and srv/hq may also interrupt each other's running step (a separate permission).
+    interrupts_allowed = False
 
     def __enter__(self):
         original = p262.SceneStub
@@ -92,6 +94,8 @@ class ConversationScenario(Scenario):
         if self.agents_allowed:
             other = self.hq_id if world is self.srv else self.srv_id
             rule = RULE.format(peer=peer_id_of_endpoint(other), accept="allow") + "agent_sends = true\n"
+            if self.interrupts_allowed:
+                rule += "can_interrupt = true\n"
         self.write_policy(world, rule)
         super()._daemon(world)
 
@@ -376,6 +380,33 @@ def test_a_read_only_client_cannot_open_a_conversation_and_a_lost_connection_kee
         assert "you ->" not in _screen_of(local), "a read-only client sent"
 
 
+def _answer_cards(evidence, asked, last, name, tui):
+    """One look at `name`'s writer: answer what the product asks of any writer, as a person
+    would, and write each action down. A card is acted on at most every 0.7 s (a key inside
+    the 500 ms inert window is dropped, so it is pressed again). Peer sender-consent:
+    "Always allow" (once per peer); tool permission: allow once."""
+    screen = _screen_of(tui)
+    for label, pattern, key in (("peer consent", r"Decision: Peer consent", "a"),
+                                ("tool permission", r"Needs you › Permission", "y")):
+        if re.search(pattern, screen) and time.monotonic() - last.get(name, 0.0) > 0.7:
+            asked.append(f"{name}: {label} card -> {key}")
+            (evidence / f"{name}.card-{label.replace(' ', '-')}.screen.txt").write_text(screen)
+            tui.send(key)
+            last[name] = time.monotonic()
+            return
+    # A turn that is streaming does not raise its cards over the stream: the writer opens the
+    # decision queue (`Ctrl+X q`) and the first row.
+    if time.monotonic() - last.get(name, 0.0) > 0.7:
+        if "[Enter] Open" in screen:
+            asked.append(f"{name}: open the first queued decision")
+            tui.send("\r")
+            last[name] = time.monotonic()
+        elif "Decision:" not in screen and re.search(r"Needs you \(\d+\)", screen):
+            asked.append(f"{name}: open the decision queue")
+            tui.send("\x18q")
+            last[name] = time.monotonic()
+
+
 def _tool_turn(expect, name, tool_input):
     return {"expect": expect, "content": [{"type": "tool_use", "name": name, "input": tool_input}],
             "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5}}
@@ -454,34 +485,11 @@ def test_hqs_model_asks_srvs_agent_srv_reads_the_fact_and_hq_uses_the_answer(
             # Each side's writer is asked what the product asks of any writer: the standing
             # consent for the sender's key ("Always allow", once per peer) and, on srv, a tool
             # permission for each tool its woken agent calls. Every action is written down.
-            asked, last = [], {"hq": 0.0, "srv": 0.0}
-
-            def answer_cards(name, tui):
-                screen = _screen_of(tui)
-                for label, pattern, key in (("peer consent", r"Decision: Peer consent", "a"),
-                                            ("tool permission", r"Needs you › Permission", "y")):
-                    match = re.search(pattern, screen)
-                    if match and time.monotonic() - last[name] > 0.7:
-                        asked.append(f"{name}: {label} card -> {key}")
-                        (evidence / f"{name}.card-{label.replace(' ', '-')}.screen.txt").write_text(screen)
-                        tui.send(key)
-                        last[name] = time.monotonic()
-                        return
-                # A turn that is streaming does not raise its cards over the stream: the writer
-                # opens the decision queue (`Ctrl+X q`) and the first row, as any writer would.
-                if time.monotonic() - last[name] > 0.7:
-                    if "[Enter] Open" in screen:
-                        asked.append(f"{name}: open the first queued decision")
-                        tui.send("\r")
-                        last[name] = time.monotonic()
-                    elif "Decision:" not in screen and re.search(r"Needs you \(\d+\)", screen):
-                        asked.append(f"{name}: open the decision queue")
-                        tui.send("\x18q")
-                        last[name] = time.monotonic()
+            asked, last = [], {}
 
             def settled():
-                answer_cards("srv", srv_tui)
-                answer_cards("hq", hq_tui)
+                _answer_cards(evidence, asked, last, "srv", srv_tui)
+                _answer_cards(evidence, asked, last, "hq", hq_tui)
                 return len(_model_calls(evidence, "srv")) >= 3 and len(_model_calls(evidence, "hq")) >= 3
 
             _wait(settled, "both agents' model requests after the answer", 120)
@@ -507,3 +515,169 @@ def test_hqs_model_asks_srvs_agent_srv_reads_the_fact_and_hq_uses_the_answer(
         # hq's third scripted turn only plays if its request carried the fact (`expect`); a
         # request without it is a recorded desync, asserted absent above.
         (evidence / "hq.after-answer.screen.txt").write_text(_screen_of(hq_tui))
+
+
+@MARK
+@pytest.mark.timeout(420)
+def test_a_peers_wake_allowance_holds_the_next_activation_on_both_sides_and_starts_no_model_call(
+        monkeypatch, short_root):
+    """AC6 through the real daemons: with `peer_wakes = 1` in srv's own profile, hq's first
+    message starts srv's agent; hq's second, inside the window, is held before any model call:
+    hq's CLI says `held ... wake limit 1 per 60 s (peer)`, srv's writer sees the same reason on
+    the held card, and srv's provider has seen exactly one request. (Two-peer session races and
+    a restart on a real clock are not witnessed here.)"""
+    width, height = 80, 24
+    binary = _binary()
+    evidence = _evidence("26-3-quota-")
+    ConversationScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    monkeypatch.setattr(ConversationScenario, "limits", "peer_wakes = 1")
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        run.pair()
+        srv_alias = run.alias(run.srv)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        first = _cli_send(run.hq, srv_alias, "first message", "--mode", "steer", wait="3")
+        (evidence / "hq.send-1.txt").write_text(first.stdout + first.stderr)
+        # The sender's key has no standing consent on srv yet: the writer grants it, once.
+        _says(srv_tui, "Decision: Peer consent", "srv's sender-consent card", 60)
+        _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
+                     "always allow the sender's key")
+        _wait(lambda: len(_model_calls(evidence, "srv")) == 1, "srv's one model request", 60)
+        second = _cli_send(run.hq, srv_alias, "second message", "--mode", "steer", wait="10")
+        (evidence / "hq.send-2.txt").write_text(second.stdout + second.stderr)
+        assert "wake limit 1 per 60 s (peer)" in second.stdout + second.stderr, \
+            second.stdout + second.stderr
+        card = _open_held_card(srv_tui, "the limited message")
+        (evidence / "srv.held-card.screen.txt").write_text(card)
+        assert "wake limit 1 per 60 s" in " ".join(card.split())
+        assert len(_model_calls(evidence, "srv")) == 1, "a held message reached the model"
+
+
+@MARK
+@pytest.mark.timeout(420)
+@pytest.mark.parametrize("mode", ["steer", "queue"])
+def test_a_message_sent_during_a_busy_step_waits_for_its_own_delivery_boundary(
+        monkeypatch, short_root, mode):
+    """AC2 (steer and queue, busy step) through the real daemons: srv's own writer starts a turn
+    whose first step is a slow tool call; hq's `peer send --mode <mode>` arrives during it.
+    Steer: the peer block is in srv's very next provider request, after the step's tool result,
+    in the same turn (two model requests, no second activation). Queue: that request carries no
+    block; it waits for the whole turn, then starts srv's agent with no prompt (a third request
+    that carries it). Hold at idle and interrupt through a real daemon are not witnessed here."""
+    width, height = 80, 24
+    binary = _binary()
+    evidence = _evidence(f"26-3-{mode}-")
+    turns = [_tool_turn("Check the disk", "Bash", {"command": "sleep 12; echo stepdone",
+                                                   "description": "wait, then say so"}),
+             _text_turn("stepdone", "Seen, and noted the message.")]
+    if mode == "queue":
+        turns.append(_text_turn("A message from a paired peer", "Read the queued message."))
+    ConversationScenario.turns = {"srv": turns}
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        run.pair()
+        srv_alias = run.alias(run.srv)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        asked, last = [], {}
+
+        def looking(done):
+            _answer_cards(evidence, asked, last, "srv", srv_tui)
+            return done()
+
+        _typed(srv_tui, "Check the disk now.")
+        srv_tui.send("\r")
+        # The step is running once srv's provider has seen the turn and its tool card is allowed.
+        _wait(lambda: looking(lambda: _model_calls(evidence, "srv")), "srv's first request", 60)
+        _wait(lambda: looking(lambda: any("tool permission" in line for line in asked)),
+              "srv's tool permission card, allowed", 60)
+        sent = _cli_send(run.hq, srv_alias, "mind the other disk too", "--mode", mode, wait="3")
+        (evidence / "hq.send.txt").write_text(sent.stdout + sent.stderr)
+        wanted = 2 if mode == "steer" else 3
+        _wait(lambda: looking(lambda: len(_model_calls(evidence, "srv")) >= wanted),
+              f"srv's request number {wanted}", 120)
+        rows = _model_calls(evidence, "srv")
+        (evidence / "srv.model-rows.json").write_text(json.dumps(rows, indent=1))
+        (evidence / "writer-actions.txt").write_text("\n".join(asked) + "\n")
+        block = "[peer message from"
+        assert not any(row.get("desync") for row in rows)
+        assert rows[1]["tool_results"] == 1 and "stepdone" in rows[1]["last_user"]
+        if mode == "steer":
+            second = rows[1]["last_user"]
+            assert block in second, second
+            assert second.index("stepdone") < second.index(block), "the result precedes the block"
+            assert second.count(block) == 1
+        else:
+            assert block not in rows[1]["last_user"], "a queued message rode the running turn"
+            assert "A message from a paired peer" in rows[2]["last_user"], rows[2]["last_user"]
+            assert rows[2]["tool_results"] == 0, "the wake is its own turn, not a step result"
+        # Nothing further starts: the block was spent by exactly this delivery.
+        _says(srv_tui, "Seen, and noted the message." if mode == "steer"
+              else "Read the queued message.", "srv's last turn finishing", 60)
+        assert len(_model_calls(evidence, "srv")) == wanted
+
+
+@MARK
+@pytest.mark.timeout(420)
+@pytest.mark.parametrize("permitted", [True, False], ids=["permitted", "not-permitted"])
+def test_an_interrupt_cancels_the_running_step_only_with_the_receivers_own_permission(
+        monkeypatch, short_root, permitted):
+    """AC2 (interrupt) through the real daemons: hq sends `--mode interrupt` while srv's turn is
+    inside a slow tool step. With `can_interrupt = true` in srv's profile the step is cancelled
+    and srv's agent starts the replacement from the peer block (srv's second request is that
+    block, not the cancelled step's result). With only `accept = "allow"` (content acceptance)
+    the CLI reports `interrupt is not permitted for you there`, the step finishes and its
+    result is srv's second request: nothing was cancelled."""
+    width, height = 80, 24
+    binary = _binary()
+    evidence = _evidence(f"26-3-interrupt-{'yes' if permitted else 'no'}-")
+    first = _tool_turn("Check the disk", "Bash", {"command": "sleep 12; echo stepdone",
+                                                  "description": "wait, then say so"})
+    ConversationScenario.turns = {"srv": [
+        first,
+        _text_turn("A message from a paired peer", "Took the interruption.") if permitted
+        else _text_turn("stepdone", "Finished the step.")]}
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    monkeypatch.setattr(ConversationScenario, "interrupts_allowed", permitted)
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        run.pair()
+        srv_alias = run.alias(run.srv)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        asked, last = [], {}
+
+        def looking(done):
+            _answer_cards(evidence, asked, last, "srv", srv_tui)
+            return done()
+
+        _typed(srv_tui, "Check the disk now.")
+        srv_tui.send("\r")
+        _wait(lambda: looking(lambda: _model_calls(evidence, "srv")), "srv's first request", 60)
+        _wait(lambda: looking(lambda: any("tool permission" in line for line in asked)),
+              "srv's tool permission card, allowed", 60)
+        # The CLI follows the delivery while srv's writer answers its sender-consent card.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(_cli_send, run.hq, srv_alias, "stop that and look at /var",
+                                  "--mode", "interrupt", wait="15")
+            _wait(lambda: looking(pending.done), "hq's CLI finishing", 60)
+            sent = pending.result()
+        text = sent.stdout + sent.stderr
+        (evidence / "hq.send.txt").write_text(text)
+        _wait(lambda: looking(lambda: len(_model_calls(evidence, "srv")) >= 2),
+              "srv's second request", 120)
+        rows = _model_calls(evidence, "srv")
+        (evidence / "srv.model-rows.json").write_text(json.dumps(rows, indent=1))
+        (evidence / "writer-actions.txt").write_text("\n".join(asked) + "\n")
+        assert not any(row.get("desync") for row in rows)
+        if permitted:
+            assert "A message from a paired peer" in rows[1]["last_user"]
+            assert rows[1]["tool_results"] == 0, "the cancelled step's result reached the model"
+        else:
+            assert "interrupt is not permitted for you there" in text, text
+            assert rows[1]["tool_results"] == 1 and "stepdone" in rows[1]["last_user"]
+            assert "[peer message from" not in rows[1]["last_user"]
+        _says(srv_tui, "Took the interruption." if permitted else "Finished the step.",
+              "srv's turn finishing", 60)
+        assert len(_model_calls(evidence, "srv")) == 2
