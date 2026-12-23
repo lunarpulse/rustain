@@ -213,14 +213,15 @@ fn reject_acl_at(path: &Path) -> Result<(), Refusal> {
 const ACL_ATTRIBUTES: [&std::ffi::CStr; 2] =
     [c"system.posix_acl_access", c"system.posix_acl_default"];
 
-/// Present attribute: refuse. Absent or unsupported: fine. Anything else: refuse.
+/// Present attribute: refuse. Absent or unsupported: fine. A failed read is an
+/// operational error ([`IO`]), so a listing reports it as incomplete.
 fn acl_answer(length: isize) -> Result<(), Refusal> {
     if length >= 0 {
         return Err(Refusal("an entry with an access control list"));
     }
     match io::Error::last_os_error().raw_os_error() {
         Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) => Ok(()),
-        _ => Err(Refusal("an entry whose access control list cannot be read")),
+        _ => Err(IO),
     }
 }
 
