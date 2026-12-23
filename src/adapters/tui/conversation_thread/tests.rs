@@ -437,6 +437,34 @@ fn receipts_are_worded_only_as_far_as_they_prove() {
         stage_line("srv", DeliveryMode::Hold, None, 14 * 60_000),
         "-> srv [hold] sending 14m"
     );
+    // A reason never pushes the state and the age out of a narrow status row.
+    for (receipt, line) in [
+        (
+            DeliveryReceipt::Held(HeldReason::WakeLimit {
+                scope: QuotaScope::Session,
+                limit: 3,
+                window_secs: 60,
+            }),
+            "-> srv [queue] held 9s",
+        ),
+        (
+            DeliveryReceipt::Refused(RefusalReason::WriterDiscarded),
+            "-> srv [queue] refused 9s",
+        ),
+        (
+            DeliveryReceipt::NotSent(NotSentReason::Preflight),
+            "-> srv [queue] not sent 9s",
+        ),
+        (
+            DeliveryReceipt::Unknown(LastConfirmed::Queued),
+            "-> srv [queue] unknown(queued) 9s",
+        ),
+    ] {
+        assert_eq!(
+            stage_line("srv", DeliveryMode::Queue, Some(&receipt), 9_000),
+            line
+        );
+    }
     assert!(
         delivery_caveat("srv", DeliveryMode::Interrupt, false).ends_with("(srv's policy decides)")
     );

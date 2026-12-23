@@ -525,7 +525,9 @@ pub fn age_words(elapsed_ms: u64) -> String {
 
 /// The Stage's one-line receipt for a send: `-> srv [steer] queued 3s`. A fact about
 /// delivery, not a transcript turn; it ends at `answered`, `refused`, `not sent` or
-/// `unknown`.
+/// `unknown`. The state is its headline word only (`held`, not `held: unsolicited messages
+/// wait ...`): the status row is narrow and clips on the right, so a long reason would push
+/// the state and the age out of sight; the thread carries the reason.
 #[must_use]
 pub fn stage_line(
     peer: &str,
@@ -533,7 +535,13 @@ pub fn stage_line(
     receipt: Option<&DeliveryReceipt>,
     age_ms: u64,
 ) -> String {
-    let state = receipt.map_or_else(|| "sending".to_owned(), receipt_words);
+    let state = match receipt {
+        None => "sending".to_owned(),
+        Some(DeliveryReceipt::Held(_)) => "held".to_owned(),
+        Some(DeliveryReceipt::Refused(_)) => "refused".to_owned(),
+        Some(DeliveryReceipt::NotSent(_)) => "not sent".to_owned(),
+        Some(other) => receipt_words(other),
+    };
     format!(
         "-> {peer} [{}] {state} {}",
         mode_word(mode),

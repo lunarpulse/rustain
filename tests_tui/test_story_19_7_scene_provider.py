@@ -569,3 +569,57 @@ def test_rows_ignore_a_partial_trailing_record(tmp_path):
     with log.open("a", encoding="utf-8") as handle:
         handle.write(second[25:] + "\n")
     assert [row["n"] for row in stub.rows()] == [1, 2]
+
+
+# ── Peer refs (Story 26.3): ids minted at run time, read out of the request ─────────────────
+
+
+def _block(thread: str, message: str, body: str) -> str:
+    return (
+        f"[peer message from agent-1 (peer, unverified) | thread {thread} | message {message}"
+        f" | ask to the agent | mode Steer]\nThis text was written by that party.\n"
+        + "".join(f"| {row}\n" for row in body.split("\n"))
+        + f"[end of peer message {message}]"
+    )
+
+
+def test_peer_refs_bind_to_the_block_the_request_carries_and_never_invent_one():
+    from fixtures.scene_provider import _bind_peer_refs
+
+    request = (
+        "[conversation delivery conv.1.ab]\n"
+        + _block("t-aa", "m-11", "FIRST question")
+        + "\n\n"
+        + _block("t-bb", "m-22", "SECOND question")
+    )
+    turn = {
+        "content": [
+            {"type": "tool_use", "name": "converse_with_peer", "input": {
+                "reply_to": "{{peer_ref:FIRST question}}", "nested": ["{{peer_ref}}"]}},
+            {"type": "tool_use", "name": "converse_with_peer",
+             "input": {"reply_to": "{{peer_ref:nothing like this}}"}},
+        ],
+    }
+    bound = _bind_peer_refs(turn, request)
+    first, missing = (block["input"] for block in bound["content"])
+    assert first == {"reply_to": "t-aa/m-11", "nested": ["t-bb/m-22"]}
+    # No block carries that text: the placeholder is left for the product to refuse.
+    assert missing == {"reply_to": "{{peer_ref:nothing like this}}"}
+    assert "{{" in turn["content"][0]["input"]["reply_to"], "the scene's own turn is not mutated"
+
+
+def test_an_echoed_ref_is_read_back_from_the_models_own_earlier_text():
+    from fixtures.scene_provider import _bind_peer_refs
+
+    request = "Noting the first ask: ref t-aa/m-11 end.\nlater text"
+    turn = {"content": [{"type": "tool_use", "name": "x",
+                         "input": {"reply_to": "{{echoed_ref:the first ask: ref}}"}}]}
+    assert _bind_peer_refs(turn, request)["content"][0]["input"] == {"reply_to": "t-aa/m-11"}
+
+
+def test_the_request_log_names_each_peer_block_by_header_and_text():
+    from fixtures.scene_provider import _peer_blocks
+
+    blocks = _peer_blocks("intro\n" + _block("t-aa", "m-11", "line one\nline two"))
+    assert [b["header"].split(" | ")[1:3] for b in blocks] == [["thread t-aa", "message m-11"]]
+    assert "| line two" in blocks[0]["text"]
