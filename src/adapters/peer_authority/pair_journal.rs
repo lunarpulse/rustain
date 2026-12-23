@@ -319,7 +319,9 @@ impl Snapshot {
         self.promoted().map(|grant| grant.alias.clone()).collect()
     }
 
-    /// The promoted pairing with `peer`, as `(alias, generation)`.
+    /// The promoted pairing with `peer`, as `(alias, generation)` (the decision itself is
+    /// [`super::paired_with`], which asks the union).
+    #[cfg(test)]
     pub fn paired_with(&self, peer: &PeerId) -> Option<(String, u64)> {
         self.promoted()
             .filter(|grant| grant.remote == peer.as_str())
@@ -1052,6 +1054,7 @@ impl PairJournal {
     /// probe-only, revoked or no longer joined to its pin and route, and in a
     /// workspace that never paired.
     #[must_use]
+    #[cfg(test)]
     pub fn paired_with(&self, peer: &PeerId) -> Option<(String, u64)> {
         if !self.exists() {
             return None;

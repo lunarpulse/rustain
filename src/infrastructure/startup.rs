@@ -326,18 +326,6 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    // Story 26.2 (ADR-26-2-01 Amendment 1) — the two local-run flags are checked
-    // against the live supervisor here, before logging, config or any network
-    // I/O, so no client is ever built on trust that was not confirmed.
-    if let Err(message) = crate::adapters::cli::relay::pair_cli::join_local_run(
-        pair_local_run.as_deref(),
-        pair_local_ca_fd,
-        cli.command.as_ref(),
-    ) {
-        eprintln!("rustain: {message}");
-        return Err(SubcommandExit(2).into());
-    }
-
     // Story 24.4 — `session work-record verify` is an offline check of one named file: it
     // dispatches immediately after parsing, before logging (which creates the data directory
     // and the day's log), configuration or profile selection, any directory, store or key.
@@ -356,12 +344,52 @@ pub async fn run() -> Result<()> {
             },
     }) = &cli.command
     {
+        // The offline check returns before the pairing-run join below, so the two
+        // local-run flags would be silently ignored. Refuse the combination here,
+        // without contacting any supervisor.
+        if pair_local_run.is_some() || pair_local_ca_fd.is_some() {
+            eprintln!(
+                "rustain: --pair-local-run and --pair-local-ca-fd do not apply to \
+                 `session work-record verify`, which is an offline check"
+            );
+            return Err(SubcommandExit(2).into());
+        }
         let code = crate::adapters::cli::session::work_receipt::run_verify(
             file,
             expect_peer.as_deref(),
             *json,
             &mut std::io::stdout(),
         );
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        };
+    }
+
+    // Story 26.2 (ADR-26-2-01 Amendment 1) — the two local-run flags are checked
+    // against the live supervisor here, before logging, config or any network
+    // I/O, so no client is ever built on trust that was not confirmed.
+    if let Err(message) = crate::adapters::cli::relay::pair_cli::join_local_run(
+        pair_local_run.as_deref(),
+        pair_local_ca_fd,
+        cli.command.as_ref(),
+    ) {
+        eprintln!("rustain: {message}");
+        return Err(SubcommandExit(2).into());
+    }
+
+    // Story 27.1 — `sessions list` reads the account's live-session directory only: it
+    // dispatches before logging, configuration, profile selection and any provider, and
+    // creates nothing.
+    if let Some(Command::Sessions { action }) = &cli.command {
+        let crate::adapters::cli::sessions::SessionsAction::List { json } = action;
+        let code = crate::adapters::cli::sessions::run_list(
+            *json,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .await;
         return if code == 0 {
             Ok(())
         } else {

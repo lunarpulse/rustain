@@ -156,9 +156,12 @@ fn proof_of(
         Ok(PeerOwnerOutcome::Refused { reason } | PeerOwnerOutcome::Unknown { reason }) => {
             OwnerProof::NotYet(reason)
         }
-        Ok(PeerOwnerOutcome::Done | PeerOwnerOutcome::Handed { .. }) => {
-            OwnerProof::NotYet("the owner answered no probe".to_owned())
-        }
+        Ok(
+            PeerOwnerOutcome::Done
+            | PeerOwnerOutcome::Handed { .. }
+            | PeerOwnerOutcome::Submitted { .. }
+            | PeerOwnerOutcome::Events { .. },
+        ) => OwnerProof::NotYet("the owner answered no probe".to_owned()),
         Err(OwnerCallError::NoDaemon) => OwnerProof::NoOwner,
         Err(OwnerCallError::Failed(reason)) => OwnerProof::NotYet(reason),
     }

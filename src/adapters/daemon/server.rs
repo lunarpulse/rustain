@@ -66,7 +66,13 @@ pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
+pub mod conversation_policy;
+pub mod conversation_scheduler;
 mod rap_inbound;
+pub use rap_inbound::{
+    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
+    TurnScope, VerifiedArrival, monotonic_ms,
+};
 mod reply_acts;
 mod retro_share;
 use rap_inbound::DaemonPeerConsumer;
@@ -1292,6 +1298,13 @@ const RECIPIENT_ITEM_REMOVED: &str = "recipient item already removed";
 #[cfg(feature = "a2a")]
 const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 
+/// The daemon's receiving conversation: the receiver whose hook scopes every turn
+/// and the scheduler that acts around them.
+struct ConversationSession {
+    receiver: Arc<ConversationReceiver>,
+    scheduler: Arc<conversation_scheduler::ConversationScheduler>,
+}
+
 /// The live peer transport as the daemon's IPC sees it: it answers one
 /// [`PeerOwnerRequest`] at a time, bounded, and never from a writer lease.
 #[async_trait::async_trait]
@@ -1399,6 +1412,14 @@ pub struct AttachServer {
     /// the peer listener is up (Story 26.2). Absent: owner requests are refused
     /// and nothing is sent.
     peer_owner: std::sync::OnceLock<Arc<dyn PeerOwnerPort>>,
+    /// The receiving conversation session and its scheduler (Story 26.3). Set at most
+    /// once by a composition that opts in; no composition does until slice 6, so by
+    /// default no turn has a conversation hook and nothing is scheduled.
+    conversation_session: std::sync::OnceLock<ConversationSession>,
+    /// Generations of cancelled turns whose hook tree could not be proved stopped.
+    /// The scheduler reads the outcome of the exact generation it cancelled; the last
+    /// few are kept.
+    unproved_cleanup: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
     /// a pairing frame is answered "this build cannot pair".
     pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
@@ -2019,6 +2040,8 @@ impl AttachServer {
             peer_row_serial: Arc::new(Mutex::new(())),
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
+            conversation_session: std::sync::OnceLock::new(),
+            unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2154,11 +2177,47 @@ impl AttachServer {
         self.peer_owner.set(owner).is_ok()
     }
 
+    /// Give this daemon's one conversation a receiving session (Story 26.3). Every
+    /// later turn is scoped with the receiver's request hook, and the returned
+    /// scheduler acts at the boundaries the hook cannot see; a turn's end nudges it
+    /// itself. Once: a second call changes nothing and returns `None`. Nothing in
+    /// the default composition calls this, so no daemon has a conversation unless a
+    /// later slice composes one.
+    pub fn bind_conversation(
+        self: &Arc<Self>,
+        receiver: Arc<ConversationReceiver>,
+    ) -> Option<Arc<conversation_scheduler::ConversationScheduler>> {
+        let port = Arc::new(conversation_scheduler::DaemonSessionTurns::new(
+            Arc::downgrade(self),
+        ));
+        let scheduler = Arc::new(conversation_scheduler::ConversationScheduler::new(
+            Arc::clone(&receiver),
+            port,
+        ));
+        self.conversation_session
+            .set(ConversationSession {
+                receiver,
+                scheduler: Arc::clone(&scheduler),
+            })
+            .ok()
+            .map(|()| scheduler)
+    }
+
     /// Clone the configured peer front door for sibling network listeners.
     pub async fn verified_peer_handler(
         &self,
     ) -> Option<Arc<crate::adapters::rap::VerifiedPeerFrameHandler>> {
         self.peer_delivery.read().await.clone()
+    }
+
+    /// Whether a daemon turn currently owns the turn mutex (an operator, channel,
+    /// cron, peer or A2A turn, including one parked on an approval). The mutex is
+    /// the single turn owner, so this is the actual state, not an activity guess.
+    ///
+    /// The probe briefly takes the mutex when it is free, so two concurrent probes
+    /// would read each other as busy: callers serialize their probes.
+    pub(crate) fn turn_owner_busy(&self) -> bool {
+        self.turn_serial.try_lock().is_err()
     }
 
     /// Current count of connected channels for honest `status` reporting (AC4).
@@ -8746,6 +8805,40 @@ mod tests {
             reloaded_row.authorship,
             crate::domain::models::Authorship::AgentComposed,
             "agent authorship must persist on the auto response"
+        );
+    }
+
+    /// Story 26.3 SEC-02: with no consent manager the legacy one-way message keeps its
+    /// existing behaviour, but conversation content is never taken as consented.
+    #[tokio::test]
+    async fn conversation_consent_is_refused_when_no_consent_manager_enforces_it() {
+        use crate::adapters::rap::VerifiedPeerConsumer as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ToolThenTextProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (core, _storage) = mock_core_with_provider(tmp.path(), provider);
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "no-consent-manager".into(),
+            ..Default::default()
+        }));
+        let server = AttachServer::new(core, conversation, domain_tx);
+        assert!(!crate::domain::ports::InboundPeerRuntime::enforces_sender_consent(&*server));
+        let peer = test_signer(93).identity().peer_id.clone();
+        let consumer = DaemonPeerConsumer::new(Arc::downgrade(&server));
+        assert!(matches!(
+            consumer
+                .consent(&AgentId::root(), &AgentMessage::new("legacy"), &peer)
+                .await,
+            Ok(crate::adapters::rap::VerifiedPeerConsent::Accept)
+        ));
+        assert!(
+            consumer
+                .conversation_consent(&peer, "conversation text")
+                .await
+                .is_err(),
+            "an absent consent manager is not a grant for conversation content"
         );
     }
 

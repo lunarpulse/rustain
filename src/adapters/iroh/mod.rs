@@ -2376,6 +2376,9 @@ struct WireVerdict {
     /// claim — "chain to nothing" — and both decode to an empty `prev_hash`.
     #[serde(skip_serializing_if = "Option::is_none")]
     prev_hash: Option<String>,
+    /// The receiver's application answer (Story 26.3). Opaque here; bounded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer: Option<String>,
 }
 
 fn encode_verdict(reply: &FrameReply) -> Vec<u8> {
@@ -2395,6 +2398,12 @@ fn encode_verdict(reply: &FrameReply) -> Vec<u8> {
             .expected
             .as_ref()
             .map(|at| URL_SAFE_NO_PAD.encode(&at.prev_hash)),
+        // An oversize answer is dropped whole: the sender then holds no proof,
+        // which it reads as "unknown", never as a truncated one.
+        answer: reply
+            .answer
+            .clone()
+            .filter(|answer| answer.len() <= crate::domain::models::MAX_FRAME_ANSWER_BYTES),
     };
     serde_json::to_vec(&wire).unwrap_or_default()
 }
@@ -2430,10 +2439,19 @@ fn decode_verdict(bytes: &[u8], path: PathObservation) -> Option<FrameVerdict> {
         }
         WireOutcome::Unknown => FrameVerdict::unanswered(),
     };
-    Some(match expected {
+    let verdict = match expected {
         Some(expected) => verdict.with_expected(expected),
         None => verdict,
-    })
+    };
+    Some(
+        match wire
+            .answer
+            .filter(|answer| answer.len() <= crate::domain::models::MAX_FRAME_ANSWER_BYTES)
+        {
+            Some(answer) => verdict.with_answer(answer),
+            None => verdict,
+        },
+    )
 }
 
 /// Read one request stream. The first [`probe::MAX_PROBE_BYTES`] + 1 bytes are read

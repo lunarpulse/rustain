@@ -687,6 +687,16 @@ pub fn roster_at(config_path: &Path) -> P2pConfigState {
     self::p2p_config::load_workspace_p2p_config(config_path)
 }
 
+/// Whether the operator roster file carries the top-level key `key`. Names only: nothing the
+/// key holds is read as anything, and an unreadable or absent roster has none.
+#[must_use]
+pub fn roster_has_root_key(workspace: &Path, key: &str) -> bool {
+    std::fs::read_to_string(workspace_p2p_config_path(workspace))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| value.get(key).is_some())
+}
+
 /// The saved routes as a **view** (see [`roster`]).
 #[must_use]
 pub fn saved_routes(workspace: &Path) -> PeerReachState {
@@ -707,12 +717,16 @@ pub fn is_paired(workspace: &Path, alias: &str) -> bool {
         if confirmed.snapshot.alias_is_paired(alias))
 }
 
-/// The promoted pairing with `peer` as `(alias, generation)`.
+/// The pairing `peer` stands at as `(alias, generation)`: exactly the union decision
+/// ([`standing`]) says [`Standing::Pairing`]. A peer that is only the operator's own pin, one
+/// whose identity a conflict, a held migration entry or an owed revoke leaves unknown, or one
+/// whose exact route is not joined is not a pairing here, and nothing about the answer is
+/// cached.
 #[must_use]
 pub fn paired_with(workspace: &Path, peer: &PeerId) -> Option<(String, u64)> {
-    match gather(workspace) {
-        Gathered::Confirmed(confirmed) => confirmed.snapshot.paired_with(peer),
-        Gathered::Unconfirmed { .. } => None,
+    match standing(workspace, peer) {
+        Standing::Pairing { alias, tuple } => Some((alias, tuple.generation)),
+        _ => None,
     }
 }
 

@@ -73,7 +73,10 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// while this build's owner answers from the journal's union with the roster; two builds on
 /// either side of that change would agree on the frame and disagree on who may be paired,
 /// admitted or revoked. The exact-match version makes the combination fail at the handshake,
-/// before any affected operation. Local IPC only: no peer wire changes.
+/// before any affected operation. The same version carries the paired-conversation owner
+/// requests (Story 26.3: `Converse`, `Observe`, `Submitted`, `Events`), which no earlier build
+/// speaks: they ride with the first number that has them. Local IPC only: no peer wire
+/// changes.
 pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
@@ -1158,6 +1161,57 @@ pub enum PeerOwnerRequest {
         /// The tuple asked about.
         tuple: AuthorityTuple,
     },
+    /// One paired-conversation message (Story 26.3). The text rides this local
+    /// socket to the owner and nowhere else; every answer about it is body-free.
+    Converse {
+        alias: String,
+        mode: crate::domain::models::conversation_delivery::DeliveryMode,
+        intent: ConverseIntent,
+        /// A thread of the operator's naming for an ask or plain text.
+        thread: Option<String>,
+        body: RedactedText,
+    },
+    /// Follow one attempt: body-free events after `after`, waiting up to
+    /// `wait_ms` for news.
+    Observe {
+        attempt: String,
+        after: u32,
+        wait_ms: u64,
+    },
+}
+
+/// What a conversation message is, as the operator typed it. A reply names its
+/// ask by `thread/message`; the owner finds the full handle in its own mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConverseIntent {
+    Text,
+    Ask(crate::domain::models::conversation_delivery::AskAddressee),
+    Reply { thread: String, message: String },
+}
+
+/// Message text on the local socket. Its `Debug` says how long it is and nothing
+/// else, so no log of a request can carry a message.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedText(String);
+
+impl RedactedText {
+    #[must_use]
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes of message text>", self.0.len())
+    }
 }
 
 /// The answer to a [`ClientFrame::PeerOwner`].
@@ -1193,6 +1247,17 @@ pub enum PeerOwnerOutcome {
     Handed {
         /// The tuple acknowledged.
         tuple: Box<AuthorityTuple>,
+    },
+    /// A conversation message was handed to the conversation link (Story 26.3).
+    /// Ids only; this says nothing about delivery.
+    Submitted {
+        attempt: String,
+        thread: String,
+        message: String,
+    },
+    /// Body-free events of one conversation attempt.
+    Events {
+        observation: crate::adapters::rap::Observation,
     },
 }
 

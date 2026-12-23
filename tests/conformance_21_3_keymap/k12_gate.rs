@@ -474,6 +474,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/filesystem/fence_tests.rs",
     "src/adapters/filesystem/scratch_tests.rs",
     "src/adapters/hooks/tests.rs",
+    "src/adapters/local_sessions/tests.rs",
     "src/adapters/lsp_diagnostics/tests.rs",
     "src/adapters/peer_authority/migration_apply_tests.rs",
     "src/adapters/peer_authority/migration_plan_tests.rs",

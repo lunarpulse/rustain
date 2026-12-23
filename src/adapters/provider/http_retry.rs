@@ -172,7 +172,11 @@ pub(crate) fn possibly_billed_send(error: &reqwest::Error) -> bool {
 /// hard-quota answer (a terminal 429 followed by a retry-then-5xx would send
 /// the turn to the next candidate after a terminal answer).
 pub(crate) fn resend_forbidden_after(status: u16, body: &str) -> bool {
-    super::ambiguous_resend_forbidden()
+    resend_forbidden_given(super::ambiguous_resend_forbidden(), status, body)
+}
+
+fn resend_forbidden_given(forbidden: bool, status: u16, body: &str) -> bool {
+    forbidden
         && (status != 429
             || !(super::temporary_throttle_evidence(body)
                 && !crate::adapters::responses::events::usage_limit(body)))
@@ -308,6 +312,26 @@ async fn exchange(
             "Effort negotiation deadline passed".into(),
         ))
     };
+    // A request that carries a peer conversation item reports every physical send
+    // to its evidence sink: only a connect-level failure proves nothing was
+    // written, a cut deadline or any response may have delivered it. The resend
+    // gates below already refuse a possibly delivered request for such a call.
+    let evidence = super::request_evidence::bind_current(
+        request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .unwrap_or_default(),
+    );
+    // A request that carries a conversation item is never replayed once it may have been
+    // delivered, whatever scope the caller set: a resend would be a second, unrecorded
+    // delivery of a peer's message.
+    let no_replay = || evidence.is_some() || super::ambiguous_resend_forbidden();
+    let note = |sent: Option<&Result<reqwest::Response, reqwest::Error>>| {
+        if let Some(exchange) = &evidence {
+            exchange
+                .sent(sent.is_none_or(|r| r.as_ref().map_or_else(possibly_billed_send, |_| true)));
+        }
+    };
     let mut retries = 0u32;
     loop {
         charge()?;
@@ -318,15 +342,13 @@ async fn exchange(
         } else {
             by_deadline(budget, client.execute(reuse()?)).await
         };
+        note(sent.as_ref());
         let response = match sent.ok_or_else(expired)? {
             Ok(response) => response,
             Err(error) => {
-                if let Some(delay) =
-                    policy
-                        .and_then(|p| p.transport_delay(retries + 1))
-                        .filter(|_| {
-                            !(possibly_billed_send(&error) && super::ambiguous_resend_forbidden())
-                        })
+                if let Some(delay) = policy
+                    .and_then(|p| p.transport_delay(retries + 1))
+                    .filter(|_| !(possibly_billed_send(&error) && no_replay()))
                 {
                     retries += 1;
                     by_deadline(budget, tokio::time::sleep(retry::delay(delay)))
@@ -347,7 +369,7 @@ async fn exchange(
         // An identity alternate is a resend: a routed or limited call never makes
         // one after a status that may have been served.
         if matches!(status, 400 | 403)
-            && !resend_forbidden_after(status, &body)
+            && !resend_forbidden_given(no_replay(), status, &body)
             && let Some(alternate) = state
                 .as_deref_mut()
                 .and_then(|state| state.alternate(status, body.as_bytes(), request.headers()))
@@ -359,10 +381,9 @@ async fn exchange(
             // omp: a resend that never answered settles nothing (the learned
             // identity stays); its transport error is retried like any other.
             charge()?;
-            match by_deadline(budget, client.execute(resend))
-                .await
-                .ok_or_else(expired)?
-            {
+            let resent = by_deadline(budget, client.execute(resend)).await;
+            note(resent.as_ref());
+            match resent.ok_or_else(expired)? {
                 Ok(response) if response.status().is_success() => {
                     (alternate.settle)(true);
                     return Ok((Outcome::Success(response), Some(alternate.headers)));
@@ -374,13 +395,9 @@ async fn exchange(
                     (body, complete) = read_body(budget, response).await;
                 }
                 Err(error) => {
-                    if let Some(delay) =
-                        policy
-                            .and_then(|p| p.transport_delay(retries + 1))
-                            .filter(|_| {
-                                !(possibly_billed_send(&error)
-                                    && super::ambiguous_resend_forbidden())
-                            })
+                    if let Some(delay) = policy
+                        .and_then(|p| p.transport_delay(retries + 1))
+                        .filter(|_| !(possibly_billed_send(&error) && no_replay()))
                     {
                         retries += 1;
                         by_deadline(budget, tokio::time::sleep(retry::delay(delay)))
@@ -395,7 +412,7 @@ async fn exchange(
         }
         if let Some(delay) = policy
             .and_then(|p| p.status_delay(retries + 1, status, &headers, &body))
-            .filter(|_| !resend_forbidden_after(status, &body))
+            .filter(|_| !resend_forbidden_given(no_replay(), status, &body))
         {
             retries += 1;
             by_deadline(budget, tokio::time::sleep(retry::delay(delay)))

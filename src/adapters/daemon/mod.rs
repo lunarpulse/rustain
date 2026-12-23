@@ -36,10 +36,16 @@ mod crash;
 mod lazy_owner;
 #[cfg(unix)]
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod local_sessions;
 #[cfg(unix)]
 pub mod mcp_admission;
 #[cfg(unix)]
 mod pidfile;
+// Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
+#[cfg(unix)]
+#[allow(dead_code)]
+mod peer_session_projection;
 #[cfg(unix)]
 mod policy_startup;
 #[cfg(unix)]
@@ -639,6 +645,23 @@ async fn run_daemon_foreground(
     let config_dir =
         crate::infrastructure::paths::config_dir().unwrap_or_else(|_| PathBuf::from(".rustain"));
 
+    // Story 27.1 — same-user session discovery exists only when the operator's
+    // launch environment opted in (`RUSTAIN_LOCAL_SESSIONS=1`); never from project
+    // config or peer traffic. The plan is identity only (no I/O) so the tool set
+    // can mark its own row; nothing is published until the server is built.
+    #[cfg(target_os = "linux")]
+    let local_sessions_plan = local_sessions::Plan::from_launch_environment()?;
+    #[cfg(not(target_os = "linux"))]
+    if crate::adapters::local_sessions::opt_in_enabled() {
+        anyhow::bail!(crate::adapters::local_sessions::UNSUPPORTED);
+    }
+    #[cfg(target_os = "linux")]
+    let sessions_binding = local_sessions_plan
+        .as_ref()
+        .map(local_sessions::Plan::binding);
+    #[cfg(not(target_os = "linux"))]
+    let sessions_binding: Option<crate::adapters::local_sessions::SessionsBinding> = None;
+
     let core = std::sync::Arc::new(
         crate::infrastructure::composition::build_daemon_core(
             &workspace,
@@ -654,6 +677,7 @@ async fn run_daemon_foreground(
             a2a_egress,
             team_proposals.clone(),
             resolved_mcp,
+            sessions_binding,
         )
         .map_err(|e| anyhow::anyhow!("composing daemon core: {e}"))?,
     );
@@ -903,6 +927,15 @@ async fn run_daemon_foreground(
     )
     .await?;
 
+    // Publish presence LAST among the listeners: the mesh listener can answer
+    // before its registration becomes visible. A refused registry stops startup
+    // before the PID readiness marker is written.
+    #[cfg(target_os = "linux")]
+    let local_sessions = match local_sessions_plan {
+        Some(plan) => Some(plan.start(server.clone())?),
+        None => None,
+    };
+
     let rt = DaemonRuntime {
         config: config.clone(),
         memory: core.memory.clone(),
@@ -958,6 +991,14 @@ async fn run_daemon_foreground(
     });
 
     let result = lifecycle::run_lifecycle(rt).await;
+
+    // Graceful exit withdraws presence before anything else stops, so no lister
+    // selects a daemon that is going away; a crash leaves at most an unlisted
+    // stale entry that the next publisher reaps.
+    #[cfg(target_os = "linux")]
+    if let Some(sessions) = local_sessions {
+        sessions.shutdown().await;
+    }
 
     // Signal every listener FIRST, then await them. Cancelling in the same pass
     // that awaits lets an earlier listener's five-second grace run while a later

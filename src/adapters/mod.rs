@@ -19,6 +19,7 @@ pub mod child_env;
 pub mod cli;
 pub mod clipboard_adapter;
 pub mod command_registry;
+pub mod conversation_attempt_store;
 pub mod daemon;
 pub mod daily_log_memory;
 #[cfg(feature = "openai")]
@@ -33,6 +34,7 @@ pub mod install_id;
 pub mod iroh;
 pub mod isolation;
 pub mod ledger;
+pub mod local_sessions;
 pub mod long_term_memory;
 #[cfg(all(target_os = "linux", feature = "lsp-diagnostics"))]
 pub mod lsp_diagnostics;

@@ -1454,6 +1454,9 @@ pub fn build_daemon_core(
     #[cfg(feature = "a2a")] a2a_egress: Arc<crate::adapters::a2a::egress::A2aEgress>,
     team_proposals: Arc<crate::adapters::daemon::team_proposal::TeamProposalRegistry>,
     resolved_mcp: DaemonMcpTools,
+    // Story 27.1: `Some` only for a daemon launched with `RUSTAIN_LOCAL_SESSIONS=1`;
+    // `None` composes exactly the tool set this daemon had before.
+    local_sessions: Option<crate::adapters::local_sessions::SessionsBinding>,
 ) -> Result<crate::adapters::daemon::runtime::DaemonCore, AdapterCompositionError> {
     use crate::adapters::daemon::runtime::{DaemonCore, DaemonTurnRuntime};
     use crate::adapters::filesystem::FileSystemStorage;
@@ -1623,6 +1626,7 @@ pub fn build_daemon_core(
         let factory_mcp = daemon_mcp.clone();
         let factory_admission = Arc::clone(&admission);
         let factory_hook_gate = hook_gate.clone();
+        let factory_local_sessions = local_sessions;
         #[cfg(feature = "a2a")]
         let a2a_egress = a2a_egress.clone();
         #[cfg(feature = "mcp")]
@@ -1653,6 +1657,19 @@ pub fn build_daemon_core(
                     layer.router as Arc<dyn StreamingProvider>
                 };
                 let tools = build_tools(&tools_name, None, &ctx)?;
+                // Story 27.1: the opted-in daemon's one added read-only tool. The
+                // wrapper forwards `as_any`, so the composite downcasts below and
+                // in shutdown still reach the real adapter.
+                #[cfg(target_os = "linux")]
+                let tools = match &factory_local_sessions {
+                    Some(binding) => crate::adapters::local_sessions::tool::SessionTools::wrap(
+                        tools,
+                        binding.clone(),
+                    ),
+                    None => tools,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = &factory_local_sessions;
                 #[cfg(feature = "a2a")]
                 if let Some(composite) = tools.as_any().downcast_ref::<
                     crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter,
