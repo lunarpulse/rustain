@@ -527,11 +527,17 @@ mod tests {
 
     #[test]
     fn send_authorization_is_reset_to_unknown_from_a_real_source_value() {
-        for source in [SendAuthorization::HumanDecided, SendAuthorization::Automatic] {
+        for source in [
+            SendAuthorization::HumanDecided,
+            SendAuthorization::Automatic,
+        ] {
             let mut m = message("m1", PUBLIC_TEXT);
             m.send_authorization = source;
             let view = project_peer_session(&snapshot(vec![m]), &[]).unwrap();
-            assert_eq!(view.transcript[0].send_authorization, SendAuthorization::Unknown);
+            assert_eq!(
+                view.transcript[0].send_authorization,
+                SendAuthorization::Unknown
+            );
         }
     }
 
@@ -539,9 +545,13 @@ mod tests {
     fn a_legacy_reasoning_fold_row_is_refused_and_an_answer_only_row_is_kept() {
         const THINK: &str = "SENTINEL-FOLDED-REASONING-c4a2";
         let mut folded = message("fold", &format!("{THINK}the answer"));
-        folded.content_blocks.push(ContentBlockType::Thinking(THINK.to_owned()));
+        folded
+            .content_blocks
+            .push(ContentBlockType::Thinking(THINK.to_owned()));
         let mut answer_only = message("ok", "the answer");
-        answer_only.content_blocks.push(ContentBlockType::Thinking(THINK.to_owned()));
+        answer_only
+            .content_blocks
+            .push(ContentBlockType::Thinking(THINK.to_owned()));
         let mut spanned = message("span", "span answer");
         spanned.content_blocks.push(ContentBlockType::ResponseSpan(
             crate::domain::models::ResponseSpan {
@@ -551,16 +561,20 @@ mod tests {
             },
         ));
         let mut span_fold = message("spanfold", &format!("{THINK}span answer"));
-        span_fold.content_blocks.push(ContentBlockType::ResponseSpan(
-            crate::domain::models::ResponseSpan {
-                text: "span answer".to_owned(),
-                reasoning: Some(THINK.to_owned()),
-                ..Default::default()
-            },
-        ));
-        let view =
-            project_peer_session(&snapshot(vec![folded, answer_only, spanned, span_fold]), &[])
-                .unwrap();
+        span_fold
+            .content_blocks
+            .push(ContentBlockType::ResponseSpan(
+                crate::domain::models::ResponseSpan {
+                    text: "span answer".to_owned(),
+                    reasoning: Some(THINK.to_owned()),
+                    ..Default::default()
+                },
+            ));
+        let view = project_peer_session(
+            &snapshot(vec![folded, answer_only, spanned, span_fold]),
+            &[],
+        )
+        .unwrap();
         let ids: Vec<_> = view.transcript.iter().map(|m| m.id.as_str()).collect();
         // Without spans nothing proves the content is answer-only.
         assert_eq!(ids, ["span"]);
@@ -569,11 +583,8 @@ mod tests {
 
         // The real legacy row folds two reasoning runs apart, so neither a
         // whole-run search nor the thinking block finds them.
-        use crate::domain::services::thinking_fixture::{
-            THINK_1, THINK_2, fallback_conversation,
-        };
-        let view =
-            project_peer_session(&snapshot(fallback_conversation().messages), &[]).unwrap();
+        use crate::domain::services::thinking_fixture::{THINK_1, THINK_2, fallback_conversation};
+        let view = project_peer_session(&snapshot(fallback_conversation().messages), &[]).unwrap();
         let text = format!("{view:?}");
         assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
     }
@@ -625,10 +636,7 @@ mod tests {
         // A large but admissible id leaves less room, and the total still fits.
         let half = PEER_VIEW_BUDGET_BYTES / 2;
         snap.conversation_id = "c".repeat(half);
-        snap.transcript = vec![
-            message("a", &"x".repeat(half)),
-            message("b", "tail"),
-        ];
+        snap.transcript = vec![message("a", &"x".repeat(half)), message("b", "tail")];
         let view = project_peer_session(&snap, &[]).unwrap();
         assert!(retained_bytes(&view) <= PEER_VIEW_BUDGET_BYTES);
         let ids: Vec<_> = view.transcript.iter().map(|m| m.id.as_str()).collect();
