@@ -359,7 +359,11 @@ fn a_newer_unreadable_or_inconsistent_migration_state_is_refused_never_reinterpr
     for (case, body) in [
         (
             "newer",
-            r#"{"version":2,"phase":"complete","pairings":[],"held":[]}"#,
+            r#"{"version":3,"phase":"complete","pairings":[],"held":[]}"#,
+        ),
+        (
+            "unreleased-intent",
+            r#"{"version":1,"phase":"intent","pairings":[],"held":[]}"#,
         ),
         ("unreadable", "{not json"),
     ] {

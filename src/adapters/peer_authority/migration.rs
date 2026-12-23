@@ -44,8 +44,10 @@ use super::p2p_config::{
 use super::pair_journal::{JournalError, LedgerState, PairJournal};
 use crate::domain::services::pairing::{AuthorityTuple, CeremonyId, LEDGER_FORMAT};
 
-/// The record's format version.
-const VERSION: u32 = 1;
+/// The record's format version. Version 1 was written only by unreleased
+/// intermediate builds, whose roster image could not say that a removal had
+/// begun; such a record is refused, never replayed.
+const VERSION: u32 = 2;
 
 /// The migration record beside the roster at `config_path`.
 #[must_use]
