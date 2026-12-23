@@ -450,11 +450,7 @@ impl ConversationReceiver {
             item,
             valid_until_ms,
         };
-        Admission::Decided(
-            state
-                .mailbox
-                .ingest_at_step(verified, &verdict, now, seen),
-        )
+        Admission::Decided(state.mailbox.ingest_at_step(verified, &verdict, now, seen))
     }
 
     /// One scheduling decision at `boundary` (idle, or the end of a turn). The wake
@@ -579,7 +575,10 @@ impl ConversationReceiver {
         let mut state = self.state.lock();
         self.drop_stale_staged(&mut state);
         Self::wake_principal(&state).map(|principal| {
-            let id = state.staged.as_ref().map_or(0, |staged| staged.injection.id);
+            let id = state
+                .staged
+                .as_ref()
+                .map_or(0, |staged| staged.injection.id);
             (principal, id)
         })
     }
@@ -606,7 +605,8 @@ impl ConversationReceiver {
     /// would carry it *after* it holds the turn lock.
     #[must_use]
     pub fn staged_wake_for(&self, peer: &PrincipalKey, id: u64) -> bool {
-        self.staged_wake().is_some_and(|(p, staged)| &p == peer && staged == id)
+        self.staged_wake()
+            .is_some_and(|(p, staged)| &p == peer && staged == id)
     }
 
     /// Turn generation `generation` ended. A steer staged for it that never rode a
@@ -847,8 +847,7 @@ impl ConversationRequestHook for ScopedHook {
         let mut state = self.receiver.state.lock();
         self.receiver.drop_stale_staged(&mut state);
         self.scope.wake_for.is_some()
-            && self.scope.wake_id
-                == state.staged.as_ref().map(|staged| staged.injection.id)
+            && self.scope.wake_id == state.staged.as_ref().map(|staged| staged.injection.id)
             && self.scope.wake_for == ConversationReceiver::wake_principal(&state)
     }
 

@@ -256,7 +256,10 @@ mod validity_tests {
 
     #[test]
     fn time_spent_after_arrival_comes_off_the_signed_validity() {
-        assert_eq!(remaining_validity_ms(60_000, Duration::from_millis(250)), 59_750);
+        assert_eq!(
+            remaining_validity_ms(60_000, Duration::from_millis(250)),
+            59_750
+        );
         assert_eq!(remaining_validity_ms(1_000, Duration::from_secs(5)), 0);
     }
 }

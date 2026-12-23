@@ -500,8 +500,13 @@ impl AttemptRecord {
             // A milestone adds news only past what is already confirmed and past any
             // late milestone already held.
             Some(rank) => {
-                let held = self.late.as_ref().and_then(DeliveryReceipt::rank).unwrap_or(0);
-                self.late.as_ref().is_none_or(|old| old.rank().is_some()) && rank > confirmed.max(held)
+                let held = self
+                    .late
+                    .as_ref()
+                    .and_then(DeliveryReceipt::rank)
+                    .unwrap_or(0);
+                self.late.as_ref().is_none_or(|old| old.rank().is_some())
+                    && rank > confirmed.max(held)
             }
             // A final outcome improves anything that is not itself final.
             None => self.late.as_ref().is_none_or(|old| old.rank().is_some()),

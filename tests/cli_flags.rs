@@ -81,7 +81,13 @@ fn work_record_verify_refuses_the_pair_local_flags_instead_of_ignoring_them() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
         .args(["--pair-local-run"])
         .arg(dir.path())
-        .args(["--pair-local-ca-fd", "9", "session", "work-record", "verify"])
+        .args([
+            "--pair-local-ca-fd",
+            "9",
+            "session",
+            "work-record",
+            "verify",
+        ])
         .arg(&missing)
         .output()
         .expect("run rustain");

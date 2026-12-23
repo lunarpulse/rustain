@@ -1814,7 +1814,12 @@ fn an_idle_arrival_is_not_the_same_observation_after_a_whole_turn_came_and_went(
     );
     let seen_now = mb.observe_step();
     assert!(matches!(
-        mb.ingest_at_step(ok(text(2, "i2", DeliveryMode::Interrupt)), &may, 2, seen_now),
+        mb.ingest_at_step(
+            ok(text(2, "i2", DeliveryMode::Interrupt)),
+            &may,
+            2,
+            seen_now
+        ),
         IngestOutcome::Accepted { .. }
     ));
 }
