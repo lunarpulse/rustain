@@ -190,16 +190,13 @@ pub(crate) async fn run_cli(action: &PeerAction) -> anyhow::Result<()> {
             )
             .await
         }
-        PeerAction::List { json } => {
-            let config = peer_authority::roster_at(&config_path);
-            list::render_peer_list(
-                &peer_roster(&config),
-                list::listen_flag(&config_path),
-                &relay,
-                *json,
-                &mut stdout,
-            )
-        }
+        PeerAction::List { json } => list::render_peer_list(
+            &peer_authority::effective_peers(&workspace).into_roster(),
+            list::listen_flag(&config_path),
+            &relay,
+            *json,
+            &mut stdout,
+        ),
         PeerAction::Show { alias } => {
             let peers = peer_authority::effective_peers(&workspace);
             show::render_peer_show(alias, &peers, &relay, &mut stdout)
@@ -538,8 +535,7 @@ pub(crate) fn resolve_ping_target(
     workspace: &std::path::Path,
     alias: &str,
 ) -> Result<(PeerId, PeerAddress, crate::domain::models::RelayMode), ping::PingRefusal> {
-    resolve_ping(workspace, config_path, alias)
-        .map(|(peer, address, relay, _, _)| (peer, address, relay))
+    resolve_ping(workspace, alias).map(|(peer, address, relay, _, _)| (peer, address, relay))
 }
 
 /// The resolution with the revision of the saved route the address came from, read from
@@ -552,15 +548,18 @@ type Resolved = (
     Option<String>,
 );
 
-fn resolve_ping(
-    workspace: &std::path::Path,
-    config_path: &std::path::Path,
-    alias: &str,
-) -> Result<Resolved, ping::PingRefusal> {
-    let peers = match peer_authority::roster_at(config_path) {
-        P2pConfigState::Present(peers) => peers,
-        P2pConfigState::Absent => return Err(ping::PingRefusal::UnknownAlias),
-        P2pConfigState::Malformed { reason } => {
+fn resolve_ping(workspace: &std::path::Path, alias: &str) -> Result<Resolved, ping::PingRefusal> {
+    // The alias resolves through the union of the operator roster and the pairings, with
+    // the same decision as admission: an alias a pairing owns is as resolvable as a pin,
+    // and one the owners disagree about, or a source that cannot be read, is a local
+    // fault, never a guess.
+    let peer_id = match peer_authority::resolve_alias(workspace, alias) {
+        peer_authority::AliasResolution::Peer(peer_id) => peer_id,
+        peer_authority::AliasResolution::UnknownAlias => {
+            return Err(ping::PingRefusal::UnknownAlias);
+        }
+        peer_authority::AliasResolution::Unpinned => return Err(ping::PingRefusal::Unpinned),
+        peer_authority::AliasResolution::Unresolved(reason) => {
             return Err(ping::PingRefusal::LocalFault { reason });
         }
     };
@@ -857,9 +856,9 @@ impl TransportOwner {
         workspace: std::path::PathBuf,
         signer: crate::adapters::rap::AgentSigner,
     ) -> Self {
-        transport.use_lease_clock(std::sync::Arc::new(JournalClock(
-            PairJournal::for_workspace(&workspace),
-        )));
+        transport.use_lease_clock(std::sync::Arc::new(JournalClock(Pairings::for_workspace(
+            &workspace,
+        ))));
         // Every route and pairing-scoped relay this transport holds is compared with the
         // current authority at each use.
         transport.use_route_authority(std::sync::Arc::new(
@@ -2831,6 +2830,7 @@ pub(crate) fn probe_reach_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::peer_authority::PairJournal;
     use crate::adapters::peer_authority::raw::p2p_config::{
         load_workspace_p2p_config, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
     };

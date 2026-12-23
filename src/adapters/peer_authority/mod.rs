@@ -450,7 +450,24 @@ pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
             ),
         ));
     }
-    match snapshot
+    // A promoted pairing whose agreed relay is saved in a route store that cannot be read
+    // is unknown, not absent: its exact route cannot be joined.
+    if matches!(snapshot.reach, PeerReachState::Malformed { .. })
+        && let LedgerState::Present(ledger) = &snapshot.ledger
+        && let Some(grant) = ledger
+            .committed()
+            .find(|grant| grant.remote == peer.as_str() && grant.relay.is_some())
+        && let PeerReachState::Malformed { reason } = &snapshot.reach
+    {
+        return Standing::Unknown(Unconfirmed::new(
+            Component::Routes,
+            format!(
+                "{}: the saved routes cannot be read ({reason})",
+                grant.alias
+            ),
+        ));
+    }
+    let pairing = snapshot
         .promoted()
         .filter(|grant| grant.remote == peer.as_str())
         .max_by_key(|grant| grant.generation);
@@ -891,6 +908,414 @@ pub(crate) type RosterGuard = P2pConfigWriteLock;
 /// The reason; nothing was replaced.
 pub fn write_atomically(path: &Path, prefix: &str, body: &str) -> Result<(), String> {
     self::p2p_config::write_config_atomically(path, prefix, body)
+}
+
+// ── the pairing ceremony's handle ────────────────────────────────────────────
+
+/// One endpoint's pairing handle: the ceremony's lock-scoped transactions and nothing else.
+///
+/// Each method is one transaction under the roster lock, with the barrier, the owed
+/// migration, recovery and the union rules inside it. It exposes no storage type, no path
+/// and no raw read: what a caller may learn about authority it learns from the decisions
+/// above. The pairing journal behind it cannot be named outside this module.
+#[derive(Debug, Clone)]
+pub struct Pairings(Journal);
+
+impl Pairings {
+    /// The pairing handle of `workspace`.
+    #[must_use]
+    pub fn for_workspace(workspace: &Path) -> Self {
+        Self(Journal::for_workspace(workspace))
+    }
+
+    /// Whether any pairing state was ever recorded here.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.0.exists()
+    }
+
+    /// Record a pending grant **before** the local *yes* is sent.
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn begin_pending(
+        &self,
+        ceremony: crate::domain::services::pairing::CeremonyId,
+        alias: &str,
+        remote: crate::domain::services::pairing::PublicKey,
+    ) -> Result<(), JournalError> {
+        self.0.begin_pending(ceremony, alias, remote)
+    }
+
+    /// [`Self::begin_pending`] for a peer reached through `relay`.
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn begin_pending_routed(
+        &self,
+        ceremony: crate::domain::services::pairing::CeremonyId,
+        alias: &str,
+        remote: crate::domain::services::pairing::PublicKey,
+        relay: Option<String>,
+    ) -> Result<(), JournalError> {
+        self.0.begin_pending_routed(ceremony, alias, remote, relay)
+    }
+
+    /// Make the grant probe-only and propose its route revision; `None` when the union
+    /// refuses the peer (the roster, another pairing or a held entry names its alias or
+    /// key differently: the grant ends).
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn begin_proving(
+        &self,
+        ceremony: &crate::domain::services::pairing::CeremonyId,
+    ) -> Result<Option<crate::domain::services::pairing::Grant>, JournalError> {
+        self.0.begin_proving(ceremony)
+    }
+
+    /// Promote a probe-only grant on evidence bound to its exact tuple.
+    ///
+    /// # Errors
+    ///
+    /// The ledger refused the evidence, or the state cannot be read, confirmed durable or
+    /// written.
+    pub fn promote(
+        &self,
+        proof: &crate::domain::services::pairing::Proof,
+    ) -> Result<crate::domain::services::pairing::GrantState, JournalError> {
+        self.0.promote(proof)
+    }
+
+    /// End a live grant. Never removes a committed pairing, a pin or a route.
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn cancel(
+        &self,
+        ceremony: &crate::domain::services::pairing::CeremonyId,
+    ) -> Result<(), JournalError> {
+        self.0.cancel(ceremony)
+    }
+
+    /// One grant, for status.
+    ///
+    /// # Errors
+    ///
+    /// The ledger cannot be read.
+    pub fn grant(
+        &self,
+        ceremony: &crate::domain::services::pairing::CeremonyId,
+    ) -> Result<Option<crate::domain::services::pairing::Grant>, JournalError> {
+        self.0.grant(ceremony)
+    }
+
+    /// Complete the migration, interrupted revokes and proven promotions.
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn recover(&self) -> Result<(), JournalError> {
+        self.0.recover()
+    }
+
+    /// Start-up: finish what is owed first, then say whether a pairing stands.
+    #[must_use]
+    pub fn recover_at_start(&self) -> bool {
+        self.0.recover_at_start()
+    }
+
+    /// `rustain peer revoke`: resolve `target` against the union, fence, and remove both
+    /// owners; see [`RevokeOutcome`].
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written; part of the removal may
+    /// then be owed and the same command settles it.
+    pub fn revoke(&self, target: &str) -> Result<RevokeOutcome, JournalError> {
+        self.0.revoke(target)
+    }
+
+    /// Whether a live probe-only grant names `peer`.
+    #[must_use]
+    pub fn proving_peer(&self, peer: &PeerId) -> bool {
+        self.0.proving_peer(peer)
+    }
+
+    /// The clock a grant's deadline is measured on.
+    #[must_use]
+    pub(crate) fn clock_reading(&self) -> crate::domain::services::pairing::ClockReading {
+        self.0.clock_reading()
+    }
+}
+
+/// In test builds the typed handle reaches the storage-level journal's hooks (clock, fault
+/// injection, the one-call commit), which production cannot.
+#[cfg(test)]
+impl std::ops::Deref for Pairings {
+    type Target = Journal;
+
+    fn deref(&self) -> &Journal {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Pairings {
+    /// The evidence a probe through the grant's agreed relay would produce.
+    pub(crate) fn proof_for(
+        grant: &crate::domain::services::pairing::Grant,
+    ) -> crate::domain::services::pairing::Proof {
+        Journal::proof_for(grant)
+    }
+
+    /// The handle beside a roster and a reach store a test names by path.
+    pub(crate) fn for_paths(config_path: &Path, reach_path: &Path) -> Self {
+        Self(Journal::for_paths(config_path, reach_path))
+    }
+}
+
+// ── the union, as one effective list ─────────────────────────────────────────
+
+/// One entry of the effective list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePeer {
+    /// The alias.
+    pub alias: String,
+    /// The key it names, when the owner records one.
+    pub key: Option<PinnedKey>,
+    /// Its identity.
+    pub peer_id: Option<PeerId>,
+    /// Who names it.
+    pub source: RosterSource,
+    /// Why it cannot be used or credited now (a conflict, a held migration entry, an
+    /// owed revoke, an unconfirmed component), in words; `None` when it is decided.
+    pub unresolved: Option<String>,
+}
+
+/// The effective list of a workspace: the union of the operator roster and the current
+/// pairings, in the four states a surface distinguishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectivePeers {
+    /// No roster and no pairing.
+    Absent,
+    /// A roster with no entry and no pairing.
+    Empty,
+    /// Something needed to build the list cannot be read.
+    Unreadable(String),
+    /// The entries.
+    Populated(Vec<EffectivePeer>),
+}
+
+/// The key of a pairing, as the roster's pinned-key form.
+fn pairing_key(grant: &crate::domain::services::pairing::Grant) -> Option<PinnedKey> {
+    use base64::Engine as _;
+    let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(grant.key.0);
+    PinnedKey::parse("EdDSA", x, None).ok()
+}
+
+/// The effective list from one confirmed join (or, where the barrier failed, the visible
+/// one with everything a pairing or a migration claims marked unresolved).
+#[must_use]
+pub fn effective_peers(workspace: &Path) -> EffectivePeers {
+    let gathered = gather(workspace);
+    let view = match gathered.view() {
+        Ok(view) => view,
+        Err(why) => return EffectivePeers::Unreadable(why.to_string()),
+    };
+    let snapshot = view.snapshot();
+    if let Some(reason) = snapshot.unreadable_for_list() {
+        return EffectivePeers::Unreadable(reason);
+    }
+    let mut rows: Vec<EffectivePeer> = Vec::new();
+    if let P2pConfigState::Present(peers) = &snapshot.config {
+        for peer in peers {
+            let peer_id = peer.pinned_identity();
+            let unresolved = peer_id.as_ref().and_then(|id| match view.standing(id) {
+                Standing::Unknown(why) => Some(why.to_string()),
+                _ => None,
+            });
+            rows.push(EffectivePeer {
+                alias: peer.id.clone(),
+                key: peer.pinned_key.clone(),
+                peer_id,
+                source: RosterSource::Operator,
+                unresolved,
+            });
+        }
+    }
+    if let LedgerState::Present(ledger) = &snapshot.ledger {
+        let mut pairings: Vec<&crate::domain::services::pairing::Grant> = ledger
+            .committed()
+            .filter(|grant| snapshot.joined_to_route(grant))
+            .collect();
+        pairings.sort_by(|a, b| a.alias.cmp(&b.alias));
+        for grant in pairings {
+            let peer_id = PeerId::parse(&grant.remote).ok();
+            let unresolved = peer_id.as_ref().and_then(|id| match view.standing(id) {
+                Standing::Unknown(why) => Some(why.to_string()),
+                _ => None,
+            });
+            match rows
+                .iter_mut()
+                .find(|row| row.alias == grant.alias && row.peer_id.as_ref() == peer_id.as_ref())
+            {
+                Some(row) => {
+                    row.source = RosterSource::Both;
+                    row.unresolved = row.unresolved.take().or(unresolved);
+                }
+                None => rows.push(EffectivePeer {
+                    alias: grant.alias.clone(),
+                    key: pairing_key(grant),
+                    peer_id,
+                    source: RosterSource::Pairing,
+                    unresolved,
+                }),
+            }
+        }
+    }
+    if rows.is_empty() {
+        return match &snapshot.config {
+            P2pConfigState::Absent => EffectivePeers::Absent,
+            _ => EffectivePeers::Empty,
+        };
+    }
+    EffectivePeers::Populated(rows)
+}
+
+impl EffectivePeers {
+    /// The roster view the surfaces render.
+    #[must_use]
+    pub fn into_roster(self) -> crate::domain::services::peer_admission::PeerRoster {
+        use crate::domain::services::peer_admission::{PeerRoster, PeerRosterRow};
+        match self {
+            Self::Absent => PeerRoster::Absent,
+            Self::Empty => PeerRoster::Empty,
+            Self::Unreadable(reason) => PeerRoster::Unreadable { reason },
+            Self::Populated(rows) => PeerRoster::Populated(
+                rows.into_iter()
+                    .map(|row| PeerRosterRow {
+                        alias: row.alias,
+                        peer_id: row.peer_id,
+                        source: row.source,
+                        unresolved: row.unresolved,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// How an alias resolves in the union.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AliasResolution {
+    /// One peer, decided.
+    Peer(PeerId),
+    /// Nothing names the alias.
+    UnknownAlias,
+    /// The roster has the alias with no usable key.
+    Unpinned,
+    /// The alias cannot be resolved: a source cannot be read, or the sources disagree
+    /// about it (the reason names them).
+    Unresolved(String),
+}
+
+/// Resolve `alias` through the union: the one lookup `peer ping`, `probe` and `share` use,
+/// so no second alias-only roster lookup can substitute for the decision.
+#[must_use]
+pub fn resolve_alias(workspace: &Path, alias: &str) -> AliasResolution {
+    let rows = match effective_peers(workspace) {
+        EffectivePeers::Absent | EffectivePeers::Empty => return AliasResolution::UnknownAlias,
+        EffectivePeers::Unreadable(reason) => return AliasResolution::Unresolved(reason),
+        EffectivePeers::Populated(rows) => rows,
+    };
+    let named: Vec<&EffectivePeer> = rows.iter().filter(|row| row.alias == alias).collect();
+    if let Some(reason) = named.iter().find_map(|row| row.unresolved.clone()) {
+        return AliasResolution::Unresolved(reason);
+    }
+    match named.as_slice() {
+        [] => AliasResolution::UnknownAlias,
+        [row] => row
+            .peer_id
+            .clone()
+            .map_or(AliasResolution::Unpinned, AliasResolution::Peer),
+        _ => AliasResolution::Unresolved(format!(
+            "{alias:?} names more than one peer across the operator roster and the pairings"
+        )),
+    }
+}
+
+/// What `peer revoke <target>` would remove, from the union as it is now (the transaction
+/// resolves again under the lock): used to record the revocation before it is made.
+#[must_use]
+pub fn revoke_target(
+    workspace: &Path,
+    target: &str,
+) -> crate::domain::services::peer_admission::PeerRevokeVerdict {
+    use crate::domain::services::peer_admission::PeerRevokeVerdict;
+    let rows = match effective_peers(workspace) {
+        EffectivePeers::Absent | EffectivePeers::Empty => {
+            return PeerRevokeVerdict::NothingRecorded;
+        }
+        EffectivePeers::Unreadable(reason) => {
+            return PeerRevokeVerdict::RefuseUnreadable { reason };
+        }
+        EffectivePeers::Populated(rows) => rows,
+    };
+    let hit = rows.iter().find(|row| {
+        row.alias == target || row.peer_id.as_ref().is_some_and(|id| id.as_str() == target)
+    });
+    match hit {
+        Some(row) => PeerRevokeVerdict::Remove {
+            alias: row.alias.clone(),
+            peer_id: row.peer_id.clone(),
+        },
+        None => PeerRevokeVerdict::NothingRecorded,
+    }
+}
+
+/// Why a **pairing** (or a held migration entry) forbids pinning `key` under `alias`: the
+/// alias names another key there, the key is named under another alias, or the identity is
+/// held. `None` when no pairing disagrees. A state that cannot be confirmed is a reason to
+/// refuse too. The operator roster's own conflicts are the roster verdict's; the
+/// transaction ([`pin`]) re-decides all of it under the lock.
+#[must_use]
+pub fn pairing_conflict(workspace: &Path, alias: &str, key: &PeerId) -> Option<String> {
+    match gather(workspace) {
+        Gathered::Unconfirmed { why, .. } => Some(why.to_string()),
+        Gathered::Confirmed(confirmed) => {
+            let snapshot = &confirmed.snapshot;
+            if let Some(reason) = snapshot.unreadable_for_list() {
+                return Some(reason);
+            }
+            if let Some(held) = snapshot
+                .migration
+                .held_naming(Some(alias), Some(key.as_str()))
+            {
+                return Some(format!(
+                    "an earlier pairing of {:?} is held for your decision ({}); `rustain peer \
+                     revoke {}` resolves it first",
+                    held.alias, held.reason, held.alias
+                ));
+            }
+            let LedgerState::Present(ledger) = &snapshot.ledger else {
+                return None;
+            };
+            ledger
+                .committed()
+                .find(|grant| (grant.alias == alias) != (grant.remote == key.as_str()))
+                .map(|grant| {
+                    format!(
+                        "a pairing already names {:?} as {}",
+                        grant.alias, grant.remote
+                    )
+                })
+        }
+    }
 }
 
 /// Run a lookup that may, on a miss, wait up to [`LOCK_WAIT`] for the roster lock and take the

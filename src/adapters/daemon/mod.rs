@@ -889,8 +889,8 @@ async fn run_daemon_foreground(
     // by an earlier build (the listener's own recovery composes later and says nothing).
     #[cfg(feature = "p2p")]
     let p2p_listen = {
-        let paired = crate::adapters::peer_authority::PairJournal::for_workspace(&workspace)
-            .recover_at_start();
+        let paired =
+            crate::adapters::peer_authority::Pairings::for_workspace(&workspace).recover_at_start();
         p2p_listen || paired
     };
     let p2p_task = spawn_p2p_listener(

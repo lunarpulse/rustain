@@ -277,7 +277,9 @@ fn line_of(code: &str, at: usize) -> usize {
 
 static IDENT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"\b(?:{})\b", FORBIDDEN.join("|"))));
 static GLOB_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal|pin_provenance|raw)::\*")
+    re(
+        r"\buse\s+[\w:]*(?:p2p_config|p2p_reach|pair_journal|legacy_provenance|migration|union|raw)::\*",
+    )
 });
 static FILE_JOIN: LazyLock<Regex> = LazyLock::new(|| {
     re(

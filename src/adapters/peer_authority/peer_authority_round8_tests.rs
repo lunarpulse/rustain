@@ -333,6 +333,148 @@ fn a_decision_that_began_before_the_first_journal_reads_one_coherent_snapshot() 
     );
 }
 
+// ── W8: first-journal creation and a revoke, in both lock orders ────────────────────
+
+/// R7-262-04: the first ceremony's journal and a revoke by **another process**, in both
+/// orders. The intent first: the revoke finds it under the lock, fences it, and the late
+/// finalizer, a restart's recovery and every decision after it give nothing. The revoke
+/// first (it removes an operator pin and creates the journal with its fence): a ceremony
+/// that begins afterwards is a new decision and stands, and the operator's removal held.
+#[test]
+fn a_first_ceremony_and_a_revoke_by_another_process_in_both_lock_orders_leave_no_authority() {
+    // The intent first.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert!(
+        fx.journal.exists(),
+        "premise: the intent created the journal"
+    );
+    run_scenario(fx.ws(), "revoke");
+    let late = fx.journal.commit(&id(1));
+    assert!(
+        matches!(
+            late,
+            Err(JournalError::Ledger(
+                LedgerRefusal::Terminal | LedgerRefusal::Superseded
+            ))
+        ),
+        "{late:?}"
+    );
+    fx.journal.recover().expect("a restart's recovery");
+    assert!(
+        matches!(fx.verdict(3), PeerDialVerdict::Refuse(_))
+            && !authority::is_paired(fx.ws(), "srv")
+            && !authority::any_paired(fx.ws()),
+        "an older intent restored authority after the revoke returned"
+    );
+
+    // The revoke first: it has an operator pin to remove and no journal yet.
+    let fx = Fx::new();
+    fx.independent("srv", 3);
+    assert!(
+        !fx.journal.exists(),
+        "premise: no journal before the revoke"
+    );
+    run_scenario(fx.ws(), "revoke");
+    assert!(
+        fx.journal.exists(),
+        "the revoke fenced durably, creating the journal under its lock"
+    );
+    assert!(matches!(fx.verdict(3), PeerDialVerdict::Refuse(_)));
+    // A ceremony that began after the revoke is a new decision.
+    run_scenario(fx.ws(), "first-ceremony");
+    assert!(
+        matches!(
+            authority::standing(fx.ws(), &peer(3)),
+            Standing::Pairing { .. }
+        ),
+        "a ceremony begun after the revoke was fenced by it"
+    );
+}
+
+// ── W8: the decision's own I/O, as the kernel sees it ───────────────────────────────
+
+/// The `syscr` counter of the calling thread (read syscalls it has made), from the kernel.
+#[cfg(target_os = "linux")]
+fn thread_reads() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/io")
+        .expect("the kernel's per-thread io accounting")
+        .lines()
+        .find_map(|line| line.strip_prefix("syscr: "))
+        .expect("syscr")
+        .trim()
+        .parse()
+        .expect("a count")
+}
+
+/// R7-262-06: not helper counters. A decision on a worker thread reads every authority file
+/// it joins (the ledger, the roster and the saved routes: at least two read system calls
+/// each, counted by the kernel for that very thread), and while it decides it holds an
+/// exclusive `flock` on the roster's lock file, which the kernel's own lock table
+/// (`/proc/locks`) names as held by this process. A decision that skipped a file, or did not
+/// take the lock, fails here. (The barrier is witnessed at its real directory sync by
+/// `every_decision_is_one_lock_and_one_fresh_join_with_the_barrier_when_a_ledger_exists`.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_decision_on_a_worker_thread_really_reads_every_file_and_really_holds_the_roster_lock() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fx = paired();
+    let lock_file = {
+        let mut name = fx.config().into_os_string();
+        name.push(".lock");
+        PathBuf::from(name)
+    };
+    let inode = std::fs::metadata(&lock_file).expect("the lock file").ino();
+    let (parked_tx, parked) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = parking_lot::Mutex::new(release_rx);
+    trace::while_locked(fx.ws(), move || {
+        parked_tx.send(()).expect("signal");
+        release_rx
+            .lock()
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("released");
+    });
+    let ws = fx.ws().to_path_buf();
+    let worker = std::thread::spawn(move || {
+        // What the measurement itself costs, on this very thread, with nothing between.
+        let first = thread_reads();
+        let noise = thread_reads() - first;
+        let before = thread_reads();
+        let verdict = authority::admission(&ws, &peer(3));
+        let reads = thread_reads() - before - noise;
+        (verdict, reads)
+    });
+    parked
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the decision parked while holding the lock");
+    let table = std::fs::read_to_string("/proc/locks").expect("the kernel's lock table");
+    let held = table.lines().any(|line| {
+        line.contains("FLOCK")
+            && line.contains("WRITE")
+            && line.contains(&format!(" {} ", std::process::id()))
+            && line.contains(&format!(":{inode} "))
+    });
+    release.send(()).expect("release");
+    assert!(
+        held,
+        "the kernel's lock table shows no exclusive flock on {} held by this process:\n{table}",
+        lock_file.display()
+    );
+    let (verdict, reads) = worker.join().expect("join");
+    assert_eq!(verdict, PeerDialVerdict::Admit);
+    let files = [fx.journal.path.clone(), fx.config(), fx.reach()]
+        .iter()
+        .filter(|path| path.exists())
+        .count();
+    assert_eq!(files, 3, "premise: a paired workspace has three files");
+    assert!(
+        reads >= 2 * files as u64,
+        "the decision made {reads} read system calls for {files} files: a file was not read"
+    );
+}
+
 // ── cost: the numbers the receipt reports ───────────────────────────────────────────
 
 /// Cost of one authorization decision, idle and against a concurrent writer that keeps

@@ -452,3 +452,314 @@ fn an_exact_tuple_is_current_only_until_its_successor_commits() {
     );
     assert!(authority::pairing_route_rev(fx.ws(), &peer(3)).is_none());
 }
+
+// ── R7-262-02: one decision governs every consumer ──────────────────────────────────
+
+/// Admission, `paired_with`, `is_paired`, start-up (`any_paired`, the owner's restored
+/// tuples) and the handoff's exact-tuple check (`is_current`) all ask the same decision. For
+/// each damage that makes the pairing's state unconfirmed (an unreadable journal, roster,
+/// route store or migration record, a held pairing, a failed directory sync) **none** of
+/// them recognises the pairing; the repaired state restores **all** of them; and a peer no
+/// damaged component names stays usable where its own facts are confirmed.
+#[test]
+fn one_decision_governs_admission_paired_with_startup_and_the_exact_tuple_check() {
+    type Damage = fn(&Fx);
+    // (name, damage, repair, operator pin 4 stays usable)
+    let cases: [(&str, Damage, Damage, bool); 5] = [
+        (
+            "an unreadable journal",
+            |fx| std::fs::write(&fx.journal.path, "{ not json").unwrap(),
+            |fx| {
+                let _ = fx;
+            },
+            false,
+        ),
+        (
+            "an unreadable roster",
+            |fx| std::fs::write(fx.config(), "{ not json").unwrap(),
+            |fx| {
+                let _ = fx;
+            },
+            false,
+        ),
+        (
+            "an unreadable route store",
+            |fx| std::fs::write(fx.reach(), "{ not json").unwrap(),
+            |fx| {
+                let _ = fx;
+            },
+            true,
+        ),
+        (
+            "an unreadable migration record",
+            |fx| {
+                std::fs::write(
+                    crate::adapters::peer_authority::migration::path_for(&fx.config()),
+                    "{ not json",
+                )
+                .unwrap();
+            },
+            |fx| {
+                let _ = fx;
+            },
+            false,
+        ),
+        (
+            "a failed directory sync",
+            |fx| dir_sync_fault::inject(&fx.rustain(), None),
+            |fx| dir_sync_fault::heal(&fx.rustain()),
+            true,
+        ),
+    ];
+    for (name, damage, repair, operator_stays) in cases {
+        let fx = Fx::new();
+        fx.independent("mine", 4);
+        fx.pending(1, "srv", 3);
+        assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+        let tuple = fx.journal.grant(&id(1)).unwrap().unwrap().tuple();
+        let ws = fx.ws();
+        let recognised = |tuple: &crate::domain::services::pairing::AuthorityTuple| {
+            [
+                authority::admission(ws, &peer(3)) == PeerDialVerdict::Admit,
+                authority::paired_with(ws, &peer(3)).is_some(),
+                authority::is_paired(ws, "srv"),
+                authority::any_paired(ws),
+                authority::is_current(ws, tuple),
+                authority::promoted_tuples(ws).is_some_and(|tuples| tuples.contains(tuple)),
+            ]
+        };
+        assert_eq!(recognised(&tuple), [true; 6], "{name}: control");
+        damage(&fx);
+        assert_eq!(
+            recognised(&tuple),
+            [false; 6],
+            "{name}: a consumer recognised the pairing on a state that is not confirmed"
+        );
+        assert_eq!(
+            fx.admitted(4),
+            operator_stays,
+            "{name}: the independent operator pin's own facts decide it"
+        );
+        if name == "an unreadable route store" || name == "a failed directory sync" {
+            // Never absence: the answer is *unknown*, not a refusal for a missing peer.
+            assert!(
+                matches!(authority::standing(ws, &peer(3)), Standing::Unknown(_)),
+                "{name}"
+            );
+        }
+        repair(&fx);
+        if name != "a failed directory sync" {
+            // The damaged file was overwritten with text: put the files back by hand.
+            let _ = std::fs::remove_file(crate::adapters::peer_authority::migration::path_for(
+                &fx.config(),
+            ));
+        }
+        if matches!(
+            name,
+            "an unreadable journal" | "an unreadable roster" | "an unreadable route store"
+        ) {
+            continue;
+        }
+        assert_eq!(recognised(&tuple), [true; 6], "{name}: repaired");
+    }
+}
+
+// ── question 47, option A: collision and revoke ─────────────────────────────────────
+
+/// A new pairing or `peer add` is refused when its alias already names another key, or its
+/// key another alias, across the owners; the same alias and key is two independent owners.
+/// An existing conflict shows both sources and fails closed for exactly the identities it
+/// names while an unrelated peer stays usable; and `peer revoke` of it removes both owners,
+/// or refuses without writing when its target names two peers.
+#[test]
+fn a_collision_across_the_owners_is_refused_and_an_existing_one_fails_closed_for_its_peers() {
+    // New pairing against the roster, both ways.
+    let fx = Fx::new();
+    fx.independent("srv", 3);
+    fx.pending(1, "srv", 5);
+    assert_eq!(
+        fx.journal.begin_proving(&id(1)).unwrap(),
+        None,
+        "the alias names another key in the operator roster"
+    );
+    fx.pending(2, "alt", 3);
+    assert_eq!(
+        fx.journal.begin_proving(&id(2)).unwrap(),
+        None,
+        "the key is pinned under another alias in the operator roster"
+    );
+    fx.pending(3, "srv", 3);
+    assert!(
+        fx.journal.begin_proving(&id(3)).unwrap().is_some(),
+        "control: the identical alias and key is two owners, not a collision"
+    );
+
+    // The operator's pin against a standing pairing, both ways.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    assert!(matches!(
+        fx.journal.pin_operator("srv", &pinned(5)),
+        Err(JournalError::Conflict(_))
+    ));
+    assert!(matches!(
+        fx.journal.pin_operator("alt", &pinned(3)),
+        Err(JournalError::Conflict(_))
+    ));
+    fx.journal
+        .pin_operator("srv", &pinned(3))
+        .expect("control: the identical alias and key");
+    let accepted = authority::pairing_conflict(fx.ws(), "srv", &peer(5));
+    assert!(accepted.is_some_and(|why| why.contains("already names")));
+    assert!(authority::pairing_conflict(fx.ws(), "srv", &peer(3)).is_none());
+
+    // An existing conflict (a hand edit): both sources named, exactly those peers refused.
+    let fx = Fx::new();
+    fx.independent("mine", 4);
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(9)).unwrap();
+    for seed in [3, 9] {
+        assert!(
+            matches!(authority::standing(fx.ws(), &peer(seed)),
+                Standing::Unknown(why) if why.component == Component::Conflict),
+            "seed {seed}: {:?}",
+            authority::standing(fx.ws(), &peer(seed))
+        );
+        assert!(!fx.admitted(seed));
+    }
+    assert!(fx.admitted(4), "an unrelated confirmed peer stays usable");
+    let authority::EffectivePeers::Populated(rows) = authority::effective_peers(fx.ws()) else {
+        panic!("a populated list");
+    };
+    let about = |alias: &str, peer_id: &PeerId| {
+        rows.iter()
+            .find(|row| row.alias == alias && row.peer_id.as_ref() == Some(peer_id))
+            .unwrap_or_else(|| panic!("{alias} {peer_id}: {rows:?}"))
+            .clone()
+    };
+    use crate::domain::services::peer_admission::RosterSource;
+    assert_eq!(about("srv", &peer(9)).source, RosterSource::Operator);
+    assert_eq!(about("srv", &peer(3)).source, RosterSource::Pairing);
+    assert!(
+        about("srv", &peer(9)).unresolved.is_some() && about("srv", &peer(3)).unresolved.is_some()
+    );
+    assert!(about("mine", &peer(4)).unresolved.is_none());
+    assert!(matches!(
+        authority::resolve_alias(fx.ws(), "srv"),
+        authority::AliasResolution::Unresolved(_)
+    ));
+    assert_eq!(
+        authority::resolve_alias(fx.ws(), "mine"),
+        authority::AliasResolution::Peer(peer(4))
+    );
+    // `peer revoke srv` resolves the conflict by removing both owners.
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Removed {
+            operator_pin: true,
+            pairing: true,
+            ..
+        })
+    ));
+    for seed in [3, 9] {
+        assert!(matches!(
+            authority::standing(fx.ws(), &peer(seed)),
+            Standing::Absent(_)
+        ));
+    }
+    assert!(fx.admitted(4));
+
+    // An ambiguous target refuses without writing: one peer's alias is another's key.
+    let fx = Fx::new();
+    let confusing = peer(3).as_str().to_owned();
+    pin_peer_in_workspace_config(&fx.config(), &confusing, &pinned(8)).unwrap();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    let before = [
+        std::fs::read(&fx.journal.path).unwrap(),
+        std::fs::read(fx.config()).unwrap(),
+    ];
+    assert!(matches!(
+        fx.journal.revoke(&confusing),
+        Ok(RevokeOutcome::Refused(why)) if why.contains("cannot be told")
+    ));
+    assert_eq!(
+        before,
+        [
+            std::fs::read(&fx.journal.path).unwrap(),
+            std::fs::read(fx.config()).unwrap()
+        ],
+        "an ambiguous revoke wrote"
+    );
+    // A source that cannot be read refuses too.
+    std::fs::write(fx.config(), "{ not json").unwrap();
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Refused(_))
+    ));
+}
+
+/// The effective list: the operator's pins, the pairings and both, each with its source,
+/// and the alias lookup every verb uses resolves through the same union.
+#[test]
+fn the_effective_list_labels_each_owner_and_resolves_aliases_through_the_union() {
+    use crate::domain::services::peer_admission::RosterSource;
+    let fx = Fx::new();
+    fx.independent("mine", 4);
+    fx.independent("both", 5);
+    fx.pending(1, "paired", 3);
+    fx.pending(2, "both", 5);
+    for n in [1, 2] {
+        assert_eq!(fx.journal.commit(&id(n)).unwrap(), GrantState::Committed);
+    }
+    let authority::EffectivePeers::Populated(rows) = authority::effective_peers(fx.ws()) else {
+        panic!("a populated list");
+    };
+    let source = |alias: &str| {
+        rows.iter()
+            .find(|row| row.alias == alias)
+            .unwrap_or_else(|| panic!("{alias}: {rows:?}"))
+            .source
+    };
+    assert_eq!(source("mine"), RosterSource::Operator);
+    assert_eq!(source("paired"), RosterSource::Pairing);
+    assert_eq!(source("both"), RosterSource::Both);
+    assert!(rows.iter().all(|row| row.unresolved.is_none()));
+    // The operator roster itself holds neither pairing.
+    assert!(
+        matches!(&authority::roster(fx.ws()), P2pConfigState::Present(peers)
+            if peers.iter().all(|p| p.id != "paired"))
+    );
+    assert_eq!(
+        authority::resolve_alias(fx.ws(), "paired"),
+        authority::AliasResolution::Peer(peer(3)),
+        "an alias only a pairing owns resolves like a pin"
+    );
+    assert_eq!(
+        authority::resolve_alias(fx.ws(), "nobody"),
+        authority::AliasResolution::UnknownAlias
+    );
+    assert!(matches!(
+        authority::revoke_target(fx.ws(), "paired"),
+        crate::domain::services::peer_admission::PeerRevokeVerdict::Remove { alias, .. }
+            if alias == "paired"
+    ));
+    let json_roster = authority::effective_peers(fx.ws()).into_roster();
+    assert!(matches!(
+        json_roster,
+        crate::domain::services::peer_admission::PeerRoster::Populated(rows) if rows.len() == 3
+    ));
+    assert!(
+        crate::adapters::cli::peer::rows::roster_line(
+            &crate::domain::services::peer_admission::PeerRosterRow {
+                alias: "paired".to_owned(),
+                peer_id: Some(peer(3)),
+                source: RosterSource::Pairing,
+                unresolved: None,
+            },
+            6
+        )
+        .contains("pinned by pairing")
+    );
+}

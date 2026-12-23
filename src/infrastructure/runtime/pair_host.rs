@@ -593,6 +593,165 @@ mod tests {
         }
     }
 
+    /// R7a / W7, the real mixed-build direction: this build's pairing entries (issuer and
+    /// presenter) over the **real owner transport** (`IpcOwner`, the exact-version attach
+    /// handshake) against a real daemon socket whose agent is of another build, older or
+    /// newer, stop before any side effect: no link is minted, none is claimed, no pairing
+    /// state is written, and nothing is sent after the refusal. (The registrar here is
+    /// unreachable, so any attempt to mint or claim would end as something else.) The control
+    /// is the same entries with no agent running: not an incompatible owner, so they get past
+    /// the preflight.
+    #[test]
+    fn the_real_owner_transport_stops_both_entries_against_another_build_before_any_side_effect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use tokio::io::AsyncWriteExt as _;
+
+        use crate::adapters::daemon::protocol::{
+            ClientFrame, DaemonFrame, PROTOCOL_VERSION, read_frame, write_frame,
+        };
+        use crate::adapters::pair_session::{Session, SessionEnv};
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = crate::adapters::rap::IdentityKeyStore::new(dir.path())
+            .load_or_generate()
+            .expect("identity");
+        let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+        let env = |owner: Arc<IpcOwner>| SessionEnv {
+            workspace: dir.path().to_path_buf(),
+            key: key(1),
+            rendezvous: Rendezvous::new("https://127.0.0.1:9", TlsScope::Normal, true)
+                .expect("origin"),
+            relay_url: "https://relay.example/".to_owned(),
+            owner,
+        };
+        let link = PairLink {
+            origin: "https://127.0.0.1:9".to_owned(),
+            issuer: crate::adapters::pair_client::public_key(&key(2)),
+            ceremony: Hex([1; 16]),
+            secret: Hex([2; 32]),
+        };
+        let incompatible = |ending: &PairEnding, daemon: u32| {
+            matches!(ending, PairEnding::OwnerIncompatible { detail }
+            if detail.contains(&format!(
+                "daemon speaks v{daemon}, client speaks v{PROTOCOL_VERSION}"
+            )))
+        };
+        let ended = |session: &Session| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let crate::domain::models::PairStage::Ended(ending) = session.view().stage {
+                    return ending;
+                }
+                assert!(Instant::now() < deadline, "the session never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        for daemon_version in [PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            let socket = dir.path().join(format!("agent-v{daemon_version}.sock"));
+            let _guard = runtime.enter();
+            let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+            let attaches = Arc::new(AtomicUsize::new(0));
+            let followed_up = Arc::new(AtomicUsize::new(0));
+            let (seen, after) = (Arc::clone(&attaches), Arc::clone(&followed_up));
+            runtime.spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let (seen, after) = (Arc::clone(&seen), Arc::clone(&after));
+                    tokio::spawn(async move {
+                        write_frame(
+                            &mut stream,
+                            &DaemonFrame::AttachChallenge { nonce: vec![7; 32] },
+                        )
+                        .await
+                        .expect("challenge");
+                        if let Ok(Some(ClientFrame::Attach { .. })) =
+                            read_frame::<_, ClientFrame>(&mut stream).await
+                        {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // The exact bytes an agent of another build writes to a client that
+                        // declared this build's version.
+                        let body = format!(
+                            r#"{{"error":{{"versionMismatch":{{"daemon":{daemon_version},"client":{PROTOCOL_VERSION}}}}}}}"#
+                        );
+                        stream
+                            .write_all(&(body.len() as u32).to_be_bytes())
+                            .await
+                            .expect("length");
+                        stream.write_all(body.as_bytes()).await.expect("body");
+                        stream.flush().await.expect("flush");
+                        if matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(300),
+                                read_frame::<_, ClientFrame>(&mut stream)
+                            )
+                            .await,
+                            Ok(Ok(Some(_)))
+                        ) {
+                            after.fetch_add(1, Ordering::SeqCst);
+                        }
+                    });
+                }
+            });
+            let owner = Arc::new(IpcOwner::over_socket(
+                dir.path().to_path_buf(),
+                runtime.handle().clone(),
+                socket,
+                signer.clone(),
+            ));
+            // The issuer mints no link.
+            let issued = match Session::issue(env(Arc::clone(&owner))) {
+                Err(ending) => ending,
+                Ok(_) => panic!("a link was minted for an agent of another build"),
+            };
+            assert!(incompatible(&issued, daemon_version), "{issued:?}");
+            // The presenter claims none and votes for nothing.
+            let presented = Session::present(env(Arc::clone(&owner)), link.clone());
+            let presented = ended(&presented);
+            assert!(incompatible(&presented, daemon_version), "{presented:?}");
+            assert!(
+                !crate::adapters::peer_authority::Pairings::for_workspace(dir.path()).exists(),
+                "v{daemon_version}: an incompatible owner left pairing state"
+            );
+            assert_eq!(
+                attaches.load(Ordering::SeqCst),
+                2,
+                "v{daemon_version}: each entry made its one real handshake"
+            );
+            assert_eq!(
+                followed_up.load(Ordering::SeqCst),
+                0,
+                "v{daemon_version}: a request followed the refusal"
+            );
+        }
+
+        // Control: no agent at all is not an incompatible one.
+        let none = Arc::new(IpcOwner::over_socket(
+            dir.path().to_path_buf(),
+            runtime.handle().clone(),
+            dir.path().join("nobody.sock"),
+            signer,
+        ));
+        let ending = match Session::issue(env(none)) {
+            Err(ending) => ending,
+            Ok(_) => panic!("an unreachable registrar minted a link"),
+        };
+        assert!(
+            !matches!(ending, PairEnding::OwnerIncompatible { .. }),
+            "{ending:?}"
+        );
+    }
+
     /// RR-262-34: a proof is the owner's answer **for the grant that was asked about**;
     /// an answer naming another ceremony, peer or generation is not evidence.
     #[test]

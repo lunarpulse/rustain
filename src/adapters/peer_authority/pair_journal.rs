@@ -771,6 +771,27 @@ impl PairJournal {
     /// key in the roster is two independent owners, not a conflict).
     fn collision(
         &self,
+        ledger: &EndpointLedger,
+        ceremony: &CeremonyId,
+        alias: &str,
+        remote: &str,
+    ) -> Result<Option<String>, JournalError> {
+        if let Some(reason) =
+            identity_collision(&self.config_path, ledger, Some(ceremony), alias, remote)?
+        {
+            return Ok(Some(reason));
+        }
+        Ok(None)
+    }
+
+    /// Make an accepted grant pairing authority (idempotent), or end it if a source now
+    /// refuses it. The route goes first and is inert without the marker; the marker, the
+    /// step that makes it authority, is last: whatever is interrupted before it leaves
+    /// nobody admitted, and a grant is `Committed` only when the route **and** the marker
+    /// that follows it are persisted. The next recovery repeats each idempotently. An I/O
+    /// failure leaves it `Committing` for the next recovery. The roster is not written.
+    fn stage_authority(
+        &self,
         ledger: &mut EndpointLedger,
         grant: &Grant,
         lock: &P2pConfigWriteLock,
@@ -1318,16 +1339,17 @@ impl PairJournal {
     ///
     /// # Errors
     ///
-    /// The ledger, the roster or the provenance store cannot be read, or something could not
-    /// be written. Nothing confers ownership on a state this call could not establish.
-    pub fn reaffirm(
-        &self,
-        alias: &str,
-        confirmed: &PinnedKey,
-    ) -> Result<ReaffirmOutcome, JournalError> {
-        let identity = confirmed
-            .peer_id()
-            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+    /// The state cannot be read or confirmed durable, a source names the alias or key
+    /// differently, or the roster refuses the pin. Nothing was written.
+    pub fn pin_operator(&self, alias: &str, key: &PinnedKey) -> Result<(), JournalError> {
+        let identity = key.peer_id().map_err(|error| {
+            JournalError::Unreadable(format!("invalid offered transport key: {error}"))
+        })?;
+        if alias.trim().is_empty() {
+            return Err(JournalError::Write(
+                "transport peer alias must not be empty or whitespace".to_owned(),
+            ));
+        }
         let lock = P2pConfigWriteLock::acquire(&self.config_path).map_err(JournalError::Write)?;
         migration::ensure_applied(self, &lock)?;
         let ledger = if self.path.exists() {
@@ -1386,28 +1408,55 @@ impl PairJournal {
             )));
         }
         let mut ledger = self.load()?;
-        let (outcome, alias, peer) =
-            match peer_revoke_verdict(target, &load_workspace_p2p_config(&self.config_path)) {
-                PeerRevokeVerdict::Remove { alias, peer_id } => (
-                    RevokeOutcome::Removed {
-                        alias: alias.clone(),
-                        peer: peer_id.clone(),
-                    },
-                    alias,
-                    peer_id,
-                ),
-                PeerRevokeVerdict::NothingRecorded => (
-                    RevokeOutcome::NothingRecorded,
-                    target.to_owned(),
-                    PeerId::parse(target).ok(),
-                ),
-                PeerRevokeVerdict::RefuseUnreadable { reason } => {
-                    return Ok(RevokeOutcome::RosterUnreadable(reason));
+        // Every identity the target names, whichever source names it.
+        let mut named: Vec<(String, String, Source)> = Vec::new();
+        if let P2pConfigState::Present(peers) = &snapshot.config {
+            for peer in peers {
+                if let Some(identity) = peer.pinned_identity() {
+                    named.push((
+                        peer.id.clone(),
+                        identity.as_str().to_owned(),
+                        Source::Operator,
+                    ));
                 }
             }
         }
-        ledger.revoke(Some(&alias), peer.as_ref().map(PeerId::as_str));
-        self.initialize_before_first_journal(&lock)?;
+        for grant in ledger.grants().filter(|g| g.state != GrantState::Cancelled) {
+            named.push((grant.alias.clone(), grant.remote.clone(), Source::Pairing));
+        }
+        for held in snapshot.migration.held() {
+            named.push((held.alias.clone(), held.peer.clone(), Source::Held));
+        }
+        let hits: Vec<&(String, String, Source)> = named
+            .iter()
+            .filter(|(alias, peer, _)| alias == target || peer == target)
+            .collect();
+        let Some(first) = hits
+            .iter()
+            .find(|hit| hit.2 == Source::Operator)
+            .or_else(|| hits.first())
+        else {
+            return Ok(RevokeOutcome::NothingRecorded);
+        };
+        let by_alias = hits.iter().any(|hit| hit.0 == target);
+        let by_key = hits.iter().any(|hit| hit.1 == target);
+        if by_alias
+            && by_key
+            && hits
+                .iter()
+                .any(|hit| (hit.0 == target) != (hit.1 == target))
+        {
+            return Ok(RevokeOutcome::Refused(format!(
+                "{target:?} is the alias of one peer and the key of another, so which is meant \
+                 cannot be told; revoke by the other form (alias or full key) of the one you mean"
+            )));
+        }
+        let (alias, peer) = (first.0.clone(), first.1.clone());
+        let operator_pin = hits.iter().any(|hit| hit.2 == Source::Operator);
+        let pairing = hits.iter().any(|hit| hit.2 == Source::Pairing);
+        ledger.revoke(Some(&alias), Some(&peer));
+        // Durable first: the fence precedes every removal, and creates the journal when
+        // this is the first record (under this lock, so a ceremony cannot slip in between).
         self.save(&ledger)?;
         self.settle_revokes(&mut ledger, &lock)?;
         Ok(RevokeOutcome::Removed {
@@ -1422,6 +1471,71 @@ impl PairJournal {
     pub fn grant(&self, ceremony: &CeremonyId) -> Result<Option<Grant>, JournalError> {
         Ok(self.load()?.grant(ceremony).cloned())
     }
+}
+
+/// Parse the ledger file's text, refusing a format a newer build wrote.
+fn parse_ledger(text: &str) -> Result<EndpointLedger, String> {
+    let ledger: EndpointLedger = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if ledger.format() > LEDGER_FORMAT {
+        return Err(format!(
+            "the pairing journal is format {} and this build reads up to {LEDGER_FORMAT}: a \
+             newer build wrote it, and nothing is authorised from it",
+            ledger.format()
+        ));
+    }
+    Ok(ledger)
+}
+
+/// Whether an `(alias, key)` identity is named differently by another source: the
+/// operator roster, another pairing's committed authority (a different ceremony), or a
+/// held migration entry. Identical alias and key in another source is not a collision.
+fn identity_collision(
+    config_path: &Path,
+    ledger: &EndpointLedger,
+    ceremony: Option<&CeremonyId>,
+    alias: &str,
+    remote: &str,
+) -> Result<Option<String>, JournalError> {
+    match load_workspace_p2p_config(config_path) {
+        P2pConfigState::Malformed { reason } => return Err(JournalError::Unreadable(reason)),
+        P2pConfigState::Absent => {}
+        P2pConfigState::Present(peers) => {
+            for peer in &peers {
+                let Some(identity) = peer.pinned_identity() else {
+                    continue;
+                };
+                if (peer.id == alias) != (identity.as_str() == remote) {
+                    return Ok(Some(format!(
+                        "the operator roster pins {:?} to {identity}: {alias:?} and {remote} \
+                         would name two peers across sources",
+                        peer.id
+                    )));
+                }
+            }
+        }
+    }
+    for other in ledger.committed() {
+        if Some(&other.ceremony) != ceremony && (other.alias == alias) != (other.remote == remote) {
+            return Ok(Some(format!(
+                "a pairing already names {:?} as {}: {alias:?} and {remote} would name two \
+                 peers across sources",
+                other.alias, other.remote
+            )));
+        }
+    }
+    match migration::load(&migration::path_for(config_path)) {
+        MigrationState::Unreadable(reason) => return Err(JournalError::Unreadable(reason)),
+        state => {
+            if let Some(held) = state.held_naming(Some(alias), Some(remote)) {
+                return Ok(Some(format!(
+                    "an earlier pairing of {:?} is held for your decision ({}); \
+                     `rustain peer revoke {}` resolves it first",
+                    held.alias, held.reason, held.alias
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// What recovery does with the saved route of a grant that evidence proved.

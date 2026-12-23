@@ -1102,7 +1102,9 @@ fn saved_facts(grant: &Grant, saved: &Saved) -> String {
             "A pin for {alias} naming this peer IS on this machine's operator roster and still \
              admits it (your own pin; a pairing never writes it and ending one never removes it)"
         ),
-        Known::No => format!("No pin for {alias} naming this peer is on this machine's roster"),
+        Known::No => {
+            format!("No operator pin for {alias} naming this peer is on this machine's roster")
+        }
         Known::Unknown => format!(
             "Whether an operator pin for {alias} naming this peer is on this machine's roster, \
              and so whether it admits that peer, is unknown (the roster could not be read)"
@@ -1251,6 +1253,7 @@ mod tests {
 
     use super::*;
     use crate::adapters::pair_client::testing::{key, status};
+    use crate::adapters::peer_authority::PairJournal;
     use crate::domain::services::pairing::{Hex, Vote, vote_message};
 
     /// R5-262-07 / R7a: an owner that cannot serve a pairing of this build (an older agent

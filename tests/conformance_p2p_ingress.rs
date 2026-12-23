@@ -623,8 +623,33 @@ async fn a_pairing_without_its_committed_marker_delivers_no_frame_until_the_mark
     );
 }
 
-/// Story 26.2 R8b at the receiver: a pairing whose revoke is **owed** (the operator's fence
-/// is durable and the pin's removal was interrupted) is refused on the very next frame, and
+/// The crash image of a revoke: its fence is durable (every grant it covers ended, the removal
+/// owed) and the removal never ran.
+fn owe_revoke(workspace: &Path, alias: &str) {
+    let ledger = workspace.join(".rustain/p2p-pairing.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ledger).expect("ledger")).expect("json");
+    let generation = doc["generation"].as_u64().expect("generation") + 1;
+    doc["generation"] = generation.into();
+    let fence = serde_json::json!({"alias": alias, "peer": null, "generation": generation});
+    doc["fences"]
+        .as_array_mut()
+        .expect("fences")
+        .push(fence.clone());
+    doc["revoking"]
+        .as_array_mut()
+        .expect("revoking")
+        .push(fence);
+    for grant in doc["grants"].as_object_mut().expect("grants").values_mut() {
+        if grant["alias"] == alias {
+            grant["state"] = "Cancelled".into();
+        }
+    }
+    std::fs::write(&ledger, doc.to_string()).expect("write ledger");
+}
+
+/// Story 26.2 R8b at the receiver: a peer whose revoke is **owed** (the fence is durable and
+/// the removal of its operator pin was interrupted) is refused on the very next frame, and
 /// again by a restarted receiver before any recovery ran; the recovery that finishes the
 /// removal keeps it refused. The operator's other pin is delivered throughout.
 #[tokio::test]
