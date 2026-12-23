@@ -6310,6 +6310,7 @@ mod send_tests {
                     .collect(),
                 next,
                 terminal,
+                decision_pending: false,
             },
         }
     }

@@ -152,6 +152,7 @@ fn a_submitted_send_shows_as_you_and_its_receipts_follow_from_observe() {
                 }],
                 next: 1,
                 terminal: false,
+                decision_pending: false,
             },
         },
     );

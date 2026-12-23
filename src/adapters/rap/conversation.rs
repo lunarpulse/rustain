@@ -163,6 +163,12 @@ pub enum Answer {
         v: u32,
         receipt: DeliveryReceipt,
     },
+    /// Rides a negative `unavailable`: this exact content frame is parked on an open
+    /// consent card. The frame was consumed (its feed position is committed), no
+    /// receipt is promised, and the late outcome arrives as separately attributed
+    /// evidence. It proves nothing about delivery: the sender's receipt is still
+    /// `unknown(last_confirmed)`.
+    Pending { v: u32 },
 }
 
 impl Answer {
@@ -314,6 +320,19 @@ pub fn proof_from_verdict(
     }
 }
 
+/// Whether a negative verdict is the receiver's typed `pending`: refused as
+/// unavailable **and** carrying [`Answer::Pending`] for this wire version. Only a
+/// description of why the receipt is `unknown`; it never changes that receipt
+/// ([`proof_from_verdict`] ignores it) and no other outcome can be pending.
+#[must_use]
+pub fn decision_pending_from_verdict(outcome: FrameOutcome, answer: Option<&str>) -> bool {
+    matches!(outcome, FrameOutcome::Refused(FrameRefusal::Unavailable))
+        && matches!(
+            answer.and_then(Answer::decode),
+            Some(Answer::Pending { v }) if v == WIRE_VERSION
+        )
+}
+
 // ---- sender ----------------------------------------------------------------------------
 
 /// One observable step of one attempt. Body-free.
@@ -333,6 +352,12 @@ pub struct Observation {
     /// True once no later non-late receipt can follow (refused, not sent,
     /// answered, or unknown).
     pub terminal: bool,
+    /// The receiver said this attempt is parked on its writer's open consent card
+    /// (a typed `pending`, carried beside the negative `unavailable`). The receipt
+    /// stays `unknown(last_confirmed)`; this is why. It clears when authenticated
+    /// evidence arrives, and is never persisted (a restart forgets it).
+    #[serde(default)]
+    pub decision_pending: bool,
 }
 
 /// What `submit_request` needs from a caller that holds the operator's authority.
@@ -373,6 +398,8 @@ struct Tracked {
     grant: Option<GrantId>,
     events: Vec<Observed>,
     terminal: bool,
+    /// See [`Observation::decision_pending`].
+    decision_pending: bool,
 }
 
 #[derive(Default)]
@@ -480,6 +507,7 @@ impl ConversationLink {
                     grant: record.destination.grant.clone(),
                     events,
                     terminal,
+                    decision_pending: false,
                 },
             );
         }
@@ -492,6 +520,10 @@ impl ConversationLink {
         for record in self.store.records() {
             let open = record.receipt.as_ref().is_none_or(|r| !r.is_terminal());
             if open && now_unix >= record.observe_until_unix_ms {
+                // The observation ended: nothing is parked any more, only unknown.
+                if let Some(tracked) = self.attempts.lock().by_id.get_mut(&record.id) {
+                    tracked.decision_pending = false;
+                }
                 self.finish(&record.id, DeliveryReceipt::Unknown(LastConfirmed::Nothing));
             }
         }
@@ -742,6 +774,7 @@ impl ConversationLink {
                     grant: item.destination().grant.clone(),
                     events: Vec::new(),
                     terminal: false,
+                    decision_pending: false,
                 },
             );
         }
@@ -840,6 +873,10 @@ impl ConversationLink {
         else {
             return false;
         };
+        // Evidence is the decision: it is no longer parked.
+        if let Some(tracked) = self.attempts.lock().by_id.get_mut(attempt) {
+            tracked.decision_pending = false;
+        }
         if matches!(stored.receipt, Some(DeliveryReceipt::Unknown(_))) {
             self.publish(attempt, stored.late, true);
         } else {
@@ -904,6 +941,11 @@ impl ConversationLink {
         drop(lane);
         let receipt = match result {
             Ok(verdict) => {
+                if decision_pending_from_verdict(verdict.outcome(), verdict.answer()) {
+                    if let Some(tracked) = self.attempts.lock().by_id.get_mut(&attempt) {
+                        tracked.decision_pending = true;
+                    }
+                }
                 proof_from_verdict(verdict.outcome(), verdict.answer(), LastConfirmed::Nothing)
             }
             // Failures that provably precede any write (no route, no dial, a
@@ -938,6 +980,7 @@ impl ConversationLink {
                         events: tracked.events[after.min(tracked.events.len())..].to_vec(),
                         next: tracked.events.len(),
                         terminal: tracked.terminal,
+                        decision_pending: tracked.decision_pending,
                     });
                 }
             }
@@ -949,6 +992,7 @@ impl ConversationLink {
                     events: tracked.events[after.min(tracked.events.len())..].to_vec(),
                     next: tracked.events.len(),
                     terminal: tracked.terminal,
+                    decision_pending: tracked.decision_pending,
                 });
             }
         }
@@ -1407,8 +1451,10 @@ impl ConversationWire {
             },
             Some(ArrivalVerdict::Malformed) => Handled::refuse(FrameRefusal::Malformed),
             Some(ArrivalVerdict::Unavailable) => Handled::refuse(FrameRefusal::Unavailable),
+            // Parked on an open consent card: negative `unavailable`, typed `pending`.
             None => Handled {
-                reply: FrameReply::refused(FrameRefusal::Unavailable),
+                reply: FrameReply::refused(FrameRefusal::Unavailable)
+                    .with_answer(Answer::Pending { v: WIRE_VERSION }.encode()),
                 settle: Settle::Pending,
             },
         }

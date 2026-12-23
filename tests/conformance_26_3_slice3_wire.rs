@@ -796,6 +796,105 @@ async fn consent_settling_after_a_negative_frame_is_unknown_then_late_evidence_n
     .expect("bounded");
 }
 
+/// RR-263-21: where a feed waits on an open consent card the sender is told so with a
+/// typed `pending`, beside (never instead of) AC7's negative `unavailable`: the receipt
+/// stays `unknown(last_confirmed)`. Only a frame really parked on a card is pending;
+/// the late decision clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_parked_on_a_consent_card_is_typed_pending_and_the_late_decision_clears_it() {
+    use rustain::adapters::rap::decision_pending_from_verdict;
+    tokio::time::timeout(BOUND, async {
+        // The typed fact is only ever the negative `unavailable` carrying the marker.
+        let pending = Answer::Pending { v: WIRE_VERSION };
+        let text = serde_json::to_string(&pending).expect("encodes");
+        assert!(decision_pending_from_verdict(
+            FrameOutcome::Refused(FrameRefusal::Unavailable),
+            Some(&text)
+        ));
+        for outcome in [
+            FrameOutcome::Accepted,
+            FrameOutcome::Refused(FrameRefusal::Declined),
+            FrameOutcome::Refused(FrameRefusal::NotAdmitted),
+            FrameOutcome::Unanswered,
+        ] {
+            assert!(!decision_pending_from_verdict(outcome, Some(&text)), "{outcome:?}");
+        }
+        assert!(!decision_pending_from_verdict(
+            FrameOutcome::Refused(FrameRefusal::Unavailable),
+            None
+        ));
+        assert_eq!(
+            proof_from_verdict(
+                FrameOutcome::Refused(FrameRefusal::Unavailable),
+                Some(&text),
+                LastConfirmed::Nothing
+            ),
+            DeliveryReceipt::Unknown(LastConfirmed::Nothing),
+            "pending never changes the receipt (AC7)"
+        );
+
+        let mut slow = Spec::new(2, "hq", 1);
+        slow.consent = Consent::gated(VerifiedPeerConsent::Accept);
+        slow.deadline = Duration::from_millis(300);
+        let consent = slow.consent.clone();
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), slow).await;
+        let submitted = hq
+            .link
+            .submit_request(request(&srv, DeliveryIntent::Text, DeliveryMode::Steer, "parked"))
+            .await
+            .expect("submitted");
+        let first = hq
+            .link
+            .observe(&submitted.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            last(&first.events),
+            DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+        );
+        assert!(first.decision_pending, "the card is open: {first:?}");
+
+        // Past the per-peer bound the same negative verdict carries no pending marker:
+        // nothing is parked for that frame.
+        for n in 0..4 {
+            let _ = send_and_settle(
+                &hq,
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                &format!("fill {n}"),
+            )
+            .await;
+        }
+        let over = hq
+            .link
+            .submit_request(request(&srv, DeliveryIntent::Text, DeliveryMode::Steer, "over"))
+            .await
+            .expect("submitted");
+        let over = hq
+            .link
+            .observe(&over.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            last(&over.events),
+            DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+        );
+        assert!(!over.decision_pending, "refused before any card: {over:?}");
+
+        consent.answer_card();
+        let late = hq
+            .link
+            .observe(&submitted.attempt, first.next, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert!(late.events[0].late);
+        assert!(!late.decision_pending, "the decision arrived: {late:?}");
+    })
+    .await
+    .expect("bounded");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_decline_after_a_negative_frame_is_late_refusal_and_the_item_never_lands() {
     tokio::time::timeout(BOUND, async {
