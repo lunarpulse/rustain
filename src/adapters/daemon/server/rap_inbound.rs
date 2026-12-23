@@ -312,9 +312,22 @@ pub struct ConversationReceiver {
     /// Where a fresh decision about a peer's pairing comes from. Blocking; never
     /// called with `state` held.
     authority: std::sync::Arc<dyn GrantAuthority>,
+    /// Woken after every change to the mailbox's state, so the receipt publisher follows
+    /// the read stream without polling on a timer.
+    changed: std::sync::Arc<tokio::sync::Notify>,
     local: LocalPrincipal,
     incarnation: SessionIncarnation,
     now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// Wakes whoever follows the mailbox when the method that holds it returns, after every
+/// lock of that method has been released.
+struct Wake<'a>(&'a tokio::sync::Notify);
+
+impl Drop for Wake<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
 }
 
 /// A monotonic millisecond source for production use.
@@ -358,6 +371,7 @@ impl ConversationReceiver {
             }),
             policy,
             authority,
+            changed: std::sync::Arc::new(tokio::sync::Notify::new()),
             local,
             incarnation,
             now_ms,
@@ -393,12 +407,25 @@ impl ConversationReceiver {
         f(&mut self.state.lock().mailbox)
     }
 
+    /// Notified after every change to the mailbox's state.
+    #[must_use]
+    pub fn change_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.changed)
+    }
+
+    /// The grant `key`'s item was admitted under, while it is still held.
+    #[must_use]
+    pub fn grant_of(&self, key: &ItemKey) -> Option<GrantId> {
+        self.state.lock().grants.get(key).cloned()
+    }
+
     /// The only way verified content enters: policy, revocation, enforced sender
     /// consent, then the mailbox. A consent decline and an operator refusal win
     /// over everything, an expected reply included; consent allowing is not a
     /// release, so unsolicited content still holds unless the operator allows the
     /// peer. No prompt is ever answered from the text.
     pub async fn admit(&self, consent: &dyn SenderConsent, arrival: VerifiedArrival) -> Admission {
+        let _wake = Wake(&self.changed);
         let Some(mut verdict) = self.policy.ingest_policy(&arrival.peer) else {
             return Admission::NotAccepted;
         };
@@ -513,6 +540,7 @@ impl ConversationReceiver {
     /// grant's work is untouched. Retires only covered grants: the test is the
     /// exact grant each item was bound to, never "the highest generation seen".
     fn retire_stale(&self, peer: &PeerId, current: Option<&GrantId>) -> Vec<ItemKey> {
+        let _wake = Wake(&self.changed);
         let principal = PrincipalKey::Peer(peer.clone());
         let mut state = self.state.lock();
         if current.is_none() {
@@ -654,6 +682,7 @@ impl ConversationReceiver {
     /// never touches a successor; a quota that cannot be reserved holds the work
     /// before anything is cancelled or started. At most one wake is staged at a time.
     pub fn schedule(&self, boundary: Boundary, running: Option<&RunningTurn>) -> Scheduled {
+        let _wake = Wake(&self.changed);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
         if state.staged.is_some() {
@@ -811,6 +840,7 @@ impl ConversationReceiver {
     /// Turn generation `generation` ended. A steer staged for it that never rode a
     /// request starts a turn of its own; and no later sample of it can bind new work.
     pub fn turn_finished(&self, generation: u64) {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         state.finished_generation = state.finished_generation.max(generation);
         if let Some(staged) = state.staged.as_mut()
@@ -826,6 +856,7 @@ impl ConversationReceiver {
     /// the refusal change under one lock, so no nudge can start the replacement in
     /// between, and a different staged wake is never touched.
     pub fn cleanup_settled(&self, id: u64, proved: bool) {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         if state.cleanup_pending == Some(id) {
             state.cleanup_pending = None;
@@ -848,6 +879,7 @@ impl ConversationReceiver {
     /// The staged wake never rode a request (the turn could not start or never
     /// reached a request): refuse its items as never dispatched.
     pub fn unstage(&self) -> usize {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         Self::unstage_locked(&mut state)
     }
@@ -895,6 +927,7 @@ impl ConversationReceiver {
     /// The pairing with `peer` was revoked at `generation`: refuse its pending
     /// work now and everything of that generation or older later.
     pub fn revoke(&self, peer: &PeerId, generation: u64) -> Vec<ItemKey> {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         let entry = state.revoked.entry(peer.clone()).or_insert(generation);
         *entry = (*entry).max(generation);
@@ -936,6 +969,7 @@ impl ConversationReceiver {
         decision: HeldDecision,
         lease: &WriterLease,
     ) -> Result<DecisionOutcome, DecisionError> {
+        let _wake = Wake(&self.changed);
         if decision == HeldDecision::Release
             && let PrincipalKey::Peer(peer) = &key.principal
         {
@@ -975,6 +1009,7 @@ impl ConversationReceiver {
         can_prove_acceptance: bool,
         expects_wake: bool,
     ) -> Option<ConversationInjection> {
+        let _wake = Wake(&self.changed);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
         self.drop_stale_staged(&mut state);
@@ -1340,6 +1375,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn unsent(&self, id: u64) {
+        let _wake = Wake(&self.changed);
         let mut state = self.state.lock();
         for key in state.taken.remove(&id).unwrap_or_default() {
             let _ = state
@@ -1349,6 +1385,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn witness(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
+        let _wake = Wake(&self.changed);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,
@@ -1365,6 +1402,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn settled(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
+        let _wake = Wake(&self.changed);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,

@@ -1110,6 +1110,20 @@ impl TransportOwner {
             }),
         }
     }
+
+    /// Bind the paired-conversation sender (Story 26.3). Only the daemon's conversation
+    /// composition calls this, and only when the operator's policy enabled conversation;
+    /// without it the owner refuses every conversation request.
+    #[must_use]
+    pub fn with_conversation(
+        mut self,
+        link: std::sync::Arc<crate::adapters::rap::ConversationLink>,
+    ) -> Self {
+        std::sync::Arc::get_mut(&mut self.core)
+            .expect("an owner that is not yet shared")
+            .conversation = Some(link);
+        self
+    }
 }
 
 #[cfg(all(unix, feature = "p2p"))]
@@ -3299,23 +3313,6 @@ mod tests {
                 .expect("read")
                 .starts_with("tomb:")
         );
-    }
-
-    /// Bind a conversation sender. Test-only until the composition root of slice 6
-    /// exists: there is deliberately no way to turn this on in a running daemon.
-    /// (Declared here, not beside the owner, so the production text of the file stays
-    /// whole for the source ratchets that split at the first `#[cfg(test)]`.)
-    #[cfg(all(unix, feature = "p2p"))]
-    impl TransportOwner {
-        pub(crate) fn with_conversation(
-            mut self,
-            link: std::sync::Arc<crate::adapters::rap::ConversationLink>,
-        ) -> Self {
-            std::sync::Arc::get_mut(&mut self.core)
-                .expect("an owner that is not yet shared")
-                .conversation = Some(link);
-            self
-        }
     }
 
     fn test_key(seed: u8) -> PinnedKey {

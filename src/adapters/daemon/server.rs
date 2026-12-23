@@ -2206,6 +2206,22 @@ impl AttachServer {
             .map(|()| scheduler)
     }
 
+    /// The writer's consent route for conversation content: the same consent card every
+    /// RAP frame uses, enforced (a daemon with no consent manager refuses conversation).
+    #[must_use]
+    pub fn conversation_consent(self: &Arc<Self>) -> Arc<dyn SenderConsent> {
+        Arc::new(DaemonPeerConsumer::new(Arc::downgrade(self)))
+    }
+
+    /// Advertise the conversation tool to this daemon's agent (once; see
+    /// `DaemonCore::bind_conversation_tool`).
+    pub fn bind_conversation_tool(
+        &self,
+        tool: Arc<crate::adapters::rap::ConversationTool>,
+    ) -> bool {
+        self.core.bind_conversation_tool(tool)
+    }
+
     /// Clone the configured peer front door for sibling network listeners.
     pub async fn verified_peer_handler(
         &self,

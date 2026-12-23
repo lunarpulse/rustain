@@ -175,13 +175,39 @@ impl ConversationPolicy {
 
     /// The policy of the resolved user profile; never a workspace file.
     pub fn from_profile(profile: &ResolvedProfile) -> Result<Self, PolicyError> {
+        Self::from_selection(&profile.selection)
+    }
+
+    /// The policy of a profile selection (what a running daemon carries); never a
+    /// workspace file.
+    pub fn from_selection(
+        selection: &crate::domain::models::profile::ProfileSelection,
+    ) -> Result<Self, PolicyError> {
         Self::from_tools_config(
-            profile
-                .selection
+            selection
                 .dimensions
                 .get(&PortDimension::Tools)
                 .and_then(|reference| reference._config.as_ref()),
         )
+    }
+
+    /// [`Self::load`] for a daemon, which holds the profile's selection. A workspace
+    /// file that tries to set policy is reported by its fixed notice and never read for
+    /// a value; an invalid profile table disables conversation.
+    #[must_use]
+    pub fn load_selection(
+        selection: &crate::domain::models::profile::ProfileSelection,
+        workspace: &Path,
+    ) -> LoadedPolicy {
+        let mut notices = Vec::new();
+        let policy = Self::from_selection(selection).unwrap_or_else(|error| {
+            notices.push(error.to_string());
+            Self::disabled()
+        });
+        if workspace_attempts_policy(workspace) {
+            notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
+        }
+        LoadedPolicy { policy, notices }
     }
 
     /// Load for a session: the profile decides, an invalid profile table disables

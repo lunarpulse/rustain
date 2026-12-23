@@ -77,6 +77,10 @@ pub struct DaemonCore {
     /// different log than the one its transport writes.
     pub peer_topic_store: Arc<crate::adapters::rap::PeerTopicStore>,
     runtime: OnceCell<Arc<DaemonTurnRuntime>>,
+    /// Story 26.3: the conversation tool, once the daemon composed a conversation. The
+    /// runtime is built lazily at first activity and the conversation after the transport
+    /// binds, in either order; whichever comes second attaches it.
+    conversation_tool: std::sync::OnceLock<Arc<crate::adapters::rap::ConversationTool>>,
     /// Hook admission gate shared with every runtime the factory builds (2br).
     hook_gate: crate::infrastructure::hooks::HookGate,
     factory: TurnRuntimeFactory,
@@ -110,6 +114,7 @@ impl DaemonCore {
             persona,
             peer_topic_store,
             runtime: OnceCell::new(),
+            conversation_tool: std::sync::OnceLock::new(),
             hook_gate: Default::default(),
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
@@ -144,7 +149,35 @@ impl DaemonCore {
                 }
             })
             .await?;
+        // Idempotent: a conversation composed while the runtime was being built is
+        // attached here, before any turn can list tools.
+        self.attach_conversation_tool(rt);
         Ok(rt.clone())
+    }
+
+    /// Make the conversation tool visible to the model: it is advertised and executable
+    /// only once this has bound it. Once; whichever of the runtime build and this call
+    /// comes second attaches it.
+    pub fn bind_conversation_tool(
+        &self,
+        tool: Arc<crate::adapters::rap::ConversationTool>,
+    ) -> bool {
+        let first = self.conversation_tool.set(tool).is_ok();
+        if let Some(runtime) = self.runtime.get() {
+            self.attach_conversation_tool(runtime);
+        }
+        first
+    }
+
+    fn attach_conversation_tool(&self, runtime: &DaemonTurnRuntime) {
+        if let Some(tool) = self.conversation_tool.get()
+            && let Some(composite) = runtime
+                .tools
+                .as_any()
+                .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+        {
+            let _ = composite.set_conversation_tool(Arc::clone(tool));
+        }
     }
 
     /// AC1b fast gate: has the live runtime been built yet? `false` at idle.

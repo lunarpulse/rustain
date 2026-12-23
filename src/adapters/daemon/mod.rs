@@ -30,6 +30,8 @@ pub(crate) mod attach_effort;
 pub(crate) mod channel_approvals;
 #[cfg(unix)]
 pub(crate) mod consent;
+#[cfg(all(unix, feature = "p2p"))]
+mod conversation_compose;
 #[cfg(unix)]
 mod crash;
 #[cfg(all(unix, feature = "p2p"))]
@@ -898,7 +900,12 @@ async fn run_daemon_foreground(
     // answers nothing until a transport does; a confirmed pairing's route step is
     // what composes one in place (no restart, no roster edit first).
     #[cfg(all(unix, feature = "p2p"))]
-    let lazy_owner = lazy_owner::LazyPeerOwner::new(&server, &workspace, p2p_shutdown.clone());
+    let lazy_owner = lazy_owner::LazyPeerOwner::new(
+        &server,
+        &workspace,
+        p2p_shutdown.clone(),
+        selection.clone(),
+    );
     #[cfg(all(unix, feature = "p2p"))]
     if !server.set_peer_owner(lazy_owner.clone()) {
         tracing::warn!("a peer transport owner was already set; this one was not installed");
@@ -924,6 +931,8 @@ async fn run_daemon_foreground(
         p2p_shutdown.child_token(),
         #[cfg(feature = "p2p")]
         &lazy_owner,
+        #[cfg(feature = "p2p")]
+        &selection,
     )
     .await?;
 
@@ -1209,6 +1218,7 @@ async fn spawn_p2p_listener(
     server: std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
     shutdown: tokio_util::sync::CancellationToken,
     #[cfg(feature = "p2p")] lazy: &std::sync::Arc<lazy_owner::LazyPeerOwner>,
+    #[cfg(feature = "p2p")] selection: &crate::domain::models::profile::ProfileSelection,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if !enabled {
         let _ = (workspace, server, shutdown);
@@ -1231,11 +1241,17 @@ async fn spawn_p2p_listener(
             crate::adapters::rap::IdentityKeyStore::new(crate::infrastructure::paths::data_dir()?)
                 .load_or_generate()
                 .context("loading the local peer identity key")?;
+        let conversation = conversation_compose::ConversationDeps {
+            server: server.clone(),
+            selection: selection.clone(),
+            attempts_dir: None,
+        };
         let listener = compose_p2p_listener(
             workspace,
             handler,
             signer.transport_secret_key_bytes(),
             shutdown,
+            Some(&conversation),
         )
         .await?;
         // The transport's owner answers the local IPC (probe, ping, route steps)
@@ -1245,6 +1261,11 @@ async fn spawn_p2p_listener(
             workspace.to_path_buf(),
             signer.clone(),
         );
+        // The sender link exists only when the operator's policy composed a conversation.
+        let owner = match listener.conversation.clone() {
+            Some(link) => owner.with_conversation(link),
+            None => owner,
+        };
         lazy.install(owner);
         tracing::info!(
             address = listener.address,
@@ -1273,6 +1294,8 @@ struct P2pListener {
     relay: crate::domain::models::RelayConfigState,
     task: tokio::task::JoinHandle<()>,
     transport: std::sync::Arc<crate::adapters::iroh::IrohPeerTransport>,
+    /// The paired-conversation sender, when the operator's policy composed one.
+    conversation: Option<std::sync::Arc<crate::adapters::rap::ConversationLink>>,
 }
 
 /// Everything the listener is, minus the two lookups that reach outside this
@@ -1287,6 +1310,7 @@ async fn compose_p2p_listener(
     handler: std::sync::Arc<crate::adapters::rap::VerifiedPeerFrameHandler>,
     transport_secret_key: [u8; 32],
     shutdown: tokio_util::sync::CancellationToken,
+    conversation: Option<&conversation_compose::ConversationDeps>,
 ) -> Result<P2pListener> {
     use crate::domain::ports::PeerTransport;
 
@@ -1482,6 +1506,20 @@ async fn compose_p2p_listener(
         handler,
         workspace.to_path_buf(),
     )?);
+    // Default off: with no policy enabling it nothing is composed and the ingress binds no
+    // conversation front door, so every conversation frame is refused as before.
+    let conversation = conversation.and_then(|deps| {
+        conversation_compose::compose(
+            deps,
+            workspace,
+            transport.clone() as std::sync::Arc<dyn PeerTransport>,
+            transport_secret_key,
+        )
+    });
+    let conversation_link = conversation.as_ref().map(|composed| composed.link.clone());
+    if let Some(composed) = conversation {
+        ingress.bind_conversation(composed.wire);
+    }
     let owned = transport.clone();
     let task = tokio::spawn(async move {
         if let Err(error) = ingress.run(shutdown).await {
@@ -1496,6 +1534,7 @@ async fn compose_p2p_listener(
         relay,
         task,
         transport: owned,
+        conversation: conversation_link,
     })
 }
 
@@ -1603,6 +1642,7 @@ mod p2p_listener_composition_tests {
             handler,
             server_key.to_bytes(),
             shutdown.child_token(),
+            None,
         )
         .await
         .expect("compose the production listener");
@@ -1714,6 +1754,7 @@ mod p2p_listener_composition_tests {
             handler,
             server_key.to_bytes(),
             shutdown.child_token(),
+            None,
         )
         .await
         .expect("compose the production listener");
@@ -1799,6 +1840,7 @@ mod p2p_listener_composition_tests {
             receiver,
             server_key.to_bytes(),
             shutdown.child_token(),
+            None,
         )
         .await
         .expect("production composition");

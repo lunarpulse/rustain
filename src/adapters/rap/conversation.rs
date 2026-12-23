@@ -64,6 +64,9 @@ const MAX_TRACKED: usize = 256;
 /// Content frames of one peer being decided at once (an open consent card included).
 /// Past this the frame is refused as unavailable before any card or mailbox effect.
 const MAX_CONTENT_IN_FLIGHT_PER_PEER: usize = 4;
+/// Longest the receiver spends sending one late receipt about a decision that settled after
+/// its sender was told `unavailable`.
+const LATE_RECEIPT_BOUND: Duration = Duration::from_secs(10);
 /// Longest signed validity a receiver accepts: beyond it the frame is refused, never
 /// accepted with a shorter local horizon than the sender signed.
 const MAX_SIGNED_VALIDITY_MS: i64 = 2 * FRAME_TTL_MS;
@@ -1349,18 +1352,23 @@ impl ConversationWire {
                     ArrivalVerdict::Malformed | ArrivalVerdict::Unavailable => None,
                 };
                 if let Some(receipt) = receipt {
-                    link.send_receipt(
-                        &peer,
-                        ReceiptBody {
-                            v: WIRE_VERSION,
-                            to: peer.as_str().to_owned(),
-                            thread: content.thread,
-                            message: content.message,
-                            from_incarnation: issuer,
-                            to_incarnation: content.from_incarnation,
-                            grant,
-                            receipt,
-                        },
+                    // Best effort and bounded: a sender that cannot be reached stays at
+                    // what it last confirmed; the parked task never lingers on it.
+                    let _ = tokio::time::timeout(
+                        LATE_RECEIPT_BOUND,
+                        link.send_receipt(
+                            &peer,
+                            ReceiptBody {
+                                v: WIRE_VERSION,
+                                to: peer.as_str().to_owned(),
+                                thread: content.thread,
+                                message: content.message,
+                                from_incarnation: issuer,
+                                to_incarnation: content.from_incarnation,
+                                grant,
+                                receipt,
+                            },
+                        ),
                     )
                     .await;
                 }
