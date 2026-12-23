@@ -635,10 +635,16 @@ mod tests {
             public_key: hex::encode(own.public_key().to_bytes()),
             pid: 1,
         };
-        std::fs::write(own_dir.join(REGISTRATION_TMP), serde_json::to_vec(&record).unwrap())
-            .unwrap();
-        std::fs::set_permissions(own_dir.join(REGISTRATION_TMP), Permissions::from_mode(0o600))
-            .unwrap();
+        std::fs::write(
+            own_dir.join(REGISTRATION_TMP),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            own_dir.join(REGISTRATION_TMP),
+            Permissions::from_mode(0o600),
+        )
+        .unwrap();
 
         let fresh = Incarnation::new();
         let (_publication, _listener) = Publication::create(&base, &fresh).unwrap();
@@ -646,7 +652,10 @@ mod tests {
             std::fs::read(foreign_dir.join(REGISTRATION_TMP)).unwrap(),
             b"someone else's file"
         );
-        assert!(foreign_dir.join(TOKEN_FILE).exists(), "the entry is left whole");
+        assert!(
+            foreign_dir.join(TOKEN_FILE).exists(),
+            "the entry is left whole"
+        );
         assert!(!own_dir.exists(), "a proven half-published entry is reaped");
     }
 

@@ -990,7 +990,10 @@ async fn a_prefix_link_nobody_else_can_redirect_is_walked_but_a_redirectable_one
     symlink("real", tmp.path().join("link")).unwrap();
     let through_link = tmp.path().join("link").join("rustain").join("sessions");
     let a = Live::start(&through_link).await;
-    assert!(real.join("rustain").join("sessions").is_dir(), "created at the target");
+    assert!(
+        real.join("rustain").join("sessions").is_dir(),
+        "created at the target"
+    );
     assert_eq!(selectors(&list(&through_link).await), vec![a.selector()]);
     a.exit().await;
 
@@ -1048,10 +1051,14 @@ async fn a_full_backlog_is_an_incomplete_listing_not_a_complete_empty_one() {
     let (_tmp, base) = base();
     let incarnation = Arc::new(Incarnation::new());
     let (publication, listener) = Publication::create(&base, &incarnation).unwrap();
-    publication.publish(&incarnation, std::process::id()).unwrap();
+    publication
+        .publish(&incarnation, std::process::id())
+        .unwrap();
     // Never accepted: fill the listen backlog until connect reports it is full.
     let mut filler = Vec::new();
-    let socket = base.join(format!("s-{}", incarnation.selector())).join("mesh.sock");
+    let socket = base
+        .join(format!("s-{}", incarnation.selector()))
+        .join("mesh.sock");
     loop {
         match UnixStream::connect(&socket).await {
             Ok(stream) => filler.push(stream),
