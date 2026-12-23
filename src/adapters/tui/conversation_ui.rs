@@ -26,8 +26,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem, HeldPeerOutcome,
-    PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
+    AgentSendNotice, ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem,
+    HeldPeerOutcome, PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
 };
 use crate::adapters::tui::conversation_thread::{
     Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, ThreadModel, receipt_words,
@@ -53,9 +53,11 @@ const REQUEST_LIFETIME: Duration = Duration::from_secs(20);
 const MAX_TRACKED: usize = 8;
 /// What the daemon answers when it composed no conversation.
 const NO_CONVERSATION: &str = "This daemon holds no peer conversation.";
+/// What a peer message is, in the story's own words. It sits above the body: a narrow card
+/// clips from the bottom, and this is what the writer must not lose to a long body.
+const LABELLED: &str = "Peer messages are labelled and approve nothing.";
 /// The sentence for a held card's consequence.
-const CONSEQUENCE: &str = "If you let the agent see it, it reads this as a peer message. \
-It is labelled and approves nothing.";
+const CONSEQUENCE: &str = "If you let the agent see it, it reads this as a peer message.";
 /// The Stage line stays this long after its message reached a final state.
 const STAGE_LINE_LINGER: Duration = Duration::from_secs(30);
 
@@ -70,6 +72,8 @@ enum Request {
     },
     Converse(SendPlan),
     Observe(usize),
+    /// What this host's own agent has sent since the last read.
+    AgentSends,
 }
 
 /// What a request in flight will be answered as.
@@ -115,6 +119,8 @@ pub struct ConversationUi {
     chord: bool,
     /// The newest send's Stage receipt: `(alias, message, when it last changed)`.
     stage: Option<(String, MessageId, Instant)>,
+    /// Where the daemon's list of this host's agent sends was last read to.
+    agent_cursor: u64,
     /// A held-list read is wanted even if the poll is not due (a decision just landed).
     held_wanted: bool,
     /// The standalone TUI: it holds no daemon connection (and so no writer lease) until the
@@ -143,6 +149,7 @@ impl Default for ConversationUi {
             last_held_poll: None,
             chord: false,
             stage: None,
+            agent_cursor: 0,
             held_wanted: false,
             local_front: false,
         }
@@ -400,6 +407,7 @@ fn frame_for(
     request: &Request,
     tracked: &[Tracked],
     models: &BTreeMap<String, ThreadModel>,
+    agent_cursor: u64,
 ) -> Option<ClientFrame> {
     Some(match request {
         Request::Thread(alias) => ClientFrame::HeldPeerMessages {
@@ -432,6 +440,11 @@ fn frame_for(
                 }),
                 thread: None,
                 body: RedactedText::new(plan.body.clone()),
+            },
+        },
+        Request::AgentSends => ClientFrame::PeerOwner {
+            request: PeerOwnerRequest::AgentSends {
+                after: agent_cursor,
             },
         },
         Request::Observe(index) => {
@@ -537,7 +550,7 @@ fn tick_pump(state: &mut TuiState, now: Instant) {
     } else {
         return;
     };
-    let Some(frame) = frame_for(&request, &ui.tracked, &ui.models) else {
+    let Some(frame) = frame_for(&request, &ui.tracked, &ui.models, ui.agent_cursor) else {
         return;
     };
     ui.in_flight = Some(InFlight {
@@ -578,7 +591,18 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
     let flight = state.conversation.in_flight.take();
     let now_ms = state.conversation.now_ms();
     match outcome {
-        HeldPeerOutcome::Items { items } => on_items(state, items),
+        HeldPeerOutcome::Items { items } => {
+            on_items(state, items);
+            // A daemon that listed held messages holds a conversation: what its agent sent
+            // is read next, never before it is known there is one.
+            let pending = &mut state.conversation.pending;
+            if !pending
+                .iter()
+                .any(|request| matches!(request, Request::AgentSends))
+            {
+                pending.push_back(Request::AgentSends);
+            }
+        }
         HeldPeerOutcome::Thread {
             alias,
             host,
@@ -699,6 +723,8 @@ fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
             "{} sent a message and it waits for you.\n{}.\n",
             item.label, item.reason
         );
+        detail.push_str(LABELLED);
+        detail.push('\n');
         for row in body.lines().take(40) {
             detail.push_str("│ ");
             detail.push_str(row);
@@ -783,6 +809,17 @@ pub fn on_owner(state: &mut TuiState, outcome: PeerOwnerOutcome) {
                 "The daemon answered unexpectedly. Nothing is claimed about the peer.",
             );
         }
+        (Some(Request::AgentSends), PeerOwnerOutcome::AgentSends { sends, next }) => {
+            let ui = &mut state.conversation;
+            ui.agent_cursor = next;
+            for notice in sends {
+                note_agent_send(ui, notice, now_ms, now);
+            }
+            state.needs_redraw = true;
+        }
+        // A daemon that holds no conversation, or a busy owner: the next poll asks again,
+        // and the operator asked nothing.
+        (Some(Request::AgentSends), _) => {}
         (Some(Request::Observe(index)), PeerOwnerOutcome::Events { observation }) => {
             let ui = &mut state.conversation;
             let Some(tracked) = ui.tracked.get_mut(index) else {
@@ -797,17 +834,34 @@ pub fn on_owner(state: &mut TuiState, outcome: PeerOwnerOutcome) {
                 .rev()
                 .find(|event| !event.late)
                 .map(|event| event.receipt.clone());
+            let mut answered_after = None;
             if let Some(receipt) = last
                 && let Some(model) = ui.models.get_mut(&alias)
             {
+                if matches!(receipt, DeliveryReceipt::Answered(_))
+                    && let Some(turn) = model.turns().iter().find(|turn| turn.message == message)
+                    && !matches!(turn.receipt, Some(DeliveryReceipt::Answered(_)))
+                {
+                    answered_after = Some(now_ms.saturating_sub(turn.seen_ms));
+                }
                 model.note_receipt(&message, receipt);
                 if ui
                     .stage
                     .as_ref()
                     .is_some_and(|(a, m, _)| *a == alias && *m == message)
                 {
-                    ui.stage = Some((alias, message, now));
+                    ui.stage = Some((alias.clone(), message, now));
                 }
+            }
+            if let Some(age) = answered_after {
+                notifications::info(
+                    state,
+                    NoticeSource::Peer,
+                    format!(
+                        "{alias} answered your request ({})",
+                        crate::adapters::tui::conversation_thread::age_words(age)
+                    ),
+                );
             }
             state.needs_redraw = true;
         }
@@ -819,6 +873,50 @@ pub fn on_owner(state: &mut TuiState, outcome: PeerOwnerOutcome) {
             }
         }
         _ => {}
+    }
+}
+
+/// One message this host's agent sent: a turn in the thread, its receipts followed, and the
+/// Stage line, exactly as for the writer's own send. One that was handed over longer ago
+/// than the line lingers is history, not news.
+fn note_agent_send(ui: &mut ConversationUi, notice: AgentSendNotice, now_ms: u64, now: Instant) {
+    let (Ok(thread), Ok(message)) = (
+        ThreadId::parse(&notice.thread),
+        MessageId::parse(&notice.message),
+    ) else {
+        return;
+    };
+    let in_reply_to = notice
+        .in_reply_to
+        .as_deref()
+        .and_then(|message| MessageId::parse(message).ok());
+    let host = ui.host.clone();
+    let model = ui
+        .models
+        .entry(notice.alias.clone())
+        .or_insert_with(|| ThreadModel::new(&host, &notice.alias));
+    model.note_sent(
+        &thread,
+        &message,
+        LocalAuthor::Agent,
+        notice.mode,
+        &notice.body.into_inner(),
+        in_reply_to,
+        now_ms.saturating_sub(notice.age_ms),
+    );
+    ui.tracked.retain(|tracked| !tracked.terminal);
+    if ui.tracked.len() < MAX_TRACKED {
+        ui.tracked.push(Tracked {
+            alias: notice.alias.clone(),
+            attempt: notice.attempt,
+            message: message.clone(),
+            after: 0,
+            terminal: false,
+            last_poll: None,
+        });
+    }
+    if Duration::from_millis(notice.age_ms) <= STAGE_LINE_LINGER {
+        ui.stage = Some((notice.alias, message, now));
     }
 }
 

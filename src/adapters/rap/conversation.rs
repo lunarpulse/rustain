@@ -381,6 +381,33 @@ pub struct Submitted {
     pub message: MessageId,
 }
 
+/// A message this host's own agent handed over (the `converse_with_peer` tool), kept briefly
+/// so the writer's front can show it on the Stage as it shows the writer's own sends. The
+/// text is this host's own agent's, read back only by the trusted-local writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSend {
+    /// Position in this process's order of agent sends (starts at 1).
+    pub seq: u64,
+    pub alias: String,
+    pub attempt: AttemptId,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub mode: DeliveryMode,
+    /// The ask a reply answers.
+    pub in_reply_to: Option<MessageId>,
+    pub body: String,
+    pub at: std::time::Instant,
+}
+
+/// Agent sends one process keeps for its writer's front to read.
+const MAX_AGENT_SENDS: usize = 8;
+
+#[derive(Default)]
+struct AgentSends {
+    next: u64,
+    kept: VecDeque<AgentSend>,
+}
+
 struct Lane {
     position: FeedPosition,
 }
@@ -421,6 +448,7 @@ pub struct ConversationLink {
     wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     lanes: parking_lot::Mutex<HashMap<PeerId, Arc<Mutex<Lane>>>>,
     attempts: parking_lot::Mutex<Attempts>,
+    agent_sends: parking_lot::Mutex<AgentSends>,
     changed: Notify,
     counter: AtomicU64,
     max_tracked: usize,
@@ -463,6 +491,7 @@ impl ConversationLink {
             wall_ms: Arc::new(wall_ms),
             lanes: parking_lot::Mutex::new(HashMap::new()),
             attempts: parking_lot::Mutex::new(Attempts::default()),
+            agent_sends: parking_lot::Mutex::new(AgentSends::default()),
             changed: Notify::new(),
             counter: AtomicU64::new(0),
             max_tracked: max_tracked.max(1),
@@ -652,6 +681,17 @@ impl ConversationLink {
         {
             return Err(SubmitError::NotSent(NotSentReason::NotAuthorized));
         }
+        let peer = request.peer.clone();
+        let agent_note = (!matches!(request.author, LocalAuthor::Writer)).then(|| {
+            (
+                request.mode,
+                match &request.intent {
+                    DeliveryIntent::Reply(parent) => Some(parent.message.clone()),
+                    _ => None,
+                },
+                request.body.clone(),
+            )
+        });
         let destination = self
             .negotiate(&request.peer)
             .await
@@ -676,11 +716,61 @@ impl ConversationLink {
         .map_err(|_| preflight)?;
         let handle = SendHandle::authorize(destination);
         let attempt = self.submit_item(&handle, item).await?;
+        if let Some(note) = agent_note {
+            self.note_agent_send(&peer, attempt.clone(), &thread, &message, note)
+                .await;
+        }
         Ok(Submitted {
             attempt,
             thread,
             message,
         })
+    }
+
+    /// Keep one agent send for the writer's front. A peer that is no longer a confirmed
+    /// pairing has no alias to show it under, and nothing is kept.
+    async fn note_agent_send(
+        &self,
+        peer: &PeerId,
+        attempt: AttemptId,
+        thread: &ThreadId,
+        message: &MessageId,
+        (mode, in_reply_to, body): (DeliveryMode, Option<MessageId>, String),
+    ) {
+        let Some(paired) = self.host.paired(peer).await else {
+            return;
+        };
+        let mut sends = self.agent_sends.lock();
+        sends.next += 1;
+        let seq = sends.next;
+        if sends.kept.len() == MAX_AGENT_SENDS {
+            sends.kept.pop_front();
+        }
+        sends.kept.push_back(AgentSend {
+            seq,
+            alias: paired.alias,
+            attempt,
+            thread: thread.clone(),
+            message: message.clone(),
+            mode,
+            in_reply_to,
+            body,
+            at: std::time::Instant::now(),
+        });
+    }
+
+    /// The agent sends after `after` (0 reads all that are kept), oldest first, and the
+    /// position to ask from next time.
+    #[must_use]
+    pub fn agent_sends_after(&self, after: u64) -> (Vec<AgentSend>, u64) {
+        let sends = self.agent_sends.lock();
+        let items = sends
+            .kept
+            .iter()
+            .filter(|send| send.seq > after)
+            .cloned()
+            .collect();
+        (items, sends.next.max(after))
     }
 
     async fn submit_item(

@@ -342,6 +342,7 @@ def test_an_ask_is_answered_by_the_operator_in_the_same_thread_and_peer_text_sta
         _press_until(srv_tui, "y", lambda screen: "Peer consent" not in screen, "allow once")
         held = _open_held_card(srv_tui, "the ask")
         (evidence / "srv.ask-card.screen.txt").write_text(held)
+        assert "Peer messages are labelled and approve nothing." in " ".join(held.split()), held
         flat = [row for row in held.splitlines()]
         # The peer's words are only ever painted after `│ `, never as a heading or a command.
         for row in flat:
@@ -1433,8 +1434,8 @@ def test_the_stage_shows_one_updating_delivery_line_and_the_thread_reopens_from_
     line whose state follows the receipts the receiver's decisions cause (held at srv, then
     admitted once srv's writer releases it, then answered once srv's writer answers), it goes
     quiet shortly after the final state, and `/talk` with no alias reopens the same thread with
-    the turn in it. (The line follows the writer's own sends; a model's send is not shown on
-    the Stage, see RR-263-28.)"""
+    the turn in it. (A model's send takes the same line: see
+    `test_a_model_send_is_on_the_stage_and_its_typed_answer_raises_the_age_toast`.)"""
     binary = _binary()
     evidence = _evidence(f"26-3-stage-{width}x{height}-")
     ConversationScenario.turns = {"srv": [_agent_turn("Noted.")]}
@@ -1549,3 +1550,75 @@ def test_revoking_the_pairing_while_a_message_is_held_refuses_it_and_nothing_rea
         (evidence / "hq.send-after-revoke.txt").write_text(after.stdout + after.stderr)
         assert "delivered" not in after.stdout and "admitted" not in after.stdout, after.stdout
         assert not _model_calls(evidence, "srv")
+
+
+@MARK
+@pytest.mark.timeout(420)
+@pytest.mark.parametrize("width,height", [(80, 24), (60, 16)], ids=["80x24", "60x16"])
+def test_a_model_send_is_on_the_stage_and_its_typed_answer_raises_the_age_toast(
+        monkeypatch, short_root, width, height):
+    """AC3 (RR-263-28, and the age Info toast) through the real front doors: hq's operator only
+    gives its writer a task (`/talk` is never opened); hq's model asks srv's agent with the
+    registered `converse_with_peer` tool; srv's model answers with a typed `reply`. hq's attached
+    front shows the model's send as the one `-> <srv> [steer] <state> <age>` Stage line, follows
+    it as the receipts arrive up to `answered`, and raises the Info toast
+    `<srv> answered your request (<age>)` once."""
+    binary = _binary()
+    evidence = _evidence(f"26-3-model-stage-{width}x{height}-")
+    ConversationScenario.turns = {}
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        run.pair()
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        _reseat_scene(run, {
+            "hq": {"turns": [
+                _tool_turn("Check build-3", "converse_with_peer",
+                           {"peer": srv_alias, "intent": "ask_agent", "mode": "steer",
+                            "text": "which disk is full?"}),
+                _text_turn("Handed over", "Asked the server agent."),
+                _agent_turn("Read the answer."),
+            ]},
+            "srv": {"turns": [
+                _tool_turn("A message from a paired peer", "converse_with_peer",
+                           {"peer": hq_alias, "intent": "reply", "reply_to": "{{peer_ref}}",
+                            "mode": "steer", "text": "build-3 /var is 91% full"}),
+                _text_turn("Handed over", "Answered the ask."),
+            ]},
+        })
+        hq_tui = run.front(run.hq, True, "hq-writer")
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        _typed(hq_tui, "Check build-3 for me: ask the server agent which disk is full.")
+        hq_tui.send("\r")
+        _says(hq_tui, "Permission converse_with_peer", "hq's permission card for the tool", 60)
+        _press_until(hq_tui, "y", lambda screen: "Permission converse_with_peer" not in screen,
+                     "allow the send once")
+        line = re.compile(r"-> " + re.escape(srv_alias[:8]) + r"\S* \[steer\] (\w+)")
+        states, toasts, asked, last = [], [], [], {}
+
+        def settled():
+            _answer_cards(evidence, asked, last, "srv", srv_tui)
+            _answer_cards(evidence, asked, last, "hq", hq_tui)
+            screen = _screen_of(hq_tui)
+            found = line.findall(screen)
+            assert len(found) <= 1, f"more than one Stage line: {screen}"
+            if found and (not states or states[-1] != found[0]):
+                states.append(found[0])
+                (evidence / f"hq.stage-{len(states)}-{found[0]}.screen.txt").write_text(screen)
+            if "answered your request (" in " ".join(screen.split()):
+                toasts.append(screen)
+            return "answered" in states and toasts
+
+        try:
+            _wait(settled, "the model's send on hq's Stage, answered, with its toast", 150)
+        except AssertionError:
+            (evidence / "hq.at-timeout.screen.txt").write_text(_screen_of(hq_tui))
+            (evidence / "states.txt").write_text(" ".join(states) + "\n")
+            raise
+        (evidence / "states.txt").write_text(" ".join(states) + "\n")
+        (evidence / "hq.toast.screen.txt").write_text(toasts[0])
+        (evidence / "writer-actions.txt").write_text("\n".join(asked) + "\n")
+        flat = " ".join(toasts[0].split())
+        assert re.search(re.escape(srv_alias[:8]) + r"\S* answered your request \(\d+[smh]\)", flat), flat
+        assert "Conversation \u00b7" not in toasts[0], "the thread was never opened by hand"
+        assert states[0] in ("sending", "queued", "held", "admitted"), states

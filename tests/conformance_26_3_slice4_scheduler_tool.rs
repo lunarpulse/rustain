@@ -725,6 +725,7 @@ struct Rig {
     receiver: Arc<ConversationReceiver>,
     host: Arc<DaemonConversationHost>,
     tool: Arc<ConversationTool>,
+    link: Arc<ConversationLink>,
 }
 
 fn rig(agent_sends: bool) -> Rig {
@@ -770,10 +771,11 @@ fn rig(agent_sends: bool) -> Rig {
         },
     );
     let tool = Arc::new(ConversationTool::new(
-        link,
+        link.clone(),
         Arc::new(WorkspacePeerDirectory::new(dir.path())),
     ));
     Rig {
+        link,
         _dir: dir,
         _store: store,
         transport,
@@ -883,6 +885,10 @@ async fn the_agent_sends_only_where_the_operator_allowed_it_and_the_answer_is_id
         denied.transport.ops.lock().is_empty(),
         "not even a hello was written"
     );
+    assert!(
+        denied.link.agent_sends_after(0).0.is_empty(),
+        "a refused send is not shown to the writer as sent"
+    );
 
     let rig = rig(true);
     let registry = registry();
@@ -912,6 +918,15 @@ async fn the_agent_sends_only_where_the_operator_allowed_it_and_the_answer_is_id
     .await
     .expect("the content frame was written");
     assert_eq!(rig.transport.ops.lock().clone(), ["hello", "content"]);
+    // The writer's front is told, under the pairing's alias, what its agent sent.
+    let (sends, next) = rig.link.agent_sends_after(0);
+    assert_eq!((sends.len(), next), (1, 1));
+    assert_eq!(sends[0].alias, "srv");
+    assert_eq!(sends[0].body, "the secret plan");
+    assert!(
+        rig.link.agent_sends_after(next).0.is_empty(),
+        "read from where it got to, nothing is repeated"
+    );
     let content = rig.transport.contents.lock()[0].clone();
     assert_eq!(content["intent"]["kind"], "ask");
     assert_eq!(content["body"], "the secret plan");
