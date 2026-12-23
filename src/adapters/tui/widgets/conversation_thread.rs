@@ -14,6 +14,9 @@ use crate::adapters::tui::conversation_thread::{
     Compose, Field, Lease, READ_ONLY_SENTENCE, Speaker, ThreadModel, Turn, UNKNOWN_SENTENCE,
     age_words, delivery_caveat, mode_word, receipt_words,
 };
+use crate::adapters::tui::keymap::Context;
+use crate::adapters::tui::keymap::render::{rail, rail_compact, rail_pair};
+use crate::adapters::tui::keymap::table_conversation::ConversationCmd;
 use crate::adapters::tui::widgets::delimited_body::wrap_text;
 use crate::domain::models::conversation_delivery::{DeliveryMode, DeliveryReceipt};
 
@@ -189,10 +192,20 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
         };
         let rail = if compose.lease() == Lease::Observer {
             READ_ONLY_SENTENCE.to_owned()
-        } else if compose.field() == Field::Delivery && active {
-            "[Left/Right] Choose  [Tab] Reply  [^X Enter] Send  [Esc] Park".to_owned()
         } else {
-            "[^X Enter] Send  [Tab] Delivery  [Esc] Park".to_owned()
+            let ctx = Context::PeerThread;
+            let send = rail_compact(ctx, ConversationCmd::Send);
+            let field = rail(ctx, ConversationCmd::Field);
+            let park = rail(ctx, ConversationCmd::Park);
+            if compose.field() == Field::Delivery && active {
+                let choose = format!(
+                    "[{}]",
+                    rail_pair(ctx, ConversationCmd::Previous, ConversationCmd::Next)
+                );
+                format!("{choose} Choose  {field} Reply  {send} Send  {park} Park")
+            } else {
+                format!("{send} Send  {field} Delivery  {park} Park")
+            }
         };
         bottom.push(Row {
             text: clip(&rail, width),

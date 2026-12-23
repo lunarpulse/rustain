@@ -560,7 +560,7 @@ mod tests {
         );
 
         reg.populate_from_command_registry(&cr);
-        assert_eq!(reg.all_entries().len(), 55); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2)
+        assert_eq!(reg.all_entries().len(), 56); // 48 + the agents, adapters and tasks surface entries (21-7) + /tour (21-14) + /steer (23-14) + /effort (22-2) + /pair (26-2) + /talk (26-3)
     }
 
     #[test]
