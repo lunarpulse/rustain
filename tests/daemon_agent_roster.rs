@@ -39,6 +39,7 @@ const DEADLINE: Duration = Duration::from_secs(20);
 const WITNESS: &str = "S265-ROSTER-WITNESS";
 
 struct Daemon {
+    server: Arc<AttachServer>,
     tree: NodeTree,
     domain_tx: mpsc::UnboundedSender<AppEvent>,
     path: PathBuf,
@@ -76,7 +77,10 @@ impl Daemon {
             .with_journal(journal);
         let server = AttachServer::new_with_node_tree(
             core,
-            Arc::new(tokio::sync::Mutex::new(Conversation::default())),
+            Arc::new(tokio::sync::Mutex::new(Conversation {
+                id: "s265-conv".into(),
+                ..Default::default()
+            })),
             domain_tx.clone(),
             tree.clone(),
         );
@@ -91,6 +95,7 @@ impl Daemon {
             shutdown.child_token(),
         ));
         Self {
+            server,
             tree,
             domain_tx,
             path,
@@ -321,6 +326,26 @@ async fn an_unchanged_roster_is_not_sent_again() {
     daemon.stop().await;
 }
 
+/// Every byte (as the frames' own JSON) of the `Event` frames received before the witness.
+/// Other frame kinds (peer row operations) have their own audience rules and are not read here.
+async fn event_bytes_until_witness(stream: &mut UnixStream) -> String {
+    let mut bytes = String::new();
+    loop {
+        let frame = next_frame(stream).await;
+        if let DaemonFrame::Event(RawEvent {
+            kind: RawEventKind::SystemNotice { message, .. },
+            ..
+        }) = &frame
+            && message == WITNESS
+        {
+            return bytes;
+        }
+        if matches!(frame, DaemonFrame::Event(_)) {
+            bytes.push_str(&serde_json::to_string(&frame).expect("encode frame"));
+        }
+    }
+}
+
 /// Every byte (as the frames' own JSON) received before the witness.
 async fn bytes_until_witness(stream: &mut UnixStream) -> String {
     let mut bytes = String::new();
@@ -369,6 +394,98 @@ async fn live_changes_never_carry_a_label_or_id_to_a_mirror_or_a_peer() {
                 !bytes.contains(secret_text),
                 "{who} was sent {secret_text}: {bytes}"
             );
+        }
+    }
+    daemon.stop().await;
+}
+
+struct AcceptingRecorder;
+
+#[async_trait::async_trait]
+impl rustain::domain::ports::PeerInteractionRecorder for AcceptingRecorder {
+    async fn record_peer_delivery(
+        &self,
+        _record: rustain::domain::ports::PeerDeliveryRecord,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn record_transport_refusal(
+        &self,
+        _record: rustain::domain::ports::TransportRefusalRecord,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The production peer front door (`configure_peer_recorder` / `verified_peer_handler`) takes
+/// one verified frame; the delivery receipt it emits names the sender and recipient agent ids.
+/// The writer is told (positive control); a read-only mirror and a Peer are not, over the
+/// whole stream.
+#[tokio::test]
+async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_only() {
+    use rustain::domain::models::{CorrelationId, MessageKind};
+    let daemon = Daemon::start().await;
+    daemon
+        .server
+        .configure_peer_recorder(
+            Arc::new(AcceptingRecorder),
+            Arc::new(rustain::adapters::rap::PeerTopicStore::new()),
+        )
+        .await;
+    let handler = daemon
+        .server
+        .verified_peer_handler()
+        .await
+        .expect("the peer front door is configured");
+    let mut writer = attach(&daemon.path, ConnectionTier::TrustedLocal, false, 101).await;
+    let mut mirror = attach(&daemon.path, ConnectionTier::TrustedLocal, true, 102).await;
+    let mut peer = attach(&daemon.path, ConnectionTier::Peer, true, 103).await;
+
+    let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[104; 32]));
+    let peer_id = signer.identity().peer_id.clone();
+    let sender = AgentId::from_peer_path(&format!("{}/peer-transport", peer_id.as_str()))
+        .expect("peer-rooted sender");
+    let recipient_label = "receipt-recipient-s265";
+    let recipient =
+        AgentId::parse(&format!("{}/{recipient_label}", peer_id.as_str())).expect("recipient");
+    let frame = signer
+        .sign(
+            sender,
+            recipient,
+            CorrelationId::new("s265-corr"),
+            MessageKind::PeerMessage,
+            String::new(),
+            1,
+            i64::MAX,
+            "s265-nonce".to_owned(),
+            Vec::new(),
+            serde_json::json!("hello"),
+        )
+        .expect("sign frame");
+    let outcome = handler
+        .handle_verified_peer_frame(frame, peer_id.clone())
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "the production handler accepts the frame: {outcome:?}"
+    );
+    daemon.witness();
+
+    let writer_bytes = event_bytes_until_witness(&mut writer).await;
+    assert!(
+        writer_bytes.contains("MessageDelivered") && writer_bytes.contains(recipient_label),
+        "control: the production handler's receipt reached the writer: {writer_bytes}"
+    );
+    for (who, stream) in [("mirror", &mut mirror), ("peer", &mut peer)] {
+        let bytes = event_bytes_until_witness(stream).await;
+        for secret in [
+            recipient_label,
+            "s265-corr",
+            "peer-transport",
+            "MessageDelivered",
+        ] {
+            assert!(!bytes.contains(secret), "{who} was sent {secret}: {bytes}");
         }
     }
     daemon.stop().await;
