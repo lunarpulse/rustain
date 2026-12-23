@@ -318,7 +318,8 @@ async fn the_operators_policy_binds_the_wire_scheduler_link_and_tool_and_fails_c
 /// restores the one qualified pairing. (The content path asks the same decision; its refusal of
 /// every unqualified state is `conformance_26_3_slice3_wire`'s matrix.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pairing_whose_durability_barrier_cannot_be_confirmed_opens_no_conversation_until_it_can() {
+async fn a_pairing_whose_durability_barrier_cannot_be_confirmed_opens_no_conversation_until_it_can()
+{
     use crate::adapters::peer_authority::raw::p2p_config::dir_sync_fault;
     tokio::time::timeout(BOUND, async {
         let hq = host(1, 2, "srv", selection(Some(&peer(2)))).await;

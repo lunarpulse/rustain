@@ -170,14 +170,33 @@ async fn ask(server: &AttachServer, who: &Attached, action: HeldPeerAction) {
 }
 
 #[tokio::test]
-async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_or_a_stale_writer() {
+async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_or_a_stale_writer()
+{
     let dir = tempfile::tempdir().unwrap();
     let (server, _receiver, peer) = server_with_a_held_message(dir.path()).await;
-    let mut writer = attach(&server, 1, AttachMode::ReadWrite, ConnectionTier::TrustedLocal).await;
-    let mut mirror = attach(&server, 2, AttachMode::ReadOnly, ConnectionTier::TrustedLocal).await;
+    let mut writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    let mut mirror = attach(
+        &server,
+        2,
+        AttachMode::ReadOnly,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
     let mut peer_ro = attach(&server, 3, AttachMode::ReadOnly, ConnectionTier::Peer).await;
     let mut peer_rw = attach(&server, 4, AttachMode::ReadWrite, ConnectionTier::Peer).await;
-    let mut stale = attach(&server, 5, AttachMode::ReadWrite, ConnectionTier::TrustedLocal).await;
+    let mut stale = attach(
+        &server,
+        5,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
     server.last_writer_conn_id.store(1, Ordering::SeqCst);
 
     // Everyone who is not the current trusted-local writer asks: each is refused to itself,
@@ -200,7 +219,10 @@ async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_
             assert!(who.rx.try_recv().is_err(), "exactly one answer");
         }
     }
-    assert!(writer.rx.try_recv().is_err(), "the writer heard nothing of them");
+    assert!(
+        writer.rx.try_recv().is_err(),
+        "the writer heard nothing of them"
+    );
 
     // The writer is answered with the text, to its own connection alone.
     ask(&server, &writer, HeldPeerAction::List).await;
@@ -214,7 +236,10 @@ async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_
         ),
         "{frame:?}"
     );
-    assert!(text_of(&frame).contains(SECRET), "control: the writer reads it");
+    assert!(
+        text_of(&frame).contains(SECRET),
+        "control: the writer reads it"
+    );
     ask(
         &server,
         &writer,
@@ -225,7 +250,10 @@ async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_
     )
     .await;
     let frame = writer.rx.try_recv().expect("the writer's thread");
-    assert!(text_of(&frame).contains(SECRET), "control: the thread carries it");
+    assert!(
+        text_of(&frame).contains(SECRET),
+        "control: the thread carries it"
+    );
     for other in [&mut mirror, &mut peer_ro, &mut peer_rw, &mut stale] {
         assert!(
             other.rx.try_recv().is_err(),
@@ -258,4 +286,3 @@ async fn a_peer_tier_connection_is_refused_even_if_it_were_the_last_writer() {
         assert!(!text_of(&frame).contains(SECRET));
     }
 }
-

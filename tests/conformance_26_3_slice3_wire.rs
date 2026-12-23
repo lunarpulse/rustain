@@ -817,7 +817,10 @@ async fn a_frame_parked_on_a_consent_card_is_typed_pending_and_the_late_decision
             FrameOutcome::Refused(FrameRefusal::NotAdmitted),
             FrameOutcome::Unanswered,
         ] {
-            assert!(!decision_pending_from_verdict(outcome, Some(&text)), "{outcome:?}");
+            assert!(
+                !decision_pending_from_verdict(outcome, Some(&text)),
+                "{outcome:?}"
+            );
         }
         assert!(!decision_pending_from_verdict(
             FrameOutcome::Refused(FrameRefusal::Unavailable),
@@ -840,7 +843,12 @@ async fn a_frame_parked_on_a_consent_card_is_typed_pending_and_the_late_decision
         let (hq, srv) = rig(Spec::new(1, "srv", 2), slow).await;
         let submitted = hq
             .link
-            .submit_request(request(&srv, DeliveryIntent::Text, DeliveryMode::Steer, "parked"))
+            .submit_request(request(
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                "parked",
+            ))
             .await
             .expect("submitted");
         let first = hq
@@ -868,7 +876,12 @@ async fn a_frame_parked_on_a_consent_card_is_typed_pending_and_the_late_decision
         }
         let over = hq
             .link
-            .submit_request(request(&srv, DeliveryIntent::Text, DeliveryMode::Steer, "over"))
+            .submit_request(request(
+                &srv,
+                DeliveryIntent::Text,
+                DeliveryMode::Steer,
+                "over",
+            ))
             .await
             .expect("submitted");
         let over = hq
@@ -2635,8 +2648,9 @@ fn enter(dir: &std::path::Path, alias: &str, key: [u8; 32], standing: Standing) 
 fn nothing_took_effect(srv: &Node, hq: &Node, message: &str) {
     assert_eq!(srv.consent.calls(), 0, "no consent card opened");
     assert_eq!(
-        srv.receiver.with_mailbox(|mailbox| mailbox
-            .receipt_of(&item_key(hq, &MessageId::parse(message).unwrap()))),
+        srv.receiver.with_mailbox(
+            |mailbox| mailbox.receipt_of(&item_key(hq, &MessageId::parse(message).unwrap()))
+        ),
         None,
         "nothing reached the mailbox"
     );
@@ -2647,7 +2661,11 @@ async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ing
     tokio::time::timeout(Duration::from_secs(240), async {
         // Positive control: the one qualified, current pairing.
         let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
-        let paired = srv.host.paired(&hq.peer).await.expect("a qualified pairing");
+        let paired = srv
+            .host
+            .paired(&hq.peer)
+            .await
+            .expect("a qualified pairing");
         assert_eq!(paired.alias, "hq");
         let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
         assert_eq!(dest.grant, Some(paired.grant));
@@ -2665,7 +2683,12 @@ async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ing
         // offer comes back.
         for standing in STANDINGS {
             let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
-            enter(&srv.dir, "hq", signing_key(1).verifying_key().to_bytes(), standing);
+            enter(
+                &srv.dir,
+                "hq",
+                signing_key(1).verifying_key().to_bytes(),
+                standing,
+            );
             assert!(
                 srv.host.paired(&hq.peer).await.is_none(),
                 "{standing:?}: the decision still qualified the peer"
@@ -2675,7 +2698,11 @@ async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ing
                 Some(NotSentReason::Preflight),
                 "{standing:?}"
             );
-            assert_eq!(hq.out.ops(), ["hello"], "{standing:?}: it reached the ingress");
+            assert_eq!(
+                hq.out.ops(),
+                ["hello"],
+                "{standing:?}: it reached the ingress"
+            );
             assert_eq!(srv.consent.calls(), 0, "{standing:?}");
         }
 
@@ -2684,7 +2711,12 @@ async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ing
         for standing in STANDINGS {
             let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
             let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
-            enter(&srv.dir, "hq", signing_key(1).verifying_key().to_bytes(), standing);
+            enter(
+                &srv.dir,
+                "hq",
+                signing_key(1).verifying_key().to_bytes(),
+                standing,
+            );
             let attempt = hq
                 .link
                 .submit(
@@ -2706,7 +2738,11 @@ async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ing
                 ),
                 "{standing:?}: {receipt:?}"
             );
-            assert_eq!(hq.out.count("content"), 1, "{standing:?}: the frame was written");
+            assert_eq!(
+                hq.out.count("content"),
+                1,
+                "{standing:?}: the frame was written"
+            );
             nothing_took_effect(&srv, &hq, "m-after");
         }
 

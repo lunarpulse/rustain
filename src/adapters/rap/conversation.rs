@@ -168,7 +168,9 @@ pub enum Answer {
     /// receipt is promised, and the late outcome arrives as separately attributed
     /// evidence. It proves nothing about delivery: the sender's receipt is still
     /// `unknown(last_confirmed)`.
-    Pending { v: u32 },
+    Pending {
+        v: u32,
+    },
 }
 
 impl Answer {

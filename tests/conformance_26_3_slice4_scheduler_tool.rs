@@ -1582,7 +1582,8 @@ impl SenderConsent for RealRevokingConsent {
 }
 
 #[tokio::test]
-async fn a_real_revoke_that_returned_before_the_receiver_heard_of_it_refuses_work_it_already_holds() {
+async fn a_real_revoke_that_returned_before_the_receiver_heard_of_it_refuses_work_it_already_holds()
+{
     let real = Real::new(true);
     let session = Session::idle();
     let sched = scheduler(&real.rx, &session);
@@ -1591,7 +1592,10 @@ async fn a_real_revoke_that_returned_before_the_receiver_heard_of_it_refuses_wor
         admit(&real.rx, real.arrival("ok", DeliveryMode::Queue, "fine")).await,
         Admission::Decided(IngestOutcome::Accepted { .. })
     ));
-    assert_eq!(receipt(&real.rx, &key(1, "ok")), Some(DeliveryReceipt::Queued));
+    assert_eq!(
+        receipt(&real.rx, &key(1, "ok")),
+        Some(DeliveryReceipt::Queued)
+    );
     admit(&real.rx, real.arrival("w1", DeliveryMode::Steer, "wake")).await;
     // The revoke returns; the receiver has been told nothing.
     real.revoke();
@@ -1622,7 +1626,11 @@ async fn a_real_interrupt_of_a_revoked_pairing_cancels_nothing() {
     let sched = scheduler(&real.rx, &session);
     let token = session.running().await;
     real.rx.step_began();
-    admit(&real.rx, real.arrival("i1", DeliveryMode::Interrupt, "stop")).await;
+    admit(
+        &real.rx,
+        real.arrival("i1", DeliveryMode::Interrupt, "stop"),
+    )
+    .await;
     real.revoke();
     let ran = run(&sched, Boundary::StepResult).await;
     assert!(!ran.cancelled && !ran.started, "{ran:?}");
@@ -1730,7 +1738,11 @@ async fn a_writer_release_after_a_real_revoke_releases_nothing() {
 #[tokio::test]
 async fn a_real_revoke_then_repairing_retires_only_the_grants_it_covers() {
     let real = Real::new(false);
-    admit(&real.rx, real.arrival("old", DeliveryMode::Queue, "bound to the first")).await;
+    admit(
+        &real.rx,
+        real.arrival("old", DeliveryMode::Queue, "bound to the first"),
+    )
+    .await;
     // Revoked and re-paired before the receiver heard of the revoke; the successor's first
     // frame is already in.
     real.revoke();
@@ -1744,5 +1756,8 @@ async fn a_real_revoke_then_repairing_retires_only_the_grants_it_covers() {
         receipt(&real.rx, &key(1, "old")),
         Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
     );
-    assert_eq!(receipt(&real.rx, &key(1, "new")), Some(DeliveryReceipt::Queued));
+    assert_eq!(
+        receipt(&real.rx, &key(1, "new")),
+        Some(DeliveryReceipt::Queued)
+    );
 }
