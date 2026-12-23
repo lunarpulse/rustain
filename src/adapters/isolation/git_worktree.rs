@@ -1319,8 +1319,6 @@ fn create_run_dir(
     let root = std::fs::canonicalize(root).map_err(|_| fail("resolve the worktree root"))?;
     let pending = root.join(format!("{PENDING_PREFIX}{id}"));
     std::fs::create_dir(&pending).map_err(|_| fail("create the run directory"))?;
-    // Registered before it is locked: a concurrent pass of this process must
-    // never see the flock held by an owner it cannot yet recognise.
     let mut lock = OwnerLock::new(
         std::fs::OpenOptions::new()
             .write(true)
@@ -1395,41 +1393,17 @@ fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
     ))
 }
 
-/// The owner lock of a run this process created: the descriptor holding the
-/// `flock`, registered by the lock file's identity for as long as the run lives.
+/// The owner lock of a run: the descriptor holding the `flock`. A `flock`
+/// belongs to the open file description, which a forked child shares until it
+/// execs; closing our descriptor alone would leave the lock held by such a
+/// copy. Dropping therefore unlocks explicitly, releasing it for every copy.
 struct OwnerLock {
     file: std::fs::File,
-    identity: Option<(u64, u64)>,
-}
-
-static OWNED_LOCKS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(unix)]
-fn lock_identity(file: &std::fs::File) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let meta = file.metadata().ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn lock_identity(_file: &std::fs::File) -> Option<(u64, u64)> {
-    None
 }
 
 impl OwnerLock {
     fn new(file: std::fs::File) -> Self {
-        let identity = lock_identity(&file);
-        if let Some(identity) = identity {
-            OWNED_LOCKS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(identity);
-        }
-        Self {
-            file,
-            identity,
-        }
+        Self { file }
     }
 }
 
@@ -1449,39 +1423,8 @@ impl std::ops::DerefMut for OwnerLock {
 
 impl Drop for OwnerLock {
     fn drop(&mut self) {
-        if let Some(identity) = self.identity {
-            let mut owned = OWNED_LOCKS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(at) = owned.iter().position(|held| *held == identity) {
-                owned.swap_remove(at);
-            }
-        }
+        let _ = self.file.unlock();
     }
-}
-
-/// True when a held `lock` is provably not an owner: its recorded owner is this
-/// very process, but no live run of this process owns it. A fork in flight
-/// (any thread's spawn between fork and exec) shares every open description,
-/// so such a copy can hold the flock briefly after the owner has released it.
-/// A lock recorded by another process, or one this process owns, is live.
-fn is_inherited_copy(lock: &std::fs::File) -> bool {
-    use std::io::Read as _;
-
-    let Some(identity) = lock_identity(lock) else {
-        return false;
-    };
-    if OWNED_LOCKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&identity)
-    {
-        return false;
-    }
-    let mut text = String::new();
-    let mut reader = lock;
-    reader.read_to_string(&mut text).is_ok()
-        && text.trim().parse::<u32>().ok() == Some(std::process::id())
 }
 
 /// True when `dir`'s intent names exactly this run (the directory name's
@@ -1534,14 +1477,7 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         // entry whose intent names exactly this run and directory is ever a
         // "live run" or removable; anything else is ambiguous on every pass.
         let identified = intent_identifies(&path, &suffix);
-        let mut locked = try_lock_exclusive(&lock);
-        if matches!(locked, Ok(false)) && identified && is_inherited_copy(&lock) {
-            // The recorded owner is this process, yet none of its live runs
-            // owns this lock: the owner is gone and the descriptor is only a
-            // copy held by a child between fork and exec, which drops it on
-            // exec. It is not an owner, so the run is dead.
-            locked = Ok(true);
-        }
+        let locked = try_lock_exclusive(&lock);
         match locked {
             Ok(false) if identified => report.preserved_live += 1,
             Ok(true) if identified => {
@@ -2477,6 +2413,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A forked child shares the owner lock's open file description until it
+    /// execs. A dead owner's run must still be reaped while such a copy lives.
+    #[test]
+    fn a_dead_owner_is_reaped_while_a_copy_of_its_lock_descriptor_lives() {
+        let source = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let (dir, lock) =
+            create_run_dir(root.path(), "copy0001", &source.path().to_string_lossy(), "0", 1)
+                .unwrap();
+        let inherited = lock.try_clone().unwrap();
+        drop(lock);
+        let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
+        assert_eq!(report.removed, vec![dir.clone()], "{report:?}");
+        assert_eq!(report.preserved_live, 0);
+        assert!(!dir.exists());
+        drop(inherited);
+    }
+
+    /// A live owner (its lock not dropped) is preserved even with a copy.
+    #[test]
+    fn a_live_owner_is_preserved_even_when_its_descriptor_is_copied() {
+        let source = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let (dir, lock) =
+            create_run_dir(root.path(), "copy0002", &source.path().to_string_lossy(), "0", 1)
+                .unwrap();
+        let _inherited = lock.try_clone().unwrap();
+        let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
+        assert_eq!(report.preserved_live, 1, "{report:?}");
+        assert!(report.removed.is_empty() && dir.exists());
+        drop(lock);
     }
 
     /// AC4 (live class): a run whose owner is alive is never touched, at any
