@@ -234,3 +234,28 @@ async fn held_peer_messages_reach_only_the_current_writer_never_a_mirror_a_peer_
         );
     }
 }
+
+/// The tier gate stands on its own: a Peer-tier read-write connection that the daemon even
+/// names as the last writer is refused, and gets no text.
+#[tokio::test]
+async fn a_peer_tier_connection_is_refused_even_if_it_were_the_last_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _receiver, peer) = server_with_a_held_message(dir.path()).await;
+    let mut peer_rw = attach(&server, 4, AttachMode::ReadWrite, ConnectionTier::Peer).await;
+    server.last_writer_conn_id.store(4, Ordering::SeqCst);
+    for action in actions(&peer) {
+        ask(&server, &peer_rw, action).await;
+        let frame = peer_rw.rx.try_recv().expect("its own answer");
+        assert!(
+            matches!(
+                frame,
+                DaemonFrame::HeldPeerMessages {
+                    outcome: HeldPeerOutcome::Refused { .. }
+                }
+            ),
+            "{frame:?}"
+        );
+        assert!(!text_of(&frame).contains(SECRET));
+    }
+}
+
