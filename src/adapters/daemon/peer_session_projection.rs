@@ -90,34 +90,29 @@ pub(super) enum ProjectionRefused {
     OversizedEnvelope,
 }
 
-/// Whether `message.content` is provably the answer without reasoning. Rows
-/// that never carried reasoning, and rows whose content equals the response
-/// spans' text, are. A row with reasoning whose content contains a reasoning
-/// run is the legacy fold and is not.
+/// Whether `message.content` is provably the answer without reasoning. A row
+/// that never carried reasoning is. A row with reasoning is only when its
+/// content equals the response spans' text: looking for the reasoning inside
+/// the content proves nothing, because legacy rows fold several runs apart.
 fn answer_established(message: &ChatMessage) -> bool {
     if message.role != MessageRole::Assistant {
         return true;
     }
-    let mut runs: Vec<&str> = Vec::new();
+    let mut reasoned = false;
     let mut span_text = String::new();
     let mut has_span = false;
     for block in &message.content_blocks {
         match block {
-            ContentBlockType::Thinking(text) if !text.is_empty() => runs.push(text),
+            ContentBlockType::Thinking(text) => reasoned |= !text.is_empty(),
             ContentBlockType::ResponseSpan(span) => {
                 has_span = true;
                 span_text.push_str(&span.text);
-                if let Some(reasoning) = span.reasoning.as_deref().filter(|r| !r.is_empty()) {
-                    runs.push(reasoning);
-                }
+                reasoned |= span.reasoning.as_deref().is_some_and(|r| !r.is_empty());
             }
             _ => {}
         }
     }
-    if runs.is_empty() || (has_span && message.content == span_text) {
-        return true;
-    }
-    !runs.iter().any(|run| message.content.contains(run))
+    !reasoned || (has_span && message.content == span_text)
 }
 
 #[derive(Default)]
@@ -309,6 +304,13 @@ mod tests {
         let mut m = message(id, PUBLIC_TEXT);
         m.content_blocks
             .push(ContentBlockType::Thinking(PRIVATE_THINKING.to_owned()));
+        m.content_blocks.push(ContentBlockType::ResponseSpan(
+            crate::domain::models::ResponseSpan {
+                text: PUBLIC_TEXT.to_owned(),
+                reasoning: Some(PRIVATE_THINKING.to_owned()),
+                ..Default::default()
+            },
+        ));
         m.send_authorization = SendAuthorization::HumanDecided;
         m.tool_calls.push(ToolCallInfo {
             id: format!("{id}-call"),
@@ -560,9 +562,20 @@ mod tests {
             project_peer_session(&snapshot(vec![folded, answer_only, spanned, span_fold]), &[])
                 .unwrap();
         let ids: Vec<_> = view.transcript.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["ok", "span"]);
-        assert_eq!(view.refused_rows, 2);
+        // Without spans nothing proves the content is answer-only.
+        assert_eq!(ids, ["span"]);
+        assert_eq!(view.refused_rows, 3);
         assert!(!format!("{view:?}").contains(THINK));
+
+        // The real legacy row folds two reasoning runs apart, so neither a
+        // whole-run search nor the thinking block finds them.
+        use crate::domain::services::thinking_fixture::{
+            THINK_1, THINK_2, fallback_conversation,
+        };
+        let view =
+            project_peer_session(&snapshot(fallback_conversation().messages), &[]).unwrap();
+        let text = format!("{view:?}");
+        assert!(!text.contains(THINK_1) && !text.contains(THINK_2), "{text}");
     }
 
     #[test]
