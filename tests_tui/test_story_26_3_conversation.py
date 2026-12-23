@@ -58,6 +58,9 @@ class ConversationScenario(Scenario):
     limits = ""
     # What the scripted provider serves each world's agent, in order.
     turns: dict = {}
+    # Both operators accept each other's messages and let their own agent send to the other
+    # (their profiles, written before the daemons start: a restart would hold for a window).
+    agents_allowed = False
 
     def __enter__(self):
         original = p262.SceneStub
@@ -85,7 +88,11 @@ class ConversationScenario(Scenario):
 
     def _daemon(self, world):
         # Unlisted peers hold, with no interrupt and no agent send: the default policy.
-        self.write_policy(world)
+        rule = ""
+        if self.agents_allowed:
+            other = self.hq_id if world is self.srv else self.srv_id
+            rule = RULE.format(peer=peer_id_of_endpoint(other), accept="allow") + "agent_sends = true\n"
+        self.write_policy(world, rule)
         super()._daemon(world)
 
     def peer_id_of(self, world, other):
@@ -130,6 +137,12 @@ class ConversationScenario(Scenario):
         tui.child.delaybeforesend = 0
         tui.child.logfile_read = terminal
         return tui
+
+
+def peer_id_of_endpoint(endpoint_id):
+    """The policy's key for a peer: the multihash of its endpoint's Ed25519 public key."""
+    import hashlib
+    return "1220" + hashlib.sha256(bytes.fromhex(endpoint_id)).hexdigest()
 
 
 def _model_calls(evidence, persona):
@@ -361,3 +374,136 @@ def test_a_read_only_client_cannot_open_a_conversation_and_a_lost_connection_kee
         local.send(CTRL_X_ENTER)
         time.sleep(0.8)
         assert "you ->" not in _screen_of(local), "a read-only client sent"
+
+
+def _tool_turn(expect, name, tool_input):
+    return {"expect": expect, "content": [{"type": "tool_use", "name": name, "input": tool_input}],
+            "stop_reason": "tool_use", "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+def _text_turn(expect, text):
+    return {"expect": expect, "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+def _reseat_scene(run, personas):
+    """Serve `personas` from a stub on the same port: the model scripts name each side's alias
+    for the other, which exists only after the real pairing (the worlds' env carries the URL)."""
+    port = run.stub.port
+    run.stub.stop()
+    scene = run.evidence / "scene.json"
+    scene.write_text(json.dumps({"scene": "26-3-agents", "personas": personas}) + "\n")
+    run.stub = run.stack.enter_context(
+        p262.SceneStub(scene, run.evidence / "requests.jsonl", port=port))
+    assert run.stub.port == port
+
+
+@MARK
+@pytest.mark.timeout(420)
+@pytest.mark.parametrize("width,height", [(80, 24)], ids=["80x24"])
+def test_hqs_model_asks_srvs_agent_srv_reads_the_fact_and_hq_uses_the_answer(
+        monkeypatch, short_root, width, height):
+    """AC1 through the real front doors, models scripted and nothing else: HQ's operator gives
+    its writer a task, HQ's model calls the registered `converse_with_peer` tool with an agent
+    ask, the ask crosses the real relay, srv's daemon wakes srv's agent with no prompt on
+    srv's side, srv's model reads a fact only srv's workspace holds (the `Read` tool of the
+    peer-woken turn), sends it back through the same tool, and HQ's next model request carries
+    it, labelled, with no pull, copy or extra prompt. Both operators allowed this by their own
+    profiles (`accept = "allow"`; `agent_sends = true`).
+
+    Not witnessed here (other tests): the reply's typed settlement of the ask (the scripted
+    provider cannot name an ask handle minted at run time, so srv's model answers with `text`)."""
+    binary = _binary()
+    evidence = _evidence(f"26-3-agents-{width}x{height}-")
+    ConversationScenario.turns = {}
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    fact = "build-3 /var is 91% full"
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
+        run.pair()
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        (run.srv.ws / "fact.txt").write_text(fact + "\n")
+        _reseat_scene(run, {
+            "hq": {"turns": [
+                _tool_turn("Check build-3", "converse_with_peer",
+                           {"peer": srv_alias, "intent": "ask_agent", "mode": "steer",
+                            "text": "Read fact.txt in your workspace and tell me what it says."}),
+                _text_turn("Handed over", "Asked the server agent."),
+                _text_turn(fact, "The server agent says /var on build-3 is nearly full."),
+            ]},
+            "srv": {"turns": [
+                _tool_turn("A message from a paired peer", "Read", {"file_path": "fact.txt"}),
+                _tool_turn(fact, "converse_with_peer",
+                           {"peer": hq_alias, "intent": "text", "mode": "steer", "text": fact}),
+                _text_turn("Handed over", "Answered the control centre."),
+            ]},
+        })
+        assert run.peer_id_of(run.srv, run.hq) == peer_id_of_endpoint(run.hq_id), "the policy key"
+        hq_tui = run.front(run.hq, True, "hq-writer")
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        # The only thing anyone does: the HQ operator states the task.
+        _typed(hq_tui, "Check build-3 for me: ask the server agent what its fact file says.")
+        hq_tui.send("\r")
+        # The tool is the operator's to approve: the permission card names the peer and the text.
+        card = _says(hq_tui, "Permission converse_with_peer", "hq's permission card for the tool", 60)
+        (evidence / "hq.tool-permission.screen.txt").write_text(card)
+        assert srv_alias in card and "intent: ask_agent" in card
+        _press_until(hq_tui, "y", lambda screen: "Permission converse_with_peer" not in screen,
+                     "allow the send once")
+        try:
+            # Each side's writer is asked what the product asks of any writer: the standing
+            # consent for the sender's key ("Always allow", once per peer) and, on srv, a tool
+            # permission for each tool its woken agent calls. Every action is written down.
+            asked, last = [], {"hq": 0.0, "srv": 0.0}
+
+            def answer_cards(name, tui):
+                screen = _screen_of(tui)
+                for label, pattern, key in (("peer consent", r"Decision: Peer consent", "a"),
+                                            ("tool permission", r"Needs you › Permission", "y")):
+                    match = re.search(pattern, screen)
+                    if match and time.monotonic() - last[name] > 0.7:
+                        asked.append(f"{name}: {label} card -> {key}")
+                        (evidence / f"{name}.card-{label.replace(' ', '-')}.screen.txt").write_text(screen)
+                        tui.send(key)
+                        last[name] = time.monotonic()
+                        return
+                # A turn that is streaming does not raise its cards over the stream: the writer
+                # opens the decision queue (`Ctrl+X q`) and the first row, as any writer would.
+                if time.monotonic() - last[name] > 0.7:
+                    if "[Enter] Open" in screen:
+                        asked.append(f"{name}: open the first queued decision")
+                        tui.send("\r")
+                        last[name] = time.monotonic()
+                    elif "Decision:" not in screen and re.search(r"Needs you \(\d+\)", screen):
+                        asked.append(f"{name}: open the decision queue")
+                        tui.send("\x18q")
+                        last[name] = time.monotonic()
+
+            def settled():
+                answer_cards("srv", srv_tui)
+                answer_cards("hq", hq_tui)
+                return len(_model_calls(evidence, "srv")) >= 3 and len(_model_calls(evidence, "hq")) >= 3
+
+            _wait(settled, "both agents' model requests after the answer", 120)
+        except AssertionError:
+            for name, tui in (("hq", hq_tui), ("srv", srv_tui)):
+                (evidence / f"{name}.at-timeout.screen.txt").write_text(_screen_of(tui))
+            srv_tui.send("\x18q")
+            time.sleep(2)
+            (evidence / "srv.at-timeout.queue.screen.txt").write_text(_screen_of(srv_tui))
+            hq_tui.send(f"/talk {srv_alias}\r")
+            time.sleep(2)
+            (evidence / "hq.at-timeout.thread.screen.txt").write_text(_screen_of(hq_tui))
+            raise
+        hq_rows, srv_rows = _model_calls(evidence, "hq"), _model_calls(evidence, "srv")
+        (evidence / "hq.model-rows.json").write_text(json.dumps(hq_rows, indent=1))
+        (evidence / "srv.model-rows.json").write_text(json.dumps(srv_rows, indent=1))
+        assert "converse_with_peer" in hq_rows[0]["tool_names"], "the tool is registered for hq's model"
+        assert "A message from a paired peer" in srv_rows[0]["last_user"]
+        (evidence / "writer-actions.txt").write_text("\n".join(asked) + "\n")
+        assert srv_rows[1]["tool_results"] >= 1, "srv's model saw its Read result"
+        assert not any(row.get("desync") for row in hq_rows + srv_rows)
+        # srv's operator typed nothing; hq's agent has the fact in its own next request.
+        # hq's third scripted turn only plays if its request carried the fact (`expect`); a
+        # request without it is a recorded desync, asserted absent above.
+        (evidence / "hq.after-answer.screen.txt").write_text(_screen_of(hq_tui))
