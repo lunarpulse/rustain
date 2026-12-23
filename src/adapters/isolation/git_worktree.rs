@@ -1477,7 +1477,18 @@ fn reap_dead_runs(root: &Path) -> ReapReport {
         // entry whose intent names exactly this run and directory is ever a
         // "live run" or removable; anything else is ambiguous on every pass.
         let identified = intent_identifies(&path, &suffix);
-        let locked = try_lock_exclusive(&lock);
+        // A dead owner never unlocked explicitly, so a child it was spawning may
+        // still hold the descriptor until it execs, which clears in
+        // microseconds; a live run holds it for good, so a short bounded retry
+        // never frees one.
+        let mut locked = try_lock_exclusive(&lock);
+        for _ in 0..5 {
+            if !matches!(locked, Ok(false)) || !identified {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            locked = try_lock_exclusive(&lock);
+        }
         match locked {
             Ok(false) if identified => report.preserved_live += 1,
             Ok(true) if identified => {
