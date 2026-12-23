@@ -90,7 +90,15 @@ mod opt_in_tests {
     #[test]
     fn only_the_exact_value_one_enables_the_mesh() {
         assert!(opt_in_value(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some(" 1"), Some("1 ")] {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("true"),
+            Some("yes"),
+            Some(" 1"),
+            Some("1 "),
+        ] {
             assert!(!opt_in_value(value), "{value:?} must leave the mesh off");
         }
     }

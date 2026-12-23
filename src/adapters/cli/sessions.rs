@@ -27,7 +27,11 @@ pub enum SessionsAction {
 /// Run `sessions list`; returns the process exit code. Rows go to `out`, every
 /// diagnostic to `err`.
 #[cfg(target_os = "linux")]
-pub async fn run_list(json: bool, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+pub async fn run_list(
+    json: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
     use crate::adapters::local_sessions::{lister, registry};
 
     let base = match registry::base_path() {
@@ -72,7 +76,15 @@ pub async fn run_list(json: bool, out: &mut (dyn Write + Send), err: &mut (dyn W
 
 /// Everywhere else the directory cannot be authenticated, so it is not offered.
 #[cfg(not(target_os = "linux"))]
-pub async fn run_list(_json: bool, _out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
-    let _ = writeln!(err, "rustain sessions: {}", crate::adapters::local_sessions::UNSUPPORTED);
+pub async fn run_list(
+    _json: bool,
+    _out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    let _ = writeln!(
+        err,
+        "rustain sessions: {}",
+        crate::adapters::local_sessions::UNSUPPORTED
+    );
     1
 }

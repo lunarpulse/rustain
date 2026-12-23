@@ -1662,12 +1662,10 @@ pub fn build_daemon_core(
                 // in shutdown still reach the real adapter.
                 #[cfg(target_os = "linux")]
                 let tools = match &factory_local_sessions {
-                    Some(binding) => {
-                        crate::adapters::local_sessions::tool::SessionTools::wrap(
-                            tools,
-                            binding.clone(),
-                        )
-                    }
+                    Some(binding) => crate::adapters::local_sessions::tool::SessionTools::wrap(
+                        tools,
+                        binding.clone(),
+                    ),
                     None => tools,
                 };
                 #[cfg(not(target_os = "linux"))]

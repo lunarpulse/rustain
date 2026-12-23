@@ -104,7 +104,11 @@ async fn list(base: &Path) -> Listing {
 }
 
 fn selectors(listing: &Listing) -> Vec<String> {
-    listing.rows.iter().map(|row| row.selector.clone()).collect()
+    listing
+        .rows
+        .iter()
+        .map(|row| row.selector.clone())
+        .collect()
 }
 
 fn sorted(mut selectors: Vec<String>) -> Vec<String> {
@@ -142,7 +146,10 @@ async fn raw_exchange(socket: &Path, request: &[u8]) -> Vec<u8> {
 /// Assert `a` was skipped, `b` is listed, and the listing is still complete.
 fn assert_only(listing: &Listing, healthy: &Live) {
     assert_eq!(selectors(listing), vec![healthy.selector()], "{listing:?}");
-    assert!(listing.is_complete(), "a bad candidate is skipped, not incomplete");
+    assert!(
+        listing.is_complete(),
+        "a bad candidate is skipped, not incomplete"
+    );
 }
 
 // ── AC1: live users, opt-in, metadata only ──────────────────────────────────
@@ -161,19 +168,38 @@ async fn two_live_sessions_are_listed_with_only_selector_and_state() {
     assert!(listing.is_complete());
 
     let json: serde_json::Value = serde_json::from_str(&lister::render_json(&listing)).unwrap();
-    let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort();
     assert_eq!(keys, ["complete", "sessions"]);
     for row in json["sessions"].as_array().unwrap() {
-        let mut fields: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut fields: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         fields.sort();
         assert_eq!(fields, ["selector", "state"], "only the allowlisted fields");
     }
     let text = lister::render_text(&listing);
     let rendered = format!("{text}{json}");
-    let tmp_path = base.parent().unwrap().parent().unwrap().to_string_lossy().into_owned();
+    let tmp_path = base
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     for secret in [tmp_path.as_str(), "mesh.sock", "registration", "token"] {
-        assert!(!rendered.contains(secret), "{secret} must not reach any output");
+        assert!(
+            !rendered.contains(secret),
+            "{secret} must not reach any output"
+        );
     }
     a.exit().await;
     b.exit().await;
@@ -199,10 +225,17 @@ async fn state_follows_the_turn_owner_independently_per_session() {
     b.set_busy(true);
     let busy = states(&list(&base).await);
     assert_eq!(busy[&b.selector()], SessionState::Busy);
-    assert_eq!(busy[&a.selector()], SessionState::Idle, "A is unaffected by B's turn");
+    assert_eq!(
+        busy[&a.selector()],
+        SessionState::Idle,
+        "A is unaffected by B's turn"
+    );
 
     b.set_busy(false);
-    assert_eq!(states(&list(&base).await)[&b.selector()], SessionState::Idle);
+    assert_eq!(
+        states(&list(&base).await)[&b.selector()],
+        SessionState::Idle
+    );
     a.exit().await;
     b.exit().await;
 }
@@ -219,7 +252,11 @@ async fn a_stopped_session_disappears_and_its_selector_never_selects_the_replace
     assert_eq!(selectors(&after_stop), vec![a.selector()]);
 
     let replacement = Live::start(&base).await;
-    assert_ne!(replacement.selector(), old, "a restart is a fresh incarnation");
+    assert_ne!(
+        replacement.selector(),
+        old,
+        "a restart is a fresh incarnation"
+    );
     let listing = list(&base).await;
     assert!(!selectors(&listing).contains(&old));
     assert_eq!(
@@ -283,7 +320,10 @@ async fn the_tool_marks_only_the_asking_sessions_own_row() {
         assert_eq!(row.get("self").is_some(), own, "{row}");
     }
     assert!(
-        tools.execute("Read", serde_json::json!({}), CancellationToken::new()).await.is_err(),
+        tools
+            .execute("Read", serde_json::json!({}), CancellationToken::new())
+            .await
+            .is_err(),
         "other tools reach the wrapped set untouched"
     );
     assert_eq!(
@@ -375,7 +415,10 @@ async fn a_link_or_a_file_where_the_registry_should_be_is_refused() {
     std::fs::write(filed.join("sessions"), b"not a directory").unwrap();
     assert!(listing_is_refused(&filed.join("sessions")).await);
     assert!(Publication::create(&filed.join("sessions"), &Incarnation::new()).is_err());
-    assert_eq!(std::fs::read(filed.join("sessions")).unwrap(), b"not a directory");
+    assert_eq!(
+        std::fs::read(filed.join("sessions")).unwrap(),
+        b"not a directory"
+    );
 }
 
 // ── AC3 (discovery portions): a selector is not authority ───────────────────
@@ -393,7 +436,11 @@ async fn a_descriptor_symlink_is_refused_without_touching_its_target() {
     let before = std::fs::read(&decoy).unwrap();
 
     assert_only(&list(&base).await, &b);
-    assert_eq!(std::fs::read(&decoy).unwrap(), before, "the decoy is untouched");
+    assert_eq!(
+        std::fs::read(&decoy).unwrap(),
+        before,
+        "the decoy is untouched"
+    );
     a.exit().await;
     b.exit().await;
     assert!(decoy.exists(), "withdrawal never deletes an unrelated file");
@@ -469,7 +516,11 @@ async fn hostile_or_mismatched_registrations_are_skipped_without_echo() {
         assert_only(&list(&base).await, &b);
     }
     std::fs::write(a.dir.join("registration.json"), genuine).unwrap();
-    assert_eq!(list(&base).await.rows.len(), 2, "the genuine descriptor lists again");
+    assert_eq!(
+        list(&base).await.rows.len(),
+        2,
+        "the genuine descriptor lists again"
+    );
     a.exit().await;
     b.exit().await;
 }
@@ -526,7 +577,9 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
     let (_tmp, base) = base();
     let incarnation = Arc::new(Incarnation::new());
     let (publication, listener) = Publication::create(&base, &incarnation).unwrap();
-    publication.publish(&incarnation, std::process::id()).unwrap();
+    publication
+        .publish(&incarnation, std::process::id())
+        .unwrap();
     let selector = incarnation.selector();
     let signer = incarnation.clone();
     // Connection 1 is answered genuinely (and recorded); every later one replays
@@ -543,7 +596,11 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
                 None => {
                     let hello: Hello = serde_json::from_slice(&body).unwrap();
                     let nonce = wire::decode_hex::<32>(&hello.nonce).unwrap();
-                    let sig = signer.sign(&wire::challenge(&nonce, &signer.selector(), SessionState::Idle));
+                    let sig = signer.sign(&wire::challenge(
+                        &nonce,
+                        &signer.selector(),
+                        SessionState::Idle,
+                    ));
                     let reply = serde_json::to_vec(&StatusReply {
                         v: VERSION,
                         selector: signer.selector(),
@@ -558,16 +615,25 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
             let _ = wire::write_frame(&mut stream, &reply).await;
         }
     });
-    assert_eq!(selectors(&list(&base).await), vec![selector.clone()], "genuine control");
+    assert_eq!(
+        selectors(&list(&base).await),
+        vec![selector.clone()],
+        "genuine control"
+    );
     let replayed = list(&base).await;
-    assert!(replayed.rows.is_empty(), "a replayed reply does not match the fresh nonce");
+    assert!(
+        replayed.rows.is_empty(),
+        "a replayed reply does not match the fresh nonce"
+    );
     assert!(replayed.is_complete());
     task.abort();
     drop(publication);
 
     let forged = Arc::new(Incarnation::new());
     let (forged_publication, forged_listener) = Publication::create(&base, &forged).unwrap();
-    forged_publication.publish(&forged, std::process::id()).unwrap();
+    forged_publication
+        .publish(&forged, std::process::id())
+        .unwrap();
     let forged_selector = forged.selector();
     let task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = forged_listener.accept().await {
@@ -582,7 +648,10 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
             let _ = wire::write_frame(&mut stream, &reply).await;
         }
     });
-    assert!(list(&base).await.rows.is_empty(), "an unsigned idle claim is not a row");
+    assert!(
+        list(&base).await.rows.is_empty(),
+        "an unsigned idle claim is not a row"
+    );
     task.abort();
 }
 
@@ -603,7 +672,10 @@ async fn a_foreign_credential_gets_no_metadata_and_the_same_uid_control_does() {
     let control = Live::start(&base).await;
 
     let refused = raw_exchange(&foreign.socket(), &hello_bytes(VERSION, OP_STATUS)).await;
-    assert!(refused.is_empty(), "no byte reaches a peer with another UID: {refused:?}");
+    assert!(
+        refused.is_empty(),
+        "no byte reaches a peer with another UID: {refused:?}"
+    );
     let answered = raw_exchange(&control.socket(), &hello_bytes(VERSION, OP_STATUS)).await;
     assert!(!answered.is_empty(), "the same-UID control is answered");
 
@@ -619,27 +691,47 @@ async fn unknown_versions_operations_and_oversized_frames_close_unanswered() {
     let (_tmp, base) = base();
     let a = Live::start(&base).await;
     let socket = a.socket();
-    assert!(raw_exchange(&socket, &hello_bytes(VERSION + 1, OP_STATUS)).await.is_empty());
+    assert!(
+        raw_exchange(&socket, &hello_bytes(VERSION + 1, OP_STATUS))
+            .await
+            .is_empty()
+    );
     for op in ["send", "attach", "decide_held", "watch"] {
         assert!(
-            raw_exchange(&socket, &hello_bytes(VERSION, op)).await.is_empty(),
+            raw_exchange(&socket, &hello_bytes(VERSION, op))
+                .await
+                .is_empty(),
             "a listing client cannot ask for {op}"
         );
     }
-    assert!(raw_exchange(&socket, b"{\"v\":1,\"op\":\"status\"}").await.is_empty());
+    assert!(
+        raw_exchange(&socket, b"{\"v\":1,\"op\":\"status\"}")
+            .await
+            .is_empty()
+    );
 
     // A declared length above the cap is refused before its body is read or allocated.
     let mut stream = UnixStream::connect(&socket).await.unwrap();
-    tokio::io::AsyncWriteExt::write_all(&mut stream, &u32::MAX.to_be_bytes()).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &u32::MAX.to_be_bytes())
+        .await
+        .unwrap();
     let mut written = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut written)).await;
     assert!(written.is_empty());
     let header = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
     let mut reader: &[u8] = &header;
     let error = wire::read_frame(&mut reader).await.unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "refused on the header alone");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData,
+        "refused on the header alone"
+    );
 
-    assert!(!raw_exchange(&socket, &hello_bytes(VERSION, OP_STATUS)).await.is_empty());
+    assert!(
+        !raw_exchange(&socket, &hello_bytes(VERSION, OP_STATUS))
+            .await
+            .is_empty()
+    );
     a.exit().await;
 }
 
@@ -796,10 +888,18 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     };
     let wrong_version = raw_exchange(&socket, &hello_bytes(VERSION + 1, OP_STATUS)).await;
     assert!(wrong_version.is_empty());
-    scenarios.push(receipt("wrong protocol version", "closed unanswered", &wrong_version));
+    scenarios.push(receipt(
+        "wrong protocol version",
+        "closed unanswered",
+        &wrong_version,
+    ));
     let wrong_role = raw_exchange(&socket, &hello_bytes(VERSION, "send")).await;
     assert!(wrong_role.is_empty());
-    scenarios.push(receipt("wrong role or operation (read-only probe submits)", "closed unanswered", &wrong_role));
+    scenarios.push(receipt(
+        "wrong role or operation (read-only probe submits)",
+        "closed unanswered",
+        &wrong_role,
+    ));
 
     let foreign = Live::start_with(
         &base,
@@ -812,7 +912,11 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     .await;
     let foreign_written = raw_exchange(&foreign.socket(), &hello_bytes(VERSION, OP_STATUS)).await;
     assert!(foreign_written.is_empty());
-    scenarios.push(receipt("foreign kernel UID", "closed before any read or write", &foreign_written));
+    scenarios.push(receipt(
+        "foreign kernel UID",
+        "closed before any read or write",
+        &foreign_written,
+    ));
     foreign.exit().await;
 
     // Old incarnation: the withdrawn selector no longer lists and its endpoint is gone.
@@ -822,7 +926,11 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     old.exit().await;
     assert!(!selectors(&list(&base).await).contains(&old_selector));
     assert!(!old_dir.exists());
-    scenarios.push(receipt("old incarnation", "not listed; endpoint withdrawn", &[]));
+    scenarios.push(receipt(
+        "old incarnation",
+        "not listed; endpoint withdrawn",
+        &[],
+    ));
 
     // Changed endpoint: a descriptor pinned to a key that the listener does not hold.
     let genuine = Arc::new(Incarnation::new());
@@ -836,7 +944,11 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     );
     publication.publish(&genuine, std::process::id()).unwrap();
     assert_eq!(selectors(&list(&base).await), vec![a.selector()]);
-    scenarios.push(receipt("changed endpoint (wrong pinned key)", "skipped; no row", &[]));
+    scenarios.push(receipt(
+        "changed endpoint (wrong pinned key)",
+        "skipped; no row",
+        &[],
+    ));
     decoy.shutdown().await;
     drop(publication);
 
@@ -844,7 +956,11 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
     let stats = a.mesh.stats();
     drop(UnixStream::connect(&socket).await.unwrap());
     wait_until(|| stats.active() == 0).await;
-    scenarios.push(receipt("client disconnect mid-handshake", "handler released", &[]));
+    scenarios.push(receipt(
+        "client disconnect mid-handshake",
+        "handler released",
+        &[],
+    ));
 
     let record = serde_json::json!({
         "story": "27.1 task 1 (discovery)",

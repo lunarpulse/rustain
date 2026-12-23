@@ -37,9 +37,7 @@ impl From<io::Error> for Refusal {
             Some(libc::ELOOP) => Refusal("a link where a directory or file was expected"),
             Some(libc::ENOTDIR) => Refusal("an entry of the wrong type"),
             Some(libc::ENOENT) => MISSING,
-            Some(libc::EACCES) | Some(libc::EPERM) => {
-                Refusal("an entry this account may not open")
-            }
+            Some(libc::EACCES) | Some(libc::EPERM) => Refusal("an entry this account may not open"),
             _ => Refusal("a filesystem error"),
         }
     }
@@ -123,7 +121,9 @@ pub fn check_dir(dir: &File, policy: DirPolicy) -> Result<(), Refusal> {
             }
             let sticky = mode & 0o1000 != 0;
             if mode & 0o022 != 0 && !sticky {
-                return Err(Refusal("a directory another account could replace entries in"));
+                return Err(Refusal(
+                    "a directory another account could replace entries in",
+                ));
             }
         }
         DirPolicy::Private => {
@@ -184,9 +184,8 @@ fn reject_acl(file: &File) -> Result<(), Refusal> {
     for name in ACL_ATTRIBUTES {
         // SAFETY: the descriptor is open for the call and a null buffer of size
         // zero only asks for the attribute's length.
-        let length = unsafe {
-            libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0)
-        };
+        let length =
+            unsafe { libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
         acl_answer(length)?;
     }
     Ok(())
@@ -207,7 +206,8 @@ fn reject_acl_at(path: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
-const ACL_ATTRIBUTES: [&std::ffi::CStr; 2] = [c"system.posix_acl_access", c"system.posix_acl_default"];
+const ACL_ATTRIBUTES: [&std::ffi::CStr; 2] =
+    [c"system.posix_acl_access", c"system.posix_acl_default"];
 
 /// Present attribute: refuse. Absent or unsupported: fine. Anything else: refuse.
 fn acl_answer(length: isize) -> Result<(), Refusal> {

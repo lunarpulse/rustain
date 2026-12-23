@@ -136,7 +136,9 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
     {
-        return Err(Refusal("the registry location is not a plain absolute path"));
+        return Err(Refusal(
+            "the registry location is not a plain absolute path",
+        ));
     }
     let parts: Vec<OsString> = base
         .components()
@@ -269,10 +271,7 @@ impl Publication {
     /// listener inside it. Nothing is listed yet: call [`Self::publish`] once the
     /// listener is being served. Stale entries of dead daemons are reaped under
     /// the registry lock first.
-    pub fn create(
-        base: &Path,
-        incarnation: &Incarnation,
-    ) -> Result<(Self, UnixListener), Refusal> {
+    pub fn create(base: &Path, incarnation: &Incarnation) -> Result<(Self, UnixListener), Refusal> {
         let root = open_root(base, true)?.ok_or(Refusal("the registry could not be created"))?;
         let registry_lock = open_registry_lock(&root)?;
         fsx::lock_exclusive(&registry_lock)?;
@@ -497,13 +496,31 @@ mod tests {
         let fresh = Incarnation::new();
         let (_fresh_pub, _fresh_listener) = Publication::create(&base, &fresh).unwrap();
 
-        assert!(base.join(live.directory_name()).is_dir(), "a live lock is never reaped");
-        assert!(!gone_dir.exists(), "a stale, fully known directory is removed");
-        assert!(crashed_dir.is_dir(), "a directory with foreign content stays");
-        assert_eq!(std::fs::read(crashed_dir.join("notes.txt")).unwrap(), b"not ours");
+        assert!(
+            base.join(live.directory_name()).is_dir(),
+            "a live lock is never reaped"
+        );
+        assert!(
+            !gone_dir.exists(),
+            "a stale, fully known directory is removed"
+        );
+        assert!(
+            crashed_dir.is_dir(),
+            "a directory with foreign content stays"
+        );
+        assert_eq!(
+            std::fs::read(crashed_dir.join("notes.txt")).unwrap(),
+            b"not ours"
+        );
         assert!(!crashed_dir.join("registration.json").exists());
-        assert_eq!(std::fs::read(base.join("keep-me").join("data")).unwrap(), b"mine");
-        assert!(loose_dir.join("lock").exists(), "an unverified directory is not touched");
+        assert_eq!(
+            std::fs::read(base.join("keep-me").join("data")).unwrap(),
+            b"mine"
+        );
+        assert!(
+            loose_dir.join("lock").exists(),
+            "an unverified directory is not touched"
+        );
     }
 
     #[tokio::test]
@@ -512,8 +529,13 @@ mod tests {
         let incarnation = Incarnation::new();
         let (mut publication, listener) = Publication::create(&base, &incarnation).unwrap();
         let dir = base.join(incarnation.directory_name());
-        assert!(!dir.join(REGISTRATION_FILE).exists(), "nothing is listed before publish");
-        publication.publish(&incarnation, std::process::id()).unwrap();
+        assert!(
+            !dir.join(REGISTRATION_FILE).exists(),
+            "nothing is listed before publish"
+        );
+        publication
+            .publish(&incarnation, std::process::id())
+            .unwrap();
         assert!(dir.join(REGISTRATION_FILE).is_file());
         drop(listener);
         publication.withdraw();

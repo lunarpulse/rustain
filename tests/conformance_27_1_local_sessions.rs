@@ -22,9 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::common::daemon_proc::{
-    Env, PlainAttach, Reply, STUB_API_KEY, Stub, spawn_daemon_ready,
-};
+use crate::common::daemon_proc::{Env, PlainAttach, Reply, STUB_API_KEY, Stub, spawn_daemon_ready};
 
 const START: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(120);
@@ -74,7 +72,10 @@ async fn wait_rows(env: &Env, what: &str, want: impl Fn(&[Row]) -> bool) -> Vec<
         if want(&rows) {
             return rows;
         }
-        assert!(Instant::now() < end, "timed out waiting for {what}: {rows:?}");
+        assert!(
+            Instant::now() < end,
+            "timed out waiting for {what}: {rows:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -119,7 +120,11 @@ async fn story27_1_an_ordinary_daemon_publishes_nothing_and_the_plural_list_is_e
         "listing never creates the registry"
     );
     let saved = env.run(&["session", "list"], CLI).await;
-    assert_eq!(saved.code(), Some(0), "singular `session list` is unchanged: {saved:?}");
+    assert_eq!(
+        saved.code(),
+        Some(0),
+        "singular `session list` is unchanged: {saved:?}"
+    );
 
     let stopped = env.daemon_stop().await;
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
@@ -163,10 +168,17 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
             text.stdout
         );
     }
-    assert!(stub_c.requests().is_empty(), "listing makes no provider call");
+    assert!(
+        stub_c.requests().is_empty(),
+        "listing makes no provider call"
+    );
 
     // Only the allowlisted fields, and none of the sentinels.
-    for output in [json_out.as_str(), text.stdout.as_str(), text.stderr.as_str()] {
+    for output in [
+        json_out.as_str(),
+        text.stdout.as_str(),
+        text.stderr.as_str(),
+    ] {
         for secret in [
             env_b.workspace.to_str().unwrap(),
             env_b.data_dir.to_str().unwrap(),
@@ -175,12 +187,20 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
             "mesh.sock",
             "token",
         ] {
-            assert!(!output.contains(secret), "{secret:?} leaked into {output:?}");
+            assert!(
+                !output.contains(secret),
+                "{secret:?} leaked into {output:?}"
+            );
         }
     }
     let parsed: Value = serde_json::from_str(json_out.trim()).unwrap();
     for row in parsed["sessions"].as_array().unwrap() {
-        let mut fields: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut fields: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         fields.sort();
         assert_eq!(fields, ["selector", "state"]);
     }
@@ -209,8 +229,18 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
         rows.iter().filter(|row| row.state == "busy").count() == 1
     })
     .await;
-    let b_selector = busy.iter().find(|row| row.state == "busy").unwrap().selector.clone();
-    let a_selector = busy.iter().find(|row| row.state == "idle").unwrap().selector.clone();
+    let b_selector = busy
+        .iter()
+        .find(|row| row.state == "busy")
+        .unwrap()
+        .selector
+        .clone();
+    let a_selector = busy
+        .iter()
+        .find(|row| row.state == "idle")
+        .unwrap()
+        .selector
+        .clone();
 
     // Detaching B while busy keeps it listed, still busy.
     attach_b.close_stdin();
@@ -239,7 +269,11 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
         second.contains(&a_selector) && second.contains(&b_selector),
         "the tool result carries both selectors: {second}"
     );
-    assert_eq!(stub_a.requests().len(), 2, "listing itself calls no provider");
+    assert_eq!(
+        stub_a.requests().len(),
+        2,
+        "listing itself calls no provider"
+    );
     attach_a.close_stdin();
     attach_a.proc.wait_exit(EXIT).await;
 
@@ -254,7 +288,10 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
     let mut daemon_b2 = spawn_daemon_ready(&env_b, "coding", START).await;
     let (restarted, _, _) = list_json(&env_c).await;
     assert_eq!(restarted.len(), 2);
-    assert!(restarted.iter().all(|row| row.selector != b_selector), "{restarted:?}");
+    assert!(
+        restarted.iter().all(|row| row.selector != b_selector),
+        "{restarted:?}"
+    );
 
     // A crash leaves at most an unlisted stale entry.
     daemon_a.proc.child.kill().unwrap();
@@ -262,7 +299,10 @@ async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
     let after_crash = wait_rows(&env_c, "A gone after SIGKILL", |rows| rows.len() == 1).await;
     assert!(after_crash.iter().all(|row| row.selector != a_selector));
     let (_, complete, _) = list_json(&env_c).await;
-    assert!(complete, "a stale entry is skipped, not an incomplete listing");
+    assert!(
+        complete,
+        "a stale entry is skipped, not an incomplete listing"
+    );
     assert_eq!(
         std::fs::read_dir(&registry)
             .unwrap()

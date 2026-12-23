@@ -101,7 +101,13 @@ impl MeshListener {
         source: Arc<dyn StatusSource>,
         permits: Arc<Semaphore>,
     ) -> Self {
-        Self::spawn_with(listener, MeshConfig::default(), incarnation, source, permits)
+        Self::spawn_with(
+            listener,
+            MeshConfig::default(),
+            incarnation,
+            source,
+            permits,
+        )
     }
 
     /// [`Self::spawn`] with explicit admission parameters. Production passes the
