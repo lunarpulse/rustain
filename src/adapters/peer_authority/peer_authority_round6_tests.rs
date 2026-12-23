@@ -386,9 +386,9 @@ fn an_operator_pin_writes_its_ownership_in_a_complete_replacement_before_the_pin
     let steps = atomic_trace::take();
     let one = ["write", "metadata", "file-sync", "rename", "dir-sync"];
     assert_eq!(steps, [one, one].concat(), "{steps:?}");
-    let owners = crate::adapters::peer_authority::pin_provenance::load(&crate::adapters::peer_authority::pin_provenance::path_for(
-        &fx.config(),
-    ));
+    let owners = crate::adapters::peer_authority::pin_provenance::load(
+        &crate::adapters::peer_authority::pin_provenance::path_for(&fx.config()),
+    );
     assert!(
         owners
             .owners("mine", peer(4).as_str())

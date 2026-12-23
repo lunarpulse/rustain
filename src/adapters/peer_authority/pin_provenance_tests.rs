@@ -11,8 +11,8 @@ use super::round6_tests::{Fx, id, key_bytes, peer, pinned};
 use super::round8_tests::run_scenario;
 use super::*;
 use crate::adapters::peer_authority::p2p_config::{dir_sync_fault, pin_peer_in_workspace_config};
-use crate::adapters::peer_authority::{self as authority, Component, Standing, Unconfirmed, trace};
 use crate::adapters::peer_authority::pin_provenance::{self, ProvenanceState};
+use crate::adapters::peer_authority::{self as authority, Component, Standing, Unconfirmed, trace};
 use crate::domain::services::peer_dial::PeerDialVerdict;
 use crate::infrastructure::runtime::peer_bridge::run_cli_reaffirm;
 

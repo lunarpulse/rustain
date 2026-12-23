@@ -2059,8 +2059,11 @@ mod tests {
             .begin_pending(id(1), "srv", key_bytes(3))
             .unwrap();
         ws.journal.fence_revoke(Some("srv"), None).unwrap().unwrap();
-        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
-            .unwrap();
+        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(
+            &ws.config(),
+            "srv",
+        )
+        .unwrap();
         // Crash here: the pin is gone, the revoke is still owed.
         ws.restarted()
             .pin_after_owed_revokes("srv", &pinned(3))
@@ -2374,8 +2377,10 @@ mod tests {
     }
 
     fn ordinarily_admitted(ws: &Workspace, seed: u8) -> bool {
-        crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(ws.dir.path(), &peer_of(seed))
-            == crate::domain::services::peer_dial::PeerDialVerdict::Admit
+        crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(
+            ws.dir.path(),
+            &peer_of(seed),
+        ) == crate::domain::services::peer_dial::PeerDialVerdict::Admit
     }
 
     /// RR-262-32: after both votes the peer's key is in no ordinary trust file. Only
@@ -2540,8 +2545,11 @@ mod tests {
         let (alias, _generation) = ws.journal.paired_with(&peer_of(3)).expect("paired");
         assert_eq!(alias, "srv");
         // Replaced under the same alias by another key.
-        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(&ws.config(), "srv")
-            .unwrap();
+        crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(
+            &ws.config(),
+            "srv",
+        )
+        .unwrap();
         pin_peer_in_workspace_config(&ws.config(), "srv", &pinned(9)).unwrap();
         assert!(
             !ws.journal.is_paired("srv")
@@ -3109,8 +3117,10 @@ mod route_tests {
             "left as it was"
         );
         assert!(
-            crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(f.dir.path(), &peer(3))
-                != crate::domain::services::peer_dial::PeerDialVerdict::Admit,
+            crate::adapters::peer_authority::p2p_config::peer_dial_verdict_from_workspace(
+                f.dir.path(),
+                &peer(3)
+            ) != crate::domain::services::peer_dial::PeerDialVerdict::Admit,
             "and nobody was admitted"
         );
     }
@@ -3203,7 +3213,9 @@ mod route_tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (reach, config) = (f.reach_path(), f.config_path());
         let import = std::thread::spawn(move || {
-            let outcome = crate::adapters::peer_authority::p2p_reach::clear_peer_reach(&reach, &config, "srv");
+            let outcome = crate::adapters::peer_authority::p2p_reach::clear_peer_reach(
+                &reach, &config, "srv",
+            );
             done_tx.send(()).unwrap();
             outcome
         });

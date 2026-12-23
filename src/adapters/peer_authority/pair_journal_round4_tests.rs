@@ -169,7 +169,8 @@ fn a_clear_leaves_a_revision_bearing_tombstone_that_fences_an_aba() {
     assert_eq!(grant.route_base, "none", "proving began on nothing");
     // Absence, written and cleared again: the same absence to a reader of content.
     record_peer_reach(&fx.reach(), &fx.config(), "srv", &peer(3), &address, 1).unwrap();
-    crate::adapters::peer_authority::p2p_reach::clear_peer_reach(&fx.reach(), &fx.config(), "srv").unwrap();
+    crate::adapters::peer_authority::p2p_reach::clear_peer_reach(&fx.reach(), &fx.config(), "srv")
+        .unwrap();
     assert!(
         fx.entry("srv").is_none(),
         "premise: the entry is gone again"
@@ -335,8 +336,12 @@ fn interrupted(fx: &Fx, shape: Shape, standing: Standing) -> (Grant, Option<Peer
             edit_entry_keeping_revision(&fx.reach(), "srv", |entry| {
                 entry.rev = "a-newer-builds-revision".to_owned();
             });
-            crate::adapters::peer_authority::p2p_reach::clear_peer_reach(&fx.reach(), &fx.config(), "srv")
-                .expect("clear");
+            crate::adapters::peer_authority::p2p_reach::clear_peer_reach(
+                &fx.reach(),
+                &fx.config(),
+                "srv",
+            )
+            .expect("clear");
         }
         _ => {}
     }
@@ -389,7 +394,12 @@ fn interrupted(fx: &Fx, shape: Shape, standing: Standing) -> (Grant, Option<Peer
 /// An independent (ticket-imported, unpaired) entry the way an earlier build wrote it,
 /// with no identity.
 fn legacy_independent(fx: &Fx, address: &PeerAddress, stamp: i64) {
-    crate::adapters::peer_authority::p2p_reach::legacy_paired_entry(&fx.reach(), "srv", address, stamp);
+    crate::adapters::peer_authority::p2p_reach::legacy_paired_entry(
+        &fx.reach(),
+        "srv",
+        address,
+        stamp,
+    );
     edit_entry_keeping_revision(&fx.reach(), "srv", |entry| entry.paired = false);
 }
 
@@ -859,7 +869,11 @@ fn an_empty_import_clear_refuses_when_the_alias_no_longer_pins_the_confirmed_key
     record_peer_reach(&fx.reach(), &fx.config(), "srv", &peer(3), &stale, 1).unwrap();
     let judged = route_identity(&fx.reach(), "srv").unwrap();
     let rev = fx.entry("srv").expect("entry").rev;
-    crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(&fx.config(), "srv").unwrap();
+    crate::adapters::peer_authority::p2p_config::remove_peer_from_workspace_config(
+        &fx.config(),
+        "srv",
+    )
+    .unwrap();
     pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(4)).unwrap();
     assert_eq!(
         clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),

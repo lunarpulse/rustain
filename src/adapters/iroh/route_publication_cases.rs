@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::adapters::peer_authority::raw::p2p_config::P2pConfigWriteLock;
 use crate::adapters::peer_authority::PairJournal;
+use crate::adapters::peer_authority::raw::p2p_config::P2pConfigWriteLock;
 use crate::adapters::peer_authority::raw::pair_journal::round8_tests::{OTHER_RELAY, run_scenario};
 use crate::adapters::peer_authority::{self as authority, WorkspaceRouteAuthority};
 use crate::domain::models::{PinnedKey, RelayMode};

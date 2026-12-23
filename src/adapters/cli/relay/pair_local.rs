@@ -51,9 +51,9 @@ use crate::adapters::cli::relay::pair_publish::{
     serve_socket,
 };
 use crate::adapters::cli::relay::pair_register::{Registrar, RegistrarConfig, SocketLink};
-use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
 use crate::adapters::pair_rendezvous::{ServerHandle, serve};
 use crate::adapters::pair_tls::{RunAuthority, TlsScope, ca_digest};
+use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
 use crate::adapters::relay_admission::safe;
 use crate::domain::services::pairing::{Hex, PublicKey};
 

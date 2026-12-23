@@ -30,9 +30,9 @@ use crate::adapters::cli::peer::PeerAction;
 use crate::adapters::cli::peer::rows;
 use crate::adapters::cli::peer::{add, invite, list, ping, reaffirm, revoke, show};
 use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
+use crate::adapters::peer_authority;
 use crate::adapters::peer_authority::RouteClear;
 use crate::adapters::peer_authority::{JournalError, PairJournal, RevokeOutcome};
-use crate::adapters::peer_authority;
 use crate::adapters::tui::decision_queue::{self, PendingPeerAdd};
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::{
@@ -3007,7 +3007,9 @@ mod tests {
         let reach = workspace_p2p_reach_path(dir.path());
         std::fs::create_dir_all(reach.parent().expect("parent")).expect("dir");
         let address = PeerAddress::from_bytes(b"x".to_vec()).expect("address");
-        crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(&reach, "srv", &address, 1);
+        crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(
+            &reach, "srv", &address, 1,
+        );
         let peer = crate::domain::models::PeerTicket::mint(
             &ed25519_dalek::SigningKey::from_bytes(&[2; 32]),
             Vec::new(),
@@ -3018,19 +3020,24 @@ mod tests {
         .offered_key
         .peer_id()
         .expect("peer id");
-        let identity = crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read");
+        let identity =
+            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+                .expect("read");
         assert_ne!(identity, "none");
         pin_peer_in_workspace_config(&config, "srv", &test_key(2)).expect("the confirmed key");
         // The read failed when the key was judged: nothing is cleared.
         let problem = write_imported_reach(dir.path(), &config, "srv", &peer, None, None);
         assert!(problem.is_some_and(|text| text.contains("could not be read")));
         assert_eq!(
-            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+                .expect("read"),
             identity,
             "an unconditional clear removed the entry"
         );
         // A route replaced since the key was judged survives a clear judged on the old one.
-        crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(&reach, "srv", &address, 2);
+        crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(
+            &reach, "srv", &address, 2,
+        );
         let problem =
             write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&identity));
         assert!(
@@ -3038,13 +3045,16 @@ mod tests {
             "a refused clear on a changed route is reported, not swallowed"
         );
         assert_ne!(
-            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+                .expect("read"),
             "none",
             "a successor's route was cleared by a stale judgement"
         );
         // The alias pins another key than the one this import confirmed: nothing is cleared
         // and the operator is told.
-        let current = crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read");
+        let current =
+            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+                .expect("read");
         remove_peer_from_workspace_config(&config, "srv").expect("unpin");
         pin_peer_in_workspace_config(&config, "srv", &test_key(3)).expect("another key");
         let problem = write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&current));
@@ -3053,14 +3063,16 @@ mod tests {
             "a clear for a key the alias no longer pins was silent"
         );
         assert_eq!(
-            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read"),
+            crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+                .expect("read"),
             current,
             "the entry of an alias that names another key was cleared"
         );
         remove_peer_from_workspace_config(&config, "srv").expect("unpin");
         pin_peer_in_workspace_config(&config, "srv", &test_key(2)).expect("the confirmed key");
         // Control: judged on the current identity, the clear happens.
-        let now = crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv").expect("read");
+        let now = crate::adapters::peer_authority::raw::p2p_reach::route_identity(&reach, "srv")
+            .expect("read");
         assert!(
             write_imported_reach(dir.path(), &config, "srv", &peer, None, Some(&now)).is_none()
         );
@@ -3303,7 +3315,10 @@ mod tests {
                 let intent = journal.stage_commit(&ceremony(1)).unwrap();
                 // The crash: route staged, pin not yet published.
                 let lock =
-                    crate::adapters::peer_authority::raw::p2p_config::P2pConfigWriteLock::acquire(&config_path).unwrap();
+                    crate::adapters::peer_authority::raw::p2p_config::P2pConfigWriteLock::acquire(
+                        &config_path,
+                    )
+                    .unwrap();
                 crate::adapters::peer_authority::raw::p2p_reach::stage_paired_reach_locked(
                     &reach_path,
                     "srv",
@@ -3426,7 +3441,12 @@ mod tests {
                 )
                 .unwrap();
             journal.commit(&ceremony(1)).unwrap();
-            let owner = |alias| crate::adapters::peer_authority::raw::p2p_reach::owner_routing(workspace.path(), alias);
+            let owner = |alias| {
+                crate::adapters::peer_authority::raw::p2p_reach::owner_routing(
+                    workspace.path(),
+                    alias,
+                )
+            };
             assert_eq!(
                 owner("srv"),
                 crate::adapters::peer_authority::OwnerRouting::Owner
@@ -4650,7 +4670,10 @@ mod owner_tests {
             }
             assert!(!a.transport.has_route(&b_id), "the legacy route went live");
             assert_eq!(
-                crate::adapters::peer_authority::raw::p2p_config::peer_dial_verdict_from_workspace(a.dir.path(), &b_id),
+                crate::adapters::peer_authority::raw::p2p_config::peer_dial_verdict_from_workspace(
+                    a.dir.path(),
+                    &b_id
+                ),
                 crate::domain::services::peer_dial::PeerDialVerdict::Admit,
                 "the operator's pin is untouched"
             );
@@ -4706,8 +4729,11 @@ mod owner_tests {
             }
             assert!(a.transport.has_route(&b_id));
             // Once the pin is gone, the removal reconciles it.
-            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(&a.config(), "b")
-                .expect("revoke");
+            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
+                &a.config(),
+                "b",
+            )
+            .expect("revoke");
             assert!(matches!(
                 owner
                     .handle(PeerOwnerRequest::RemoveRoute {
@@ -4777,8 +4803,11 @@ mod owner_tests {
             assert!(!batch_still_trusted(&a.transport, a.dir.path(), &b_id, start).await);
             let start = a.transport.route_generation(&b_id);
             // So does the revoke.
-            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(&a.config(), "b")
-                .expect("revoke");
+            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
+                &a.config(),
+                "b",
+            )
+            .expect("revoke");
             assert!(!batch_still_trusted(&a.transport, a.dir.path(), &b_id, start).await);
         })
         .await
@@ -4817,8 +4846,11 @@ mod owner_tests {
                 "the stage did not wait for the reconciliation in flight"
             );
             // The revoke lands while it waits.
-            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(&a.config(), "b")
-                .expect("revoke");
+            crate::adapters::peer_authority::raw::p2p_config::remove_peer_from_workspace_config(
+                &a.config(),
+                "b",
+            )
+            .expect("revoke");
             drop(in_flight);
             let outcome = staging.await.expect("join");
             assert!(
@@ -4862,20 +4894,25 @@ mod owner_tests {
             // path instead of the agreed relay (the authorized route stays exactly the
             // pairing's own write: same revision, same agreed relay).
             let direct = b.transport.local_address().expect("address");
-            crate::adapters::peer_authority::raw::p2p_reach::edit_entry_keeping_revision(&reach_path, "b", |entry| {
-                let mut bundle: serde_json::Value =
-                    serde_json::from_slice(entry.address.as_bytes()).expect("bundle");
-                let direct: serde_json::Value =
-                    serde_json::from_slice(direct.as_bytes()).expect("direct");
-                for addr in direct["addrs"].as_array().expect("addrs") {
-                    bundle["addrs"]
-                        .as_array_mut()
-                        .expect("addrs")
-                        .push(addr.clone());
-                }
-                entry.address = PeerAddress::from_bytes(serde_json::to_vec(&bundle).expect("json"))
-                    .expect("address");
-            });
+            crate::adapters::peer_authority::raw::p2p_reach::edit_entry_keeping_revision(
+                &reach_path,
+                "b",
+                |entry| {
+                    let mut bundle: serde_json::Value =
+                        serde_json::from_slice(entry.address.as_bytes()).expect("bundle");
+                    let direct: serde_json::Value =
+                        serde_json::from_slice(direct.as_bytes()).expect("direct");
+                    for addr in direct["addrs"].as_array().expect("addrs") {
+                        bundle["addrs"]
+                            .as_array_mut()
+                            .expect("addrs")
+                            .push(addr.clone());
+                    }
+                    entry.address =
+                        PeerAddress::from_bytes(serde_json::to_vec(&bundle).expect("json"))
+                            .expect("address");
+                },
+            );
             assert!(
                 journal.is_paired("b"),
                 "premise: an authorized pairing route"
@@ -4890,11 +4927,18 @@ mod owner_tests {
             assert!(text.contains("not through the relay agreed"), "{text}");
             // The route another writer overwrote it with (same key, direct, marked paired,
             // a revision of its own) is not the pairing's and does not qualify as one.
-            crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(&reach_path, "b", &direct, 2);
+            crate::adapters::peer_authority::raw::p2p_reach::legacy_paired_entry(
+                &reach_path,
+                "b",
+                &direct,
+                2,
+            );
             assert!(
                 !journal.is_paired("b")
-                    && crate::adapters::peer_authority::raw::p2p_reach::owner_routing(a.dir.path(), "b")
-                        == crate::adapters::peer_authority::OwnerRouting::Ordinary,
+                    && crate::adapters::peer_authority::raw::p2p_reach::owner_routing(
+                        a.dir.path(),
+                        "b"
+                    ) == crate::adapters::peer_authority::OwnerRouting::Ordinary,
                 "an overwritten route kept the pairing's standing"
             );
         })
@@ -4963,20 +5007,24 @@ mod owner_tests {
     /// exchange can reach the peer without a relay that does not exist.
     fn add_direct_address(reach_path: &std::path::Path, alias: &str, target: &IrohPeerTransport) {
         let direct = target.local_address().expect("address");
-        crate::adapters::peer_authority::raw::p2p_reach::edit_entry_keeping_revision(reach_path, alias, |entry| {
-            let mut bundle: serde_json::Value =
-                serde_json::from_slice(entry.address.as_bytes()).expect("bundle");
-            let direct: serde_json::Value =
-                serde_json::from_slice(direct.as_bytes()).expect("direct");
-            for addr in direct["addrs"].as_array().expect("addrs") {
-                bundle["addrs"]
-                    .as_array_mut()
-                    .expect("addrs")
-                    .push(addr.clone());
-            }
-            entry.address = PeerAddress::from_bytes(serde_json::to_vec(&bundle).expect("json"))
-                .expect("address");
-        });
+        crate::adapters::peer_authority::raw::p2p_reach::edit_entry_keeping_revision(
+            reach_path,
+            alias,
+            |entry| {
+                let mut bundle: serde_json::Value =
+                    serde_json::from_slice(entry.address.as_bytes()).expect("bundle");
+                let direct: serde_json::Value =
+                    serde_json::from_slice(direct.as_bytes()).expect("direct");
+                for addr in direct["addrs"].as_array().expect("addrs") {
+                    bundle["addrs"]
+                        .as_array_mut()
+                        .expect("addrs")
+                        .push(addr.clone());
+                }
+                entry.address = PeerAddress::from_bytes(serde_json::to_vec(&bundle).expect("json"))
+                    .expect("address");
+            },
+        );
     }
 
     /// Run `request` on `owner` for at most `limit`: a ping to a host that has no ingress

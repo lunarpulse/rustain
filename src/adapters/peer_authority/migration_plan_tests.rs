@@ -55,7 +55,10 @@ fn a_ceremony_only_pin_is_planned_for_conditional_removal_and_nothing_is_written
     let key = peer(3).as_str().to_owned();
     assert_eq!(pairing.tuple.alias, "srv");
     assert_eq!(pairing.tuple.peer, key);
-    assert!(!pairing.tuple.route_rev.is_empty(), "the exact route revision");
+    assert!(
+        !pairing.tuple.route_rev.is_empty(),
+        "the exact route revision"
+    );
     assert_eq!(pairing.expected_roster_key, key);
     assert_eq!(pairing.ownership, PinOwnership::CeremonyOnly);
     assert_eq!(pairing.route, RouteStanding::Exact);
@@ -200,7 +203,11 @@ fn an_unconfirmed_snapshot_is_never_an_empty_plan() {
     dir_sync_fault::heal(&fx.rustain());
     let healed = plan_migration(fx.ws());
     assert_eq!(healed.status, PlanStatus::Confirmed);
-    assert_eq!(healed.pairings.len(), 1, "control: the healed retry plans it");
+    assert_eq!(
+        healed.pairings.len(),
+        1,
+        "control: the healed retry plans it"
+    );
 }
 
 /// A workspace that never paired is confirmed empty, whatever operator pins it holds.

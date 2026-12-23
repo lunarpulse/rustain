@@ -423,8 +423,7 @@ fn ac4_an_entry_recorded_before_the_mode_changed_is_not_dialed_after_it() {
     let key = PeerTicket::mint(&signing_key(3), Vec::new(), i64::MAX, None)
         .expect("ticket")
         .offered_key;
-    rustain::adapters::peer_authority::pin(&config_path, "b", &key)
-        .expect("pin");
+    rustain::adapters::peer_authority::pin(&config_path, "b", &key).expect("pin");
     let id = key.peer_id().expect("peer id");
     rustain::adapters::peer_authority::record_route(
         &reach_path,
@@ -894,9 +893,12 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
     let established = tokio::time::timeout(DEADLINE, await_relay_address(&transport))
         .await
         .expect("the endpoint adopts the configured relay");
-    let wrote =
-        rustain::adapters::peer_authority::publish_own_address_on_change(&reach_path, &established, 1)
-            .expect("re-publish");
+    let wrote = rustain::adapters::peer_authority::publish_own_address_on_change(
+        &reach_path,
+        &established,
+        1,
+    )
+    .expect("re-publish");
     assert!(wrote, "an address that changed must be written");
 
     // (e) ⚑ WRITE-ON-CHANGE, the bound the word "bounded" was not holding. A
@@ -904,9 +906,12 @@ async fn ac3_a_relay_composed_host_republishes_the_relay_it_actually_got() {
     // store is rewritten and fsynced each time, and a `peer invite` landing
     // mid-flap mints a freshly signed, unexpired ticket naming a dead relay.
     let bytes_after_write = std::fs::read(&reach_path).expect("read store");
-    let again =
-        rustain::adapters::peer_authority::publish_own_address_on_change(&reach_path, &established, 2)
-            .expect("idempotent re-publish");
+    let again = rustain::adapters::peer_authority::publish_own_address_on_change(
+        &reach_path,
+        &established,
+        2,
+    )
+    .expect("idempotent re-publish");
     assert!(!again, "an unchanged address must not rewrite the store");
     assert_eq!(
         std::fs::read(&reach_path).expect("read store"),
@@ -959,7 +964,8 @@ async fn ac3_a_disabled_host_writes_the_record_it_always_wrote() {
     .await
     .expect("bind");
     let address = transport.local_address().expect("address");
-    rustain::adapters::peer_authority::publish_own_address(&reach_path, &address, 0).expect("publish");
+    rustain::adapters::peer_authority::publish_own_address(&reach_path, &address, 0)
+        .expect("publish");
     let shipped = std::fs::read(&reach_path).expect("read store");
 
     assert!(

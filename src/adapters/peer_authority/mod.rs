@@ -65,18 +65,18 @@ use std::time::Duration;
 mod migration_plan;
 #[cfg(not(test))]
 mod p2p_config;
-#[cfg(not(test))]
-mod p2p_reach;
-#[cfg(not(test))]
-mod pair_journal;
-#[cfg(not(test))]
-mod pin_provenance;
 #[cfg(test)]
 pub(crate) mod p2p_config;
+#[cfg(not(test))]
+mod p2p_reach;
 #[cfg(test)]
 pub(crate) mod p2p_reach;
+#[cfg(not(test))]
+mod pair_journal;
 #[cfg(test)]
 pub(crate) mod pair_journal;
+#[cfg(not(test))]
+mod pin_provenance;
 #[cfg(test)]
 pub(crate) mod pin_provenance;
 
@@ -89,14 +89,14 @@ use crate::domain::services::pairing::{AuthorityTuple, GrantState};
 use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_dial_verdict};
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
+pub use self::migration_plan::{
+    LeftAlone, MigrationPlan, MigrationStep, PinOwnership, PlanStatus, PlannedPairing, RosterAfter,
+    RouteStanding,
+};
 pub use self::p2p_reach::{OwnerRouting, PeerDialMap, RouteClear};
 pub use self::pair_journal::{
     BoottimeClock, JournalError, Known, PairJournal, ReaffirmOutcome, RegistrarStore,
     RevokeOutcome, Saved,
-};
-pub use self::migration_plan::{
-    LeftAlone, MigrationPlan, MigrationStep, PinOwnership, PlanStatus, PlannedPairing,
-    RosterAfter, RouteStanding,
 };
 pub(crate) use self::pair_journal::{Snapshot, monotonic_reading};
 

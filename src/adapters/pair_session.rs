@@ -40,9 +40,9 @@ use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
 };
-use crate::adapters::peer_authority::{JournalError, Known, PairJournal, Saved};
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
+use crate::adapters::peer_authority::{JournalError, Known, PairJournal, Saved};
 use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
 use crate::domain::services::pairing::{
     AuthorityTuple, CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase,
@@ -1792,8 +1792,10 @@ mod tests {
                 public_key(&key(5)).0,
             );
             let pinned = crate::domain::models::PinnedKey::parse("EdDSA", x, None).expect("key");
-            crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(&config, "agent-x", &pinned)
-                .expect("pin");
+            crate::adapters::peer_authority::raw::p2p_config::pin_peer_in_workspace_config(
+                &config, "agent-x", &pinned,
+            )
+            .expect("pin");
             let newer = crate::adapters::iroh::relay_only_address(
                 &public_key(&key(5)).0,
                 "https://refreshed.example/",

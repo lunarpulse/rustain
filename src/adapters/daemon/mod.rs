@@ -1676,7 +1676,8 @@ mod p2p_listener_composition_tests {
         .await
         .expect("compose the production listener");
 
-        let state = crate::adapters::peer_authority::raw::p2p_reach::load_workspace_p2p_reach(&reach_path);
+        let state =
+            crate::adapters::peer_authority::raw::p2p_reach::load_workspace_p2p_reach(&reach_path);
         let own = state
             .own()
             .expect("binding the listener must publish this host's reach");

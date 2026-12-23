@@ -833,7 +833,9 @@ fn the_writer_rejects_blank_aliases_and_treats_kid_as_metadata() {
 
 #[test]
 fn the_loader_and_writer_refuse_one_identity_under_two_aliases() {
-    use rustain::adapters::peer_authority::{pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config};
+    use rustain::adapters::peer_authority::{
+        pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
+    };
     use rustain::domain::models::P2pConfigState;
 
     let key = pinned_key_of(&fresh_ticket(153));
@@ -866,7 +868,9 @@ fn the_loader_and_writer_refuse_one_identity_under_two_aliases() {
 fn concurrent_config_rewrites_preserve_every_successful_update() {
     use std::sync::{Arc, Barrier};
 
-    use rustain::adapters::peer_authority::{pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config};
+    use rustain::adapters::peer_authority::{
+        pin as pin_peer_in_workspace_config, roster_at as load_workspace_p2p_config,
+    };
     use rustain::domain::models::P2pConfigState;
 
     const WRITERS: usize = 8;
