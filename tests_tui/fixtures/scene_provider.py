@@ -462,6 +462,70 @@ def _turn_sse(scene: Scene, persona: str, number: int, turn: dict) -> bytes:
     return bytes(out)
 
 
+# A peer block's header and footer, exactly as the product renders them
+# (`DeliveryItem::model_block`): the thread and message ids are minted at run time, so a
+# scene names them by placeholder in a tool_use `input` string and the stub fills them in
+# from the request it is answering, the way a model that read the block would.
+#   {{peer_ref}}          THREAD/MESSAGE of the last peer block anywhere in the request
+#   {{peer_ref:SNIPPET}}  THREAD/MESSAGE of the last block whose text contains SNIPPET
+_PEER_BLOCK = re.compile(
+    r"\[peer message from [^|\]]*\| thread (\S+) \| message (\S+) \|.*?\[end of peer message \2\]",
+    re.DOTALL,
+)
+_PEER_REF = re.compile(r"\{\{peer_ref(?::([^}]*))?\}\}")
+# `{{echoed_ref:MARKER}}`: the THREAD/MESSAGE the scene's own earlier assistant text wrote down
+# after MARKER (a model that noted an id in its text, since a block rides one request only).
+_ECHOED_REF = re.compile(r"\{\{echoed_ref:([^}]*)\}\}")
+
+
+def _peer_blocks(request_text: str) -> list[dict]:
+    """The peer blocks of a request, for the log: header line and the block's own text."""
+    return [{"header": m.group(0).split("\n", 1)[0], "text": m.group(0)}
+            for m in _PEER_BLOCK.finditer(request_text)]
+
+
+def _history_text(body: dict) -> str:
+    """Every string of the conversation so far: a block read earlier in the turn is still
+    in the request, and the model may answer it later."""
+    return "\n".join(_request_strings(body.get("messages")))
+
+
+def _bind_peer_refs(turn: dict, request_text: str) -> dict:
+    blocks = [(m.group(1) + "/" + m.group(2), m.group(0)) for m in _PEER_BLOCK.finditer(request_text)]
+
+    def resolve(match: "re.Match[str]") -> str:
+        needle = match.group(1)
+        for ref, text in reversed(blocks):
+            if needle is None or needle in text:
+                return ref
+        return match.group(0)  # unbound: the product refuses it, visibly
+
+    def resolve_echo(match: "re.Match[str]") -> str:
+        found = re.findall(re.escape(match.group(1)) + r" (t-[0-9a-f]+/m-[0-9a-f]+)", request_text)
+        return found[-1] if found else match.group(0)
+
+    def bind(text: str) -> str:
+        return _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text))
+
+    def walk(value):
+        if isinstance(value, str):
+            return bind(value)
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return value
+
+    bound = dict(turn)
+    bound["content"] = [
+        {**block, "input": walk(block["input"])} if block.get("type") == "tool_use"
+        else {**block, "text": bind(block["text"])} if block.get("type") == "text"
+        else block
+        for block in turn["content"]
+    ]
+    return bound
+
+
 def _desync_sse(reason: str) -> bytes:
     return _event({"type": "error", "error": {"type": "scene_desync", "message": reason}})
 
@@ -997,6 +1061,13 @@ class SceneHandler(BaseHTTPRequestHandler):
             "tool_results": tool_results,
             "desync": turn is None,
         }
+        peer_blocks = _peer_blocks(haystack)  # this request's own newest message only
+        if peer_blocks:
+            row["peer_blocks"] = peer_blocks
+        history_blocks = _peer_blocks(_history_text(body))
+        if history_blocks:
+            # Every block anywhere in the request (a block read earlier is still carried or not).
+            row["history_peer_blocks"] = [b["header"] for b in history_blocks]
         observation = _request_observation(body, haystack, self.scene.request_observations)
         if observation is not None:
             if self.scene.observe_tool_results:
@@ -1008,7 +1079,9 @@ class SceneHandler(BaseHTTPRequestHandler):
             self.state.mark_failure()
             self._respond_or_mark(200, "text/event-stream", _desync_sse(reason))
             return
-        self._respond_or_mark(200, "text/event-stream", _turn_sse(self.scene, persona, number, turn))
+        self._respond_or_mark(
+            200, "text/event-stream",
+            _turn_sse(self.scene, persona, number, _bind_peer_refs(turn, _history_text(body))))
 
     # ── the OpenAI-compat wire (Story 19.9 A11) ──────────────────────────
     def _openai_completions(self) -> None:
