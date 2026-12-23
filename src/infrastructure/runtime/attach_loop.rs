@@ -830,7 +830,9 @@ pub fn apply_client_event(
             adapter,
             state: link,
         } => crate::adapters::tui::adapters_window::apply_channel_link(state, adapter, link),
-        RawEventKind::AgentRoster(view) => crate::adapters::tui::attached_roster::apply(state, view),
+        RawEventKind::AgentRoster(view) => {
+            crate::adapters::tui::attached_roster::apply(state, view)
+        }
         // ModeChanged/SystemNotice/Tool/DomainEvent/ChannelLinkChanged handled above; everything
         // else (Approval/Mcp*/Capability/ConfigReloaded + any future variant)
         // is not acted on by the thin client — ignore gracefully, never panic.

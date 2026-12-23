@@ -86,11 +86,7 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
         None
     };
     let (roster, agents) = agent_facts(state, host);
-    let asks = attention::strip_names(
-        roster,
-        state.attention.settled(),
-        host == Host::Local,
-    );
+    let asks = attention::strip_names(roster, state.attention.settled(), host == Host::Local);
     if host == Host::Attached {
         // The daemon's roster (a writer's rows, a mirror's counts) is the one agent fact the
         // attached host projects; tasks stay local (A20).

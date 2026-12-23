@@ -309,7 +309,13 @@ mod tests {
             .collect();
         assert_eq!(rows, roster);
         let mirror = AgentRosterView::for_mirror(&roster);
-        assert_eq!(mirror.counts, RosterCounts { total: 2, running: 1 });
+        assert_eq!(
+            mirror.counts,
+            RosterCounts {
+                total: 2,
+                running: 1
+            }
+        );
         let json = serde_json::to_string(&mirror).expect("encode");
         assert!(!json.contains("rows"), "no row key on the wire: {json}");
         for name in ["\"a\"", "\"b\"", roster[0].agent_id.as_str()] {
@@ -322,7 +328,9 @@ mod tests {
         let mut wire = row("a", NodeState::Running).to_wire();
         assert_eq!(wire.ownership, WireOwnershipKind::Owned);
         let json = serde_json::to_string(&wire).expect("encode");
-        assert!(serde_json::from_str::<WireAgentRow>(&json.replace("\"owned\"", "\"self_\"")).is_err());
+        assert!(
+            serde_json::from_str::<WireAgentRow>(&json.replace("\"owned\"", "\"self_\"")).is_err()
+        );
         wire.ownership = WireOwnershipKind::Peer;
         assert_eq!(wire.into_view().ownership, OwnershipKind::Peer);
     }

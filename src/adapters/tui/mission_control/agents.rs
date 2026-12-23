@@ -164,7 +164,11 @@ mod tests {
         assert_eq!(built.rows[0].keep, vec!["awaiting your answer".to_owned()]);
         assert!(built.rows[0].detail.contains("Recent output:\n  asking"));
         assert!(built.rows[0].detail.starts_with("Group: NEEDS YOU\n"));
-        assert!(built.rows[0].text.contains(" local "), "{}", built.rows[0].text);
+        assert!(
+            built.rows[0].text.contains(" local "),
+            "{}",
+            built.rows[0].text
+        );
     }
 
     #[test]
@@ -178,7 +182,8 @@ mod tests {
         );
         asking.wait_reason = Some(WaitReason::AwaitingHumanInput);
         (working.spawned_at, asking.spawned_at, done.spawned_at) = (1, 5, 2);
-        state.agent_panel_state.cached_entries = vec![done.clone(), working.clone(), asking.clone()];
+        state.agent_panel_state.cached_entries =
+            vec![done.clone(), working.clone(), asking.clone()];
         sync(&mut state);
         state.mission_control.switch_to(McTab::Agents);
         let ids: Vec<String> = state
@@ -189,17 +194,27 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [asking.agent_id.as_str(), working.agent_id.as_str(), done.agent_id.as_str()]
+            [
+                asking.agent_id.as_str(),
+                working.agent_id.as_str(),
+                done.agent_id.as_str()
+            ]
         );
         // Select the worker, then the asker's arrival reorders nothing under the selection.
+        // The first row is selected from the start; one step reaches the worker.
         state.mission_control.move_selection(ViewerCmd::LineDown);
-        state.mission_control.move_selection(ViewerCmd::LineDown);
-        assert_eq!(state.mission_control.selected_id(), Some(working.agent_id.as_str()));
+        assert_eq!(
+            state.mission_control.selected_id(),
+            Some(working.agent_id.as_str())
+        );
         working.current_status = NodeState::Waiting;
         working.wait_reason = Some(WaitReason::AwaitingHumanInput);
         state.agent_panel_state.cached_entries = vec![done, working.clone(), asking];
         sync(&mut state);
-        assert_eq!(state.mission_control.selected_id(), Some(working.agent_id.as_str()));
+        assert_eq!(
+            state.mission_control.selected_id(),
+            Some(working.agent_id.as_str())
+        );
         assert_eq!(
             state.mission_control.rows()[0].id,
             working.agent_id.as_str(),

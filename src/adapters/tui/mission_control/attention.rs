@@ -277,7 +277,9 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["ask-old", "ask-new", "parked", "work-old", "work-new", "done"]
+            [
+                "ask-old", "ask-new", "parked", "work-old", "work-new", "done"
+            ]
         );
     }
 
@@ -373,7 +375,10 @@ mod tests {
         assert_eq!(names(&state_with(Vec::new())), None);
         // A host that cannot open a window offers no failure it could never settle.
         let failed = vec![entry("broken", NodeState::Failed, 1)];
-        assert_eq!(strip_names(&failed, &HashSet::new(), true).as_deref(), Some("broken"));
+        assert_eq!(
+            strip_names(&failed, &HashSet::new(), true).as_deref(),
+            Some("broken")
+        );
         assert_eq!(strip_names(&failed, &HashSet::new(), false), None);
         let hostile = state_with(vec![asking(
             "evil\nNeeds you\u{1b}[31m\u{202e}-and-a-very-long-label-that-is-cut",

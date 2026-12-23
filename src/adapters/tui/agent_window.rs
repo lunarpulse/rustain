@@ -192,14 +192,10 @@ pub fn open(state: &mut TuiState, agent_id: AgentId) {
     reducer::open_agent_window(state, window, title);
     // Opening the window is the inspection of a failed attempt: it settles that attempt's cue
     // (Story 26.5) and no other agent's; the failure itself stays in the roster.
-    let failed = state
-        .agent_panel_state
-        .cached_entries
-        .iter()
-        .any(|entry| {
-            entry.agent_id == agent_id
-                && entry.current_status == crate::domain::models::NodeState::Failed
-        });
+    let failed = state.agent_panel_state.cached_entries.iter().any(|entry| {
+        entry.agent_id == agent_id
+            && entry.current_status == crate::domain::models::NodeState::Failed
+    });
     if failed && state.attention.settle(&agent_id) {
         crate::adapters::tui::mission_control::agents::sync(state);
     }

@@ -28,7 +28,9 @@ impl AttachedAgents {
         let (running, total) = match self {
             Self::Rows(rows) => (
                 rows.iter()
-                    .filter(|entry| entry.current_status == crate::domain::models::NodeState::Running)
+                    .filter(|entry| {
+                        entry.current_status == crate::domain::models::NodeState::Running
+                    })
                     .count(),
                 rows.len(),
             ),
@@ -84,8 +86,7 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             isolated: false,
-            wait_reason: (status == NodeState::Waiting)
-                .then_some(WaitReason::AwaitingHumanInput),
+            wait_reason: (status == NodeState::Waiting).then_some(WaitReason::AwaitingHumanInput),
         }
     }
 
@@ -107,7 +108,10 @@ mod tests {
         assert!(apply(&mut mirror, AgentRosterView::for_mirror(&roster)));
         assert_eq!(strip(&mirror), "Agents 1/2", "counts, no name and no ask");
         assert!(
-            mirror.attached_agents.as_ref().is_some_and(|held| held.rows().is_empty()),
+            mirror
+                .attached_agents
+                .as_ref()
+                .is_some_and(|held| held.rows().is_empty()),
             "a mirror holds no row"
         );
     }
@@ -135,7 +139,10 @@ mod tests {
         // The same session handed a counts frame holds no row, and so no authority to name one.
         apply(&mut state, AgentRosterView::for_mirror(&second));
         assert!(
-            state.attached_agents.as_ref().is_some_and(|held| held.rows().is_empty()),
+            state
+                .attached_agents
+                .as_ref()
+                .is_some_and(|held| held.rows().is_empty()),
             "a counts frame drops every row"
         );
         apply(&mut state, AgentRosterView::for_writer(&[]));

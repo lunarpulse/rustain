@@ -267,7 +267,10 @@ async fn an_attach_is_sent_the_daemons_roster_the_writer_rows_the_mirror_counts_
         (2, 1, None)
     );
     for secret in ["worker", "asker", worker.as_str(), asker.as_str()] {
-        assert!(!bytes.contains(secret), "{secret} reached a mirror: {bytes}");
+        assert!(
+            !bytes.contains(secret),
+            "{secret} reached a mirror: {bytes}"
+        );
     }
 
     // A peer is a remote session viewer, not a trusted-local attach client.

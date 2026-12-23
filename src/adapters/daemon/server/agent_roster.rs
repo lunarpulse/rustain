@@ -24,9 +24,8 @@ pub(super) fn is_roster_change(event: &AppEvent) -> bool {
         return false;
     };
     match event {
-        CapabilityEvent::Registered { capability } | CapabilityEvent::Deregistered { capability } => {
-            capability.protocol == "subagent"
-        }
+        CapabilityEvent::Registered { capability }
+        | CapabilityEvent::Deregistered { capability } => capability.protocol == "subagent",
         CapabilityEvent::Updated { new, .. } => new.protocol == "subagent",
     }
 }
@@ -178,7 +177,10 @@ mod tests {
             ConnectionTier::TrustedLocal,
         );
         let mut peer = register(&mut registry, 3, AttachMode::ReadOnly, ConnectionTier::Peer);
-        let roster = vec![row("alpha", NodeState::Running), row("beta", NodeState::Waiting)];
+        let roster = vec![
+            row("alpha", NodeState::Running),
+            row("beta", NodeState::Waiting),
+        ];
         assert!(registry.publish_agent_roster(roster.clone()).is_empty());
         let rows = received(&mut writer).expect("the writer is sent the roster");
         assert_eq!(

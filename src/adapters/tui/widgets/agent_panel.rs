@@ -164,7 +164,9 @@ pub fn spend_text(entry: &AgentRowView) -> Option<String> {
     if let Some(cost) = priced_cost(entry)
         && (cost > 0.0 || entry.tokens_in > 0 || entry.tokens_out > 0)
     {
-        return Some(crate::adapters::tui::widgets::usage_panel::format_cost(cost));
+        return Some(crate::adapters::tui::widgets::usage_panel::format_cost(
+            cost,
+        ));
     }
     let tokens = u64::from(entry.tokens_in) + u64::from(entry.tokens_out);
     (tokens > 0).then(|| format!("{tokens} tok"))
@@ -349,7 +351,10 @@ mod tests {
             ownership: OwnershipKind::Peer,
             ..make_entry("remote", 1, NodeState::Running)
         };
-        assert_eq!(row_text(&peer, ""), "\u{25B6} \u{25C7} remote remote running");
+        assert_eq!(
+            row_text(&peer, ""),
+            "\u{25B6} \u{25C7} remote remote running"
+        );
     }
 
     #[test]
@@ -439,7 +444,11 @@ mod tests {
     #[test]
     fn story26_5_a_row_says_whose_agent_it_is_and_what_it_spent() {
         let mut entry = make_entry("coder", 1, NodeState::Running);
-        assert_eq!(spend_text(&entry), None, "no usage reported, no spend claimed");
+        assert_eq!(
+            spend_text(&entry),
+            None,
+            "no usage reported, no spend claimed"
+        );
         entry.tokens_in = 700;
         entry.tokens_out = 50;
         assert_eq!(spend_text(&entry).as_deref(), Some("750 tok"));
@@ -452,8 +461,15 @@ mod tests {
             ..make_entry("srv", 1, NodeState::Running)
         };
         assert_eq!(where_word(peer.ownership), "remote");
-        assert!(facts(&peer, std::slice::from_ref(&peer)).contains("Ownership: \u{25C7} peer, not owned"));
-        assert!(compact_text(&entry).ends_with("coder local"), "{}", compact_text(&entry));
+        assert!(
+            facts(&peer, std::slice::from_ref(&peer))
+                .contains("Ownership: \u{25C7} peer, not owned")
+        );
+        assert!(
+            compact_text(&entry).ends_with("coder local"),
+            "{}",
+            compact_text(&entry)
+        );
     }
 
     #[test]

@@ -882,7 +882,7 @@ async fn hub_copy_takes_the_selected_row_or_its_detail() {
         .map(|row| row.detail.clone())
         .expect("a selected row");
     assert!(
-        want_detail.starts_with("Agent: reviewer-agent"),
+        want_detail.starts_with("Group: WORKING\nAgent: reviewer-agent"),
         "{want_detail}"
     );
     rig.key(Key::Char('c'));
@@ -1007,7 +1007,9 @@ async fn story26_5_jump_opens_each_agent_that_needs_you_and_inspecting_a_failure
 async fn story26_5_jump_with_nothing_waiting_says_so_and_opens_nothing() {
     let mut world = world().await;
     world.spawn("worker-one", NodeState::Running, false).await;
-    world.spawn("finished-one", NodeState::Completed, false).await;
+    world
+        .spawn("finished-one", NodeState::Completed, false)
+        .await;
     let mut rig = rig(80, 24).await;
     open_tab(&mut rig, &world).await;
     rig.key(Key::Esc);
