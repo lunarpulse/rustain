@@ -82,6 +82,8 @@ mod team;
 use team::TeamSendPayload;
 #[cfg(test)]
 mod attach_audience_tests;
+#[cfg(test)]
+mod held_audience_tests;
 mod turn_interrupt;
 
 /// Per-connection bounded writer queue depth. A connection that cannot keep up is
