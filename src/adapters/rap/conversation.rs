@@ -250,20 +250,6 @@ fn remaining_validity_ms(signed_ms: u64, elapsed: Duration) -> u64 {
     signed_ms.saturating_sub(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
-#[cfg(test)]
-mod validity_tests {
-    use super::*;
-
-    #[test]
-    fn time_spent_after_arrival_comes_off_the_signed_validity() {
-        assert_eq!(
-            remaining_validity_ms(60_000, Duration::from_millis(250)),
-            59_750
-        );
-        assert_eq!(remaining_validity_ms(1_000, Duration::from_secs(5)), 0);
-    }
-}
-
 // ---- verdict proof ---------------------------------------------------------------------
 
 /// What a sender may conclude from the verdict of one content frame. This is the
@@ -1325,5 +1311,19 @@ impl ConversationWire {
                 settle: Settle::Pending,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod validity_tests {
+    use super::*;
+
+    #[test]
+    fn time_spent_after_arrival_comes_off_the_signed_validity() {
+        assert_eq!(
+            remaining_validity_ms(60_000, Duration::from_millis(250)),
+            59_750
+        );
+        assert_eq!(remaining_validity_ms(1_000, Duration::from_secs(5)), 0);
     }
 }
