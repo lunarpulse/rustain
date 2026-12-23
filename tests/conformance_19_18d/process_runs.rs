@@ -234,12 +234,52 @@ impl Run {
         std::fs::write(dir.join(name), body).expect("write workspace file");
     }
 
+    /// Write the run's configuration. OD-2: the listener's admission, key
+    /// names, TLS paths and peer-key bindings are the user profile's settings
+    /// (an operator `coding` profile in the config directory); the workspace
+    /// `a2a.json` carries only the roster and the settings it may still hold.
     fn write_a2a(&self, agents: Option<serde_json::Value>, server: serde_json::Value) {
-        let mut doc = serde_json::json!({ "server": server });
+        const AUTHORITY_KEYS: [&str; 8] = [
+            "admission",
+            "apiKeyEnv",
+            "api_key_env",
+            "apiKeys",
+            "api_keys",
+            "tls",
+            "peerKeys",
+            "peer_keys",
+        ];
+        let mut workspace_server = server.clone();
+        let mut authority = serde_json::Map::new();
+        for key in AUTHORITY_KEYS {
+            if let Some(value) = workspace_server
+                .as_object_mut()
+                .and_then(|object| object.remove(key))
+            {
+                authority.insert(key.to_owned(), value);
+            }
+        }
+        let mut doc = serde_json::json!({ "server": workspace_server });
         if let Some(agents) = agents {
             doc["agents"] = agents;
         }
         self.write_rustain_file("a2a.json", &doc.to_string());
+        let profile = toml::Value::try_from(serde_json::json!({
+            "tools": { "config": { "a2a_server": authority } },
+        }))
+        .expect("authority as toml");
+        let dir = self.config_dir.path().join("profiles");
+        std::fs::create_dir_all(&dir).expect("create profiles dir");
+        std::fs::write(
+            dir.join("coding.toml"),
+            format!(
+                "name = \"coding\"\nextends = \"base\"\n\n[persona]\nadapter = \"coding\"\n\n\
+                 [memory]\nadapter = \"project-scoped\"\n\n[session]\nadapter = \"workspace\"\n\n\
+                 [tools]\nadapter = \"composite\"\n\n{}",
+                toml::to_string(&profile).expect("serialize profile")
+            ),
+        )
+        .expect("write operator profile");
     }
 
     /// Spawn `rustain <args>` with every location isolated. Copied from

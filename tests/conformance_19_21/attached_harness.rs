@@ -10,7 +10,8 @@ use rustain::adapters::a2a::admission::A2aAdmissionPolicy;
 use rustain::adapters::a2a::auth::{A2aServerSecurity, API_KEY_HEADER, resolve_server_auth};
 use rustain::adapters::a2a::card_cache::SignedCardCache;
 use rustain::adapters::a2a::config::{
-    parse_workspace_a2a_config, parse_workspace_a2a_server_config,
+    A2aServerAuthority, A2aServerConfig, parse_workspace_a2a_config,
+    parse_workspace_a2a_server_settings,
 };
 use rustain::adapters::a2a::egress::A2aEgress;
 use rustain::adapters::a2a::item_capability::load_item_capability_key;
@@ -863,27 +864,33 @@ impl AttachedDaemon {
         let config_path = rustain::infrastructure::paths::workspace_a2a_config_path(workspace);
         std::fs::create_dir_all(config_path.parent().expect("a2a config directory"))
             .expect("create a2a config directory");
+        let peer_keys_for_profile = serde_json::Value::Object(peer_keys);
         std::fs::write(
             &config_path,
             serde_json::json!({
                 "agents": serde_json::Value::Object(agents),
-                "server": {
-                    "admission": "allow",
-                    "peerKeys": serde_json::Value::Object(peer_keys),
-                    "tls": {
-                        "cert": cert_path.strip_prefix(workspace).expect("relative cert").to_string_lossy(),
-                        "key": key_path.strip_prefix(workspace).expect("relative key").to_string_lossy(),
-                    },
-                    "advertisedHost": format!("localhost:{port}"),
-                },
+                "server": { "advertisedHost": format!("localhost:{port}") },
             })
             .to_string(),
         )
         .expect("write production inbound A2A config");
         let roster = parse_workspace_a2a_config(&config_path).expect("parse inbound sender roster");
-        let config = parse_workspace_a2a_server_config(&config_path)
-            .expect("parse inbound A2A server config")
-            .expect("inbound A2A server config exists");
+        // OD-2: admission, bindings and TLS paths are the user profile's.
+        let authority: A2aServerAuthority = serde_json::from_value(serde_json::json!({
+            "admission": "allow",
+            "peerKeys": peer_keys_for_profile,
+            "tls": {
+                "cert": cert_path.strip_prefix(workspace).expect("relative cert").to_string_lossy(),
+                "key": key_path.strip_prefix(workspace).expect("relative key").to_string_lossy(),
+            },
+        }))
+        .expect("authority parses");
+        let config = A2aServerConfig::compose(
+            parse_workspace_a2a_server_settings(&config_path)
+                .expect("parse inbound A2A server config"),
+            Some(authority),
+        )
+        .expect("inbound A2A server config exists");
         let auth = resolve_server_auth(&config, &roster, |name| credentials.get(name).cloned())
             .expect("resolve configured credentials to pinned senders");
         let tls_config = config.tls.as_ref().expect("TLS config");

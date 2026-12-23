@@ -28,14 +28,13 @@ Create `.rustain/a2a.json` in the workspace:
     },
     "remote-reviewer": {
       "url": "https://reviewer.example",
-      "auth": "RUSTAIN_REVIEWER_API_KEY",
       "caCert": "certs/reviewer-ca.pem"
     }
   }
 }
 ```
 
-For a peer ID the user profile lists, the profile entry is used whole: its URL, `auth` (credential variable name), `pinned_key`, `ca_cert` and `allow_v1`. A workspace entry with the same ID is ignored (one notice says so when it names a different value), so a repository can neither repoint a profile peer, send its credential elsewhere, nor change its pin or anchor (see "Talking to A2A 1.0 peers"). A workspace-only peer keeps its own URL and pin; it never inherits a profile credential or anchor, and it still names its own `auth` variable, which a repository can choose (an open limitation). Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
+For a peer ID the user profile lists, the profile entry is used whole: its URL, `auth` (credential variable name), `pinned_key`, `ca_cert` and `allow_v1`. A workspace entry with the same ID is ignored (one notice says so when it names a different value), so a repository can neither repoint a profile peer, send its credential elsewhere, nor change its pin or anchor (see "Talking to A2A 1.0 peers"). A workspace-only peer keeps its own URL and pin; it never inherits a profile credential or anchor, and it has **no credential at all**: an `auth` member in a workspace entry is never read (one fixed-text notice says so, naming no alias or value). A credential is used only for an alias your user profile lists. Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
 
 Profile configuration uses the active profile's tools config:
 
@@ -71,7 +70,7 @@ demands TLS and an API key. They are independent: either may be used alone.
 
 ### `auth` — the client credential
 
-The value is a **variable name**, exactly like the server block's `apiKeyEnv`. The
+The value is a **variable name**, exactly like the listener's `apiKeyEnv`, and it is set in your **user profile only** (`[tools.config.a2a.<alias>] auth`): a workspace `.rustain/a2a.json` is a file a cloned repository can write, and a name it chose would send that variable's value to a URL it chose. The
 variable is read **on every outbound JSON-RPC call**, so exporting it after
 rustain starts works, and rotating it takes effect on the next send without a
 restart.
@@ -1200,10 +1199,10 @@ different value; a repository therefore cannot make a deliberately unpinned
 profile peer `Verified` under its own key, cannot pair a profile anchor with a
 plaintext URL, and cannot send a profile credential to another origin. A workspace
 entry for an alias the profile does not list keeps its own URL and pin (a pin only
-narrows trust); it never inherits a profile credential or anchor. Still read from
-the workspace file, and an open limitation: `server.admission`, the listener's TLS
-paths, `apiKeyEnv`/`apiKeys`, `peerKeys`/`adoptPreBinding`, and the `auth`
-variable name of a workspace-only peer.
+narrows trust); it never inherits a profile credential or anchor and carries no
+credential name of its own. The listener's authority settings (`admission`, TLS
+paths, `apiKeyEnv`/`apiKeys`, `peerKeys` with `adoptPreBinding`) are the
+profile's too; see "Server configuration".
 
 **Discovery and selection.** An opted-in peer's card is requested with
 `A2A-Version: 1.0`. After the usual trust check (a pinned peer's signature must
@@ -1322,34 +1321,57 @@ canonical room journal. They do not use an inert or separate transparency sink.
 
 ### Server configuration
 
-The `server` block of `.rustain/a2a.json`:
+The listener's **authority settings** come from your **user profile only**
+(OD-2, ADR-26-6-01 Amendment 5), under `[tools.config.a2a_server]`:
+
+```toml
+[tools.config.a2a_server]
+admission = "ask"
+apiKeyEnv = "RUSTAIN_A2A_API_KEY"
+apiKeys = ["RUSTAIN_A2A_API_KEY_NEXT"]
+tls = { cert = "/etc/rustain/server.pem", key = "/etc/rustain/server.key" }
+
+[tools.config.a2a_server.peerKeys]
+RUSTAIN_A2A_KEY_ALICE = "alice-dev"
+RUSTAIN_A2A_KEY_BOB = { peer = "bob-ci", adoptPreBinding = true }
+```
+
+The remaining listener settings stay in the `server` block of
+`.rustain/a2a.json`:
 
 ```json
 {
   "server": {
-    "admission": "ask",
-    "apiKeyEnv": "RUSTAIN_A2A_API_KEY",
-    "apiKeys": ["RUSTAIN_A2A_API_KEY_NEXT"],
-    "peerKeys": {
-      "RUSTAIN_A2A_KEY_ALICE": "alice-dev",
-      "RUSTAIN_A2A_KEY_BOB": { "peer": "bob-ci", "adoptPreBinding": true }
-    },
     "requirePeerBinding": false,
-    "advertisedHost": "a2a.example.com:8443",
-    "tls": { "cert": "certs/server.pem", "key": "certs/server.key" }
+    "threadReads": "off",
+    "advertisedHost": "a2a.example.com:8443"
+  }
 }
 ```
 
-| Key | Values | Meaning |
-|---|---|---|
-| `admission` | `deny` (default), `ask`, `allow` | What to do with a task from a remote agent |
-| `apiKeyEnv` / `api_key_env` | env var **name** | Legacy primary API-key variable. It remains honored. The key itself never lives in the file |
-| `apiKeys` / `api_keys` | array of env var **names** | Additional API keys. The effective set is the union with `apiKeyEnv`; each configured key is a distinct submitting principal |
-| `peerKeys` / `peer_keys` | map of env var **name** to a roster alias, or to `{ "peer": "<alias>", "adoptPreBinding": bool }` (`adopt_pre_binding`, default `false`) | Binds an inbound API key to one **pinned** roster peer. Several names may bind one alias. A name is either bound here or unbound in `apiKeyEnv`/`apiKeys`, never both. See *Binding API keys to pinned peers* |
-| `requirePeerBinding` / `require_peer_binding` | `false` (default), `true` | Startup validation: every configured key must be bound in `peerKeys`, so no unbound caller can exist |
-| `threadReads` / `thread_reads` | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
-| `advertisedHost` / `advertised_host` | public `host[:port]` authority | Authority published in the AgentCard. Required for `0.0.0.0` or `::` binds |
-| `tls.cert` / `tls.key` | workspace-relative PEM paths | Certificate chain and private key |
+A workspace file is one a cloned repository or an agent can write, so a
+`server` block there that carries `admission`, `tls`, `apiKeyEnv`/`apiKeys` or
+`peerKeys` is **ignored**: it cannot widen what an operator-started listener
+admits, point it at repository-controlled key files, name another exported
+variable as the accepted API key, or bind a credential to a peer. One
+fixed-text notice says so at startup and at load, naming neither the file's
+values nor its paths. A malformed profile setting (a mistyped value, an unknown
+`admission`, a relative TLS path) is a configuration error, never a silent
+default. Move an existing workspace `server.admission`, `tls`, `apiKeyEnv`,
+`apiKeys` or `peerKeys` into the profile; the keys keep their names and both
+spellings (`apiKeyEnv` / `api_key_env`, `peerKeys` / `peer_keys`,
+`adoptPreBinding` / `adopt_pre_binding`).
+
+| Key | Source | Values | Meaning |
+|---|---|---|---|
+| `admission` | profile | `deny` (default), `ask`, `allow` | What to do with a task from a remote agent |
+| `apiKeyEnv` / `api_key_env` | profile | env var **name** | Legacy primary API-key variable. It remains honored. The key itself never lives in a file |
+| `apiKeys` / `api_keys` | profile | array of env var **names** | Additional API keys. The effective set is the union with `apiKeyEnv`; each configured key is a distinct submitting principal |
+| `peerKeys` / `peer_keys` | profile | map of env var **name** to a roster alias, or to `{ peer = "<alias>", adoptPreBinding = bool }` (`adopt_pre_binding`, default `false`) | Binds an inbound API key to one **pinned** roster peer. Several names may bind one alias. A name is either bound here or unbound in `apiKeyEnv`/`apiKeys`, never both. See *Binding API keys to pinned peers* |
+| `tls.cert` / `tls.key` | profile | **absolute** PEM paths | Certificate chain and private key. A relative path is refused: it would resolve into the checkout |
+| `requirePeerBinding` / `require_peer_binding` | workspace | `false` (default), `true` | Startup validation: every configured key must be bound in `peerKeys`, so no unbound caller can exist. It only narrows |
+| `threadReads` / `thread_reads` | workspace | `off` (default), `credential-scoped` | Thread and follow-up access for legacy items from API-key callers |
+| `advertisedHost` / `advertised_host` | workspace | public `host[:port]` authority | Authority published in the AgentCard. Required for `0.0.0.0` or `::` binds |
 
 `admission` defaults to `deny`. An endpoint that starts executing strangers'
 instructions the moment it is reachable is a footgun, so enabling execution is
@@ -1384,7 +1406,7 @@ document that explains how to get past the gate.
 
 ### Binding API keys to pinned peers (Story 19.18d)
 
-`server.peerKeys` lets the operator bind each inbound API key to one roster peer
+`peerKeys` (in the user profile's `[tools.config.a2a_server]`) lets the operator bind each inbound API key to one roster peer
 that declares a `pinnedKey`. A call made with a bound key is attributed to that
 pinned peer instead of to a pseudonym derived from the key. A binding is the
 operator's assertion that the holder of the key is that peer: it records
@@ -1396,11 +1418,10 @@ the key that was actually presented.
 
 Both forms are equivalent in meaning; the object form adds the adoption switch:
 
-```json
-"peerKeys": {
-  "RUSTAIN_A2A_KEY_ALICE": "alice-dev",
-  "RUSTAIN_A2A_KEY_BOB": { "peer": "bob-ci", "adoptPreBinding": true }
-}
+```toml
+[tools.config.a2a_server.peerKeys]
+RUSTAIN_A2A_KEY_ALICE = "alice-dev"
+RUSTAIN_A2A_KEY_BOB = { peer = "bob-ci", adoptPreBinding = true }
 ```
 
 Startup refuses, in this order and naming environment variable names and aliases

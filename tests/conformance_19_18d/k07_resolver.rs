@@ -11,7 +11,8 @@ use std::sync::Once;
 use base64::Engine as _;
 use rustain::adapters::a2a::auth::{A2aServerAuth, AuthOutcome, resolve_server_auth};
 use rustain::adapters::a2a::config::{
-    A2aConfigError, parse_workspace_a2a_config, parse_workspace_a2a_server_config,
+    A2aConfigError, A2aServerAuthority, A2aServerConfig, parse_workspace_a2a_config,
+    parse_workspace_a2a_server_settings,
 };
 use rustain::adapters::a2a::exec::SubmitterKey;
 use rustain::domain::models::PeerId;
@@ -66,15 +67,22 @@ fn resolve_with(
 ) -> Result<Option<A2aServerAuth>, String> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a2a.json");
+    // The workspace file carries the whole authored block; only its
+    // non-authority members (`requirePeerBinding`, ...) are read from it (OD-2).
     std::fs::write(
         &path,
         serde_json::json!({ "agents": agents, "server": server }).to_string(),
     )
     .unwrap();
     let roster = parse_workspace_a2a_config(&path).expect("roster parses");
-    let config = parse_workspace_a2a_server_config(&path)
-        .expect("server block parses")
-        .expect("server block present");
+    // OD-2: the key names and bindings are the user profile's settings.
+    let authority: A2aServerAuthority =
+        serde_json::from_value(server.clone()).expect("authority parses");
+    let config = A2aServerConfig::compose(
+        parse_workspace_a2a_server_settings(&path).expect("server block parses"),
+        Some(authority),
+    )
+    .expect("server block present");
     resolve_server_auth(&config, &roster, env).map_err(|error| error.to_string())
 }
 

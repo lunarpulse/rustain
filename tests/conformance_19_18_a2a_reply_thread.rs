@@ -2465,7 +2465,7 @@ async fn thread_access_is_off_by_default_for_api_key_callers() {
         )
         .expect("a2a.json");
         let setting: ThreadReads =
-            rustain::adapters::a2a::config::parse_workspace_a2a_server_config(&config_path)
+            rustain::adapters::a2a::config::parse_workspace_a2a_server_settings(&config_path)
                 .expect("parse")
                 .expect("server block")
                 .thread_reads

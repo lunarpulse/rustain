@@ -33,7 +33,9 @@ use futures::stream::BoxStream;
 use rustain::adapters::a2a::admission::{A2aAdmissionPolicy, ThreadReads};
 use rustain::adapters::a2a::auth::{A2aServerSecurity, API_KEY_HEADER};
 use rustain::adapters::a2a::card_cache::SignedCardCache;
-use rustain::adapters::a2a::config::{A2aServerConfig, parse_workspace_a2a_server_config};
+use rustain::adapters::a2a::config::{
+    A2aServerAuthority, A2aServerConfig, parse_workspace_a2a_server_settings,
+};
 use rustain::adapters::a2a::exec::{SubmitterKey, mint_inbound_node_id};
 use rustain::adapters::a2a::server::{ServeConfig, serve};
 use rustain::adapters::a2a::transparency::{
@@ -663,18 +665,22 @@ impl Peer {
     }
 }
 
-/// Write `a2a.json` with `server` as its server block and parse it the way the
-/// daemon does (⛔ the settings are never constructed).
+/// The listener configuration as the daemon composes it (OD-2): the user
+/// profile supplies the authority settings, the written `a2a.json` the rest
+/// (⛔ the settings are never constructed field by field).
 fn written_server_config(dir: &Path, server: serde_json::Value) -> A2aServerConfig {
     let config_path = dir.join("a2a.json");
     std::fs::write(
         &config_path,
-        serde_json::json!({ "server": server }).to_string(),
+        serde_json::json!({ "server": {} }).to_string(),
     )
     .expect("a2a.json");
-    parse_workspace_a2a_server_config(&config_path)
-        .expect("parse")
-        .expect("server block")
+    let authority: A2aServerAuthority = serde_json::from_value(server).expect("authority parses");
+    A2aServerConfig::compose(
+        parse_workspace_a2a_server_settings(&config_path).expect("parse"),
+        Some(authority),
+    )
+    .expect("server block")
 }
 
 /// `conformance_19_18c_a2a_item_capability.rs:1082-1131` (`tls_host`): a

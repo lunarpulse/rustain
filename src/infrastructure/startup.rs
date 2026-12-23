@@ -1695,6 +1695,17 @@ pub async fn run() -> Result<()> {
             let allow_v1 = resolved_profile
                 .as_ref()
                 .is_some_and(|profile| profile.a2a_server_allow_v1);
+            // OD-2: so are the listener's admission, TLS, API-key and peer-key
+            // settings; the workspace file supplies none of them.
+            let authority = crate::adapters::a2a::config::extract_profile_a2a_server_authority(
+                resolved_profile.as_ref().and_then(|profile| {
+                    crate::adapters::a2a::config::profile_tools_config(&profile.selection)
+                }),
+            )
+            .map_err(|e| {
+                eprintln!("rustain: invalid [tools.config.a2a_server]: {e}");
+                SubcommandExit(SubcommandExit::GENERIC)
+            })?;
             let roster = active_a2a_roster(resolved_profile);
             return crate::adapters::a2a::server::run(
                 addr,
@@ -1704,6 +1715,7 @@ pub async fn run() -> Result<()> {
                 transparency,
                 roster,
                 allow_v1,
+                authority,
                 None,
             )
             .await
