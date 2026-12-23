@@ -107,6 +107,14 @@ pub enum RevokeOutcome {
         /// A pairing (committed or still in flight) was ended.
         pairing: bool,
     },
+    /// An earlier revoke of the target fenced it and could not finish removing it; this one
+    /// completed what was owed.
+    Completed {
+        /// The alias that was resolved.
+        alias: String,
+        /// Its identity, when it had one.
+        peer: Option<PeerId>,
+    },
     /// Nothing named the target at the moment of the fence.
     NothingRecorded,
     /// A source needed to resolve the target cannot be read, or the target names two
@@ -121,6 +129,8 @@ enum Source {
     Operator,
     Pairing,
     Held,
+    /// A fence an earlier revoke recorded and could not finish.
+    Owed,
 }
 
 /// A fact read from a file that may not have been readable.
@@ -596,8 +606,13 @@ impl PairJournal {
         lock: &P2pConfigWriteLock,
     ) -> Result<Snapshot, (JournalError, Box<Snapshot>)> {
         let snapshot = self.read_locked(lock);
+        // Nothing durable to confirm only when no authority file exists at all: a roster or
+        // a route store whose rename's directory sync failed is as visible-but-undurable as
+        // a ledger's, and a decision on it must not speak for it.
         if matches!(snapshot.ledger, LedgerState::Absent)
             && matches!(snapshot.migration, MigrationState::Absent)
+            && matches!(snapshot.config, P2pConfigState::Absent)
+            && matches!(snapshot.reach, PeerReachState::Absent)
         {
             return Ok(snapshot);
         }
@@ -731,7 +746,10 @@ impl PairJournal {
                         .is_some_and(|id| fence.peer.as_deref() == Some(id.as_str()))
             })
             .collect();
-        let mut aliases: Vec<String> = covered.iter().map(|peer| peer.id.clone()).collect();
+        // The routes a revoke clears are the ones it names: those under the alias it was given
+        // and those naming the key it was given. A pin it removes by key does not make the
+        // route of another pairing under the same alias its own.
+        let mut aliases: Vec<String> = Vec::new();
         for peer in &covered {
             let kept = peer
                 .pinned_identity()
@@ -762,6 +780,23 @@ impl PairJournal {
         )
         .map_err(JournalError::Write)?;
         Ok(())
+    }
+
+    /// Clear the paired routes saved for `aliases` or naming `peer`, under the roster lock the
+    /// caller holds (the migration's owed revokes).
+    pub(super) fn clear_routes(
+        &self,
+        aliases: &[String],
+        peer: Option<&PeerId>,
+        lock: &P2pConfigWriteLock,
+    ) -> Result<(), JournalError> {
+        crate::adapters::peer_authority::p2p_reach::clear_paired_reach_locked(
+            &self.reach_path,
+            aliases,
+            peer,
+            lock,
+        )
+        .map_err(JournalError::Write)
     }
 
     /// Why this identity (`alias`, the key of `remote`) cannot become pairing authority
@@ -1107,9 +1142,26 @@ impl PairJournal {
         let ledger = self.confirmed_ledger()?;
         // After the load: a reading taken first could be stale by the file read.
         let now = self.now();
-        Ok(ledger
+        let Some((grant, deadline)) = ledger
             .proving_grant(ceremony, &now)
-            .and_then(|grant| grant.expires.map(|deadline| (grant.clone(), deadline))))
+            .and_then(|grant| grant.expires.map(|deadline| (grant.clone(), deadline)))
+        else {
+            return Ok(None);
+        };
+        // A proof is eligible only while the union still lets its identity be decided: an
+        // alias or key the operator roster (or another pairing, or a held migration entry)
+        // now names differently is a conflict that ends no probe by itself, so it refuses
+        // here, as the ceremony's own start does.
+        if let Some(why) = identity_collision(
+            &self.config_path,
+            &ledger,
+            Some(&grant.ceremony),
+            &grant.alias,
+            &grant.remote,
+        )? {
+            return Err(JournalError::Conflict(why));
+        }
+        Ok(Some((grant, deadline)))
     }
 
     /// Whether a probe from `peer` may be answered because a live probe-only grant
@@ -1408,62 +1460,96 @@ impl PairJournal {
             )));
         }
         let mut ledger = self.load()?;
-        // Every identity the target names, whichever source names it.
-        let mut named: Vec<(String, String, Source)> = Vec::new();
+        // Every identity the target names, whichever source names it: the roster's entries
+        // (pinned or not), the pairings, the migration's held entries and the removals an
+        // earlier revoke still owes.
+        let mut named: Vec<(String, Option<String>, Source)> = Vec::new();
         if let P2pConfigState::Present(peers) = &snapshot.config {
             for peer in peers {
-                if let Some(identity) = peer.pinned_identity() {
-                    named.push((
-                        peer.id.clone(),
-                        identity.as_str().to_owned(),
-                        Source::Operator,
-                    ));
-                }
+                named.push((
+                    peer.id.clone(),
+                    peer.pinned_identity().map(|id| id.as_str().to_owned()),
+                    Source::Operator,
+                ));
             }
         }
         for grant in ledger.grants().filter(|g| g.state != GrantState::Cancelled) {
-            named.push((grant.alias.clone(), grant.remote.clone(), Source::Pairing));
+            named.push((
+                grant.alias.clone(),
+                Some(grant.remote.clone()),
+                Source::Pairing,
+            ));
         }
         for held in snapshot.migration.held() {
-            named.push((held.alias.clone(), held.peer.clone(), Source::Held));
+            named.push((held.alias.clone(), Some(held.peer.clone()), Source::Held));
         }
-        let hits: Vec<&(String, String, Source)> = named
+        for fence in ledger.revoking() {
+            named.push((
+                fence.alias.clone().unwrap_or_default(),
+                fence.peer.clone(),
+                Source::Owed,
+            ));
+        }
+        let hits: Vec<&(String, Option<String>, Source)> = named
             .iter()
-            .filter(|(alias, peer, _)| alias == target || peer == target)
+            .filter(|(alias, key, _)| alias == target || key.as_deref() == Some(target))
             .collect();
         let Some(first) = hits
             .iter()
             .find(|hit| hit.2 == Source::Operator)
+            .or_else(|| hits.iter().find(|hit| hit.2 != Source::Owed))
             .or_else(|| hits.first())
         else {
             return Ok(RevokeOutcome::NothingRecorded);
         };
         let by_alias = hits.iter().any(|hit| hit.0 == target);
-        let by_key = hits.iter().any(|hit| hit.1 == target);
+        let by_key = hits.iter().any(|hit| hit.1.as_deref() == Some(target));
         if by_alias
             && by_key
             && hits
                 .iter()
-                .any(|hit| (hit.0 == target) != (hit.1 == target))
+                .any(|hit| (hit.0 == target) != (hit.1.as_deref() == Some(target)))
         {
             return Ok(RevokeOutcome::Refused(format!(
                 "{target:?} is the alias of one peer and the key of another, so which is meant \
                  cannot be told; revoke by the other form (alias or full key) of the one you mean"
             )));
         }
-        let (alias, peer) = (first.0.clone(), first.1.clone());
+        let alias = if first.0.is_empty() {
+            target.to_owned()
+        } else {
+            first.0.clone()
+        };
+        let peer = first.1.as_deref().and_then(|key| PeerId::parse(key).ok());
         let operator_pin = hits.iter().any(|hit| hit.2 == Source::Operator);
         let pairing = hits.iter().any(|hit| hit.2 == Source::Pairing);
-        ledger.revoke(Some(&alias), Some(&peer));
+        if hits.iter().all(|hit| hit.2 == Source::Owed) {
+            // A retry: what an earlier revoke fenced and could not finish. No new fence;
+            // the owed removals are settled.
+            self.settle_revokes(&mut ledger, &lock)?;
+            return Ok(RevokeOutcome::Completed { alias, peer });
+        }
+        // The fence names what the target named, and nothing else: an alias covers every
+        // identity under it, a key covers that one key under whatever alias.
+        if by_alias {
+            ledger.revoke(Some(target), None);
+        } else {
+            ledger.revoke(None, Some(target));
+        }
         if matches!(snapshot.ledger, LedgerState::Absent)
             && matches!(snapshot.migration, MigrationState::Absent)
         {
             // No pairing state was ever written, so there is no ceremony to fence (under
             // this lock none can be in flight, and one that begins later is a new
-            // decision): the operator's removal is one atomic roster write, and nothing is
-            // created for a workspace that never paired.
-            for fence in ledger.revoking().to_vec() {
-                self.retire(&fence, &lock, |_, _| false)?;
+            // decision): the operator's removal is a roster write, and nothing is created
+            // for a workspace that never paired, nor is the route store consulted.
+            let doomed: Vec<&str> = hits
+                .iter()
+                .filter(|hit| hit.2 == Source::Operator)
+                .map(|hit| hit.0.as_str())
+                .collect();
+            for alias in doomed {
+                remove_peer_locked(&self.config_path, alias, &lock).map_err(JournalError::Write)?;
             }
         } else {
             // Durable first: the fence precedes every removal, and is written under this
@@ -1473,7 +1559,7 @@ impl PairJournal {
         }
         Ok(RevokeOutcome::Removed {
             alias,
-            peer: PeerId::parse(&peer).ok(),
+            peer,
             operator_pin,
             pairing,
         })

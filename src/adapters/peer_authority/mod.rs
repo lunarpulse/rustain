@@ -109,10 +109,11 @@ use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
 pub use self::p2p_reach::{OwnerRouting, PeerDialMap, RouteClear};
+use self::pair_journal::Snapshot;
+pub(crate) use self::pair_journal::monotonic_reading;
 pub use self::pair_journal::{
     BoottimeClock, JournalError, Known, RegistrarStore, RevokeOutcome, Saved,
 };
-pub(crate) use self::pair_journal::{Snapshot, monotonic_reading};
 
 /// The raw storage, by module, **for this crate's unit tests only**: a test seeds or
 /// corrupts the files and locks the production boundary hides. It does not exist in any
@@ -489,10 +490,9 @@ pub(crate) fn judge(snapshot: &Snapshot, peer: &PeerId) -> Standing {
     }
 }
 
-/// [`judge`] for a snapshot whose barrier could **not** be taken: what the roster says
-/// speaks for a peer no ledger, migration record or pairing names, and for nobody else.
-/// Anything a pairing or a migration claims, and everything when the ledger or the record
-/// is unreadable, is unknown.
+/// [`judge`] for a snapshot whose barrier could **not** be taken: nothing visible is
+/// durable, so the only answer that can be given from it is a refusal (a peer the visible
+/// roster does not admit); every admission, a pin's included, is unknown.
 pub(crate) fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &PeerId) -> Standing {
     if let LedgerState::Unreadable(reason) = &visible.ledger {
         return Standing::Unknown(Unconfirmed::new(Component::Ledger, reason.clone()));
@@ -520,10 +520,13 @@ pub(crate) fn judge_unconfirmed(why: &Unconfirmed, visible: &Snapshot, peer: &Pe
     if claimed_by_ledger || claimed_by_migration {
         return Standing::Unknown(why.clone());
     }
-    match (peer_dial_verdict(peer, &visible.config), alias) {
-        (PeerDialVerdict::Refuse(refusal), _) => Standing::Absent(refusal),
-        (PeerDialVerdict::Admit, Some(alias)) => Standing::Independent { alias },
-        (PeerDialVerdict::Admit, None) => Standing::Unknown(why.clone()),
+    // A pin the visible roster shows cannot be admitted on a barrier that failed: the
+    // rename that wrote it (or removed another) may not be durable, and a revoke's owed
+    // removal is only known from the ledger that could not be confirmed. Only a refusal
+    // is safe to give from what is merely visible.
+    match peer_dial_verdict(peer, &visible.config) {
+        PeerDialVerdict::Refuse(refusal) => Standing::Absent(refusal),
+        PeerDialVerdict::Admit => Standing::Unknown(why.clone()),
     }
 }
 
@@ -780,8 +783,71 @@ pub fn saved(pairings: &Pairings, grant: &crate::domain::services::pairing::Gran
 
 /// The roster lock **and** one confirmed join taken under it, for a caller that must keep
 /// the lock until it has acted on what it read (the owner's handoff).
-pub(crate) fn hold_join(workspace: &Path) -> Result<(P2pConfigWriteLock, Snapshot), JournalError> {
-    Journal::for_workspace(workspace).hold_snapshot()
+pub(crate) fn hold_join(workspace: &Path) -> Result<(P2pConfigWriteLock, HeldJoin), JournalError> {
+    let (lock, snapshot) = Journal::for_workspace(workspace).hold_snapshot()?;
+    Ok((lock, HeldJoin(snapshot)))
+}
+
+/// The one confirmed join [`hold_join`] took, as much of it as the handoff may ask: which
+/// pairing stands, and the exact route it is joined to. The join itself (the raw files'
+/// state) never leaves this module.
+pub(crate) struct HeldJoin(Snapshot);
+
+/// What a held join says about the pairing a handoff means to install: the one typed
+/// answer (current, not current, or unknown) the owner's handoff and its readiness
+/// question both give.
+pub(crate) enum HeldPairing {
+    /// A promoted pairing joined to its exact route, with no conflict, hold or owed fence.
+    Current {
+        /// Its exact tuple.
+        tuple: AuthorityTuple,
+        /// The saved route's address.
+        address: crate::domain::ports::PeerAddress,
+    },
+    /// No such pairing stands (replaced, revoked, its route changed or gone).
+    NotCurrent,
+    /// A pairing of that name or tuple exists, but a conflict across the owners, a held or
+    /// incomplete migration, an owed revoke or a component that cannot be read leaves
+    /// whether it stands unknown: neither installed nor reported absent.
+    Unknown(String),
+}
+
+impl HeldJoin {
+    /// The pairing for exactly `expected`, or the alias's current one when none is named.
+    pub(crate) fn pairing(&self, expected: Option<&AuthorityTuple>, alias: &str) -> HeldPairing {
+        let snapshot = &self.0;
+        if let Some(why) = snapshot.unreadable() {
+            return HeldPairing::Unknown(why);
+        }
+        let Some(grant) = snapshot.committed_matching(expected, alias) else {
+            return HeldPairing::NotCurrent;
+        };
+        if let Some(why) = snapshot.blocked(&grant.alias, &grant.remote) {
+            return HeldPairing::Unknown(why);
+        }
+        match snapshot
+            .joined_to_route(grant)
+            .then(|| snapshot.route_of(grant))
+            .flatten()
+        {
+            Some(reach) => HeldPairing::Current {
+                tuple: grant.tuple(),
+                address: reach.address.clone(),
+            },
+            None => HeldPairing::NotCurrent,
+        }
+    }
+}
+
+/// Whether `peer` is admitted and by which saved route, from **one** confirmed join: the
+/// final probe credit's question, so admission and the route it credits can never be two
+/// decisions. `None`: not admitted (unknown included). `Some(None)`: admitted with no
+/// saved route to compare.
+#[must_use]
+pub fn admitted_route(workspace: &Path, peer: &PeerId) -> Option<Option<CurrentRoute>> {
+    let gathered = gather(workspace);
+    let view = gathered.view().ok()?;
+    (view.standing(peer).verdict() == PeerDialVerdict::Admit).then(|| route_in(&view, peer))
 }
 
 /// The identity of `alias`'s saved route as it is now (a revision, a tombstone's, an
@@ -1257,6 +1323,27 @@ pub fn revoke_target(
     target: &str,
 ) -> crate::domain::services::peer_admission::PeerRevokeVerdict {
     use crate::domain::services::peer_admission::PeerRevokeVerdict;
+    // A fence an earlier revoke recorded and could not finish names the target too: the
+    // same command completes it, so it is never "nothing recorded".
+    if let Gathered::Confirmed(confirmed) = gather(workspace)
+        && let LedgerState::Present(ledger) = &confirmed.snapshot.ledger
+        && let Some(fence) = ledger
+            .revoking()
+            .iter()
+            .find(|f| f.alias.as_deref() == Some(target) || f.peer.as_deref() == Some(target))
+    {
+        let alias = fence.alias.clone().unwrap_or_else(|| target.to_owned());
+        let peer_id = fence.peer.as_deref().and_then(|id| PeerId::parse(id).ok());
+        let listed = matches!(
+            effective_peers(workspace),
+            EffectivePeers::Populated(rows)
+                if rows.iter().any(|row| row.alias == target
+                    || row.peer_id.as_ref().is_some_and(|id| id.as_str() == target))
+        );
+        if !listed {
+            return PeerRevokeVerdict::Remove { alias, peer_id };
+        }
+    }
     let rows = match effective_peers(workspace) {
         EffectivePeers::Absent | EffectivePeers::Empty => {
             return PeerRevokeVerdict::NothingRecorded;

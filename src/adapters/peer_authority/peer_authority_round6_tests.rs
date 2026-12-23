@@ -10,7 +10,7 @@ use crate::adapters::peer_authority::p2p_config::{
     atomic_trace, dir_sync_fault, pin_peer_in_workspace_config, remove_peer_from_workspace_config,
 };
 use crate::adapters::peer_authority::p2p_reach::record_peer_reach;
-use crate::adapters::peer_authority::{self as authority, Component, Standing};
+use crate::adapters::peer_authority::{self as authority, Component, Standing, trace};
 use crate::domain::models::RelaySet;
 use crate::domain::ports::PeerAddress;
 use crate::domain::services::peer_dial::PeerDialVerdict;
@@ -232,15 +232,16 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
         fx.journal.pin_operator("manual", &pinned(5)),
         Err(JournalError::DurabilityUnknown(_))
     ));
-    // The operator's own pin and route, and an explicit revoke, keep working.
+    // Nothing visible is durable, the operator's own pin included: it is not admitted on
+    // files whose last rename may not have reached the disk (U262-01).
     assert!(
-        fx.admitted(4),
-        "an independent pin was lost with the barrier"
+        !fx.admitted(4),
+        "an independent pin was admitted over a failed barrier"
     );
     let map = authority::dial_map(fx.ws(), &configured());
     assert!(
-        map.get(&peer(4)).is_some(),
-        "an independent route was lost with the barrier"
+        map.get(&peer(4)).is_none(),
+        "an independent route was dialable over a failed barrier"
     );
     // An explicit revoke never waits for the barrier it exists to bypass: while the sync
     // stays failed it fails at its own write (not as a refusal to consume unconfirmed
@@ -284,7 +285,10 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
         authority::proving_lease(fx.ws(), &id(1)),
         Err(JournalError::DurabilityUnknown(_))
     ));
-    assert!(fx.admitted(4));
+    assert!(
+        !fx.admitted(4),
+        "an independent pin was admitted over a failed barrier"
+    );
     dir_sync_fault::heal(&rustain);
     fx.journal.recover().unwrap();
     assert!(fx.admitted(3) && fx.admitted(4));
@@ -323,10 +327,10 @@ fn a_failed_directory_sync_at_proving_intent_and_marker_blocks_proof_dial_and_ad
     ));
     assert!(authority::pairing_route_rev(fx.ws(), &peer(3)).is_none());
     assert!(
-        fx.admitted(4),
-        "an independent pin was lost with the barrier"
+        !fx.admitted(4),
+        "an independent pin was admitted over a failed barrier"
     );
-    assert!(map.get(&peer(4)).is_some());
+    assert!(map.get(&peer(4)).is_none());
     dir_sync_fault::heal(&rustain);
     assert!(
         fx.admitted(3),
@@ -508,7 +512,7 @@ fn one_decision_governs_admission_paired_with_startup_and_the_exact_tuple_check(
             "a failed directory sync",
             |fx| dir_sync_fault::inject(&fx.rustain(), None),
             |fx| dir_sync_fault::heal(&fx.rustain()),
-            true,
+            false,
         ),
     ];
     for (name, damage, repair, operator_stays) in cases {
@@ -762,4 +766,260 @@ fn the_effective_list_labels_each_owner_and_resolves_aliases_through_the_union()
         )
         .contains("pinned by pairing")
     );
+}
+
+// ── U262-01: a roster is an authority file; an owed fence on a pin is not forgotten ──────
+
+/// A roster rename whose directory sync failed is visible and not durable: with no journal
+/// at all, the pin it wrote is not admitted until a barrier succeeds. Before, the no-journal
+/// path took no barrier and the fallback for a failed barrier admitted any visible pin.
+#[test]
+fn a_roster_whose_directory_sync_failed_admits_nobody_even_with_no_journal() {
+    let fx = Fx::new();
+    pin_peer_in_workspace_config(&fx.config(), "mine", &pinned(4)).unwrap();
+    assert!(
+        !fx.journal.exists(),
+        "premise: no journal in this workspace"
+    );
+    assert!(fx.admitted(4), "control: the barrier succeeds");
+    dir_sync_fault::inject(&fx.rustain(), None);
+    assert!(
+        matches!(authority::standing(fx.ws(), &peer(4)),
+            Standing::Unknown(why) if why.component == Component::Barrier),
+        "{:?}",
+        authority::standing(fx.ws(), &peer(4))
+    );
+    assert!(
+        !fx.admitted(4),
+        "an undurable roster rename admitted a peer"
+    );
+    dir_sync_fault::heal(&fx.rustain());
+    assert!(fx.admitted(4), "control: healed");
+}
+
+/// A revoke's owed removal of an operator-only pin (the fence recorded, the pin still on
+/// the roster) is unknown whether or not the barrier can be taken: the fallback for a
+/// failed barrier does not forget the fence.
+#[test]
+fn an_owed_fence_on_an_operator_only_pin_is_unknown_with_or_without_a_barrier() {
+    let fx = Fx::new();
+    fx.independent("mine", 4);
+    // A pairing elsewhere makes the journal exist.
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    let mut ledger = fx.journal.load().unwrap();
+    ledger.revoke(Some("mine"), Some(peer(4).as_str()));
+    fx.journal.save(&ledger).unwrap();
+    let component = |fx: &Fx| match authority::standing(fx.ws(), &peer(4)) {
+        Standing::Unknown(why) => Some(why.component),
+        _ => None,
+    };
+    assert_eq!(component(&fx), Some(Component::Fence));
+    assert!(!fx.admitted(4));
+    dir_sync_fault::inject(&fx.rustain(), None);
+    assert!(
+        component(&fx).is_some() && !fx.admitted(4),
+        "an owed fence was forgotten when the barrier failed"
+    );
+    dir_sync_fault::heal(&fx.rustain());
+}
+
+fn roster_has(fx: &Fx, alias: &str) -> bool {
+    matches!(authority::roster(fx.ws()),
+        P2pConfigState::Present(peers) if peers.iter().any(|peer| peer.id == alias))
+}
+
+// ── U262-05: a revoke removes exactly what it was told to ───────────────────────────────
+
+/// A revoke by full key, in a shared-alias conflict, fences and removes that key's identity
+/// and nothing else; by alias it removes every identity under the alias. The converse holds.
+#[test]
+fn a_revoke_by_key_in_a_shared_alias_conflict_removes_only_that_identity() {
+    // The pairing's key.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(9)).unwrap();
+    assert!(matches!(
+        fx.journal.revoke(peer(3).as_str()),
+        Ok(RevokeOutcome::Removed {
+            pairing: true,
+            operator_pin: false,
+            ..
+        })
+    ));
+    assert!(
+        roster_has(&fx, "srv"),
+        "the other identity's pin was removed by a revoke of a key it does not carry"
+    );
+    assert!(
+        fx.admitted(9),
+        "the surviving identity is decided on its own"
+    );
+    assert!(!fx.journal.is_paired("srv"));
+    assert!(matches!(
+        authority::standing(fx.ws(), &peer(3)),
+        Standing::Absent(_)
+    ));
+
+    // The operator's key.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(9)).unwrap();
+    assert!(matches!(
+        fx.journal.revoke(peer(9).as_str()),
+        Ok(RevokeOutcome::Removed {
+            pairing: false,
+            operator_pin: true,
+            ..
+        })
+    ));
+    assert!(
+        fx.journal.is_paired("srv"),
+        "the pairing was removed by a revoke of the operator's key"
+    );
+    assert!(fx.admitted(3));
+}
+
+/// A workspace that never paired: a revoke removes an unpinned alias, creates no pairing
+/// state, and does not depend on the route store.
+#[test]
+fn a_revoke_in_a_workspace_that_never_paired_needs_no_route_store_and_creates_nothing() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.rustain()).unwrap();
+    std::fs::write(fx.config(), r#"{"agents":{"ghost":{}}}"#).unwrap();
+    std::fs::write(fx.reach(), "{ not json").unwrap();
+    assert!(matches!(
+        authority::roster(fx.ws()),
+        P2pConfigState::Present(peers) if peers.iter().any(|p| p.id == "ghost")
+    ));
+    assert!(matches!(
+        fx.journal.revoke("ghost"),
+        Ok(RevokeOutcome::Removed { .. })
+    ));
+    assert!(!roster_has(&fx, "ghost"));
+    assert!(!fx.journal.exists(), "a revoke created pairing state");
+    assert_eq!(
+        std::fs::read_to_string(fx.reach()).unwrap(),
+        "{ not json",
+        "the route store was touched"
+    );
+}
+
+// ── U262-04: a revoke that did not finish says so, and finishing it is the same command ──
+
+/// A revoke whose removal fails after its fence is durable returns an error (never
+/// success), the owed removal is unknown for the peer, and the same command, run again,
+/// completes it instead of saying nothing was recorded.
+#[test]
+fn a_partial_revoke_is_an_error_and_its_retry_completes_it() {
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    let good_routes = std::fs::read(fx.reach()).unwrap();
+    // The route store breaks: the removal fails after the fence.
+    std::fs::write(fx.reach(), "{ not json").unwrap();
+    for attempt in 0..2 {
+        assert!(
+            fx.journal.revoke("srv").is_err(),
+            "attempt {attempt}: a partial revoke reported success or 'nothing recorded'"
+        );
+        assert!(!fx.admitted(3));
+    }
+    assert!(matches!(
+        authority::revoke_target(fx.ws(), "srv"),
+        crate::domain::services::peer_admission::PeerRevokeVerdict::Remove { .. }
+            | crate::domain::services::peer_admission::PeerRevokeVerdict::RefuseUnreadable { .. }
+    ));
+    std::fs::write(fx.reach(), good_routes).unwrap();
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::Completed { .. })
+    ));
+    assert!(matches!(
+        authority::standing(fx.ws(), &peer(3)),
+        Standing::Absent(_)
+    ));
+    assert!(matches!(
+        fx.journal.revoke("srv"),
+        Ok(RevokeOutcome::NothingRecorded)
+    ));
+}
+
+// ── U262-06: one typed answer for every consumer ─────────────────────────────────────
+
+/// A pairing whose alias the operator roster now pins to another key, or whose removal is
+/// owed by a revoke, is **unknown** to every consumer: alias resolution, the list, the
+/// owner's handoff and readiness (never "not current"), the proof lease (never eligible) and
+/// the final probe credit, which is one join and never a second decision.
+#[test]
+fn every_consumer_answers_unknown_for_a_conflicted_or_fenced_identity() {
+    use crate::adapters::peer_authority::{AliasResolution, EffectivePeers, HeldPairing};
+    // A committed pairing, then a conflicting pin of the roster.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    let tuple = fx.journal.grant(&id(1)).unwrap().unwrap().tuple();
+    // A ceremony in flight whose identity the roster will then contradict.
+    fx.pending(2, "other", 5);
+    let proof = fx.journal.begin_proving(&id(2)).unwrap().expect("proving");
+    assert!(authority::proving_lease(fx.ws(), &id(2)).unwrap().is_some());
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(9)).unwrap();
+    pin_peer_in_workspace_config(&fx.config(), "other", &pinned(6)).unwrap();
+    let _ = proof;
+
+    assert!(matches!(
+        authority::resolve_alias(fx.ws(), "srv"),
+        AliasResolution::Unresolved(_)
+    ));
+    let EffectivePeers::Populated(rows) = authority::effective_peers(fx.ws()) else {
+        panic!("a list");
+    };
+    assert!(
+        rows.iter()
+            .filter(|row| row.alias == "srv")
+            .all(|row| row.unresolved.is_some()),
+        "{rows:?}"
+    );
+    let (guard, held) = authority::hold_join(fx.ws()).expect("held join");
+    assert!(
+        matches!(held.pairing(Some(&tuple), "srv"), HeldPairing::Unknown(_)),
+        "the handoff or readiness called a conflicted pairing 'not current' or current"
+    );
+    drop(guard);
+    assert!(
+        matches!(
+            authority::proving_lease(fx.ws(), &id(2)),
+            Err(JournalError::Conflict(_))
+        ),
+        "a proof lease stayed eligible after the roster named its alias differently"
+    );
+    let before = trace::counts(fx.ws());
+    assert_eq!(authority::admitted_route(fx.ws(), &peer(3)), None);
+    assert_eq!(
+        trace::counts(fx.ws()).decisions - before.decisions,
+        1,
+        "the probe credit made more than one decision"
+    );
+
+    // An owed revoke names the same identity.
+    let fx = Fx::new();
+    fx.pending(1, "srv", 3);
+    assert_eq!(fx.journal.commit(&id(1)).unwrap(), GrantState::Committed);
+    let tuple = fx.journal.grant(&id(1)).unwrap().unwrap().tuple();
+    let mut ledger = fx.journal.load().unwrap();
+    ledger.revoke(Some("srv"), Some(peer(3).as_str()));
+    fx.journal.save(&ledger).unwrap();
+    assert!(matches!(
+        authority::resolve_alias(fx.ws(), "srv"),
+        AliasResolution::UnknownAlias | AliasResolution::Unresolved(_)
+    ));
+    let (guard, held) = authority::hold_join(fx.ws()).expect("held join");
+    assert!(!matches!(
+        held.pairing(Some(&tuple), "srv"),
+        HeldPairing::Current { .. }
+    ));
+    drop(guard);
+    assert_eq!(authority::admitted_route(fx.ws(), &peer(3)), None);
 }

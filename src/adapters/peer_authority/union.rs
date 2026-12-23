@@ -20,7 +20,7 @@ use super::Component;
 use super::migration::MigrationState;
 use super::pair_journal::{LedgerState, Snapshot};
 use crate::domain::models::{P2pConfigState, PeerId, PeerReachState};
-use crate::domain::services::pairing::{Grant, LEDGER_FORMAT};
+use crate::domain::services::pairing::{AuthorityTuple, Grant, LEDGER_FORMAT};
 
 /// One operator pin of the roster: `(alias, peer identity)`.
 fn pins(config: &P2pConfigState) -> Vec<(String, PeerId)> {
@@ -206,6 +206,22 @@ impl Snapshot {
     pub fn blocked(&self, alias: &str, remote: &str) -> Option<String> {
         self.conflict_of(alias, remote)
             .or_else(|| self.undecided(alias, remote).map(|(_, why)| why))
+    }
+
+    /// The committed pairing with evidence whose tuple is exactly `expected`, or (none named)
+    /// that is filed under `alias`: whether or not it is joined or blocked now.
+    pub fn committed_matching(
+        &self,
+        expected: Option<&AuthorityTuple>,
+        alias: &str,
+    ) -> Option<&Grant> {
+        let LedgerState::Present(ledger) = &self.ledger else {
+            return None;
+        };
+        ledger.committed().find(|grant| match expected {
+            Some(tuple) => grant.tuple() == *tuple,
+            None => grant.alias == alias,
+        })
     }
 
     /// Why the effective list cannot be built from this snapshot: the roster, the ledger or

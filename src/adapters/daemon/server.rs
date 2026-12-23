@@ -13202,7 +13202,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 18);
+                assert_eq!(daemon, 19);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }
@@ -13278,12 +13278,13 @@ mod tests {
         h.await.unwrap();
     }
 
-    /// R4-262-07 / R7: a v17 candidate (built before the owner IPC carried its authority
-    /// tuple, on the same version number) is refused **before** any affected operation:
-    /// the owner is never asked, no pairing state is created, and the connection is closed.
-    /// The refusal names both versions, so neither side finds out after persisting.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proto18_a_v17_candidate_is_refused_before_any_owner_operation_and_nothing_persists() {
+    /// A client of another build, older than this one, is refused **before** any affected
+    /// operation: the owner is never asked, no pairing state is created, and the connection
+    /// is closed. The refusal names both versions, so neither side finds out after
+    /// persisting.
+    async fn an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(
+        client_version: u32,
+    ) {
         use tokio::io::AsyncReadExt as _;
         struct CountingOwner(Arc<std::sync::atomic::AtomicUsize>);
         #[async_trait::async_trait]
@@ -13314,13 +13315,17 @@ mod tests {
         let mut stream = UnixStream::connect(&socket).await.unwrap();
         let signer = test_signer(1);
         let nonce = read_attach_challenge(&mut stream).await;
-        // A v17 candidate's attach, correctly signed for its own version.
-        let proof =
-            signer.attach_proof(&nonce, 17, ConnectionTier::TrustedLocal.proof_tag(), false);
+        // The older build's attach, correctly signed for its own version.
+        let proof = signer.attach_proof(
+            &nonce,
+            client_version,
+            ConnectionTier::TrustedLocal.proof_tag(),
+            false,
+        );
         write_frame(
             &mut stream,
             &ClientFrame::Attach {
-                protocol_version: 17,
+                protocol_version: client_version,
                 read_only_ok: false,
                 tier: ConnectionTier::TrustedLocal,
                 challenge_nonce: nonce,
@@ -13337,10 +13342,10 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
             format!(
-                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":17}}}}}}"#
+                r#"{{"error":{{"versionMismatch":{{"daemon":{PROTOCOL_VERSION},"client":{client_version}}}}}}}"#
             )
         );
-        // What the candidate would have sent next (its old-shaped handoff) is never read.
+        // What the older build would have sent next (its handoff) is never read.
         let _ = write_frame(
             &mut stream,
             &ClientFrame::PeerOwner {
@@ -13368,6 +13373,21 @@ mod tests {
         );
         shutdown.cancel();
         h.await.unwrap();
+    }
+
+    /// R4-262-07 / R7: a v17 candidate (built before the owner IPC carried its authority
+    /// tuple, on the same version number) is refused at the handshake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto19_a_v17_candidate_is_refused_before_any_owner_operation_and_nothing_persists() {
+        an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(17).await;
+    }
+
+    /// U262-07, the real mixed-build direction (older client, this daemon): the build before
+    /// the route revision (v18, a pairing wrote its own roster pin) is refused at the
+    /// handshake by this build's real attach server, and never reaches the owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proto19_the_build_before_the_route_revision_is_refused_before_any_owner_operation() {
+        an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(18).await;
     }
 
     /// AC4: an in-flight turn completes + persists even if the client detaches

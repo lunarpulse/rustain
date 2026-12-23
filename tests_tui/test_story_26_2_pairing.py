@@ -587,7 +587,8 @@ def _pin_of(key_hex: str) -> dict:
 
 
 def _rewrite(path: Path, edit):
-    data = json.loads(path.read_text())
+    # A pairing never writes the operator roster, so the file may not exist yet.
+    data = json.loads(path.read_text()) if path.exists() else {}
     edit(data)
     path.write_text(json.dumps(data) + "\n")
 

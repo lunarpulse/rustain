@@ -4,20 +4,25 @@
 //! The plan is [`migration_plan`](super::migration_plan); this module applies it, under the
 //! roster lock after the durability barrier, in an order whose every prefix is safe:
 //!
-//! 1. owed revokes of the earlier build are settled first (a fence is never crossed);
-//! 2. a durable, versioned **intent** (`p2p-migration.json`, phase `intent`) records the exact
-//!    tuple, the roster key expected, the ownership classification and the post-image of every
-//!    pairing, and the pairings the migration **holds**, before anything is changed;
-//! 3. the journal becomes journal-owned (`format` 1) and every held grant ends, one atomic
-//!    replacement of the ledger;
-//! 4. only a pin the old provenance proved **ceremony-only** is removed from the roster, and
-//!    only conditionally on exactly its recorded alias and key still being there; a pin the
-//!    operator owns (a same-key one included) is never touched;
-//! 5. the **complete** marker (phase `complete`, with the held entries) is written. It is the
+//! 1. a durable, versioned **intent** (`p2p-migration.json`, phase `intent`) records the exact
+//!    tuple, the roster key expected and the ownership classification of every pairing, the
+//!    pins an earlier build's **owed revokes** still have to remove (only where the old
+//!    provenance proves the operator does not own them), the digest of the roster as it was
+//!    planned from (the pre-image), and what the migration **holds**, before anything is
+//!    changed. A revoke owed by an earlier build whose provenance is missing or unreadable
+//!    cannot tell a pairing's pin from the operator's: its pin is held, not removed;
+//! 2. the saved routes of those owed revokes are cleared, then the journal becomes
+//!    journal-owned (`format` 1), every held grant ends and every owed fence is completed, one
+//!    atomic replacement of the ledger;
+//! 3. the recorded pins (ceremony-only, or owed by a revoke) are removed from the roster in
+//!    one rewrite, **only** when the roster is still exactly the planned pre-image or no
+//!    longer carries any of them; a roster that changed in between is left alone and what
+//!    was owed is held. The post-image digest is recorded when it is done;
+//! 4. the **complete** marker (phase `complete`, with the held entries) is written. It is the
 //!    commit point: until it is durable no pairing of the old ledger grants authority, and a
 //!    restart resumes the recorded intent without re-deciding it (so a pin another writer
 //!    put back after step 4 is never removed by a replay, and nothing is classified twice);
-//! 6. the old provenance file, read-only throughout, is removed once nothing is held.
+//! 5. the old provenance file, read-only throughout, is removed once nothing is held.
 //!
 //! A held pairing carries no authority and its alias and key stay unresolved (admission
 //! answers *unknown*, a new pairing or `peer add` naming them is refused) until
@@ -33,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use super::legacy_provenance;
 use super::migration_plan::{self, MigrationStep, PinOwnership, PlanStatus};
 use super::p2p_config::{
-    P2pConfigWriteLock, remove_pin_if_locked, sync_directory_of, write_config_atomically,
+    ExactEntry, P2pConfigState, P2pConfigWriteLock, carries_any, load_workspace_p2p_config,
+    remove_exact_locked, roster_digest, sync_directory_of, write_config_atomically,
 };
 use super::pair_journal::{JournalError, LedgerState, PairJournal};
 use crate::domain::services::pairing::{AuthorityTuple, CeremonyId, LEDGER_FORMAT};
@@ -73,14 +79,41 @@ pub(crate) struct Migrated {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Held {
-    /// The ceremony whose authority was ended.
-    pub(crate) ceremony: CeremonyId,
+    /// The ceremony whose authority was ended (none for a pin an owed revoke could not
+    /// classify: it has no grant of its own).
+    #[serde(default)]
+    pub(crate) ceremony: Option<CeremonyId>,
     /// Its alias.
     pub(crate) alias: String,
     /// Its peer identity.
     pub(crate) peer: String,
     /// Why the old provenance could not decide it.
     pub(crate) reason: String,
+}
+
+/// One roster entry the migration removes, exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PinImage {
+    /// The alias.
+    pub(crate) alias: String,
+    /// The key it must carry (none: it carries no pin).
+    pub(crate) key: Option<String>,
+    /// An earlier build's revoke owed this removal (rather than the pairing's ceremony-only
+    /// pin): if the roster changed, it is held instead of dropped.
+    pub(crate) owed: bool,
+}
+
+/// The roster's pre- and post-image around the migration's removals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RosterImage {
+    /// Digest of the roster file as the plan was made from it.
+    pub(crate) pre: String,
+    /// The entries to remove.
+    pub(crate) removals: Vec<PinImage>,
+    /// Digest of the roster once the step is done (none: not done yet).
+    pub(crate) post: Option<String>,
 }
 
 /// The durable migration record.
@@ -91,6 +124,8 @@ pub(crate) struct MigrationRecord {
     pub(crate) phase: Phase,
     pub(crate) pairings: Vec<Migrated>,
     pub(crate) held: Vec<Held>,
+    #[serde(default)]
+    pub(crate) roster: Option<RosterImage>,
 }
 
 /// What reading the record found.
@@ -303,7 +338,6 @@ pub(super) fn ensure_applied(
 /// Plan and record the intent, then carry it out.
 fn start(journal: &PairJournal, lock: &P2pConfigWriteLock) -> Result<(), JournalError> {
     let config_path = journal.config_path();
-    settle_owed_revokes(journal, lock)?;
     let snapshot = journal.read_locked(lock);
     let provenance = legacy_provenance::load(&legacy_provenance::path_for(config_path));
     let plan = migration_plan::plan_from(&snapshot, &provenance);
@@ -315,61 +349,176 @@ fn start(journal: &PairJournal, lock: &P2pConfigWriteLock) -> Result<(), Journal
         phase: Phase::Intent,
         pairings: Vec::new(),
         held: Vec::new(),
+        roster: None,
     };
+    let mut removals: Vec<PinImage> = Vec::new();
     for planned in &plan.pairings {
         if let Some(MigrationStep::Hold(reason)) = planned.steps.first() {
             record.held.push(Held {
-                ceremony: planned.tuple.ceremony,
+                ceremony: Some(planned.tuple.ceremony),
                 alias: planned.tuple.alias.clone(),
                 peer: planned.tuple.peer.clone(),
                 reason: reason.clone(),
             });
         } else {
+            let remove_pin = matches!(planned.ownership, PinOwnership::CeremonyOnly);
+            if remove_pin {
+                removals.push(PinImage {
+                    alias: planned.tuple.alias.clone(),
+                    key: Some(planned.expected_roster_key.clone()),
+                    owed: false,
+                });
+            }
             record.pairings.push(Migrated {
                 tuple: planned.tuple.clone(),
                 expected_roster_key: planned.expected_roster_key.clone(),
-                remove_pin: matches!(planned.ownership, PinOwnership::CeremonyOnly),
+                remove_pin,
             });
         }
+    }
+    // The removals an earlier build's revokes still owe, by that build's rule where its
+    // provenance decides them, and held where it cannot.
+    let ledger = journal.load_ledger()?;
+    if ledger.format() < LEDGER_FORMAT {
+        let (owed, held) = classify_owed_revokes(&ledger, &snapshot.config, &provenance);
+        for pin in owed {
+            if !removals
+                .iter()
+                .any(|r| r.alias == pin.alias && r.key == pin.key)
+            {
+                removals.push(pin);
+            }
+        }
+        record.held.extend(held);
+    }
+    if !removals.is_empty() {
+        record.roster = Some(RosterImage {
+            pre: roster_digest(config_path).map_err(JournalError::Unreadable)?,
+            removals,
+            post: None,
+        });
     }
     save(&path_for(config_path), &record)?;
     reached(config_path, "intent")?;
     resume(journal, lock, record)
 }
 
+/// What the owed revokes of an earlier build come to: the covered pins its provenance proves
+/// the operator does not own (removed), and the covered pins it cannot decide, because the
+/// provenance is missing or unreadable (held: whether such a pin is the pairing's or the
+/// operator's is not known, and nothing is deleted on a guess).
+fn classify_owed_revokes(
+    ledger: &crate::domain::services::pairing::EndpointLedger,
+    roster: &P2pConfigState,
+    provenance: &legacy_provenance::ProvenanceState,
+) -> (Vec<PinImage>, Vec<Held>) {
+    let P2pConfigState::Present(peers) = roster else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut owed, mut held) = (Vec::new(), Vec::new());
+    for fence in ledger.revoking() {
+        for peer in peers {
+            let identity = peer.pinned_identity();
+            let covered = fence.alias.as_deref() == Some(peer.id.as_str())
+                || identity
+                    .as_ref()
+                    .is_some_and(|id| fence.peer.as_deref() == Some(id.as_str()));
+            if !covered {
+                continue;
+            }
+            let image = PinImage {
+                alias: peer.id.clone(),
+                key: identity.as_ref().map(|id| id.as_str().to_owned()),
+                owed: true,
+            };
+            let Some(key) = image.key.clone() else {
+                // No pin: nothing the operator could own, and the alias entry goes.
+                owed.push(image);
+                continue;
+            };
+            match provenance {
+                legacy_provenance::ProvenanceState::Present(store) => {
+                    if !store
+                        .owners(&peer.id, &key)
+                        .is_some_and(|owners| owners.operator)
+                    {
+                        owed.push(image);
+                    }
+                }
+                legacy_provenance::ProvenanceState::Absent
+                | legacy_provenance::ProvenanceState::Unreadable(_) => {
+                    held.push(Held {
+                        ceremony: None,
+                        alias: peer.id.clone(),
+                        peer: key,
+                        reason: "an earlier revoke of it was still owed, and the record that \
+                                 says whether the pin is yours or the pairing's is missing or \
+                                 unreadable"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    (owed, held)
+}
+
 /// Finish a recorded intent. Every step is idempotent and re-reads the files as they are.
 fn resume(
     journal: &PairJournal,
     lock: &P2pConfigWriteLock,
-    record: MigrationRecord,
+    mut record: MigrationRecord,
 ) -> Result<(), JournalError> {
     let config_path = journal.config_path();
-    // Owed revokes of the earlier build never outlive the migration's start: a restart
-    // after a crash settles any that were recorded since, fences first.
-    settle_owed_revokes(journal, lock)?;
 
-    // The journal becomes journal-owned, and every held grant ends, in one replacement.
+    // The saved routes of the revokes the earlier build still owed go first (idempotent).
     let mut ledger = journal.load_ledger()?;
     if ledger.format() < LEDGER_FORMAT {
+        for fence in ledger.revoking().to_vec() {
+            let mut aliases: Vec<String> = fence.alias.iter().cloned().collect();
+            let named = |alias: &str, key: Option<&str>| {
+                fence.alias.as_deref() == Some(alias)
+                    || (key.is_some() && fence.peer.as_deref() == key)
+            };
+            aliases.extend(
+                record
+                    .roster
+                    .iter()
+                    .flat_map(|image| image.removals.iter())
+                    .filter(|pin| named(&pin.alias, pin.key.as_deref()))
+                    .map(|pin| pin.alias.clone()),
+            );
+            aliases.extend(
+                record
+                    .held
+                    .iter()
+                    .filter(|held| named(&held.alias, Some(held.peer.as_str())))
+                    .map(|held| held.alias.clone()),
+            );
+            aliases.sort();
+            aliases.dedup();
+            let peer = fence
+                .peer
+                .as_deref()
+                .and_then(|id| crate::domain::models::PeerId::parse(id).ok());
+            journal.clear_routes(&aliases, peer.as_ref(), lock)?;
+        }
+        // The journal becomes journal-owned, every held grant ends and every owed fence is
+        // complete, in one replacement.
         for held in &record.held {
-            ledger.end_authority(&held.ceremony);
+            if let Some(ceremony) = &held.ceremony {
+                ledger.end_authority(ceremony);
+            }
+        }
+        for fence in ledger.revoking().to_vec() {
+            ledger.revoke_done(fence.generation);
         }
         ledger.mark_migrated();
         journal.save(&ledger)?;
     }
     reached(config_path, "ledger")?;
 
-    // Only a pin proved ceremony-only, and only exactly the one that was recorded.
-    for migrated in record.pairings.iter().filter(|m| m.remove_pin) {
-        remove_pin_if_locked(
-            config_path,
-            &migrated.tuple.alias,
-            &migrated.expected_roster_key,
-            lock,
-        )
-        .map_err(JournalError::Write)?;
-        reached(config_path, "pin")?;
-    }
+    apply_roster(journal, lock, &mut record)?;
 
     let complete = MigrationRecord {
         phase: Phase::Complete,
@@ -380,26 +529,66 @@ fn resume(
     cleanup(config_path, &complete)
 }
 
-/// Complete the owed revokes an earlier build recorded, by that build's rule: a covered
-/// pin goes unless the old provenance says the operator owns exactly it.
-fn settle_owed_revokes(
+/// The roster step: remove the recorded entries, exactly, in one rewrite, and only from the
+/// roster the plan was made from.
+fn apply_roster(
     journal: &PairJournal,
     lock: &P2pConfigWriteLock,
+    record: &mut MigrationRecord,
 ) -> Result<(), JournalError> {
-    let mut ledger = journal.load_ledger()?;
-    if ledger.format() >= LEDGER_FORMAT || ledger.revoking().is_empty() {
+    let config_path = journal.config_path();
+    let Some(image) = record.roster.as_ref() else {
+        return Ok(());
+    };
+    if image.post.is_some() {
         return Ok(());
     }
-    let provenance = legacy_provenance::load(&legacy_provenance::path_for(journal.config_path()));
-    for fence in ledger.revoking().to_vec() {
-        journal.retire(&fence, lock, |alias, key| {
-            matches!(&provenance, legacy_provenance::ProvenanceState::Present(store)
-                if store.owners(alias, key).is_some_and(|owners| owners.operator))
-        })?;
-        ledger.revoke_done(fence.generation);
-        journal.save(&ledger)?;
+    let entries: Vec<ExactEntry> = image
+        .removals
+        .iter()
+        .map(|pin| ExactEntry {
+            alias: pin.alias.clone(),
+            key: pin.key.clone(),
+        })
+        .collect();
+    let still_there = carries_any(config_path, &entries).map_err(JournalError::Unreadable)?;
+    let now = roster_digest(config_path).map_err(JournalError::Unreadable)?;
+    if still_there && now == image.pre {
+        remove_exact_locked(config_path, &entries, lock).map_err(JournalError::Write)?;
+    } else if still_there {
+        // The roster is no longer what the plan was made from (a hand edit, a successor's
+        // pin): none of it is removed on the old judgement, and what an earlier revoke owed
+        // is held for the operator's decision instead.
+        let owed: Vec<PinImage> = image
+            .removals
+            .iter()
+            .filter(|pin| pin.owed)
+            .cloned()
+            .collect();
+        for pin in owed {
+            if let Some(key) = pin.key
+                && !record
+                    .held
+                    .iter()
+                    .any(|h| h.alias == pin.alias && h.peer == key)
+            {
+                record.held.push(Held {
+                    ceremony: None,
+                    alias: pin.alias,
+                    peer: key,
+                    reason: "the roster changed after the migration planned its removal, so \
+                             whether the pin is still the one an earlier revoke owed is not known"
+                        .to_owned(),
+                });
+            }
+        }
     }
-    Ok(())
+    reached(config_path, "pin")?;
+    let post = roster_digest(config_path).map_err(JournalError::Unreadable)?;
+    if let Some(image) = record.roster.as_mut() {
+        image.post = Some(post);
+    }
+    save(&path_for(config_path), record)
 }
 
 /// Once nothing is held, the old provenance is resolved and goes.

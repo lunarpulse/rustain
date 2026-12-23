@@ -327,8 +327,8 @@ fn a_failed_directory_sync_at_each_migration_file_keeps_the_pairing_unknown_unti
                 "{file}: the pairing's peer was admitted on undurable files"
             );
             assert!(
-                fx.admitted(4),
-                "{file}: the independent confirmed pin was lost with the barrier"
+                !fx.admitted(4),
+                "{file}: an independent pin was admitted over a failed barrier"
             );
         }
         dir_sync_fault::heal(&rustain);
@@ -444,4 +444,102 @@ fn an_owed_revoke_of_the_earlier_build_is_settled_before_the_migration_by_its_ow
         panic!("a migration record");
     };
     assert!(done.pairings.is_empty() && done.held.is_empty());
+}
+
+// ── U262-02: an owed revoke never deletes what the old record cannot prove ──────────────
+
+/// An owed revoke of the earlier build covers a pin the operator also owns, and the record
+/// that says so is missing or unreadable: nothing can tell the pairing's pin from the
+/// operator's, so the pin is **held** (unknown until a `peer revoke`), never removed.
+#[test]
+fn an_owed_revoke_whose_provenance_is_missing_or_unreadable_holds_its_pin_and_deletes_nothing() {
+    for damage in ["missing", "unreadable"] {
+        let fx = Fx::new();
+        operator_owned(&fx, "mine", 4);
+        in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::OperatorToo);
+        let mut ledger = fx.journal.load().unwrap();
+        ledger.revoke(Some("srv"), Some(peer(3).as_str()));
+        fx.journal.save(&ledger).unwrap();
+        match damage {
+            "missing" => std::fs::remove_file(provenance(&fx)).unwrap(),
+            _ => std::fs::write(provenance(&fx), "{ not json").unwrap(),
+        }
+        fx.journal.recover().unwrap();
+        assert_eq!(
+            roster_aliases(&fx),
+            ["mine", "srv"],
+            "{damage}: a pin the old record could not classify was deleted"
+        );
+        assert!(
+            !fx.admitted(3) && unknown_for(&fx, 3) == Some(Component::Migration),
+            "{damage}: the held pin was decided"
+        );
+        assert!(fx.admitted(4), "{damage}: an unrelated pin was lost");
+        let MigrationState::Present(done) = record(&fx) else {
+            panic!("a migration record");
+        };
+        assert_eq!(done.held.len(), 1, "{damage}");
+        assert!(done.held[0].ceremony.is_none());
+        // `peer revoke` resolves it: both owners go.
+        assert!(matches!(
+            fx.journal.revoke("srv"),
+            Ok(RevokeOutcome::Removed {
+                operator_pin: true,
+                ..
+            })
+        ));
+        assert_eq!(roster_aliases(&fx), ["mine"], "{damage}");
+        assert!(matches!(
+            authority::standing(fx.ws(), &peer(3)),
+            Standing::Absent(_)
+        ));
+    }
+}
+
+/// A crash between the roster removal and the end of the migration, and then a roster that
+/// moved on (a successor wrote the same alias and key and something else changed): the
+/// replay removes nothing on the old plan. Matching only the alias and key would remove the
+/// successor's pin.
+#[test]
+fn a_replay_never_removes_a_successor_pin_from_a_roster_that_moved_on() {
+    let fx = Fx::new();
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
+    crash::stop_after(&fx.config(), "pin");
+    assert!(fx.journal.recover().is_err());
+    assert!(
+        roster_aliases(&fx).is_empty(),
+        "premise: the ceremony-only pin was removed before the crash"
+    );
+    // The operator pins the same alias and key again, and another peer.
+    pin_peer_in_workspace_config(&fx.config(), "srv", &pinned(3)).unwrap();
+    pin_peer_in_workspace_config(&fx.config(), "later", &pinned(6)).unwrap();
+    fx.journal.recover().unwrap();
+    assert_eq!(
+        roster_aliases(&fx),
+        ["later", "srv"],
+        "the replay removed a pin written after the plan"
+    );
+    assert!(matches!(record(&fx), MigrationState::Present(r) if r.phase == Phase::Complete));
+}
+
+/// What an owed revoke covers and the roster no longer matches the plan for (someone edited
+/// it between the intent and its replay): the pin stays, and is held, not silently kept as
+/// if the revoke were done.
+#[test]
+fn an_owed_removal_the_roster_moved_away_from_is_held_not_dropped() {
+    let fx = Fx::new();
+    in_the_shared_roster_era(&fx, 1, "srv", 3, Owner::Ceremony);
+    let mut ledger = fx.journal.load().unwrap();
+    ledger.revoke(Some("srv"), Some(peer(3).as_str()));
+    fx.journal.save(&ledger).unwrap();
+    crash::stop_after(&fx.config(), "ledger");
+    assert!(fx.journal.recover().is_err());
+    // The roster changes after the plan was made and before the removal.
+    pin_peer_in_workspace_config(&fx.config(), "edited", &pinned(6)).unwrap();
+    fx.journal.recover().unwrap();
+    assert!(
+        roster_aliases(&fx).contains(&"srv".to_owned()),
+        "a pin was removed on a plan the roster had moved away from"
+    );
+    assert_eq!(unknown_for(&fx, 3), Some(Component::Migration));
 }

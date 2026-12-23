@@ -256,8 +256,18 @@ first, and a restart finishes it):
   route that is not the pairing's exact write, another pairing naming the same
   alias or key — is **held**: it grants nothing, `peer list` shows it as
   `unresolved`, and `rustain peer revoke <alias>` resolves it. Nothing is guessed
-  and nothing is deleted. If the old journal was deleted before the move, a
-  pairing's pin cannot be told from yours; it then stays as a pin of yours.
+  and nothing is deleted. An earlier revoke of the old build that was still
+  owed when the move started is settled by that build's rule where its record
+  decides it; where the record is missing or unreadable, the pin it covered is
+  held, never removed. The move removes a pin only while the roster is still
+  exactly the one it planned from; if the roster changed in between, nothing is
+  removed on the old plan.
+- If the old journal was already deleted before the move started, nothing says
+  a pin was a pairing's: it stays as a pin of yours. If it is deleted after the
+  move started but before it finished, the workspace is refused (nothing is
+  authorised from it) until the journal is restored. If it is deleted after the
+  move finished, the journal's pairings are gone with it, and your roster is
+  untouched.
 
 A migration record from a newer build, or one that cannot be read, is refused,
 and nothing is authorised from it.

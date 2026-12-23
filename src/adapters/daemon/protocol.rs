@@ -67,7 +67,14 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// on the same version and failed *after* local persistence; the exact-match version makes
 /// either combination fail before any affected operation. Local IPC only: no peer wire
 /// changes.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// v19 (Story 26.2, route revision 46=A): the pairing authority moved from the operator
+/// roster to the pairing journal. The owner IPC keeps its shapes, but a v18 owner promotes a
+/// pairing by writing a roster pin and answers `Proved`, `Handed` and `Ready` from that pin,
+/// while this build's owner answers from the journal's union with the roster; two builds on
+/// either side of that change would agree on the frame and disagree on who may be paired,
+/// admitted or revoked. The exact-match version makes the combination fail at the handshake,
+/// before any affected operation. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -2705,7 +2712,7 @@ mod selection_version_tests {
 
     #[test]
     fn story19_23_selection_frame_round_trips_under_the_current_attach_protocol() {
-        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(PROTOCOL_VERSION, 19);
         let frame = ClientFrame::TeamSend {
             request: "selection".into(),
             recipients: vec![],

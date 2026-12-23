@@ -600,28 +600,70 @@ pub fn remove_peer_from_workspace_config(path: &Path, alias: &str) -> Result<(),
     remove_peer_locked(path, alias, &lock)
 }
 
-/// Remove the pin of exactly `alias` naming exactly `key` (a peer identity), and nothing
-/// else: an alias that now names another key, or no longer exists, is a successor's or
-/// somebody's own and is left alone. Under the roster lock the caller holds.
-pub(crate) fn remove_pin_if_locked(
+/// One roster entry to remove, exactly: `alias` carrying exactly `key` (a peer identity), or
+/// carrying no pin at all when `key` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExactEntry {
+    pub(crate) alias: String,
+    pub(crate) key: Option<String>,
+}
+
+impl ExactEntry {
+    fn is(&self, peer: &P2pPeerSpec) -> bool {
+        peer.id == self.alias
+            && match (&self.key, peer.pinned_identity()) {
+                (Some(key), Some(identity)) => identity.as_str() == key,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// Whether the roster at `path` still carries any of `entries` exactly.
+pub(crate) fn carries_any(path: &Path, entries: &[ExactEntry]) -> Result<bool, String> {
+    match load_workspace_p2p_config(path) {
+        P2pConfigState::Absent => Ok(false),
+        P2pConfigState::Malformed { reason } => Err(reason),
+        P2pConfigState::Present(peers) => Ok(peers
+            .iter()
+            .any(|peer| entries.iter().any(|entry| entry.is(peer)))),
+    }
+}
+
+/// A digest of the roster file's exact bytes (`absent` when there is no file): the
+/// pre- and post-image a migration step records.
+pub(crate) fn roster_digest(path: &Path) -> Result<String, String> {
+    use sha2::Digest as _;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("absent".to_owned()),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
+    }
+}
+
+/// Remove exactly `entries` (an alias that now names another key, or no longer exists, is a
+/// successor's or somebody's own and is left alone), in one rewrite, under the roster lock
+/// the caller holds.
+pub(crate) fn remove_exact_locked(
     path: &Path,
-    alias: &str,
-    key: &str,
+    entries: &[ExactEntry],
     lock: &P2pConfigWriteLock,
 ) -> Result<(), String> {
     rewrite_p2p_config(
         path,
         |agents, current| {
-            let exact = current.iter().any(|peer| {
-                peer.id == alias
-                    && peer
-                        .pinned_identity()
-                        .is_some_and(|identity| identity.as_str() == key)
-            });
-            if !exact {
+            let doomed: Vec<&str> = current
+                .iter()
+                .filter(|peer| entries.iter().any(|entry| entry.is(peer)))
+                .map(|peer| peer.id.as_str())
+                .collect();
+            if doomed.is_empty() {
                 return Ok(false);
             }
-            agents.retain(|entry| entry.alias != alias);
+            agents.retain(|entry| !doomed.contains(&entry.alias.as_str()));
             Ok(true)
         },
         lock,

@@ -41,6 +41,23 @@ pub(crate) fn run_scenario(ws: &Path, scenario: &str) {
     );
 }
 
+/// [`run_scenario`] without waiting: the process is started and returned.
+fn spawn_scenario(ws: &Path, scenario: &str) -> std::process::Child {
+    let helper = format!(
+        "{}::process_scenario",
+        module_path!().split_once("::").expect("crate prefix").1
+    );
+    std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &helper, "--nocapture"])
+        .env("RUSTAIN_R8_SCENARIO", scenario)
+        .env("RUSTAIN_R8_WORKSPACE", ws)
+        .env("RUSTAIN_R8_ALIAS", "srv")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the scenario process")
+}
+
 fn scenario_var(name: &str) -> Option<String> {
     std::env::var(name).ok() // CONFORMANCE_EXCEPTION: test-only selector read by the scenario process
 }
@@ -66,6 +83,13 @@ fn process_scenario() {
                 .begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()))
                 .expect("pending");
             journal.commit(&id(1)).expect("commit");
+        }
+        "race-ceremony" => {
+            // The ceremony of a race: either of its two transactions may lose to the revoke,
+            // and then it ends having granted nothing; that is a legitimate outcome here.
+            let _ =
+                journal.begin_pending_routed(id(1), "srv", key_bytes(3), Some(RELAY.to_owned()));
+            let _ = journal.commit(&id(1));
         }
         "replace" => {
             journal
@@ -171,9 +195,9 @@ fn paired() -> Fx {
 // ── W8: the decision is a fresh lock-held join, nothing else ────────────────────────
 
 /// Every decision takes the roster lock once and reads the three files once, whatever came
-/// before, with the durability barrier (a real directory sync) taken whenever a ledger
-/// exists and none for a workspace that never paired. No decision is served from an earlier
-/// one: the count of locks and joins grows with the count of decisions.
+/// before, with the durability barrier (a real directory sync) taken whenever any authority
+/// file exists (a roster alone included). No decision is served from an earlier one: the
+/// count of locks and joins grows with the count of decisions.
 #[test]
 fn every_decision_is_one_lock_and_one_fresh_join_with_the_barrier_when_a_ledger_exists() {
     // A workspace that never paired: the operator's pin only.
@@ -193,9 +217,9 @@ fn every_decision_is_one_lock_and_one_fresh_join_with_the_barrier_when_a_ledger_
         "one fresh join per decision"
     );
     assert_eq!(
-        dir_sync_fault::attempts(&ordinary.rustain()),
-        syncs_before,
-        "a workspace with no ledger needs no barrier"
+        dir_sync_fault::attempts(&ordinary.rustain()) - syncs_before,
+        25,
+        "a roster is an authority file too: every decision on it takes the barrier"
     );
 
     // A workspace that paired: the same, plus the barrier on every decision.
@@ -236,8 +260,13 @@ fn a_decision_whose_barrier_fails_denies_the_ceremony_and_a_retry_admits_again()
         !fx.admitted(3),
         "an earlier answer was served over a failed barrier"
     );
-    assert!(fx.admitted(4), "control: the operator's own pin is usable");
+    assert!(
+        !fx.admitted(4),
+        "the operator's own pin was admitted over a failed barrier: its roster rename may \
+         not be durable either"
+    );
     dir_sync_fault::heal(&fx.rustain());
+    assert!(fx.admitted(4), "control: the barrier taken again admits it");
     assert!(
         matches!(
             &authority::standing(fx.ws(), &peer(3)),
@@ -390,6 +419,88 @@ fn a_first_ceremony_and_a_revoke_by_another_process_in_both_lock_orders_leave_no
         ),
         "a ceremony begun after the revoke was fenced by it"
     );
+}
+
+/// R7-262-04, a real overlap: the roster lock is held while a first ceremony and a revoke of
+/// the same alias are both started as separate processes and both are **blocked on it** (the
+/// kernel's lock table shows two waiters), then it is released and they race for it. Whatever
+/// order the kernel picks, the end state is one of the two consistent ones: the revoke won
+/// (the operator pin is gone and the ceremony that began after it stands) or the ceremony won
+/// (nothing stands, and its late finalizer is refused). Never a pin that survives, or a
+/// pairing the revoke fenced.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_overlapping_first_ceremony_and_revoke_in_two_processes_end_consistent_in_either_order() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (mut revoke_first, mut ceremony_first) = (0_u32, 0_u32);
+    for round in 0..8 {
+        let fx = Fx::new();
+        fx.independent("srv", 3);
+        assert!(!fx.journal.exists(), "premise: no journal yet");
+        let lock =
+            crate::adapters::peer_authority::p2p_config::P2pConfigWriteLock::acquire(&fx.config())
+                .expect("the roster lock");
+        let inode = std::fs::metadata({
+            let mut name = fx.config().into_os_string();
+            name.push(".lock");
+            PathBuf::from(name)
+        })
+        .expect("lock file")
+        .ino();
+        let mut revoke = spawn_scenario(fx.ws(), "revoke");
+        let mut ceremony = spawn_scenario(fx.ws(), "race-ceremony");
+        // Both are really waiting on this lock (the kernel marks a blocked request `->`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let table = std::fs::read_to_string("/proc/locks").expect("lock table");
+            let waiting = table
+                .lines()
+                .filter(|line| line.contains("->") && line.contains(&format!(":{inode} ")))
+                .count();
+            if waiting >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: the two processes never both blocked on the lock ({waiting})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(lock);
+        assert!(
+            revoke.wait().expect("revoke").success(),
+            "round {round}: revoke"
+        );
+        assert!(
+            ceremony.wait().expect("ceremony").success(),
+            "round {round}"
+        );
+
+        assert!(
+            !matches!(authority::roster(fx.ws()),
+                P2pConfigState::Present(peers) if peers.iter().any(|p| p.id == "srv")),
+            "round {round}: the operator pin survived the revoke"
+        );
+        match authority::standing(fx.ws(), &peer(3)) {
+            Standing::Pairing { .. } => {
+                revoke_first += 1;
+                assert!(fx.journal.is_paired("srv"), "round {round}");
+            }
+            Standing::Absent(_) => {
+                ceremony_first += 1;
+                let late = fx.journal.commit(&id(1));
+                assert!(
+                    !matches!(late, Ok(GrantState::Committed)),
+                    "round {round}: a ceremony the revoke fenced committed afterwards: {late:?}"
+                );
+                fx.journal.recover().expect("recovery");
+                assert!(!authority::any_paired(fx.ws()), "round {round}");
+            }
+            other => panic!("round {round}: {other:?}"),
+        }
+    }
+    eprintln!("overlap rounds: revoke first {revoke_first}, ceremony first {ceremony_first}");
 }
 
 // ── W8: the decision's own I/O, as the kernel sees it ───────────────────────────────

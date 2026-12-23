@@ -378,7 +378,9 @@ fn write_imported_reach(
             Some(identity) => {
                 peer_authority::clear_route_if(&reach_path, config_path, alias, peer_id, identity)
                     .and_then(|outcome| match outcome {
-                        RouteClear::Cleared | RouteClear::NothingFiled => Ok(()),
+                        RouteClear::Cleared
+                        | RouteClear::NothingFiled
+                        | RouteClear::PairingRoute => Ok(()),
                         RouteClear::RouteChanged => Err(
                             "the address under it was replaced after the key was judged, and a \
                      replacement is not removed on the old judgement"
@@ -1201,13 +1203,7 @@ impl OwnerCore {
     /// lock and the caller may be a task).
     async fn hold_join(
         &self,
-    ) -> Result<
-        (
-            peer_authority::RosterGuard,
-            crate::adapters::peer_authority::Snapshot,
-        ),
-        String,
-    > {
+    ) -> Result<(peer_authority::RosterGuard, peer_authority::HeldJoin), String> {
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || peer_authority::hold_join(&workspace))
             .await
@@ -1233,30 +1229,29 @@ impl OwnerCore {
             )
         })?;
         self.holds.hold("install-after-snapshot").await;
-        let current = match expected {
-            Some(tuple) => snapshot.current(tuple),
-            None => snapshot.promoted().find(|grant| grant.alias == alias),
-        };
-        let Some(grant) = current else {
-            drop(guard);
-            return Err(match expected {
-                Some(_) => format!(
-                    "That pairing with {alias} is no longer current (it was replaced or \
+        let (tuple, address) = match snapshot.pairing(expected, alias) {
+            peer_authority::HeldPairing::Current { tuple, address } => (tuple, address),
+            peer_authority::HeldPairing::Unknown(why) => {
+                drop(guard);
+                return Err(format!(
+                    "Whether the pairing with {alias} stands could not be confirmed ({why}); \
+                     nothing was installed."
+                ));
+            }
+            peer_authority::HeldPairing::NotCurrent => {
+                drop(guard);
+                return Err(match expected {
+                    Some(_) => format!(
+                        "That pairing with {alias} is no longer current (it was replaced or \
                      revoked); nothing was installed."
-                ),
-                None => {
-                    format!("{alias} has no confirmed pairing route on file; nothing was staged.")
-                }
-            });
+                    ),
+                    None => format!(
+                        "{alias} has no confirmed pairing route on file; nothing was staged."
+                    ),
+                });
+            }
         };
-        let tuple = grant.tuple();
-        let Some(reach) = snapshot.route_of(grant) else {
-            drop(guard);
-            return Err(format!(
-                "The pairing with {alias} names no saved route; nothing was staged."
-            ));
-        };
-        let (Ok(peer_id), address) = (PeerId::parse(&tuple.peer), reach.address.clone()) else {
+        let Ok(peer_id) = PeerId::parse(&tuple.peer) else {
             drop(guard);
             return Err("The pairing names no valid peer.".to_owned());
         };
@@ -1427,15 +1422,18 @@ impl OwnerCore {
                         };
                     }
                 };
-                let current = snapshot.current(&tuple).is_some();
-                if !current && let Some(reason) = snapshot.unreadable() {
-                    return PeerOwnerOutcome::Unknown {
-                        reason: format!(
-                            "The saved pairing state could not be read ({reason}); whether \
-                             that pairing is current is not known."
-                        ),
-                    };
-                }
+                let current = match snapshot.pairing(Some(&tuple), &tuple.alias) {
+                    peer_authority::HeldPairing::Current { .. } => true,
+                    peer_authority::HeldPairing::NotCurrent => false,
+                    peer_authority::HeldPairing::Unknown(reason) => {
+                        return PeerOwnerOutcome::Unknown {
+                            reason: format!(
+                                "The saved pairing state cannot decide that pairing ({reason}); \
+                                 whether it is current is not known."
+                            ),
+                        };
+                    }
+                };
                 // Installation is judged while the roster lock is still held: a writer cannot
                 // land between "current" and "installed" and be reported as both.
                 let held = current
@@ -2037,13 +2035,10 @@ async fn batch_still_trusted(
     // The pin, and the saved route the live route was staged from, are judged together on
     // the current authority: a replaced route (another revision) ends the batch even
     // when the key is the same.
-    let current = tokio::task::spawn_blocking(move || {
-        let admitted = peer_authority::admission(&workspace, &presented)
-            == crate::domain::services::peer_dial::PeerDialVerdict::Admit;
-        admitted.then(|| peer_authority::current_route(&workspace, &presented))
-    })
-    .await
-    .unwrap_or(None);
+    let current =
+        tokio::task::spawn_blocking(move || peer_authority::admitted_route(&workspace, &presented))
+            .await
+            .unwrap_or(None);
     let Some(route) = current else {
         return false;
     };
@@ -2290,6 +2285,25 @@ pub(crate) async fn revoke_peer(
                 event,
             }
         }
+        Ok(RevokeOutcome::Completed { alias, peer }) => {
+            let mut text = format!(
+                "Completed the removal an earlier `peer revoke` of {alias} left owed. {}",
+                rows::revocation_text(&alias, peer.as_ref())
+            );
+            if let Some(peer) = peer.as_ref()
+                && let Some(reason) = drop_owner_route(workspace, peer).await
+            {
+                text.push_str(&format!(
+                    "\nThe running daemon did not drop its live route ({reason}). The peer is \
+                     no longer admitted; the route goes at the daemon's next restart."
+                ));
+            }
+            PeerOutcome {
+                text,
+                failed: false,
+                event,
+            }
+        }
         Ok(RevokeOutcome::NothingRecorded) => PeerOutcome {
             text: revoke::nothing_recorded_text(target),
             failed: false,
@@ -2301,8 +2315,9 @@ pub(crate) async fn revoke_peer(
             event: None,
         },
         Err(error) => {
-            // The fence may be recorded and the removal still owed. Say which half
-            // stands, from the union as it is now.
+            // The fence may be recorded and the removal still owed: a revoke that did not
+            // finish is a failure whichever half stands, so the exit status says so and the
+            // same command finishes it.
             let still_named = matches!(
                 peer_authority::revoke_target(workspace, target),
                 PeerRevokeVerdict::Remove { .. } | PeerRevokeVerdict::RefuseUnreadable { .. }
@@ -2311,18 +2326,19 @@ pub(crate) async fn revoke_peer(
                 format!(
                     "The revocation could not be completed ({error}). The peer may STILL be \
                      admitted; the fence, if it was recorded, refuses it as soon as the state \
-                     can be read. Re-run `rustain peer revoke` once the files are writable."
+                     can be read. Re-run `rustain peer revoke {target}` once the files are \
+                     writable."
                 )
             } else {
                 format!(
-                    "The peer is no longer admitted, but part of the removal could not be \
-                     completed yet ({error}). The rest is owed and is settled by the next \
-                     pairing command; re-run `peer revoke` to retry now."
+                    "The revocation is NOT complete ({error}). The peer is no longer admitted, \
+                     but part of the removal is still owed. Re-run `rustain peer revoke \
+                     {target}` to finish it; the next pairing command settles it too."
                 )
             };
             PeerOutcome {
                 text,
-                failed: still_named,
+                failed: true,
                 event,
             }
         }
@@ -3349,6 +3365,101 @@ mod tests {
                 !crate::infrastructure::paths::workspace_p2p_pairing_path(workspace.path())
                     .exists()
             );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// U262-03: a key-only import (no address) that confirms an alias and key a pairing
+    /// already owns pins it as the operator's own (two owners) and leaves the pairing's live
+    /// route: it is that peer's route, not a stale address of an earlier key. Both the CLI
+    /// and the attached composer finish an import through `write_imported_reach`.
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    async fn a_key_only_import_for_a_pairing_only_alias_leaves_the_pairings_live_route() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            const RELAY: &str = "https://relay.example/";
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = workspace_p2p_config_path(workspace.path());
+            let reach_path =
+                crate::infrastructure::paths::workspace_p2p_reach_path(workspace.path());
+            let journal = PairJournal::for_workspace(workspace.path());
+            journal
+                .begin_pending_routed(ceremony(1), "srv", key_bytes(3), Some(RELAY.into()))
+                .unwrap();
+            journal.commit(&ceremony(1)).unwrap();
+            assert!(
+                peer_authority::is_paired(workspace.path(), "srv"),
+                "premise"
+            );
+            let peer = PeerId::from_public_key(&key_bytes(3).0).unwrap();
+            let paired_route = |path: &std::path::Path| {
+                crate::adapters::peer_authority::raw::p2p_reach::load_workspace_p2p_reach(path)
+                    .store()
+                    .is_some_and(|store| store.peer("srv").is_some_and(|reach| reach.paired))
+            };
+            assert!(paired_route(&reach_path), "premise: the pairing's route");
+            // What the import judged before it decided anything.
+            let stamp = peer_authority::route_stamp(&reach_path, "srv").ok();
+            let outcome =
+                record_pin(workspace.path(), &config_path, "srv", &test_key(3), &peer).await;
+            assert!(!outcome.failed, "{}", outcome.text);
+            let problem = write_imported_reach(
+                workspace.path(),
+                &config_path,
+                "srv",
+                &peer,
+                None,
+                stamp.as_deref(),
+            );
+            assert_eq!(problem, None);
+            assert!(
+                paired_route(&reach_path),
+                "a key-only import cleared the pairing's live route as stale"
+            );
+            assert!(peer_authority::is_paired(workspace.path(), "srv"));
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// U262-04: a revoke that fenced and could not finish is a failed command (the exit
+    /// status says so), and running it again completes it; only then is there nothing left.
+    #[cfg(feature = "p2p")]
+    #[tokio::test]
+    async fn a_partial_revoke_fails_the_command_and_its_retry_completes_it() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            const RELAY: &str = "https://relay.example/";
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config_path = workspace_p2p_config_path(workspace.path());
+            let reach_path =
+                crate::infrastructure::paths::workspace_p2p_reach_path(workspace.path());
+            let journal = PairJournal::for_workspace(workspace.path());
+            journal
+                .begin_pending_routed(ceremony(1), "srv", key_bytes(3), Some(RELAY.into()))
+                .unwrap();
+            journal.commit(&ceremony(1)).unwrap();
+            let routes = std::fs::read(&reach_path).unwrap();
+            std::fs::write(&reach_path, "{ not json").unwrap();
+            let first = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert!(
+                first.failed,
+                "a partial revoke exited successfully: {}",
+                first.text
+            );
+            assert!(
+                first.text.contains("NOT complete") || first.text.contains("STILL"),
+                "{}",
+                first.text
+            );
+            let again = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert!(again.failed, "{}", again.text);
+            std::fs::write(&reach_path, routes).unwrap();
+            let done = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert!(!done.failed, "{}", done.text);
+            assert!(done.text.contains("Completed"), "{}", done.text);
+            let nothing = revoke_peer(workspace.path(), &config_path, "srv").await;
+            assert_eq!(nothing.text, revoke::nothing_recorded_text("srv"));
         })
         .await
         .expect("the test must finish in bounded time");

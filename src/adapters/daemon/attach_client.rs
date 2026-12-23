@@ -47,6 +47,23 @@ pub(crate) enum OneShotAttachError {
     Io(#[from] anyhow::Error),
 }
 
+/// Connect to the daemon socket. Only a confirmed absence is "no daemon": no socket, or a
+/// socket nothing listens on. A connect that failed any other way (permissions, a broken
+/// path) says nothing about whether an agent runs, and is reported as it is.
+async fn connect_confirming_absence(
+    socket: &Path,
+) -> std::result::Result<UnixStream, OneShotAttachError> {
+    UnixStream::connect(socket).await.map_err(|error| {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => OneShotAttachError::NoDaemon,
+            _ => OneShotAttachError::Io(
+                anyhow::Error::new(error).context("connecting to the daemon socket"),
+            ),
+        }
+    })
+}
+
 /// Share one challenge/ack exchange between one-shot command clients.
 pub(crate) async fn attach_writer_over<R, W>(
     reader: &mut R,
@@ -91,9 +108,7 @@ pub(crate) async fn attach_one_shot_writer(
     OneShotAttachError,
 > {
     let socket = crate::infrastructure::paths::daemon_socket_path(workspace)?;
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|_| OneShotAttachError::NoDaemon)?;
+    let stream = connect_confirming_absence(&socket).await?;
     let (mut reader, mut writer) = stream.into_split();
     let signer = IdentityKeyStore::new(crate::infrastructure::paths::data_dir()?)
         .load_or_generate()
@@ -135,9 +150,7 @@ pub(crate) async fn attach_one_shot_observer_at(
     ),
     OneShotAttachError,
 > {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|_| OneShotAttachError::NoDaemon)?;
+    let stream = connect_confirming_absence(socket).await?;
     let (mut reader, mut writer) = stream.into_split();
     answer_attach_challenge(
         &mut reader,

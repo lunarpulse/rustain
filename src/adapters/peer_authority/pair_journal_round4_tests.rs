@@ -273,7 +273,30 @@ fn an_empty_import_clear_cannot_remove_a_replacement() {
     );
     let survivor = fx.entry("srv").expect("the successor was cleared");
     assert_eq!(survivor.rev, "successor");
-    // Control: an entry that is still the one judged is cleared.
+    // U262-03: a pairing's route for exactly the key the import confirmed is that peer's
+    // live route, not a stale one, even when it is the entry that was judged: a key-only
+    // import (no address) leaves it.
+    let judged = route_identity(&fx.reach(), "srv").unwrap();
+    assert_eq!(
+        clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),
+        Ok(RouteClear::PairingRoute)
+    );
+    assert_eq!(
+        fx.entry("srv")
+            .expect("the pairing's route was cleared")
+            .rev,
+        "successor"
+    );
+    // Control: a stale address recorded against an earlier ticket, still the one judged,
+    // is cleared.
+    crate::adapters::peer_authority::p2p_reach::clear_paired_reach(
+        &fx.reach(),
+        &fx.config(),
+        &["srv".to_owned()],
+        None,
+    )
+    .unwrap();
+    record_peer_reach(&fx.reach(), &fx.config(), "srv", &peer(3), &stale, 3).unwrap();
     let judged = route_identity(&fx.reach(), "srv").unwrap();
     assert_eq!(
         clear_peer_reach_if(&fx.reach(), &fx.config(), "srv", &peer(3), &judged),

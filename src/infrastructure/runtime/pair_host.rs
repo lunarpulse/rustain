@@ -752,6 +752,56 @@ mod tests {
         );
     }
 
+    /// U262-07: only a confirmed absence is "no daemon". A socket that exists and cannot be
+    /// connected to (here: no permission) says nothing about whether an agent of another
+    /// build runs there, so the preflight refuses; no socket at all, or one nothing listens
+    /// on, is the absence it always was.
+    #[test]
+    fn only_a_confirmed_absence_of_the_agent_passes_the_preflight() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signer = crate::adapters::rap::IdentityKeyStore::new(dir.path())
+            .load_or_generate()
+            .expect("identity");
+        let owner = |socket: std::path::PathBuf| {
+            IpcOwner::over_socket(
+                dir.path().to_path_buf(),
+                runtime.handle().clone(),
+                socket,
+                signer.clone(),
+            )
+        };
+        // No socket: absent.
+        assert_eq!(owner(dir.path().join("nobody.sock")).preflight(), Ok(()));
+        // A socket nothing listens on any more: absent.
+        let stale = dir.path().join("stale.sock");
+        {
+            let _guard = runtime.enter();
+            drop(tokio::net::UnixListener::bind(&stale).expect("bind"));
+        }
+        assert_eq!(owner(stale).preflight(), Ok(()));
+        // A socket that exists and refuses this user: not a confirmed absence.
+        let locked = dir.path().join("locked.sock");
+        let _listener = {
+            let _guard = runtime.enter();
+            tokio::net::UnixListener::bind(&locked).expect("bind")
+        };
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let refused = owner(locked).preflight();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.contains("connecting to the daemon socket")),
+            "{refused:?}"
+        );
+    }
+
     /// RR-262-34: a proof is the owner's answer **for the grant that was asked about**;
     /// an answer naming another ceremony, peer or generation is not evidence.
     #[test]

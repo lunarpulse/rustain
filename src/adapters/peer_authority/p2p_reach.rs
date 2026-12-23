@@ -724,6 +724,9 @@ pub enum RouteClear {
     /// The alias no longer pins the key the import confirmed (a revoke, a re-pin): the
     /// judgement no longer belongs to this alias and nothing was cleared.
     KeyChanged,
+    /// The route under the alias is a pairing's and names exactly the key the import
+    /// confirmed: it is that peer's live route, not a stale one, and was left alone.
+    PairingRoute,
 }
 
 /// Clear `alias`'s entry **only if** the alias still pins `expected_key` **and** its
@@ -766,6 +769,18 @@ pub fn clear_peer_reach_if(
     let mut outcome = RouteClear::RouteChanged;
     rewrite_reach(reach_path, |store| {
         if route_base_in(store, alias) != identity {
+            return Ok(false);
+        }
+        // A pairing's route for exactly this key is the peer's live route (an import that
+        // carries no address says nothing about it), not an address of a previous key.
+        if store.peer(alias).is_some_and(|reach| {
+            reach.paired
+                && crate::domain::services::peer_reach_filter::names_peer(
+                    &reach.address,
+                    expected_key,
+                )
+        }) {
+            outcome = RouteClear::PairingRoute;
             return Ok(false);
         }
         outcome = if clear_entry(store, alias) {
