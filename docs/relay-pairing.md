@@ -163,6 +163,9 @@ What this does **not** show: nothing here authorizes the peer to run work; messa
 still need the receiver's consent. A fresh relay admission proves the pair is
 *currently admitted*; no surface claims "this ceremony was published".
 
+A probe answered over an already-warm relay session proves that traffic passed
+through that relay, not that the relay read its roster again.
+
 ## Probing and pinging a paired peer
 
 `rustain peer probe <alias>` sends one fixed, content-free challenge and reports
