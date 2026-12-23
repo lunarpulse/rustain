@@ -956,6 +956,22 @@ pub fn status_cue(waiting: usize) -> Option<String> {
     })
 }
 
+/// The status-row cue when agents need the operator too (Story 26.5): decisions keep `^X q`,
+/// the agents add `^X j next`. Identical to [`status_cue`] while no agent asks.
+#[must_use]
+pub fn status_cue_with_asks(waiting: usize, asks: usize) -> Option<String> {
+    let jump = leader_follow_up_compact(LeaderCmd::NextAttention);
+    match (waiting, asks) {
+        (_, 0) => status_cue(waiting),
+        (0, _) => Some(format!("Needs you ({asks}) {jump} next")),
+        (_, _) => Some(format!(
+            "Needs you ({waiting}) {} \u{B7} {asks} agent{} {jump} next",
+            leader_follow_up_compact(LeaderCmd::Decisions),
+            if asks == 1 { "" } else { "s" }
+        )),
+    }
+}
+
 /// A read-only mirror's cue: it can see that approvals wait, never answer them (A14).
 #[must_use]
 pub fn mirror_cue(waiting: usize) -> Option<String> {
@@ -1642,6 +1658,17 @@ mod tests {
         assert_eq!(status_cue(0), None);
         assert_eq!(status_cue(1).as_deref(), Some("Needs you (1) ^X q"));
         assert_eq!(status_cue(3).as_deref(), Some("Needs you (3) ^X q"));
+        // Story 26.5: agents add the jump; decisions keep `^X q`.
+        assert_eq!(status_cue_with_asks(0, 0), None);
+        assert_eq!(status_cue_with_asks(2, 0), status_cue(2));
+        assert_eq!(
+            status_cue_with_asks(0, 2).as_deref(),
+            Some("Needs you (2) ^X j next")
+        );
+        assert_eq!(
+            status_cue_with_asks(1, 1).as_deref(),
+            Some("Needs you (1) ^X q \u{B7} 1 agent ^X j next")
+        );
     }
 
     /// Queue arrivals preserve the composer and never borrow Chat focus.

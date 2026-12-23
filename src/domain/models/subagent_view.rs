@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::domain::models::orchestration::WaitReason;
 use crate::domain::models::{AgentId, NodeState};
 
@@ -26,6 +28,127 @@ pub struct AgentRowView {
     /// Agents panel renders `‖ awaiting your answer` instead of the static
     /// `"waiting"`. `None` for every non-`Waiting` or unstamped node.
     pub wait_reason: Option<WaitReason>,
+}
+
+/// One agent of a daemon's roster as it crosses the attach wire (Story 26.5, AC6): what the
+/// Agents rows, the strip and the attention cue read. It carries no tool summary and no output
+/// tail, and its ownership is the wire-safe tier, so a forged frame can never mint `Self_`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireAgentRow {
+    pub agent_id: AgentId,
+    pub parent_id: AgentId,
+    pub subagent_type: String,
+    pub spawned_at: i64,
+    pub depth: usize,
+    pub status: NodeState,
+    pub ownership: WireOwnershipKind,
+    pub effective_model: String,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+    pub cache_creation_tokens: Option<u32>,
+    pub cache_read_tokens: Option<u32>,
+    pub reasoning_tokens: Option<u32>,
+    pub turns: u32,
+    pub isolated: bool,
+    pub wait_reason: Option<WaitReason>,
+}
+
+impl WireAgentRow {
+    /// The row a client renders from this frame.
+    #[must_use]
+    pub fn into_view(self) -> AgentRowView {
+        AgentRowView {
+            agent_id: self.agent_id,
+            parent_id: self.parent_id,
+            subagent_type: self.subagent_type,
+            spawned_at: self.spawned_at,
+            depth: self.depth,
+            current_status: self.status,
+            ownership: self.ownership.into(),
+            effective_model: self.effective_model,
+            tools_summary: String::new(),
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            cache_creation_tokens: self.cache_creation_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            turns: self.turns,
+            isolated: self.isolated,
+            wait_reason: self.wait_reason,
+        }
+    }
+}
+
+impl AgentRowView {
+    /// The attach-wire form of this row.
+    #[must_use]
+    pub fn to_wire(&self) -> WireAgentRow {
+        WireAgentRow {
+            agent_id: self.agent_id.clone(),
+            parent_id: self.parent_id.clone(),
+            subagent_type: self.subagent_type.clone(),
+            spawned_at: self.spawned_at,
+            depth: self.depth,
+            status: self.current_status,
+            ownership: self.ownership.wire(),
+            effective_model: self.effective_model.clone(),
+            tokens_in: self.tokens_in,
+            tokens_out: self.tokens_out,
+            cache_creation_tokens: self.cache_creation_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            turns: self.turns,
+            isolated: self.isolated,
+            wait_reason: self.wait_reason,
+        }
+    }
+}
+
+/// The permitted counts of a daemon's roster: all a read-only mirror is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterCounts {
+    pub total: usize,
+    pub running: usize,
+}
+
+/// The daemon's roster as one trusted-local attachment may see it: the rows for the writer,
+/// counts alone (`rows: None`) for a read-only mirror, which waits for the writer and holds no
+/// name, id or reason to act on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRosterView {
+    pub counts: RosterCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Vec<WireAgentRow>>,
+}
+
+impl AgentRosterView {
+    fn counts_of(roster: &[AgentRowView]) -> RosterCounts {
+        RosterCounts {
+            total: roster.len(),
+            running: roster
+                .iter()
+                .filter(|entry| entry.current_status == NodeState::Running)
+                .count(),
+        }
+    }
+
+    /// What the writer is sent: every row.
+    #[must_use]
+    pub fn for_writer(roster: &[AgentRowView]) -> Self {
+        Self {
+            counts: Self::counts_of(roster),
+            rows: Some(roster.iter().map(AgentRowView::to_wire).collect()),
+        }
+    }
+
+    /// What a read-only mirror is sent: the counts, no row.
+    #[must_use]
+    pub fn for_mirror(roster: &[AgentRowView]) -> Self {
+        Self {
+            counts: Self::counts_of(roster),
+            rows: None,
+        }
+    }
 }
 
 /// Wire/checkpoint serialization type — **structurally has no `Self_` variant**.
@@ -147,6 +270,61 @@ mod tests {
 
         let view2 = view.clone();
         assert_eq!(view, view2);
+    }
+
+    fn row(name: &str, status: NodeState) -> AgentRowView {
+        AgentRowView {
+            agent_id: AgentId::new(),
+            parent_id: AgentId::root(),
+            subagent_type: name.into(),
+            spawned_at: 7,
+            depth: 1,
+            current_status: status,
+            ownership: OwnershipKind::Owned,
+            effective_model: "m".into(),
+            tools_summary: String::new(),
+            tokens_in: 3,
+            tokens_out: 4,
+            cache_creation_tokens: Some(1),
+            cache_read_tokens: None,
+            reasoning_tokens: Some(2),
+            turns: 5,
+            isolated: true,
+            wait_reason: Some(WaitReason::AwaitingHumanInput),
+        }
+    }
+
+    #[test]
+    fn story26_5_a_writer_row_survives_the_wire_and_a_mirror_gets_counts_only() {
+        let roster = vec![row("a", NodeState::Running), row("b", NodeState::Waiting)];
+        let writer = AgentRosterView::for_writer(&roster);
+        let json = serde_json::to_string(&writer).expect("encode");
+        let back: AgentRosterView = serde_json::from_str(&json).expect("decode");
+        assert_eq!(back, writer);
+        let rows: Vec<AgentRowView> = back
+            .rows
+            .expect("the writer holds rows")
+            .into_iter()
+            .map(WireAgentRow::into_view)
+            .collect();
+        assert_eq!(rows, roster);
+        let mirror = AgentRosterView::for_mirror(&roster);
+        assert_eq!(mirror.counts, RosterCounts { total: 2, running: 1 });
+        let json = serde_json::to_string(&mirror).expect("encode");
+        assert!(!json.contains("rows"), "no row key on the wire: {json}");
+        for name in ["\"a\"", "\"b\"", roster[0].agent_id.as_str()] {
+            assert!(!json.contains(name), "{name} reached a mirror: {json}");
+        }
+    }
+
+    #[test]
+    fn story26_5_a_forged_wire_row_cannot_carry_the_self_tier() {
+        let mut wire = row("a", NodeState::Running).to_wire();
+        assert_eq!(wire.ownership, WireOwnershipKind::Owned);
+        let json = serde_json::to_string(&wire).expect("encode");
+        assert!(serde_json::from_str::<WireAgentRow>(&json.replace("\"owned\"", "\"self_\"")).is_err());
+        wire.ownership = WireOwnershipKind::Peer;
+        assert_eq!(wire.into_view().ownership, OwnershipKind::Peer);
     }
 
     #[test]

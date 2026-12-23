@@ -936,3 +936,91 @@ async fn hub_copy_refuses_above_the_bound_and_without_a_selection_copies_nothing
     rig.key(Key::Char('c'));
     assert_eq!(sink.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn story26_5_the_roster_groups_by_who_needs_you_and_says_local() {
+    let mut world = world().await;
+    world
+        .spawn("finished-one", NodeState::Completed, false)
+        .await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    world.spawn("asker-one", NodeState::Waiting, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    let rows = body_lines(&rig);
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {rows:?}"))
+    };
+    assert!(
+        at("asker-one") < at("worker-one") && at("worker-one") < at("finished-one"),
+        "NEEDS YOU, then WORKING, then FINISHED: {rows:?}"
+    );
+    for name in ["asker-one", "worker-one", "finished-one"] {
+        assert!(rows[at(name)].contains(" local "), "{name}: {rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn story26_5_jump_opens_each_agent_that_needs_you_and_inspecting_a_failure_settles_only_it() {
+    use rustain::adapters::tui::mission_control::attention;
+    let mut world = world().await;
+    let asker = world.spawn("asker-one", NodeState::Waiting, false).await;
+    let failed = world.spawn("failed-one", NodeState::Failed, false).await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    assert_eq!(attention::count(&rig.f.h.state), 2);
+    rig.key(Key::Esc);
+    assert!(top_surface(&rig).is_none(), "the tab is closed");
+    let mut opened = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+        let action = rig.key(Key::Char('j'));
+        let id = match &action {
+            InputAction::OpenAgentWindow(id) => id.clone(),
+            other => panic!("a jump opens an agent window, not {other:?}"),
+        };
+        effect(&mut rig, &world, action, false).await;
+        rig.paint();
+        assert_eq!(top_surface(&rig), Some(Surface::AgentWindow));
+        opened.push(id);
+        assert_eq!(rig.key(Key::Esc), InputAction::Consumed);
+    }
+    opened.sort_by_key(|id| id.as_str().to_owned());
+    let mut expected = vec![asker.clone(), failed.clone()];
+    expected.sort_by_key(|id| id.as_str().to_owned());
+    assert_eq!(opened, expected, "each target is visited in turn");
+    // The failure was inspected: it no longer needs you but stays in the roster; the ask does.
+    assert_eq!(attention::count(&rig.f.h.state), 1);
+    assert_eq!(
+        attention::next_target(&rig.f.h.state),
+        Some(asker.clone()),
+        "only the ask is left to visit"
+    );
+    open_tab(&mut rig, &world).await;
+    assert!(painted_row(&rig, "failed-one").is_some_and(|row| row.contains("failed")));
+}
+
+#[tokio::test]
+async fn story26_5_jump_with_nothing_waiting_says_so_and_opens_nothing() {
+    let mut world = world().await;
+    world.spawn("worker-one", NodeState::Running, false).await;
+    world.spawn("finished-one", NodeState::Completed, false).await;
+    let mut rig = rig(80, 24).await;
+    open_tab(&mut rig, &world).await;
+    rig.key(Key::Esc);
+    assert_eq!(rig.key(Key::Ctrl('x')), InputAction::Consumed);
+    assert_eq!(rig.key(Key::Char('j')), InputAction::Consumed);
+    assert!(top_surface(&rig).is_none());
+    assert!(
+        rig.f
+            .h
+            .state
+            .notifications
+            .records()
+            .any(|record| record.message.contains("Nothing needs you")),
+        "the Info toast"
+    );
+}

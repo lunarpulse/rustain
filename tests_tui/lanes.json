@@ -79,6 +79,7 @@
   },
   "tests": {
     "test_story_10_x_subagent_llm_smoke.py::test_scene_task_tool_dispatches_subagent": "native_nightly",
+    "test_story_10_x_subagent_llm_smoke.py::test_story_26_5_local_roster_says_local_and_the_jump_is_quiet_while_nobody_asks": "native_nightly",
     "test_story_21_6_decision_queue.py::test_e_proposal_predicate_whole_sheets_and_torn_frames": "native_nightly",
     "test_story_21_6_decision_queue.py::test_e_queue_draft_and_dismissed_rows": "native_nightly",
     "test_story_21_6_decision_queue.py::test_leg_e_team_proposal_80x24": "native_nightly",

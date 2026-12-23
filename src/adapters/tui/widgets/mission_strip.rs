@@ -15,10 +15,12 @@ use crate::adapters::tui::decision_queue;
 use crate::adapters::tui::keymap::Host;
 use crate::adapters::tui::keymap::render::leader_follow_up_compact;
 use crate::adapters::tui::keymap::table::LeaderCmd;
+use crate::adapters::tui::mission_control::attention;
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::text_geometry;
 use crate::adapters::tui::theme::Theme;
 use crate::adapters::tui::widgets::task_panel;
+use crate::domain::models::subagent_view::AgentRowView;
 use crate::domain::models::{Conversation, NodeState, PlanTaskStatus};
 
 /// Between two segments.
@@ -34,8 +36,11 @@ pub enum DecisionCount {
 }
 
 /// What the strip says; a `None` segment does not apply and is not painted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MissionFacts {
+    /// The agents that need the operator, oldest first, one safe line (`a, b +1`): the leading
+    /// segment, so it is the last one a narrow strip gives up (Story 26.5).
+    pub asks: Option<String>,
     /// `(running, total)` of the subagent roster (local, roster non-empty).
     pub agents: Option<(usize, usize)>,
     /// `(done, total)` of the resolved plan of the active conversation (local).
@@ -44,8 +49,31 @@ pub struct MissionFacts {
     pub decisions: Option<DecisionCount>,
 }
 
-/// Read the facts of one draw. The attached host projects no agents or tasks (A20), so it
-/// reports only decisions; `stage` is the active conversation of the local host.
+/// The roster `host` may speak of and its `(running, total)`: the local registry's for the local
+/// host, the daemon's own (rows or counts) for the attached one. Never the other's.
+fn agent_facts(state: &TuiState, host: Host) -> (&[AgentRowView], Option<(usize, usize)>) {
+    match host {
+        Host::Local => {
+            let roster = &state.agent_panel_state.cached_entries;
+            let agents = (!roster.is_empty()).then(|| {
+                let running = roster
+                    .iter()
+                    .filter(|entry| entry.current_status == NodeState::Running)
+                    .count();
+                (running, roster.len())
+            });
+            (roster, agents)
+        }
+        Host::Attached => state
+            .attached_agents
+            .as_ref()
+            .map_or((&[][..], None), |held| (held.rows(), held.running_total())),
+    }
+}
+
+/// Read the facts of one draw. The attached host projects no tasks (A20): it reports the
+/// daemon's roster (a writer's rows, a mirror's counts), the agents that ask, and decisions;
+/// `stage` is the active conversation of the local host.
 #[must_use]
 pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> MissionFacts {
     let waiting = decision_queue::waiting(state);
@@ -57,20 +85,22 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
     } else {
         None
     };
+    let (roster, agents) = agent_facts(state, host);
+    let asks = attention::strip_names(
+        roster,
+        state.attention.settled(),
+        host == Host::Local,
+    );
     if host == Host::Attached {
+        // The daemon's roster (a writer's rows, a mirror's counts) is the one agent fact the
+        // attached host projects; tasks stay local (A20).
         return MissionFacts {
+            asks,
+            agents,
             decisions,
             ..MissionFacts::default()
         };
     }
-    let roster = &state.agent_panel_state.cached_entries;
-    let agents = (!roster.is_empty()).then(|| {
-        let running = roster
-            .iter()
-            .filter(|entry| entry.current_status == NodeState::Running)
-            .count();
-        (running, roster.len())
-    });
     let tasks = stage
         .and_then(|conversation| {
             task_panel::resolve_panel_plan(
@@ -88,6 +118,7 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
             (done, plan.tasks.len())
         });
     MissionFacts {
+        asks,
         agents,
         tasks,
         decisions,
@@ -95,7 +126,7 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
 }
 
 /// Append one segment (after the separator when it is not the first) and note where it ends.
-fn segment(out: &mut String, ends: &mut [usize; 3], count: &mut usize, text: std::fmt::Arguments) {
+fn segment(out: &mut String, ends: &mut [usize; 4], count: &mut usize, text: std::fmt::Arguments) {
     use std::fmt::Write as _;
     if *count > 0 {
         out.push_str(SEPARATOR);
@@ -107,9 +138,13 @@ fn segment(out: &mut String, ends: &mut [usize; 3], count: &mut usize, text: std
 
 /// Write the applicable segments into `out` (cleared first), full labels or abbreviated; the
 /// byte offset at which each written segment ends goes to `ends`. Returns how many were written.
-fn build(facts: &MissionFacts, short: bool, out: &mut String, ends: &mut [usize; 3]) -> usize {
+fn build(facts: &MissionFacts, short: bool, out: &mut String, ends: &mut [usize; 4]) -> usize {
     out.clear();
     let mut count = 0;
+    if let Some(names) = &facts.asks {
+        let label = if short { "Ask" } else { "Asks you" };
+        segment(out, ends, &mut count, format_args!("{label}: {names}"));
+    }
     if let Some((running, total)) = facts.agents {
         let label = if short { "A" } else { "Agents" };
         segment(
@@ -160,7 +195,7 @@ fn idle_hint(host: Host) -> String {
 pub fn text(facts: &MissionFacts, host: Host, width: u16) -> String {
     let width = usize::from(width);
     let mut out = String::with_capacity(48);
-    let mut ends = [0usize; 3];
+    let mut ends = [0usize; 4];
     let mut count = build(facts, false, &mut out, &mut ends);
     if count == 0 {
         let hint = idle_hint(host);
@@ -202,6 +237,7 @@ mod tests {
             agents: Some((1, 3)),
             tasks: Some((4, 7)),
             decisions: Some(DecisionCount::Waiting(2)),
+            asks: None,
         }
     }
 
@@ -220,6 +256,33 @@ mod tests {
         assert_eq!(text(&facts, Host::Local, 18), "A 1/3 \u{B7} T 4/7");
         assert_eq!(text(&facts, Host::Local, 5), "A 1/3");
         assert_eq!(text(&facts, Host::Local, 3), "A 1");
+    }
+
+    #[test]
+    fn story26_5_the_asks_lead_and_are_the_last_to_go() {
+        let facts = MissionFacts {
+            asks: Some("alpha, beta +1".to_owned()),
+            ..all()
+        };
+        assert_eq!(
+            text(&facts, Host::Local, 80),
+            "Asks you: alpha, beta +1 \u{B7} Agents 1/3 \u{B7} Tasks 4/7 \u{B7} Decisions 2"
+        );
+        assert_eq!(
+            text(&facts, Host::Local, 40),
+            "Ask: alpha, beta +1 \u{B7} A 1/3 \u{B7} T 4/7"
+        );
+        assert_eq!(text(&facts, Host::Local, 21), "Ask: alpha, beta +1");
+        // At 12 cells the names are cut, never wrapped, and never replaced by another segment.
+        assert_eq!(text(&facts, Host::Local, 12), "Ask: alpha, ");
+        for host in [Host::Local, Host::Attached] {
+            for width in [12u16, 60, 80, 130] {
+                let row = text(&facts, host, width);
+                for word in ["Ready", "Needs you", "Read-only.", "Decision:", "waiting"] {
+                    assert!(!row.contains(word), "{word:?} in {row:?}");
+                }
+            }
+        }
     }
 
     #[test]

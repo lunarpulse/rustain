@@ -54,6 +54,7 @@ use crate::domain::ports::StoragePort;
 use crate::domain::services::approval_runtime::{ApprovalRuntime, ApprovalRuntimeEvent};
 use crate::infrastructure::runtime::event_bus::{RawEvent, RawEventKind};
 
+mod agent_roster;
 mod assistant_turn;
 use assistant_turn::{AssistantTurnBuffer, PendingChannelReply};
 mod channel_link;
@@ -872,6 +873,8 @@ struct ConnRegistry {
     active_turn: turn_interrupt::ActiveTurnSlot,
     /// Story C-12 AC4: the latest channel link frame (the late-attach snapshot).
     channel_link: Option<DaemonFrame>,
+    /// Story 26.5 AC6: the daemon's last published agent roster (the late-attach snapshot).
+    agent_roster: Vec<crate::domain::models::subagent_view::AgentRowView>,
     /// Story 24.2: see `ApprovalGate::writer_removed`. The wake is sent here, at
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
@@ -2284,6 +2287,9 @@ impl AttachServer {
     /// Fold an assistant turn into the conversation (persist on completion) and
     /// fan the projected event out to all attachments.
     async fn handle_bus_event(&self, event: &AppEvent, assistant_buf: &mut AssistantTurnBuffer) {
+        if agent_roster::is_roster_change(event) {
+            self.publish_agent_roster().await;
+        }
         match event {
             AppEvent::PeerProviderChunk { node, chunk, .. } => {
                 self.collect_peer_chunk(node, chunk).await;
@@ -2352,6 +2358,10 @@ impl AttachServer {
             let mut reg = self.registry.lock().await;
             reg.fanout(&frame)
         };
+        self.drop_dead(dead).await;
+    }
+
+    async fn drop_dead(&self, dead: Vec<u64>) {
         if !dead.is_empty() {
             let mut reg = self.registry.lock().await;
             for id in dead {
@@ -2476,6 +2486,8 @@ impl AttachServer {
         // The row serial lock covers grant, snapshot and registration. A peer-row
         // commit is therefore either in the snapshot or queued after it.
         let row_guard = self.peer_row_serial.lock().await;
+        // Story 26.5 AC6: the registry the retained roster is read from is this daemon's, now.
+        self.publish_agent_roster().await;
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::SeqCst);
         #[cfg(any(test, feature = "test-instrumentation"))]
         let outbound_queue_capacity = self
@@ -2509,6 +2521,7 @@ impl AttachServer {
             });
             reg.project_active_turn_to(conn_id);
             reg.project_channel_link_to(conn_id);
+            reg.project_agent_roster_to(conn_id);
             granted
         };
 

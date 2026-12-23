@@ -18,6 +18,7 @@
 
 pub mod agents;
 pub mod artifacts;
+pub mod attention;
 pub mod keys;
 pub mod messages;
 pub mod tabs;

@@ -540,6 +540,22 @@ streams and submits a turn per line; Ctrl-D detaches. It remains an ordinary
 authenticated writer, but cannot submit proposal decisions. A model's proposal
 therefore receives the no-surface refusal rather than creating a new pending card.
 
+### The daemon's agent roster (Story 26.5)
+
+A daemon that supervises child agents tells each trusted-local attachment about them: the
+roster is the daemon's own, read from its registry, so it is the same from any working
+directory the client attaches from. The first roster arrives right after the attach is
+accepted, and a new one whenever a child is registered, finishes, fails, starts waiting for
+an answer or is removed (an unchanged roster is not sent again). The writer receives every
+agent (label, state, age, wait reason, usage); a read-only attachment receives only how many
+agents there are and how many are running, never a name or an id, and shows them as
+`Agents <running>/<total>` on the mission strip. A Peer-tier attachment receives nothing.
+The attached strip names the agents that are waiting for the operator (`Asks you: …`) but
+offers no jump: opening an agent's window is not available over attach yet. The roster
+reaches the client as a frame that clients from before this release cannot decode: the TUI
+client and the `--plain` client of this release skip a frame they cannot decode and stay
+attached, but an older `--plain` client ends the session with `[daemon protocol error]`.
+
 ### Lazy runtime (NFR46)
 
 `composition::build_daemon_core` eagerly composes only the cheap, connection-free

@@ -392,7 +392,8 @@ def composer_top(lines: list[str]) -> int | None:
 
 
 _STRIP_SEGMENT = (
-    r"(?:(?:Agents|A) \d+/\d+|(?:Tasks|T) \d+/\d+|(?:Decisions|D|Writer decisions|W) \d+)"
+    r"(?:(?:Asks you|Ask): [^\s\u00b7](?:[^\u00b7]*[^\s\u00b7])?|(?:Agents|A) \d+/\d+|(?:Tasks|T) \d+/\d+|"
+    r"(?:Decisions|D|Writer decisions|W) \d+)"
 )
 _STRIP_HINT = r"\^X \S+ (?:Mission Control|Messages)"
 # The A22 grammar, anchored to the row start; a monitor column painted to the

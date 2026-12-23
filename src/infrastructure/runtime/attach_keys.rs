@@ -5417,6 +5417,7 @@ pub(crate) mod tests {
                 | LeaderCmd::Model
                 | LeaderCmd::SignIn
                 | LeaderCmd::Agents
+                | LeaderCmd::NextAttention
                 | LeaderCmd::Room
                 | LeaderCmd::Artifacts
                 | LeaderCmd::Tasks

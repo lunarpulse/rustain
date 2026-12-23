@@ -2417,6 +2417,10 @@ pub struct TuiState {
     /// the latest redacted state from the attach event stream (`None` until the daemon publishes
     /// one; never set in a standalone session). The attached Adapters window reads it.
     pub attached_channel_link: Option<(String, crate::domain::models::ChannelLinkState)>,
+    /// Story 26.5 AC6 — the attached daemon's own agent roster, as the daemon last said it: the
+    /// rows for a writer, the counts alone for a read-only mirror. `None` until the daemon
+    /// publishes one and in a standalone session. Never the local registry's roster.
+    pub attached_agents: Option<crate::adapters::tui::attached_roster::AttachedAgents>,
     /// The History window's payload (Story 21.7 A21): a snapshot of the session index, set by
     /// the reducer's opener, cleared when the frame closes.
     pub history_window: Option<crate::adapters::tui::history_window::HistoryWindowState>,
@@ -2477,6 +2481,8 @@ pub struct TuiState {
     /// Story 6-3: the task actions' state (the plan the Tasks tab resolves first, the reorder).
     pub task_panel_state: TaskPanelState,
     pub agent_panel_state: AgentPanelState,
+    /// Story 26.5: which failed local attempts the operator inspected, and where `Ctrl+X j` last went.
+    pub attention: crate::adapters::tui::mission_control::attention::AttentionState,
     /// Currently selected row in the bookmark list panel (AC10). `0` when
     /// the panel is closed.
     // Covers: Story 4-4 AC10
@@ -2879,6 +2885,7 @@ impl TuiState {
             task_window: None,
             adapters_window: None,
             attached_channel_link: None,
+            attached_agents: None,
             history_window: None,
             daily_budget: None,
             budget_acknowledged: None,
@@ -2899,6 +2906,7 @@ impl TuiState {
             tour_persist: None,
             task_panel_state: TaskPanelState::default(),
             agent_panel_state: AgentPanelState::default(),
+            attention: Default::default(),
             bookmark_list_selected: 0,
             bookmark_list_count: 0,
             bookmark_owning_tab: None,

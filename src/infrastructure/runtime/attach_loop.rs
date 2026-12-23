@@ -830,6 +830,7 @@ pub fn apply_client_event(
             adapter,
             state: link,
         } => crate::adapters::tui::adapters_window::apply_channel_link(state, adapter, link),
+        RawEventKind::AgentRoster(view) => crate::adapters::tui::attached_roster::apply(state, view),
         // ModeChanged/SystemNotice/Tool/DomainEvent/ChannelLinkChanged handled above; everything
         // else (Approval/Mcp*/Capability/ConfigReloaded + any future variant)
         // is not acted on by the thin client — ignore gracefully, never panic.
@@ -1243,6 +1244,8 @@ fn attached_notice_badges(
         unseen: state.notifications.unseen(),
         decisions: crate::adapters::tui::decision_queue::waiting(state),
         mirror_waiting: state.decisions.mirror_waiting(),
+        // The attached host cannot open an agent's window, so its cue offers no `^X j` (26.5).
+        asks: 0,
         tail: attach_keys::status_tail(state),
         effort: None,
     }

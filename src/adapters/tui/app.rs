@@ -871,6 +871,19 @@ pub(crate) fn handle_leader_key(
             InputAction::Consumed
         }
         LeaderCmd::Decisions => InputAction::FocusDecisions,
+        LeaderCmd::NextAttention => {
+            use crate::adapters::tui::mission_control::attention;
+            match attention::next_target(state) {
+                Some(id) => {
+                    attention::note_jump(state, &id);
+                    InputAction::OpenAgentWindow(id)
+                }
+                None => {
+                    notifications::info(state, NoticeSource::Chord, "Nothing needs you right now");
+                    InputAction::Consumed
+                }
+            }
+        }
         LeaderCmd::Effort => InputAction::CycleEffort,
         // Portable multi-line send: only from the originating Input (AC12 of 21-2).
         LeaderCmd::Send if origin == Context::Input => {

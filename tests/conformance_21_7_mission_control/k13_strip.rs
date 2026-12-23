@@ -336,6 +336,7 @@ fn the_grammar_holds_for_local_mirror_and_idle_rows() {
         agents: Some((1, 3)),
         tasks: Some((4, 7)),
         decisions: Some(DecisionCount::Waiting(2)),
+        ..MissionFacts::default()
     };
     assert_eq!(
         mission_strip::text(&all, Host::Local, 80),
@@ -530,4 +531,40 @@ fn the_page_step_follows_a_resize_while_scrolled() {
         );
         last = end;
     }
+}
+
+#[test]
+fn story26_5_the_strip_names_the_local_agents_that_need_the_operator_and_never_the_draft() {
+    use rustain::domain::models::WaitReason;
+    for (width, height) in [(60u16, 16u16), (80, 24)] {
+        let (mut state, _clock) = clocked(width, height);
+        state.input_buffer = "my draft".to_owned();
+        state.focus = FocusState::Input;
+        let mut roster = Vec::new();
+        for (at, name) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+            let mut ask = agent(name, NodeState::Waiting);
+            ask.spawned_at = at;
+            ask.wait_reason = Some(WaitReason::AwaitingHumanInput);
+            roster.push(ask);
+        }
+        roster.push(agent("busy", NodeState::Running));
+        state.agent_panel_state.cached_entries = roster;
+        let (buffer, layout) = draw(&mut state, Host::Local, None, width, height);
+        let row = strip_row(&buffer, &layout);
+        assert!(
+            row.starts_with("Asks you: alpha, beta +1"),
+            "{width}x{height}: {row:?}\n{}",
+            screen(&buffer)
+        );
+        for word in DRIVER_WORDS {
+            assert!(!row.contains(word), "{word:?} in {row:?}");
+        }
+        assert_eq!(state.input_buffer, "my draft");
+        assert_eq!(state.focus, FocusState::Input);
+    }
+    // Nothing asks: the strip says nothing of asks.
+    let (mut state, _clock) = clocked(80, 24);
+    state.agent_panel_state.cached_entries = vec![agent("busy", NodeState::Running)];
+    let (buffer, layout) = draw(&mut state, Host::Local, None, 80, 24);
+    assert_eq!(strip_row(&buffer, &layout), "Agents 1/1");
 }
