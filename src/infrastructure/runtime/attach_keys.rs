@@ -180,6 +180,10 @@ impl AttachedChrome {
         card_pending: bool,
         workspace: &Path,
     ) {
+        // Story 26.2 — a pasted pair link is taken before anything inserts it.
+        if crate::adapters::tui::pair_ui::intercept_paste(state, text) {
+            return;
+        }
         if handle_attached_paste(state, text, card_pending) {
             self.sync_palette(state, workspace).await;
         }
@@ -220,6 +224,7 @@ fn attached_description(commands: &CommandRegistry, name: &str) -> String {
                 "ml" => "Toggle multi-line input",
                 "quit" => "Leave this client (asks first when work is in flight)",
                 "notifications" => "Open the notification log",
+                "pair" => "Pair with a server agent: paste its link",
                 "detach" => "Detach this client; the daemon and its work keep running",
                 _ => "",
             }
@@ -423,7 +428,7 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
             )
             || matches!(
                 item.kind,
-                DecisionKind::Consolidation | DecisionKind::TeamRetract
+                DecisionKind::Consolidation | DecisionKind::TeamRetract | DecisionKind::Pair
             ) && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
             || item.kind == DecisionKind::ReplyArrived
                 && matches!(key.code, KeyCode::Enter | KeyCode::Char('x' | 'X'))
@@ -1593,6 +1598,8 @@ enum LocalSlash {
     Quit,
     /// `/notifications`: open S-LOG.
     Notifications,
+    /// `/pair`: the pairing frame, empty and waiting for a paste (Story 26.2).
+    Pair,
     /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
     Steer(Option<String>),
     /// A known built-in this client does not handle: refused, never model input.
@@ -1607,6 +1614,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "ml" => Some(LocalSlash::Multiline),
         "quit" => Some(LocalSlash::Quit),
         "notifications" => Some(LocalSlash::Notifications),
+        "pair" => Some(LocalSlash::Pair),
         other if builtin_commands::attached_unavailable(other) => {
             builtin_commands::find(other).map(|builtin| LocalSlash::Unavailable(builtin.name))
         }
@@ -1637,6 +1645,10 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
         }
         LocalSlash::Notifications => {
             notification_log::open(ctx.state);
+            KeyFlow::Continue
+        }
+        LocalSlash::Pair => {
+            crate::adapters::tui::pair_ui::open_empty(ctx.state);
             KeyFlow::Continue
         }
         LocalSlash::Quit => request_quit(ctx),
@@ -3244,7 +3256,15 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             names,
-            ["clear", "team", "ml", "quit", "notifications", "detach"]
+            [
+                "clear",
+                "team",
+                "ml",
+                "quit",
+                "notifications",
+                "pair",
+                "detach"
+            ]
         );
         rig.type_text("cl").await;
         assert_eq!(rig.state.autocomplete.suggestions.len(), 1);

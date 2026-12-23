@@ -11,10 +11,12 @@ use tokio_util::sync::CancellationToken;
 use super::IrohPeerTransport;
 use crate::adapters::p2p_config::peer_dial_verdict_from_workspace;
 use crate::adapters::rap::{
-    FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, VerifiedPeerFrameHandler,
-    VerifyError, verify_envelope_reserved,
+    ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
+    VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
 };
-use crate::domain::models::{CorrelationId, FeedPosition, FrameRefusal, FrameReply, PeerId};
+use crate::domain::models::{
+    CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, MessageKind, PeerId,
+};
 use crate::domain::ports::{
     FrameResponder, InboundFrame, PeerInteractionRecorder, PeerTransport, PeerTransportError,
     TransportRefusalRecord,
@@ -58,6 +60,17 @@ pub struct IrohPeerIngress {
     quota: Arc<Mutex<RefusalJournalQuota>>,
     workspace: PathBuf,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The paired-conversation front door (Story 26.3). Empty by default: with
+    /// nothing bound a conversation frame is refused before any effect, exactly
+    /// like a build that has never heard of the kind.
+    conversation: std::sync::OnceLock<Arc<ConversationWire>>,
+}
+
+/// One admitted frame: its committed feed sequence and the receiver's
+/// application answer, when the front door gave one.
+struct Admitted {
+    sequence: u64,
+    answer: Option<String>,
 }
 
 impl std::fmt::Debug for IrohPeerIngress {
@@ -116,7 +129,14 @@ impl IrohPeerIngress {
             quota: Arc::new(Mutex::new(RefusalJournalQuota::new())),
             workspace,
             now: Arc::new(now),
+            conversation: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Bind the paired-conversation front door. Single-shot: a second binding is
+    /// refused, never swapped in. Nothing in the default composition calls this.
+    pub fn bind_conversation(&self, wire: Arc<ConversationWire>) -> bool {
+        self.conversation.set(wire).is_ok()
     }
 
     /// Refusals counted in memory instead of journaled, for the bound's own
@@ -129,6 +149,43 @@ impl IrohPeerIngress {
     pub async fn accept_next(&self) -> Result<u64, PeerIngressError> {
         let frame = self.next_frame().await.ok_or(PeerTransportError::Closed)?;
         self.process_frame(frame).await
+    }
+
+    /// Admit one frame of `MessageKind::Conversation` through the bound front
+    /// door. The replay reservation is settled by what the front door says: taken
+    /// (commit), not taken (roll back), or still being decided (committed now, so the
+    /// frame cannot be replayed and the peer's other frames are not suspended behind
+    /// an open consent card; the decision settles on its own as late evidence).
+    async fn admit_conversation(
+        &self,
+        wire: &Arc<ConversationWire>,
+        frame: InboundFrame,
+        reservation: ReplayReservation,
+    ) -> Result<Admitted, PeerIngressError> {
+        let sequence = frame.envelope.header.sequence;
+        let handled = wire
+            .handle(frame.peer_id, frame.envelope, (self.now)())
+            .await;
+        let reply = handled.reply;
+        match handled.settle {
+            Settle::Commit => {
+                let committed = self.replay.lock().await.commit(reservation);
+                debug_assert!(committed, "owned replay reservation must still be pending");
+                Ok(Admitted {
+                    sequence,
+                    answer: reply.answer,
+                })
+            }
+            Settle::Rollback => {
+                self.replay.lock().await.rollback(&reservation);
+                Err(PeerIngressError::Conversation(reply))
+            }
+            Settle::Pending => {
+                let committed = self.replay.lock().await.commit(reservation);
+                debug_assert!(committed, "owned replay reservation must still be pending");
+                Err(PeerIngressError::Conversation(reply))
+            }
+        }
     }
 
     /// Dispatch accepted frames to per-peer workers until shutdown or close.
@@ -266,7 +323,7 @@ impl IrohPeerIngress {
         if let Some(responder) = responder {
             responder.answer(self.verdict_for(&peer_id, &outcome).await);
         }
-        outcome
+        outcome.map(|admitted| admitted.sequence)
     }
 
     /// The reply this receiver hands back for one outcome.
@@ -278,10 +335,17 @@ impl IrohPeerIngress {
     async fn verdict_for(
         &self,
         peer: &PeerId,
-        outcome: &Result<u64, PeerIngressError>,
+        outcome: &Result<Admitted, PeerIngressError>,
     ) -> FrameReply {
-        let Err(error) = outcome else {
-            return FrameReply::accepted();
+        let error = match outcome {
+            Ok(admitted) => {
+                return match &admitted.answer {
+                    Some(answer) => FrameReply::accepted().with_answer(answer.clone()),
+                    None => FrameReply::accepted(),
+                };
+            }
+            Err(PeerIngressError::Conversation(reply)) => return reply.clone(),
+            Err(error) => error,
         };
         let refusal = refusal_class(error);
         let reply = FrameReply::refused(refusal);
@@ -323,7 +387,7 @@ impl IrohPeerIngress {
         }
     }
 
-    async fn admit_frame(&self, frame: InboundFrame) -> Result<u64, PeerIngressError> {
+    async fn admit_frame(&self, frame: InboundFrame) -> Result<Admitted, PeerIngressError> {
         // Re-read per frame so a removal takes effect on an already-open
         // connection (AC5). The read is blocking file I/O and must not run on
         // the async worker thread.
@@ -358,6 +422,15 @@ impl IrohPeerIngress {
         };
         let sequence = frame.envelope.header.sequence;
 
+        // A conversation frame goes to its own front door when one is bound. With
+        // none bound it falls through to the message handler, which refuses it
+        // before any effect.
+        if frame.envelope.header.kind == MessageKind::Conversation
+            && let Some(wire) = self.conversation.get()
+        {
+            return self.admit_conversation(wire, frame, reservation).await;
+        }
+
         match self
             .handler
             .handle_verified_peer_frame(frame.envelope, frame.peer_id)
@@ -366,7 +439,10 @@ impl IrohPeerIngress {
             Ok(()) => {
                 let committed = self.replay.lock().await.commit(reservation);
                 debug_assert!(committed, "owned replay reservation must still be pending");
-                Ok(sequence)
+                Ok(Admitted {
+                    sequence,
+                    answer: None,
+                })
             }
             Err(error) if settles_later(&error) => {
                 // The wait expired but the recipient may already have taken the
@@ -470,6 +546,10 @@ fn verification_error(error: VerifyError) -> PeerTransportError {
 /// host writes here can end up quoted verbatim in a remote operator's terminal.
 fn refusal_class(error: &PeerIngressError) -> FrameRefusal {
     match error {
+        PeerIngressError::Conversation(reply) => match reply.outcome {
+            FrameOutcome::Refused(class) => class,
+            _ => FrameRefusal::Unavailable,
+        },
         PeerIngressError::Transport(error) => match error {
             PeerTransportError::AllowlistAbsent
             | PeerTransportError::AllowlistEmpty
@@ -483,6 +563,7 @@ fn refusal_class(error: &PeerIngressError) -> FrameRefusal {
         },
         PeerIngressError::Delivery(error) => match error {
             PeerDeliveryError::InvalidKind
+            | PeerDeliveryError::ConversationNotBound
             | PeerDeliveryError::InvalidBody
             | PeerDeliveryError::BodyTooLarge
             | PeerDeliveryError::IdentifierTooLong
@@ -531,10 +612,194 @@ fn refusal_error(reason: PeerDialRefusal) -> PeerTransportError {
     }
 }
 
+/// The receiver-side probe decision: the **same** per-frame pin check an ordinary
+/// frame gets (the roster is re-read on every probe, so a revoked peer is refused
+/// on a warm connection), then a cap of
+/// [`PROBES_PER_PEER_PER_SECOND`](super::probe::PROBES_PER_PEER_PER_SECOND)
+/// answers per peer per second.
+///
+/// Only an admitted peer ever gets a rate entry, so the table is bounded by the
+/// roster, and a stranger can neither grow it nor spend an admitted peer's budget.
+pub struct WorkspaceProbeGate {
+    workspace: PathBuf,
+    windows: parking_lot::Mutex<HashMap<PeerId, (std::time::Instant, u32)>>,
+    /// Probes evaluated by the whole responder, charged **before** any roster read.
+    global: parking_lot::Mutex<super::probe::Budget>,
+}
+
+impl WorkspaceProbeGate {
+    /// A gate over `workspace`'s `.rustain/p2p.json`.
+    #[must_use]
+    pub fn new(workspace: PathBuf) -> Self {
+        Self {
+            workspace,
+            windows: parking_lot::Mutex::new(HashMap::new()),
+            global: parking_lot::Mutex::new(super::probe::Budget::default()),
+        }
+    }
+
+    fn within_rate(&self, peer: &PeerId) -> bool {
+        let mut windows = self.windows.lock();
+        let now = std::time::Instant::now();
+        windows.retain(|_, (started, _)| now.duration_since(*started) < Duration::from_secs(60));
+        let slot = windows.entry(peer.clone()).or_insert((now, 0));
+        if now.duration_since(slot.0) >= Duration::from_secs(1) {
+            *slot = (now, 0);
+        }
+        if slot.1 >= super::probe::PROBES_PER_PEER_PER_SECOND {
+            return false;
+        }
+        slot.1 += 1;
+        true
+    }
+}
+
+#[async_trait::async_trait]
+impl super::probe::ProbeGate for WorkspaceProbeGate {
+    async fn admit(&self, peer: &PeerId) -> super::probe::ProbeAdmission {
+        // Work is bounded before the disk is touched, whoever is asking: an unpinned
+        // identity is never charged to a peer's own rate, so the responder's total is
+        // what limits roster reads.
+        if !self.global.lock().charge(
+            std::time::Instant::now(),
+            super::probe::PROBES_GLOBAL_PER_SECOND,
+        ) {
+            return super::probe::ProbeAdmission::Shed;
+        }
+        let workspace = self.workspace.clone();
+        let presented = peer.clone();
+        // Blocking file I/O off the async worker thread, as `admit_frame` does.
+        let verdict = tokio::task::spawn_blocking(move || {
+            peer_dial_verdict_from_workspace(&workspace, &presented)
+        })
+        .await;
+        match verdict {
+            Ok(PeerDialVerdict::Admit) if self.within_rate(peer) => {
+                super::probe::ProbeAdmission::Admit
+            }
+            Ok(PeerDialVerdict::Admit) => super::probe::ProbeAdmission::Busy,
+            _ => super::probe::ProbeAdmission::NotAdmitted,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PeerIngressError {
     #[error(transparent)]
     Transport(#[from] PeerTransportError),
     #[error(transparent)]
     Delivery(#[from] PeerDeliveryError),
+    /// The conversation front door did not take the frame; its own reply (class
+    /// and, for a typed decline, the receiver's proof) is what the sender hears.
+    #[error("the conversation front door did not take the frame")]
+    Conversation(FrameReply),
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::adapters::iroh::probe::{ProbeAdmission, ProbeGate};
+    use crate::adapters::p2p_config::{
+        pin_peer_in_workspace_config, remove_peer_from_workspace_config,
+    };
+    use crate::domain::models::{PeerTicket, PinnedKey};
+
+    fn key(seed: u8) -> PinnedKey {
+        PeerTicket::mint(
+            &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+            Vec::new(),
+            i64::MAX,
+            None,
+        )
+        .expect("ticket")
+        .offered_key
+    }
+
+    fn peer(seed: u8) -> PeerId {
+        key(seed).peer_id().expect("peer id")
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        gate: WorkspaceProbeGate,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("dir");
+        pin_peer_in_workspace_config(
+            &crate::infrastructure::paths::workspace_p2p_config_path(dir.path()),
+            "srv",
+            &key(3),
+        )
+        .expect("pin");
+        let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
+        Fixture { dir, gate }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_peer_is_answered_and_a_stranger_is_not() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            assert_eq!(f.gate.admit(&peer(9)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    /// The same per-frame pin check as an ordinary frame: read again on every
+    /// probe, so a revoke takes effect on a connection that is already warm.
+    #[tokio::test]
+    async fn a_revoke_between_two_probes_refuses_the_second() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            remove_peer_from_workspace_config(
+                &crate::infrastructure::paths::workspace_p2p_config_path(f.dir.path()),
+                "srv",
+            )
+            .expect("revoke");
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    #[tokio::test]
+    async fn an_admitted_peer_gets_four_answers_a_second_and_a_stranger_spends_none_of_them() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let f = fixture();
+            for _ in 0..200 {
+                assert_eq!(f.gate.admit(&peer(9)).await, ProbeAdmission::NotAdmitted);
+            }
+            let answers = [
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+                f.gate.admit(&peer(3)).await,
+            ];
+            assert_eq!(answers[..4], [ProbeAdmission::Admit; 4]);
+            assert_eq!(answers[4], ProbeAdmission::Busy);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert_eq!(f.gate.admit(&peer(3)).await, ProbeAdmission::Admit);
+            assert!(
+                f.gate.windows.lock().len() <= 1,
+                "only the admitted peer ever has a rate entry"
+            );
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
+
+    #[tokio::test]
+    async fn no_roster_admits_nobody() {
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let dir = tempfile::tempdir().expect("dir");
+            let gate = WorkspaceProbeGate::new(dir.path().to_path_buf());
+            assert_eq!(gate.admit(&peer(3)).await, ProbeAdmission::NotAdmitted);
+        })
+        .await
+        .expect("the test must finish in bounded time");
+    }
 }

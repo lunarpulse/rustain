@@ -26,6 +26,13 @@
 
 use clap::Subcommand;
 
+pub mod pair_cli;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_local;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_publish;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_register;
 pub mod serve;
 
 use crate::infrastructure::startup::SubcommandExit;
@@ -41,6 +48,14 @@ pub enum RelayAction {
     /// discovery. The URL printed is the one a rustain client will accept
     /// verbatim; peers must add it to their own `.rustain/relay.json` before
     /// anything reaches this host through it.
+    ///
+    /// Who may use the relay is your explicit choice, and there is no default:
+    /// `--admission-workspace <DIR>` carries only the endpoints pinned in that
+    /// directory (run `rustain peer add` and `rustain peer revoke` inside it;
+    /// the relay reads the list again at every new connection, so no restart is
+    /// needed), while `--open` carries anyone who knows the URL. An older
+    /// invocation with neither refuses to start. Give a service account read
+    /// and traverse access to the directory only, never write access.
     Serve {
         /// Plain-text TCP bind. Default `0.0.0.0:80` — or `127.0.0.1:3340`
         /// under `--dev`. Carries the captive-portal probe when TLS is on, and
@@ -76,12 +91,47 @@ pub enum RelayAction {
         /// nothing and writes no file.
         #[arg(long)]
         print_service_unit: bool,
+        /// Absolute path of the operator-managed directory whose
+        /// `.rustain/p2p.json` lists the endpoints this relay carries. Owned by
+        /// root or the account running the relay, not writable by group or
+        /// others, no symlink on the path. Not combinable with `--open`.
+        #[arg(long, value_name = "DIR")]
+        admission_workspace: Option<std::path::PathBuf>,
+        /// Carry any endpoint that knows this relay's URL. Prints a warning at
+        /// start and writes one into a rendered unit. Only this literal flag
+        /// opens a relay; not combinable with `--admission-workspace`.
+        #[arg(long)]
+        open: bool,
     },
+    /// Run the pairing registrar (installed deployment; never started by default).
+    ///
+    /// The unprivileged half of one-exchange pairing: a fixed, pairing-only HTTP
+    /// route set behind your existing TLS origin. It cannot write the relay's
+    /// roster. Needs `relay pair-publish` beside it.
+    PairRegister(pair_cli::PairRegisterArgs),
+    /// Run the pairing publisher (installed deployment; never started by default).
+    ///
+    /// The root half: listens only on a Unix socket, independently verifies a
+    /// ceremony's two confirmations, and is the only writer of the relay's roster.
+    PairPublish(pair_cli::PairPublishArgs),
+    /// LOCAL ONLY, single OS user: a run-owned relay, registrar and publisher.
+    ///
+    /// Needs no privilege and installs nothing. Everything runs as you, so it is
+    /// not isolated from other processes of your account and is never the
+    /// installed or two-machine setup. Stops with Ctrl-C and removes its directory.
+    PairLocal(pair_cli::PairLocalArgs),
 }
 
 /// Dispatch a `relay` verb. Errors are reported here, inside the module the
 /// wording ceiling covers.
 pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
+    let pairing_exit = |code: i32| -> anyhow::Result<()> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        }
+    };
     let RelayAction::Serve {
         http_addr,
         https_addr,
@@ -91,7 +141,17 @@ pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
         key,
         dev,
         print_service_unit,
-    } = action;
+        admission_workspace,
+        open,
+    } = action
+    else {
+        return match action {
+            RelayAction::PairRegister(args) => pairing_exit(pair_cli::run_register(args).await),
+            RelayAction::PairPublish(args) => pairing_exit(pair_cli::run_publish(args).await),
+            RelayAction::PairLocal(args) => pairing_exit(pair_cli::run_local(args).await),
+            RelayAction::Serve { .. } => Ok(()),
+        };
+    };
     let args = serve::ServeArgs {
         http_addr: http_addr.clone(),
         https_addr: https_addr.clone(),
@@ -101,6 +161,8 @@ pub async fn run_cli(action: &RelayAction) -> anyhow::Result<()> {
         key: key.clone(),
         dev: *dev,
         print_service_unit: *print_service_unit,
+        admission_workspace: admission_workspace.clone(),
+        open: *open,
     };
     match serve::run_serve(&args).await {
         Ok(0) => Ok(()),

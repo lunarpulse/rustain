@@ -34,9 +34,9 @@ pub struct CronCompletion;
 use super::attach_audience::frame_variant_name;
 use super::protocol::{
     AttachMode, AttachSnapshot, ClientFrame, ConnectionTier, DaemonFrame, FrameError,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, ProposalToken, ProtocolError, RecipientAction,
-    RecipientActionOutcome, RecipientActionTarget, RecipientReplyReceipt, ToolInputWithheld,
-    WithheldToolInput, read_frame, write_frame,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PeerOwnerOutcome, PeerOwnerRequest, ProposalToken,
+    ProtocolError, RecipientAction, RecipientActionOutcome, RecipientActionTarget,
+    RecipientReplyReceipt, ToolInputWithheld, WithheldToolInput, read_frame, write_frame,
 };
 use super::runtime::DaemonCore;
 use crate::adapters::rap::{
@@ -62,10 +62,17 @@ mod effort;
 mod frame_decode;
 mod inbound_turn;
 use inbound_turn::{InboundTurnContext, spawn_turn_collector};
+pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
+pub mod conversation_policy;
+pub mod conversation_scheduler;
 mod rap_inbound;
+pub use rap_inbound::{
+    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
+    TurnScope, VerifiedArrival, monotonic_ms,
+};
 mod reply_acts;
 mod retro_share;
 use rap_inbound::DaemonPeerConsumer;
@@ -596,6 +603,9 @@ impl TeamSendTestHooks {
             | DaemonFrame::SteerOutcome { .. }
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
+            | DaemonFrame::PeerOwnerResult { .. }
+            | DaemonFrame::PairState { .. }
+            | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
             | DaemonFrame::RecipientContextState { .. }
             | DaemonFrame::Detached
@@ -872,6 +882,8 @@ struct ConnRegistry {
     active_turn: turn_interrupt::ActiveTurnSlot,
     /// Story C-12 AC4: the latest channel link frame (the late-attach snapshot).
     channel_link: Option<DaemonFrame>,
+    /// Story 26.2: where this host's pairing stands, the late-attach snapshot.
+    pair: Option<crate::domain::models::PairView>,
     /// Story 24.2: see `ApprovalGate::writer_removed`. The wake is sent here, at
     /// the one place registrations are removed, synchronously and without taking
     /// any other lock.
@@ -1282,6 +1294,40 @@ const RECIPIENT_ITEM_REMOVED: &str = "recipient item already removed";
 #[cfg(feature = "a2a")]
 const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 
+/// The daemon's receiving conversation: the receiver whose hook scopes every turn
+/// and the scheduler that acts around them.
+struct ConversationSession {
+    receiver: Arc<ConversationReceiver>,
+    scheduler: Arc<conversation_scheduler::ConversationScheduler>,
+}
+
+/// The live peer transport as the daemon's IPC sees it: it answers one
+/// [`PeerOwnerRequest`] at a time, bounded, and never from a writer lease.
+#[async_trait::async_trait]
+pub trait PeerOwnerPort: Send + Sync {
+    /// Act for one request.
+    async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome;
+
+    /// The one local principal (this host's own identity key) these requests are
+    /// for. A connection that proved some other key is refused: the same-host
+    /// classification says *who may reach the socket*, not *who may drive the
+    /// transport*. `None` accepts any trusted-local connection.
+    fn principal(&self) -> Option<crate::domain::models::PeerId> {
+        None
+    }
+
+    /// Whether an unknown [`Self::principal`] means *deny* instead of *any*. An owner
+    /// that is bound to a host identity must say so: it can then never be driven
+    /// because its identity failed to load.
+    fn identity_required(&self) -> bool {
+        false
+    }
+}
+
+/// The longest a single transport-owner request may run, whatever the client does.
+/// Slightly above the client's own five-minute wait.
+const PEER_OWNER_REQUEST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(310);
+
 pub struct AttachServer {
     core: Arc<DaemonCore>,
     conversation: Arc<Mutex<Conversation>>,
@@ -1358,6 +1404,21 @@ pub struct AttachServer {
     /// Serializes card resolutions with direct replies so the node-to-turn
     /// check and append cannot race another operator connection.
     peer_reply_serial: Arc<Mutex<()>>,
+    /// The running peer transport's owner, set once by the daemon composition when
+    /// the peer listener is up (Story 26.2). Absent: owner requests are refused
+    /// and nothing is sent.
+    peer_owner: std::sync::OnceLock<Arc<dyn PeerOwnerPort>>,
+    /// The receiving conversation session and its scheduler (Story 26.3). Set at most
+    /// once by a composition that opts in; no composition does until slice 6, so by
+    /// default no turn has a conversation hook and nothing is scheduled.
+    conversation_session: std::sync::OnceLock<ConversationSession>,
+    /// Generations of cancelled turns whose hook tree could not be proved stopped.
+    /// The scheduler reads the outcome of the exact generation it cancelled; the last
+    /// few are kept.
+    unproved_cleanup: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
+    /// a pairing frame is answered "this build cannot pair".
+    pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
     pending_consent: Option<Arc<super::consent::PendingConsentManager>>,
     pending_consent_cards:
         Arc<Mutex<std::collections::HashMap<crate::domain::models::RequestId, DaemonFrame>>>,
@@ -1974,6 +2035,10 @@ impl AttachServer {
             pending_drafts: Arc::new(super::response_modes::PendingDraftController::default()),
             peer_row_serial: Arc::new(Mutex::new(())),
             peer_reply_serial: Arc::new(Mutex::new(())),
+            peer_owner: std::sync::OnceLock::new(),
+            conversation_session: std::sync::OnceLock::new(),
+            unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_peer_nodes: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -2101,6 +2166,37 @@ impl AttachServer {
             .with_topics(topics),
         );
         *self.peer_delivery.write().await = Some(handler);
+    }
+
+    /// Hand the daemon the owner of its live peer transport (Story 26.2). Once.
+    pub fn set_peer_owner(&self, owner: Arc<dyn PeerOwnerPort>) -> bool {
+        self.peer_owner.set(owner).is_ok()
+    }
+
+    /// Give this daemon's one conversation a receiving session (Story 26.3). Every
+    /// later turn is scoped with the receiver's request hook, and the returned
+    /// scheduler acts at the boundaries the hook cannot see; a turn's end nudges it
+    /// itself. Once: a second call changes nothing and returns `None`. Nothing in
+    /// the default composition calls this, so no daemon has a conversation unless a
+    /// later slice composes one.
+    pub fn bind_conversation(
+        self: &Arc<Self>,
+        receiver: Arc<ConversationReceiver>,
+    ) -> Option<Arc<conversation_scheduler::ConversationScheduler>> {
+        let port = Arc::new(conversation_scheduler::DaemonSessionTurns::new(
+            Arc::downgrade(self),
+        ));
+        let scheduler = Arc::new(conversation_scheduler::ConversationScheduler::new(
+            Arc::clone(&receiver),
+            port,
+        ));
+        self.conversation_session
+            .set(ConversationSession {
+                receiver,
+                scheduler: Arc::clone(&scheduler),
+            })
+            .ok()
+            .map(|()| scheduler)
     }
 
     /// Clone the configured peer front door for sibling network listeners.
@@ -2443,7 +2539,7 @@ impl AttachServer {
                     .await;
                     return;
                 }
-                (read_only_ok, tier)
+                (read_only_ok, tier, identity.peer_id.clone())
             }
             Ok(Some(_)) => {
                 let _ = write_frame(
@@ -2471,7 +2567,7 @@ impl AttachServer {
                 return;
             }
         };
-        let (read_only_ok, tier) = attach;
+        let (read_only_ok, tier, principal) = attach;
 
         // The row serial lock covers grant, snapshot and registration. A peer-row
         // commit is therefore either in the snapshot or queued after it.
@@ -2509,6 +2605,7 @@ impl AttachServer {
             });
             reg.project_active_turn_to(conn_id);
             reg.project_channel_link_to(conn_id);
+            reg.project_pair_to(conn_id);
             granted
         };
 
@@ -2823,6 +2920,17 @@ impl AttachServer {
                 frame = read_frame::<_, ClientFrame>(&mut read_half) => frame,
             };
             match next_frame {
+                // Served here and not in the dispatcher so this reader keeps reading:
+                // a disconnect or a detach ends the request (dropping it cancels the
+                // whole batch), and nothing outlives the request lifetime.
+                Ok(Some(ClientFrame::PeerOwner { request })) => {
+                    if !self
+                        .serve_peer_owner(&mut read_half, conn_id, tier, &principal, request)
+                        .await
+                    {
+                        break;
+                    }
+                }
                 Ok(Some(ClientFrame::InterruptTurn { generation })) => {
                     self.answer_interrupt(conn_id, &interrupt_reply, generation)
                         .await;
@@ -2937,6 +3045,106 @@ impl AttachServer {
                 hooks.record_terminal(conn_id, TeamSendTerminalEventKind::Closed);
             }
         }
+    }
+
+    /// The transport owner for a connection of `tier` that proved `principal`.
+    /// Not an operator write: no mode check, so an observer's connection carries
+    /// it and no writer lease is ever needed. The same-host tier is necessary, not
+    /// sufficient: the owner names the one principal it serves.
+    fn peer_owner_for(
+        &self,
+        tier: ConnectionTier,
+        principal: Option<&crate::domain::models::PeerId>,
+    ) -> Result<&Arc<dyn PeerOwnerPort>, PeerOwnerOutcome> {
+        let refuse = |reason: &str| PeerOwnerOutcome::Refused {
+            reason: reason.to_owned(),
+        };
+        if tier != ConnectionTier::TrustedLocal {
+            return Err(refuse(
+                "peer transport requests are same-host trusted-local only",
+            ));
+        }
+        let Some(owner) = self.peer_owner.get() else {
+            return Err(PeerOwnerOutcome::Refused {
+                reason: crate::adapters::cli::peer::probe::no_owner_text(),
+            });
+        };
+        match owner.principal() {
+            Some(host) if principal != Some(&host) => {
+                return Err(refuse(
+                    "peer transport requests are for this host's own identity only. Nothing was \
+                     sent.",
+                ));
+            }
+            None if owner.identity_required() => {
+                return Err(refuse(
+                    "this host's identity could not be loaded, so no peer transport request is \
+                     served. Nothing was sent.",
+                ));
+            }
+            _ => {}
+        }
+        Ok(owner)
+    }
+
+    /// Serve one transport-owner request while still watching the connection.
+    /// Returns whether the connection stays open.
+    async fn serve_peer_owner<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        read_half: &mut R,
+        conn_id: u64,
+        tier: ConnectionTier,
+        principal: &crate::domain::models::PeerId,
+        request: PeerOwnerRequest,
+    ) -> bool {
+        if tier != ConnectionTier::TrustedLocal {
+            self.send_to(
+                conn_id,
+                DaemonFrame::Error(ProtocolError::PeerVerification(
+                    "peer transport requests are same-host trusted-local only".to_owned(),
+                )),
+            )
+            .await;
+            return true;
+        }
+        let owner = match self.peer_owner_for(tier, Some(principal)) {
+            Ok(owner) => owner,
+            Err(outcome) => {
+                self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
+                    .await;
+                return true;
+            }
+        };
+        let work = tokio::time::timeout(PEER_OWNER_REQUEST_LIFETIME, owner.handle(request));
+        tokio::pin!(work);
+        let outcome = loop {
+            tokio::select! {
+                finished = &mut work => {
+                    break finished.unwrap_or_else(|_| PeerOwnerOutcome::Refused {
+                        reason: "The transport owner stopped this request at its time limit. \
+                                 Whatever was already sent is recorded."
+                            .to_owned(),
+                    });
+                }
+                next = read_frame::<_, ClientFrame>(read_half) => match next {
+                    // Gone or detaching: dropping `work` cancels the request, so a
+                    // batch never outlives the client that asked for it.
+                    Ok(None) | Err(_) | Ok(Some(ClientFrame::Detach)) => return false,
+                    Ok(Some(_)) => {
+                        self.send_to(
+                            conn_id,
+                            DaemonFrame::Error(ProtocolError::Malformed(
+                                "a peer transport request is still running".to_owned(),
+                            )),
+                        )
+                        .await;
+                    }
+                },
+            }
+        };
+        self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
+            .await;
+        true
     }
 
     /// Resolve one peer-response card. A fresh resolution is Applied even when
@@ -4279,6 +4487,31 @@ impl AttachServer {
                     .execute_peer_share(&alias, &artifact, &topic, summary)
                     .await;
                 self.send_to(conn_id, DaemonFrame::PeerShareResult { outcome })
+                    .await;
+            }
+            ClientFrame::Pair { action } => {
+                self.pair_frame(conn_id, mode, tier, action).await;
+            }
+            ClientFrame::PeerOwner { request } => {
+                // The connection loop serves these (it knows who attached and keeps
+                // reading); this arm is only reachable by a caller that does not, and
+                // such a caller has no proven principal, so an owner that names one
+                // refuses it.
+                let outcome = match self.peer_owner_for(tier, None) {
+                    Ok(owner) => owner.handle(request).await,
+                    Err(outcome) => outcome,
+                };
+                if tier != ConnectionTier::TrustedLocal {
+                    self.send_to(
+                        conn_id,
+                        DaemonFrame::Error(ProtocolError::PeerVerification(
+                            "peer transport requests are same-host trusted-local only".to_owned(),
+                        )),
+                    )
+                    .await;
+                    return false;
+                }
+                self.send_to(conn_id, DaemonFrame::PeerOwnerResult { outcome })
                     .await;
             }
             ClientFrame::Attach { .. } => {
@@ -8557,6 +8790,40 @@ mod tests {
             reloaded_row.authorship,
             crate::domain::models::Authorship::AgentComposed,
             "agent authorship must persist on the auto response"
+        );
+    }
+
+    /// Story 26.3 SEC-02: with no consent manager the legacy one-way message keeps its
+    /// existing behaviour, but conversation content is never taken as consented.
+    #[tokio::test]
+    async fn conversation_consent_is_refused_when_no_consent_manager_enforces_it() {
+        use crate::adapters::rap::VerifiedPeerConsumer as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ToolThenTextProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let (core, _storage) = mock_core_with_provider(tmp.path(), provider);
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "no-consent-manager".into(),
+            ..Default::default()
+        }));
+        let server = AttachServer::new(core, conversation, domain_tx);
+        assert!(!crate::domain::ports::InboundPeerRuntime::enforces_sender_consent(&*server));
+        let peer = test_signer(93).identity().peer_id.clone();
+        let consumer = DaemonPeerConsumer::new(Arc::downgrade(&server));
+        assert!(matches!(
+            consumer
+                .consent(&AgentId::root(), &AgentMessage::new("legacy"), &peer)
+                .await,
+            Ok(crate::adapters::rap::VerifiedPeerConsent::Accept)
+        ));
+        assert!(
+            consumer
+                .conversation_consent(&peer, "conversation text")
+                .await
+                .is_err(),
+            "an absent consent manager is not a grant for conversation content"
         );
     }
 
@@ -13534,6 +13801,482 @@ mod tests {
             rx.recv().await,
             Some(DaemonFrame::Error(ProtocolError::ReadOnly))
         ));
+    }
+
+    struct EchoOwner(Arc<parking_lot::Mutex<Vec<PeerOwnerRequest>>>);
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for EchoOwner {
+        async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            self.0.lock().push(request);
+            PeerOwnerOutcome::Rendered {
+                text: "answered".to_owned(),
+                failed: false,
+            }
+        }
+    }
+
+    struct HangOwner;
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for HangOwner {
+        async fn handle(&self, _request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            std::future::pending::<PeerOwnerOutcome>().await
+        }
+
+        fn principal(&self) -> Option<crate::domain::models::PeerId> {
+            Some(test_signer(1).identity().peer_id.clone())
+        }
+    }
+
+    fn probe_request() -> PeerOwnerRequest {
+        PeerOwnerRequest::Probe {
+            alias: "srv".into(),
+        }
+    }
+
+    /// SEC-B-11: a client that goes away ends the request it was waiting on.
+    #[tokio::test]
+    async fn a_disconnect_cancels_a_running_owner_request() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let tmp = tempfile::tempdir().unwrap();
+            let (server, _rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+            assert!(server.set_peer_owner(Arc::new(HangOwner)));
+            let (client, mut server_side) = tokio::io::duplex(1024);
+            let host = test_signer(1).identity().peer_id.clone();
+            drop(client);
+            let kept = server
+                .serve_peer_owner(
+                    &mut server_side,
+                    conn_id,
+                    ConnectionTier::TrustedLocal,
+                    &host,
+                    probe_request(),
+                )
+                .await;
+            assert!(!kept, "the connection is gone; so is its request");
+        })
+        .await
+        .expect("a request outlived its client");
+    }
+
+    /// SEC-B-11: whatever the client does, a request ends at the server's own
+    /// time limit.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_request_ends_at_the_servers_lifetime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        assert!(server.set_peer_owner(Arc::new(HangOwner)));
+        let (_client, mut server_side) = tokio::io::duplex(1024);
+        let host = test_signer(1).identity().peer_id.clone();
+        let kept = server
+            .serve_peer_owner(
+                &mut server_side,
+                conn_id,
+                ConnectionTier::TrustedLocal,
+                &host,
+                probe_request(),
+            )
+            .await;
+        assert!(kept);
+        match rx.recv().await {
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason },
+            }) => assert!(reason.contains("time limit"), "{reason}"),
+            other => panic!("expected the time-limit refusal, got {other:?}"),
+        }
+    }
+
+    /// SEC-B-09: the same-host tier is necessary, not sufficient: only the host's
+    /// own identity drives the owner.
+    #[tokio::test]
+    async fn the_owner_serves_only_the_hosts_own_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        assert!(server.set_peer_owner(Arc::new(HangOwner)));
+        let (host, other) = (
+            test_signer(1).identity().peer_id.clone(),
+            test_signer(2).identity().peer_id.clone(),
+        );
+        assert!(
+            server
+                .peer_owner_for(ConnectionTier::TrustedLocal, Some(&host))
+                .is_ok()
+        );
+        for principal in [Some(&other), None] {
+            assert!(
+                matches!(
+                    server.peer_owner_for(ConnectionTier::TrustedLocal, principal),
+                    Err(PeerOwnerOutcome::Refused { .. })
+                ),
+                "{principal:?}"
+            );
+        }
+        // And over the wire path a stranger's key is told so and nothing runs.
+        let (_client, mut server_side) = tokio::io::duplex(1024);
+        let kept = server
+            .serve_peer_owner(
+                &mut server_side,
+                conn_id,
+                ConnectionTier::TrustedLocal,
+                &other,
+                probe_request(),
+            )
+            .await;
+        assert!(kept);
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason }
+            }) if reason.contains("own identity")
+        ));
+    }
+
+    /// Story 26.2: the transport owner's IPC is not a writer operation. A read-only
+    /// connection (no lease) is answered, a peer-tier connection is not, and with no
+    /// owner running the answer is a refusal that says nothing was sent.
+    #[tokio::test]
+    async fn peer_owner_requests_need_no_writer_lease_and_only_a_trusted_local_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let request = PeerOwnerRequest::Probe {
+            alias: "srv".into(),
+        };
+
+        // No owner yet.
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner {
+                    request: request.clone(),
+                },
+                AttachMode::ReadOnly,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        match rx.recv().await {
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason },
+            }) => assert!(reason.contains("nothing was sent"), "{reason}"),
+            other => panic!("expected a refusal with no owner, got {other:?}"),
+        }
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        assert!(server.set_peer_owner(Arc::new(EchoOwner(seen.clone()))));
+        assert!(
+            !server.set_peer_owner(Arc::new(EchoOwner(seen.clone()))),
+            "the owner is set once"
+        );
+        for mode in [AttachMode::ReadOnly, AttachMode::ReadWrite] {
+            server
+                .handle_client_frame_tiered(
+                    ClientFrame::PeerOwner {
+                        request: request.clone(),
+                    },
+                    mode,
+                    ConnectionTier::TrustedLocal,
+                    conn_id,
+                )
+                .await;
+            assert!(matches!(
+                rx.recv().await,
+                Some(DaemonFrame::PeerOwnerResult {
+                    outcome: PeerOwnerOutcome::Rendered { failed: false, .. }
+                })
+            ));
+        }
+        assert_eq!(seen.lock().len(), 2);
+
+        // A peer-tier connection (a remote, signed-envelope client) cannot use it.
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner { request },
+                AttachMode::ReadOnly,
+                ConnectionTier::Peer,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
+        assert_eq!(seen.lock().len(), 2, "nothing reached the owner");
+    }
+
+    /// An owner bound to the host identity whose identity cannot be loaded.
+    struct IdentityLessOwner(Arc<parking_lot::Mutex<Vec<PeerOwnerRequest>>>);
+
+    #[async_trait::async_trait]
+    impl PeerOwnerPort for IdentityLessOwner {
+        async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+            self.0.lock().push(request);
+            PeerOwnerOutcome::Done
+        }
+
+        fn identity_required(&self) -> bool {
+            true
+        }
+    }
+
+    /// S5-B05: an owner that is bound to the host identity and cannot load it serves
+    /// nothing; `None` is "unknown", never "no restriction".
+    #[tokio::test]
+    async fn an_owner_whose_host_identity_cannot_load_serves_no_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        assert!(server.set_peer_owner(Arc::new(IdentityLessOwner(seen.clone()))));
+        server
+            .handle_client_frame_tiered(
+                ClientFrame::PeerOwner {
+                    request: PeerOwnerRequest::StageRoute {
+                        alias: "srv".into(),
+                    },
+                },
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PeerOwnerResult {
+                outcome: PeerOwnerOutcome::Refused { reason }
+            }) if reason.contains("identity could not be loaded")
+        ));
+        assert!(seen.lock().is_empty(), "nothing reached the owner");
+    }
+
+    /// A pairing port that records what reached it.
+    #[derive(Default)]
+    struct SeenPair {
+        opened: parking_lot::Mutex<Vec<String>>,
+        votes: parking_lot::Mutex<Vec<bool>>,
+    }
+
+    struct RecordingPair(Arc<SeenPair>);
+
+    impl pair::PairPort for RecordingPair {
+        fn open(&self, token: &str) -> Result<(), crate::domain::models::PairEnding> {
+            self.0.opened.lock().push(token.to_owned());
+            Ok(())
+        }
+        fn command(&self, yes: bool, _decision: u64) -> bool {
+            self.0.votes.lock().push(yes);
+            true
+        }
+        fn generation(&self) -> Option<u64> {
+            None
+        }
+        fn view(&self) -> Option<crate::domain::models::PairView> {
+            None
+        }
+        fn subscribe(&self) -> Option<watch::Receiver<crate::domain::models::PairView>> {
+            None
+        }
+        fn clear_if_final(&self, _generation: u64) -> bool {
+            false
+        }
+    }
+
+    /// A port whose current pairing the test moves: for the retirement of an old
+    /// pairing while a newer one is live.
+    struct MovingPair {
+        generation: std::sync::atomic::AtomicU64,
+        views: Vec<(watch::Sender<crate::domain::models::PairView>, bool)>,
+    }
+
+    impl MovingPair {
+        fn current(&self) -> usize {
+            self.generation.load(std::sync::atomic::Ordering::SeqCst) as usize
+        }
+    }
+
+    impl pair::PairPort for MovingPair {
+        fn open(&self, _: &str) -> Result<(), crate::domain::models::PairEnding> {
+            Ok(())
+        }
+        fn command(&self, _: bool, _: u64) -> bool {
+            true
+        }
+        fn generation(&self) -> Option<u64> {
+            Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn view(&self) -> Option<crate::domain::models::PairView> {
+            Some(self.views[self.current()].0.borrow().clone())
+        }
+        fn subscribe(&self) -> Option<watch::Receiver<crate::domain::models::PairView>> {
+            Some(self.views[self.current()].0.subscribe())
+        }
+        fn clear_if_final(&self, generation: u64) -> bool {
+            generation as usize == self.current() && self.views[self.current()].1
+        }
+    }
+
+    fn pair_view_of(stage: crate::domain::models::PairStage) -> crate::domain::models::PairView {
+        crate::domain::models::PairView {
+            issuer: false,
+            relay: "relay.example".into(),
+            peer: Some("agent-1a2b3c4d".into()),
+            stage,
+        }
+    }
+
+    /// S5-04: the retirement timer of an earlier, finished pairing must not clear a
+    /// newer pairing that started before it ran out.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_pairings_retirement_never_clears_a_newer_pairing() {
+        use crate::domain::models::{PairEnding, PairStage};
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, _conn_id) = setup_consolidation_test(tmp.path()).await;
+        let old_final = pair_view_of(PairStage::Ended(PairEnding::Cancelled));
+        let live = pair_view_of(PairStage::Contacting);
+        let (old_tx, _) = watch::channel(old_final);
+        let (new_tx, _) = watch::channel(live.clone());
+        let port = Arc::new(MovingPair {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            views: vec![(old_tx, true), (new_tx.clone(), false)],
+        });
+        let dyn_port: Arc<dyn pair::PairPort> = port.clone();
+        server.spawn_pair_pump(&dyn_port);
+        // The old pairing's card reaches the writer.
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::PairState { view: Some(_) })
+        ));
+        // A newer pairing starts before the old one's retention runs out.
+        port.generation
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        server.registry.lock().await.fanout_pair(Some(&live));
+        let _ = rx.recv().await;
+        tokio::time::sleep(std::time::Duration::from_secs(130)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the old retirement published nothing over the live pairing"
+        );
+        assert_eq!(
+            server
+                .registry
+                .lock()
+                .await
+                .pair
+                .as_ref()
+                .map(|v| v.stage.clone()),
+            Some(PairStage::Contacting)
+        );
+    }
+
+    /// S5-03(B03): a former writer whose registration is gone, still carrying the
+    /// ReadWrite mode it attached with, reaches nothing.
+    #[tokio::test]
+    async fn a_deregistered_former_writer_with_its_original_mode_reaches_no_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
+        };
+        let send = |frame| {
+            server.handle_client_frame_tiered(
+                frame,
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+        };
+        send(vote()).await;
+        assert_eq!(
+            seen.votes.lock().as_slice(),
+            [true],
+            "control: the registered writer"
+        );
+        server.registry.lock().await.remove(conn_id);
+        send(vote()).await;
+        send(ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Sync,
+        })
+        .await;
+        assert_eq!(seen.votes.lock().as_slice(), [true], "no second vote");
+    }
+
+    /// Story 26.2 AC5: a pairing frame is judged **at dispatch, on every frame**. An
+    /// observer's fabricated frame, a peer-tier connection's, and the frame of a
+    /// connection that is not the writer all stop before the pairing; the writer's
+    /// own reaches it. (There is no in-place demotion: a writer that lost the lease
+    /// is a connection that is gone, and a connection that never held it is the
+    /// read-only case below.)
+    #[tokio::test]
+    async fn pairing_frames_are_refused_at_dispatch_unless_they_come_from_the_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, mut rx, conn_id) = setup_consolidation_test(tmp.path()).await;
+        let seen = Arc::new(SeenPair::default());
+        assert!(server.set_pair_port(Arc::new(RecordingPair(seen.clone()))));
+        let open = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Open {
+                link: crate::adapters::daemon::protocol::PairSecret::new(
+                    "rustain-pair-v1.x".to_owned(),
+                ),
+            },
+        };
+        let vote = || ClientFrame::Pair {
+            action: crate::adapters::daemon::protocol::PairAction::Vote {
+                yes: true,
+                decision: 1,
+            },
+        };
+        // An observer (no lease): refused as read-only, nothing reaches the pairing.
+        for frame in [open(), vote()] {
+            server
+                .handle_client_frame_tiered(
+                    frame,
+                    AttachMode::ReadOnly,
+                    ConnectionTier::TrustedLocal,
+                    conn_id,
+                )
+                .await;
+            assert!(matches!(
+                rx.recv().await,
+                Some(DaemonFrame::Error(ProtocolError::ReadOnly))
+            ));
+        }
+        // A peer-tier connection, even claiming write access, is refused.
+        server
+            .handle_client_frame_tiered(
+                vote(),
+                AttachMode::ReadWrite,
+                ConnectionTier::Peer,
+                conn_id,
+            )
+            .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(DaemonFrame::Error(ProtocolError::PeerVerification(_)))
+        ));
+        assert!(seen.opened.lock().is_empty() && seen.votes.lock().is_empty());
+        // The writer reaches it.
+        server
+            .handle_client_frame_tiered(
+                open(),
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        server
+            .handle_client_frame_tiered(
+                vote(),
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                conn_id,
+            )
+            .await;
+        assert_eq!(seen.opened.lock().as_slice(), ["rustain-pair-v1.x"]);
+        assert_eq!(seen.votes.lock().as_slice(), [true]);
     }
 
     /// Wrap bare `MemoryFact`s into the wire `ProposedFact` shape (Story 12.2d Fork-C),

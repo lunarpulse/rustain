@@ -19,6 +19,7 @@ pub mod child_env;
 pub mod cli;
 pub mod clipboard_adapter;
 pub mod command_registry;
+pub mod conversation_attempt_store;
 pub mod daemon;
 pub mod daily_log_memory;
 #[cfg(feature = "openai")]
@@ -45,6 +46,22 @@ pub mod models_dev;
 pub mod noop;
 pub mod p2p_config;
 pub mod p2p_reach;
+pub mod pair_journal;
+// Story 26.2 — the pairing rendezvous: wire types, TLS scopes, the registrar and
+// publisher services, the endpoint client. Linux-only (peer credentials, the
+// suspend-inclusive clock) and only in a build that can both serve a relay and
+// speak the peer transport, so default, relay-only and p2p-only builds contain no
+// registrar.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_client;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_rendezvous;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_session;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_tls;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod pair_wire;
 pub mod palette_registry;
 pub mod path_confinement;
 pub mod pem_tls;
@@ -60,6 +77,10 @@ pub mod reasoning_catalog;
 pub mod relay_config;
 #[cfg(target_os = "linux")]
 pub(crate) mod trusted_fs;
+// Story 26.1 — who `relay serve --admission-workspace` carries. Same gate as
+// `relay_server`: it names `iroh_relay::server` types.
+#[cfg(feature = "relay-server")]
+pub mod relay_admission;
 // Story 18.4c-b — the embedded `iroh-relay` server behind `rustain relay serve`
 // (FR159). Feature-gated: the server tree is ~15 crates and stays out of a
 // default build. The CLI surface and the unit renderer are NOT gated (they must

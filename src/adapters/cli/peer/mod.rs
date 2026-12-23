@@ -45,8 +45,10 @@ pub mod add;
 pub mod invite;
 pub mod list;
 pub mod ping;
+pub mod probe;
 pub mod revoke;
 pub mod rows;
+pub mod send;
 pub mod share;
 pub mod show;
 
@@ -101,6 +103,10 @@ pub enum PeerAction {
     /// to its pinned key and its address on file, sends a frame, and prints the
     /// answer the peer gave — or says the outcome is unknown when none came
     /// back. It grants nothing and carries no authority.
+    ///
+    /// For a peer you have paired, the frames go through the running daemon's own
+    /// transport (it never opens a second endpoint), and the daemon accepts 1 to
+    /// 1000 frames at most 10 minutes apart; the receiver's consent still applies.
     Ping {
         /// The alias to reach, as recorded by `peer add`.
         alias: String,
@@ -114,6 +120,47 @@ pub enum PeerAction {
         /// count. Ignored when `--count` is 1.
         #[arg(long)]
         interval: Option<String>,
+    },
+    /// Ask whether a pinned peer is there, without sending it a message.
+    ///
+    /// Sends one fixed, content-free challenge through the running daemon's
+    /// transport and reports reach only for an answer the peer authenticated, with
+    /// its measured round trip and the relay path it took. No dialog opens, no
+    /// consent is asked and no model is involved; `peer ping` remains the ordinary
+    /// message. Needs the daemon running (it never opens a second endpoint) and
+    /// takes no writer lease.
+    Probe {
+        /// The alias to probe, as recorded by `peer add` or a pairing.
+        alias: String,
+    },
+    /// Send one message to a paired peer's agent and follow what becomes of it.
+    ///
+    /// The message is read from standard input. By default it is plain text
+    /// (steer); `--ask agent|operator` asks a question, `--reply-to THREAD/MESSAGE`
+    /// answers one, and the two cannot be combined. The command streams short,
+    /// body-free lines (ids and receipts, each worded at the strength its evidence
+    /// earned) until the attempt settles or the deadline passes. It never takes the
+    /// writer lease, never decides a message the receiver holds, and never resends:
+    /// `unknown` means it may have arrived. Needs the daemon running and a confirmed
+    /// pairing, and does nothing unless both hosts have enabled conversation.
+    Send {
+        /// The alias to send to, as recorded by a pairing.
+        alias: String,
+        /// When the receiver reads it.
+        #[arg(long, value_enum, default_value = "steer")]
+        mode: send::ModeArg,
+        /// Ask a question of the peer's agent or its operator.
+        #[arg(long, value_enum, conflicts_with = "reply_to")]
+        ask: Option<send::AskArg>,
+        /// Answer an open ask, as THREAD/MESSAGE.
+        #[arg(long, value_name = "THREAD/MESSAGE", conflicts_with_all = ["ask", "thread"])]
+        reply_to: Option<String>,
+        /// Continue a thread of your own naming (default: a new thread).
+        #[arg(long)]
+        thread: Option<String>,
+        /// How long to keep following, in seconds.
+        #[arg(long, default_value_t = send::DEFAULT_WAIT_SECS)]
+        wait: u64,
     },
     /// Share one room artifact's signed handle into a Topic with a pinned peer.
     ///

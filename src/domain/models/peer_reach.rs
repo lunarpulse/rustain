@@ -46,6 +46,11 @@ pub struct PeerReach {
     /// `not_after` bounds the *ticket*, never the address. A dead-but-known
     /// address is a `Dial` failure, never `Unreachable`.
     pub captured_at: i64,
+    /// Written by a confirmed pairing (Story 26.2) rather than imported from a
+    /// ticket: the relay this address names was agreed with the peer in the
+    /// ceremony, so it is dialable for **this peer only** without being added to
+    /// the operator's relay set. Never set for this host's own record.
+    pub paired: bool,
 }
 
 /// The reach store: this host's own record plus one record per pinned alias.

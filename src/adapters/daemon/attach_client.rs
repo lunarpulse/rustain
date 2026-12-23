@@ -102,6 +102,56 @@ pub(crate) async fn attach_one_shot_writer(
     Ok((reader, writer))
 }
 
+/// Connect as a **read-only** trusted-local client, for requests that are not
+/// writer operations (Story 26.2: the transport owner's probe, ping and route
+/// steps). The handshake is the same identity-proving one; the difference is that
+/// this client asks for no write access, so the daemon grants none and its writer
+/// lease is neither taken nor disturbed whoever holds it.
+pub(crate) async fn attach_one_shot_observer(
+    workspace: &Path,
+) -> std::result::Result<
+    (
+        tokio::net::unix::OwnedReadHalf,
+        tokio::net::unix::OwnedWriteHalf,
+    ),
+    OneShotAttachError,
+> {
+    let socket = crate::infrastructure::paths::daemon_socket_path(workspace)?;
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(|_| OneShotAttachError::NoDaemon)?;
+    let (mut reader, mut writer) = stream.into_split();
+    let signer = IdentityKeyStore::new(crate::infrastructure::paths::data_dir()?)
+        .load_or_generate()
+        .map_err(|error| anyhow::anyhow!("this host's identity key did not load: {error}"))?;
+    answer_attach_challenge(
+        &mut reader,
+        &mut writer,
+        true,
+        ConnectionTier::TrustedLocal,
+        &signer,
+    )
+    .await
+    .context("observer attach handshake")?;
+    match read_frame::<_, DaemonFrame>(&mut reader)
+        .await
+        .context("reading observer attach acknowledgement")?
+    {
+        Some(DaemonFrame::AttachAck {
+            granted_mode: AttachMode::ReadOnly,
+            ..
+        }) => Ok((reader, writer)),
+        Some(DaemonFrame::Error(super::protocol::ProtocolError::VersionMismatch {
+            daemon,
+            client,
+        })) => Err(OneShotAttachError::VersionMismatch { daemon, client }),
+        Some(DaemonFrame::Error(error)) => Err(OneShotAttachError::Rejected(error)),
+        other => Err(OneShotAttachError::Io(anyhow::anyhow!(
+            "unexpected first frame in the observer attach handshake: {other:?}"
+        ))),
+    }
+}
+
 struct PlainApproval {
     tool: String,
     transfer: Option<ExactInputAssembly>,

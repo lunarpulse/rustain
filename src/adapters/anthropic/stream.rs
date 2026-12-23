@@ -242,6 +242,8 @@ pub struct StreamTransformer {
     claude_code: bool,
     /// Signed thinking, captured only when the request had thinking on.
     capture: Option<Capture>,
+    /// The exchange that carried a peer conversation item (Story 26.3).
+    evidence: Option<crate::adapters::provider::request_evidence::Exchange>,
 }
 
 impl Default for StreamTransformer {
@@ -261,7 +263,18 @@ impl StreamTransformer {
             incomplete: None,
             claude_code: false,
             capture: None,
+            evidence: None,
         }
+    }
+
+    /// Report provider acceptance of `exchange` when its `message_start` decodes.
+    #[must_use]
+    pub fn with_evidence(
+        mut self,
+        exchange: Option<crate::adapters::provider::request_evidence::Exchange>,
+    ) -> Self {
+        self.evidence = exchange;
+        self
     }
 
     /// Capture this response's signed thinking as replay items for `owner`.
@@ -356,6 +369,9 @@ impl StreamTransformer {
 
         match event {
             AnthropicEvent::MessageStart { message } => {
+                if let Some(exchange) = &self.evidence {
+                    exchange.accepted();
+                }
                 if let Some(capture) = &mut self.capture {
                     capture.message_start();
                 }

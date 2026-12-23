@@ -40,6 +40,15 @@ pub enum MessageKind {
     /// fails to deserialize and the frame is refused. Fail-closed is the right
     /// direction for a kind that carries replication state.
     TopicGossip,
+    /// A paired-conversation frame (Story 26.3, ADR-26-3-01): the content-free
+    /// incarnation hello, one signed message, or one signed receipt.
+    ///
+    /// ⛔ **Never a `PeerMessage`.** It is routed to the conversation front door
+    /// or refused; it never reaches the message bus, never materializes a peer
+    /// node and never binds a sender name. An older build cannot decode the kind
+    /// and refuses the frame (no `#[serde(other)]`), which is the intended
+    /// fail-closed direction: a legacy peer cannot take part in a conversation.
+    Conversation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

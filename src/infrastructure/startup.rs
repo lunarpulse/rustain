@@ -309,6 +309,8 @@ pub async fn run() -> Result<()> {
     let ParsedCli {
         cli,
         record_local_traces,
+        pair_local_run,
+        pair_local_ca_fd,
     } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
@@ -342,6 +344,16 @@ pub async fn run() -> Result<()> {
             },
     }) = &cli.command
     {
+        // The offline check returns before the pairing-run join below, so the two
+        // local-run flags would be silently ignored. Refuse the combination here,
+        // without contacting any supervisor.
+        if pair_local_run.is_some() || pair_local_ca_fd.is_some() {
+            eprintln!(
+                "rustain: --pair-local-run and --pair-local-ca-fd do not apply to \
+                 `session work-record verify`, which is an offline check"
+            );
+            return Err(SubcommandExit(2).into());
+        }
         let code = crate::adapters::cli::session::work_receipt::run_verify(
             file,
             expect_peer.as_deref(),
@@ -353,6 +365,18 @@ pub async fn run() -> Result<()> {
         } else {
             Err(SubcommandExit(code).into())
         };
+    }
+
+    // Story 26.2 (ADR-26-2-01 Amendment 1) — the two local-run flags are checked
+    // against the live supervisor here, before logging, config or any network
+    // I/O, so no client is ever built on trust that was not confirmed.
+    if let Err(message) = crate::adapters::cli::relay::pair_cli::join_local_run(
+        pair_local_run.as_deref(),
+        pair_local_ca_fd,
+        cli.command.as_ref(),
+    ) {
+        eprintln!("rustain: {message}");
+        return Err(SubcommandExit(2).into());
     }
 
     // Story 23.8 AC4 — `export` dispatches before logging, config, paths,
@@ -970,6 +994,17 @@ pub async fn run() -> Result<()> {
     // holds this line.
     if let Some(Command::Relay { action }) = &cli.command {
         return crate::adapters::cli::relay::run_cli(action).await;
+    }
+
+    // Story 26.2 — `rustain pair`: the server's half of first contact. Before
+    // provider construction, like `peer`: it is a transport act, not a model call.
+    if let Some(Command::Pair { id }) = &cli.command {
+        let code = crate::adapters::cli::pair::run(*id).await;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(SubcommandExit(code).into())
+        };
     }
 
     // Team verbs run before provider construction; send delegates to the daemon.

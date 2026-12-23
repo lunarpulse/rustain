@@ -131,3 +131,6 @@ mod startup_panic;
 
 #[path = "../conformance_23_8_trace_export.rs"]
 mod conformance_23_8_trace_export;
+
+#[path = "../conformance_26_1_relay_optin.rs"]
+mod conformance_26_1_relay_optin;

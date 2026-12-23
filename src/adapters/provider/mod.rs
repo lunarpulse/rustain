@@ -3,8 +3,10 @@ pub mod effort_negotiation;
 #[cfg(feature = "openai")]
 pub mod http_retry;
 pub mod registry;
+pub mod request_evidence;
 #[cfg(feature = "openai")]
 pub mod request_profile;
+
 pub mod router;
 #[cfg(feature = "openai")]
 pub mod stream_retry;

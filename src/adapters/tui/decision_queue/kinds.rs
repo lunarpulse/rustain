@@ -9,6 +9,7 @@ use super::artifact::{PendingArtifactCard, PendingPeerAdd};
 use super::confirm::{ExportOverwritePayload, ForkPayload, RewindPayload};
 use super::delegation::{AgentKillPayload, PendingDelegationCard, PendingSpawnGate};
 use super::memory::{ConsolidationPayload, PendingForgetCard};
+use super::pair::{PairPayload, PairRail};
 use super::permission::{ConsentPayload, PermissionPayload};
 use super::plan::{
     CancelPlanPayload, PlanApprovalPayload, PlanCardPayload, PlanDeviationPayload,
@@ -86,6 +87,9 @@ pub enum DecisionKind {
     Ticket,
     /// A peer's reply was observed (Accumulate).
     ReplyArrived,
+    /// A pairing with a server agent, from the pasted link to its outcome
+    /// (Story 26.2).
+    Pair,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -118,6 +122,7 @@ impl DecisionKind {
             | Self::ArtifactResolve
             | Self::PeerAdd
             | Self::TeamRetract
+            | Self::Pair
             | Self::Fork => Context::DecisionConfirm,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
@@ -167,6 +172,7 @@ impl DecisionKind {
             Self::RecipientDraftApproval => "Recipient draft",
             Self::Ticket => "Ticket",
             Self::ReplyArrived => "Reply arrived",
+            Self::Pair => "Pair",
         }
     }
 
@@ -205,6 +211,7 @@ impl DecisionKind {
             Self::RecipientDraftApproval => "Decision: Recipient draft",
             Self::Ticket => "Decision: Ticket",
             Self::ReplyArrived => "Decision: Reply arrived",
+            Self::Pair => "Decision: Pair",
         }
     }
 
@@ -512,7 +519,27 @@ impl DecisionKind {
                     (key(OverlayCmd::PaneEsc), "Later"),
                 ]
             }
+            Self::Pair => pair_rail(PairRail::Compare),
         }
+    }
+}
+
+/// The Pair frame's rail for the keys it offers now: after `y` only `n` and Later
+/// remain; while a cancellation is unanswered only Later (it decides nothing);
+/// before the words, `Esc` cancels; once ended, `Esc` closes.
+fn pair_rail(rail: PairRail) -> Vec<(String, &'static str)> {
+    let confirm = |command: CardCmd| keymap::render::rail(Context::DecisionConfirm, command);
+    let esc = keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc);
+    match rail {
+        PairRail::Link => vec![(esc, "Cancel")],
+        PairRail::Compare => vec![
+            (confirm(CardCmd::Yes), "Words match"),
+            (confirm(CardCmd::No), "They differ"),
+            (esc, "Later"),
+        ],
+        PairRail::Waiting => vec![(confirm(CardCmd::No), "They differ"), (esc, "Later")],
+        PairRail::Cancelling => vec![(esc, "Later")],
+        PairRail::Closing => vec![(esc, "Close")],
     }
 }
 
@@ -590,6 +617,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
                     (recipient(CardCmd::ViewItem), "View item"),
                 ]
             }
+            DecisionSubject::Pair(payload) => pair_rail(payload.rail),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
                 .rail()
@@ -824,6 +852,8 @@ pub enum DecisionSubject {
     RecipientDraft(Box<super::recipient::RecipientDraftPayload>),
     Ticket(Box<super::ticket::TicketPayload>),
     ReplyArrived(Box<super::reply::ReplyPayload>),
+    /// The pairing's stage; its text is the item's detail.
+    Pair(Box<PairPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).
