@@ -40,6 +40,7 @@ const STORAGE: &[&str] = &[
 /// Test-only files (each one declared by `#[cfg(test)] mod` in its parent) that exercise
 /// the raw storage directly, by name. Not a directory, not a production module.
 const TEST_ONLY_FILES: &[&str] = &[
+    "src/adapters/daemon/conversation_compose/tests.rs",
     "src/adapters/iroh/route_probe_cases.rs",
     "src/adapters/iroh/route_publication_cases.rs",
     "src/adapters/peer_authority/migration_apply_tests.rs",
