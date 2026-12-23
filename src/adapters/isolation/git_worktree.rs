@@ -2421,9 +2421,14 @@ mod tests {
     fn a_dead_owner_is_reaped_while_a_copy_of_its_lock_descriptor_lives() {
         let source = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
-        let (dir, lock) =
-            create_run_dir(root.path(), "copy0001", &source.path().to_string_lossy(), "0", 1)
-                .unwrap();
+        let (dir, lock) = create_run_dir(
+            root.path(),
+            "copy0001",
+            &source.path().to_string_lossy(),
+            "0",
+            1,
+        )
+        .unwrap();
         let inherited = lock.try_clone().unwrap();
         drop(lock);
         let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
@@ -2438,9 +2443,14 @@ mod tests {
     fn a_live_owner_is_preserved_even_when_its_descriptor_is_copied() {
         let source = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
-        let (dir, lock) =
-            create_run_dir(root.path(), "copy0002", &source.path().to_string_lossy(), "0", 1)
-                .unwrap();
+        let (dir, lock) = create_run_dir(
+            root.path(),
+            "copy0002",
+            &source.path().to_string_lossy(),
+            "0",
+            1,
+        )
+        .unwrap();
         let _inherited = lock.try_clone().unwrap();
         let report = reap_dead_runs(&std::fs::canonicalize(root.path()).unwrap());
         assert_eq!(report.preserved_live, 1, "{report:?}");
