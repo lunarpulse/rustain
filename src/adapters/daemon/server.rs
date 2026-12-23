@@ -69,6 +69,7 @@ mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
 pub mod conversation_policy;
 pub mod conversation_scheduler;
+pub mod conversation_surface;
 mod rap_inbound;
 pub use rap_inbound::{
     Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
@@ -605,6 +606,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::PeerAccepted { .. }
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::PeerOwnerResult { .. }
+            | DaemonFrame::HeldPeerMessages { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -1419,6 +1421,7 @@ pub struct AttachServer {
     /// once by a composition that opts in; no composition does until slice 6, so by
     /// default no turn has a conversation hook and nothing is scheduled.
     conversation_session: std::sync::OnceLock<ConversationSession>,
+    held_surface: std::sync::OnceLock<Arc<conversation_surface::ConversationSurface>>,
     /// Generations of cancelled turns whose hook tree could not be proved stopped.
     /// The scheduler reads the outcome of the exact generation it cancelled; the last
     /// few are kept.
@@ -2044,6 +2047,7 @@ impl AttachServer {
             peer_reply_serial: Arc::new(Mutex::new(())),
             peer_owner: std::sync::OnceLock::new(),
             conversation_session: std::sync::OnceLock::new(),
+            held_surface: std::sync::OnceLock::new(),
             unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
@@ -2204,6 +2208,41 @@ impl AttachServer {
             })
             .ok()
             .map(|()| scheduler)
+    }
+
+    /// Give the writer's held-message frames a surface (once). Without one they are refused.
+    pub fn bind_held_surface(
+        &self,
+        surface: Arc<conversation_surface::ConversationSurface>,
+    ) -> bool {
+        self.held_surface.set(surface).is_ok()
+    }
+
+    /// One writer act on held peer messages. Only the current writer, trusted-local and
+    /// read-write, may list or decide; anyone else is refused before the mailbox is touched.
+    async fn held_peer_messages(
+        &self,
+        conn_id: u64,
+        mode: AttachMode,
+        tier: ConnectionTier,
+        action: super::protocol::HeldPeerAction,
+    ) -> super::protocol::HeldPeerOutcome {
+        let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
+        if let Err(reason) = conversation_surface::writer_gate(
+            mode == AttachMode::ReadWrite,
+            tier == ConnectionTier::TrustedLocal,
+            current_writer,
+        ) {
+            return super::protocol::HeldPeerOutcome::Refused {
+                reason: reason.to_owned(),
+            };
+        }
+        match self.held_surface.get() {
+            Some(surface) => surface.handle(conn_id, action).await,
+            None => super::protocol::HeldPeerOutcome::Refused {
+                reason: "This daemon holds no peer conversation.".to_owned(),
+            },
+        }
     }
 
     /// The writer's consent route for conversation content: the same consent card every
@@ -4535,6 +4574,11 @@ impl AttachServer {
             }
             ClientFrame::Pair { action } => {
                 self.pair_frame(conn_id, mode, tier, action).await;
+            }
+            ClientFrame::HeldPeerMessages { action } => {
+                let outcome = self.held_peer_messages(conn_id, mode, tier, action).await;
+                self.send_to(conn_id, DaemonFrame::HeldPeerMessages { outcome })
+                    .await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps

@@ -811,6 +811,12 @@ pub enum ClientFrame {
     /// dialog. An observer's connection may carry it; nothing it can do needs, or
     /// grants, write access.
     PeerOwner { request: PeerOwnerRequest },
+    /// The writer's surface over held peer messages (Story 26.3): list what a paired
+    /// peer sent that waits for a human, or release or discard exactly one. TrustedLocal,
+    /// read-write, **and** the connection that currently holds the writer lease, checked
+    /// at dispatch; an observer, a stale lease or another tier is refused and nothing is
+    /// released. It never answers a tool permission or a consent card.
+    HeldPeerMessages { action: HeldPeerAction },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
     /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
@@ -1180,6 +1186,61 @@ pub enum PeerOwnerRequest {
     },
 }
 
+/// What the writer asks of the held peer messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeldPeerAction {
+    List,
+    /// Release or discard one message at the generation the decision was prepared
+    /// against; a message that changed since is refused, never decided.
+    Decide {
+        peer: String,
+        message: String,
+        generation: u64,
+        release: bool,
+    },
+}
+
+/// One message waiting for the writer; its text is the peer's own, shown only inside a
+/// delimited body under `label`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldPeerItem {
+    pub peer: String,
+    pub alias: String,
+    pub thread: String,
+    pub message: String,
+    pub generation: u64,
+    pub reason: String,
+    pub label: String,
+    pub body: RedactedText,
+}
+
+impl std::fmt::Debug for HeldPeerItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldPeerItem")
+            .field("alias", &self.alias)
+            .field("message", &self.message)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a [`ClientFrame::HeldPeerMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeldPeerOutcome {
+    Items {
+        items: Vec<HeldPeerItem>,
+    },
+    Released,
+    Discarded,
+    /// Nothing was decided; the sentence says why.
+    Refused {
+        reason: String,
+    },
+}
+
 /// What a conversation message is, as the operator typed it. A reply names its
 /// ask by `thread/message`; the owner finds the full handle in its own mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1438,6 +1499,8 @@ pub enum DaemonFrame {
     PeerShareResult { outcome: PeerShareOutcome },
     /// The answer to a [`ClientFrame::PeerOwner`] (Story 26.2).
     PeerOwnerResult { outcome: PeerOwnerOutcome },
+    /// The answer to a [`ClientFrame::HeldPeerMessages`], to its connection alone.
+    HeldPeerMessages { outcome: HeldPeerOutcome },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
     /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
     PairState {

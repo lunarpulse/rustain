@@ -158,7 +158,7 @@ pub(super) fn compose(
         tracing::warn!("conversation is off: this daemon already has a conversation session");
         return None;
     };
-    host.bind_scheduler(scheduler);
+    host.bind_scheduler(Arc::clone(&scheduler));
 
     let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&secret_key));
     let link = ConversationLink::new(
@@ -177,6 +177,35 @@ pub(super) fn compose(
         Arc::new(WorkspacePeerDirectory::new(workspace)),
     ));
     deps.server.bind_conversation_tool(tool);
+    // The writer's held-message surface: a release re-decides the pairing, tells the
+    // asking side's own record `answered` for a released reply, and nudges the scheduler.
+    let answered_link = Arc::downgrade(&link);
+    let surface = Arc::new(
+        super::server::conversation_surface::ConversationSurface::new(
+            Arc::clone(&receiver),
+            Arc::new(move |peer, thread, ask, reply| {
+                if let Some(link) = answered_link.upgrade() {
+                    link.note_local(
+                        peer,
+                        thread,
+                        ask,
+                        crate::domain::models::conversation_delivery::DeliveryReceipt::Answered(
+                            reply.clone(),
+                        ),
+                    );
+                }
+            }),
+            Arc::new(move || {
+                let scheduler = Arc::clone(&scheduler);
+                tokio::spawn(async move {
+                    scheduler
+                        .run(crate::domain::services::conversation_mailbox::Boundary::Idle)
+                        .await;
+                });
+            }),
+        ),
+    );
+    deps.server.bind_held_surface(surface);
     publisher::spawn(&receiver, &host, &link);
     tracing::info!("paired conversation is on for this daemon (operator policy)");
     Some(Composed { wire, link })
