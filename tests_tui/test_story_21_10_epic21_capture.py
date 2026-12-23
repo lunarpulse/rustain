@@ -726,9 +726,9 @@ NOTIFY_CONFIG = "\n[notifications]\ninfo_ttl_secs = 1\nwarning_ttl_secs = 1\nerr
 NOTIFY_LOG_TITLE = "System · Notifications"
 NOTIFY_SEVERITIES = ("Info", "Success", "Warning", "Error")
 NOTIFY_GONE_WITHIN_SECS = 3.0  # a 1 s lifetime must be gone well inside the default 4 s / 10 s lifetimes
-NOTIFY_CHORD_TEXT = "No binding for Ctrl+X j in Input"
+NOTIFY_CHORD_TEXT = "No binding for Ctrl+X k in Input"
 NOTIFY_UNKNOWN_TEXT = "Unknown command: /nosuchcommand"
-NOTIFY_CHORD_LOG_PREFIX = "No binding for Ctrl+X j"
+NOTIFY_CHORD_LOG_PREFIX = "No binding for Ctrl+X k"
 NOTIFY_UNKNOWN_LOG_PREFIX = "Unknown command: /nosuch"
 NOTIFY_MESSAGE = "J21-NOTIFY-MSG-1"
 NOTIFY_REPLY = "J21-NOTIFY-REPLY-1"
@@ -866,8 +866,8 @@ def run_notify(run: J21Run) -> None:
         run.pane("01-launchpad", screen)
         before = (notify_badge(screen) or 0) if badge_painted else None
 
-        # 2. Ctrl+X j twice, in one write: one coalesced Info toast row (`×2`), gone within 3 s.
-        tui.send(CTRL_X + "j" + CTRL_X + "j")
+        # 2. Ctrl+X k twice, in one write: one coalesced Info toast row (`×2`), gone within 3 s.
+        tui.send(CTRL_X + "k" + CTRL_X + "k")
         screen = tui.wait_until(lambda s: notify_toast(s, cols, rows, "Info", NOTIFY_CHORD_TEXT, count=2),
                                 "the coalesced Info toast", timeout=10)
         seen_at = time.monotonic()
@@ -875,7 +875,7 @@ def run_notify(run: J21Run) -> None:
             f"exactly one toast row:\n{screen}"
         if badge_painted:
             assert (notify_badge(screen) or 0) == (before or 0), f"an Info notice raises no Log badge:\n{screen}"
-        run.beat("Ctrl+X j x2: one coalesced Info toast row (x2)")
+        run.beat("Ctrl+X k x2: one coalesced Info toast row (x2)")
         run.pane("02-info-toast", screen)
         screen = tui.wait_until(lambda s: notify_gone(s, cols, rows), "the Info toast to expire",
                                 timeout=NOTIFY_GONE_WITHIN_SECS)
@@ -953,7 +953,7 @@ def test_j21_predicate_toast():
     painted as Info, as toast and as log row) and the torn variants."""
     log_lines = ["Notifications (4)",
                  "Warning · 20:23:49 · system · Unknown command: /nosuchcommand — not a built-in or a custom command.",
-                 "Info · 20:23:45 · chord · ×2 · No binding for Ctrl+X j in Input",
+                 "Info · 20:23:45 · chord · ×2 · No binding for Ctrl+X k in Input",
                  "Info · 20:23:44 · system · Mouse scroll enabled. Hold Shift to select text for copy.",
                  "[j/k] Move [Enter] Detail [c] Copy [x] Dismiss [/] Search",
                  "[Esc] Close"]
@@ -1068,7 +1068,7 @@ Not proven here (Rust and core own these):
 - The Attached-only row (Ctrl+X d) is not in the local menu and this run is a local session.
 - The status tail yields whole when the status facts need the row (status_bar.rs story21_3_tail_yields_whole_when_status_facts_need_the_space):
   at 60 columns this receipt shows it absent, not painted.
-- No per-row native sweep: the fixture rows other than ? and w (and the unbound j) were NOT pressed; the whole menu was only read.
+- No per-row native sweep: the fixture rows other than ? and w (and the unbound k) were NOT pressed; the whole menu was only read.
 - Not a real terminal emulator, colour, style, latency or a real provider; the scene's words prove nothing; the rendering of
   the reply needle is the only use of the stub's prose.
 """
@@ -1265,7 +1265,7 @@ def run_keys(run: J21Run) -> None:
     clear_wire = keys_row_wire(fixture, "Ctrl+X, X")
     witness = keys_row_witness(fixture, "Ctrl+X, W")
     assert help_wire == "\x18?" and monitor_wire == "\x18w", (help_wire, monitor_wire)
-    assert not any(row["key"].lower() == "ctrl+x, j" for row in fixture), "j is a Leader row: not an unbound follow-up"
+    assert not any(row["key"].lower() == "ctrl+x, k" for row in fixture), "k is not a Leader row: an unbound follow-up"
     run.beat(f"fixture: {len(fixture)} rows, {len(tokens)} local menu tokens derived: {' '.join(f'[{t}]' for t in tokens)}")
 
     with run.tui(notification_ttl_secs=120) as tui:
@@ -1333,12 +1333,12 @@ def run_keys(run: J21Run) -> None:
             run.beat("pty 1877 (Ctrl+X w): the read-only monitor column on the right edge, no remedy")
         run.pane("07-monitor-w", screen)
 
-        # (c3) the unbound follow-up `j`.
-        tui.send(CTRL_X + "j")
-        screen = settle(tui, lambda s: keys_toast_text(s, "Info", "No binding for Ctrl+X j in Input") and keys_menu_gone(s),
-                        "No binding for Ctrl+X j in Input")
-        run.beat("Ctrl+X j: Info toast `No binding for Ctrl+X j in Input`, leader closed")
-        run.pane("08-unbound-j", screen)
+        # (c3) the unbound follow-up `k` (`j` is the Jump row since 26.5).
+        tui.send(CTRL_X + "k")
+        screen = settle(tui, lambda s: keys_toast_text(s, "Info", "No binding for Ctrl+X k in Input") and keys_menu_gone(s),
+                        "No binding for Ctrl+X k in Input")
+        run.beat("Ctrl+X k: Info toast `No binding for Ctrl+X k in Input`, leader closed")
+        run.pane("08-unbound-k", screen)
     run.not_proven = KEYS_NOT_PROVEN
 
 
@@ -1347,7 +1347,7 @@ def run_keys(run: J21Run) -> None:
 KEYS_SYNTH_NAMES = {
     "P": "Profile", "M": "Model", "I": "Sign in", "A": "Adapters", "S": "Agents", "L": "A2A log", "R": "Room",
     "E": "Artifacts", "T": "Tasks", "U": "Usage", "H": "History", "W": "Monitor", "?": "Help",
-    "N": "Notifications", "X": "Clear toasts", "Q": "Decisions", "F": "Effort", "Enter": "Send", "Esc": "Cancel",
+    "N": "Notifications", "X": "Clear toasts", "Q": "Decisions", "J": "Jump", "F": "Effort", "Enter": "Send", "Esc": "Cancel",
 }
 
 

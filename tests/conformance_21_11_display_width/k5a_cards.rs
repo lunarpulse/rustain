@@ -780,6 +780,7 @@ fn agent_entry(status: NodeState, isolated: bool) -> AgentRowView {
         reasoning_tokens: None,
         turns: 0,
         wait_reason: None,
+        waiting_since: None,
     }
 }
 
@@ -837,21 +838,22 @@ fn k5a_agent_row_tail_never_splits_a_cluster_or_pushes_out_the_status() {
         format!("{G}{A}{}", C.repeat(20)),
         "a".repeat(60),
     ];
-    // The row is `<state> <owner> <type>[ ⊙ iso] <status>[  <tail>]`: the head
+    // The row is `<state> <owner> <type> local[ ⊙ iso] <status>[  <tail>]`: the head
     // (through the status word) comes before the tail, so a cut hits the tail.
     for (status, isolated, head) in [
-        (NodeState::Running, false, "▶ ♦ 模型 running"),
-        (NodeState::Created, false, "○ ♦ 模型 queued"),
-        (NodeState::Running, true, "▶ ♦ 模型 ⊙ iso running"),
-        (NodeState::Created, true, "○ ♦ 模型 ⊙ iso queued"),
+        (NodeState::Running, false, "▶ ♦ 模型 local running"),
+        (NodeState::Created, false, "○ ♦ 模型 local queued"),
+        (NodeState::Running, true, "▶ ♦ 模型 local ⊙ iso running"),
+        (NodeState::Created, true, "○ ♦ 模型 local ⊙ iso queued"),
     ] {
         let entry = agent_entry(status, isolated);
         let status_word = head.rsplit(' ').next().unwrap();
-        // The narrowest width (28: list column 26, row room 24) holds the head.
-        assert!(head.width() <= 24, "{head:?}");
+        // The narrowest width (28: list column 26, row room 24) holds the head; a longer
+        // head starts at the first width whose row room holds it whole.
+        let first = u16::try_from(head.width() + 4).unwrap().max(28);
         for tail in &tails {
             let full = format!("{head} {tail}");
-            for width in 28u16..=130 {
+            for width in first..=130 {
                 let (buf, text) = agent_row(&entry, tail, width);
                 let context = format!("width {width} {status:?} iso={isolated} {text:?}");
                 assert_whole_clusters(&buf);
@@ -881,10 +883,10 @@ fn k5a_agent_row_tail_never_splits_a_cluster_or_pushes_out_the_status() {
     // ASCII positive controls.
     let entry = agent_entry(NodeState::Running, false);
     let (_, text) = agent_row(&entry, "build the project", 80);
-    assert_eq!(text, "▶ ♦ 模型 running build the project");
-    // Width 60: list room 56, head + gap 18 cells, 38 cells of tail.
+    assert_eq!(text, "▶ ♦ 模型 local running build the project");
+    // Width 60: list room 56, head + gap 23 cells, 33 cells of tail.
     let (_, text) = agent_row(&entry, &"x".repeat(100), 60);
-    assert_eq!(text, format!("▶ ♦ 模型 running {}", "x".repeat(39)));
+    assert_eq!(text, format!("▶ ♦ 模型 local running {}", "x".repeat(33)));
 }
 
 // ───────────────────────── adapter status panel ─────────────────────────

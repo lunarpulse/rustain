@@ -540,6 +540,30 @@ streams and submits a turn per line; Ctrl-D detaches. It remains an ordinary
 authenticated writer, but cannot submit proposal decisions. A model's proposal
 therefore receives the no-surface refusal rather than creating a new pending card.
 
+### The daemon's agent roster (Story 26.5)
+
+A daemon that supervises child agents tells each trusted-local attachment about them: the
+roster is the daemon's own, read from its registry, so it is the same from any working
+directory the client attaches from. The first roster arrives right after the attach is
+accepted, and a new one whenever a child is registered, finishes, fails, starts waiting for
+an answer or is removed (an unchanged roster is not sent again). The writer receives every
+agent (label, state, age, wait reason, usage); a read-only attachment receives only how many
+agents there are and how many are running, never a name or an id, and shows them as
+`Agents <running>/<total>` on the mission strip. A Peer-tier attachment receives nothing.
+The attached strip names the agents that are waiting for the operator (`Asks you: …`) but
+offers no jump: opening an agent's window is not available over attach yet. A failed child
+stays in the roster after its node is removed (the newest 32 are kept), so a failure is not
+lost; the attached strip does not offer it as an ask, since it cannot open it. A frame carries at most 256 rows, agents that wait or failed first, with long
+labels clipped; the counts are always the whole roster's, and the strip says how many agents
+are unlisted. While an agent is registered, its removal or status change is sent to the
+writer only (a read-only attachment and a Peer no longer receive the subagent capability
+events that name it).
+
+The roster is one more kind of event frame, like the channel link state above: a TUI or
+`--plain` client built before this release cannot decode it and, like that frame, either
+skips it and stays attached or ends the session with `[daemon protocol error]`, depending
+on the client. A client from this release decodes and uses it.
+
 ### Lazy runtime (NFR46)
 
 `composition::build_daemon_core` eagerly composes only the cheap, connection-free

@@ -278,7 +278,7 @@ fn test_which_key_invalid_chord_lookup() {
         )
     };
     assert!(!hit('z'));
-    assert!(!hit('j'));
+    assert!(!hit('k'));
     // Story 21.1 slice S2: `Ctrl+X q` brings the oldest decision back, so `q`
     // is a bound chord now (it was the invalid-key probe before).
     assert!(hit('q'));

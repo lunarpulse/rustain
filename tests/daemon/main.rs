@@ -34,6 +34,9 @@ mod conformance_c2b_release_features;
 #[path = "../daemon_channel_link.rs"]
 mod daemon_channel_link;
 
+#[path = "../daemon_agent_roster.rs"]
+mod daemon_agent_roster;
+
 #[path = "../conformance_23_8_daemon_trace.rs"]
 mod conformance_23_8_daemon_trace;
 

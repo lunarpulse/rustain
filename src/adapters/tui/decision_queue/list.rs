@@ -45,6 +45,95 @@ pub fn open_list(state: &mut TuiState, _facts: &LogFacts) -> bool {
     true
 }
 
+/// The key of the live decision that answers agent `node` (an MCP elicitation ticket whose
+/// request is that agent's), among any number of unrelated ones.
+fn key_for_agent(state: &TuiState, node: &crate::domain::models::AgentId) -> Option<DecisionKey> {
+    state
+        .decisions
+        .items()
+        .find(|item| {
+            !item.is_stale()
+                && matches!(&item.subject, super::DecisionSubject::Ticket(payload) if &payload.node == node)
+        })
+        .map(DecisionItem::key)
+}
+
+/// Whether a live decision answers agent `node`.
+#[must_use]
+pub fn has_decision_for_agent(state: &TuiState, node: &crate::domain::models::AgentId) -> bool {
+    key_for_agent(state, node).is_some()
+}
+
+/// Open the list with the live decision that answers agent `node` selected. False, and nothing
+/// opened, when no live decision belongs to it.
+pub fn open_list_at_agent(state: &mut TuiState, node: &crate::domain::models::AgentId) -> bool {
+    super::reply::refresh(state);
+    let Some(key) = key_for_agent(state, node) else {
+        return false;
+    };
+    state.decisions.list_selected = Some(key);
+    presentation::reducer::open(state, Surface::DecisionQueue);
+    state.needs_redraw = true;
+    true
+}
+
+#[cfg(test)]
+mod agent_routing_tests {
+    use super::*;
+    use crate::adapters::tui::decision_queue::{
+        DecisionKind, Responder, TicketPayload, raise_ticket,
+    };
+    use crate::domain::models::{AgentId, ArtifactId, ContentHash};
+
+    fn raise(state: &mut TuiState, node: &str, key: &str, seed: u8) -> AgentId {
+        let node = AgentId::parse(node).unwrap();
+        let payload = TicketPayload::new(
+            node.clone(),
+            ArtifactId::from(ContentHash::from_bytes([seed; 32])),
+            node.clone(),
+            1,
+            0,
+            serde_json::json!({"key": key, "request": {"params": {
+                "requestedSchema": {"type": "object", "properties": {}}
+            }}}),
+        )
+        .unwrap();
+        raise_ticket(state, payload, Responder::Local);
+        node
+    }
+
+    #[test]
+    fn story26_5_the_list_opens_on_the_ticket_of_that_agent_among_unrelated_ones() {
+        let mut state = TuiState::new(80, 24);
+        let _first = raise(&mut state, "agent-a", "r-a", 1);
+        let wanted = raise(&mut state, "agent-b", "r-b", 2);
+        let _last = raise(&mut state, "agent-c", "r-c", 3);
+        assert!(has_decision_for_agent(&state, &wanted));
+        assert!(open_list_at_agent(&mut state, &wanted));
+        assert!(presentation::is_open(&state, Surface::DecisionQueue));
+        let selected = state
+            .decisions
+            .items()
+            .find(|item| Some(item.key()) == state.decisions.list_selected)
+            .expect("a selected row");
+        assert_eq!(selected.kind, DecisionKind::Ticket);
+        assert!(
+            matches!(&selected.subject, super::super::DecisionSubject::Ticket(p) if p.node == wanted),
+            "the selection is that agent's ticket, not the first one"
+        );
+    }
+
+    #[test]
+    fn story26_5_an_agent_without_a_ticket_opens_nothing() {
+        let mut state = TuiState::new(80, 24);
+        raise(&mut state, "agent-a", "r-a", 1);
+        let other = AgentId::parse("agent-z").unwrap();
+        assert!(!has_decision_for_agent(&state, &other));
+        assert!(!open_list_at_agent(&mut state, &other));
+        assert!(!presentation::is_open(&state, Surface::DecisionQueue));
+    }
+}
+
 /// The selected row's index, defaulting to the first row.
 pub(crate) fn selected_index(state: &TuiState) -> usize {
     state

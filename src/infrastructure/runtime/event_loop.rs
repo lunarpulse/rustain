@@ -3017,6 +3017,7 @@ pub async fn run(
                                     }
                                 }
                                 InputAction::OpenAgentWindow(agent_id) => mission_bridge::open_agent_window(&mut state, &app_state, agent_id).await,
+                                InputAction::JumpAttention(agent_id) => mission_bridge::jump_attention(&mut state, &app_state, agent_id).await,
                                 InputAction::OpenAgentThread(agent_id) => crate::infrastructure::runtime::agents_thread::open(&mut state, &conversation.id, &app_state, agent_id),
                                 InputAction::AgentPauseResume(agent_id) => mission_bridge::pause_resume_agent(&mut state, &app_state.agent_core, tab_manager.active_tab().read_only, &agent_id).await,
                                 InputAction::AgentKill(agent_id) => mission_bridge::kill(&mut state, &conversation.id, tab_manager.active_tab().read_only, agent_id),

@@ -313,7 +313,7 @@ fn unknown_follow_up_posts_no_binding_toast() {
     // retired local `d` (and the unbound `g`) each post exactly one info record; the origin focus
     // is restored and the composer is untouched.
     let unknown: [(Key, &str); 10] = [
-        (Key::Char('j'), "j"),
+        (Key::Char('k'), "k"),
         (Key::Char('5'), "5"),
         (Key::Char('g'), "g"),
         (Key::Char('d'), "d"),

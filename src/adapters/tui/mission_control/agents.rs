@@ -7,9 +7,9 @@
 //! `CapabilityEvent` ([`sync`]). A row's id is the agent id, so a selection survives a refresh
 //! that reorders the roster and a vanished agent leaves the muted placeholder behind (A3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{McRow, McTab};
+use super::{McRow, McTab, attention};
 use crate::adapters::tui::app::InputAction;
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::widgets::agent_panel;
@@ -21,31 +21,73 @@ use crate::domain::models::subagent_view::AgentRowView;
 pub struct AgentsList {
     pub rows: Vec<McRow>,
     pub empty: Option<String>,
+    /// The group headings with their counts (`NEEDS YOU 1 · WORKING 2`), painted above the
+    /// rows when the roster spans more than one group.
+    pub note: Option<String>,
 }
 
 /// The zero state (the old panel's words).
 pub const EMPTY: &str = "No agents active. Ask the assistant to delegate or use plan mode.";
 
-/// Build the tab from the roster and the cached tails of their output.
+/// Build the tab from the roster and the cached tails of their output: NEEDS YOU, WAITING ON
+/// SOMEONE ELSE, WORKING, then FINISHED, the oldest first in each group and ties in the
+/// registry's order. A row's id is the agent id, so the order never changes which agent is
+/// selected.
 #[must_use]
-pub fn list(entries: &[AgentRowView], tails: &HashMap<AgentId, String>) -> AgentsList {
-    let rows = entries
-        .iter()
-        .map(|entry| {
+pub fn list(
+    entries: &[AgentRowView],
+    tails: &HashMap<AgentId, String>,
+    settled: &HashSet<AgentId>,
+) -> AgentsList {
+    let order = attention::ordered(entries, settled);
+    let note = group_note(&order);
+    let rows = order
+        .into_iter()
+        .map(|(index, group)| {
+            let entry = &entries[index];
             let tail = tails.get(&entry.agent_id).map_or("", String::as_str);
-            let status = agent_panel::status_word(entry);
+            let mut keep = vec![
+                agent_panel::status_word(entry).to_owned(),
+                agent_panel::where_word(entry.ownership).to_owned(),
+            ];
+            keep.extend(agent_panel::spend_text(entry));
+            let detail = format!(
+                "Group: {}\n{}",
+                group.word(),
+                agent_panel::detail_text(entry, entries, tail)
+            );
             McRow::new(
                 entry.agent_id.as_str(),
                 &agent_panel::row_text(entry, tail),
-                &agent_panel::detail_text(entry, entries, tail),
+                &detail,
             )
-            .with_compact(agent_panel::compact_text(entry), vec![status.to_owned()])
+            .with_compact(agent_panel::compact_text(entry), keep)
         })
         .collect::<Vec<_>>();
     AgentsList {
         empty: rows.is_empty().then(|| EMPTY.to_owned()),
         rows,
+        note,
     }
+}
+
+/// `NEEDS YOU 1 · WORKING 2`: the groups present, in render order, with their sizes; `None`
+/// unless the roster spans at least two groups (one group needs no heading).
+fn group_note(order: &[(usize, attention::Group)]) -> Option<String> {
+    let mut parts: Vec<(attention::Group, usize)> = Vec::new();
+    for (_, group) in order {
+        match parts.last_mut() {
+            Some((last, count)) if last == group => *count += 1,
+            _ => parts.push((*group, 1)),
+        }
+    }
+    (parts.len() > 1).then(|| {
+        parts
+            .iter()
+            .map(|(group, count)| format!("{} {count}", group.word()))
+            .collect::<Vec<_>>()
+            .join(" \u{B7} ")
+    })
 }
 
 /// The agent a row id names.
@@ -96,10 +138,14 @@ pub fn thread_pending(state: &TuiState) -> bool {
 /// window from the same cache.
 pub fn sync(state: &mut TuiState) {
     let panel = &state.agent_panel_state;
-    let list = list(&panel.cached_entries, &panel.spool_tail_cache);
+    let list = list(
+        &panel.cached_entries,
+        &panel.spool_tail_cache,
+        state.attention.settled(),
+    );
     state
         .mission_control
-        .set_list(McTab::Agents, list.rows, list.empty, None);
+        .set_list(McTab::Agents, list.rows, list.empty, list.note);
     crate::adapters::tui::agent_window::refresh(state);
     state.needs_redraw = true;
 }
@@ -129,23 +175,86 @@ mod tests {
             reasoning_tokens: None,
             turns: 0,
             wait_reason: None,
+            waiting_since: None,
         }
     }
 
     #[test]
     fn story21_7_an_empty_roster_says_so_and_a_row_is_keyed_by_the_agent_id() {
-        let empty = list(&[], &HashMap::new());
+        let empty = list(&[], &HashMap::new(), &HashSet::new());
         assert!(empty.rows.is_empty());
         assert_eq!(empty.empty.as_deref(), Some(EMPTY));
         let mut waiting = entry("mcp-task", NodeState::Waiting);
         waiting.wait_reason = Some(WaitReason::AwaitingHumanInput);
         let tails = HashMap::from([(waiting.agent_id.clone(), "asking\n".to_owned())]);
-        let built = list(std::slice::from_ref(&waiting), &tails);
+        let built = list(std::slice::from_ref(&waiting), &tails, &HashSet::new());
         assert!(built.empty.is_none());
         assert_eq!(built.rows[0].id, waiting.agent_id.as_str());
         assert!(built.rows[0].text.contains("awaiting your answer  asking"));
-        assert_eq!(built.rows[0].keep, vec!["awaiting your answer".to_owned()]);
         assert!(built.rows[0].detail.contains("Recent output:\n  asking"));
+        assert!(built.rows[0].detail.starts_with("Group: NEEDS YOU\n"));
+        assert_eq!(built.note, None, "one group needs no heading");
+        assert_eq!(
+            built.rows[0].keep,
+            ["awaiting your answer", "local"],
+            "the state and whose agent it is survive a narrow list"
+        );
+        assert!(
+            built.rows[0].text.contains(" local "),
+            "{}",
+            built.rows[0].text
+        );
+    }
+
+    #[test]
+    fn story26_5_rows_follow_the_groups_and_selection_follows_the_agent_not_the_place() {
+        use crate::adapters::tui::presentation::viewer::ViewerCmd;
+        let mut state = TuiState::new(80, 24);
+        let (mut working, mut asking, mut done) = (
+            entry("worker", NodeState::Running),
+            entry("asker", NodeState::Waiting),
+            entry("finished", NodeState::Completed),
+        );
+        asking.wait_reason = Some(WaitReason::AwaitingHumanInput);
+        (working.spawned_at, asking.spawned_at, done.spawned_at) = (1, 5, 2);
+        state.agent_panel_state.cached_entries =
+            vec![done.clone(), working.clone(), asking.clone()];
+        sync(&mut state);
+        state.mission_control.switch_to(McTab::Agents);
+        let ids: Vec<String> = state
+            .mission_control
+            .rows()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                asking.agent_id.as_str(),
+                working.agent_id.as_str(),
+                done.agent_id.as_str()
+            ]
+        );
+        // Select the worker, then the asker's arrival reorders nothing under the selection.
+        // The first row is selected from the start; one step reaches the worker.
+        state.mission_control.move_selection(ViewerCmd::LineDown);
+        assert_eq!(
+            state.mission_control.selected_id(),
+            Some(working.agent_id.as_str())
+        );
+        working.current_status = NodeState::Waiting;
+        working.wait_reason = Some(WaitReason::AwaitingHumanInput);
+        state.agent_panel_state.cached_entries = vec![done, working.clone(), asking];
+        sync(&mut state);
+        assert_eq!(
+            state.mission_control.selected_id(),
+            Some(working.agent_id.as_str())
+        );
+        assert_eq!(
+            state.mission_control.rows()[0].id,
+            working.agent_id.as_str(),
+            "the older ask is now first, and the selected identity did not move with it"
+        );
     }
 
     #[test]

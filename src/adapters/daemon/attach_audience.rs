@@ -27,6 +27,77 @@ pub(super) fn withheld_from_peer(frame: &DaemonFrame) -> bool {
     )
 }
 
+/// Whether `event` is a lifecycle or status change of a subagent node (it names the agent).
+pub(super) fn is_subagent_capability(event: &crate::domain::events::CapabilityEvent) -> bool {
+    use crate::domain::events::CapabilityEvent;
+    match event {
+        CapabilityEvent::Registered { capability }
+        | CapabilityEvent::Deregistered { capability } => capability.protocol == "subagent",
+        CapabilityEvent::Updated { new, .. } => new.protocol == "subagent",
+    }
+}
+
+/// Room events that name no local agent: the transparency rows about peers.
+fn room_event_names_no_agent(event: &crate::domain::models::RoomEvent) -> bool {
+    use crate::domain::models::RoomEvent;
+    matches!(
+        event,
+        RoomEvent::RemoteEnvelopeRejected { .. }
+            | RoomEvent::RemoteEnvelopeDispatched { .. }
+            | RoomEvent::PeerFrameAttempted { .. }
+    )
+}
+
+/// Whether an event of this kind may reach a read-only mirror or a Peer: only the kinds on
+/// this list, which name no local agent (no label, no agent id, no delivery receipt of one).
+/// The match is exhaustive on purpose: a new `RawEventKind` does not compile until someone
+/// decides which audience may see it, and the default for a restricted audience is no.
+///
+/// What the restricted audiences rely on today and keeps: the streamed conversation
+/// (`Provider`, `PeerProvider`, `PeerSystemNotice`, `SystemNotice`, `Tool`), the permission
+/// mode, config reload results, MCP and A2A catalogue/connection state, the channel link
+/// state, and the peer transparency rows (`RemoteEnvelope{Rejected,Dispatched}`,
+/// `PeerFrameAttempted`, `TransparencyJournalFailed`). Peers additionally lose the
+/// operator-health kinds through [`withheld_from_peer`].
+fn identity_free(kind: &RawEventKind) -> bool {
+    use crate::domain::events::DomainEventPayload;
+    match kind {
+        RawEventKind::Provider(_)
+        | RawEventKind::PeerProvider(_)
+        | RawEventKind::PeerSystemNotice { .. }
+        | RawEventKind::ModeChanged(_)
+        | RawEventKind::SystemNotice { .. }
+        | RawEventKind::Tool(_)
+        | RawEventKind::ConfigReloaded { .. }
+        | RawEventKind::McpConnectionStateChanged { .. }
+        | RawEventKind::McpCatalogChanged { .. }
+        | RawEventKind::ChannelLinkChanged { .. } => true,
+        #[cfg(feature = "a2a")]
+        RawEventKind::A2aCatalogChanged { .. } => true,
+        RawEventKind::DomainEvent(DomainEventPayload::Room(room)) => {
+            room_event_names_no_agent(room)
+        }
+        RawEventKind::DomainEvent(DomainEventPayload::TransparencyJournalFailed { .. }) => true,
+        // Agent identities: the registry's capability events, the child-to-parent envelopes
+        // and delivery receipts (sender and recipient agent ids), the roster frame (which
+        // the roster publisher addresses by mode itself) and approval runtime events.
+        RawEventKind::Capability(_)
+        | RawEventKind::Subagent(_)
+        | RawEventKind::AgentRoster(_)
+        | RawEventKind::Approval(_) => false,
+    }
+}
+
+/// Story 26.5: an event frame that may name a local agent is the writer's alone. A read-only
+/// mirror and a Peer are told the roster counts (or nothing) by the roster frame instead.
+/// Non-event frames are decided elsewhere.
+pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
+    match frame {
+        DaemonFrame::Event(event) => !identity_free(&event.kind),
+        _ => false,
+    }
+}
+
 pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
     match frame {
         DaemonFrame::AttachChallenge { .. } => "AttachChallenge",
@@ -80,6 +151,36 @@ mod tests {
             timestamp_ms: 1,
             kind,
         })
+    }
+
+    #[test]
+    fn story26_5_a_restricted_audience_is_sent_only_the_identity_free_kinds() {
+        use crate::domain::models::{AgentId, MessageKind, SubagentEnvelope, SubagentEvent};
+        // Allowed: the streamed conversation and operator-visible state.
+        for kind in [
+            RawEventKind::SystemNotice {
+                level: NoticeLevel::Info,
+                message: "m".into(),
+            },
+            RawEventKind::ChannelLinkChanged {
+                adapter: "slack".into(),
+                state: ChannelLinkState::Connected,
+            },
+        ] {
+            assert!(!writer_only(&event(kind)));
+        }
+        // Denied: anything that names an agent, including a peer delivery receipt.
+        let receipt = SubagentEnvelope::new(
+            "parent",
+            AgentId::parse("peer/recipient").expect("id"),
+            MessageKind::PeerMessage,
+            SubagentEvent::MessageDelivered {
+                correlation_id: crate::domain::models::CorrelationId::new("c"),
+            },
+        );
+        assert!(writer_only(&event(RawEventKind::Subagent(receipt))));
+        // A frame that is not an event is decided elsewhere.
+        assert!(!writer_only(&DaemonFrame::Detached));
     }
 
     #[test]

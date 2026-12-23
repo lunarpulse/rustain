@@ -1357,6 +1357,7 @@ mod local_occlusion {
                 reasoning_tokens: None,
                 turns: 0,
                 wait_reason: None,
+                waiting_since: None,
             }],
         );
         // The hub's Agents tab with the agent selected: `x` asks to kill exactly it.
