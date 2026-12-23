@@ -1506,3 +1506,243 @@ async fn a_block_taken_before_the_revoke_is_stopped_at_the_provider_boundary() {
         Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
     );
 }
+
+// ---- CE-263-02, SEC-05: the same decisions against the real pairing workspace ----------------
+//
+// No scripted authority: the receiver's `WorkspaceGrantAuthority` reads a real pairing ledger,
+// roster and saved route under the stable lock, and each race below is the operator's real
+// `Pairings::revoke` landing at the named point. Nothing tells the receiver about the revoke
+// (no `peer_revoked` event): every later decision is the authority's own fresh one.
+
+use rustain::domain::models::conversation_delivery::GrantId;
+use rustain::domain::ports::conversation_delivery::GrantAuthority;
+
+struct Real {
+    dir: tempfile::TempDir,
+    rx: Arc<ConversationReceiver>,
+    grant: GrantId,
+}
+
+impl Real {
+    fn new(allow_interrupt: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        pair(dir.path(), Hex([1; 16]), "peer1", [1; 32]);
+        let authority = Arc::new(WorkspaceGrantAuthority::new(dir.path().to_path_buf()));
+        let grant = authority
+            .qualified(&pid(1))
+            .expect("the promoted pairing is qualified")
+            .grant;
+        let (rx, _) = receiver_with(policy(&[(1, "allow", allow_interrupt)], ""), authority);
+        Self { dir, rx, grant }
+    }
+
+    fn arrival(&self, id: &str, mode: DeliveryMode, body: &str) -> VerifiedArrival {
+        let mut arrival = arrival(1, id, mode, body);
+        arrival.grant = self.grant.clone();
+        arrival
+    }
+
+    fn revoke(&self) {
+        Pairings::for_workspace(self.dir.path())
+            .revoke("peer1")
+            .expect("the operator revokes");
+    }
+
+    /// The operator re-pairs the same key: a different ceremony, so a different grant.
+    fn repair(&self) -> GrantId {
+        pair(self.dir.path(), Hex([2; 16]), "peer1", [1; 32]);
+        WorkspaceGrantAuthority::new(self.dir.path().to_path_buf())
+            .qualified(&pid(1))
+            .expect("the re-pairing is qualified")
+            .grant
+    }
+}
+
+/// The operator revokes (and optionally re-pairs the same key) while the card is open, then
+/// allows.
+struct RealRevokingConsent {
+    dir: std::path::PathBuf,
+    repair: bool,
+}
+
+#[async_trait]
+impl SenderConsent for RealRevokingConsent {
+    async fn conversation_consent(
+        &self,
+        _: &PeerId,
+        _: &str,
+    ) -> Result<VerifiedPeerConsent, String> {
+        let journal = Pairings::for_workspace(&self.dir);
+        journal.revoke("peer1").map_err(|e| e.to_string())?;
+        if self.repair {
+            pair(&self.dir, Hex([2; 16]), "peer1", [1; 32]);
+        }
+        Ok(VerifiedPeerConsent::Accept)
+    }
+}
+
+#[tokio::test]
+async fn a_real_revoke_that_returned_before_the_receiver_heard_of_it_refuses_work_it_already_holds() {
+    let real = Real::new(true);
+    let session = Session::idle();
+    let sched = scheduler(&real.rx, &session);
+    // Control: the one qualified pairing is admitted and its work starts.
+    assert!(matches!(
+        admit(&real.rx, real.arrival("ok", DeliveryMode::Queue, "fine")).await,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+    assert_eq!(receipt(&real.rx, &key(1, "ok")), Some(DeliveryReceipt::Queued));
+    admit(&real.rx, real.arrival("w1", DeliveryMode::Steer, "wake")).await;
+    // The revoke returns; the receiver has been told nothing.
+    real.revoke();
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(!ran.started, "{ran:?}");
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0, "no turn began");
+    assert_eq!(
+        receipt(&real.rx, &key(1, "w1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+    assert_eq!(
+        receipt(&real.rx, &key(1, "ok")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked)),
+        "everything the grant covered goes with it"
+    );
+    // A frame signed for the revoked grant, arriving after the revoke, is refused too.
+    assert_eq!(
+        admit(&real.rx, real.arrival("late", DeliveryMode::Steer, "late")).await,
+        Admission::Revoked
+    );
+    assert_eq!(receipt(&real.rx, &key(1, "late")), None);
+}
+
+#[tokio::test]
+async fn a_real_interrupt_of_a_revoked_pairing_cancels_nothing() {
+    let real = Real::new(true);
+    let session = Session::idle();
+    let sched = scheduler(&real.rx, &session);
+    let token = session.running().await;
+    real.rx.step_began();
+    admit(&real.rx, real.arrival("i1", DeliveryMode::Interrupt, "stop")).await;
+    real.revoke();
+    let ran = run(&sched, Boundary::StepResult).await;
+    assert!(!ran.cancelled && !ran.started, "{ran:?}");
+    assert!(!token.is_cancelled(), "the protected step survives");
+    assert_eq!(
+        receipt(&real.rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn a_real_revoke_during_consent_admits_nothing_and_a_repairing_admits_only_the_successor() {
+    // Revoked while the card is open: the writer's allow lands on nothing.
+    let real = Real::new(false);
+    let consent = RealRevokingConsent {
+        dir: real.dir.path().to_path_buf(),
+        repair: false,
+    };
+    let outcome = tokio::time::timeout(
+        BOUND,
+        real.rx
+            .admit(&consent, real.arrival("m1", DeliveryMode::Steer, "hi")),
+    )
+    .await
+    .expect("bounded");
+    assert_eq!(outcome, Admission::Revoked);
+    assert_eq!(receipt(&real.rx, &key(1, "m1")), None);
+
+    // Revoked and re-paired (the same key) while the card is open: the frame signed for the
+    // old grant is refused, and the successor's own frame is admitted.
+    let real = Real::new(false);
+    let consent = RealRevokingConsent {
+        dir: real.dir.path().to_path_buf(),
+        repair: true,
+    };
+    let stale = tokio::time::timeout(
+        BOUND,
+        real.rx
+            .admit(&consent, real.arrival("old", DeliveryMode::Steer, "old")),
+    )
+    .await
+    .expect("bounded");
+    assert_eq!(stale, Admission::Revoked);
+    assert_eq!(receipt(&real.rx, &key(1, "old")), None);
+    let mut fresh = arrival(1, "new", DeliveryMode::Steer, "new");
+    fresh.grant = WorkspaceGrantAuthority::new(real.dir.path().to_path_buf())
+        .qualified(&pid(1))
+        .expect("the successor is qualified")
+        .grant;
+    assert_ne!(fresh.grant, real.grant, "a re-pairing is a different grant");
+    assert!(matches!(
+        admit(&real.rx, fresh).await,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_block_taken_before_a_real_revoke_is_stopped_before_the_provider_opens() {
+    // Control: no revoke, the same take is confirmed and reaches the provider.
+    let real = Real::new(false);
+    real.rx.step_began();
+    admit(&real.rx, real.arrival("c1", DeliveryMode::Steer, "hello")).await;
+    let injection = real.rx.take(true).expect("taken at a step result");
+    assert!(real.rx.confirm(injection.id), "control: still qualified");
+
+    let real = Real::new(false);
+    real.rx.step_began();
+    admit(&real.rx, real.arrival("m1", DeliveryMode::Steer, "hello")).await;
+    let injection = real.rx.take(true).expect("taken at a step result");
+    // The revoke returns after the take and before the request is assembled.
+    real.revoke();
+    assert!(
+        !real.rx.confirm(injection.id),
+        "the last decision before the provider open refuses the block"
+    );
+    assert_eq!(
+        receipt(&real.rx, &key(1, "m1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+}
+
+#[tokio::test]
+async fn a_writer_release_after_a_real_revoke_releases_nothing() {
+    let real = Real::new(false);
+    let session = Session::idle();
+    let sched = scheduler(&real.rx, &session);
+    admit(&real.rx, real.arrival("h1", DeliveryMode::Hold, "wait")).await;
+    real.revoke();
+    let outcome = real
+        .rx
+        .decide_held(
+            &key(1, "h1"),
+            1,
+            HeldDecision::Release,
+            &WriterLease::authenticated(1),
+        )
+        .expect("a decision, not an error");
+    assert_eq!(
+        outcome,
+        DecisionOutcome::RefusedOnRelease(RefusalReason::Revoked)
+    );
+    assert!(!run(&sched, Boundary::Idle).await.started);
+}
+
+#[tokio::test]
+async fn a_real_revoke_then_repairing_retires_only_the_grants_it_covers() {
+    let real = Real::new(false);
+    admit(&real.rx, real.arrival("old", DeliveryMode::Queue, "bound to the first")).await;
+    // Revoked and re-paired before the receiver heard of the revoke; the successor's first
+    // frame is already in.
+    real.revoke();
+    let successor = real.repair();
+    let mut next = arrival(1, "new", DeliveryMode::Queue, "bound to the second");
+    next.grant = successor;
+    admit(&real.rx, next).await;
+    let retired = real.rx.revoke_stale(&pid(1));
+    assert_eq!(retired, vec![key(1, "old")]);
+    assert_eq!(
+        receipt(&real.rx, &key(1, "old")),
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+    );
+    assert_eq!(receipt(&real.rx, &key(1, "new")), Some(DeliveryReceipt::Queued));
+}

@@ -2547,3 +2547,181 @@ async fn content_signed_for_a_replaced_grant_is_declined_before_any_effect() {
     .await
     .expect("bounded");
 }
+
+// ---- CE-263-01: one qualified current pairing, at the real conversation ingress --------------
+//
+// The receiver (`srv`) answers from its real workspace: the real pairing ledger, roster and saved
+// routes through the typed union decision (`WorkspaceGrantAuthority`), never a scripted answer.
+// The sender's hello and content frames cross the real `IrohPeerIngress` verifier and
+// `ConversationWire`. A raw operator pin or a matching key alone is not a pairing.
+
+#[derive(Clone, Copy, Debug)]
+enum Standing {
+    /// A ceremony is recorded, nothing proved.
+    Pending,
+    /// The proof is in flight: proving intent recorded, not promoted.
+    Proving,
+    /// A record an earlier build committed on the votes alone: a matching pin, no evidence.
+    LegacyUnproven,
+    Revoked,
+    /// The alias is now another key's pairing.
+    Replaced,
+    /// The operator roster pins the pairing's alias to another key.
+    Conflicting,
+    Unreadable,
+}
+
+const STANDINGS: [Standing; 7] = [
+    Standing::Pending,
+    Standing::Proving,
+    Standing::LegacyUnproven,
+    Standing::Revoked,
+    Standing::Replaced,
+    Standing::Conflicting,
+    Standing::Unreadable,
+];
+
+fn pin_text(alias: &str, key: [u8; 32]) -> String {
+    let x = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
+    format!(
+        r#"{{"listen":true,"agents":{{"{alias}":{{"pinnedKey":{{"alg":"EdDSA","x":"{x}"}}}}}}}}"#
+    )
+}
+
+/// Take a workspace that holds the qualified pairing `alias` = `key` to `standing`.
+fn enter(dir: &std::path::Path, alias: &str, key: [u8; 32], standing: Standing) {
+    let journal = Pairings::for_workspace(dir);
+    let other = signing_key(9).verifying_key().to_bytes();
+    let ceremony = Hex([91; 16]);
+    match standing {
+        Standing::Revoked => {
+            journal.revoke(alias).expect("revoke");
+        }
+        Standing::Replaced => {
+            journal.revoke(alias).expect("revoke");
+            pair(dir, Hex([92; 16]), alias, other);
+        }
+        Standing::Pending | Standing::Proving | Standing::LegacyUnproven => {
+            journal.revoke(alias).expect("revoke");
+            journal
+                .begin_pending(ceremony, alias, Hex(key))
+                .expect("pending");
+            match standing {
+                Standing::Proving => {
+                    journal.begin_proving(&ceremony).expect("proving");
+                }
+                Standing::LegacyUnproven => {
+                    let ledger = dir.join(".rustain/p2p-pairing.json");
+                    let text = std::fs::read_to_string(&ledger).expect("ledger");
+                    std::fs::write(&ledger, text.replace("\"Pending\"", "\"Committed\""))
+                        .expect("legacy record");
+                    std::fs::write(dir.join(".rustain/p2p.json"), pin_text(alias, key))
+                        .expect("matching pin");
+                }
+                _ => {}
+            }
+        }
+        Standing::Conflicting => {
+            std::fs::write(dir.join(".rustain/p2p.json"), pin_text(alias, other))
+                .expect("conflicting pin");
+        }
+        Standing::Unreadable => {
+            std::fs::write(dir.join(".rustain/p2p-pairing.json"), "{not a ledger")
+                .expect("damaged ledger");
+        }
+    }
+}
+
+fn nothing_took_effect(srv: &Node, hq: &Node, message: &str) {
+    assert_eq!(srv.consent.calls(), 0, "no consent card opened");
+    assert_eq!(
+        srv.receiver.with_mailbox(|mailbox| mailbox
+            .receipt_of(&item_key(hq, &MessageId::parse(message).unwrap()))),
+        None,
+        "nothing reached the mailbox"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_one_qualified_current_pairing_opens_a_conversation_at_the_real_ingress() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        // Positive control: the one qualified, current pairing.
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+        let paired = srv.host.paired(&hq.peer).await.expect("a qualified pairing");
+        assert_eq!(paired.alias, "hq");
+        let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
+        assert_eq!(dest.grant, Some(paired.grant));
+        let (_, events) = send_and_settle(
+            &hq,
+            &srv,
+            DeliveryIntent::Text,
+            DeliveryMode::Steer,
+            "positive",
+        )
+        .await;
+        assert_eq!(last(&events), DeliveryReceipt::Queued);
+
+        // Each state, before the first frame: the hello reaches the real ingress and no
+        // offer comes back.
+        for standing in STANDINGS {
+            let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+            enter(&srv.dir, "hq", signing_key(1).verifying_key().to_bytes(), standing);
+            assert!(
+                srv.host.paired(&hq.peer).await.is_none(),
+                "{standing:?}: the decision still qualified the peer"
+            );
+            assert_eq!(
+                hq.link.negotiate(&srv.peer).await.err(),
+                Some(NotSentReason::Preflight),
+                "{standing:?}"
+            );
+            assert_eq!(hq.out.ops(), ["hello"], "{standing:?}: it reached the ingress");
+            assert_eq!(srv.consent.calls(), 0, "{standing:?}");
+        }
+
+        // Each state after a successful negotiation: the content frame signed for the
+        // grant the offer named is refused with no card and no mailbox effect.
+        for standing in STANDINGS {
+            let (hq, srv) = rig(Spec::new(1, "srv", 2), Spec::new(2, "hq", 1)).await;
+            let dest = hq.link.negotiate(&srv.peer).await.expect("negotiated");
+            enter(&srv.dir, "hq", signing_key(1).verifying_key().to_bytes(), standing);
+            let attempt = hq
+                .link
+                .submit(
+                    &SendHandle::authorize(dest.clone()),
+                    item_to(&hq, &dest, "m-after", "after the pairing changed"),
+                )
+                .await
+                .expect("submitted");
+            let seen = hq
+                .link
+                .observe(&attempt, 0, Duration::from_secs(20))
+                .await
+                .expect("tracked");
+            let receipt = last(&seen.events);
+            assert!(
+                matches!(
+                    receipt,
+                    DeliveryReceipt::Refused(_) | DeliveryReceipt::Unknown(LastConfirmed::Nothing)
+                ),
+                "{standing:?}: {receipt:?}"
+            );
+            assert_eq!(hq.out.count("content"), 1, "{standing:?}: the frame was written");
+            nothing_took_effect(&srv, &hq, "m-after");
+        }
+
+        // A raw operator pin is not a pairing: admitted by the transport roster, never a
+        // conversation.
+        let mut pinned = Spec::new(2, "hq", 1);
+        pinned.paired = false;
+        let (hq, srv) = rig(Spec::new(1, "srv", 2), pinned).await;
+        assert!(srv.host.paired(&hq.peer).await.is_none());
+        assert_eq!(
+            hq.link.negotiate(&srv.peer).await.err(),
+            Some(NotSentReason::Preflight)
+        );
+        assert_eq!(srv.consent.calls(), 0);
+    })
+    .await
+    .expect("bounded");
+}
