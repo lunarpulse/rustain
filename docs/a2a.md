@@ -8,6 +8,16 @@ A2A is off by default for `cargo install`. **Published release assets up to and 
 cargo build --features a2a
 ```
 
+## Paired conversation is a separate path
+
+The paired peer conversation uses the peer transport and a confirmed pairing,
+not this HTTP A2A roster or its `/team send` task lifecycle. An A2A allowlist
+entry does not enable it. It is default-off and governed by each daemon
+operator's user profile; see [paired conversation policy](daemon.md#paired-conversation-policy)
+and [`peer send`](p2p.md#paired-conversation). Its receipts describe mailbox
+and provider milestones, not an A2A task result. The interactive conversation
+and held-message writer screens are not yet wired.
+
 ## Workspace configuration
 
 Create `.rustain/a2a.json` in the workspace:

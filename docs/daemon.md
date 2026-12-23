@@ -11,6 +11,52 @@ state. (Unix only — Linux is P0, macOS P1; Windows is not supported, NFR33.)
 > your daily log is already guaranteed by Epic 11 / Story 12.0; the fresh daemon
 > composes fresh memory that loads it.
 
+## Paired conversation policy
+
+The peer-transport daemon composes paired conversation only when the active
+**user profile** opts in. It is off by default. Both hosts must enable it;
+an operator pin alone is not a confirmed pairing. Workspace attempts to set
+this policy are ignored with a notice, and an invalid profile policy disables
+conversation rather than partially applying it.
+
+```toml
+[tools.config.conversation]
+enabled = true
+# Optional wake limits, each per 60 seconds (integers 1 through 10000):
+peer_wakes = 5
+session_wakes = 20
+
+[tools.config.conversation.peers."<peer id>"]
+accept = "hold"       # hold (default), allow, or refuse
+can_interrupt = false # separate permission, default false
+agent_sends = false   # local agent's permission to send to this peer, default false
+```
+
+Use the peer ID, not its alias, for the policy key. `allow` permits automatic
+queueing; it does not grant interrupt permission. `hold` parks unsolicited
+content for the writer; `refuse` refuses it. An unlisted peer defaults to hold
+with neither interrupt nor agent-send permission. Sender consent is enforced
+separately; without an enforcing consent manager conversation is refused.
+A local agent's `converse_with_peer` tool also needs `agent_sends` for its
+target and ordinary tool permission; the operator's `peer send` does not need
+that agent permission. Peer text is attributed, untrusted content, not
+approval or permission.
+
+When enabled, protocol 19 has trusted-local current-writer frames to list
+held messages and release or discard one. Decisions are tied to the listed
+generation, and release rechecks pairing authority; stale, expired, revoked,
+or otherwise invalid releases are refused. Read-only, non-writer and peer-tier
+attachments cannot use these frames. **The interactive held-message writer UI
+and S-THREAD conversation read/compose UI are not wired at this revision**:
+the protocol frames and inert widget are not an operator-facing workflow.
+Do not treat opt-in as ready to land until both writer surfaces exist.
+The sender's [CLI](p2p.md#paired-conversation) cannot release a held item.
+
+The daemon keeps a private sender attempt record under the user data directory.
+If it cannot open that record safely, conversation stays off. Receipts report
+only observed milestones, not completion; after ambiguous provider dispatch
+the sender can remain at its last confirmed milestone and later become unknown.
+
 ## The load-bearing fact: supervisors run the **foreground** entrypoint
 
 The generated unit/plist always invokes:
