@@ -138,15 +138,27 @@ pub fn count(state: &TuiState) -> usize {
         .count()
 }
 
-/// The target of the next `Ctrl+X j`: the first needing agent after the one opened last, wrapping.
-/// A settled, finished or vanished agent is skipped because it is no longer in the list.
+/// Whether `Ctrl+X j` has somewhere to take the operator for `entry`: a failed attempt opens
+/// its window, an ask opens the decision that answers it (an ask whose decision has not reached
+/// the queue has no surface yet, and is not a jump target).
+fn routable(state: &TuiState, entry: &AgentRowView) -> bool {
+    entry.current_status == NodeState::Failed
+        || crate::adapters::tui::decision_queue::has_decision_for_agent(state, &entry.agent_id)
+}
+
+/// The target of the next `Ctrl+X j`: the first routable needing agent after the one opened
+/// last, wrapping. A settled, finished or vanished agent is skipped because it is no longer in
+/// the list.
 #[must_use]
 pub fn next_target(state: &TuiState) -> Option<AgentId> {
-    let list = needs_you(
+    let list: Vec<&AgentRowView> = needs_you(
         &state.agent_panel_state.cached_entries,
         state.attention.settled(),
         true,
-    );
+    )
+    .into_iter()
+    .filter(|entry| routable(state, entry))
+    .collect();
     let first = list.first()?;
     let after = state.attention.last_jump.as_ref();
     let pick = after
@@ -348,7 +360,11 @@ mod tests {
 
     #[test]
     fn story26_5_jump_visits_each_target_in_turn_wraps_and_skips_the_gone() {
-        let (a, b, c) = (asking("a", 1), asking("b", 2), asking("c", 3));
+        let (a, b, c) = (
+            entry("a", NodeState::Failed, 1),
+            entry("b", NodeState::Failed, 2),
+            entry("c", NodeState::Failed, 3),
+        );
         let quiet = entry("quiet", NodeState::Running, 0);
         let mut state = state_with(vec![c.clone(), quiet, a.clone(), b.clone()]);
         let mut visited = Vec::new();
@@ -375,6 +391,20 @@ mod tests {
         assert_eq!(next_target(&state), Some(c.agent_id));
         state.agent_panel_state.cached_entries.clear();
         assert_eq!(next_target(&state), None);
+    }
+
+    #[test]
+    fn story26_5_an_ask_with_no_decision_yet_is_not_a_jump_target() {
+        let ask = asking("asker", 1);
+        let failed = entry("failed", NodeState::Failed, 2);
+        let state = state_with(vec![ask.clone(), failed.clone()]);
+        assert_eq!(count(&state), 2, "both need the operator");
+        assert_eq!(
+            next_target(&state),
+            Some(failed.agent_id),
+            "only the one with a surface can be opened"
+        );
+        assert_eq!(next_target(&state_with(vec![ask])), None);
     }
 
     #[test]

@@ -66,7 +66,14 @@ impl Daemon {
             Box::new(|| panic!("roster attach never builds a turn runtime")),
         ));
         let (domain_tx, domain_rx) = mpsc::unbounded_channel();
-        let tree = NodeTree::with_event_tx(domain_tx.clone(), Arc::new(|| 1_700_000_000_000));
+        // The production shape: a journal-backed tree, which also emits durable-room events.
+        let journal = Arc::new(
+            rustain::infrastructure::subagent::NodeJournal::open_workspace(&ws)
+                .await
+                .expect("node journal"),
+        );
+        let tree = NodeTree::with_event_tx(domain_tx.clone(), Arc::new(|| 1_700_000_000_000))
+            .with_journal(journal);
         let server = AttachServer::new_with_node_tree(
             core,
             Arc::new(tokio::sync::Mutex::new(Conversation::default())),
@@ -346,9 +353,18 @@ async fn live_changes_never_carry_a_label_or_id_to_a_mirror_or_a_peer() {
         writer_bytes.contains("secret-label-s265"),
         "control: the writer is told: {writer_bytes}"
     );
+    assert!(
+        writer_bytes.contains("node_registered"),
+        "control: the journal-backed tree emitted durable-room events: {writer_bytes}"
+    );
     for (who, stream) in [("mirror", &mut mirror), ("peer", &mut peer)] {
         let bytes = bytes_until_witness(stream).await;
-        for secret_text in ["secret-label-s265", secret.as_str()] {
+        for secret_text in [
+            "secret-label-s265",
+            secret.as_str(),
+            "NodeRegistered",
+            "NodeStateChanged",
+        ] {
             assert!(
                 !bytes.contains(secret_text),
                 "{who} was sent {secret_text}: {bytes}"

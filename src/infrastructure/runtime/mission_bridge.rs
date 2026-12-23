@@ -782,11 +782,14 @@ pub async fn open_agent_window_from(
     crate::adapters::tui::agent_window::open(state, agent_id);
 }
 
-/// `Ctrl+X j` on `agent_id`, from the registry the roster is read from. The target is
-/// re-checked against a fresh roster: one that no longer needs the operator (answered, settled,
-/// gone) is told so and opens nothing, and the jump cursor stays where it was. A target with a
-/// live decision opens the Needs-you list on it; any other opens its window (which settles a
-/// failed attempt). The cursor moves on only after the target opened.
+/// `Ctrl+X j` on `agent_id`, from the registry the roster is read from.
+///
+/// Every await comes first and the last one is a fresh roster read; the target is then checked
+/// and opened without another await, so what opens is what needs the operator now. A target
+/// that no longer does (answered, settled, gone) opens nothing and the jump cursor stays. A
+/// failed attempt opens its window (which settles it); an ask opens the decision that answers
+/// it, and one whose decision is not in the queue has no surface and opens nothing. The cursor
+/// moves on only after an open.
 pub async fn jump_attention_from(
     state: &mut TuiState,
     registry: &NodeTree,
@@ -795,20 +798,43 @@ pub async fn jump_attention_from(
 ) {
     use crate::adapters::tui::mission_control::attention::{self, Group};
     refresh_roster_from(state, registry).await;
-    let still_needs = state
+    let failed = state
+        .agent_panel_state
+        .cached_entries
+        .iter()
+        .any(|entry| entry.agent_id == agent_id && entry.current_status == NodeState::Failed);
+    if failed {
+        refresh_spool_tail_from(state, spool, agent_id.as_str()).await;
+    }
+    refresh_roster_from(state, registry).await;
+    // No await below this line.
+    let target = state
         .agent_panel_state
         .cached_entries
         .iter()
         .find(|entry| entry.agent_id == agent_id)
-        .is_some_and(|entry| {
-            attention::group_of(entry, state.attention.settled()) == Group::NeedsYou
+        .map(|entry| {
+            (
+                attention::group_of(entry, state.attention.settled()) == Group::NeedsYou,
+                entry.current_status == NodeState::Failed,
+            )
         });
-    if !still_needs {
-        notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
-        return;
-    }
-    if !crate::adapters::tui::decision_queue::open_list_at_agent(state, &agent_id) {
-        open_agent_window_from(state, registry, spool, agent_id.clone()).await;
+    match target {
+        Some((true, true)) => crate::adapters::tui::agent_window::open(state, agent_id.clone()),
+        Some((true, false)) => {
+            if !crate::adapters::tui::decision_queue::open_list_at_agent(state, &agent_id) {
+                notifications::info(
+                    state,
+                    NoticeSource::Chord,
+                    "That agent's ask is not waiting in the queue",
+                );
+                return;
+            }
+        }
+        _ => {
+            notifications::info(state, NoticeSource::Chord, "That agent no longer needs you");
+            return;
+        }
     }
     attention::note_jump(state, &agent_id);
 }

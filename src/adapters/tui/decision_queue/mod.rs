@@ -59,7 +59,9 @@ pub use kinds::{
     NO_LONGER_PENDING, Responder, StaleCopy, Validity,
 };
 pub(crate) use list::selected_index as list_selected_index;
-pub use list::{ListOutcome, handle_list_key, open_list, open_list_at_agent};
+pub use list::{
+    ListOutcome, handle_list_key, has_decision_for_agent, open_list, open_list_at_agent,
+};
 pub use memory::{
     ConsolidationPayload, PendingConsolidationCard, PendingForgetCard, accepted_facts,
     consolidation_frame, consolidation_pending, forget_pending, forget_resolution,

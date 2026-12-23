@@ -880,7 +880,12 @@ pub(crate) fn handle_leader_key(
             match attention::next_target(state) {
                 Some(id) => InputAction::JumpAttention(id),
                 None => {
-                    notifications::info(state, NoticeSource::Chord, "Nothing needs you right now");
+                    let words = if attention::count(state) > 0 {
+                        "An agent needs you, but there is nothing to open for it yet"
+                    } else {
+                        "Nothing needs you right now"
+                    };
+                    notifications::info(state, NoticeSource::Chord, words);
                     InputAction::Consumed
                 }
             }

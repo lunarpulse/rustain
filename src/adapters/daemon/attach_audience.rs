@@ -37,15 +37,34 @@ pub(super) fn is_subagent_capability(event: &crate::domain::events::CapabilityEv
     }
 }
 
-/// Story 26.5: a subagent capability event carries the agent's label and id, so it is the
-/// writer's alone: a read-only mirror and a Peer are told the roster counts (or nothing) by
-/// the roster frame instead, never by this event.
-pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
+/// Room events that name no local agent: the transparency rows about peers.
+fn room_event_names_no_agent(event: &crate::domain::models::RoomEvent) -> bool {
+    use crate::domain::models::RoomEvent;
     matches!(
-        frame,
-        DaemonFrame::Event(event)
-            if matches!(&event.kind, RawEventKind::Capability(capability) if is_subagent_capability(capability))
+        event,
+        RoomEvent::RemoteEnvelopeRejected { .. }
+            | RoomEvent::RemoteEnvelopeDispatched { .. }
+            | RoomEvent::PeerFrameAttempted { .. }
     )
+}
+
+/// Story 26.5: a frame that names a local agent (its label or id) is the writer's alone: a
+/// subagent capability event, or a durable-room event of a node (registered, state changed,
+/// waves, approvals, patches, ...). A read-only mirror and a Peer are told the roster counts
+/// (or nothing) by the roster frame instead. Room events about peers carry no agent and keep
+/// going to every audience.
+pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
+    use crate::domain::events::DomainEventPayload;
+    let DaemonFrame::Event(event) = frame else {
+        return false;
+    };
+    match &event.kind {
+        RawEventKind::Capability(capability) => is_subagent_capability(capability),
+        RawEventKind::DomainEvent(DomainEventPayload::Room(room)) => {
+            !room_event_names_no_agent(room)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
