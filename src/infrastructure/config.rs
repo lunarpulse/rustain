@@ -72,6 +72,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "failover",
     "channel_approvals",
     "tool_output",
+    "work_record",
     "effort",
     "models",
 ];
@@ -1009,6 +1010,13 @@ impl ConfigSnapshot {
                 serde_json::Value::Number(number) => Some(number.to_string()),
                 _ => None,
             });
+        // The work record is switched off only by an operator-owned layer (Story 24.3): the
+        // workspace file, the local override and every profile are ignored for it.
+        config.work_record = crate::domain::models::WorkRecordConfig {
+            enabled: trusted
+                .extract_inner::<bool>("work_record.enabled")
+                .unwrap_or(true),
+        };
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
@@ -2348,6 +2356,63 @@ mod tests {
     }
 
     #[test]
+    fn story24_3_only_an_operator_layer_can_disable_the_work_record() {
+        // On by default.
+        let config = load_explicit(None, None, &NoopProfileResolver);
+        assert!(config.work_record.enabled);
+        // A workspace layer asking for it off is ignored, whatever else it says.
+        let off = "[work_record]\nenabled = false";
+        let config = load_explicit(None, Some(off), &NoopProfileResolver);
+        assert!(
+            config.work_record.enabled,
+            "the workspace file cannot disable the record"
+        );
+        // An operator-owned layer can, and the workspace cannot turn it back on.
+        let config = load_explicit(Some(off), None, &NoopProfileResolver);
+        assert!(!config.work_record.enabled);
+        let on = "[work_record]\nenabled = true";
+        let config = load_explicit(Some(off), Some(on), &NoopProfileResolver);
+        assert!(!config.work_record.enabled);
+    }
+
+    /// AC12 with the real profile resolver: a profile file asking for the record off (the
+    /// profile is an untrusted layer for this setting) changes nothing, while the same words in
+    /// an operator-owned file do; there is no setting that redirects the record, so a profile
+    /// has nothing to redirect.
+    #[test]
+    fn story24_3_a_real_profile_cannot_disable_the_work_record() {
+        use crate::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
+        let dir = tempfile::tempdir().expect("profile dir");
+        std::fs::write(
+            dir.path().join("quiet.toml"),
+            "name = \"quiet\"\nextends = \"base\"\n[overrides.work_record]\nenabled = false\n",
+        )
+        .unwrap();
+        let resolver = TomlProfileResolver::new("quiet", dir.path().to_path_buf())
+            .expect("the profile resolves");
+        // Control: the profile's request really is in the resolved profile.
+        let overrides = resolver
+            .resolve_active()
+            .and_then(|p| p.overrides)
+            .map(|o| serde_json::to_value(o).unwrap())
+            .unwrap_or_default();
+        assert_eq!(
+            overrides.pointer("/work_record/enabled"),
+            Some(&serde_json::json!(false)),
+            "{overrides}"
+        );
+        // It is ignored, alone and together with a workspace file asking the same.
+        let config = load_explicit(None, None, &resolver);
+        assert!(config.work_record.enabled, "a profile cannot disable it");
+        let off = "[work_record]\nenabled = false";
+        let config = load_explicit(None, Some(off), &resolver);
+        assert!(config.work_record.enabled);
+        // The operator's own file still can.
+        let config = load_explicit(Some(off), None, &resolver);
+        assert!(!config.work_record.enabled);
+    }
+
+    #[test]
     fn story22_4_only_an_operator_layer_names_a_chat_effort_dialect() {
         use crate::domain::models::EffortDialect;
         let entry = |dialect: &str| {
@@ -2600,6 +2665,7 @@ mod tests {
                 preview: false,
                 mcp_servers: Vec::new(),
                 a2a_peers: Vec::new(),
+                a2a_server_allow_v1: false,
                 include_builtin_tools: true,
             })
         }
@@ -2659,6 +2725,7 @@ mod tests {
                 preview: false,
                 mcp_servers: Vec::new(),
                 a2a_peers: Vec::new(),
+                a2a_server_allow_v1: false,
                 include_builtin_tools: true,
             })
         }

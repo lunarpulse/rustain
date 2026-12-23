@@ -15,15 +15,17 @@ Run these tests before marking an epic as done. Estimated time: under 5 minutes.
 
 ### Integration-test layout (Grand Plan P0-3)
 
-`tests/*.rs` roots are **not** autodiscovered (`autotests = false`). Each root is a
-module of one area binary — `tests/{core,tui,skills,profile,cli,memory,daemon,acp,mcp,orchestration,a2a,p2p}/main.rs` —
-loaded via `#[path = "../<root>.rs"]`, so 304 roots link as 12 area binaries plus 19
-standalone roots. A root stays standalone when it needs the process to itself: it
+`tests/*.rs` roots are **not** autodiscovered (`autotests = false`). Each root is
+either mounted via `#[path = "../<root>.rs"]` in one of the 12 area binaries
+(`tests/{core,tui,skills,profile,cli,memory,daemon,acp,mcp,orchestration,a2a,p2p}/main.rs`)
+or listed as a standalone `[[test]]` target. At `f9d50e86` there were 353 root
+files, 20 of them standalone, plus two separate `perf-tests` targets. A root
+stays standalone when it needs the process to itself: it
 mutates the cwd, needs `--test-threads=1`, installs a process-global `tracing`
 subscriber, or asserts exact values of process-global `test-instrumentation`
 counters (`PROVIDER_CTOR_COUNT`, `load_count`, lock acquisitions, `TAINT_GATE_*`). Run one
 root with a module filter: `cargo test --test a2a conformance_19_17_a2a_fanout::`.
-Adding a root = add one `#[path]`/`mod` pair to exactly one area `main.rs`; the lib
+For a new area-owned root, add one `#[path]`/`mod` pair to one area `main.rs`; the lib
 guards in `src/domain/ports/capability_provider.rs` fail if a root is unowned, owned
 twice, or feature-gated without a CI invocation that enables its feature.
 
@@ -171,7 +173,7 @@ These manual tests complement the automated suite:
 | `tests/init_wizard.rs` | 12 | Init wizard, TTY detection, config creation |
 | `tests/session_persistence.rs` | 3 | Save/load round-trip, atomic writes |
 | `tests/title_generation.rs` | 22 | Auto-title trigger, post-processing |
-| All integration roots | 304 roots in 12 area binaries + 19 standalone (`autotests = false`) | Full feature coverage |
+| All integration roots | See [Integration-test layout](#integration-test-layout-grand-plan-p0-3) | Area and standalone targets |
 
 Run all automated targets: `cargo test --all-targets --no-fail-fast`
 

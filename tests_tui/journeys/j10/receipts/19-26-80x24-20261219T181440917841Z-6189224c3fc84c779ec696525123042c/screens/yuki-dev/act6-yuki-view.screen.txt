@@ -1,0 +1,24 @@
+┌Thread · story_assignment─────────────────────────────────────────────────────┐
+│  item actions · ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_                          │
+│  story_assignment                                                            │
+│  story_assignment · lena-po                                                  │
+│  received thread · lena-po · ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_             │
+│  1 story, 1 assigned to you                                                  │
+│    PAY-8  assigned to you                                                    │
+│  Context received: 1 text body · 60 bytes                                    │
+│      J10-URGENT PAY-8 moves from tom-dev to yuki-dev now; urgent.            │
+│                                                                              │
+│  ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_ · received                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│  [d] Discuss concerns  [a] Acknowledge  [y] Accept  [u] Use as context       │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 3
+ (daemon) │ attached │ Normal │ Ready                 Needs you (3) ^X q log: 15
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

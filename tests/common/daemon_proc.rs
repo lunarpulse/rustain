@@ -121,6 +121,26 @@ impl Reply {
         Self { sse, hold: None }
     }
 
+    /// A reply that asks for several tool calls in one batch, in the given order.
+    pub fn tool_batch(calls: &[(&str, &str, &Value)]) -> Self {
+        let mut events = vec![sse_event(
+            json!({"type":"message_start","message":{"id":"msg_c2","type":"message","role":"assistant","model":"c2-stub","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+        )];
+        for (index, (id, name, input)) in calls.iter().enumerate() {
+            events.push(sse_event(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}})));
+            events.push(sse_event(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input.to_string()}})));
+            events.push(sse_event(
+                json!({"type":"content_block_stop","index":index}),
+            ));
+        }
+        events.push(sse_event(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}})));
+        events.push(sse_event(json!({"type":"message_stop"})));
+        Self {
+            sse: events.concat(),
+            hold: None,
+        }
+    }
+
     /// Hold this reply: the stub records the request at once but sends no
     /// response byte until the returned [`Release`] fires.
     pub fn held(mut self) -> (Self, Release) {

@@ -9,7 +9,6 @@ use super::client::CardSlot;
 use super::driver::{
     A2aDelegationRuntime, MessageCarriers, OwnTask, SendLiveness, TaskClient, build_message,
 };
-use super::endpoint::resolve_jsonrpc_endpoint;
 use super::error::{A2aError, anchor_error};
 use super::item_capability::ItemCapability;
 use crate::domain::models::{RecipientOutcome, SendCause};
@@ -58,10 +57,12 @@ impl std::fmt::Display for SendError {
             Self::CardNotCached { peer } => write!(
                 f,
                 "peer `{peer}` is configured but its AgentCard is not cached — discovery \
-                 runs once at startup and may still be in flight, or the peer was \
-                 unreachable when this session started. If it stays refused, restart \
-                 the daemon with the peer up; the card is not refreshed while the \
-                 daemon runs."
+                 starts at startup and keeps retrying in the background (after 1 s, \
+                 backing off to every 60 s, at the configured address only) until the \
+                 peer answers with a valid card, so it may still be in flight. This send \
+                 was not queued; send again once the peer is up. If it stays refused, \
+                 check the peer's address, pin and certificate: roster, pin and local \
+                 anchor changes need a restart."
             ),
             Self::Endpoint { peer, source } => {
                 write!(f, "peer `{peer}` has no usable A2A endpoint: {source}")
@@ -581,8 +582,11 @@ async fn deliver_one(
             };
         }
     };
-    let endpoint = match resolve_jsonrpc_endpoint(&card) {
-        Ok(endpoint) => endpoint,
+    // The one endpoint-and-dialect decision for this peer, made from the
+    // trust-checked card (story 26.6). A peer that is not opted in resolves
+    // exactly as before.
+    let selected = match client.endpoint_for(&card) {
+        Ok(selected) => selected,
         Err(source) => {
             let reason = SendError::Endpoint {
                 peer: peer_id.to_owned(),
@@ -595,7 +599,7 @@ async fn deliver_one(
             };
         }
     };
-    let transport = TaskClient::new(client, endpoint.url().to_owned());
+    let transport = TaskClient::selected(client, selected);
     // Story 19.18c `P17` — a follow-up's reply capability goes INSIDE the
     // message, so it is resolved first; a failed list read is a preflight
     // refusal (one row, no dispatch, nothing sent).
@@ -667,6 +671,14 @@ async fn deliver_one(
                     let _ = runtime
                         .journal_send_accepted(&spec, &task_id, &answer)
                         .await;
+                    // Beside the receipt, never part of it: an opted-in peer's
+                    // item-less task that is still going is watched, bounded.
+                    if spec.allow_v1
+                        && outcome == RecipientOutcome::AcceptedWithoutItem
+                        && let Some(first) = super::observe::watchable(&answer)
+                    {
+                        runtime.observe_task(&transport, first, &spec.id);
+                    }
                 }
                 RecipientOutcome::Declined => {
                     let detail = answer
@@ -1032,8 +1044,10 @@ async fn resolve_retract_peer(
         }
         CardSlot::Pending | CardSlot::Unavailable => return Err(RetractNotSent::CardNotCached),
     };
-    let endpoint = resolve_jsonrpc_endpoint(&card).map_err(RetractNotSent::Endpoint)?;
-    Ok((spec, TaskClient::new(client, endpoint.url().to_owned())))
+    let endpoint = client
+        .endpoint_for(&card)
+        .map_err(RetractNotSent::Endpoint)?;
+    Ok((spec, TaskClient::new(client, endpoint.url)))
 }
 
 /// Read the one addressed item from the peer's own list, at confirm time.
@@ -1277,7 +1291,7 @@ async fn thread_transport(
             }));
         }
     };
-    let endpoint = match resolve_jsonrpc_endpoint(&card) {
+    let endpoint = match client.endpoint_for(&card) {
         Ok(endpoint) => endpoint,
         Err(source) => {
             return Err(ThreadRead::Failed(RecipientOutcome::Unreachable {
@@ -1291,7 +1305,7 @@ async fn thread_transport(
             }));
         }
     };
-    let transport = TaskClient::new(client, endpoint.url().to_owned());
+    let transport = TaskClient::new(client, endpoint.url);
     Ok((spec, transport))
 }
 
@@ -1569,13 +1583,13 @@ pub(crate) fn parse_thread(result: &serde_json::Value) -> Option<ServedThread> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn story21_14_a_peer_without_a_cached_card_is_told_to_restart_the_daemon() {
+    fn df189_a_peer_without_a_cached_card_is_told_recovery_is_automatic() {
         let error = super::SendError::CardNotCached {
             peer: "alpha".to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "peer `alpha` is configured but its AgentCard is not cached — discovery runs once at startup and may still be in flight, or the peer was unreachable when this session started. If it stays refused, restart the daemon with the peer up; the card is not refreshed while the daemon runs."
+            "peer `alpha` is configured but its AgentCard is not cached — discovery starts at startup and keeps retrying in the background (after 1 s, backing off to every 60 s, at the configured address only) until the peer answers with a valid card, so it may still be in flight. This send was not queued; send again once the peer is up. If it stays refused, check the peer's address, pin and certificate: roster, pin and local anchor changes need a restart."
         );
     }
 
@@ -2116,10 +2130,7 @@ mod tests {
         };
         assert!(text.contains("AgentCard is not cached"), "{text}");
         assert!(text.contains("may still be in flight"), "{text}");
-        assert!(
-            text.contains("the card is not refreshed while the daemon runs"),
-            "{text}"
-        );
+        assert!(text.contains("keeps retrying in the background"), "{text}");
     }
 
     #[tokio::test]

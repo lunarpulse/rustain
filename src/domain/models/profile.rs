@@ -92,6 +92,10 @@ pub struct ResolvedProfile {
     pub mcp_servers: Vec<crate::domain::models::mcp_server_spec::McpServerSpec>,
     /// A2A peers merged from workspace `.rustain/a2a.json` and profile config.
     pub a2a_peers: Vec<crate::domain::models::a2a_peer_spec::A2aPeerSpec>,
+    /// Story 26.6 / D-133: serve A2A 1.0 beside 0.3 on the A2A listener. Read
+    /// from the user profile only (`[tools.config.a2a_server] allow_v1`); never
+    /// from `.rustain/a2a.json`.
+    pub a2a_server_allow_v1: bool,
     /// Whether composite tools adapter includes builtin tools (default true).
     /// Parsed from `[tools.config] include_builtin` in profile TOML (Story 9.1 AC-4).
     pub include_builtin_tools: bool,

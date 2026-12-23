@@ -40,6 +40,10 @@ mod lifecycle;
 pub mod mcp_admission;
 #[cfg(unix)]
 mod pidfile;
+// Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
+#[cfg(unix)]
+#[allow(dead_code)]
+mod peer_session_projection;
 #[cfg(unix)]
 mod policy_startup;
 #[cfg(unix)]
@@ -116,6 +120,7 @@ pub async fn run_daemon(
     memory_adapter: String,
     selection: crate::domain::models::profile::ProfileSelection,
     a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
+    a2a_server_allow_v1: bool,
     // Story 18.1b — `--serve-a2a=ADDR` combined with daemon mode. The A2A
     // listener runs as a sibling `tokio::spawn` inside this daemon's lifecycle,
     // sharing its `NodeTree`, `DaemonCore` and event bus. There is no second
@@ -135,6 +140,7 @@ pub async fn run_daemon(
         memory_adapter,
         selection,
         a2a_peers,
+        a2a_server_allow_v1,
         serve_a2a,
         p2p_listen,
         resolved_mcp,
@@ -158,6 +164,7 @@ pub(crate) async fn run_daemon_recorded(
     memory_adapter: String,
     selection: crate::domain::models::profile::ProfileSelection,
     a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
+    a2a_server_allow_v1: bool,
     serve_a2a: Option<String>,
     p2p_listen: bool,
     resolved_mcp: crate::infrastructure::composition::DaemonMcpTools,
@@ -180,6 +187,7 @@ pub(crate) async fn run_daemon_recorded(
                         memory_adapter,
                         selection,
                         a2a_peers,
+                        a2a_server_allow_v1,
                         serve_a2a,
                         p2p_listen,
                         resolved_mcp,
@@ -197,6 +205,7 @@ pub(crate) async fn run_daemon_recorded(
                     memory_adapter,
                     selection,
                     a2a_peers,
+                    a2a_server_allow_v1,
                     serve_a2a,
                     p2p_listen,
                     resolved_mcp,
@@ -472,6 +481,7 @@ async fn run_daemon_foreground(
     memory_adapter: String,
     selection: crate::domain::models::profile::ProfileSelection,
     a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
+    a2a_server_allow_v1: bool,
     serve_a2a: Option<String>,
     p2p_listen: bool,
     resolved_mcp: crate::infrastructure::composition::DaemonMcpTools,
@@ -858,6 +868,7 @@ async fn run_daemon_foreground(
         server.clone(),
         transparency,
         a2a_peers,
+        a2a_server_allow_v1,
         a2a_shutdown.child_token(),
     )
     .await?;
@@ -1040,15 +1051,32 @@ async fn spawn_a2a_listener(
     server: std::sync::Arc<crate::adapters::daemon::server::AttachServer>,
     transparency: std::sync::Arc<crate::adapters::a2a::transparency::TransparencySink>,
     a2a_peers: Vec<crate::domain::models::A2aPeerSpec>,
+    a2a_server_allow_v1: bool,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(addr) = addr else {
-        let _ = (workspace, config, server, transparency, a2a_peers, shutdown);
+        let _ = (
+            workspace,
+            config,
+            server,
+            transparency,
+            a2a_peers,
+            a2a_server_allow_v1,
+            shutdown,
+        );
         return Ok(None);
     };
     #[cfg(not(feature = "a2a"))]
     {
-        let _ = (workspace, config, server, transparency, a2a_peers, shutdown);
+        let _ = (
+            workspace,
+            config,
+            server,
+            transparency,
+            a2a_peers,
+            a2a_server_allow_v1,
+            shutdown,
+        );
         anyhow::bail!(
             "--serve-a2a={addr} was requested but this build has the `a2a` feature disabled"
         );
@@ -1070,6 +1098,7 @@ async fn spawn_a2a_listener(
                     Some(runtime),
                     transparency,
                     a2a_peers,
+                    a2a_server_allow_v1,
                     Some(ready_tx),
                 ) => {
                     match result {
@@ -2377,6 +2406,7 @@ mod local_trace_launch_tests {
                 "none".to_owned(),
                 Default::default(),
                 Vec::new(),
+                false,
                 None,
                 false,
                 crate::infrastructure::composition::DaemonMcpTools {

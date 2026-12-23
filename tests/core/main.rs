@@ -148,6 +148,9 @@ mod terminal_lifecycle;
 #[path = "../title_generation.rs"]
 mod title_generation;
 
+#[path = "../try_pack_scenes.rs"]
+mod try_pack_scenes;
+
 #[path = "../trybuild_type_walls.rs"]
 mod trybuild_type_walls;
 

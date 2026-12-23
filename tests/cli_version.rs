@@ -227,7 +227,7 @@ fn k2_effective_feature_rules() {
 }
 
 /// Features the lane builds, written in the test crate, independent of the library's table.
-fn lane_cfg() -> [(&'static str, bool); 8] {
+fn lane_cfg() -> [(&'static str, bool); 9] {
     [
         ("mcp", cfg!(feature = "mcp")),
         ("a2a", cfg!(feature = "a2a")),
@@ -240,6 +240,7 @@ fn lane_cfg() -> [(&'static str, bool); 8] {
         ),
         ("p2p-test-utils", cfg!(feature = "p2p-test-utils")),
         ("test-fake-mcp", cfg!(feature = "test-fake-mcp")),
+        ("test-acp-fixture", cfg!(feature = "test-acp-fixture")),
     ]
 }
 

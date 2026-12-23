@@ -1,0 +1,18 @@
+>>> REQUEST
+POST /rpc HTTP/1.1
+Host: 127.0.0.1:36468
+Connection: close
+Content-Type: application/json
+Content-Length: 138
+A2A-Version: 1.0
+
+{"jsonrpc":"2.0","id":2,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"msg-27","parts":[{"text":"reject"}]}}}
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 15:40:07 GMT
+server: uvicorn
+content-length: 403
+content-type: application/json
+Connection: close
+
+{"result":{"task":{"id":"73be332b-1dd6-4920-a7a8-074f590e9cdf","contextId":"0cdebb2e-6786-4b97-984e-043d94e6711f","status":{"state":"TASK_STATE_REJECTED","timestamp":"2026-12-17T15:40:08.780986Z"},"history":[{"messageId":"msg-27","contextId":"0cdebb2e-6786-4b97-984e-043d94e6711f","taskId":"73be332b-1dd6-4920-a7a8-074f590e9cdf","role":"ROLE_USER","parts":[{"text":"reject"}]}]}},"id":2,"jsonrpc":"2.0"}

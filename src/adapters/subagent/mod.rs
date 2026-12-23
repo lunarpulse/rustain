@@ -1,4 +1,6 @@
 pub mod child_state;
+#[cfg(all(target_os = "linux", feature = "sandbox"))]
+mod external_child;
 pub mod in_process_runner;
 pub mod subagent_provider;
 

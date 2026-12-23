@@ -1,0 +1,24 @@
+┌ Decision: Team proposal ─────────────────────────────────────────────────────┐
+│Needs you › Team proposal lena-po, jun-dev, aisha-dev | 2 pending             │
+│Your agent proposes a message. Nothing has been sent. Awaiting your decision. │
+│To: lena-po, jun-dev, aisha-dev                                               │
+│Type: architecture_update                                                     │
+││ # ADR-047: Peer consultation delivery                                       │
+││                                                                             │
+││ Status: accepted                                                            │
+││                                                                             │
+│… more not shown — [r] Review first                                           │
+│[y] Send to lena-po, jun-dev, aisha-dev  [r] Review first  [n] Dismiss        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 2
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (2) ^X q log: 12
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

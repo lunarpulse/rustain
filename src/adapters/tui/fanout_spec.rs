@@ -24,12 +24,51 @@ use crate::domain::services::validate_nested_request;
 pub enum FanOutSpec {
     /// N spokes all running the same prompt (R1 floor — sampling-for-diversity).
     Identical { count: usize, prompt: String },
+    /// Story 24.5: `groups` governed dispatch groups of `per_group` spokes each, every spoke
+    /// run by the operator-registered external ACP agent `profile`. Each group is one
+    /// coordinator assignment: when the host records work, it opens its own durable parent
+    /// task before its first launch. `/fanout acp <PROFILE> <N> <prompt>` is the ungrouped
+    /// form (`groups` is `None`), which binds no parent task.
+    External {
+        profile: String,
+        groups: Option<usize>,
+        per_group: usize,
+        prompt: String,
+        /// The total the operator confirmed on the spawn card, when it differs from
+        /// `groups * per_group` (a remainder is spread over the first groups).
+        confirmed: Option<usize>,
+    },
     /// Root coordinators, each driving an identical leaf-only child wave.
     Nested {
         coordinators: usize,
         grandchildren: usize,
         prompt: String,
     },
+}
+
+impl FanOutSpec {
+    /// Bring an external-agent spec to the total the operator confirmed on the spawn card
+    /// (never above it): a grouped request keeps its group count where it can and divides the
+    /// total among the groups.
+    pub fn apply_confirmed_total(&mut self, total: usize) {
+        if let Self::External {
+            groups,
+            per_group,
+            confirmed,
+            ..
+        } = self
+        {
+            let total = total.max(1);
+            match groups {
+                Some(count) => {
+                    *count = (*count).min(total);
+                    *per_group = total.div_ceil(*count);
+                }
+                None => *per_group = total,
+            }
+            *confirmed = Some(total);
+        }
+    }
 }
 
 fn checked_nested_total(
@@ -56,6 +95,56 @@ fn invalid_fanout(message: impl Into<String>) -> OrchestrationError {
 /// executor never receives a multiplicative fan-bomb.
 pub fn parse_fanout(arg: Option<&str>) -> Result<FanOutSpec, OrchestrationError> {
     let raw = arg.unwrap_or("").trim();
+    for (keyword, grouped) in [("acp-group", true), ("acp", false)] {
+        let Some(rest) = raw
+            .strip_prefix(keyword)
+            .and_then(|rest| rest.strip_prefix(char::is_whitespace).map(str::trim_start))
+        else {
+            continue;
+        };
+        let usage = if grouped {
+            "Usage: /fanout acp-group <PROFILE> <GROUPS> <N> <prompt>"
+        } else {
+            "Usage: /fanout acp <PROFILE> <N> <prompt>"
+        };
+        let mut parts = rest.splitn(if grouped { 4 } else { 3 }, char::is_whitespace);
+        let profile = parts.next().unwrap_or("");
+        let number = |text: Option<&str>| {
+            text.and_then(|text| text.parse::<usize>().ok())
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| {
+                    invalid_fanout(format!("{usage} — counts must be numbers of at least 1"))
+                })
+        };
+        let groups = if grouped {
+            Some(number(parts.next())?)
+        } else {
+            None
+        };
+        let per_group = number(parts.next())?;
+        let prompt = parts.next().unwrap_or("").trim();
+        if profile.is_empty()
+            || !profile
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            || prompt.is_empty()
+        {
+            return Err(invalid_fanout(usage));
+        }
+        let total = groups.unwrap_or(1).saturating_mul(per_group);
+        if total > FORK_JOIN_SPAWN_CAP {
+            return Err(invalid_fanout(format!(
+                "{usage} — at most {FORK_JOIN_SPAWN_CAP} spokes"
+            )));
+        }
+        return Ok(FanOutSpec::External {
+            profile: profile.to_owned(),
+            groups,
+            per_group,
+            prompt: prompt.to_owned(),
+            confirmed: None,
+        });
+    }
     if let Some(rest) = raw
         .strip_prefix("nested")
         .and_then(|rest| rest.strip_prefix(char::is_whitespace).map(str::trim_start))
@@ -172,6 +261,65 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                 wait_policy: WaitPolicy::All,
                 concurrency: *count,
                 session_id: None,
+                groups: Vec::new(),
+            }
+        }
+        FanOutSpec::External {
+            profile,
+            groups,
+            per_group,
+            prompt,
+            confirmed,
+        } => {
+            let group_count = groups.unwrap_or(1);
+            let total = confirmed.unwrap_or_else(|| group_count.saturating_mul(*per_group));
+            if total == 0 || total > FORK_JOIN_SPAWN_CAP {
+                return Err(OrchestrationError::SpawnCapExceeded {
+                    cap: FORK_JOIN_SPAWN_CAP,
+                    attempted: total,
+                });
+            }
+            let spokes: Vec<SpokeSpec> = (0..total)
+                .map(|slot| SpokeSpec {
+                    id: AgentId::new(),
+                    label: format!("ACP-{slot}"),
+                    prompt: prompt.clone(),
+                    // The peer chooses its own model; Rustain resolves none.
+                    effective_model: String::new(),
+                    tier: ModelTier::Flagship,
+                    tools_allow: ToolPolicy::InheritFromParent,
+                    waits_for: Vec::new(),
+                    role: SpokeRole::External {
+                        profile: profile.clone(),
+                    },
+                    agent_definition: None,
+                })
+                .collect();
+            let groups = if groups.is_some() {
+                // Sizes differ by at most one: the remainder goes to the first groups.
+                let (base, extra) = (total / group_count, total % group_count);
+                let mut start = 0;
+                (0..group_count)
+                    .map(|index| {
+                        let size = base + usize::from(index < extra);
+                        let chunk = &spokes[start..start + size];
+                        start += size;
+                        crate::domain::ports::DispatchGroup {
+                            label: format!("ACP-GROUP-{index}"),
+                            spokes: chunk.iter().map(|spoke| spoke.id.clone()).collect(),
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ForkJoinRequest {
+                coordinator: AgentId::root(),
+                spokes,
+                wait_policy: WaitPolicy::All,
+                concurrency: total,
+                session_id: None,
+                groups,
             }
         }
         FanOutSpec::Nested {
@@ -224,6 +372,7 @@ pub fn to_request(spec: &FanOutSpec, model: &str) -> Result<ForkJoinRequest, Orc
                 wait_policy: WaitPolicy::All,
                 concurrency: *coordinators,
                 session_id: None,
+                groups: Vec::new(),
             }
         }
     };
@@ -245,7 +394,9 @@ mod tests {
                 assert_eq!(count, 3);
                 assert_eq!(prompt, "explore the module");
             }
-            FanOutSpec::Nested { .. } => panic!("flat syntax parsed as nested"),
+            FanOutSpec::Nested { .. } | FanOutSpec::External { .. } => {
+                panic!("flat syntax parsed as another form")
+            }
         }
     }
 
@@ -360,7 +511,9 @@ mod tests {
                             .all(|spoke| matches!(spoke.role, SpokeRole::Leaf))
                     );
                 }
-                SpokeRole::Leaf => panic!("nested DSL emitted a root leaf"),
+                SpokeRole::Leaf | SpokeRole::External { .. } => {
+                    panic!("nested DSL emitted a root leaf")
+                }
             }
         }
     }

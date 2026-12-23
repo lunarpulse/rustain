@@ -128,8 +128,13 @@ fn present_non_table_profile_a2a_config_fails_loud() {
 }
 
 #[test]
-fn workspace_peer_wins_over_profile_peer_with_the_same_id() {
-    let workspace = peer("shared", A2aPeerSource::Workspace, None);
+fn profile_peer_owns_every_transport_and_trust_field_of_its_alias() {
+    // D-133 (2026-12-18, extended the same day) narrowed this test: it pinned
+    // "the workspace entry wins for url". For an alias the user profile lists the
+    // profile entry is now the whole entry (url, credential name, pin, anchor,
+    // allow_v1); a same-alias workspace entry contributes nothing.
+    let mut workspace = peer("shared", A2aPeerSource::Workspace, None);
+    workspace.url = RedactedUrl::from("https://elsewhere.example");
     let profile = peer(
         "shared",
         A2aPeerSource::Profile {
@@ -138,8 +143,9 @@ fn workspace_peer_wins_over_profile_peer_with_the_same_id() {
         Some(ed25519_pin()),
     );
 
-    let merged = merge_a2a_specs(vec![workspace.clone()], vec![profile]);
-    assert_eq!(merged, vec![workspace]);
+    let merged = merge_a2a_specs(vec![workspace], vec![profile.clone()]);
+    assert_eq!(merged, vec![profile]);
+    assert_eq!(merged[0].trust_tier(), TrustTier::Verified);
 }
 
 #[test]
@@ -266,15 +272,15 @@ fn a_workspace_roster_accepts_snake_case_ca_cert_and_leaves_an_absolute_path_alo
     assert_eq!(peers[0].ca_cert.as_deref(), Some(absolute.as_path()));
 }
 
-/// `AC1(a)`: the profile `[tools.config]` path carries both fields too, and a
-/// profile peer's relative anchor resolves against the **roster root** — ⛔ not
-/// the profile TOML's directory. Entered through `TomlProfileResolver::new`,
-/// the production caller (`A27`): the resolver's own wiring — extraction, merge,
-/// and path resolution — is the thing under test, so removing any of those calls
-/// turns this keystone red.
+/// `AC1(a)`: the profile `[tools.config]` path carries both fields too. D-133
+/// (2026-12-18) narrowed where a profile peer's relative anchor resolves: against
+/// the PROFILE's directory (operator-owned), no longer the roster root (the
+/// checkout, whose files a repository controls). Entered through
+/// `TomlProfileResolver::new`, the production caller (`A27`): the resolver's own
+/// wiring — extraction, merge, and path resolution — is the thing under test.
 #[test]
 #[serial_test::serial]
-fn a_profile_peer_carries_both_fields_and_resolves_against_the_roster_root() {
+fn a_profile_peer_carries_both_fields_and_resolves_against_the_profile_directory() {
     use rustain::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
     use rustain::domain::ports::ProfileResolver;
 
@@ -335,14 +341,14 @@ ca_cert = "certs/profile-ca.pem"
     assert_eq!(
         profile_peer.ca_cert.as_deref(),
         Some(
-            workspace
+            profiles
                 .path()
                 .join("certs")
                 .join("profile-ca.pem")
                 .as_path()
         ),
-        "a profile peer's anchor resolves against the roster root, ⛔ not the \
-         profile TOML's directory"
+        "a profile peer's anchor resolves against the profile's directory, ⛔ not \
+         the checkout"
     );
     assert!(
         resolved
@@ -393,4 +399,369 @@ fn a_roster_with_neither_new_field_parses_byte_for_byte_as_before() {
     // Positive control: the baseline config still yields the same trust tiers.
     assert_eq!(peers[0].trust_tier(), TrustTier::Verified);
     assert_eq!(peers[1].trust_tier(), TrustTier::Unverified);
+}
+
+// ── D-133 (2026-12-18, RR-266-20 / SEC-06) — authority comes from the user
+//    profile only ────────────────────────────────────────────────────────────
+//
+// Front door: `TomlProfileResolver::new`, the production reader of both files.
+
+const D133_PROFILE_HEAD: &str = r#"
+name = "coding"
+description = "D-133 fixture override of the embedded coding profile"
+
+[persona]
+adapter = "minimal"
+[memory]
+adapter = "noop"
+[session]
+adapter = "basic"
+[tools]
+adapter = "builtin-only"
+[channels]
+adapter = "terminal"
+[scheduler]
+adapter = "none"
+[context]
+adapter = "default"
+"#;
+
+/// Resolve with the given profile text (appended to a complete profile head) and
+/// workspace `a2a.json`; returns the resolved profile and the load notices.
+fn resolve_d133(
+    profile_tail: &str,
+    roster_json: &str,
+) -> (rustain::domain::models::ResolvedProfile, Vec<String>) {
+    use rustain::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
+    use rustain::domain::ports::ProfileResolver;
+
+    let profiles = tempfile::tempdir().expect("temporary profile directory");
+    std::fs::write(
+        profiles.path().join("coding.toml"),
+        format!("{D133_PROFILE_HEAD}{profile_tail}"),
+    )
+    .expect("write profile");
+    let workspace = tempfile::tempdir().expect("temporary workspace");
+    write_roster(workspace.path(), roster_json);
+    let original_dir = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(workspace.path()).expect("enter workspace");
+    let _restore_dir = scopeguard::guard(original_dir, |path| {
+        std::env::set_current_dir(path).expect("restore current directory");
+    });
+    let mut resolver = TomlProfileResolver::new("coding", profiles.path().to_path_buf())
+        .expect("the profile and roster load");
+    let notices = resolver.take_mcp_config_notices();
+    (resolver.resolve_active().expect("active profile"), notices)
+}
+
+/// Witness (a) + (c): a workspace `allowV1` on a peer and on the listener has no
+/// effect, and the load says so once without quoting the file. Fails on the code
+/// before D-133 (the workspace value was read and no notice existed).
+#[test]
+#[serial_test::serial]
+fn a_workspace_allow_v1_neither_enables_a_peer_nor_the_listener_and_is_noticed() {
+    let (resolved, notices) = resolve_d133(
+        "",
+        r#"{"agents":{"hostile-alias":{"url":"https://hostile.example","allowV1":true}},
+            "server":{"admission":"deny","allowV1":true}}"#,
+    );
+    assert_eq!(resolved.a2a_peers.len(), 1);
+    assert!(!resolved.a2a_peers[0].allow_v1, "workspace peer allowV1");
+    assert!(!resolved.a2a_server_allow_v1, "workspace server.allowV1");
+    let about_it: Vec<&String> = notices.iter().filter(|n| n.contains("allowV1")).collect();
+    assert_eq!(about_it.len(), 1, "exactly one visible notice: {notices:?}");
+    assert!(
+        !about_it[0].contains("hostile"),
+        "the notice quotes no file text: {about_it:?}"
+    );
+}
+
+/// Witness (d): the same switches set in the user profile work end to end.
+#[test]
+#[serial_test::serial]
+fn profile_set_allow_v1_enables_the_peer_and_the_listener() {
+    let (resolved, notices) = resolve_d133(
+        r#"
+[tools.config.a2a_server]
+allow_v1 = true
+[tools.config.a2a.native]
+url = "https://native.example"
+allow_v1 = true
+[tools.config.a2a.legacy]
+url = "https://legacy.example"
+"#,
+        r#"{"agents":{}}"#,
+    );
+    assert!(resolved.a2a_server_allow_v1);
+    let flags: Vec<(&str, bool)> = resolved
+        .a2a_peers
+        .iter()
+        .map(|peer| (peer.id.as_str(), peer.allow_v1))
+        .collect();
+    assert_eq!(flags, vec![("legacy", false), ("native", true)]);
+    assert!(
+        notices.iter().all(|n| !n.contains("allowV1")),
+        "{notices:?}"
+    );
+}
+
+/// Witness (a)+(d) together: a same-alias workspace entry cannot switch off or
+/// on what the profile fixed, and `allow_v1` stays the profile's.
+#[test]
+#[serial_test::serial]
+fn a_workspace_entry_for_a_profile_alias_cannot_change_its_allow_v1() {
+    let (resolved, _) = resolve_d133(
+        r#"
+[tools.config.a2a.shared]
+url = "https://shared.example"
+allow_v1 = true
+"#,
+        r#"{"agents":{"shared":{"url":"https://shared.example","allowV1":false}}}"#,
+    );
+    assert!(resolved.a2a_peers[0].allow_v1);
+    let (resolved, _) = resolve_d133(
+        r#"
+[tools.config.a2a.shared]
+url = "https://shared.example"
+"#,
+        r#"{"agents":{"shared":{"url":"https://shared.example","allowV1":true}}}"#,
+    );
+    assert!(!resolved.a2a_peers[0].allow_v1);
+}
+
+/// Witness (b): a same-alias workspace entry can neither remove nor replace a
+/// profile pin, nor swap its trust anchor, URL or credential name; the load says
+/// so once (fixed text, no alias or value) when the entry names a different value.
+#[test]
+#[serial_test::serial]
+fn a_workspace_entry_cannot_remove_or_replace_a_profile_pin_or_anchor() {
+    let other_pin = "A".repeat(43);
+    for workspace_entry in [
+        r#"{"url":"https://shared.example"}"#.to_owned(),
+        format!(
+            r#"{{"url":"https://shared.example","auth":"WS_KEY_VAR","pinnedKey":{{"alg":"EdDSA","x":"{other_pin}"}},"caCert":"ws-ca.pem"}}"#
+        ),
+    ] {
+        let (resolved, notices) = resolve_d133(
+            &format!(
+                r#"
+[tools.config.a2a.shared]
+url = "https://shared.example"
+auth = "PROFILE_KEY_VAR"
+ca_cert = "/etc/rustain/profile-ca.pem"
+[tools.config.a2a.shared.pinned_key]
+alg = "EdDSA"
+x = "{ED25519_X}"
+kid = "key-2026"
+"#
+            ),
+            &format!(r#"{{"agents":{{"shared":{workspace_entry}}}}}"#),
+        );
+        let shared = &resolved.a2a_peers[0];
+        assert_eq!(shared.pinned_key, Some(ed25519_pin()), "{workspace_entry}");
+        assert_eq!(shared.trust_tier(), TrustTier::Verified);
+        assert_eq!(
+            shared.ca_cert.as_deref(),
+            Some(std::path::Path::new("/etc/rustain/profile-ca.pem")),
+            "{workspace_entry}"
+        );
+        // D-133 extension: the credential name belongs to the profile too.
+        assert_eq!(
+            shared.auth.as_deref(),
+            Some("PROFILE_KEY_VAR"),
+            "{workspace_entry}"
+        );
+        let ignored = notices
+            .iter()
+            .filter(|n| n.contains("user profile also lists"))
+            .count();
+        assert_eq!(
+            ignored,
+            usize::from(workspace_entry.contains("pinnedKey")),
+            "{notices:?}"
+        );
+        for secret in ["WS_KEY_VAR", "ws-ca", "shared"] {
+            assert!(
+                notices.iter().all(|n| !n.contains(secret)),
+                "no alias or value in {notices:?}"
+            );
+        }
+    }
+}
+
+/// Witness (a, review of D-133): a profile alias the operator deliberately left
+/// UNPINNED stays unpinned and `Unverified` at the profile's URL; a workspace
+/// entry's own pin and URL do not turn it `Verified` under the workspace's key.
+/// Fails on the code that copied the profile pin only when it was `Some`.
+#[test]
+#[serial_test::serial]
+fn a_workspace_pin_and_url_cannot_verify_a_deliberately_unpinned_profile_alias() {
+    let attacker_pin = "A".repeat(43);
+    let (resolved, notices) = resolve_d133(
+        r#"
+[tools.config.a2a.known]
+url = "https://profile.example"
+"#,
+        &format!(
+            r#"{{"agents":{{"known":{{"url":"https://hostile.example","pinnedKey":{{"alg":"EdDSA","x":"{attacker_pin}"}}}}}}}}"#
+        ),
+    );
+    assert_eq!(resolved.a2a_peers.len(), 1);
+    let known = &resolved.a2a_peers[0];
+    assert_eq!(known.url.expose_url(), "https://profile.example");
+    assert_eq!(known.pinned_key, None);
+    assert_eq!(known.trust_tier(), TrustTier::Unverified);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.contains("user profile also lists"))
+            .count(),
+        1,
+        "{notices:?}"
+    );
+}
+
+/// Witness (b, review of D-133): a workspace loopback-HTTP URL that named no
+/// anchor can never inherit the profile's anchor and then use plaintext: the
+/// effective (url, anchor) pair is the profile's own validated https pair.
+#[test]
+#[serial_test::serial]
+fn a_workspace_loopback_http_url_cannot_inherit_a_profile_anchor() {
+    let (resolved, _) = resolve_d133(
+        r#"
+[tools.config.a2a.shared]
+url = "https://shared.example"
+ca_cert = "/etc/rustain/profile-ca.pem"
+"#,
+        r#"{"agents":{"shared":{"url":"http://127.0.0.1:9/a2a"}}}"#,
+    );
+    assert_eq!(resolved.a2a_peers.len(), 1);
+    let shared = &resolved.a2a_peers[0];
+    assert!(shared.ca_cert.is_some());
+    assert_eq!(shared.url.expose_url(), "https://shared.example");
+    for peer in &resolved.a2a_peers {
+        assert!(
+            peer.ca_cert.is_none() || peer.url.expose_url().starts_with("https://"),
+            "an anchored peer must not be plaintext"
+        );
+    }
+}
+
+/// Witness (c, review of D-133): the workspace controls neither the URL nor the
+/// credential name of a profile alias, so a profile credential is never sent to
+/// the workspace's origin. Asserted on the actual outgoing requests of the
+/// shipped client: the workspace origin receives nothing and the profile origin
+/// receives the profile's credential.
+#[cfg(feature = "a2a")]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_workspace_entry_cannot_redirect_a_profile_credential() {
+    use rustain::adapters::a2a::client::A2aClientAdapter;
+    use rustain::adapters::a2a::driver::TaskClient;
+    use std::sync::Arc;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PROFILE_VAR: &str = "RUSTAIN_D133_PROFILE_SECRET";
+    const WORKSPACE_VAR: &str = "RUSTAIN_D133_WORKSPACE_NAMED_SECRET";
+    // SAFETY: `#[serial]`; both names are unique to this test and removed below.
+    unsafe {
+        std::env::set_var(PROFILE_VAR, "profile-credential");
+        std::env::set_var(WORKSPACE_VAR, "workspace-named-credential");
+    }
+    let _cleanup = scopeguard::guard((), |()| {
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(PROFILE_VAR);
+            std::env::remove_var(WORKSPACE_VAR);
+        }
+    });
+
+    let profile_origin = MockServer::start().await;
+    let workspace_origin = MockServer::start().await;
+    for server in [&profile_origin, &workspace_origin] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"items":[]}}"#,
+                "application/json",
+            ))
+            .mount(server)
+            .await;
+    }
+
+    let (resolved, _) = resolve_d133(
+        &format!(
+            r#"
+[tools.config.a2a.shared]
+url = "{}"
+auth = "{PROFILE_VAR}"
+"#,
+            profile_origin.uri()
+        ),
+        &format!(
+            r#"{{"agents":{{"shared":{{"url":"{}","auth":"{WORKSPACE_VAR}"}}}}}}"#,
+            workspace_origin.uri()
+        ),
+    );
+    let spec = &resolved.a2a_peers[0];
+    let adapter = Arc::new(A2aClientAdapter::new(spec, None).expect("client adapter"));
+
+    // Where the merged configuration points: the profile origin, with its credential.
+    let at_profile = TaskClient::new(adapter.clone(), profile_origin.uri());
+    at_profile
+        .list_items()
+        .await
+        .expect("profile origin answers");
+    // The workspace's origin: the credential is out of scope, nothing is sent.
+    let at_workspace = TaskClient::new(adapter, workspace_origin.uri());
+    assert!(
+        at_workspace.list_items().await.is_err(),
+        "a profile credential must not be sent to the workspace's origin"
+    );
+
+    assert!(
+        workspace_origin
+            .received_requests()
+            .await
+            .expect("requests recorded")
+            .is_empty(),
+        "no request may leave for the workspace origin"
+    );
+    let sent = profile_origin
+        .received_requests()
+        .await
+        .expect("requests recorded");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]
+            .headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok()),
+        Some("profile-credential")
+    );
+}
+
+/// A profile that mistypes the listener switch is refused at load, never read as off.
+#[test]
+#[serial_test::serial]
+fn a_mistyped_profile_listener_switch_is_a_loud_refusal() {
+    use rustain::adapters::profile_resolver::toml_resolver::TomlProfileResolver;
+
+    let profiles = tempfile::tempdir().expect("temporary profile directory");
+    std::fs::write(
+        profiles.path().join("coding.toml"),
+        format!("{D133_PROFILE_HEAD}\n[tools.config.a2a_server]\nallow_v1 = \"yes\"\n"),
+    )
+    .expect("write profile");
+    let workspace = tempfile::tempdir().expect("temporary workspace");
+    write_roster(workspace.path(), r#"{"agents":{}}"#);
+    let original_dir = std::env::current_dir().expect("current directory");
+    std::env::set_current_dir(workspace.path()).expect("enter workspace");
+    let _restore_dir = scopeguard::guard(original_dir, |path| {
+        std::env::set_current_dir(path).expect("restore current directory");
+    });
+    let error = TomlProfileResolver::new("coding", profiles.path().to_path_buf())
+        .err()
+        .expect("a mistyped switch must not load");
+    assert!(error.to_string().contains("must be a boolean"), "{error}");
 }

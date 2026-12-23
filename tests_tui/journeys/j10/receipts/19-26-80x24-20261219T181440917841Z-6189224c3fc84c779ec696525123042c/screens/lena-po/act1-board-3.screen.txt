@@ -1,0 +1,24 @@
+│   task rustain-1797704119593540718-1c84714eca1a659a · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220a8d860405806a8415ffd7a1c107ab9b08c8792963af9753f9b04891a9edd6558 ·│
+│   task rustain-1797704119593044069-a6a0d68abe17a394 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fcf63fa38437f30c225f64580f347286a1c3319eb2dc8814ce4623c8e1522473 ·│
+│   task rustain-1797704119593245285-5ba0e7abdbf5e5e5 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a ·│
+│   task rustain-1797704119593352396-505ee2f88dd83ee3 · task accepted and│
+│ ⚠ → outbound ✓ accepted v593735893-60880cc65680ca1e · task accepted and│
+│ ℹ Distribution board · story_assignment│
+│   attempted just now · 7 addressed│
+│     ● marcus-arch  delivered│
+│       item ri_GcyzsmYwuomJUun8_suc0tHsYmSmxDtC · arrival 1 · task│
+│   rustain-1797704108512216736-f6de6c2e4a870b8c · received│
+│     ✓ jun-dev      acknowledged│
+│       item ri_N6v6MZb9DjSUPB6Shlsul7yuBSVKxIDl · arrival 1 · task│
+│   rustain-1797704108512428642-df64ee3a7dad3df3 · acknowledged│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

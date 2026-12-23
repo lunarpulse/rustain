@@ -420,11 +420,33 @@ pub struct TuiTurnLifecycle {
     /// `/steer` commands submitted per conversation for the life of the process, across turns
     /// and producers. Owned by the single-threaded event loop (`&mut self`); no lock.
     steer_commands: HashMap<String, u32>,
+    /// The unacknowledged outcome of each conversation's last admitted turn, for the
+    /// terminal status report. Fed only by admitted chunks of the live producer.
+    outcomes: HashMap<String, crate::adapters::tui::terminal_status::OutcomeTracker>,
+    /// Outcome bookkeeping is opt-in with the terminal status gate (off: no allocation).
+    track_outcomes: bool,
     #[cfg(feature = "session-visit")]
     visit_history: Option<std::sync::Arc<SessionHistory>>,
 }
 
 impl TuiTurnLifecycle {
+    /// Turn outcome bookkeeping on or off for this session (the host passes whether terminal
+    /// status reporting is armed). Off, no outcome is ever recorded.
+    pub fn track_outcomes(&mut self, on: bool) {
+        self.track_outcomes = on;
+        if !on {
+            self.outcomes.clear();
+        }
+    }
+
+    /// The unacknowledged outcome of this conversation's last turn and its generation.
+    pub fn outcome(
+        &self,
+        conversation_id: &str,
+    ) -> Option<(crate::adapters::tui::terminal_status::Outcome, u64)> {
+        self.outcomes.get(conversation_id)?.outcome()
+    }
+
     /// A live local producer owns this conversation's turn.
     pub fn owns(&self, conversation_id: &str) -> bool {
         self.producers.contains_key(conversation_id)
@@ -580,6 +602,18 @@ impl TuiTurnLifecycle {
             .checked_add(1)
             .expect("producer identity exhausted");
         let identity = self.next_identity;
+        // Outcome bookkeeping exists only while terminal status reporting is armed, and only
+        // for conversations that still hold a live producer or an unacknowledged outcome.
+        if self.track_outcomes {
+            self.outcomes
+                .entry(conversation_id.clone())
+                .or_default()
+                .begin_turn();
+            let producers = &self.producers;
+            self.outcomes.retain(|id, tracker| {
+                *id == conversation_id || producers.contains_key(id) || tracker.outcome().is_some()
+            });
+        }
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let owner = conversation_id.clone();
         let steering = SteeringMailbox::new(owner.clone(), &domain_tx);
@@ -735,6 +769,9 @@ impl TuiTurnLifecycle {
 
     pub fn retire(&mut self, conversation_id: &str) {
         if let Some(producer) = self.producers.remove(conversation_id) {
+            if let Some(tracker) = self.outcomes.get_mut(conversation_id) {
+                tracker.retired();
+            }
             producer.steering.close();
             // Read before the task is dropped: which checks this interruption reached.
             let reached = producer
@@ -777,6 +814,9 @@ impl TuiTurnLifecycle {
                 {
                     producer.failed = true;
                 }
+                if let Some(tracker) = self.outcomes.get_mut(&conversation_id) {
+                    tracker.observe(&chunk);
+                }
                 let terminal = matches!(
                     &chunk,
                     StreamChunk::TurnComplete {
@@ -810,18 +850,23 @@ impl TuiTurnLifecycle {
                 conversation_id,
                 producer_id,
                 message,
-            } => self
-                .producers
-                .get(&conversation_id)
-                .is_some_and(|producer| producer.identity == producer_id)
-                .then_some((
+            } => {
+                let live = self
+                    .producers
+                    .get(&conversation_id)
+                    .is_some_and(|producer| producer.identity == producer_id);
+                if live && let Some(tracker) = self.outcomes.get_mut(&conversation_id) {
+                    tracker.open_failed();
+                }
+                live.then_some((
                     AppEvent::LocalProviderOpenFailure {
                         conversation_id,
                         producer_id,
                         message,
                     },
                     None,
-                )),
+                ))
+            }
             other => Some((other, None)),
         }
     }
@@ -978,6 +1023,65 @@ fn unsettled_text(outstanding: usize) -> String {
     format!(
         "{outstanding} hook check(s) could not be proved stopped; the turn is not reported as stopped cleanly."
     )
+}
+
+/// How long a turn's final save and settlement may take before the surface stops waiting.
+const FINAL_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Story 23.3r: the TUI's final save of a finished or interrupted turn, then the settlement of
+/// the tool output that turn issued. The settlement runs once the save has *resolved* (accepted
+/// or refused: a refused save retains the pairs, because the live conversation still shows their excerpts) and never after a save
+/// that outran its bound, whose outcome is unknown. The task is the one pending save of the
+/// surface; [`fence_final_save`] joins it before any later turn may start, so no producer
+/// can hold unadopted output while this settlement runs. A failure to establish what accepted
+/// history owns is shown to the operator and nothing is deleted.
+pub async fn spawn_final_save(
+    pending: &mut Option<JoinHandle<()>>,
+    storage: &std::sync::Arc<dyn crate::domain::ports::StoragePort>,
+    conversation: Conversation,
+    bus: &std::sync::Arc<crate::infrastructure::runtime::event_bus::EventBus>,
+) {
+    fence_final_save(pending).await;
+    let (storage, bus) = (storage.clone(), bus.clone());
+    *pending = Some(tokio::spawn(async move {
+        let id = conversation.id.clone();
+        match tokio::time::timeout(FINAL_SAVE_TIMEOUT, storage.save_conversation(&conversation))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // The live conversation still shows this turn's excerpts: collecting their
+                // objects now could leave an excerpt whose body is gone once writes return.
+                // The pairs stay until a later save accepts them (or recovery proves them dead).
+                tracing::error!(
+                    "Failed to persist session; its tool output is retained: {}",
+                    e
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("Final session save timed out; its tool output is not settled");
+                return;
+            }
+        }
+        if let Err(e) = storage.settle_tool_outputs(&id).await {
+            tracing::error!("Tool-output settlement failed: {e}");
+            let _ = bus.emit_domain(AppEvent::SystemNotice {
+                conversation_id: Some(id),
+                level: crate::domain::models::NoticeLevel::Error,
+                message: format!(
+                    "Tool-output settlement failed ({e}); stored output is retained for recovery."
+                ),
+            });
+        }
+    }));
+}
+
+/// Join the surface's pending final save (and its settlement) before a new turn starts.
+pub async fn fence_final_save(pending: &mut Option<JoinHandle<()>>) {
+    if let Some(previous) = pending.take() {
+        let _ = previous.await;
+    }
 }
 
 /// Wait, bounded, for the usage receipts of calls that were interrupted or

@@ -1,0 +1,18 @@
+>>> REQUEST
+POST /rpc HTTP/1.1
+Host: 127.0.0.1:36465
+Connection: close
+Content-Type: application/json
+Content-Length: 141
+A2A-Version: 1.0
+
+{"jsonrpc":"2.0","id":9,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"capture-9","parts":[{"text":"finish"}]}}}
+<<< RESPONSE
+HTTP/1.1 200 OK
+date: Thu, 17 Dec 2026 15:38:28 GMT
+server: uvicorn
+content-length: 77
+content-type: application/json
+Connection: close
+
+{"error":{"code":-32601,"message":"Method not found"},"id":9,"jsonrpc":"2.0"}

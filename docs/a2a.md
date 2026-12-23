@@ -35,7 +35,7 @@ Create `.rustain/a2a.json` in the workspace:
 }
 ```
 
-Workspace entries override profile entries with the same peer ID. Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
+For a peer ID the user profile lists, the profile entry is used whole: its URL, `auth` (credential variable name), `pinned_key`, `ca_cert` and `allow_v1`. A workspace entry with the same ID is ignored (one notice says so when it names a different value), so a repository can neither repoint a profile peer, send its credential elsewhere, nor change its pin or anchor (see "Talking to A2A 1.0 peers"). A workspace-only peer keeps its own URL and pin; it never inherits a profile credential or anchor, and it still names its own `auth` variable, which a repository can choose (an open limitation). Peer IDs must be non-empty and cannot contain `__`, which is reserved by the `a2a::<peer>::<skill>` capability name.
 
 Profile configuration uses the active profile's tools config:
 
@@ -90,10 +90,11 @@ server's `advertisedHost`).
 
 ### `caCert` — the trust anchor
 
-A relative path is resolved against the directory that `.rustain/a2a.json` was
-found in — **not** against `.rustain/` itself and not against a profile's
-directory, so `"certs/ca.pem"` means `<workspace>/certs/ca.pem` for workspace and
-profile peers alike. An absolute path is used as given.
+In `.rustain/a2a.json` a relative path is resolved against the directory that file
+was found in — **not** against `.rustain/` itself, so `"certs/ca.pem"` means
+`<workspace>/certs/ca.pem`. In your user profile a relative `ca_cert` is resolved
+against the profile's own directory (D-133), never the checkout, whose files a
+repository controls. An absolute path is used as given.
 
 Parsing never touches the file — a roster loads whether or not the anchor
 exists. The client then reads it **once, at startup**, when the peer is
@@ -157,10 +158,12 @@ so an expired CA keeps validating leaves it issued. The server's *own*
 certificate is checked normally. Rotate anchors on a calendar, not on an error
 message.
 
-⚠ **A certificate fixed on the server needs a rustain restart.** The anchor
-decision is made during the one AgentCard fetch at startup and retained, so a
-peer whose certificate was wrong when rustain started stays refused until the
-next start even after the server is repaired.
+A **certificate fixed on the server** recovers without a rustain restart: while
+a peer's card is unresolved, rustain retries the AgentCard fetch in the
+background (see [Peers that start late](#peers-that-start-late)) and the anchor
+is re-checked on every attempt, so a leaf that now chains to the configured CA
+is accepted and one that still does not stays refused. Only a **local** change
+(the `caCert` file, or the roster entry) needs a restart.
 
 ### When it refuses
 
@@ -182,6 +185,20 @@ There is still **no** mutual TLS: rustain presents a bearer secret, never a clie
 certificate (`DF-18-1-MTLS`).
 
 ## Sending to configured peers from the TUI
+
+### Peers that start late
+
+A configured peer that is offline, not ready, or serving an invalid card at
+startup is retried automatically by the same process (daemon or standalone). The
+first retry comes 1 s after the failed attempt completes, then 2, 4, 8, 16 and
+32 s, then every 60 s, one attempt per peer at a time, for as long as the card
+is unresolved. Success stops the retries and announces the peer's catalog once;
+dropping rustain stops them. Recovery only ever contacts the configured origin
+(scheme, host and port): a redirect to, or an RPC endpoint on, another origin is
+refused, and discovery requests carry no credential. Signature, pin and
+TLS-anchor checks apply to every attempt. A send made while the card is still
+missing is refused and not queued; send again once the peer is up. A local
+`caCert` that cannot be loaded is not retried.
 
 Peer entries are loaded once when rustain starts. After adding, removing, or changing an entry in `.rustain/a2a.json` or the active profile, restart rustain; `/team send` does not re-read configuration or discover a second source of truth.
 
@@ -1155,6 +1172,77 @@ When the transparency log holds rows newer than your last visit, the right edge 
 - **What it counts.** Rows newer than the durable boundary your last presented visit recorded; rows that arrive after a view was read stay counted until the next visit. On first use every existing row counts. The boundary lives in `.rustain/transparency-seen.json`, is shared by the standalone and attached clients of this workspace, survives restarts, and is never written by polling.
 - **`log: ?`** means the reminder cannot currently be trusted — the journal or the preference could not be read, a visit could not be saved, or the journal's head fell below the saved boundary (a reset, which the client confirms and then counts from zero). It is never shown as an apparently current zero; open the log for details.
 
+## Talking to A2A 1.0 peers (`allowV1`, Story 26.6)
+
+Rustain speaks A2A 0.3 to every peer unless you say otherwise. To talk to a peer
+that serves the native A2A 1.0 JSON-RPC dialect, opt that peer in **in your user
+profile**:
+
+```toml
+[tools.config.a2a.reviewer]
+url = "https://reviewer.example"
+allow_v1 = true
+```
+
+The setting is read at startup from your user profile only (D-133). A workspace
+`.rustain/a2a.json` is a file a cloned repository or an agent can write, so it can
+never turn `allowV1` on: a roster entry there that carries `allowV1` (or
+`allow_v1`) is ignored and one notice says so at load, without quoting the file.
+A card, header or task can never turn it on either, and a profile value that is
+not a boolean is a configuration error. Without it nothing changes: the card
+request, the send, its receipt and every refusal are today's.
+
+**Everything that decides where a request goes and whom to trust is the
+profile's too.** For a peer the profile lists, the profile entry is the whole
+entry: URL, `auth`, `pinned_key`, `ca_cert` and `allow_v1`. A same-alias entry in
+`.rustain/a2a.json` is ignored and one fixed-text notice says so when it names a
+different value; a repository therefore cannot make a deliberately unpinned
+profile peer `Verified` under its own key, cannot pair a profile anchor with a
+plaintext URL, and cannot send a profile credential to another origin. A workspace
+entry for an alias the profile does not list keeps its own URL and pin (a pin only
+narrows trust); it never inherits a profile credential or anchor. Still read from
+the workspace file, and an open limitation: `server.admission`, the listener's TLS
+paths, `apiKeyEnv`/`apiKeys`, `peerKeys`/`adoptPreBinding`, and the `auth`
+variable name of a workspace-only peer.
+
+**Discovery and selection.** An opted-in peer's card is requested with
+`A2A-Version: 1.0`. After the usual trust check (a pinned peer's signature must
+verify over the **whole** served card; see "Pinning an Ed25519 peer"), the dialect
+and the one endpoint are chosen once from that checked card: the first JSON-RPC
+interface that says `1.0`, else a JSON-RPC interface that says `0.3` or a legacy
+`url`/`preferredTransport` declaration. The application `version`, a REST or gRPC
+interface, and a blank or unknown interface version are never chosen. A card with
+no supported interface, an unsafe selected URL, or an endpoint on another origin
+than the one a credential is bound to gets no request. Nothing is chosen again
+after a failed send.
+
+A pinned native card is refused, with no registration and no request, when its
+signature does not cover the whole card as served. This includes the cards a
+current SDK signs after dropping empty members; the remedy is a faithfully signed
+card, never removing the pin. A deliberately unpinned peer stays unverified.
+
+**Sending and the receipt.** `/team send`, the model's `a2a` tools, follow-ups and
+cancellation speak the selected dialect for the whole exchange. A native task send
+asks for the first snapshot (`returnImmediately`). A failed native send is never
+retried in another dialect or sent twice: you get the same refusal or "no usable
+answer" as for any peer, and the legacy interface of a hybrid card is never tried.
+The receipt is still decided by the first answer alone.
+
+**Watching the task.** When an opted-in peer's answer to an item-less send is a task
+that is still `submitted` or `working`, rustain also polls `GetTask` for that task
+and shows each state it reports as a notice, for at most two minutes. This is
+separate from the receipt: it never changes what the send reported, an immediate
+completed task or a message answer is never polled, and a lost peer, a forgotten
+task or a contradictory state ends the watch as "outcome unknown", never as
+completed. 0.3 timing is unchanged, so a 0.3 peer's blocking send returns its
+final state in the receipt and nothing is watched.
+
+**Task capabilities.** A native `GetTask` or `CancelTask` carries the sender's
+per-item capability in `params.metadata` only for the id of the message this host
+just sent. A task id the peer assigned never carries it. (`CancelTask` defines
+`metadata`; `GetTask` does not, so a strict third-party server may reject the
+member, which surfaces as an ordinary error and is not retried.)
+
 ## Trust tiers
 
 Trust comes only from configuration; an AgentCard cannot promote itself.
@@ -1478,7 +1566,60 @@ is not implemented (`DF-18-1-HOSTRECONCILE`).
   Content`.
 - An explicit `"id": null` is rejected with `-32600`.
 - **Batch arrays are not supported**; send one request object per HTTP POST.
-- The interface speaks A2A 0.3, and the AgentCard advertises 0.3. An absent or empty `A2A-Version` (header, or query parameter when the header is absent or empty) means 0.3, and a valid patch component is ignored. Any other or malformed version returns JSON-RPC `-32009` over HTTP 200, and this is answered even for a notification.
+- The interface speaks A2A 0.3, and the AgentCard advertises 0.3. An absent or empty `A2A-Version` (header, or query parameter when the header is absent or empty) means 0.3, and a valid patch component is ignored. Any other or malformed version returns JSON-RPC `-32009` over HTTP 200, and this is answered even for a notification. (With `server.allowV1` the interface also serves 1.0; see below.)
+
+### Serving A2A 1.0 beside 0.3 (`a2a_server.allow_v1`, Story 26.6)
+
+Off by default and read only from your **user profile** at startup
+(`[tools.config.a2a_server]` with `allow_v1 = true`, D-133); a `server.allowV1` in
+the workspace `.rustain/a2a.json` is never read (one startup notice says it is
+ignored), and a card, header or task can never turn it on. A roster peer's
+`allow_v1` does not touch the listener. With it off the listener's card, its
+refusals (a `1.0` request is `-32009`) and every byte of an answer are exactly as
+above.
+
+With `allow_v1 = true` the same listener, endpoint and credentials serve both
+dialects, chosen per request by `A2A-Version`:
+
+- **Discovery.** `GET /.well-known/agent-card.json` with `A2A-Version: 1.0` returns a
+  **native** card whose first interface is `JSONRPC`/`1.0` and whose second is
+  `JSONRPC`/`0.3`, both at the same URL, with the active API-key scheme in the 1.0
+  vocabulary. Without a version, or with `0.3`, it returns the legacy card with the
+  0.3 top-level `url` and `preferredTransport: JSONRPC`, so an 0.3 SDK can discover
+  it. Any other version gets HTTP 406 and no card. Each representation is signed
+  once over exactly what is served and cached separately; every card answer says
+  `Vary: A2A-Version`. A pinned client verifies either card with the one server key.
+- **Methods.** A `1.0` request speaks `SendMessage`, `GetTask` and `CancelTask`; an
+  absent, empty or `0.3` version speaks `message/send`, `tasks/get` and
+  `tasks/cancel`. A method of the other dialect, and every rustain extension verb
+  (`x-rustain-items/*`, which stay on the 0.3 profile), answers `-32601` with your
+  request id and does nothing. An unsupported or malformed version is `-32009`,
+  even for a notification, and does nothing.
+- **Same policy.** Both dialects run the same admission, sender consent and
+  approval, scope and projection code: `deny` starts nothing, `ask` and a consent
+  gate start nothing until the operator approves, and the wire version never
+  changes who may read or cancel a task. A task's item capability rides
+  `params.metadata["x-rustain-item-capability"]` on `GetTask` and `CancelTask`
+  exactly as on `tasks/get` and `tasks/cancel`; a co-holder of the key without it,
+  or another credential, gets the same "Task not found" as for an id that never
+  existed.
+- **Timing.** A `SendMessage` with `configuration.returnImmediately: true` answers
+  with the first snapshot; without it the request waits, within the 30 s request
+  deadline, for a terminal or interrupted (`input-required`, `auth-required`) state
+  and never holds across an approval. If the deadline wins you get the snapshot
+  as it stands, not an invented result. The 0.3 `message/send` timing is unchanged.
+- **What 0.3 clients see change.** With `allowV1` on, the legacy card gains the 0.3
+  `url` and `preferredTransport` members (so it is signed over different bytes and may
+  disclose slightly fewer skills at the card size cap), and **every task the listener
+  serves, in both dialects, gains a `contextId` (the task's own id) and, when it has a
+  status message, that message's `messageId` (`<task id>-status`)**. The 0.3 `Task` and
+  `Message` models require them and the 0.3.24 reference SDK refuses a task without
+  them. A client that is strict about unknown members or compares whole answers will
+  see these additions. With `allowV1` off none of this applies.
+- **What stays the same, exactly, with `allowV1` off (listener and peers).** Every byte on the wire and every well-formed exchange is unchanged. Two hardening refusals from Story 26.6 apply to the 0.3 path as well and are not opt-in: (a) a pinned card whose JSON repeats an object member name (at any depth) is refused, where it used to verify under last-name-wins parsing; (b) a `tasks/get` or `tasks/cancel` reply is believed only if it is a task (a present `kind` must be `"task"`; an absent `kind` is still accepted) with the id that was asked for; a reply for another id or of another kind is an error and no state is applied.
+- **Limits.** The 1.0 answers are always tasks (never a bare message); `CancelTask` on an
+  already finished task returns that task rather than the spec's not-cancelable error,
+  as `tasks/cancel` does. No streaming, REST or gRPC.
 
 ### What a remote peer can see
 

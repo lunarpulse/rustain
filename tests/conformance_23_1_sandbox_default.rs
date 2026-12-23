@@ -34,6 +34,7 @@ fn probe(data: &Path, inject_not_enforced: bool) -> SandboxProbe {
         landlock: LandlockProbe::detect(),
         host,
         inject_not_enforced,
+        macos: Default::default(),
     }
 }
 

@@ -1,0 +1,24 @@
+│   1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd57fccb806f7a ·│
+│   task rustain-1797704219388783324-f0936e546310d640 · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220a8d860405806a8415ffd7a1c107ab9b08c8792963af9753f9b04891a9edd6558 ·│
+│   task rustain-1797704219388595623-6dde0146b713f70a · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fad3b2a82228b6e99340a0e9368f2d16c2db98acff90731cae4f85b091e4ad29 ·│
+│   task rustain-1797704219388868303-c534438bc7bc9560 · task accepted and│
+│ ℹ Send · story_assignment · ● yuki-dev delivered · ● tom-dev delivered│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220f2833884ac362c1a64984f3f4cffbee0ca4994374c3bb2f375dd
+│   urgent-pay-8│
+│   attempted just now · 2 addressed│
+│     ● yuki-dev  delivered│
+│       item ri_m_DP1MSulMJTMsYPCz_no64-nO-Hmxc_ · arrival 4 · task│
+│   rustain-1797704251549860184-801d5fe92b7c63d1 · received · 1 replies│
+│     ● tom-dev   delivered│
+│       item ri_jNN5sBuKXsJOqq_DPyuQ8cVjLtRyxOUp · arrival 3 · task│
+│   rustain-1797704251550009223-f01b02e884cab762 · received · 1 replies│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 37
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

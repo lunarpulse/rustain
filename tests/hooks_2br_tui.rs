@@ -82,9 +82,14 @@ fn registration(phases: &[(&str, &str)]) -> String {
 
 // ---- doubles: scripted provider, effect-only tools, a counting ledger -----------------------
 
+type OnServe = Box<dyn Fn(usize) + Send + Sync>;
+
 struct Script {
     replies: Mutex<VecDeque<Vec<StreamChunk>>>,
     served: AtomicUsize,
+    /// Called with the index of each request as it is served (Story 24.3: a mode change in
+    /// the middle of a task).
+    on_serve: Mutex<Option<OnServe>>,
 }
 
 impl Script {
@@ -92,6 +97,7 @@ impl Script {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             served: AtomicUsize::new(0),
+            on_serve: Mutex::new(None),
         })
     }
     fn served(&self) -> usize {
@@ -106,7 +112,10 @@ impl StreamingProvider for Script {
         _: Vec<Message>,
         _: CompletionOptions,
     ) -> Result<futures::stream::BoxStream<'static, StreamChunk>, ProviderError> {
-        self.served.fetch_add(1, Ordering::SeqCst);
+        let index = self.served.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.on_serve.lock().unwrap().as_ref() {
+            hook(index);
+        }
         let chunks = self
             .replies
             .lock()
@@ -370,6 +379,14 @@ impl Tui {
     }
 
     async fn submit(&mut self, prompt: &str) {
+        self.submit_as(prompt, None).await;
+    }
+
+    async fn submit_as(
+        &mut self,
+        prompt: &str,
+        agent: Option<rustain::domain::models::ActiveAgent>,
+    ) {
         let tab = self.tabs.active_tab_mut();
         self.driver
             .submit(
@@ -378,7 +395,7 @@ impl Tui {
                     images: vec![],
                     synthetic: false,
                     activation_set: None,
-                    agent_snapshot: None,
+                    agent_snapshot: agent,
                     turn_cancel: CancellationToken::new(),
                 },
                 TurnViewState {
@@ -840,4 +857,134 @@ async fn interrupting_a_turn_during_its_stop_check_stops_the_whole_tree_before_t
         }
     }
     assert!(told, "the interrupt names the check it stopped");
+}
+
+// ---- Story 24.3: the durable work record on the TUI surface -----------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tui_turn_leaves_one_begin_and_one_end() {
+    use rustain::domain::models::work_record as wr;
+    let Some(mut tui) = Tui::new("tui_work_record", |_| {
+        vec![vec![text("the answer"), ends(StopReason::EndTurn)]]
+    })
+    .await
+    else {
+        return;
+    };
+    tui.submit("hello").await;
+    tui.pump_to_end().await;
+    assert!(tui.seen.completed, "{:?}", tui.seen);
+    let mut files = Vec::new();
+    for entry in walkdir_records(&tui.ws.join(".claude/sessions")) {
+        files.push(entry);
+    }
+    assert_eq!(files.len(), 1, "one record for the one turn: {files:?}");
+    let record = wr::read(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(record.frames.first().map(|f| f.body.kind()), Some("begin"));
+    assert_eq!(record.frames.last().map(|f| f.body.kind()), Some("end"));
+    assert_eq!(record.begin().unwrap().agent.surface, wr::Surface::Tui);
+    assert_eq!(record.status, wr::Status::Ended(wr::EndOutcome::Completed));
+    // The real enforcing sandbox the session's own tools run under is stated plainly.
+    assert!(record.begin().unwrap().sandbox.enforcing);
+}
+
+/// AC2: the record names the agent that ran the task: two turns under two named active agents
+/// (and one under none) leave three records naming `reviewer`, `planner` and `rustain`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tui_turn_records_the_active_agent_that_ran_it() {
+    use rustain::domain::models::work_record as wr;
+    let agent = |name: &str| rustain::domain::models::ActiveAgent {
+        name: name.to_owned(),
+        file: PathBuf::from(format!("{name}.md")),
+        body: format!("You are {name}."),
+        allowed_tools: None,
+        exclude_tools: None,
+        model: None,
+    };
+    let Some(mut tui) = Tui::new("tui_work_record_agent", |_| {
+        vec![
+            vec![text("one"), ends(StopReason::EndTurn)],
+            vec![text("two"), ends(StopReason::EndTurn)],
+            vec![text("three"), ends(StopReason::EndTurn)],
+        ]
+    })
+    .await
+    else {
+        return;
+    };
+    for agent_for_turn in [Some(agent("reviewer")), Some(agent("planner")), None] {
+        tui.seen.completed = false;
+        tui.submit_as("hello", agent_for_turn).await;
+        tui.pump_to_end().await;
+        assert!(tui.seen.completed, "{:?}", tui.seen);
+    }
+    let mut records: Vec<_> = walkdir_records(&tui.ws.join(".claude/sessions"))
+        .iter()
+        .map(|file| wr::read(&std::fs::read(file).unwrap()).unwrap())
+        .collect();
+    records.sort_by_key(|r| r.begin().unwrap().agent.id.clone());
+    let agents: Vec<_> = records
+        .iter()
+        .map(|r| r.begin().unwrap().agent.id.clone())
+        .collect();
+    assert_eq!(agents, ["planner", "reviewer", "rustain"], "{agents:?}");
+}
+
+/// A permission-mode change between a task's provider calls appends a new sandbox snapshot of
+/// the new mode (the mode is read at each admission of the real turn producer).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_change_appends_a_sandbox_frame_on_the_tui_surface() {
+    use rustain::domain::models::work_record as wr;
+    let Some(mut tui) = Tui::new("tui_work_record_mode", |ws| {
+        used_tool_turn(vec![call(ws, "w", "Write")])
+    })
+    .await
+    else {
+        return;
+    };
+    let security = tui.security.clone();
+    *tui.provider.on_serve.lock().unwrap() = Some(Box::new(move |index| {
+        if index == 0 {
+            security.set_mode(PermissionMode::Plan);
+        }
+    }));
+    tui.submit("write it").await;
+    tui.pump_to_end().await;
+    let files = walkdir_records(&tui.ws.join(".claude/sessions"));
+    assert_eq!(files.len(), 1, "{files:?}");
+    let record = wr::read(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(record.begin().unwrap().mode, wr::Mode::Yolo);
+    let snapshots: Vec<_> = record
+        .frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            wr::Body::Sandbox(b) => Some((b.mode, b.sandbox.policy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, [(wr::Mode::Plan, wr::PolicyClass::ReadOnly)]);
+}
+
+fn walkdir_records(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "work-record") {
+                out.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().is_some_and(|x| x == "jsonl")),
+                );
+            } else {
+                out.extend(walkdir_records(&path));
+            }
+        }
+    }
+    out
 }

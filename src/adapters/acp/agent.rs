@@ -980,56 +980,66 @@ impl RustainAcpAgent {
             .as_ref()
             .and_then(crate::infrastructure::hooks::HookHost::scope_for_turn);
         let hook_gated = matches!(hook_scope, Some(turn::HookScope::Active(_)));
+        // Story 24.3: the task's durable work record, on this surface.
+        let work_scope = hooks.as_ref().map(|host| {
+            host.work_scope(
+                crate::domain::models::work_record::Surface::Acp,
+                &self.app_config,
+            )
+        });
         let mut turn_handle = tokio::spawn(crate::adapters::stop_signal::CHILD_CLEANUP.scope(
             self.child_cleanup.clone(),
             turn::REQUESTED_EFFORT.scope(
                 requested_effort,
-                turn::with_hooks(
-                    hook_scope,
-                    turn::run_turn_recorded(
-                        provider,
-                        messages,
-                        options,
-                        event_tx,
-                        security,
-                        tools.clone(),
-                        tool_scheduler.clone(),
-                        conversation.id.clone(),
-                        storage.clone(),
-                        conversation.capture(),
-                        activation_set,
-                        // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
-                        // rather than left silent. Measured at implementation and
-                        // re-measured at the 2026-09-13 code review: `grep -n
-                        // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
-                        // returns ZERO hits — this surface constructs no `ActiveAgent` and
-                        // exposes no field through which a client could supply one, so
-                        // there is no restriction to thread. ⛔ Not an oversight — the
-                        // absence is structural. Load-bearing-ness is proved by mutant
-                        // AC5(b), not by this comment: a fabricated `Some([Read])` here
-                        // turns this surface's existing suite RED.
-                        None,
-                        turn_cancel.clone(),
-                        ledger,
-                        resolved,
-                        None,
-                        0,
-                        None,
-                        session_key.clone(),
-                        TurnOrigin::Acp {
-                            session_id: session_key.clone(),
-                        },
-                        // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
-                        // ACP surface holds **no** `ContextPort` reference at all, so no
-                        // peer-origin context can enter an ACP turn and there is no bundle
-                        // to derive a taint bit from. ⛔ Not an oversight — peer context
-                        // injects on the local operator's interactive turn and nowhere
-                        // else, which is what FR151 asks for.
-                        false,
-                        Some(skill_activator),
-                        None,
-                        recording,
-                        route,
+                crate::infrastructure::runtime::work_record::with_work_record(
+                    work_scope,
+                    turn::with_hooks(
+                        hook_scope,
+                        turn::run_turn_recorded(
+                            provider,
+                            messages,
+                            options,
+                            event_tx,
+                            security,
+                            tools.clone(),
+                            tool_scheduler.clone(),
+                            conversation.id.clone(),
+                            storage.clone(),
+                            conversation.capture(),
+                            activation_set,
+                            // Story 19.28 AC5 / A16 item 1 — proven-correct `None`, stated
+                            // rather than left silent. Measured at implementation and
+                            // re-measured at the 2026-09-13 code review: `grep -n
+                            // "ActiveAgent\|agent_snapshot\|active_agent" adapters/acp/agent.rs`
+                            // returns ZERO hits — this surface constructs no `ActiveAgent` and
+                            // exposes no field through which a client could supply one, so
+                            // there is no restriction to thread. ⛔ Not an oversight — the
+                            // absence is structural. Load-bearing-ness is proved by mutant
+                            // AC5(b), not by this comment: a fabricated `Some([Read])` here
+                            // turns this surface's existing suite RED.
+                            None,
+                            turn_cancel.clone(),
+                            ledger,
+                            resolved,
+                            None,
+                            0,
+                            None,
+                            session_key.clone(),
+                            TurnOrigin::Acp {
+                                session_id: session_key.clone(),
+                            },
+                            // Story 18.4a scope boundary, ⚑ stated rather than left silent: the
+                            // ACP surface holds **no** `ContextPort` reference at all, so no
+                            // peer-origin context can enter an ACP turn and there is no bundle
+                            // to derive a taint bit from. ⛔ Not an oversight — peer context
+                            // injects on the local operator's interactive turn and nowhere
+                            // else, which is what FR151 asks for.
+                            false,
+                            Some(skill_activator),
+                            None,
+                            recording,
+                            route,
+                        ),
                     ),
                 ),
             ),
@@ -1324,6 +1334,7 @@ impl RustainAcpAgent {
                                 stream_failed = true;
                             } else if crate::domain::models::failover::is_failover_notice(&message)
                                 || message.starts_with(crate::domain::models::hooks::NOTICE_PREFIX)
+                                || message.starts_with(crate::domain::models::work_record::NOTICE_PREFIX)
                             {
                                 // Story 23.6 AC8: the same client-facing channel as every
                                 // other notice; recorded as a notice, never as answer text.
@@ -1413,6 +1424,11 @@ impl RustainAcpAgent {
                     "ACP: the cancelled turn producer did not stop within 15 s; aborted"
                 );
             }
+            // The producer is joined: its unadopted tool output is settled against what is
+            // accepted. The prompt's own failure stays the answer.
+            if let Err(e) = storage.settle_tool_outputs(&conversation_id).await {
+                tracing::error!("ACP: tool-output settlement failed: {e}");
+            }
             return Err(error);
         }
         if let Err(join_err) = turn_handle.await {
@@ -1463,6 +1479,21 @@ impl RustainAcpAgent {
             if let Err(e) = storage.save_conversation(&conv).await {
                 tracing::warn!(error = %e, "ACP: persisting assistant turn failed");
             }
+        }
+        // Story 23.3r: the producer is drained and the save decision is made, so whatever
+        // accepted history does not carry is settled before the prompt is answered. A history
+        // whose issuances cannot be read deletes nothing and is reported to the client.
+        if let Err(e) = storage.settle_tool_outputs(&conversation_id).await {
+            tracing::error!("ACP: tool-output settlement failed: {e}");
+            self.send_session_update(
+                session_id.clone(),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::from(format!(
+                        "Error: tool-output settlement failed ({e}); stored output is retained for recovery"
+                    )),
+                )),
+            )
+            .await?;
         }
 
         if turn_cancel.is_cancelled() {

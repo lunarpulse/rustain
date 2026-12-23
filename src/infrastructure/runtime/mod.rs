@@ -43,6 +43,7 @@ pub mod task_panel_bridge;
 pub mod team_proposal_bridge;
 #[cfg(unix)]
 pub mod team_send_cli;
+pub mod terminal_status_bridge;
 pub mod thread_open;
 pub(crate) mod ticket_bridge;
 pub mod transparency_bridge;
@@ -51,3 +52,4 @@ pub mod turn;
 pub mod turn_driver;
 #[cfg(feature = "session-visit")]
 pub mod visit_open;
+pub mod work_record;

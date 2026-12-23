@@ -44,6 +44,7 @@ impl<'a> ProfileLoader<'a> {
             preview: validated.preview,
             mcp_servers: Vec::new(),
             a2a_peers: Vec::new(),
+            a2a_server_allow_v1: false,
             include_builtin_tools: true,
         })
     }
@@ -85,6 +86,7 @@ impl<'a> ProfileLoader<'a> {
             preview: merged.preview,
             mcp_servers: Vec::new(),
             a2a_peers: Vec::new(),
+            a2a_server_allow_v1: false,
             include_builtin_tools: true,
         })
     }

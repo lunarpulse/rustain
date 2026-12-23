@@ -1,0 +1,24 @@
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   12205bd2c8e320f813036c54f18c0490654a3a8761f22c8c2769cb9c6ea21ebf5430 ·│
+│   task rustain-1797704119593640023-12f4cd8709a637ea · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220ba8829f3c138238290d47d1c2932bf80caa1df175e45d02ddaf99ed610f66c31 ·│
+│   task rustain-1797704119593735893-60880cc65680ca1e · task accepted and│
+│ ℹ Distribution board · story_assignment│
+│   attempted just now · 7 addressed│
+│     ● marcus-arch  delivered│
+│       item ri_GcyzsmYwuomJUun8_suc0tHsYmSmxDtC · arrival 1 · task│
+│   rustain-1797704108512216736-f6de6c2e4a870b8c · received│
+│     ✓ jun-dev      acknowledged│
+│       item ri_N6v6 delivered│
+│       item ri_knpy83DR0wsGbdeL3v4YbpbDaHe-dXc2 · arrival 1 · task│
+│   rustain-1797704108512597808-eafd754d62fd7fde · received│
+│     ● yuki-dev     delivered│
+│       item ri_3dXpBxiMQml2EVzWqEvbV5nfzLnbUFej · arrival 1 · task│
+│   rustain-1797704108512676596-575fcb8b934375ca · received│
+│     ✓ nina-ux      acknowledged│
+^X l Messages
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready      ^X d detach log: 19 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

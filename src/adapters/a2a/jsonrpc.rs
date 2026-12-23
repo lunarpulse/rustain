@@ -21,6 +21,29 @@ use super::error::A2aError;
 
 /// The A2A interface dialect, resolved per A2A spec §3.6.
 pub const A2A_PROTOCOL_VERSION: &str = "0.3";
+/// Major.Minor of a version spelling, the one grammar for card selection and
+/// listener negotiation: `major.minor` or `major.minor.patch`, ASCII digits only
+/// (no sign, no further component, no empty part). The patch is digit-checked,
+/// never parsed (spec §3.6), so any patch length is accepted; major and minor
+/// must fit a `u32`.
+#[must_use]
+pub fn a2a_version_pair(value: &str) -> Option<(u32, u32)> {
+    fn digits(value: &str) -> bool {
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    let mut parts = value.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if !digits(major) || !digits(minor) {
+        return None;
+    }
+    if parts.next().is_some_and(|patch| !digits(patch)) || parts.next().is_some() {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
 /// The request version header (or query key), per A2A spec §3.6.
 pub const A2A_VERSION_HEADER: &str = "A2A-Version";
 /// A2A spec §3.6 VersionNotSupportedError; never `-32001`, which is

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 /// Authority profile used when the runner mints this child's token.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegationProfile {
     /// Ordinary leaf child.
@@ -20,6 +20,10 @@ pub enum DelegationProfile {
     Child,
     /// Nested coordinator funded for exactly this many grandchildren.
     Coordinator { grandchild_count: usize },
+    /// Story 24.5: a leaf whose work is done by an operator-registered external ACP agent
+    /// (the profile name), governed through the same grant, reservation and cancellation as
+    /// any child. It holds no coordinator authority and never delegates.
+    External { profile: String },
 }
 
 impl DelegationProfile {

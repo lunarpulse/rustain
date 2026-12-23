@@ -5,8 +5,11 @@ import hashlib
 import contextlib
 import json
 import re
+import shutil
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 from conftest import MCP_FIXTURE, _write_mcp_json, _write_test_mcp_profile
@@ -133,8 +136,18 @@ reader.join()
 ALLOWED_AUX_KINDS = {"health_check", "probe", "discovery", "key_check", "models_dev", "title"}
 
 
+@pytest.fixture
+def sandbox_tmp():
+    """A directory the sandboxed MCP server can write: it may write the workspace and /tmp, nowhere else."""
+    path = Path(tempfile.mkdtemp(prefix="m9-", dir="/tmp"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 @contextlib.contextmanager
-def _mcp_scene(tmp_path, monkeypatch, name, turns, observations=None):
+def _mcp_scene(tmp_path, sandbox_tmp, monkeypatch, name, turns, observations=None):
     """Isolated native 80x24 TUI + loopback scene + tapped real MCP fixture.
 
     HOME, config, data and the checkout ``.env`` are isolated exactly as the tabs keeper does;
@@ -142,7 +155,7 @@ def _mcp_scene(tmp_path, monkeypatch, name, turns, observations=None):
     registers a credential-env provider block that would bypass the stub; its workspace
     ``mcp.json``, ``tests-mcp`` composite profile and fixture script are reused verbatim.
     """
-    home, workspace, scratch = tmp_path / "home", tmp_path / "workspace", tmp_path / "scratch"
+    home, workspace, scratch = tmp_path / "home", tmp_path / "workspace", sandbox_tmp / "scratch"
     for directory in (home, workspace, scratch):
         directory.mkdir()
     monkeypatch.setattr(harness, "TERM_ROWS", 24)
@@ -150,7 +163,7 @@ def _mcp_scene(tmp_path, monkeypatch, name, turns, observations=None):
     monkeypatch.setattr(harness, "ENV_FILE", tmp_path / "no-dotenv")
     monkeypatch.setattr(harness, "_load_env", lambda: {"TERM": "xterm-256color"})
 
-    tap_script, tap_log = tmp_path / "mcp_tap.py", tmp_path / "mcp-tap.jsonl"
+    tap_script, tap_log = tmp_path / "mcp_tap.py", sandbox_tmp / "mcp-tap.jsonl"
     tap_script.write_text(_TAP, encoding="utf-8")
     config = workspace / ".rustain"
     config.mkdir()
@@ -253,7 +266,7 @@ def _mcp_connected(tui, log):
                    "the fixture's tools/list response in the transport tap", timeout=20)
 
 
-def test_scene_mcp_echo_round_trip(tmp_path, monkeypatch):
+def test_scene_mcp_echo_round_trip(tmp_path, sandbox_tmp, monkeypatch):
     message = "PING-7F3A-ñ"
     prompt, tool_id, final = "relay the marker through echo", "toolu_mcp_echo_round_trip", "Echo relay complete."
     result_text = f"echo: {message}"
@@ -272,7 +285,7 @@ def test_scene_mcp_echo_round_trip(tmp_path, monkeypatch):
          "content": [{"type": "text", "text": final}]},
     ]
     observations = {"needles": needles, "tool_results": True}
-    with _mcp_scene(tmp_path, monkeypatch, "mcp-echo", turns, observations) as (tui, stub, log, persona, _scratch):
+    with _mcp_scene(tmp_path, sandbox_tmp, monkeypatch, "mcp-echo", turns, observations) as (tui, stub, log, persona, _scratch):
         _mcp_connected(tui, log)
         assert _tool_calls(log) == []
 
@@ -319,15 +332,15 @@ def test_scene_mcp_echo_round_trip(tmp_path, monkeypatch):
         assert "Decision: Permission" not in screen, screen
 
 
-def test_scene_mcp_writer_obeys_normal_and_plan_modes(tmp_path, monkeypatch):
+def test_scene_mcp_writer_obeys_normal_and_plan_modes(tmp_path, sandbox_tmp, monkeypatch):
     prompt_ok, prompt_plan = "write the approved marker file", "write the plan blocked marker file"
     content_ok, content_plan = "approved-marker-9c1", "plan-blocked-marker-4e7"
     done_ok, done_plan = "Approved write reported.", "Plan denial reported."
-    scratch_root = tmp_path / "scratch"
+    scratch_root = sandbox_tmp / "scratch"
     approved = scratch_root / "outside" / "normal-approved.txt"
     denied = scratch_root / "outside" / "plan-denied.txt"
-    # Relative to the workspace (the server's cwd) so the whole path fits the 80-column card.
-    approved_arg, denied_arg = "../scratch/outside/normal-approved.txt", "../scratch/outside/plan-denied.txt"
+    # Absolute: the sandboxed server may write /tmp, and the card squashes a wrapped path back together.
+    approved_arg, denied_arg = str(approved), str(denied)
     written = f"would-write path={approved_arg} bytes={len(content_ok)}"
     plan_reason = "Plan mode is active; you cannot modify state."
     plan_text = plan_reason + " Revise the plan or call exit_plan_mode."
@@ -344,7 +357,7 @@ def test_scene_mcp_writer_obeys_normal_and_plan_modes(tmp_path, monkeypatch):
          "content": [{"type": "text", "text": done_plan}]},
     ]
     observations = {"needles": {}, "tool_results": True}
-    with _mcp_scene(tmp_path, monkeypatch, "mcp-writer", turns, observations) as (tui, stub, log, persona, scratch):
+    with _mcp_scene(tmp_path, sandbox_tmp, monkeypatch, "mcp-writer", turns, observations) as (tui, stub, log, persona, scratch):
         assert scratch == scratch_root
         workspace = tmp_path / "workspace"
         # The target is outside the workspace yet strictly inside the owned scratch directory.

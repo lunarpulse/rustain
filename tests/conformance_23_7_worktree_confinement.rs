@@ -213,6 +213,7 @@ impl Env {
             landlock: LandlockProbe::detect(),
             host,
             inject_not_enforced: false,
+            macos: Default::default(),
         };
         let resolved = resolve_sandbox(&AppConfig::default(), &source, mode, &probe)
             .expect("the session sandbox resolves");

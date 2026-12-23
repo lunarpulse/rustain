@@ -33,7 +33,7 @@ pub const MAX_CARD_BYTES: usize = 96 * 1024;
 /// before signing so a near-cap unsigned card cannot become an over-cap served
 /// card. Changes to the peer-id or JWS encoding must update this bound.
 const MAX_SIGNATURE_OVERHEAD_BYTES: usize = 256;
-const MAX_UNSIGNED_CARD_BYTES: usize = MAX_CARD_BYTES - MAX_SIGNATURE_OVERHEAD_BYTES;
+pub const MAX_UNSIGNED_CARD_BYTES: usize = MAX_CARD_BYTES - MAX_SIGNATURE_OVERHEAD_BYTES;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

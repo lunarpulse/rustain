@@ -486,13 +486,11 @@ RUSTAIN_TUI_BINARY=$PWD/target/debug/rustain pytest tests_tui/ -m core \
 - Every skip in the core lane must be listed with a reason that names its owner row in `tests_tui/skip-allowlist.json` (key `<module>::<test name>`; the file is `{}` while nothing may skip). An unlisted skip and a listed test that did not skip (stale entry) both fail the lane (`.github/scripts/check-tui-skips.py <junit.xml>... <allowlist.json>`; several JUnit files are judged as one union).
 - The `python-tui-results` artifact holds `tui-results.xml` (JUnit) and `tui-results.log` (pytest output with `--durations=0`).
 
-### Scheduled TUI nightly
+### Local TUI nightly
 
-`.github/workflows/nightly-tui.yml` is scheduled on the default branch daily at
-**03:17 UTC** (`17 3 * * *`) and also supports manual `workflow_dispatch` on
-branches. It does not run on PRs, pushes or tags. Both triggers run the same two
-debug passes within one 45-minute job; a dispatch is diagnostic, not evidence
-that the schedule was delivered.
+There is no hosted TUI nightly (owner decision D-139): the plain pass is a manual
+pre-tag step in `RELEASING.md`, and the federation pass runs on demand. Both
+run the same two debug passes through the shared runner.
 
 | Pass | Exact lane filter | Profile and limit |
 |---|---|---|
@@ -519,7 +517,7 @@ python3 .github/scripts/run-nightly-tui.py --lane federation \
 Each pass owns its `result.xml`, `pytest.log` and `captures/`; plain also owns
 `j21/` and federation `19-20c/`. The runner takes an absolute debug executable
 and fresh absolute result root, never a fallback binary. Do not change or rebuild
-that executable during the pass. The workflow retains only allowlisted results.
+that executable during the pass. The runner retains only allowlisted results.
 
 Plain retains the 20.9j sign-in link test (both herdr and screen profiles in one
 case), the 20.9g relock/relogin case, and 21.7 History. Neither nightly nor PR

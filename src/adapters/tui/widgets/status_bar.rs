@@ -10,6 +10,15 @@ use crate::adapters::tui::widgets::chat_pane::virtual_scroll::offset_to_message_
 use crate::adapters::tui::widgets::model_selector::humanize_ctx;
 use crate::domain::models::{ActiveProfileSnapshot, PermissionMode, StatusState, UsageInfo};
 use crate::infrastructure::clock_util::now_unix;
+use unicode_segmentation::UnicodeSegmentation as _;
+
+/// Cells the painter spends on `text`: Ratatui's `Paragraph` places one grapheme at a time,
+/// so the total is the sum of per-grapheme widths (what `geom::clip` also budgets), which can
+/// exceed the whole-string width for mixed-script runs (Arabic lam-alef pairs, for one). Every
+/// width the left row is laid out with must be this one, or prediction and paint drift apart.
+fn painted(text: &str) -> usize {
+    text.graphemes(true).map(geom::cells).sum()
+}
 
 /// Render the status bar with model name, current status, scroll position, and permission mode.
 // Covers: FR38, UX-DR76, UX-DR93
@@ -360,7 +369,7 @@ pub fn render(
 
     let (mut left_width, mut model_width) = (0, 0);
     for (index, span) in left_spans.iter().enumerate() {
-        let width = geom::cells(&span.content);
+        let width = painted(&span.content);
         left_width += width;
         if index == model_span_index {
             model_width = width;
@@ -376,29 +385,87 @@ pub fn render(
         });
     let reserved_width = reminder.as_deref().map_or(0, |text| geom::cells(text) + 1)
         + cue.as_deref().map_or(0, |text| geom::cells(text) + 1);
-    // Story 22.2: the effort chip is whole or absent. Under pressure its full words give
-    // way to the compact code, and then the whole chip (with its separator) to the facts
-    // that must stay; a marker is never painted alone and the chip is never half clipped.
+    // The focused tool's `[Enter] Inspect` cue (one gap cell included) is reserved against
+    // the flexible model before the tail is admitted.
+    let inspect_cells = current_hint
+        .filter(|hint| {
+            crate::adapters::tui::keymap::render_tips::inspect_tip().as_deref() == Some(*hint)
+        })
+        .map_or(0, |hint| geom::cells(hint) + 1);
+    // Story 22.2: the effort chip is whole or absent. It is the lowest-priority fact (UX
+    // addendum D5): the `^X menu` tail, then the `Log !N` badge, outrank it. The forms are
+    // tried widest first (spelled out, compact code, absent) and the first that keeps every
+    // fact the chip-free row would paint wins. `admits` mirrors the admission code below
+    // (inspect reservation, model clip, tail, hint, badge) so the two cannot drift; a marker
+    // is never painted alone and the chip is never half clipped. When the chip-free row
+    // paints neither tail nor badge there is nothing to protect and the model stays the
+    // flexible part, as before.
     if let Some((index, compact)) = effort_forms {
-        let needed = |spans: &[Span], model: usize| {
-            spans
-                .iter()
-                .map(|span| geom::cells(&span.content))
-                .sum::<usize>()
-                - model
-                + reserved_width
+        let width = usize::from(area.width);
+        let tail_cells = badges.tail.text().map_or(0, |tail| geom::cells(&tail) + 1);
+        let badge_cells =
+            notice_badge_text(unseen_notices).map_or(0, |badge| geom::cells(&badge) + 1);
+        let hint_cells = current_hint.map_or(0, geom::cells);
+        let model_label = left_spans[model_span_index].content.to_string();
+        // (tail painted, badge painted) for a row of `left` cells whose model takes `model`.
+        let admits = |left: usize, model: usize| -> (bool, bool) {
+            let rest = left - model + reserved_width;
+            let inspect = if rest + inspect_cells <= width {
+                inspect_cells
+            } else {
+                0
+            };
+            // The renderer's own clip, measured: a prefix can be narrower than its budget.
+            let budget = width.saturating_sub(rest + inspect);
+            let kept = if model > budget {
+                painted(geom::clip(&model_label, budget))
+            } else {
+                model
+            };
+            let left = left - model + kept;
+            let tail = tail_cells > 0 && left + reserved_width + inspect + tail_cells <= width;
+            let bar = width.saturating_sub(reserved_width + if tail { tail_cells } else { 0 });
+            let hint = current_hint.is_some() && left + 1 + hint_cells <= bar;
+            let badge = badge_cells > 0
+                && left + badge_cells + if hint { 1 + hint_cells } else { 0 } <= bar;
+            (tail, badge)
         };
-        if needed(&left_spans, model_width) > usize::from(area.width) {
-            let before = geom::cells(&left_spans[index].content);
-            left_spans[index].content = compact.into();
-            left_width -= before - geom::cells(&left_spans[index].content);
-        }
-        if needed(&left_spans, model_width) > usize::from(area.width) {
-            let dropped = geom::cells(&left_spans[index].content)
-                + geom::cells(&left_spans[index - 1].content);
-            left_spans[index].content = "".into();
-            left_spans[index - 1].content = "".into();
-            left_width -= dropped;
+        let marker_cells = painted(&left_spans[index - 1].content);
+        let current_cells = painted(&left_spans[index].content);
+        let others = left_spans
+            .iter()
+            .map(|span| painted(&span.content))
+            .sum::<usize>()
+            - marker_cells
+            - current_cells;
+        let protected = admits(others, model_width);
+        let keeps = |chip: usize| {
+            if protected == (false, false) {
+                others + chip - model_width + reserved_width <= width
+            } else {
+                let now = admits(others + chip, model_width);
+                (!protected.0 || now.0) && (!protected.1 || now.1)
+            }
+        };
+        let compact_cells = painted(&compact);
+        let (form, chip_cells) = if keeps(marker_cells + current_cells) {
+            (None, current_cells)
+        } else if keeps(marker_cells + compact_cells) {
+            (Some(compact), compact_cells)
+        } else {
+            (Some(String::new()), 0)
+        };
+        if let Some(form) = form {
+            left_spans[index].content = form.into();
+            if chip_cells == 0 {
+                left_spans[index - 1].content = "".into();
+            }
+            let kept = if chip_cells == 0 {
+                0
+            } else {
+                marker_cells + chip_cells
+            };
+            left_width -= marker_cells + current_cells - kept;
         }
     }
     // The role is mandatory, its explanation is not: keep the complete state
@@ -406,18 +473,18 @@ pub fn render(
     if let Some(index) = attached_role_span {
         let core_width = left_spans[..optional_start]
             .iter()
-            .map(|span| geom::cells(&span.content))
+            .map(|span| painted(&span.content))
             .sum::<usize>()
-            + geom::cells(&left_spans[optional_end].content)
-            + geom::cells(&left_spans[optional_end + 1].content);
+            + painted(&left_spans[optional_end].content)
+            + painted(&left_spans[optional_end + 1].content);
         let deficit =
             (core_width - model_width + reserved_width).saturating_sub(usize::from(area.width));
         if deficit > 0 {
-            let old_width = geom::cells(&left_spans[index].content);
+            let old_width = painted(&left_spans[index].content);
             let budget = old_width.saturating_sub(deficit).max("read-only".len());
             left_spans[index].content =
                 geom::ellipsize("read-only — another client holds write", budget, "…");
-            left_width -= old_width - geom::cells(&left_spans[index].content);
+            left_width -= old_width - painted(&left_spans[index].content);
         }
     }
     // If context/budget details alone would crowd state/counters, let them
@@ -434,34 +501,29 @@ pub fn render(
         let bound = fact.split(" —").next().unwrap_or(fact);
         let core_width = left_spans[..optional_start]
             .iter()
-            .map(|span| geom::cells(&span.content))
+            .map(|span| painted(&span.content))
             .sum::<usize>()
-            + geom::cells(sep)
-            + geom::cells(bound);
+            + painted(sep)
+            + painted(bound);
         let deficit =
             (core_width - model_width + reserved_width).saturating_sub(usize::from(area.width));
         if deficit > 0 {
-            let old_width = geom::cells(&left_spans[index].content);
+            let old_width = painted(&left_spans[index].content);
             let title = left_spans[index].content.to_string();
             left_spans[index].content =
                 geom::ellipsize(&title, old_width.saturating_sub(deficit), "…")
                     .into_owned()
                     .into();
-            left_width -= old_width - geom::cells(&left_spans[index].content);
+            left_width -= old_width - painted(&left_spans[index].content);
         }
     }
     // A focused tool has no Stage marker in this slice: fit its compact,
     // registry-derived discovery cue using the existing flexible model slot.
     // State/counters/mode/host/log/decision facts still win; if those leave
     // insufficient room, omit the cue whole rather than displacing a fact.
-    let inspect_width = current_hint
-        .filter(|hint| {
-            crate::adapters::tui::keymap::render_tips::inspect_tip().as_deref() == Some(*hint)
-        })
-        .map_or(0, |hint| geom::cells(hint) + 1);
     let inspect_width =
-        if left_width - model_width + reserved_width + inspect_width <= usize::from(area.width) {
-            inspect_width
+        if left_width - model_width + reserved_width + inspect_cells <= usize::from(area.width) {
+            inspect_cells
         } else {
             0
         };
@@ -471,7 +533,7 @@ pub fn render(
         let label = left_spans[model_span_index].content.to_mut();
         let end = geom::clip(label, model_budget).len();
         label.truncate(end);
-        left_width -= model_width - geom::cells(label);
+        left_width -= model_width - painted(label);
     }
     let required_width = left_width + reserved_width + inspect_width;
     // Key hints yield whole before state, tokens, mode/host, log or decision
@@ -1804,6 +1866,380 @@ mod tests {
                 "{width}: a lone marker: {row}"
             );
         }
+    }
+
+    /// Story 22.2 (D5): the chip is the lowest-priority fact. The real 80x24 default session
+    /// (model, token counts, profile, a model that offers no tier so the chip reads `effort D`)
+    /// must still paint the `Log !N` badge and the `^X menu` tail: the chip yields first.
+    #[test]
+    fn story22_2_the_effort_chip_yields_before_the_log_badge_and_the_menu_tail_at_80() {
+        use crate::adapters::tui::effort::{EffortView, ViewFacts};
+        use crate::domain::models::profile::ProfileIdentityColor;
+        use crate::domain::models::reasoning::{Adjustment, ResolvedReasoning};
+        let mut view = EffortView::default();
+        view.store(
+            ViewFacts {
+                conversation: "c".into(),
+                own: None,
+                configured: Default::default(),
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+                sent: None,
+                running: false,
+            },
+            ResolvedReasoning {
+                requested: Default::default(),
+                effective: Default::default(),
+                adjustment: None,
+            },
+            Some(Adjustment::NotYetSupported),
+        );
+        let usage = UsageInfo {
+            input_tokens: 190,
+            output_tokens: 8,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            reasoning_tokens: None,
+            counters_observed: false,
+        };
+        let profile = ActiveProfileSnapshot {
+            name: "coding".into(),
+            identity_color: ProfileIdentityColor(4),
+            preview: false,
+        };
+        let draw = |unseen: u64, turned: bool, chip: bool| {
+            let mut t = Terminal::new(TestBackend::new(80, 1)).unwrap();
+            let theme = Theme::dark();
+            t.draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    "anthropic/claude-sonnet-4-6",
+                    None,
+                    &StatusState::Idle,
+                    &theme,
+                    0,
+                    &[],
+                    0,
+                    20,
+                    PermissionMode::Normal,
+                    turned.then_some(&usage),
+                    0,
+                    false,
+                    None,
+                    false,
+                    true,
+                    0,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(&profile),
+                    false,
+                    None,
+                    LogAwareness::Hidden,
+                    NoticeBadges {
+                        unseen,
+                        effort: if chip { view.chip() } else { None },
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+            row_text(t.backend().buffer())
+        };
+        // J21 `notify`: a fresh session with one unseen warning keeps its badge and tail.
+        let control = draw(1, false, false);
+        assert!(control.contains("Log !1"), "control, badge fits: {control}");
+        assert!(
+            control.trim_end().ends_with("^X menu"),
+            "control: {control}"
+        );
+        let row = draw(1, false, true);
+        assert!(row.contains("Log !1"), "badge kept: {row}");
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
+        // J21 `keys`: after a turn (token counts) the tail is still the rightmost segment.
+        let control = draw(0, true, false);
+        assert!(
+            control.trim_end().ends_with("^X menu"),
+            "control: {control}"
+        );
+        let row = draw(0, true, true);
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
+        // ... even while an unseen warning (whose badge cannot fit beside it) is counted.
+        let row = draw(1, true, true);
+        assert!(row.trim_end().ends_with("^X menu"), "tail kept: {row}");
+    }
+
+    /// One status row of `width` cells with a model name of `model_len` cells.
+    fn draw_fit(
+        width: u16,
+        model: &dyn Fn(usize) -> String,
+        model_len: usize,
+        hint: Option<&str>,
+        unseen: u64,
+        effort: Option<NoticeBadges>,
+    ) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        let theme = Theme::dark();
+        let model = model(model_len);
+        let badges = NoticeBadges {
+            unseen,
+            ..effort.unwrap_or_default()
+        };
+        t.draw(|frame| {
+            render(
+                frame,
+                frame.area(),
+                &model,
+                None,
+                &StatusState::Idle,
+                &theme,
+                0,
+                &[],
+                0,
+                20,
+                PermissionMode::Normal,
+                None,
+                0,
+                false,
+                None,
+                false,
+                true,
+                0,
+                hint,
+                0,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                None,
+                LogAwareness::Hidden,
+                badges,
+            );
+        })
+        .unwrap();
+        row_text(t.backend().buffer())
+    }
+
+    /// Story 22.2 (D5): over every model length, at both chip widths, with and without a
+    /// contextual hint (the focused tool's `[Enter] Inspect` and a plain one), the chip never
+    /// costs the row the `^X menu` tail or the `Log !N` badge the chip-free row paints.
+    /// Returns, per (width, hint, unseen), the model lengths where the chip-free row paints
+    /// the tail and the badge and the chip row painted `form`.
+    fn chip_priority_sweep(
+        width: u16,
+        model: &dyn Fn(usize) -> String,
+        hint: Option<&str>,
+        unseen: u64,
+        form: &str,
+    ) -> (Vec<usize>, Vec<usize>) {
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let chip = effort_chip(Reasoning::Effort(Effort::High));
+        let (mut chipped, mut badge_only) = (Vec::new(), Vec::new());
+        for len in 1..usize::from(width) {
+            let bare = draw_fit(width, model, len, hint, unseen, None);
+            let with = draw_fit(width, model, len, hint, unseen, Some(chip));
+            let (tail, badge) = (bare.contains("^X menu"), bare.contains("Log !"));
+            assert!(
+                !tail || with.contains("^X menu"),
+                "{width} {hint:?} {unseen} len {len}: chip cost the tail\n{bare}\n{with}"
+            );
+            assert!(
+                !badge || with.contains("Log !"),
+                "{width} {hint:?} {unseen} len {len}: chip cost the badge\n{bare}\n{with}"
+            );
+            let painted = with.contains("effort");
+            assert!(
+                !painted
+                    || with.contains(" │ effort H? │")
+                    || with.contains("effort high selected, unverified"),
+                "{width} len {len}: a half-clipped chip\n{with}"
+            );
+            // The status fact outranks every optional segment: a chip never costs the row it.
+            assert!(
+                !bare.contains("Ready") || with.contains("Ready"),
+                "{width} {hint:?} {unseen} len {len}: chip cost the status\n{bare}\n{with}"
+            );
+            if tail && badge && with.contains(form) {
+                chipped.push(len);
+            }
+            if badge && !tail {
+                badge_only.push(len);
+                assert!(with.contains("Log !"), "badge-only boundary\n{with}");
+            }
+        }
+        (chipped, badge_only)
+    }
+
+    #[test]
+    fn story22_2_the_chip_never_displaces_the_tail_or_badge_with_or_without_a_hint() {
+        let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
+        for hint in [None, Some(inspect.as_str()), Some("^X d detach · i type")] {
+            for unseen in [0, 1] {
+                chip_priority_sweep(80, &|n| "m".repeat(n), hint, unseen, "effort H?");
+                chip_priority_sweep(120, &|n| "m".repeat(n), hint, unseen, "effort H?");
+            }
+        }
+    }
+
+    /// The renderer clips the model to a whole-grapheme prefix that can be narrower than its
+    /// budget; the fit prediction must measure that prefix, not assume the budget is used
+    /// (RTL ligature pairs, CJK and combining sequences, at the narrowest bars too).
+    #[test]
+    fn story22_2_the_chip_budget_measures_the_clipped_model_of_wide_glyphs() {
+        for unit in ["لا", "界", "e\u{301}", "👨\u{200d}👩"] {
+            for width in [36, 44, 80, 120] {
+                for unseen in [0, 1] {
+                    chip_priority_sweep(width, &|n| unit.repeat(n), None, unseen, "effort H?");
+                }
+            }
+        }
+    }
+
+    /// Ratatui paints one grapheme at a time, so a mixed-script model (Arabic lam-alef pairs
+    /// are one cell as a string but two as graphemes) consumes more cells than its string
+    /// width. At 120 columns `لا`×10 + `m`×59 with a spelled-out chip used to leave the paint
+    /// 10 cells short: the predictor admitted the wide chip and the tail, and ` │ Ready` was cut.
+    #[test]
+    fn story22_2_the_chip_fit_uses_the_painters_grapheme_cell_accounting() {
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let mixed = |n: usize| "لا".repeat(n.min(10)) + &"m".repeat(n.saturating_sub(10));
+        let chip = effort_chip(Reasoning::Effort(Effort::High));
+        let row = draw_fit(120, &mixed, 69, None, 0, Some(chip));
+        assert!(row.contains("Ready"), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        for width in [60, 80, 120] {
+            for unseen in [0, 1] {
+                chip_priority_sweep(width, &mixed, None, unseen, "effort H?");
+            }
+        }
+    }
+
+    /// At 120 columns the spelled-out chip may not cost the tail or badge: a row the chip-free
+    /// form fits with both, whose spelled-out chip would not, takes the compact code instead
+    /// of dropping them (or clipping the model).
+    #[test]
+    fn story22_2_a_wide_chip_that_would_cost_the_tail_falls_back_to_the_compact_code() {
+        let (compact, _) = chip_priority_sweep(120, &|n| "m".repeat(n), None, 1, " │ effort H? │");
+        assert!(!compact.is_empty(), "no compact fallback row at 120");
+        let (wide, _) = chip_priority_sweep(
+            120,
+            &|n| "m".repeat(n),
+            None,
+            1,
+            "effort high selected, unverified",
+        );
+        assert!(
+            !wide.is_empty(),
+            "the wide chip must still show where there is room"
+        );
+        assert!(
+            compact.iter().all(|len| !wide.contains(len)),
+            "{compact:?} {wide:?}"
+        );
+    }
+
+    /// With the focused tool's `[Enter] Inspect` cue the hint, tail and badge together fit a
+    /// row exactly; the chip must give way to that budget, not to the later reservation.
+    #[test]
+    fn story22_2_the_chip_budget_includes_the_inspect_hint() {
+        let inspect = crate::adapters::tui::keymap::render_tips::inspect_tip().unwrap();
+        let (chipped, _) =
+            chip_priority_sweep(80, &|n| "m".repeat(n), Some(&inspect), 1, "effort H?");
+        let (tight, _) =
+            chip_priority_sweep(80, &|n| "m".repeat(n), Some(&inspect), 1, "[Enter] Inspect");
+        assert!(!tight.is_empty(), "hint, tail and badge never fit at 80");
+        assert!(
+            !chipped.is_empty(),
+            "the chip still shows where there is room"
+        );
+    }
+
+    /// When only the badge fits beside the row (the tail cannot), the chip yields to the badge.
+    #[test]
+    fn story22_2_a_badge_only_row_keeps_its_badge_over_the_chip() {
+        let (_, badge_only) = chip_priority_sweep(80, &|n| "m".repeat(n), None, 1, "effort H?");
+        assert!(!badge_only.is_empty(), "no badge-only boundary row at 80");
+    }
+
+    /// The hosted 120x30 row (model, Normal, ctx 0/1m, Ready, `coding` profile): the
+    /// chip-free row is 82 cells, the tail 8, the spelled-out chip 34 (124 in all), so the
+    /// tail wins at 120 and the chip takes the compact code; at exactly 124 it spells out.
+    #[test]
+    fn story22_2_the_spelled_out_chip_appears_exactly_when_it_fits_beside_the_tail() {
+        use crate::domain::models::profile::ProfileIdentityColor;
+        use crate::domain::models::reasoning::{Effort, Reasoning};
+        let profile = ActiveProfileSnapshot {
+            name: "coding".into(),
+            identity_color: ProfileIdentityColor(4),
+            preview: false,
+        };
+        let draw = |width: u16, effort: Option<NoticeBadges>| {
+            let mut t = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            let theme = Theme::dark();
+            t.draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    "openrouter/anthropic/claude-opus-4.7",
+                    None,
+                    &StatusState::Idle,
+                    &theme,
+                    0,
+                    &[],
+                    0,
+                    20,
+                    PermissionMode::Normal,
+                    None,
+                    1_000_000,
+                    false,
+                    None,
+                    false,
+                    true,
+                    0,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(&profile),
+                    false,
+                    None,
+                    LogAwareness::Hidden,
+                    effort.unwrap_or_default(),
+                );
+            })
+            .unwrap();
+            row_text(t.backend().buffer())
+        };
+        let low = effort_chip(Reasoning::Effort(Effort::Low));
+        let bare = draw(120, None);
+        assert_eq!(
+            geom::cells(bare.split("^X menu").next().unwrap().trim_end()),
+            82,
+            "{bare}"
+        );
+        let row = draw(120, Some(low));
+        assert!(row.contains(" │ effort L? │ ctx: 0/1m (0%)"), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        let row = draw(123, Some(low));
+        assert!(row.contains(" │ effort L? │ "), "{row}");
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
+        let row = draw(124, Some(low));
+        assert!(
+            row.contains(" │ effort low selected, unverified │ "),
+            "{row}"
+        );
+        assert!(row.trim_end().ends_with("^X menu"), "{row}");
     }
 
     #[test]

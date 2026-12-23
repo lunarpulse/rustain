@@ -5,6 +5,7 @@ mod peer_delivery;
 mod topic;
 mod transport;
 mod wire;
+pub mod work_receipt;
 
 pub use conversation::{
     Answer, ArrivalVerdict, ContentArrival, ContentBody, ConversationHost, ConversationLink,
@@ -30,5 +31,5 @@ pub use transport::RapTransport;
 pub use wire::{
     ATTACH_PROOF_DOMAIN, AgentSigner, RAP_DOMAIN, ReplayReservation, ReplayWindow, VerifyError,
     attach_proof_transcript, entry_hash, sign_envelope, verify_attach_proof, verify_envelope,
-    verify_envelope_reserved,
+    verify_envelope_reserved, verify_work_receipt,
 };

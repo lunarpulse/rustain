@@ -1,6 +1,6 @@
 [package]
 name = "rustain"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.91"
 description = "A fast, extensible, terminal-native AI coding agent"
@@ -24,6 +24,12 @@ path = "tests/common/fake_mcp_server.rs"
 test = true
 bench = false
 required-features = ["test-fake-mcp"]
+[[bin]]
+name = "acp-fixture-peer"
+path = "tests/common/acp_fixture_peer.rs"
+test = false
+bench = false
+required-features = ["test-acp-fixture"]
 [[bin]]
 name = "startup-panic-harness"
 path = "tests/common/startup_panic_harness.rs"
@@ -85,6 +91,11 @@ path = "tests/p2p/main.rs"
 # log, or read/reset process-global `test-instrumentation` counters (PROVIDER_CTOR_COUNT,
 # load_count, lock acquisitions, TAINT_GATE_*). Exact-value assertions on process state
 # are only sound with the process to themselves, so each keeps its own binary.
+
+[[test]]
+name = "acp_client_24_5"
+path = "tests/acp_client_24_5.rs"
+required-features = ["test-acp-fixture"]
 
 [[test]]
 name = "a2a_server_exec"
@@ -153,6 +164,10 @@ path = "tests/conformance_19_18e_a2a_task_continuity.rs"
 [[test]]
 name = "a2a_config"
 path = "tests/a2a_config.rs"
+
+[[test]]
+name = "conformance_26_6_a2a_v1_server"
+path = "tests/conformance_26_6_a2a_v1_server.rs"
 
 [[test]]
 name = "conformance_18_3a_e_apply_surface"
@@ -465,6 +480,10 @@ web-fetch = ["dep:mime", "dep:reqwest"]
 # to name `StreamableHttpError<reqwest::Error>` when classifying HTTP failures
 # (AC6). Adds zero crates — see the dependency comment.
 mcp = ["dep:rmcp", "dep:reqwest13", "dep:rustls"]
+# Story 24.5: the stdio ACP peer fixture binary, the integration tests that drive it and the
+# host-side fault seams they use. Test-only: not in `default` and not in any release set, so
+# an ordinary build neither compiles nor installs the fixture.
+test-acp-fixture = ["sandbox"]
 test-fake-mcp = ["mcp", "rmcp/server", "rmcp/transport-streamable-http-server", "dep:axum"]
 # Story 23.11 (ADR-23-11-01, D-77): fail-closed, loopback-only OAuth for MCP
 # Streamable HTTP servers. Not in `default` and not in the release set; no new

@@ -140,10 +140,31 @@ pub fn cost_for_model_tokens(
     tokens_out: u32,
     pricing: &HashMap<String, PricingConfig>,
 ) -> Option<f64> {
+    cost_for_model_usage(
+        model,
+        &TokenUsage {
+            tokens_in,
+            tokens_out,
+            parent_ctx: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
+        },
+        pricing,
+    )
+}
+
+/// Cost in USD of `usage` on `model`, with a ledger row's arithmetic: cache-creation, cache-read
+/// and reasoning tokens are priced at their own rates ([`cost_for_pricing`]). `None` when the
+/// model has no pricing entry. The one path the Agents panel and a delegated child's record use
+/// (DF-EVAL-2-AGENTS-PANEL-COST-NO-CACHE).
+pub fn cost_for_model_usage(
+    model: &str,
+    usage: &TokenUsage,
+    pricing: &HashMap<String, PricingConfig>,
+) -> Option<f64> {
     let p = crate::domain::services::pricing_resolver::lookup_pricing(pricing, model)?;
-    let input_rate = p.input_per_million / 1_000_000.0;
-    let output_rate = p.output_per_million / 1_000_000.0;
-    Some(tokens_in as f64 * input_rate + tokens_out as f64 * output_rate)
+    Some(cost_for_pricing(p, usage))
 }
 
 /// Aggregate `entries` into per-model totals + cumulative cost, collecting

@@ -1,0 +1,24 @@
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220a8d860405806a8415ffd7a1c107ab9b08c8792963af9753f9b04891a9edd6558 ·│
+│   task rustain-1797704219388595623-6dde0146b713f70a · task accepted and│
+│ ⚠ → outbound ✓ accepted via A2A · peer│
+│   1220fad3b2a82228b6e99340a0e9368f2d16c2db98acff90731cae4f85b091e4ad29 ·│
+│   task rustain-1797704219388868303-c534438bc7bc9560 · task accepted and│
+│ ℹ Distribution board · status_request│
+│   attempted just now · 3 addressed│
+│     jun-dev     PAY-7 acknowledged│
+│                 Source: manually shared (jun-dev's policy:│
+│                 status) [agent-composed]│
+│   Distribution board · status_request│
+│   attempted just now · 3 addressed│
+│     jun-dev     PAY-7 acknowledged│
+│                 Source: manually shared (jun-dev's policy:│
+│                 status) [agent-composed]│
+│     yuki-dev    PAY-9│
+│                 (limited detail — yuki-dev shares minimal)│
+│                 Source: manually shared (yuki-dev's policy:│
+Decisions 1
+ (daemon) │ attached │ Normal │ ↑61 ↓14 │ Ready       Needs you (1) ^X q log: 33
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
