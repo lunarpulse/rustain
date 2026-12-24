@@ -54,10 +54,13 @@ surfaces provide held-message decisions and a conversation read/compose view;
 use `/talk <peer>` to open a peer conversation. The sender's
 [CLI](p2p.md#paired-conversation) cannot release a held item.
 
-The daemon keeps a private sender attempt record under the user data directory.
-If it cannot open that record safely, conversation stays off. Receipts report
-only observed milestones, not completion; after ambiguous provider dispatch
-the sender can remain at its last confirmed milestone and later become unknown.
+The daemon keeps a private sender attempt record per workspace under the user
+data directory (`conversation/<scope id>/`, where the scope is a random ID kept
+in `conversation/scopes/`). If it cannot open the scope or that record safely,
+conversation stays off; a record at the old `conversation/` path is not read.
+Receipts report only observed milestones, not completion; after ambiguous
+provider dispatch the sender can remain at its last confirmed milestone and
+later become unknown.
 
 ## The load-bearing fact: supervisors run the **foreground** entrypoint
 

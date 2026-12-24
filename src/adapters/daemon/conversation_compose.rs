@@ -13,8 +13,9 @@
 //!   are on (Story 27.5, `conversation_receiver`);
 //! * the **wire** on the ingress, answering hello/content/receipt frames of confirmed
 //!   pairings, with the writer's consent card as the enforced sender consent;
-//! * the **sender link** (private attempt store under the user data dir) on the transport
-//!   owner, so `rustain peer send` and the tool use the same link;
+//! * the **sender link** (private attempt store, one per workspace, under the user data
+//!   dir's conversation namespace) on the transport owner, so `rustain peer send` and the
+//!   tool use the same link;
 //! * the **conversation tool**, advertised to this daemon's agent;
 //! * the **receipt publisher**, which tells a sender what happened to its message after the
 //!   immediate verdict (held, released, admitted, refused), body-free.
@@ -29,6 +30,7 @@ use std::sync::Arc;
 use super::conversation_receiver::{build, ensure_marker, startup};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
+use crate::adapters::conversation::scope::SessionScope;
 use crate::adapters::conversation_attempt_store::FileAttemptStore;
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,
@@ -46,8 +48,10 @@ mod tests;
 pub(super) struct ConversationDeps {
     pub server: Arc<AttachServer>,
     pub selection: crate::domain::models::profile::ProfileSelection,
-    /// Where the private sender record lives. `None` (every real daemon) is the user data
-    /// dir's private conversation directory, created only once conversation is enabled.
+    /// The conversation root: the first-start marker lives here, the workspace's scope
+    /// record under `scopes/` and its sender record under `<scope>/`. `None` (every real
+    /// daemon) is the user data dir's private conversation directory, created only once
+    /// conversation is enabled.
     pub attempts_dir: Option<std::path::PathBuf>,
 }
 
@@ -66,9 +70,9 @@ fn wall_ms() -> i64 {
 /// Compose the conversation if, and only if, the operator's profile enables it.
 ///
 /// Returns `None` (and binds nothing) when conversation is off or cannot be composed
-/// safely: an attempt store that cannot be opened (another daemon owns it, an unreadable
-/// file) leaves conversation off and says why, instead of sending without a durable
-/// record.
+/// safely: a workspace scope that cannot be opened, or an attempt store that cannot be
+/// opened (another daemon owns it, an unreadable file), leaves conversation off and says
+/// why, instead of sending without a durable record.
 pub(super) fn compose(
     deps: &ConversationDeps,
     workspace: &Path,
@@ -82,7 +86,7 @@ pub(super) fn compose(
     if !loaded.policy.enabled() {
         return None;
     }
-    let attempts_dir = match deps
+    let root = match deps
         .attempts_dir
         .clone()
         .map_or_else(crate::infrastructure::paths::conversation_attempts_dir, Ok)
@@ -93,7 +97,21 @@ pub(super) fn compose(
             return None;
         }
     };
-    let store: Arc<dyn AttemptStore> = match FileAttemptStore::open(&attempts_dir) {
+    let scope = match SessionScope::open(&root, workspace) {
+        Ok(scope) => scope,
+        Err(error) => {
+            tracing::warn!(%error, "conversation is off: the workspace scope cannot be opened");
+            return None;
+        }
+    };
+    let record_dir = match scope.record_dir(&root) {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(%error, "conversation is off: its send record directory is unusable");
+            return None;
+        }
+    };
+    let store: Arc<dyn AttemptStore> = match FileAttemptStore::open(&record_dir) {
         Ok(store) => Arc::new(store),
         Err(error) => {
             tracing::warn!(%error, "conversation is off: its send record cannot be opened");
@@ -106,13 +124,13 @@ pub(super) fn compose(
     let mut composed_here = false;
     let (receiver, scheduler) = deps.server.conversation_session(|| {
         composed_here = true;
-        build(workspace, loaded.policy.clone(), startup(&attempts_dir))
+        build(workspace, loaded.policy.clone(), startup(&root))
     });
     if !composed_here {
         // Local sessions composed the receiver. If their marker directory was unusable no
         // marker was written; now that the sender record is open, make sure one exists so
         // the next start is not taken for a first one. The running receiver is not changed.
-        ensure_marker(&attempts_dir);
+        ensure_marker(&root);
     }
     if !deps.server.claim_paired_conversation() {
         tracing::warn!("conversation is off: this daemon already has a paired conversation");

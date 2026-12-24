@@ -214,13 +214,28 @@ struct InboundAsk {
     until_ms: u64,
 }
 
+/// How many local-session principals the mailbox remembers having first seen. A
+/// principal dropped for space is a newcomer again, never freer than before.
+const MAX_FIRST_SEEN: usize = 1024;
+
+fn is_session(principal: &PrincipalKey) -> bool {
+    matches!(principal, PrincipalKey::Local(local) if local.is_session())
+}
+
 /// Rolling activation meters: one per peer, one per session, reserved together.
+///
+/// Every local-session principal first seen within the last window also draws on
+/// `newcomers`, one allowance they all share; a principal has only its own meter once a
+/// full window has passed since it was first seen.
 struct WakeQuota {
     window_ms: u64,
     peer_limit: usize,
     session_limit: usize,
     session: VecDeque<u64>,
     peers: HashMap<PrincipalKey, VecDeque<u64>>,
+    newcomers: VecDeque<u64>,
+    first_seen: HashMap<PrincipalKey, u64>,
+    first_seen_order: VecDeque<PrincipalKey>,
     blocked_until_ms: u64,
     last_now_ms: u64,
     episodes: HashSet<Option<PrincipalKey>>,
@@ -234,6 +249,9 @@ impl WakeQuota {
             session_limit: limits.session_wakes,
             session: VecDeque::new(),
             peers: HashMap::new(),
+            newcomers: VecDeque::new(),
+            first_seen: HashMap::new(),
+            first_seen_order: VecDeque::new(),
             blocked_until_ms: match startup {
                 Startup::ProvenFresh => 0,
                 Startup::Continuation => now_ms.saturating_add(limits.window_ms),
@@ -253,23 +271,51 @@ impl WakeQuota {
         let window = self.window_ms;
         let live = |t: &u64| now_ms.saturating_sub(*t) < window;
         self.session.retain(live);
+        self.newcomers.retain(live);
         self.peers.retain(|_, stamps| {
             stamps.retain(live);
             !stamps.is_empty()
         });
     }
 
-    /// Reserve one activation against both meters, or neither.
+    /// Record the first time a local-session principal is seen. A later sighting never
+    /// moves it.
+    fn note_seen(&mut self, principal: &PrincipalKey, now_ms: u64) {
+        if !is_session(principal) || self.first_seen.contains_key(principal) {
+            return;
+        }
+        if self.first_seen.len() >= MAX_FIRST_SEEN
+            && let Some(oldest) = self.first_seen_order.pop_front()
+        {
+            self.first_seen.remove(&oldest);
+        }
+        self.first_seen.insert(principal.clone(), now_ms);
+        self.first_seen_order.push_back(principal.clone());
+    }
+
+    /// A local-session principal with no first-seen record, or first seen less than a
+    /// full window ago, shares the newcomers' one allowance.
+    fn is_newcomer(&self, principal: &PrincipalKey, now_ms: u64) -> bool {
+        is_session(principal)
+            && self
+                .first_seen
+                .get(principal)
+                .is_none_or(|seen| now_ms.saturating_sub(*seen) < self.window_ms)
+    }
+
+    /// Reserve one activation against every meter that applies, or none.
     fn reserve(&mut self, peer: &PrincipalKey, now_ms: u64) -> Result<(), HeldReason> {
         self.observe(now_ms);
         if now_ms < self.blocked_until_ms {
             return Err(HeldReason::ColdStart);
         }
         let window_secs = self.window_ms / 1000;
+        let newcomer = self.is_newcomer(peer, now_ms);
         if self
             .peers
             .get(peer)
             .is_some_and(|s| s.len() >= self.peer_limit)
+            || (newcomer && self.newcomers.len() >= self.peer_limit)
         {
             return Err(HeldReason::WakeLimit {
                 scope: QuotaScope::Peer,
@@ -285,6 +331,9 @@ impl WakeQuota {
             });
         }
         self.session.push_back(now_ms);
+        if newcomer {
+            self.newcomers.push_back(now_ms);
+        }
         self.peers
             .entry(peer.clone())
             .or_default()
@@ -646,6 +695,7 @@ impl ConversationMailbox {
             return IngestOutcome::Refused(RefusalReason::Expired);
         }
         let key = key_of(&item);
+        self.quota.note_seen(&key.principal, now_ms);
         let digest = item.digest();
         let prior = self
             .position(&key)
@@ -735,13 +785,18 @@ impl ConversationMailbox {
                 });
             }
         }
+        let ask_until_ms = now_ms.saturating_add(self.limits.ask_ttl_ms);
         if let Some(ask) = item.ask_handle() {
             if let DeliveryIntent::Ask(addressee) = item.intent() {
                 self.in_asks.insert(
                     ask,
                     InboundAsk {
                         addressee: *addressee,
-                        until_ms: now_ms.saturating_add(self.limits.ask_ttl_ms),
+                        until_ms: if is_session(&key.principal) {
+                            ask_until_ms.max(valid_until_ms)
+                        } else {
+                            ask_until_ms
+                        },
                     },
                 );
             }
@@ -1148,6 +1203,25 @@ impl ConversationMailbox {
             self.retire(key, DeliveryReceipt::Refused(RefusalReason::Revoked));
         }
         retired
+    }
+
+    /// Refuse with `reason` every pending or held entry of a principal `matching` names.
+    /// An item already being delivered is beyond this, as for [`Self::revoke_principal`].
+    pub fn refuse_principals(
+        &mut self,
+        matching: &dyn Fn(&PrincipalKey) -> bool,
+        reason: RefusalReason,
+    ) -> Vec<ItemKey> {
+        let keys: Vec<ItemKey> = self
+            .entries
+            .iter()
+            .filter(|e| e.state != EntryState::Delivering && matching(&e.key.principal))
+            .map(|e| e.key.clone())
+            .collect();
+        for key in &keys {
+            self.retire(key, DeliveryReceipt::Refused(reason));
+        }
+        keys
     }
 
     /// The key and serial of every entry of `peer`, taken or not.

@@ -69,6 +69,18 @@ name_type!(/** A thread the conversation runs in. */ ThreadId);
 name_type!(/** One message; unique per sending principal. */ MessageId);
 name_type!(/** One sender-side dispatch attempt. */ AttemptId);
 name_type!(/** A same-user session or owned-child family (no pairing generation). */ LocalPrincipal);
+/// What an encoded session principal begins with: `session-<scope id>`. An owned child
+/// (27.2) is a local principal too, but never has this prefix.
+pub const SESSION_PRINCIPAL_PREFIX: &str = "session-";
+
+impl LocalPrincipal {
+    /// Whether this names another same-user session rather than an owned child.
+    #[must_use]
+    pub fn is_session(&self) -> bool {
+        self.0.starts_with(SESSION_PRINCIPAL_PREFIX)
+    }
+}
+
 name_type!(
     /** The receiver-issued identifier of the one qualified pairing grant a conversation
     is bound to (a digest of the exact authority tuple, never a generation looked up
@@ -301,6 +313,12 @@ impl Origin {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
+            // The word and the space come from here: `sanitize_label` turns a space in a
+            // remote alias into `_`, so no remote alias can read as a local session.
+            Self::Peer {
+                alias,
+                principal: Principal::Local(_),
+            } => format!("local {alias} (peer, unverified)"),
             Self::Peer { alias, .. } => format!("{alias} (peer, unverified)"),
             Self::Local {
                 author: LocalAuthor::Writer,

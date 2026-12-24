@@ -1,6 +1,6 @@
 // ---- Story 26.3: the receiving session's conversation front door -----------------------
 
-use super::policy::ConversationPolicy;
+use super::policy::{Accept, ConversationPolicy};
 use super::scheduler::RunningTurn;
 use crate::adapters::rap::VerifiedPeerConsent;
 use crate::domain::models::PeerId;
@@ -13,7 +13,7 @@ use crate::domain::models::conversation_delivery::{
 };
 use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
 use crate::domain::services::conversation_mailbox::{
-    Boundary, ConversationMailbox, IngestOutcome, Startup, StepToken,
+    Boundary, ConversationMailbox, IngestOutcome, IngestPolicy, Startup, StepToken,
 };
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
     ConversationInjection, ConversationRequestHook,
@@ -56,6 +56,49 @@ pub struct VerifiedArrival {
     /// When it arrived. The horizon is fixed from this instant, not from whenever the
     /// mailbox is reached.
     pub arrived: std::time::Instant,
+}
+
+/// How long a local session's item stays valid, however long its sender asked: the
+/// horizon of the item, of the ask it opens and of the sender's record (ADR-27-1-01).
+pub const LOCAL_ITEM_LIFETIME_MS: u64 = 3_600_000;
+
+/// What a local session's frame asks for. The reply names only the ask it answers;
+/// `admit_local` completes the parent handle, so a frame never says who asked or who
+/// was asked.
+#[derive(Clone, Debug)]
+pub enum LocalIntent {
+    Text,
+    Ask(AskAddressee),
+    Reply {
+        thread: ThreadId,
+        message: MessageId,
+        /// This session's incarnation when it asked.
+        asker_incarnation: SessionIncarnation,
+        /// The answering session's incarnation as the ask named it.
+        addressee_incarnation: SessionIncarnation,
+    },
+}
+
+/// What the local-session adapter verified about one arrival: the principal it proved
+/// for the sender (kernel credentials, pinned key, stable scope), never a frame field,
+/// and the signed fields. The display ID is the label the writer sees.
+#[derive(Clone, Debug)]
+pub struct LocalArrival {
+    pub source: LocalPrincipal,
+    pub display_id: String,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub mode: DeliveryMode,
+    pub source_incarnation: SessionIncarnation,
+    /// The receiving incarnation the sender addressed. It must be this session's.
+    pub destination_incarnation: SessionIncarnation,
+    pub body: String,
+    /// How long the sender asks the item to stay valid; capped at
+    /// [`LOCAL_ITEM_LIFETIME_MS`].
+    pub lifetime_ms: u64,
+    /// When it arrived. The horizon is fixed from this instant.
+    pub arrived: std::time::Instant,
+    pub intent: LocalIntent,
 }
 
 /// What became of one arrival at the front door.
@@ -122,6 +165,11 @@ struct ReceiverState {
     /// The qualified grant each held item was admitted under. An item whose grant is
     /// no longer the peer's current one is refused wherever it waits.
     grants: std::collections::HashMap<ItemKey, Bound>,
+    /// The writer's policy for unsolicited content from local sessions. Hold until set.
+    session_policy: Accept,
+    /// The sessions this one's agent may send to, each bound to the incarnation the
+    /// writer selected.
+    targets: std::collections::HashSet<(LocalPrincipal, SessionIncarnation)>,
 }
 
 /// The grant one item was admitted under, and which item that was: a later item that
@@ -223,6 +271,8 @@ pub struct ConversationReceiver {
     /// the read stream without polling on a timer.
     changed: std::sync::Arc<tokio::sync::Notify>,
     local: LocalPrincipal,
+    /// This session's own principal for local-session traffic, bound once.
+    session: std::sync::OnceLock<LocalPrincipal>,
     incarnation: SessionIncarnation,
     now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -275,11 +325,14 @@ impl ConversationReceiver {
                 staged: None,
                 cleanup_pending: None,
                 grants: std::collections::HashMap::new(),
+                session_policy: Accept::Hold,
+                targets: std::collections::HashSet::new(),
             }),
             policy,
             authority,
             changed: std::sync::Arc::new(tokio::sync::Notify::new()),
             local,
+            session: std::sync::OnceLock::new(),
             incarnation,
             now_ms,
         }
@@ -449,6 +502,160 @@ impl ConversationReceiver {
             }
         }
         Admission::Decided(outcome)
+    }
+
+    /// Bind this session's own principal for local-session traffic. Set once: the first
+    /// call wins and a later one changes nothing (it returns `false`). Until it is
+    /// bound, every local arrival is refused.
+    pub fn bind_session(&self, principal: LocalPrincipal) -> bool {
+        self.session.set(principal).is_ok()
+    }
+
+    /// The only way a local session's content enters: the adapter proved the source,
+    /// and this decides under one lock. No consent card and no pairing grant exist
+    /// here; the writer's session policy is the gate. The ask a reply answers is built
+    /// here from this session and the verified source, never from the frame.
+    pub fn admit_local(&self, arrival: LocalArrival) -> Admission {
+        let _wake = Wake(&self.changed);
+        let Some(session) = self.session.get() else {
+            return Admission::NotAccepted;
+        };
+        if !arrival.source.is_session() || arrival.source == *session {
+            return Admission::NotAccepted;
+        }
+        let now = (self.now_ms)();
+        let mut state = self.state.lock();
+        let allow_unsolicited = match state.session_policy {
+            Accept::Refuse => return Admission::NotAccepted,
+            Accept::Allow => true,
+            Accept::Hold => false,
+        };
+        if arrival.destination_incarnation != self.incarnation {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation));
+        }
+        let valid_for = crate::adapters::rap::remaining_validity_ms(
+            arrival.lifetime_ms.min(LOCAL_ITEM_LIFETIME_MS),
+            arrival.arrived.elapsed(),
+        );
+        if valid_for == 0 {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::Expired));
+        }
+        let source = Principal::Local(arrival.source.clone());
+        let intent = match arrival.intent {
+            LocalIntent::Text => DeliveryIntent::Text,
+            LocalIntent::Ask(addressee) => DeliveryIntent::Ask(addressee),
+            LocalIntent::Reply {
+                thread,
+                message,
+                asker_incarnation,
+                addressee_incarnation,
+            } => DeliveryIntent::Reply(AskHandle {
+                asker: Principal::Local(session.clone()),
+                asker_incarnation,
+                addressee: source.clone(),
+                addressee_incarnation,
+                thread,
+                message,
+            }),
+        };
+        let Ok(item) = ConversationItem::new(ItemParts {
+            intent,
+            thread: arrival.thread,
+            message: arrival.message,
+            mode: arrival.mode,
+            origin: Origin::peer(&arrival.display_id, source),
+            source_incarnation: arrival.source_incarnation,
+            destination: DestinationBinding {
+                principal: Principal::Local(session.clone()),
+                incarnation: self.incarnation,
+                grant: None,
+            },
+            body: arrival.body,
+        }) else {
+            return Admission::Malformed;
+        };
+        let verified = VerifiedItem {
+            item,
+            valid_until_ms: now.saturating_add(valid_for),
+        };
+        let verdict = IngestPolicy {
+            allow_unsolicited,
+            deny: false,
+            can_interrupt: self
+                .policy
+                .can_interrupt(&PrincipalKey::Local(arrival.source)),
+        };
+        Admission::Decided(state.mailbox.ingest(verified, &verdict, now))
+    }
+
+    /// The writer's policy for unsolicited content from local sessions.
+    #[must_use]
+    pub fn session_policy(&self) -> Accept {
+        self.state.lock().session_policy
+    }
+
+    /// Change the session policy under the lock admission takes. Allowing never
+    /// releases what is held. Refusing retires every pending and held local-session
+    /// item with a definitive refusal, and a wake staged for one that has not reached a
+    /// request goes no further; a later change back revives none of it. Paired items are
+    /// untouched. Returns what was retired.
+    pub fn set_session_policy(&self, accept: Accept) -> Vec<ItemKey> {
+        let _wake = Wake(&self.changed);
+        let mut state = self.state.lock();
+        state.session_policy = accept;
+        if accept != Accept::Refuse {
+            return Vec::new();
+        }
+        let is_session = |principal: &PrincipalKey| matches!(principal, PrincipalKey::Local(local) if local.is_session());
+        let mut retired = state
+            .mailbox
+            .refuse_principals(&is_session, RefusalReason::ConsentDeclined);
+        let staged = state.staged.as_ref().map(|staged| staged.injection.id);
+        if let Some(id) = staged
+            && state
+                .taken
+                .get(&id)
+                .is_some_and(|keys| keys.iter().any(|key| is_session(&key.principal)))
+        {
+            state.staged = None;
+            if state.cleanup_pending == Some(id) {
+                state.cleanup_pending = None;
+            }
+            for key in state.taken.remove(&id).unwrap_or_default() {
+                let reason = if is_session(&key.principal) {
+                    RefusalReason::ConsentDeclined
+                } else {
+                    RefusalReason::NotDispatched
+                };
+                let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
+                retired.push(key);
+            }
+        }
+        retired
+    }
+
+    /// Let this session's agent send to `session` as it is now: bound to that
+    /// incarnation, so a later occupant needs a fresh selection.
+    pub fn allow_target(&self, session: LocalPrincipal, incarnation: SessionIncarnation) {
+        self.state.lock().targets.insert((session, incarnation));
+    }
+
+    /// Whether the writer selected exactly this session incarnation as a send target.
+    #[must_use]
+    pub fn target_allowed(
+        &self,
+        session: &LocalPrincipal,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        self.state
+            .lock()
+            .targets
+            .contains(&(session.clone(), incarnation))
+    }
+
+    /// Forget every allowed send target.
+    pub fn forget_targets(&self) {
+        self.state.lock().targets.clear();
     }
 
     /// One fresh decision about `peer`'s pairing, on a blocking worker: the stable
@@ -640,17 +847,20 @@ impl ConversationReceiver {
             let reasons = keys
                 .iter()
                 .map(|key| {
-                    let PrincipalKey::Peer(peer) = &key.principal else {
-                        return (key.clone(), None);
+                    // A local principal has no pairing to decide, only its validity.
+                    let positive = match &key.principal {
+                        PrincipalKey::Peer(peer) => {
+                            let current = currents
+                                .iter()
+                                .find(|(cover, _)| &cover.peer == peer)
+                                .and_then(|(_, current)| current.as_ref());
+                            matches!(
+                                (state.grants.get(key), current),
+                                (Some(bound), Some(current)) if &bound.grant == current
+                            )
+                        }
+                        PrincipalKey::Local(_) => true,
                     };
-                    let current = currents
-                        .iter()
-                        .find(|(cover, _)| &cover.peer == peer)
-                        .and_then(|(_, current)| current.as_ref());
-                    let positive = matches!(
-                        (state.grants.get(key), current),
-                        (Some(bound), Some(current)) if &bound.grant == current
-                    );
                     let live = state
                         .mailbox
                         .valid_until(key)

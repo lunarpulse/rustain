@@ -235,7 +235,7 @@ async fn a_held_local_item_is_listed_released_into_one_tainted_turn_and_discarde
     let second = listed.iter().find(|i| i.message == "m2").expect("m2");
     assert_eq!(first.peer, "local:laptop-a");
     assert_eq!(first.alias, "laptop");
-    assert_eq!(first.label, "laptop (peer, unverified)");
+    assert_eq!(first.label, "local laptop (peer, unverified)");
     assert_eq!(first.body.clone().into_inner(), BODY);
 
     // A writer whose lease is not the current one decides nothing.
@@ -707,7 +707,7 @@ async fn a_released_local_item_wakes_one_turn_whose_tool_call_is_judged_as_a_loc
         first.content
     );
     assert!(text.contains(BODY), "{text}");
-    assert!(text.contains("laptop (peer, unverified)"), "{text}");
+    assert!(text.contains("local laptop (peer, unverified)"), "{text}");
     assert!(
         receipt_of_local(&receiver, "m1") == DeliveryReceipt::Admitted,
         "the provider's acceptance admitted it"
