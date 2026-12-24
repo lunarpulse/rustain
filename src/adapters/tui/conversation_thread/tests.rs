@@ -569,6 +569,29 @@ fn the_frame_fits_both_viewports_with_the_newest_turn_and_the_compose_area_visib
 }
 
 #[test]
+fn a_header_too_wide_for_the_frame_takes_the_narrow_spend_form_instead_of_a_cut_one() {
+    let view = ThreadModel::new("hq", "agent-26a93ed9");
+    let compose = Compose::default();
+    let frame = ThreadFrame {
+        model: &view,
+        compose: &compose,
+        peer: PeerState {
+            words: "last heard 30s ago".into(),
+            idle: true,
+        },
+        now_ms: 0,
+    };
+    assert_eq!(
+        layout(&frame, 60, 16)[0].text,
+        "agent-26a93ed9 | remote | last heard 30s ago | spend n/r"
+    );
+    assert_eq!(
+        layout(&frame, 80, 24)[0].text,
+        "agent-26a93ed9 | remote | last heard 30s ago | spend not reported"
+    );
+}
+
+#[test]
 fn an_empty_thread_says_so_and_an_unknown_turn_never_offers_a_resend() {
     let view = model();
     let compose = Compose::default();

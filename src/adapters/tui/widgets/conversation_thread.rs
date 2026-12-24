@@ -158,14 +158,14 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
     let peer = frame.model.peer();
     let compose = frame.compose;
     let active = compose.active_peer() == Some(peer);
+    let identity = format!("{peer} | remote | {}", frame.peer.words);
+    let mut header = format!("{identity} | spend not reported");
+    if unicode_width::UnicodeWidthStr::width(header.as_str()) > width {
+        // The narrow form of `spend not reported` (CC-9): a cut phrase says nothing.
+        header = format!("{identity} | spend n/r");
+    }
     let mut fixed_top = vec![Row {
-        text: clip(
-            &format!(
-                "{peer} | remote | {} | spend not reported",
-                frame.peer.words
-            ),
-            width,
-        ),
+        text: clip(&header, width),
         kind: RowKind::Header,
     }];
     if frame.model.omitted() > 0 {
