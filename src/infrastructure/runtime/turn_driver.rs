@@ -48,14 +48,16 @@ use crate::adapters::filesystem::FileSystemStorage;
 use crate::adapters::tui::handlers;
 use crate::adapters::tui::state::TuiState;
 use crate::domain::events::AppEvent;
+use crate::domain::models::conversation_delivery::SessionIncarnation;
+use crate::domain::models::tab::{ConversationId, TabId};
 use crate::domain::models::{
     ActiveAgent, AppConfig, ChatMessage, CompletionOptions, Conversation, ImageAttachment, Message,
     MessageRole, PermissionMode, SessionManager, SkillActivationSet, StatusState, StreamingState,
     TurnOrigin, generate_conversation_id,
 };
 use crate::domain::ports::{
-    ContextAssemblerPort, ContextPort, PersonaPort, SecurityPort, SkillExposurePort, StoragePort,
-    StreamingProvider, ToolSetPort, UsageLedgerPort,
+    ContextAssemblerPort, ContextPort, OwnerKey, PersonaPort, SecurityPort, SkillExposurePort,
+    StoragePort, StreamingProvider, ToolSetPort, UsageLedgerPort, WorkOrigin,
 };
 use crate::domain::services::message_builder;
 use crate::domain::services::plan_mode_injector::{DefaultPlanInjector, PlanModeInjector};
@@ -107,6 +109,156 @@ pub struct TurnViewState<'a> {
     pub state: &'a mut TuiState,
     pub lifecycle: &'a mut super::tui_turn_lifecycle::TuiTurnLifecycle,
     pub session_manager: &'a mut SessionManager,
+}
+
+/// The host's record of the sessions that own background work in the writable tabs: one
+/// session per tab and conversation (an owner key, its incarnation and its cancellation token),
+/// and the origin of the latest operator-started turn of each conversation.
+///
+/// Only the interactive event loop builds one, from the grant its composition root holds for
+/// delegation; with no grant it mints nothing, so no turn describes an owned call.
+pub(super) struct OwnedSessions {
+    grant: Option<crate::domain::models::CapabilityToken>,
+    sessions: std::collections::HashMap<TabId, OwnedSession>,
+    origins: std::collections::HashMap<ConversationId, WorkOrigin>,
+}
+
+struct OwnedSession {
+    owner: OwnerKey,
+    cancel: CancellationToken,
+}
+
+impl OwnedSessions {
+    pub(super) fn new(grant: Option<crate::domain::models::CapabilityToken>) -> Self {
+        Self {
+            grant,
+            sessions: std::collections::HashMap::new(),
+            origins: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The origin retained for the latest operator-started turn of `conversation`.
+    pub(super) fn origin_of(&self, conversation: &str) -> Option<&WorkOrigin> {
+        self.origins.get(conversation)
+    }
+
+    /// The owner facts for a turn the host is about to start in the active `tab`, or `None`.
+    ///
+    /// Only a writable tab of a host that holds a grant gets one. `operator_input` is the
+    /// host's own knowledge that the turn answers direct operator input: that seeds one fresh
+    /// lineage cell. Every other start (a retry, an approval, a fallback, a skill or plan turn)
+    /// reuses the cell of the operator turn it continues and, with none, gets no facts at all:
+    /// a missing context never seeds a lineage. `session_root` is the application's token.
+    pub(super) fn scope_for(
+        &mut self,
+        tab: TabId,
+        conversation: &str,
+        writable: bool,
+        operator_input: bool,
+        session_root: &CancellationToken,
+    ) -> Option<turn::OwnedTurnScope> {
+        let grant = self.grant.as_ref()?;
+        if !writable {
+            return None;
+        }
+        if self
+            .sessions
+            .get(&tab)
+            .is_some_and(|session| session.owner.conversation != conversation)
+        {
+            // `reconcile` retires a replaced conversation's session before a turn starts;
+            // a mismatch here means it did not, and no facts are better than another's.
+            return None;
+        }
+        let origin = if operator_input {
+            let origin = WorkOrigin::operator();
+            self.origins.insert(conversation.to_owned(), origin.clone());
+            origin
+        } else {
+            self.origins.get(conversation)?.clone()
+        };
+        let session = self.sessions.entry(tab).or_insert_with(|| {
+            let mut incarnation = [0u8; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut incarnation);
+            OwnedSession {
+                owner: OwnerKey {
+                    tab,
+                    conversation: conversation.to_owned(),
+                    incarnation: SessionIncarnation::from_bytes(incarnation),
+                },
+                cancel: session_root.child_token(),
+            }
+        });
+        Some(turn::OwnedTurnScope {
+            owner: session.owner.clone(),
+            grant: grant.clone(),
+            session_cancel: session.cancel.clone(),
+            origin,
+        })
+    }
+
+    /// End the session of every tab that was closed, and of every tab whose conversation is
+    /// no longer the one the session was opened for (loaded from disk, replaced, reset): cancel
+    /// its token and wait for its children to be drained. A turn's end never reaches here.
+    /// `active` is the active tab and its live conversation, which the tab list may not hold yet.
+    pub(super) async fn reconcile(
+        &mut self,
+        tabs: &crate::domain::models::TabManager,
+        active: (TabId, &str),
+        provider: impl FnOnce() -> Option<Arc<crate::adapters::subagent::SubagentProvider>>,
+    ) {
+        let live = |tab: TabId, conversation: &str| {
+            tabs.tabs().iter().any(|candidate| {
+                candidate.id == tab
+                    && if tab == active.0 {
+                        conversation == active.1
+                    } else {
+                        conversation == candidate.conversation.id
+                    }
+            })
+        };
+        let stale: Vec<TabId> = self
+            .sessions
+            .iter()
+            .filter(|(tab, session)| !live(**tab, &session.owner.conversation))
+            .map(|(tab, _)| *tab)
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let provider = provider();
+        for tab in stale {
+            if let Some(session) = self.sessions.remove(&tab) {
+                self.origins.remove(&session.owner.conversation);
+                end_session(session, provider.as_deref()).await;
+            }
+        }
+    }
+
+    /// End every session (the application is leaving).
+    pub(super) async fn close_all(
+        &mut self,
+        provider: impl FnOnce() -> Option<Arc<crate::adapters::subagent::SubagentProvider>>,
+    ) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let provider = provider();
+        self.origins.clear();
+        for (_, session) in self.sessions.drain() {
+            end_session(session, provider.as_deref()).await;
+        }
+    }
+}
+
+async fn end_session(
+    session: OwnedSession,
+    provider: Option<&crate::adapters::subagent::SubagentProvider>,
+) {
+    session.cancel.cancel();
+    if let Some(provider) = provider {
+        provider.shutdown(&session.owner).await;
+    }
 }
 
 /// The turn-origination seam (Story 12.2b — Rule-of-Three extraction).
@@ -251,7 +403,7 @@ impl LocalTurnDriver {
     /// This is the relocated body of the former `start_turn_inner`, preserved
     /// verbatim — `run_turn` (`turn.rs:33`) is called unchanged (AC6).
     pub async fn submit(&self, sub: UserSubmission, view: TurnViewState<'_>) {
-        self.submit_with(sub, view, None, false).await
+        self.submit_with(sub, view, None, false, None).await
     }
 
     /// [`submit`](Self::submit) with the two per-turn grants the TUI event loop
@@ -266,12 +418,17 @@ impl LocalTurnDriver {
     /// `track_child_cleanup` is set only for typed plan task submissions: the
     /// turn then runs inside a per-turn child-cleanup barrier registered on its
     /// lifecycle producer, so plan cancellation can wait for its Bash children.
+    ///
+    /// `owned` is the owner facts of background work, `Some` only when the host of a writable
+    /// interactive tab minted them for this one turn. Like `recording` it is moved into this
+    /// turn's task and never stored; `submit` and every other caller pass `None`.
     pub(super) async fn submit_with(
         &self,
         sub: UserSubmission,
         view: TurnViewState<'_>,
         recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
         track_child_cleanup: bool,
+        owned: Option<turn::OwnedTurnScope>,
     ) {
         // Per-call inputs.
         let UserSubmission {
@@ -1113,34 +1270,37 @@ impl LocalTurnDriver {
                     steering,
                     super::work_record::with_work_record(
                         work_scope,
-                        turn::with_hooks(
-                            hook_scope,
-                            turn::run_turn_recorded(
-                                provider.clone(),
-                                messages,
-                                options,
-                                producer_tx,
-                                security.clone(),
-                                tools.clone(),
-                                tool_scheduler.clone(),
-                                conversation.id.clone(),
-                                storage.clone(),
-                                conversation.capture(),
-                                activation_set,
-                                agent_restriction,
-                                turn_cancel,
-                                usage_ledger.clone(),
-                                resolved,
-                                None,
-                                parent_ctx_tokens,
-                                parent_trace,
-                                session_id,
-                                TurnOrigin::Interactive,
-                                context_tainted,
-                                Some(skill_activator.clone()),
-                                None,
-                                recording,
-                                route,
+                        turn::with_owned_turn(
+                            owned,
+                            turn::with_hooks(
+                                hook_scope,
+                                turn::run_turn_recorded(
+                                    provider.clone(),
+                                    messages,
+                                    options,
+                                    producer_tx,
+                                    security.clone(),
+                                    tools.clone(),
+                                    tool_scheduler.clone(),
+                                    conversation.id.clone(),
+                                    storage.clone(),
+                                    conversation.capture(),
+                                    activation_set,
+                                    agent_restriction,
+                                    turn_cancel,
+                                    usage_ledger.clone(),
+                                    resolved,
+                                    None,
+                                    parent_ctx_tokens,
+                                    parent_trace,
+                                    session_id,
+                                    TurnOrigin::Interactive,
+                                    context_tainted,
+                                    Some(skill_activator.clone()),
+                                    None,
+                                    recording,
+                                    route,
+                                ),
                             ),
                         ),
                     ),
@@ -1513,5 +1673,115 @@ mod fit_tests {
             0,
             "no persisted images, no rehydrated cost"
         );
+    }
+}
+
+#[cfg(test)]
+mod owned_sessions_tests {
+    use super::*;
+    use crate::domain::models::owned_work::LineageSet;
+    use crate::domain::models::{AgentId, CapabilityToken, TabManager};
+
+    fn grant() -> Option<CapabilityToken> {
+        Some(CapabilityToken::r1_root(AgentId::root()))
+    }
+
+    fn cell(origin: &WorkOrigin) -> &std::sync::Arc<std::sync::OnceLock<LineageSet>> {
+        match origin {
+            WorkOrigin::Operator(cell) => cell,
+            WorkOrigin::Result(_) => panic!("the host mints only operator origins"),
+        }
+    }
+
+    #[test]
+    fn an_operator_turn_seeds_one_cell_that_a_retry_and_an_approval_reuse() {
+        let root = CancellationToken::new();
+        let mut sessions = OwnedSessions::new(grant());
+        let first = sessions
+            .scope_for(0, "conv", true, true, &root)
+            .expect("a writable tab with a grant");
+        cell(&first.origin)
+            .set(LineageSet::seed(2))
+            .expect("the launch seeds the cell once");
+        let retry = sessions
+            .scope_for(0, "conv", true, false, &root)
+            .expect("retry");
+        let approval = sessions
+            .scope_for(0, "conv", true, false, &root)
+            .expect("approval");
+        assert!(Arc::ptr_eq(cell(&first.origin), cell(&retry.origin)));
+        assert!(Arc::ptr_eq(cell(&first.origin), cell(&approval.origin)));
+        assert_eq!(
+            first.owner, retry.owner,
+            "one session across the turn's restarts"
+        );
+
+        let next = sessions
+            .scope_for(0, "conv", true, true, &root)
+            .expect("next message");
+        assert!(
+            !Arc::ptr_eq(cell(&first.origin), cell(&next.origin)),
+            "a new operator message starts a fresh lineage"
+        );
+        assert!(cell(&next.origin).get().is_none());
+    }
+
+    #[test]
+    fn a_start_with_no_operator_turn_behind_it_describes_nothing() {
+        let root = CancellationToken::new();
+        let mut sessions = OwnedSessions::new(grant());
+        assert!(sessions.scope_for(0, "conv", true, false, &root).is_none());
+        assert!(sessions.origin_of("conv").is_none());
+        assert!(
+            sessions.scope_for(1, "conv", false, true, &root).is_none(),
+            "a read-only tab"
+        );
+        assert!(
+            OwnedSessions::new(None)
+                .scope_for(0, "conv", true, true, &root)
+                .is_none(),
+            "a host with no delegation grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replaced_conversation_ends_its_session_and_a_turn_end_does_not() {
+        let root = CancellationToken::new();
+        let tabs = TabManager::new(root.clone());
+        let tab = tabs.active_tab_id();
+        let conversation = tabs.active_tab().conversation.id.clone();
+        let mut sessions = OwnedSessions::new(grant());
+        let scope = sessions
+            .scope_for(tab, &conversation, true, true, &root)
+            .expect("scope");
+
+        sessions
+            .reconcile(&tabs, (tab, &conversation), || None)
+            .await;
+        assert!(
+            !scope.session_cancel.is_cancelled(),
+            "the same conversation lives on"
+        );
+
+        sessions
+            .reconcile(&tabs, (tab, "another-conversation"), || None)
+            .await;
+        assert!(scope.session_cancel.is_cancelled());
+        assert!(sessions.origin_of(&conversation).is_none());
+        let fresh = sessions
+            .scope_for(tab, "another-conversation", true, true, &root)
+            .expect("the replacement opens its own session");
+        assert_ne!(fresh.owner.incarnation, scope.owner.incarnation);
+        assert!(!fresh.session_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn closing_the_application_ends_every_session() {
+        let root = CancellationToken::new();
+        let mut sessions = OwnedSessions::new(grant());
+        let one = sessions.scope_for(0, "a", true, true, &root).expect("a");
+        let two = sessions.scope_for(1, "b", true, true, &root).expect("b");
+        sessions.close_all(|| None).await;
+        assert!(one.session_cancel.is_cancelled() && two.session_cancel.is_cancelled());
     }
 }

@@ -56,6 +56,7 @@ pub mod node_state;
 mod notice;
 pub mod orchestration;
 pub mod orchestration_room;
+pub mod owned_work;
 pub mod p2p_peer_spec;
 pub mod pair_view;
 pub mod palette;

@@ -38,6 +38,7 @@ fn invocation<'a>(
         parent_ctx_tokens,
         parent_trace,
         parent_effort: Default::default(),
+        background: None,
     }
 }
 

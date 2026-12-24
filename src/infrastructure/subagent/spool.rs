@@ -1,6 +1,10 @@
 //! Subagent spool — append-only file storage with 8 KB in-memory ring tail.
 //!
 //! Spool files are NOT cleaned up across restarts (deferred to a follow-up story).
+//!
+//! Output of an owned background child (a reserved id, see `protected_ids`) is
+//! kept in its own directory, so a legacy foreground lookup of any name never
+//! reaches it and an owned id never reaches a foreground file.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -11,6 +15,10 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use crate::domain::models::{AgentId, NodeState, SubagentError};
+use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
+
+/// Directory, below the spool, that holds only protected output.
+const PROTECTED_DIR: &str = "protected";
 
 const RING_CAP: usize = 8192;
 
@@ -40,6 +48,7 @@ impl RingBuffer8K {
 
 pub struct SubagentSpool {
     spool_dir: PathBuf,
+    protected_dir: PathBuf,
     tails: tokio::sync::RwLock<HashMap<String, RingBuffer8K>>,
 }
 
@@ -58,9 +67,36 @@ impl SubagentSpool {
     pub async fn new(spool_dir: PathBuf) -> Result<Self, std::io::Error> {
         fs::create_dir_all(&spool_dir).await?;
         Ok(Self {
+            protected_dir: spool_dir.join(PROTECTED_DIR),
             spool_dir,
             tails: tokio::sync::RwLock::new(HashMap::new()),
         })
+    }
+
+    /// The directory a task's files live in: reserved ids only ever map to the
+    /// protected directory, every other id to the ordinary one.
+    fn dir_for(&self, task_id: &str) -> &std::path::Path {
+        if ProtectedNamespace::is_reserved(task_id) {
+            &self.protected_dir
+        } else {
+            &self.spool_dir
+        }
+    }
+
+    /// Create the protected directory (owner-only) the first time protected
+    /// output is written.
+    async fn ensure_dir_for(&self, task_id: &str) -> Result<(), std::io::Error> {
+        if !ProtectedNamespace::is_reserved(task_id) {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.protected_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.protected_dir, std::fs::Permissions::from_mode(0o700))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Append a chunk to the spool file and update the 8 KB ring buffer tail.
@@ -68,6 +104,7 @@ impl SubagentSpool {
         if chunk.is_empty() {
             return Ok(());
         }
+        self.ensure_dir_for(task_id).await?;
 
         // Update in-memory ring buffer
         {
@@ -79,7 +116,7 @@ impl SubagentSpool {
         }
 
         // Append to disk
-        let path = self.spool_dir.join(format!("{}.out", task_id));
+        let path = self.dir_for(task_id).join(format!("{}.out", task_id));
         #[cfg(unix)]
         let mut file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -105,8 +142,10 @@ impl SubagentSpool {
 
     /// Atomically write the JSON meta sidecar (write-temp + rename pattern).
     pub async fn write_meta(&self, task_id: &str, meta: &SpoolMeta) -> Result<(), std::io::Error> {
-        let path = self.spool_dir.join(format!("{}.meta", task_id));
-        let tmp = self.spool_dir.join(format!(".{}.meta.tmp", task_id));
+        self.ensure_dir_for(task_id).await?;
+        let dir = self.dir_for(task_id);
+        let path = dir.join(format!("{}.meta", task_id));
+        let tmp = dir.join(format!(".{}.meta.tmp", task_id));
         let json = serde_json::to_vec(meta)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         #[cfg(unix)]
@@ -154,7 +193,7 @@ impl SubagentSpool {
     }
 
     pub async fn read_full(&self, task_id: &str) -> Result<String, std::io::Error> {
-        let path = self.spool_dir.join(format!("{}.out", task_id));
+        let path = self.dir_for(task_id).join(format!("{}.out", task_id));
         match fs::metadata(&path).await {
             Ok(meta) if meta.len() > 16 * 1024 * 1024 => {
                 // Cap at 16 MB to prevent OOM on massive spool files
@@ -214,7 +253,7 @@ impl SubagentSpool {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>, std::io::Error> {
-        let path = self.spool_dir.join(format!("{}.out", task_id));
+        let path = self.dir_for(task_id).join(format!("{}.out", task_id));
         let result = tokio::task::spawn_blocking(move || {
             #[cfg(unix)]
             {
@@ -237,5 +276,63 @@ impl SubagentSpool {
         .await
         .map_err(|e| std::io::Error::other(e))?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(agent: &AgentId) -> SpoolMeta {
+        SpoolMeta {
+            status: NodeState::Completed,
+            tokens_in: 0,
+            tokens_out: 0,
+            started_at: 0,
+            ended_at: None,
+            subagent_type: "worker".into(),
+            agent_id: agent.as_str().to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_output_is_kept_in_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        let namespace = ProtectedNamespace::fresh();
+        let id = namespace.spool_id();
+        spool.append(id, b"secret").await.unwrap();
+        spool.append("plain", b"open").await.unwrap();
+
+        assert!(
+            dir.path()
+                .join(PROTECTED_DIR)
+                .join(format!("{id}.out"))
+                .exists()
+        );
+        assert!(!dir.path().join(format!("{id}.out")).exists());
+        assert!(dir.path().join("plain.out").exists());
+        assert_eq!(spool.read_full(id).await.unwrap(), "secret");
+        assert_eq!(spool.pread(id, 1, 3).await.unwrap(), b"ecr");
+        assert_eq!(spool.read_tail(id, 3).await.unwrap(), "ret");
+    }
+
+    #[tokio::test]
+    async fn a_protected_sidecar_is_never_found_by_the_ordinary_recovery_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        let namespace = ProtectedNamespace::fresh();
+        let (owned, ordinary) = (AgentId::new(), AgentId::new());
+        spool
+            .write_meta(namespace.spool_id(), &meta(&owned))
+            .await
+            .unwrap();
+        spool.write_meta("plain", &meta(&ordinary)).await.unwrap();
+
+        assert_eq!(spool.task_id_for_agent(&owned).await.unwrap(), None);
+        assert_eq!(
+            spool.task_id_for_agent(&ordinary).await.unwrap().as_deref(),
+            Some("plain")
+        );
     }
 }

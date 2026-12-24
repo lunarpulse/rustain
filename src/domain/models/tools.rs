@@ -35,6 +35,10 @@ pub struct ToolInvocation<'a> {
     /// Story 22.5: the effort the originating turn requested (not its effective value), for a
     /// delegated child to resolve against its own model. `ModelDefault` when there is none.
     pub parent_effort: super::reasoning::Reasoning,
+    /// What the host of the originating turn says about background work: the trusted
+    /// description of a background-capable `task` call (built only by the host of a writable
+    /// interactive tab) or that this host refuses it. `None` for a call no host described.
+    pub background: Option<&'a crate::domain::ports::BackgroundHost>,
 }
 
 /// The trusted per-call context a turn hands the scheduler for the calls of one
@@ -48,6 +52,8 @@ pub struct TaskCallContext {
     pub parent_effort: super::reasoning::Reasoning,
     /// The parent task's work record (Story 24.3): a settled delegated child is linked in it.
     pub work: Option<std::sync::Arc<dyn crate::domain::ports::WorkEvents>>,
+    /// The host's statement about background work for this batch (see [`ToolInvocation::background`]).
+    pub background: Option<crate::domain::ports::BackgroundHost>,
 }
 
 /// Tracking info for an in-progress or completed tool call.

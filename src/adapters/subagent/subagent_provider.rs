@@ -2,12 +2,41 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+use super::owned_tasks::{
+    BackgroundBatch, OwnedTaskPolicy, OwnerTasks, TaskRequest, WakeMode, cancel_and_drain,
+};
+use crate::domain::models::owned_work::{LineageSet, OwnedRefusal};
 use crate::domain::models::{
     AgentId, AgentLaunchSpec, Capability, CapabilityError, CapabilityFlag, CapabilityId,
-    CapabilityToken, ProviderCapabilities, ToolResult, TraceContext, TransportKind,
+    CapabilityToken, ModelTier, NodeState, ProviderCapabilities, SubagentError, ToolResult,
+    TraceContext, TransportKind, UnifiedDiff,
 };
-use crate::domain::ports::{AuthorityProvider, CapabilityProvider};
+use crate::domain::ports::{
+    AuthorityProvider, CapabilityProvider, LaunchContext, OwnedCall, OwnerKey, WorkOrigin,
+    scope_launch,
+};
 use crate::domain::services::launch_spec_builder::LaunchSpecBuilder;
+use crate::infrastructure::subagent::owned_funding::{OwnedFunding, OwnedLaunch};
+use crate::infrastructure::subagent::protected_ids::{ProtectedNamespace, names_a_path};
+
+/// The one answer to every attempt to reach protected output without being its
+/// owner: a foreign parent, a stale incarnation, a missing grant, a guessed or
+/// expired id all read the same, so the answer reveals nothing about which id
+/// exists.
+const PROTECTED_DENIAL: &str = "That task output is not available to this caller.";
+
+fn refused(content: impl Into<String>) -> ToolResult {
+    ToolResult {
+        tool_use_id: String::new(),
+        content: content.into(),
+        is_error: true,
+        images: Vec::new(),
+    }
+}
+
+fn launch_refused(reason: impl std::fmt::Display) -> ToolResult {
+    refused(format!("Subagent launch refused: {reason}"))
+}
 
 #[cfg(feature = "session-visit")]
 use crate::domain::models::worker_report::{VisitAttemptLink, frame_visit};
@@ -132,6 +161,9 @@ pub struct SubagentProvider {
     /// child is pinned to its serving route (even without a failover table) and
     /// its operations are reserved, settled and written to the usage ledger.
     child_accounting: bool,
+    /// Story 27.2: the supervisor of owned background children. Absent unless the
+    /// composition passes an explicit policy; no composition does in slice 1.
+    owned: Option<Arc<OwnerTasks>>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -145,6 +177,189 @@ struct RunningTask {
 struct CompletedTask {
     agent_id: crate::domain::models::AgentId,
     generated_task_id: String,
+}
+
+/// What a task's terminal handling needs, shared by the blocking wait and the
+/// owned supervisor so both settle a child the same way.
+#[derive(Clone)]
+pub(super) struct Settlement {
+    runner: Arc<dyn crate::domain::ports::SubagentRunner>,
+    spool: Arc<crate::infrastructure::subagent::SubagentSpool>,
+    registry: Arc<crate::infrastructure::subagent::NodeTree>,
+    running_tasks: Arc<tokio::sync::RwLock<std::collections::HashMap<String, RunningTask>>>,
+    completed_tasks: Arc<tokio::sync::RwLock<std::collections::HashMap<String, CompletedTask>>>,
+    ledger: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::domain::ports::UsageLedgerPort>>>>,
+}
+
+/// What the per-call ledger row of a task records.
+pub(super) struct LedgerNote {
+    pub(super) conversation_id: String,
+    pub(super) routed: bool,
+    pub(super) prompt_len: usize,
+    pub(super) model: String,
+    pub(super) tier: ModelTier,
+    pub(super) parent_ctx_tokens: u32,
+}
+
+/// A child's terminal output: its outcome flag and the text a caller reports.
+pub(super) struct Terminal {
+    pub(super) is_error: bool,
+    pub(super) content: String,
+    pub(super) output_unreadable: bool,
+}
+
+impl Settlement {
+    /// Consume an isolated child's change (story 23.7, AC3) and read its output.
+    /// The direct path has no review-artifact store, so an isolated change is
+    /// never reported as a plain success: an empty change is an explicit discard;
+    /// a worktree patch or a failed capture is surfaced, and the unconfirmed
+    /// checkout is retained.
+    pub(super) async fn collect(
+        &self,
+        agent_id: &AgentId,
+        task_id: &str,
+        isolation_diff_rx: Option<tokio::sync::oneshot::Receiver<UnifiedDiff>>,
+        last_status: Option<NodeState>,
+    ) -> Terminal {
+        let mut capture_problem: Option<&'static str> = None;
+        if let Some(diff_rx) = isolation_diff_rx {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), diff_rx).await {
+                Ok(Ok(diff)) if diff.is_empty() => {
+                    self.runner.release_capture(agent_id).await;
+                }
+                Ok(Ok(diff)) => {
+                    if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree {
+                        capture_problem = Some(
+                            "its isolated changes were not stored for review; the checkout is retained for recovery",
+                        );
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    capture_problem = Some("its isolated changes could not be captured");
+                }
+            }
+        }
+        let is_error = capture_problem.is_some()
+            || matches!(
+                last_status,
+                Some(NodeState::Failed) | Some(NodeState::Cancelled)
+            );
+        let mut output_unreadable = false;
+        let mut content = match self.spool.read_tail(task_id, 8192).await {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => {
+                if is_error {
+                    format!(
+                        "Subagent terminated with status: {:?}",
+                        last_status.unwrap_or(NodeState::Failed)
+                    )
+                } else {
+                    "(subagent completed with no output)".into()
+                }
+            }
+            Err(e) => {
+                tracing::warn!(task_id = %task_id, error = %e, "Failed to read spool tail");
+                output_unreadable = true;
+                if is_error {
+                    format!("Subagent failed and spool tail unreadable: {}", e)
+                } else {
+                    format!("Subagent completed but spool tail unreadable: {}", e)
+                }
+            }
+        };
+        if let Some(problem) = capture_problem {
+            content = format!("Subagent finished, but {problem}.\n{content}");
+        }
+        Terminal {
+            is_error,
+            content,
+            output_unreadable,
+        }
+    }
+
+    /// Bind the stable alias, remember the generation as completed and drop the
+    /// running entry. `bind` is false for a successor, whose alias is already bound.
+    pub(super) async fn bind_completed(
+        &self,
+        agent_id: &AgentId,
+        task_id: &str,
+        alias: &str,
+        bind: bool,
+    ) -> Result<(), SubagentError> {
+        if bind && self.registry.status_rx(agent_id).await.is_some() {
+            self.registry.bind_alias(agent_id, alias.to_owned()).await?;
+        }
+        self.completed_tasks.write().await.insert(
+            alias.to_owned(),
+            CompletedTask {
+                agent_id: agent_id.clone(),
+                generated_task_id: task_id.to_owned(),
+            },
+        );
+        self.running_tasks
+            .write()
+            .await
+            .retain(|_, running| running.generated_task_id != task_id);
+        Ok(())
+    }
+
+    /// Record the per-call TokenUsage row (P3 fix: keyed by the call's conversation).
+    /// A routed child writes one real receipt per admitted attempt itself.
+    pub(super) async fn record_usage(&self, note: &LedgerNote, content: &str) {
+        let ledger_guard = self.ledger.read().await;
+        if let Some(ledger) = &*ledger_guard {
+            if !note.conversation_id.is_empty() && !note.routed {
+                let tokens_in = note.prompt_len as u32 / 4;
+                let tokens_out = content.len() as u32 / 4;
+                let entry = crate::domain::models::usage::UsageLedgerEntry {
+                    child: None,
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    session_id: note.conversation_id.clone(),
+                    conversation_id: note.conversation_id.clone(),
+                    provider_id: "subagent".into(),
+                    model: note.model.clone(),
+                    tier: note.tier,
+                    step_kind: Some(crate::domain::models::StepKind::Plan),
+                    escalation_reason: crate::domain::models::router::EscalationReason::None,
+                    usage: crate::domain::models::usage::TokenUsage {
+                        tokens_in,
+                        tokens_out,
+                        parent_ctx: note.parent_ctx_tokens,
+                        cache_creation_tokens: None,
+                        cache_read_tokens: None,
+                        reasoning_tokens: None,
+                    },
+                    provenance: None,
+                };
+                let _ = ledger.append(entry).await;
+            }
+        }
+    }
+}
+
+/// The trusted and parsed per-call context of a `task` call.
+struct CallInputs {
+    parent_ctx_tokens: u32,
+    parent_trace: Option<TraceContext>,
+    parent_effort: crate::domain::models::reasoning::Reasoning,
+    parent: crate::domain::models::DelegationRestrictions,
+    conversation_id: String,
+}
+
+/// The agent definition, model and route a launch resolved to.
+struct ResolvedLaunch {
+    agent_def: crate::domain::models::agent::AgentDef,
+    effective_model: String,
+    tier: ModelTier,
+    model_route: Option<crate::domain::models::failover::ChildRoute>,
+}
+
+/// A launch spec ready for the runner.
+struct BuiltLaunch {
+    spec: AgentLaunchSpec,
+    routed: bool,
+    effective_model: String,
+    tier: ModelTier,
 }
 
 #[cfg(feature = "session-visit")]
@@ -211,6 +426,7 @@ impl SubagentProvider {
             },
             isolated_direct_refused: false,
             child_accounting: false,
+            owned: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
@@ -347,15 +563,33 @@ impl SubagentProvider {
         self.session_history.as_ref()
     }
 
-    /// Only the composite adapter's trusted, interactive scheduler route uses this entry.
-    #[cfg(feature = "session-visit")]
-    pub(crate) async fn invoke_interactive_task(
-        &self,
-        root: &str,
-        input: serde_json::Value,
-        cancel: CancellationToken,
-    ) -> Result<ToolResult, CapabilityError> {
-        self.invoke_reported_task(input, cancel, Some(root)).await
+    /// Story 27.2: allow owned background tasks under an explicit policy.
+    pub(crate) fn with_owned_policy(mut self, policy: OwnedTaskPolicy) -> Self {
+        self.owned = Some(Arc::new(OwnerTasks::new(policy, self.settlement())));
+        self
+    }
+
+    pub(crate) fn owned_tasks(&self) -> Option<&Arc<OwnerTasks>> {
+        self.owned.as_ref()
+    }
+
+    /// Fence `owner`, cancel every owned child it holds and wait for each to
+    /// settle. Idempotent; a no-op when it owns none.
+    pub async fn shutdown(&self, owner: &OwnerKey) {
+        if let Some(owned) = &self.owned {
+            owned.shutdown_owner(owner).await;
+        }
+    }
+
+    fn settlement(&self) -> Settlement {
+        Settlement {
+            runner: Arc::clone(&self.runner),
+            spool: Arc::clone(&self.spool),
+            registry: Arc::clone(&self.registry),
+            running_tasks: Arc::clone(&self.running_tasks),
+            completed_tasks: Arc::clone(&self.completed_tasks),
+            ledger: Arc::clone(&self.ledger),
+        }
     }
 
     async fn predecessor_for_alias(&self, alias: &str) -> Option<CompletedTask> {
@@ -486,33 +720,63 @@ impl CapabilityProvider for SubagentProvider {
         input: serde_json::Value,
         cancel: CancellationToken,
     ) -> Result<ToolResult, CapabilityError> {
-        match id.tool.as_str() {
-            "task" => {
-                #[cfg(feature = "session-visit")]
-                {
-                    self.invoke_reported_task(input, cancel, None).await
-                }
-                #[cfg(not(feature = "session-visit"))]
-                self.invoke_task(input, cancel).await
-            }
-            "read_task_output" => self.invoke_read_task_output(input, cancel).await,
-            // Legacy per-agent capabilities (discovered agents)
-            _ => self.invoke_legacy_agent(id, input, cancel).await,
-        }
+        self.invoke_scoped(id, input, cancel, None, None).await
     }
 }
 
 impl SubagentProvider {
-    #[cfg(feature = "session-visit")]
-    async fn invoke_reported_task(
+    /// The one entry of both tools (`task`, `read_task_output`) and of the
+    /// discovered per-agent capabilities. `call` is the trusted description of an
+    /// owned, background-capable call; `None` is every other caller. A task id in
+    /// the protected namespace is classified before anything is joined, looked
+    /// up, stat'ed, read or launched. `visit_root` is the trusted conversation of
+    /// an interactive Session Visit capture, whose result framing happens here,
+    /// inside the checked dispatch.
+    pub(crate) async fn invoke_scoped(
+        &self,
+        id: &CapabilityId,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+        visit_root: Option<&str>,
+    ) -> Result<ToolResult, CapabilityError> {
+        match id.tool.as_str() {
+            "task" => self.dispatch_task(input, cancel, call, visit_root).await,
+            "read_task_output" => self.invoke_read_task_output(input, cancel, call).await,
+            // Legacy per-agent capabilities (discovered agents)
+            _ => self.invoke_legacy_agent(id, input, cancel, call).await,
+        }
+    }
+
+    async fn dispatch_task(
         &self,
         input: serde_json::Value,
         cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+        visit_root: Option<&str>,
+    ) -> Result<ToolResult, CapabilityError> {
+        let request = TaskRequest::parse(&input)
+            .map_err(|reason| CapabilityError::InvocationFailed("subagent".into(), reason))?;
+        match request {
+            TaskRequest::Blocking => self.run_blocking(input, cancel, call, visit_root).await,
+            TaskRequest::Background(batch) => {
+                self.invoke_background(batch, input, cancel, call).await
+            }
+            TaskRequest::FollowUp(handle) => Ok(self.refuse_follow_up(&handle, call)),
+        }
+    }
+
+    #[cfg(feature = "session-visit")]
+    async fn run_blocking(
+        &self,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
         visit_root: Option<&str>,
     ) -> Result<ToolResult, CapabilityError> {
         let mut capture = TaskCapture::default();
         let mut result = self
-            .invoke_task(input, cancel, visit_root, &mut capture)
+            .invoke_task(input, cancel, call, visit_root, &mut capture)
             .await?;
         result.content = match capture.link {
             Some(link) => frame_visit(&result.content, link),
@@ -521,26 +785,41 @@ impl SubagentProvider {
         Ok(result)
     }
 
-    async fn invoke_task(
+    #[cfg(not(feature = "session-visit"))]
+    async fn run_blocking(
         &self,
-        mut input: serde_json::Value,
+        input: serde_json::Value,
         cancel: CancellationToken,
-        #[cfg(feature = "session-visit")] visit_root: Option<&str>,
-        #[cfg(feature = "session-visit")] capture: &mut TaskCapture,
+        call: Option<&OwnedCall>,
+        _visit_root: Option<&str>,
     ) -> Result<ToolResult, CapabilityError> {
-        if let Err(err) = self
-            .validate_authority(CapabilityFlag::Spawn, &AgentId::root())
-            .await
-        {
-            return Ok(ToolResult {
-                tool_use_id: String::new(),
-                content: format!("Subagent launch rejected by authority: {err}"),
-                is_error: true,
-                images: Vec::new(),
-            });
+        self.invoke_task(input, cancel, call).await
+    }
+
+    /// A reserved task id names an owned child. Following one up is not offered
+    /// in this slice; only its owner is told so, everybody else gets the one
+    /// uniform denial.
+    fn refuse_follow_up(&self, handle: &str, call: Option<&OwnedCall>) -> ToolResult {
+        let owns = match (self.owned.as_ref(), call) {
+            (Some(owned), Some(call)) => owned
+                .authorize(&call.owner, &call.grant.id, handle)
+                .is_some(),
+            _ => false,
+        };
+        if owns {
+            refused("Following up a background task is not available yet.")
+        } else {
+            refused(PROTECTED_DENIAL)
         }
-        // Q-6 AC3: the per-call context in the input JSON is written only by
-        // `CompositeToolsetAdapter::invoke_subagent` from the call's own invocation.
+    }
+
+    /// Q-6 AC3: the per-call context in the input JSON is written only by
+    /// `CompositeToolsetAdapter::invoke_subagent` from the call's own invocation.
+    /// Reads and removes it, so it never reaches the tool payload.
+    fn take_call_inputs(
+        input: &mut serde_json::Value,
+        conversation_override: Option<&str>,
+    ) -> Result<CallInputs, ToolResult> {
         let parent_ctx_tokens = input
             .get("__parent_ctx_tokens")
             .and_then(|v| v.as_u64())
@@ -565,29 +844,24 @@ impl SubagentProvider {
         // carries no such restriction", which is the proven-correct case for
         // ACP, the daemon and `rustain ask`. Story 19.29: both axes ride ONE
         // parser (`take_from_rail`, shared with `propose_plan`).
-        let parent = match crate::domain::models::DelegationRestrictions::take_from_rail(&mut input)
-        {
+        let parent = match crate::domain::models::DelegationRestrictions::take_from_rail(input) {
             Ok(parent) => parent,
             Err(error) => {
                 tracing::error!(
                     %error,
                     "Refusing delegation: parent restriction present but unreadable"
                 );
-                return Ok(ToolResult {
-                    tool_use_id: String::new(),
-                    content: format!(
-                        "Subagent launch refused: the parent's {} restriction could not be read, so the child cannot be proven no wider than its parent ({error})",
-                        error.axis.label()
-                    ),
-                    is_error: true,
-                    images: Vec::new(),
-                });
+                return Err(refused(format!(
+                    "Subagent launch refused: the parent's {} restriction could not be read, so the child cannot be proven no wider than its parent ({error})",
+                    error.axis.label()
+                )));
             }
         };
         let conversation_id = input.get("__conversation_id").and_then(|v| v.as_str());
-        #[cfg(feature = "session-visit")]
-        let conversation_id = visit_root.or(conversation_id);
-        let conversation_id = conversation_id.unwrap_or("").to_owned();
+        let conversation_id = conversation_override
+            .or(conversation_id)
+            .unwrap_or("")
+            .to_owned();
         // Remove internal fields before they pollute the tool payload
         let _ = input.as_object_mut().map(|m| {
             m.remove("__parent_ctx_tokens");
@@ -595,6 +869,373 @@ impl SubagentProvider {
             m.remove("__parent_effort");
             m.remove("__conversation_id");
         });
+        Ok(CallInputs {
+            parent_ctx_tokens,
+            parent_trace,
+            parent_effort,
+            parent,
+            conversation_id,
+        })
+    }
+
+    /// Agent definition, model, route and the parent-context budget guard of one
+    /// launch; shared by the blocking call and every background member.
+    async fn resolve_launch(
+        &self,
+        subagent_type: Option<&str>,
+        tier_hint: Option<&str>,
+        conversation_id: &str,
+        parent_ctx_tokens: u32,
+    ) -> Result<ResolvedLaunch, ToolResult> {
+        // 2. Resolve agent definition
+        let agent_def = if let Some(stype) = subagent_type {
+            let guard = self.agent_registry.read().await;
+            guard.find(stype).cloned().unwrap_or_else(|| {
+                tracing::warn!(subagent_type = %stype, "Agent definition not found — falling back to default worker");
+                crate::domain::models::agent::AgentDef::default_worker()
+            })
+        } else {
+            crate::domain::models::agent::AgentDef::default_worker()
+        };
+
+        // 3. Resolve model via tier router (Story 7.1c)
+        let (effective_model, tier) = resolve_model(self.model_router.as_ref(), tier_hint).await;
+
+        let model_route = self
+            .child_route(&agent_def, &effective_model, conversation_id)
+            .map_err(refused)?;
+        let (budget_provider, budget_model) = match &model_route {
+            Some(route) => (
+                route.targets[0].provider.clone(),
+                route.targets[0].model.clone(),
+            ),
+            None => (
+                self.model_router.active_delegate_id(),
+                effective_model.clone(),
+            ),
+        };
+
+        // 4. Budget guard (P3 fix: uses per-invocation context, not shared state)
+        if parent_ctx_tokens > 0 {
+            let context_window = self
+                .model_router
+                .get_model(&budget_provider, &budget_model)
+                .map(|m| m.context_window)
+                .unwrap_or(200_000);
+            let parent_remaining = context_window.saturating_sub(parent_ctx_tokens);
+            if parent_ctx_tokens > parent_remaining / 2 {
+                return Err(refused(format!(
+                    "Subagent launch rejected: parent context ({} tokens) exceeds 50% of remaining budget ({} tokens).",
+                    parent_ctx_tokens, parent_remaining
+                )));
+            }
+        }
+        Ok(ResolvedLaunch {
+            agent_def,
+            effective_model,
+            tier,
+            model_route,
+        })
+    }
+
+    /// The launch spec of one child, with its route pinned; refused when the
+    /// child would be an isolated direct task this host cannot review.
+    fn build_launch(
+        &self,
+        resolved: ResolvedLaunch,
+        prompt: &str,
+        inputs: &CallInputs,
+    ) -> Result<BuiltLaunch, ToolResult> {
+        let ResolvedLaunch {
+            agent_def,
+            effective_model,
+            tier,
+            model_route,
+        } = resolved;
+        let mut spec = LaunchSpecBuilder::from_task_tool(
+            prompt,
+            &agent_def,
+            &effective_model,
+            tier,
+            inputs.parent_ctx_tokens,
+            inputs.parent_trace.clone(),
+            &inputs.parent,
+        );
+        spec.effort =
+            crate::domain::models::reasoning::child_effort(inputs.parent_effort, agent_def.effort);
+        let routed = model_route.is_some();
+        if let Some(route) = model_route {
+            spec.effective_model.clone_from(&route.targets[0].model);
+            spec.model_route = Some(route);
+        }
+
+        if spec.isolated && self.isolated_direct_refused {
+            return Err(refused(
+                "Isolated direct tasks are unavailable with worktree isolation: \
+                 their changes have no durable review path here. Run them through a \
+                 fan-out, or use scratch isolation.",
+            ));
+        }
+        Ok(BuiltLaunch {
+            spec,
+            routed,
+            effective_model,
+            tier,
+        })
+    }
+
+    /// Launch one child counted under the launching session, with `ctx` (when
+    /// there is one) available to the runner's entry.
+    async fn launch_child(
+        &self,
+        spec: AgentLaunchSpec,
+        cancel: CancellationToken,
+        attempt: AgentId,
+        conversation_id: &str,
+        ctx: Option<LaunchContext>,
+    ) -> Result<crate::domain::models::TaskHandle, SubagentError> {
+        let launch = self.runner.launch(spec, cancel, None, attempt);
+        let launch = async {
+            match ctx {
+                Some(ctx) => scope_launch(ctx, launch).await,
+                None => launch.await,
+            }
+        };
+        if conversation_id.is_empty() {
+            launch.await
+        } else {
+            crate::domain::ports::LAUNCH_PARENT
+                .scope(format!("session:{conversation_id}"), launch)
+                .await
+        }
+    }
+
+    /// The launch scope of a blocking task. Operator work is ordinary; work
+    /// driven by a result spends one unit of its lineage first, or is refused.
+    fn blocking_launch_context(
+        call: Option<&OwnedCall>,
+    ) -> Result<Option<LaunchContext>, ToolResult> {
+        let Some(call) = call else {
+            return Ok(None);
+        };
+        match call.origin.reserve_launches(1) {
+            Ok(mut contexts) => Ok(contexts.pop()),
+            Err(refusal) => Err(refused(format!("Subagent launch refused: {refusal}"))),
+        }
+    }
+
+    /// Start every member of a background batch under the owner's supervision,
+    /// or none: the whole batch is validated, preflighted and funded before the
+    /// first child is spawned.
+    async fn invoke_background(
+        &self,
+        batch: BackgroundBatch,
+        mut input: serde_json::Value,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+    ) -> Result<ToolResult, CapabilityError> {
+        let (Some(owned), Some(call)) = (self.owned.as_ref(), call) else {
+            return Ok(refused("Background tasks are not available."));
+        };
+        if let Err(reason) = owned.validate_batch(&batch, call) {
+            return Ok(refused(reason));
+        }
+        if cancel.is_cancelled() || call.session_cancel.is_cancelled() {
+            return Ok(refused("Background launch cancelled."));
+        }
+        if let Err(err) = self
+            .validate_grant(&call.grant, CapabilityFlag::Spawn)
+            .await
+        {
+            return Ok(refused(format!(
+                "Subagent launch rejected by authority: {err}"
+            )));
+        }
+        let mut inputs = match Self::take_call_inputs(&mut input, None) {
+            Ok(inputs) => inputs,
+            Err(refusal) => return Ok(refusal),
+        };
+        inputs.parent = call.restrictions.clone();
+        let lineage = match &call.origin {
+            WorkOrigin::Operator(cell) => cell
+                .get_or_init(|| LineageSet::seed(owned.policy().lineage_work_limit))
+                .clone(),
+            WorkOrigin::Result(Some(lineage)) => lineage.clone(),
+            WorkOrigin::Result(None) => return Ok(launch_refused(OwnedRefusal::Lineage)),
+        };
+
+        let mut prepared = Vec::with_capacity(batch.members.len());
+        let mut notes = Vec::with_capacity(batch.members.len());
+        for member in &batch.members {
+            let resolved = match self
+                .resolve_launch(
+                    member.subagent_type.as_deref(),
+                    member.tier_hint.as_deref(),
+                    &inputs.conversation_id,
+                    inputs.parent_ctx_tokens,
+                )
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(refusal) => return Ok(refusal),
+            };
+            let built = match self.build_launch(resolved, &member.prompt, &inputs) {
+                Ok(built) => built,
+                Err(refusal) => return Ok(refusal),
+            };
+            let funding = match self.runner.preflight_owned(call, &built.spec, None) {
+                Ok(funding) => match funding.downcast::<OwnedFunding>() {
+                    Ok(funding) => *funding,
+                    Err(_) => return Ok(launch_refused(OwnedRefusal::Host)),
+                },
+                Err(refusal) => return Ok(launch_refused(refusal)),
+            };
+            notes.push(LedgerNote {
+                conversation_id: inputs.conversation_id.clone(),
+                routed: built.routed,
+                prompt_len: member.prompt.len(),
+                model: built.effective_model,
+                tier: built.tier,
+                parent_ctx_tokens: inputs.parent_ctx_tokens,
+            });
+            prepared.push((member, built.spec, funding));
+        }
+
+        // Slots and work are reserved for the whole batch before the first spawn.
+        let slots = match owned.reserve_slots(call, notes) {
+            Ok(slots) => slots,
+            Err(refusal) => return Ok(launch_refused(refusal)),
+        };
+        let permits = match lineage.reserve(slots.len()) {
+            Ok(permits) => permits,
+            Err(refusal) => {
+                owned.release_slots(&slots);
+                return Ok(launch_refused(refusal));
+            }
+        };
+
+        let mut work: std::collections::VecDeque<_> = prepared
+            .into_iter()
+            .zip(slots.into_iter().zip(permits))
+            .collect();
+        let mut started: Vec<(String, &str)> = Vec::new();
+        let mut stopped: Option<String> = None;
+        while let Some(((member, spec, funding), (slot, permit))) = work.pop_front() {
+            // Cancellation and the grant are rechecked for every slot.
+            let recheck = if cancel.is_cancelled() || call.session_cancel.is_cancelled() {
+                Some("cancelled before it started".to_owned())
+            } else {
+                self.validate_grant(&call.grant, CapabilityFlag::Spawn)
+                    .await
+                    .err()
+                    .map(|err| format!("rejected by authority: {err}"))
+            };
+            if let Some(reason) = recheck {
+                permit.refund_pre_effect();
+                owned.release_slots([&slot]);
+                stopped = Some(reason);
+                break;
+            }
+            let ctx = LaunchContext::Counted {
+                lineage: lineage.clone(),
+                permit,
+                attachment: Some(Box::new(OwnedLaunch {
+                    funding: funding.clone(),
+                    namespace: slot.namespace.clone(),
+                })),
+            };
+            let launched = self
+                .launch_child(
+                    spec,
+                    call.session_cancel.child_token(),
+                    slot.attempt.clone(),
+                    &inputs.conversation_id,
+                    Some(ctx),
+                )
+                .await;
+            let handle = match launched {
+                Ok(handle) => handle,
+                Err(error) => {
+                    owned.release_slots([&slot]);
+                    stopped = Some(map_subagent_error(error).content);
+                    break;
+                }
+            };
+            match owned.adopt(slot, handle, funding) {
+                Ok(id) => started.push((id.as_str().to_owned(), member.description.as_str())),
+                Err(failure) => {
+                    cancel_and_drain(failure.handle).await;
+                    stopped = Some(failure.refusal.to_string());
+                    break;
+                }
+            }
+        }
+        // A definite refusal before a member's effect gives its unit back.
+        let unstarted = work.len();
+        for (_, (slot, permit)) in work {
+            permit.refund_pre_effect();
+            owned.release_slots([&slot]);
+        }
+
+        if started.is_empty() {
+            return Ok(launch_refused(
+                stopped.unwrap_or_else(|| "nothing was started".into()),
+            ));
+        }
+        let mut content = format!(
+            "Started {} background task(s); wake: {}.",
+            started.len(),
+            match batch.wake {
+                WakeMode::Each => "each",
+                WakeMode::All => "all",
+            }
+        );
+        for (handle, description) in &started {
+            content.push_str(&format!("\n- {handle}: {description}"));
+        }
+        if let Some(reason) = stopped {
+            content.push_str(&format!(
+                "\nNot started ({} task(s)): {reason}",
+                unstarted + 1
+            ));
+        }
+        Ok(ToolResult {
+            tool_use_id: String::new(),
+            content,
+            is_error: false,
+            images: Vec::new(),
+        })
+    }
+
+    async fn invoke_task(
+        &self,
+        mut input: serde_json::Value,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+        #[cfg(feature = "session-visit")] visit_root: Option<&str>,
+        #[cfg(feature = "session-visit")] capture: &mut TaskCapture,
+    ) -> Result<ToolResult, CapabilityError> {
+        if let Err(err) = self
+            .validate_authority(CapabilityFlag::Spawn, &AgentId::root())
+            .await
+        {
+            return Ok(ToolResult {
+                tool_use_id: String::new(),
+                content: format!("Subagent launch rejected by authority: {err}"),
+                is_error: true,
+                images: Vec::new(),
+            });
+        }
+        #[cfg(feature = "session-visit")]
+        let conversation_override = visit_root;
+        #[cfg(not(feature = "session-visit"))]
+        let conversation_override = None;
+        let inputs = match Self::take_call_inputs(&mut input, conversation_override) {
+            Ok(inputs) => inputs,
+            Err(refusal) => return Ok(refusal),
+        };
+        let parent_ctx_tokens = inputs.parent_ctx_tokens;
+        let conversation_id = inputs.conversation_id.clone();
 
         // 1. Parse input
         let description = input
@@ -617,62 +1258,18 @@ impl SubagentProvider {
         let tier_hint = input.get("tier_hint").and_then(|v| v.as_str());
         let _ = description;
 
-        // 2. Resolve agent definition
-        let agent_def = if let Some(stype) = subagent_type {
-            let guard = self.agent_registry.read().await;
-            guard.find(stype).cloned().unwrap_or_else(|| {
-                tracing::warn!(subagent_type = %stype, "Agent definition not found — falling back to default worker");
-                crate::domain::models::agent::AgentDef::default_worker()
-            })
-        } else {
-            crate::domain::models::agent::AgentDef::default_worker()
+        let resolved = match self
+            .resolve_launch(
+                subagent_type,
+                tier_hint,
+                &conversation_id,
+                parent_ctx_tokens,
+            )
+            .await
+        {
+            Ok(resolved) => resolved,
+            Err(refusal) => return Ok(refusal),
         };
-
-        // 3. Resolve model via tier router (Story 7.1c)
-        let (effective_model, tier) = resolve_model(self.model_router.as_ref(), tier_hint).await;
-
-        let model_route = match self.child_route(&agent_def, &effective_model, &conversation_id) {
-            Ok(route) => route,
-            Err(refusal) => {
-                return Ok(ToolResult {
-                    tool_use_id: String::new(),
-                    content: refusal,
-                    is_error: true,
-                    images: Vec::new(),
-                });
-            }
-        };
-        let (budget_provider, budget_model) = match &model_route {
-            Some(route) => (
-                route.targets[0].provider.clone(),
-                route.targets[0].model.clone(),
-            ),
-            None => (
-                self.model_router.active_delegate_id(),
-                effective_model.clone(),
-            ),
-        };
-
-        // 4. Budget guard (P3 fix: uses per-invocation context, not shared state)
-        if parent_ctx_tokens > 0 {
-            let context_window = self
-                .model_router
-                .get_model(&budget_provider, &budget_model)
-                .map(|m| m.context_window)
-                .unwrap_or(200_000);
-            let parent_remaining = context_window.saturating_sub(parent_ctx_tokens);
-            if parent_ctx_tokens > parent_remaining / 2 {
-                return Ok(ToolResult {
-                    tool_use_id: String::new(),
-                    content: format!(
-                        "Subagent launch rejected: parent context ({} tokens) exceeds 50% of remaining budget ({} tokens).",
-                        parent_ctx_tokens, parent_remaining
-                    ),
-                    is_error: true,
-                    images: Vec::new(),
-                });
-            }
-        }
 
         // 6. Resume by task_id if applicable (P2 fix: cleanup on resume; P7 fix: key by user task_id)
         if let Some(task_id) = &task_id_opt {
@@ -773,34 +1370,15 @@ impl SubagentProvider {
         } else {
             prompt.to_string()
         };
-        let mut spec = LaunchSpecBuilder::from_task_tool(
-            &inherited_prompt,
-            &agent_def,
-            &effective_model,
+        let BuiltLaunch {
+            spec,
+            routed,
+            effective_model,
             tier,
-            parent_ctx_tokens,
-            parent_trace,
-            &parent,
-        );
-        spec.effort =
-            crate::domain::models::reasoning::child_effort(parent_effort, agent_def.effort);
-        let routed = model_route.is_some();
-        if let Some(route) = model_route {
-            spec.effective_model.clone_from(&route.targets[0].model);
-            spec.model_route = Some(route);
-        }
-
-        if spec.isolated && self.isolated_direct_refused {
-            return Ok(ToolResult {
-                tool_use_id: String::new(),
-                content: "Isolated direct tasks are unavailable with worktree isolation: \
-                          their changes have no durable review path here. Run them through a \
-                          fan-out, or use scratch isolation."
-                    .into(),
-                is_error: true,
-                images: Vec::new(),
-            });
-        }
+        } = match self.build_launch(resolved, &inherited_prompt, &inputs) {
+            Ok(built) => built,
+            Err(refusal) => return Ok(refusal),
+        };
 
         // 7. Launch
         let attempt = AgentId::new();
@@ -819,15 +1397,14 @@ impl SubagentProvider {
             },
             _ => None,
         };
-        // Counted under the launching session, not one shared root parent.
-        let launch = self.runner.launch(spec, cancel.clone(), None, attempt);
-        let launched = if conversation_id.is_empty() {
-            launch.await
-        } else {
-            crate::domain::ports::LAUNCH_PARENT
-                .scope(format!("session:{conversation_id}"), launch)
-                .await
+        let launch_ctx = match Self::blocking_launch_context(call) {
+            Ok(ctx) => ctx,
+            Err(refusal) => return Ok(refusal),
         };
+        // Counted under the launching session, not one shared root parent.
+        let launched = self
+            .launch_child(spec, cancel.clone(), attempt, &conversation_id, launch_ctx)
+            .await;
         let mut handle = match launched {
             Ok(h) => h,
             Err(e) => {
@@ -890,82 +1467,27 @@ impl SubagentProvider {
             last_status = Some(s);
         }
 
-        // Story 23.7 (AC3): the direct path has no review-artifact store, so an
-        // isolated child's change is consumed here and never reported as a plain
-        // success: an empty change is an explicit discard; a worktree patch or a
-        // failed capture is surfaced, and the unconfirmed checkout is retained.
-        let mut capture_problem: Option<&'static str> = None;
-        if let Some(diff_rx) = handle.isolation_diff_rx.take() {
-            match tokio::time::timeout(std::time::Duration::from_secs(30), diff_rx).await {
-                Ok(Ok(diff)) if diff.is_empty() => {
-                    self.runner.release_capture(&handle.agent_id).await;
-                }
-                Ok(Ok(diff)) => {
-                    if diff.backend == crate::domain::models::ProvisioningTier::GitWorktree {
-                        capture_problem = Some(
-                            "its isolated changes were not stored for review; the checkout is retained for recovery",
-                        );
-                    }
-                }
-                Ok(Err(_)) | Err(_) => {
-                    capture_problem = Some("its isolated changes could not be captured");
-                }
-            }
-        }
-        let is_error = capture_problem.is_some()
-            || matches!(
+        let settle = self.settlement();
+        let terminal = settle
+            .collect(
+                &handle.agent_id,
+                &handle.task_id,
+                handle.isolation_diff_rx.take(),
                 last_status,
-                Some(crate::domain::models::NodeState::Failed)
-                    | Some(crate::domain::models::NodeState::Cancelled)
-            );
+            )
+            .await;
+        let (is_error, content) = (terminal.is_error, terminal.content);
 
-        // 9. Read spool tail
-        let mut content = match self.spool.read_tail(&handle.task_id, 8192).await {
-            Ok(text) if !text.is_empty() => text,
-            Ok(_) => {
-                if is_error {
-                    format!(
-                        "Subagent terminated with status: {:?}",
-                        last_status.unwrap_or(crate::domain::models::NodeState::Failed)
-                    )
-                } else {
-                    "(subagent completed with no output)".into()
-                }
-            }
-            Err(e) => {
-                tracing::warn!(task_id = %handle.task_id, error = %e, "Failed to read spool tail");
-                if is_error {
-                    format!("Subagent failed and spool tail unreadable: {}", e)
-                } else {
-                    format!("Subagent completed but spool tail unreadable: {}", e)
-                }
-            }
-        };
-        if let Some(problem) = capture_problem {
-            content = format!("Subagent finished, but {problem}.\n{content}");
-        }
-
-        if self.registry.status_rx(&handle.agent_id).await.is_some()
-            && predecessor.is_none()
-            && let Err(error) = self
-                .registry
-                .bind_alias(&handle.agent_id, stable_alias.clone())
-                .await
+        if let Err(error) = settle
+            .bind_completed(
+                &handle.agent_id,
+                &handle.task_id,
+                &stable_alias,
+                predecessor.is_none(),
+            )
+            .await
         {
             return Ok(map_subagent_error(error));
-        }
-        self.completed_tasks.write().await.insert(
-            stable_alias,
-            CompletedTask {
-                agent_id: handle.agent_id.clone(),
-                generated_task_id: handle.task_id.clone(),
-            },
-        );
-
-        // Clean up running task tracking
-        {
-            let mut running_guard = self.running_tasks.write().await;
-            running_guard.retain(|_, v| v.generated_task_id != handle.task_id);
         }
 
         // D2: structured JSON bypass — if the spool tail contains structured JSON,
@@ -974,37 +1496,19 @@ impl SubagentProvider {
             apply_structured_json_bypass(&content, &handle.task_id, &self.spool).await;
 
         // Record per-call TokenUsage to ledger (P3 fix: uses conversation_id from input)
-        {
-            let ledger_guard = self.ledger.read().await;
-            // A routed child writes one real receipt per admitted attempt itself.
-            if let Some(ref ledger) = *ledger_guard {
-                if !conversation_id.is_empty() && !routed {
-                    let tokens_in = prompt.len() as u32 / 4;
-                    let tokens_out = content.len() as u32 / 4;
-                    let entry = crate::domain::models::usage::UsageLedgerEntry {
-                        child: None,
-                        timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                        session_id: conversation_id.clone(),
-                        conversation_id: conversation_id.clone(),
-                        provider_id: "subagent".into(),
-                        model: effective_model.clone(),
-                        tier,
-                        step_kind: Some(crate::domain::models::StepKind::Plan),
-                        escalation_reason: crate::domain::models::router::EscalationReason::None,
-                        usage: crate::domain::models::usage::TokenUsage {
-                            tokens_in,
-                            tokens_out,
-                            parent_ctx: parent_ctx_tokens,
-                            cache_creation_tokens: None,
-                            cache_read_tokens: None,
-                            reasoning_tokens: None,
-                        },
-                        provenance: None,
-                    };
-                    let _ = ledger.append(entry).await;
-                }
-            }
-        }
+        settle
+            .record_usage(
+                &LedgerNote {
+                    conversation_id: conversation_id.clone(),
+                    routed,
+                    prompt_len: prompt.len(),
+                    model: effective_model.clone(),
+                    tier,
+                    parent_ctx_tokens,
+                },
+                &content,
+            )
+            .await;
 
         #[cfg(feature = "session-visit")]
         if let Some(live) = live_visit
@@ -1043,6 +1547,7 @@ impl SubagentProvider {
         &self,
         input: serde_json::Value,
         cancel: CancellationToken,
+        call: Option<&OwnedCall>,
     ) -> Result<ToolResult, CapabilityError> {
         let task_id = input
             .get("task_id")
@@ -1050,76 +1555,91 @@ impl SubagentProvider {
             .ok_or_else(|| {
                 CapabilityError::InvocationFailed("subagent".into(), "Missing 'task_id'".into())
             })?;
+        let range = input.get("range").and_then(|v| v.as_str());
+        // Classify before anything is looked up, stat'ed or read.
+        if ProtectedNamespace::is_reserved(task_id) {
+            return self.read_protected(task_id, range, cancel, call).await;
+        }
+        if names_a_path(task_id) {
+            return Ok(refused(format!("Invalid task id '{task_id}'")));
+        }
         if let Err(err) = self
             .validate_authority(CapabilityFlag::ReadFs, &AgentId::root())
             .await
         {
-            return Ok(ToolResult {
-                tool_use_id: String::new(),
-                content: format!("Task output read rejected by authority: {err}"),
-                is_error: true,
-                images: Vec::new(),
-            });
+            return Ok(refused(format!(
+                "Task output read rejected by authority: {err}"
+            )));
         }
+        self.read_spool(task_id, task_id, range, cancel).await
+    }
 
-        let range = input.get("range").and_then(|v| v.as_str());
+    /// Output of an owned child, served only to its owner: the exact incarnation
+    /// of the launching session, the grant it launched under, and a grant that
+    /// still allows reading. Any other caller, id or state is the same denial.
+    async fn read_protected(
+        &self,
+        task_id: &str,
+        range: Option<&str>,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+    ) -> Result<ToolResult, CapabilityError> {
+        let (Some(owned), Some(call)) = (self.owned.as_ref(), call) else {
+            return Ok(refused(PROTECTED_DENIAL));
+        };
+        if self
+            .validate_grant(&call.grant, CapabilityFlag::ReadFs)
+            .await
+            .is_err()
+        {
+            return Ok(refused(PROTECTED_DENIAL));
+        }
+        let Some(spool_id) = owned.authorize(&call.owner, &call.grant.id, task_id) else {
+            return Ok(refused(PROTECTED_DENIAL));
+        };
+        self.read_spool(&spool_id, task_id, range, cancel).await
+    }
 
+    /// Read `spool_id` whole or by byte range; `shown` is the name reported back.
+    async fn read_spool(
+        &self,
+        spool_id: &str,
+        shown: &str,
+        range: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, CapabilityError> {
         // P11 fix: distinguish not-found from empty by checking file existence first
         let content = if let Some(range_str) = range {
             let (offset, len) = parse_byte_range(range_str)?;
             if cancel.is_cancelled() {
-                return Ok(ToolResult {
-                    tool_use_id: String::new(),
-                    content: "Read cancelled".into(),
-                    is_error: true,
-                    images: Vec::new(),
-                });
+                return Ok(refused("Read cancelled"));
             }
-            match self.spool.pread(task_id, offset, len).await {
+            match self.spool.pread(spool_id, offset, len).await {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!("Task '{}' not found (no spool file)", task_id),
-                        is_error: true,
-                        images: Vec::new(),
-                    });
+                    return Ok(refused(format!(
+                        "Task '{}' not found (no spool file)",
+                        shown
+                    )));
                 }
                 Err(e) => {
-                    return Ok(ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!("Failed to read task output: {}", e),
-                        is_error: true,
-                        images: Vec::new(),
-                    });
+                    return Ok(refused(format!("Failed to read task output: {}", e)));
                 }
             }
         } else {
             if cancel.is_cancelled() {
-                return Ok(ToolResult {
-                    tool_use_id: String::new(),
-                    content: "Read cancelled".into(),
-                    is_error: true,
-                    images: Vec::new(),
-                });
+                return Ok(refused("Read cancelled"));
             }
-            match self.spool.read_full(task_id).await {
+            match self.spool.read_full(spool_id).await {
                 Ok(text) => text,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!("Task '{}' not found (no spool file)", task_id),
-                        is_error: true,
-                        images: Vec::new(),
-                    });
+                    return Ok(refused(format!(
+                        "Task '{}' not found (no spool file)",
+                        shown
+                    )));
                 }
                 Err(e) => {
-                    return Ok(ToolResult {
-                        tool_use_id: String::new(),
-                        content: format!("Failed to read task output: {}", e),
-                        is_error: true,
-                        images: Vec::new(),
-                    });
+                    return Ok(refused(format!("Failed to read task output: {}", e)));
                 }
             }
         };
@@ -1130,6 +1650,20 @@ impl SubagentProvider {
             is_error: false,
             images: Vec::new(),
         })
+    }
+
+    /// Validate `want` against the grant an owned call carries, scoped to the
+    /// agent the grant belongs to.
+    async fn validate_grant(
+        &self,
+        grant: &CapabilityToken,
+        want: CapabilityFlag,
+    ) -> Result<(), crate::domain::ports::AuthorityError> {
+        let authority = self.authority.read().await.clone();
+        match authority {
+            Some((authority, _)) => authority.validate(grant, &want, &grant.scope).await,
+            None => Err(crate::domain::ports::AuthorityError::Denied { flag: want }),
+        }
     }
 
     async fn validate_authority(
@@ -1152,6 +1686,7 @@ impl SubagentProvider {
         id: &CapabilityId,
         input: serde_json::Value,
         cancel: CancellationToken,
+        call: Option<&OwnedCall>,
     ) -> Result<ToolResult, CapabilityError> {
         // Legacy per-agent dispatch: treat as a task with subagent_type = agent name
         let mut task_input = input;
@@ -1164,13 +1699,7 @@ impl SubagentProvider {
         if task_input.get("description").is_none() {
             task_input["description"] = serde_json::json!(id.tool);
         }
-        #[cfg(feature = "session-visit")]
-        {
-            self.invoke_task(task_input, cancel, None, &mut TaskCapture::default())
-                .await
-        }
-        #[cfg(not(feature = "session-visit"))]
-        self.invoke_task(task_input, cancel).await
+        self.dispatch_task(task_input, cancel, call, None).await
     }
 }
 
@@ -1581,8 +2110,8 @@ mod visit_custody_tests {
         }
     }
 
-    /// AC2 (b): the front door `invoke_interactive_task` grants a live Visit attempt at launch;
-    /// dropping the pending invocation (a cancelled turn) runs `LiveVisit::drop`, which must
+    /// AC2 (b): the front door `invoke_scoped` with a visit root grants a live Visit attempt at
+    /// launch; dropping the pending invocation (a cancelled turn) runs `LiveVisit::drop`, which must
     /// revoke it before any result or offer exists.
     #[tokio::test]
     async fn dropping_an_interactive_task_before_its_result_revokes_the_live_grant() {
@@ -1618,10 +2147,17 @@ mod visit_custody_tests {
         let authority = Arc::new(InProcessAuthorityProvider::new(ledger));
         provider.set_authority(authority, root_authority).await;
 
-        let mut invocation = Box::pin(provider.invoke_interactive_task(
-            "root-a",
+        let task = CapabilityId {
+            protocol: "subagent".into(),
+            server: String::new(),
+            tool: "task".into(),
+        };
+        let mut invocation = Box::pin(provider.invoke_scoped(
+            &task,
             serde_json::json!({"description": "parked", "prompt": "never finishes"}),
             CancellationToken::new(),
+            None,
+            Some("root-a"),
         ));
         let attempt = tokio::select! {
             launched = launched_rx => launched.expect("the runner launched the worker"),
