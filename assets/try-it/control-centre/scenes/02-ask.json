@@ -5,7 +5,7 @@
   "requires": [1],
   "playbook": {
     "type": "Tell the hq agent to ask srv how much disk space is free.",
-    "expect": "The request shows queued, then admitted, then answered. The answer arrives by itself and the hq agent continues with it.",
+    "expect": "The answer arrives by itself and the hq agent continues with it.",
     "proves": "A relayed question reaches the srv agent and its answer comes back without a pull."
   },
   "steps": [

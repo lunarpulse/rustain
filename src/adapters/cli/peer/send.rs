@@ -33,8 +33,8 @@ pub enum ModeArg {
     Steer,
     /// Not inside a busy turn: after the whole turn ends.
     Queue,
-    /// Cancel the running step first. Only if the receiving host separately
-    /// permits it; otherwise refused and nothing is cancelled.
+    /// Ask to stop the running step first. Refused in this build: nothing is
+    /// cancelled.
     Interrupt,
     /// Wait for the receiving host's own operator, even when idle.
     Hold,

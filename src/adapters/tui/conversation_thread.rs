@@ -563,15 +563,17 @@ pub fn mode_word(mode: DeliveryMode) -> &'static str {
 /// peer is idle the modes collapse, except `hold`, which still waits for release.
 #[must_use]
 pub fn delivery_caveat(peer: &str, mode: DeliveryMode, peer_idle: bool) -> String {
-    let text = if peer_idle && mode != DeliveryMode::Hold {
-        format!("{peer} is idle: eligible messages start at once; hold still waits for release")
-    } else {
-        match mode {
-            DeliveryMode::Steer => format!("joins {peer}'s current work at its next step"),
-            DeliveryMode::Queue => format!("waits until {peer}'s whole current turn ends"),
-            DeliveryMode::Interrupt => format!("asks {peer} to stop its current step first"),
-            DeliveryMode::Hold => format!("waits for {peer}'s operator to release it"),
+    let text = match mode {
+        // Gated in this build (RR-263-36): refused whether the peer is busy or idle.
+        DeliveryMode::Interrupt => {
+            format!("{peer} refuses it: no peer can stop a step in this build")
         }
+        DeliveryMode::Steer | DeliveryMode::Queue if peer_idle => {
+            format!("{peer} is idle: eligible messages start at once; hold still waits for release")
+        }
+        DeliveryMode::Steer => format!("joins {peer}'s current work at its next step"),
+        DeliveryMode::Queue => format!("waits until {peer}'s whole current turn ends"),
+        DeliveryMode::Hold => format!("waits for {peer}'s operator to release it"),
     };
     format!("{text} ({peer}'s policy decides)")
 }

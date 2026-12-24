@@ -1,7 +1,10 @@
 use super::*;
 use crate::adapters::rap::{Observation, Observed};
+use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
-    Cursor, ReadScope, SessionIncarnation, Snapshot, WatchResult,
+    ConversationItem, Cursor, DeliveryIntent, DestinationBinding, ItemParts, LocalPrincipal,
+    MessageId, Origin, Principal, ReadScope, SessionIncarnation, Snapshot, SnapshotItem, ThreadId,
+    WatchResult,
 };
 
 fn rig() -> TuiState {
@@ -159,6 +162,84 @@ fn a_submitted_send_shows_as_you_and_its_receipts_follow_from_observe() {
     assert_eq!(
         stage_receipt(&state).as_deref(),
         Some("-> srv [steer] queued 0s")
+    );
+}
+
+#[test]
+fn a_peers_message_with_the_same_id_never_supplies_the_stage_line_of_the_operators_send() {
+    let mut state = opened();
+    type_text(&mut state, "hello");
+    press(&mut state, &[Key::Ctrl('x'), Key::Enter]);
+    assert_eq!(tick(&mut state).len(), 1);
+    on_owner(
+        &mut state,
+        PeerOwnerOutcome::Submitted {
+            attempt: "a1".to_owned(),
+            thread: "t1".to_owned(),
+            message: "m1".to_owned(),
+        },
+    );
+    // The view is read again from a snapshot holding the peer's own message `m1`, admitted
+    // here; its row comes before the operator's retained send.
+    let peer = PeerId::from_public_key(&[2; 32]).expect("peer id");
+    let principal = Principal::Paired {
+        peer,
+        pair_generation: 1,
+    };
+    let item = ConversationItem::new(ItemParts {
+        intent: DeliveryIntent::Text,
+        thread: ThreadId::parse("t1").unwrap(),
+        message: MessageId::parse("m1").unwrap(),
+        mode: DeliveryMode::Steer,
+        origin: Origin::peer("srv", principal),
+        source_incarnation: SessionIncarnation::from_bytes([2; 16]),
+        destination: DestinationBinding {
+            principal: Principal::Local(LocalPrincipal::parse("hq").unwrap()),
+            incarnation: SessionIncarnation::from_bytes([1; 16]),
+            grant: None,
+        },
+        body: "theirs".to_owned(),
+    })
+    .expect("item");
+    let HeldPeerOutcome::Thread {
+        alias,
+        host,
+        mut watch,
+        open_asks,
+    } = empty_thread("srv")
+    else {
+        panic!("a thread");
+    };
+    if let WatchResult::Reset { snapshot, .. } = &mut watch {
+        snapshot.items.push(SnapshotItem {
+            item,
+            receipt: DeliveryReceipt::Admitted,
+            generation: 1,
+        });
+    }
+    on_held(
+        &mut state,
+        HeldPeerOutcome::Thread {
+            alias,
+            host,
+            watch,
+            open_asks,
+        },
+    );
+    with_frame(&state, |view| {
+        let labels: Vec<String> = view
+            .model
+            .turns()
+            .iter()
+            .map(|t| t.speaker.label())
+            .collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(labels[1], "you", "the peer row is first: {labels:?}");
+    })
+    .unwrap();
+    assert_eq!(
+        stage_receipt(&state).as_deref(),
+        Some("-> srv [steer] sending 0s")
     );
 }
 
