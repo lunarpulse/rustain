@@ -49,6 +49,9 @@ mod conformance_22_5_effort_daemon;
 #[path = "../conformance_27_1_local_sessions.rs"]
 mod conformance_27_1_local_sessions;
 
+#[path = "../conformance_27_5_conversation_receiver.rs"]
+mod conformance_27_5_conversation_receiver;
+
 #[path = "../conformance_23_9_real_binary.rs"]
 mod conformance_23_9_real_binary;
 

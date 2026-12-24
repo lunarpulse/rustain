@@ -12,16 +12,20 @@ use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::daemon::protocol::{
     HeldPeerAction, HeldPeerItem, HeldPeerOutcome, RedactedText,
 };
-use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
-    Cursor, DecisionOutcome, DeliveryReceipt, EventKind, HeldDecision, HeldReason, ItemKey,
-    MessageId, Origin, Principal, PrincipalKey, QuotaScope, ReadHandle, ReadScope, ThreadId,
-    WatchResult, WriterLease,
+    ConversationConsumer, Cursor, DecisionOutcome, DeliveryReceipt, EventKind, HeldDecision,
+    HeldReason, ItemKey, MessageId, Origin, Principal, PrincipalKey, QuotaScope, ReadHandle,
+    ReadScope, ThreadId, UnservedKind, WatchResult, WriterLease,
 };
 
-/// Called when a released reply consumed its ask: `(peer, thread, ask, reply)`, so the
-/// asking side's own outcome becomes `answered` (RR-263-19).
-pub type AnsweredHook = Arc<dyn Fn(&PeerId, &ThreadId, &MessageId, &MessageId) + Send + Sync>;
+/// Called when a released reply consumed its ask: `(principal, thread, ask, reply)`, so
+/// the asking side's own outcome becomes `answered` (RR-263-19). A principal whose kind
+/// the hook has no record for is an error naming the hook, which the surface reports.
+pub type AnsweredHook = Arc<
+    dyn Fn(&PrincipalKey, &ThreadId, &MessageId, &MessageId) -> Result<(), UnservedKind>
+        + Send
+        + Sync,
+>;
 
 /// Whether the connection `epoch` is the writer *now*: asked at the moment a decision
 /// commits, not sampled when it arrived.
@@ -147,15 +151,18 @@ impl ConversationSurface {
                 let DeliveryReceipt::Held(reason) = &held.receipt else {
                     return None;
                 };
-                let Origin::Peer { alias, principal } = held.item.origin() else {
-                    return None;
-                };
-                let PrincipalKey::Peer(peer) = principal.key() else {
-                    return None;
+                // Every kind is listed: the opaque principal key is a peer ID as it always
+                // was, or an encoded local principal, and the label is the origin's own.
+                let (alias, principal) = match held.item.origin() {
+                    Origin::Peer { alias, principal } => (alias.clone(), principal.key()),
+                    Origin::Local { principal, .. } => (
+                        principal.as_str().to_owned(),
+                        PrincipalKey::Local(principal.clone()),
+                    ),
                 };
                 Some(HeldPeerItem {
-                    peer: peer.as_str().to_owned(),
-                    alias: alias.clone(),
+                    peer: principal.encode(),
+                    alias,
                     thread: held.item.thread().as_str().to_owned(),
                     message: held.item.message().as_str().to_owned(),
                     incarnation: self.receiver.incarnation(),
@@ -195,8 +202,18 @@ impl ConversationSurface {
                 mailbox.reply_wanted(),
             )
         });
-        let from_alias =
-            |origin: &Origin| matches!(origin, Origin::Peer { alias: a, .. } if a == alias);
+        // `alias` names a paired peer. An item of a local principal never belongs to
+        // that thread, whatever alias it carries.
+        let from_alias = |origin: &Origin| match origin {
+            Origin::Peer {
+                alias: a,
+                principal,
+            } => match principal.key() {
+                PrincipalKey::Peer(_) => a == alias,
+                PrincipalKey::Local(_) => false,
+            },
+            Origin::Local { .. } => false,
+        };
         let watch = match result {
             WatchResult::Reset { mut snapshot, next } => {
                 snapshot.items.retain(|held| from_alias(held.item.origin()));
@@ -206,7 +223,10 @@ impl ConversationSurface {
             WatchResult::Events { mut events, next } => {
                 events.retain(|event| match &event.kind {
                     EventKind::Arrived(item) => from_alias(item.origin()),
-                    EventKind::Item { .. } => true,
+                    EventKind::Item { key, .. } => match key.principal {
+                        PrincipalKey::Peer(_) => true,
+                        PrincipalKey::Local(_) => false,
+                    },
                     EventKind::Attempt { .. } => false,
                 });
                 WatchResult::Events { events, next }
@@ -215,9 +235,11 @@ impl ConversationSurface {
         };
         let open_asks = wanted
             .into_iter()
-            .filter(|(ask, _)| {
-                matches!(&ask.asker, Principal::Paired { peer, .. }
-                    if self.receiver.alias_of(peer).as_deref() == Some(alias))
+            .filter(|(ask, _)| match &ask.asker {
+                Principal::Paired { peer, .. } => {
+                    self.receiver.alias_of(peer).as_deref() == Some(alias)
+                }
+                Principal::Local(_) => false,
             })
             .collect();
         HeldPeerOutcome::Thread {
@@ -241,7 +263,8 @@ impl ConversationSurface {
                 generation,
                 release,
             } => {
-                let (Ok(peer), Ok(message)) = (PeerId::parse(&peer), MessageId::parse(message))
+                let (Ok(principal), Ok(message)) =
+                    (PrincipalKey::parse(&peer), MessageId::parse(message))
                 else {
                     return HeldPeerOutcome::Refused {
                         reason: "That is not a held message.".to_owned(),
@@ -254,10 +277,7 @@ impl ConversationSurface {
                             .to_owned(),
                     };
                 }
-                let key = ItemKey {
-                    principal: PrincipalKey::Peer(peer.clone()),
-                    message,
-                };
+                let key = ItemKey { principal, message };
                 let receiver = Arc::clone(&self.receiver);
                 let lease_live = Arc::clone(&self.lease_live);
                 let decision = if release {
@@ -280,13 +300,17 @@ impl ConversationSurface {
                 };
                 match decided {
                     Ok(Ok(DecisionOutcome::Released { answered })) => {
-                        if let Some(settled) = answered {
-                            (self.on_answered)(
-                                &peer,
+                        if let Some(settled) = answered
+                            && let Err(error) = (self.on_answered)(
+                                &key.principal,
                                 &settled.ask.thread,
                                 &settled.ask.message,
                                 &settled.reply,
-                            );
+                            )
+                        {
+                            // The release is done; only the asker's record of it is not.
+                            tracing::warn!(%error, consumer = ConversationConsumer::AnsweredHook.name(),
+                                "a released reply could not be recorded as answered");
                         }
                         (self.after_release)();
                         HeldPeerOutcome::Released
@@ -314,6 +338,7 @@ mod tests {
 
     use crate::adapters::conversation::policy::ConversationPolicy;
     use crate::adapters::conversation::receiver::{SenderConsent, VerifiedArrival};
+    use crate::domain::models::PeerId;
     use crate::domain::models::conversation_delivery::{
         DeliveryIntent, DeliveryMode, GrantId, LocalPrincipal, SessionIncarnation,
     };
@@ -387,7 +412,7 @@ mod tests {
     fn surface(receiver: &Arc<ConversationReceiver>) -> ConversationSurface {
         ConversationSurface::new(
             Arc::clone(receiver),
-            Arc::new(|_, _, _, _| {}),
+            Arc::new(|_, _, _, _| Ok(())),
             Arc::new(|| {}),
             Arc::new(|_| true),
         )

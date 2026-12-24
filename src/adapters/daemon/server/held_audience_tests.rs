@@ -9,7 +9,9 @@
 
 use super::*;
 use crate::adapters::conversation::policy::ConversationPolicy;
-use crate::adapters::conversation::receiver::{VerifiedArrival, monotonic_ms};
+use crate::adapters::conversation::receiver::{
+    ConversationReceiver, VerifiedArrival, monotonic_ms,
+};
 use crate::adapters::daemon::protocol::{HeldPeerAction, HeldPeerOutcome};
 use crate::adapters::daemon::server::conversation_surface::ConversationSurface;
 use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
@@ -108,7 +110,7 @@ async fn server_with_a_held_message(
         .await;
     assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
         Arc::clone(&receiver),
-        Arc::new(|_, _, _, _| {}),
+        Arc::new(|_, _, _, _| Ok(())),
         Arc::new(|| {}),
         // As the composition binds it: the daemon's own answer, asked at the commit.
         Arc::new({

@@ -468,6 +468,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/daemon/approval_lifecycle_tests.rs",
     "src/adapters/daemon/conversation_compose/tests.rs",
     "src/adapters/daemon/server/attach_audience_tests.rs",
+    "src/adapters/daemon/server/conversation_session_tests.rs",
     "src/adapters/daemon/server/held_audience_tests.rs",
     "src/adapters/daemon/server/turn_interrupt/tests/effort_tests.rs",
     "src/adapters/daemon/server/turn_interrupt/tests/slack_wire_tests.rs",

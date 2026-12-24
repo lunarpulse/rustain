@@ -67,10 +67,11 @@ pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
+mod conversation_session;
+use conversation_session::ConversationSession;
 pub mod conversation_surface;
 mod rap_inbound;
-use crate::adapters::conversation::receiver::{ConversationReceiver, SenderConsent};
-use crate::adapters::conversation::scheduler::ConversationScheduler;
+use crate::adapters::conversation::receiver::SenderConsent;
 pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id};
 mod reply_acts;
 mod retro_share;
@@ -79,6 +80,8 @@ mod team;
 use team::TeamSendPayload;
 #[cfg(test)]
 mod attach_audience_tests;
+#[cfg(test)]
+mod conversation_session_tests;
 #[cfg(test)]
 mod held_audience_tests;
 mod turn_interrupt;
@@ -1312,13 +1315,6 @@ const RECIPIENT_ITEM_REMOVED: &str = "recipient item already removed";
 #[cfg(feature = "a2a")]
 const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 
-/// The daemon's receiving conversation: the receiver whose hook scopes every turn
-/// and the scheduler that acts around them.
-struct ConversationSession {
-    receiver: Arc<ConversationReceiver>,
-    scheduler: Arc<ConversationScheduler>,
-}
-
 /// The live peer transport as the daemon's IPC sees it: it answers one
 /// [`PeerOwnerRequest`] at a time, bounded, and never from a writer lease.
 #[async_trait::async_trait]
@@ -2196,27 +2192,6 @@ impl AttachServer {
     /// Hand the daemon the owner of its live peer transport (Story 26.2). Once.
     pub fn set_peer_owner(&self, owner: Arc<dyn PeerOwnerPort>) -> bool {
         self.peer_owner.set(owner).is_ok()
-    }
-
-    /// Give this daemon's one conversation a receiving session (Story 26.3). Every
-    /// later turn is scoped with the receiver's request hook, and the returned
-    /// scheduler acts at the boundaries the hook cannot see; a turn's end nudges it
-    /// itself. Once: a second call changes nothing and returns `None`. Nothing in
-    /// the default composition calls this, so no daemon has a conversation unless a
-    /// later slice composes one.
-    pub fn bind_conversation(
-        self: &Arc<Self>,
-        receiver: Arc<ConversationReceiver>,
-    ) -> Option<Arc<ConversationScheduler>> {
-        let port = Arc::new(rap_inbound::DaemonSessionTurns::new(Arc::downgrade(self)));
-        let scheduler = Arc::new(ConversationScheduler::new(Arc::clone(&receiver), port));
-        self.conversation_session
-            .set(ConversationSession {
-                receiver,
-                scheduler: Arc::clone(&scheduler),
-            })
-            .ok()
-            .map(|()| scheduler)
     }
 
     /// Give the writer's held-message frames a surface (once). Without one they are refused.
@@ -5600,10 +5575,7 @@ async fn apply_unattended_tool_policy(
             return;
         }
         blocked.fetch_add(1, Ordering::SeqCst);
-        let history_source = if matches!(
-            review.source,
-            crate::domain::models::tool_call::ApprovalSource::RemotePeer { .. }
-        ) {
+        let history_source = if review.source.from_other_party() {
             crate::domain::models::HistorySource::PeerDisplay
         } else {
             crate::domain::models::HistorySource::Local
@@ -5731,10 +5703,7 @@ async fn run_approval_gate(
                     continue;
                 }
                 gate.issues.lock().await.consent_ids.insert(id.clone());
-                let history_source = if matches!(
-                    source,
-                    crate::domain::models::tool_call::ApprovalSource::RemotePeer { .. }
-                ) {
+                let history_source = if source.from_other_party() {
                     crate::domain::models::HistorySource::PeerDisplay
                 } else {
                     crate::domain::models::HistorySource::Local

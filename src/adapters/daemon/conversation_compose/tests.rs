@@ -84,6 +84,25 @@ fn selection(other: Option<&PeerId>) -> ProfileSelection {
     selection
 }
 
+/// [`selection`] with the session's wake meter set to one wake per window.
+fn selection_one_session_wake(other: &PeerId) -> ProfileSelection {
+    let mut selection = ProfileSelection::default();
+    let config: toml::Value = toml::from_str(&format!(
+        "[conversation]\nenabled = true\nsession_wakes = 1\n\
+         [conversation.peers.{}]\naccept = \"allow\"\n",
+        other.as_str()
+    ))
+    .expect("toml");
+    selection.dimensions.insert(
+        PortDimension::Tools,
+        AdapterRef {
+            adapter: "builtin".to_owned(),
+            _config: Some(config),
+        },
+    );
+    selection
+}
+
 fn server(dir: &Path) -> (Arc<AttachServer>, EventBus) {
     let core = Arc::new(crate::adapters::daemon::runtime::DaemonCore::new(
         dir.to_path_buf(),
@@ -169,6 +188,19 @@ impl Drop for Host {
 }
 
 async fn host(seed: u8, other: u8, alias: &str, profile: ProfileSelection) -> Host {
+    host_with(seed, other, alias, profile, false).await
+}
+
+/// [`host`], optionally with local sessions on first: the session's receiver is composed
+/// at start-up (as the daemon does for `RUSTAIN_LOCAL_SESSIONS=1`), before the paired
+/// composition runs.
+async fn host_with(
+    seed: u8,
+    other: u8,
+    alias: &str,
+    profile: ProfileSelection,
+    local_sessions_first: bool,
+) -> Host {
     let dir = tempfile::tempdir().expect("workspace");
     let attempts = tempfile::tempdir().expect("attempts");
     pair(
@@ -179,6 +211,16 @@ async fn host(seed: u8, other: u8, alias: &str, profile: ProfileSelection) -> Ho
     );
     let (server, bus) = server(dir.path());
     let shutdown = tokio_util::sync::CancellationToken::new();
+    if local_sessions_first {
+        assert!(
+            super::super::conversation_receiver::compose_for_local_sessions(
+                &server,
+                &profile,
+                dir.path(),
+                Some(attempts.path().to_path_buf()),
+            )
+        );
+    }
     let deps = ConversationDeps {
         server: server.clone(),
         selection: profile,
@@ -234,17 +276,12 @@ async fn a_daemon_whose_operator_did_not_enable_conversation_composes_none_of_it
             link.negotiate(&srv.peer).await.err(),
             Some(NotSentReason::Preflight)
         );
-        // And nothing of it is bound on the off daemon: its one conversation slot and its
-        // tool are still free (a composition would have taken them).
-        let receiver = Arc::new(ConversationReceiver::new(
-            LocalPrincipal::parse("probe").unwrap(),
-            SessionIncarnation::from_bytes([9; 16]),
-            ConversationPolicy::disabled(),
-            Startup::ProvenFresh,
-            monotonic_ms(),
-            Arc::new(WorkspaceGrantAuthority::new(srv._dir.path().to_path_buf())),
-        ));
-        assert!(srv.server.bind_conversation(receiver).is_some());
+        // And nothing of it is bound on the off daemon: it has no conversation session
+        // for the paired composition (or anyone) to claim.
+        assert!(
+            !srv.server.claim_paired_conversation(),
+            "no session was composed"
+        );
     })
     .await
     .expect("bounded");
@@ -262,18 +299,19 @@ async fn the_operators_policy_binds_the_wire_scheduler_link_and_tool_and_fails_c
         // The wire is bound on srv's ingress: hello gets the receiver's offer.
         let destination = link.negotiate(&srv.peer).await.expect("an offer");
         assert!(destination.grant.is_some(), "the offer names srv's grant");
-        // The scheduler and the tool are taken on both daemons.
-        let receiver = Arc::new(ConversationReceiver::new(
-            LocalPrincipal::parse("probe").unwrap(),
-            SessionIncarnation::from_bytes([9; 16]),
-            ConversationPolicy::disabled(),
-            Startup::ProvenFresh,
-            monotonic_ms(),
-            Arc::new(WorkspaceGrantAuthority::new(srv._dir.path().to_path_buf())),
-        ));
+        // The session and the tool are taken on both daemons: a later caller gets the very
+        // receiver the composition made, composes nothing, and cannot claim the paired
+        // parts a second time.
+        let (first, _) = srv
+            .server
+            .conversation_session(|| unreachable!("the session is already composed"));
+        let (again, _) = srv
+            .server
+            .conversation_session(|| unreachable!("the session is already composed"));
+        assert!(Arc::ptr_eq(&first, &again));
         assert!(
-            srv.server.bind_conversation(receiver).is_none(),
-            "scheduler already bound"
+            !srv.server.claim_paired_conversation(),
+            "paired parts already composed"
         );
         let tool = Arc::new(ConversationTool::new(
             Arc::clone(&link),
@@ -345,4 +383,226 @@ async fn a_pairing_whose_durability_barrier_cannot_be_confirmed_opens_no_convers
     })
     .await
     .expect("bounded");
+}
+
+/// Story 27.5, "Both on": local sessions and paired conversation are served by one
+/// receiver, one wake meter and one scheduler. The receiver the local-sessions start-up
+/// composed is the one the paired wire answers for (its offer names that very incarnation),
+/// and a paired item and a local item spend the same session meter: with one session wake
+/// per window, the second of the two is held by the session limit whichever kind it is.
+///
+/// A real daemon binary cannot inject a local item (no front door makes one before 27.1),
+/// so this runs through the daemon's own composition and the receiver it composed.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_sessions_and_paired_conversation_share_one_receiver_and_one_wake_meter() {
+    use crate::adapters::conversation::test_support::inject_local;
+    use crate::domain::models::conversation_delivery::{
+        DeliveryIntent as Intent, HeldReason, MessageId, PrincipalKey, QuotaScope,
+        SessionIncarnation as Incarnation, ThreadId,
+    };
+    use crate::domain::services::conversation_mailbox::Boundary;
+
+    struct Allow;
+    #[async_trait]
+    impl crate::adapters::conversation::receiver::SenderConsent for Allow {
+        async fn conversation_consent(
+            &self,
+            _: &PeerId,
+            _: &str,
+        ) -> Result<VerifiedPeerConsent, String> {
+            Ok(VerifiedPeerConsent::Accept)
+        }
+    }
+
+    tokio::time::timeout(BOUND, async {
+        let hq = host(1, 2, "srv", selection(Some(&peer(2)))).await;
+        let srv = host_with(2, 1, "hq", selection_one_session_wake(&peer(1)), true).await;
+        join(&hq, &srv).await;
+        let link = hq.listener.conversation.clone().expect("hq composed");
+        assert!(
+            srv.listener.conversation.is_some(),
+            "srv composed its paired parts"
+        );
+
+        // One receiver: the session's, composed before the paired wire existed, is the
+        // one the wire's offer names.
+        let (receiver, scheduler) = srv
+            .server
+            .conversation_session(|| unreachable!("composed at start-up, never again"));
+        let offered = link.negotiate(&srv.peer).await.expect("an offer");
+        assert_eq!(offered.incarnation, receiver.incarnation());
+        let (again, same_scheduler) = srv
+            .server
+            .conversation_session(|| unreachable!("composed at start-up, never again"));
+        assert!(Arc::ptr_eq(&receiver, &again));
+        assert!(Arc::ptr_eq(&scheduler, &same_scheduler));
+
+        // Two items, one paired and one local, each good for a wake of its own at any
+        // other time. With one session wake per window, the second is held.
+        let grant = receiver.current_grant(&peer(1)).await.expect("qualified");
+        let verdict = receiver
+            .admit(
+                &Allow,
+                crate::adapters::conversation::receiver::VerifiedArrival {
+                    peer: peer(1),
+                    alias: grant.alias.clone(),
+                    pair_generation: grant.generation,
+                    intent: Intent::Text,
+                    thread: ThreadId::parse("t").unwrap(),
+                    message: MessageId::parse("p1").unwrap(),
+                    mode: DeliveryMode::Queue,
+                    source_incarnation: Incarnation::from_bytes([5; 16]),
+                    destination_incarnation: receiver.incarnation(),
+                    grant: grant.grant.clone(),
+                    body: "from the paired peer".to_owned(),
+                    valid_for_ms: 600_000,
+                    arrived: std::time::Instant::now(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                verdict,
+                crate::adapters::conversation::receiver::Admission::Decided(
+                    crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+                )
+            ),
+            "{verdict:?}"
+        );
+        assert!(matches!(
+            inject_local(
+                &receiver,
+                "laptop",
+                "laptop-a",
+                "l1",
+                "from a local session",
+                true
+            ),
+            crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+        ));
+
+        let first = receiver.schedule(Boundary::Idle, None);
+        assert!(
+            first.staged,
+            "the first wake is spent from the session meter"
+        );
+        let (first_kind, _) = receiver.staged_wake().expect("a wake is staged");
+        receiver.unstage();
+        let second = receiver.schedule(Boundary::Idle, None);
+        assert!(!second.staged, "no second wake in the window");
+        let held = second.held.first().expect("the other item is held");
+        assert!(
+            matches!(
+                held.reason,
+                HeldReason::WakeLimit {
+                    scope: QuotaScope::Session,
+                    limit: 1,
+                    ..
+                }
+            ),
+            "{:?}",
+            held.reason
+        );
+        // The two items are of the two kinds: whichever went first, the other was held.
+        assert_ne!(
+            std::mem::discriminant(&first_kind),
+            std::mem::discriminant(&held.key.principal),
+            "a paired item and a local item shared the meter"
+        );
+        assert!(matches!(
+            (&first_kind, &held.key.principal),
+            (PrincipalKey::Peer(_), PrincipalKey::Local(_))
+                | (PrincipalKey::Local(_), PrincipalKey::Peer(_))
+        ));
+    })
+    .await
+    .expect("bounded");
+}
+
+fn selection_from(conversation_table: &str) -> ProfileSelection {
+    let mut selection = ProfileSelection::default();
+    let config: toml::Value = toml::from_str(conversation_table).expect("toml");
+    selection.dimensions.insert(
+        PortDimension::Tools,
+        AdapterRef {
+            adapter: "builtin".to_owned(),
+            _config: Some(config),
+        },
+    );
+    selection
+}
+
+/// Local sessions alone: the receiver exists with the profile's wake limits (the
+/// profile does not enable paired conversation), and the first-start marker is the paired
+/// one. A local item and then another spend the same session meter; no sender record is
+/// created. An invalid policy table composes nothing for any kind.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_sessions_alone_compose_a_receiver_with_the_profiles_wake_limits_and_an_invalid_table_composes_none()
+ {
+    use crate::adapters::conversation::test_support::inject_local;
+    use crate::domain::models::conversation_delivery::{HeldReason, QuotaScope};
+    use crate::domain::services::conversation_mailbox::Boundary;
+
+    let dir = tempfile::tempdir().expect("workspace");
+    let marker = tempfile::tempdir().expect("marker dir");
+    let (srv, _bus) = server(dir.path());
+    let limits = selection_from("[conversation]\nsession_wakes = 1\n");
+    assert!(
+        super::super::conversation_receiver::compose_for_local_sessions(
+            &srv,
+            &limits,
+            dir.path(),
+            Some(marker.path().to_path_buf()),
+        )
+    );
+    let (receiver, _) =
+        srv.conversation_session(|| unreachable!("the session was composed at start-up"));
+    assert!(
+        !receiver.policy().enabled(),
+        "paired conversation is not enabled"
+    );
+    assert_eq!(receiver.policy().limits().session_wakes, 1);
+    let entries: Vec<_> = std::fs::read_dir(marker.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["started"], "the marker, and no sender record");
+
+    assert!(matches!(
+        inject_local(&receiver, "one", "local-a", "m1", "first", true),
+        crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        inject_local(&receiver, "two", "local-b", "m2", "second", true),
+        crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+    ));
+    assert!(receiver.schedule(Boundary::Idle, None).staged);
+    receiver.unstage();
+    let second = receiver.schedule(Boundary::Idle, None);
+    assert!(!second.staged);
+    assert!(matches!(
+        second.held.first().map(|held| &held.reason),
+        Some(HeldReason::WakeLimit {
+            scope: QuotaScope::Session,
+            limit: 1,
+            ..
+        })
+    ));
+
+    // An invalid table: nothing, for any kind.
+    let other_dir = tempfile::tempdir().expect("workspace");
+    let (none, _bus) = server(other_dir.path());
+    let invalid = selection_from("[conversation]\nbogus = 1\n");
+    assert!(
+        !super::super::conversation_receiver::compose_for_local_sessions(
+            &none,
+            &invalid,
+            other_dir.path(),
+            Some(marker.path().join("never")),
+        )
+    );
+    assert!(!none.claim_paired_conversation(), "no session exists");
+    assert!(!marker.path().join("never").exists());
 }

@@ -70,6 +70,9 @@ pub struct ConversationPolicy {
 pub struct LoadedPolicy {
     pub policy: ConversationPolicy,
     pub notices: Vec<String>,
+    /// `false` when the profile's conversation table could not be parsed: `policy` is then
+    /// the disabled one, and no kind of conversation may be composed from it.
+    pub valid: bool,
 }
 
 /// Fixed text: a workspace file tried to set policy. It names no path content.
@@ -205,15 +208,21 @@ impl ConversationPolicy {
         workspace: &Path,
     ) -> LoadedPolicy {
         let mut notices = Vec::new();
+        let mut valid = true;
         let policy = Self::from_selection(selection).unwrap_or_else(|error| {
             notices.push(error.to_string());
+            valid = false;
             Self::disabled()
         });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
         notices.extend(policy.interrupt_notice());
-        LoadedPolicy { policy, notices }
+        LoadedPolicy {
+            policy,
+            notices,
+            valid,
+        }
     }
 
     /// Load for a session: the profile decides, an invalid profile table disables
@@ -222,15 +231,21 @@ impl ConversationPolicy {
     #[must_use]
     pub fn load(profile: &ResolvedProfile, workspace: &Path) -> LoadedPolicy {
         let mut notices = Vec::new();
+        let mut valid = true;
         let policy = Self::from_profile(profile).unwrap_or_else(|error| {
             notices.push(error.to_string());
+            valid = false;
             Self::disabled()
         });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
         notices.extend(policy.interrupt_notice());
-        LoadedPolicy { policy, notices }
+        LoadedPolicy {
+            policy,
+            notices,
+            valid,
+        }
     }
 
     #[must_use]
