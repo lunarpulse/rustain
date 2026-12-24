@@ -30,8 +30,8 @@ use crate::adapters::daemon::protocol::{
     PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
 };
 use crate::adapters::tui::conversation_thread::{
-    Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, ThreadModel, receipt_words,
-    stage_line,
+    Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, Speaker, ThreadModel,
+    receipt_words, stage_line,
 };
 use crate::adapters::tui::decision_queue::peer_message::{self, PeerMessagePayload};
 use crate::adapters::tui::keymap::Key;
@@ -850,7 +850,12 @@ pub fn stage_receipt(state: &TuiState) -> Option<String> {
     let ui = &state.conversation;
     let (alias, message, changed) = ui.stage.as_ref()?;
     let model = ui.models.get(alias)?;
-    let turn = model.turns().iter().find(|turn| turn.message == *message)?;
+    // The line is for the operator's own send: a peer may use the same id for a message of
+    // its own, and after a view reset that row comes first.
+    let turn = model
+        .turns()
+        .iter()
+        .find(|turn| turn.message == *message && !matches!(turn.speaker, Speaker::Peer(_)))?;
     let final_state = matches!(
         turn.receipt,
         Some(
