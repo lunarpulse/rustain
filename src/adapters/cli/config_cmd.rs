@@ -173,6 +173,7 @@ pub struct ConfigDisplay {
     plan: PlanDisplay,
     subagents: SubagentsDisplay,
     daemon: DaemonDisplay,
+    rooms: RoomsDisplay,
     mcp_servers: Vec<McpServerDisplay>,
 }
 
@@ -298,6 +299,12 @@ struct DaemonDisplay {
     daily_reset: String,
     idle_timeout: String,
     low_power_emits_boundary: bool,
+}
+
+/// Only the effective switch: the winning layer's path stays out of `config show`.
+#[derive(Debug, Serialize)]
+struct RoomsDisplay {
+    enabled: bool,
 }
 
 impl ConfigDisplay {
@@ -445,6 +452,9 @@ impl ConfigDisplay {
                 daily_reset: config.daemon.daily_reset.clone(),
                 idle_timeout: config.daemon.idle_timeout.clone(),
                 low_power_emits_boundary: config.daemon.low_power_emits_boundary,
+            },
+            rooms: RoomsDisplay {
+                enabled: config.rooms.enabled,
             },
             mcp_servers,
         }

@@ -998,6 +998,15 @@ pub struct AppConfig {
     /// layers only, so a workspace file or a profile can never turn recording off.
     #[serde(default)]
     pub work_record: WorkRecordConfig,
+    /// Story 28.1 — shared rooms, off by default. Operator-owned: `ConfigSnapshot::load`
+    /// sets it from `-c`, the environment, an explicit config file and the user config
+    /// only, so a workspace file, a local override or a profile can neither turn rooms on
+    /// nor override the operator's choice.
+    #[serde(default)]
+    pub rooms: RoomsConfig,
+    /// The layer that decided `rooms.enabled`. Runtime-only.
+    #[serde(skip)]
+    pub rooms_source: RoomsSettingSource,
     /// Story 22.1a — the requested reasoning effort; `default` sends nothing.
     /// A profile layer may override it; `ask --effort` overrides it for one run.
     #[serde(default)]
@@ -1049,6 +1058,32 @@ impl Default for WorkRecordConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// `[rooms]`: the trusted switch for shared rooms (Story 28.1). Nothing listens, sends or
+/// signs for a room while it is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomsConfig {
+    /// Off unless an operator-owned layer sets it.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// The operator-owned layer whose `rooms.enabled` is in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RoomsSettingSource {
+    /// No layer sets the key: the built-in default.
+    #[default]
+    Default,
+    /// The user config file.
+    User,
+    /// The file named with `--config-file`.
+    ExplicitFile(std::path::PathBuf),
+    /// A `RUSTAIN_ROOMS__ENABLED` environment variable.
+    Environment,
+    /// A `-c rooms.enabled=...` override.
+    Override,
 }
 
 /// `[tool_output]`: when a tool result is large enough to be kept out of the conversation.
@@ -1259,6 +1294,8 @@ impl Default for AppConfig {
             failover: crate::domain::models::failover::FailoverConfig::default(),
             tool_output: ToolOutputConfig::default(),
             work_record: WorkRecordConfig::default(),
+            rooms: RoomsConfig::default(),
+            rooms_source: RoomsSettingSource::default(),
             effort: Default::default(),
             models: Default::default(),
             operator_effort: Default::default(),
