@@ -141,9 +141,29 @@ pub struct RootRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Place {
     path: PathBuf,
+    spot: Spot,
+}
+
+/// Where a component of the walk stands in the supplied location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spot {
+    /// Components below `/`; 0 is `/` itself.
+    depth: usize,
     zone: Zone,
-    /// The component is an accepted link, and the walk stopped in its target.
+    /// The component is an accepted link, and the walk is in its target.
     in_link_target: bool,
+}
+
+impl RootRefusal {
+    fn at(reason: Refusal, base: &Path, spot: Spot) -> Self {
+        Self {
+            reason,
+            place: Some(Place {
+                path: base.components().take(spot.depth + 1).collect(),
+                spot,
+            }),
+        }
+    }
 }
 
 impl From<Refusal> for RootRefusal {
@@ -162,22 +182,21 @@ impl std::fmt::Display for RootRefusal {
         };
         // `Debug` quotes the path and escapes control characters.
         write!(f, "{:?}", place.path)?;
-        if place.in_link_target {
+        if place.spot.in_link_target {
             f.write_str(" (in the target of this link)")?;
         }
         write!(f, ": {}", self.reason)?;
         if self.reason == fsx::IO {
             return Ok(());
         }
-        f.write_str(match place.zone {
+        f.write_str(match place.spot.zone {
             Zone::Registry => {
                 "; it must be a real directory owned by you, with mode 0700 and no access \
                  control list"
             }
             Zone::Prefix | Zone::Parent => {
-                "; every directory on the way must be readable by you, belong to you or root, \
-                 and not be writable by group or others. Correct it, or set XDG_RUNTIME_DIR to \
-                 a private directory"
+                "; it must belong to you or root, and nobody else may be able to replace it or \
+                 what it holds. Correct it, or set XDG_RUNTIME_DIR to a private directory"
             }
         })
     }
@@ -227,14 +246,18 @@ pub fn open_root(
     // the link is owned by root or us and its parent is not group/other writable
     // (`/var/run` -> `/run`). Its target is walked the same way, never resolved by
     // the kernel; `..`, a long chain or any other link is refused.
-    let mut dir = open_filesystem_root()?;
+    let filesystem_root = Spot {
+        depth: 0,
+        zone: Zone::Prefix,
+        in_link_target: false,
+    };
+    let mut dir =
+        open_filesystem_root().map_err(|reason| RootRefusal::at(reason, base, filesystem_root))?;
     let count = parts.len();
-    let mut supplied = PathBuf::from("/");
-    let mut queue: std::collections::VecDeque<(OsString, Place)> = parts
+    let mut queue: std::collections::VecDeque<(OsString, Spot)> = parts
         .into_iter()
         .enumerate()
         .map(|(index, name)| {
-            supplied.push(&name);
             let zone = if index + 1 == count {
                 Zone::Registry
             } else if index + 2 == count {
@@ -242,38 +265,34 @@ pub fn open_root(
             } else {
                 Zone::Prefix
             };
-            let place = Place {
-                path: supplied.clone(),
+            let spot = Spot {
+                depth: index + 1,
                 zone,
                 in_link_target: false,
             };
-            (name, place)
+            (name, spot)
         })
         .collect();
     let mut links = 0;
-    while let Some((name, place)) = queue.pop_front() {
-        match descend(&dir, &name, place.zone, create, &mut links) {
-            Ok(Step::Into(next)) => dir = next,
-            Ok(Step::Absent) => return Ok(None),
-            Ok(Step::Follow { restart, target }) => {
+    while let Some((name, spot)) = queue.pop_front() {
+        let step = descend(&dir, &name, spot.zone, create, &mut links)
+            .map_err(|reason| RootRefusal::at(reason, base, spot))?;
+        match step {
+            Step::Into(next) => dir = next,
+            Step::Absent => return Ok(None),
+            Step::Follow { restart, target } => {
                 if let Some(root) = restart {
                     dir = root;
                 }
                 // The target's components are not the operator's words: they keep
                 // the place of the link that led to them.
-                let place = Place {
+                let spot = Spot {
                     in_link_target: true,
-                    ..place
+                    ..spot
                 };
                 for name in target.into_iter().rev() {
-                    queue.push_front((name, place.clone()));
+                    queue.push_front((name, spot));
                 }
-            }
-            Err(reason) => {
-                return Err(RootRefusal {
-                    reason,
-                    place: Some(place),
-                });
             }
         }
     }
@@ -350,7 +369,9 @@ fn follow_link(dir: &File, child: &Path, links: &mut usize) -> Result<Step, Refu
     let owner = std::fs::symlink_metadata(child)?.uid();
     let parent_mode = dir.metadata()?.mode();
     if (owner != 0 && owner != fsx::euid()) || parent_mode & 0o022 != 0 {
-        return Err(Refusal("a link another account could redirect"));
+        return Err(Refusal(
+            "a link that another account owns or could replace in its directory",
+        ));
     }
     let link = std::fs::read_link(child)?;
     let mut target = Vec::new();
@@ -378,27 +399,20 @@ pub fn is_incarnation_name(name: &str) -> bool {
         .is_some_and(|id| super::wire::decode_hex::<16>(id).is_some())
 }
 
-/// The fixed-format entry names one scan of the registry found.
-pub struct Candidates {
-    pub names: Vec<String>,
-    /// More entries existed than one scan inspects.
-    pub truncated: bool,
-    /// `out_of_time` ended the scan early.
-    pub out_of_time: bool,
-}
-
-/// Registry entry names inside an opened root, bounded by [`MAX_CANDIDATES`] and
-/// by `out_of_time`, which is asked before each entry.
-pub fn candidate_names(root: &File, out_of_time: impl Fn() -> bool) -> Result<Candidates, Refusal> {
+/// Registry entry names inside an opened root, bounded by [`MAX_CANDIDATES`].
+/// Returns the fixed-format names and whether more existed than were returned.
+/// `out_of_time` ends the scan early; the caller, who owns the clock, asks it again.
+pub fn candidate_names(
+    root: &File,
+    out_of_time: impl Fn() -> bool,
+) -> Result<(Vec<String>, bool), Refusal> {
     // Bound the raw scan too, so a flood of junk names cannot spin the lister.
     const MAX_SCANNED: usize = 4096;
     let mut names = Vec::new();
     let mut truncated = false;
-    let mut expired = false;
     let mut scanned = 0usize;
     for entry in std::fs::read_dir(fsx::through(root, "."))? {
         if out_of_time() {
-            expired = true;
             break;
         }
         let entry = entry?;
@@ -420,11 +434,7 @@ pub fn candidate_names(root: &File, out_of_time: impl Fn() -> bool) -> Result<Ca
         names.push(name);
     }
     names.sort();
-    Ok(Candidates {
-        names,
-        truncated,
-        out_of_time: expired,
-    })
+    Ok((names, truncated))
 }
 
 /// One daemon's presence: its private directory, held lifecycle lock and the
@@ -582,10 +592,10 @@ fn remove_known_files(dir: &File) {
 /// known files and the then-empty directory are removed; an entry that does not
 /// verify, or holds anything else, is left exactly as found.
 fn reap_stale(root: &File) {
-    let Ok(candidates) = candidate_names(root, || false) else {
+    let Ok((names, _)) = candidate_names(root, || false) else {
         return;
     };
-    for name in candidates.names {
+    for name in names {
         let Ok(dir) = fsx::open_dir(&fsx::through(root, &name)) else {
             continue;
         };

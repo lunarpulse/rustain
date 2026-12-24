@@ -1142,6 +1142,13 @@ async fn the_overflow_uid_neither_publishes_nor_lists_and_an_ordinary_uid_does_b
         .await
         .unwrap();
     assert_eq!(selectors(&listing), vec![live.selector()]);
+    // Strangers shown as root would pass the ancestor rule: refused for everyone.
+    assert!(
+        lister::list_until(&base, None, &cancel, in_time(), 0)
+            .await
+            .is_err()
+    );
+    assert!(Publication::create_as(&base, &Incarnation::new(), 0).is_err());
     // A live session does not turn the refusal into a row either.
     assert!(
         lister::list_until(&base, None, &cancel, in_time(), fsx::euid())
@@ -1176,13 +1183,17 @@ async fn a_deadline_spent_before_the_first_probe_is_an_incomplete_listing() {
     assert_eq!(selectors(&listing), vec![live.selector()]);
     assert!(listing.is_complete());
 
-    // A registry that does not exist is a conclusive answer at any time.
-    let absent = base.with_file_name("elsewhere");
-    let listing = lister::list_until(&absent, None, &cancel, spent, somebody_else())
-        .await
-        .unwrap();
-    assert_eq!(listing, Listing::default());
     live.exit().await;
+
+    // Neither an empty registry nor an absent one is an empty success then.
+    let absent = base.with_file_name("elsewhere");
+    for base in [&base, &absent] {
+        let listing = lister::list_until(base, None, &cancel, spent, somebody_else())
+            .await
+            .unwrap();
+        assert_eq!(listing.incomplete, vec![Incomplete::Deadline], "{base:?}");
+        assert!(list(base).await.is_complete(), "control: {base:?}");
+    }
 }
 
 #[tokio::test]

@@ -1109,7 +1109,8 @@ The path is walked one verified directory at a time. The registry, its parent an
 everything inside are never links. An earlier component may be a link, such as
 `/var/run` or a linked home, if it is owned by that UID or root and its own directory is
 not writable by group or others (sticky included). rustain walks the link's target the
-same way, with at most eight links and no `..`.
+same way, with at most eight links. A target that contains `..`, starts with `.` or is
+`/` itself is refused.
 
 A violation fails closed with a local error: the daemon refuses to start, and
 `sessions list` exits 1. The error names the component of the location that failed and
@@ -1119,7 +1120,8 @@ the model the reason without the path. Nothing outside the registry is deleted.
 
 Neither publishing nor listing runs as the kernel's overflow UID
 (`/proc/sys/kernel/overflowuid`, 65534 by default). The kernel shows every unmapped
-account as that UID, so a process running as it cannot tell itself from strangers.
+account as that UID, so a process running as it cannot tell itself from strangers. If
+that setting is 0, both refuse for every account, because a stranger would look like root.
 
 A graceful stop withdraws the entry; a crash leaves at most an unlisted stale entry that
 the next daemon reaps.

@@ -69,8 +69,15 @@ pub fn overflow_uid_from(setting: Option<String>) -> u32 {
 }
 
 /// A process running as the overflow UID cannot tell itself from any unmapped
-/// stranger, so no UID comparison below would mean anything: refuse it.
+/// stranger, so no UID comparison below would mean anything: refuse it. The same
+/// holds for the ancestor rule when the setting is 0, which shows strangers as root.
 pub fn check_own_uid(overflow_uid: u32) -> Result<(), Refusal> {
+    if overflow_uid == 0 {
+        return Err(Refusal(
+            "the kernel is set to show every unmapped account as root (kernel.overflowuid is 0), \
+             so directories owned by root cannot be told from a stranger's",
+        ));
+    }
     if euid() == overflow_uid {
         return Err(Refusal(
             "this process runs as the user ID that the kernel shows for every unmapped \

@@ -118,23 +118,29 @@ pub async fn list_until(
     overflow_uid: u32,
 ) -> Result<Listing, RootRefusal> {
     let mut listing = Listing::default();
-    let Some(root) = registry::open_root(base, false, overflow_uid)? else {
+    let out_of_time = || Instant::now() >= deadline;
+    let opened = registry::open_root(base, false, overflow_uid)?;
+    if out_of_time() {
+        listing.note(Incomplete::Deadline);
+        return Ok(listing);
+    }
+    let Some(root) = opened else {
         return Ok(listing);
     };
-    let found = registry::candidate_names(&root, || Instant::now() >= deadline)?;
-    if found.truncated {
+    let (names, truncated) = registry::candidate_names(&root, out_of_time)?;
+    if truncated {
         listing.note(Incomplete::Truncated);
     }
-    if found.out_of_time {
+    if out_of_time() {
         listing.note(Incomplete::Deadline);
         return Ok(listing);
     }
 
     let root = Arc::new(root);
-    let mut pending = found.names.into_iter();
+    let mut pending = names.into_iter();
     let mut probes: JoinSet<Outcome> = JoinSet::new();
     while pending.len() > 0 || !probes.is_empty() {
-        if Instant::now() >= deadline {
+        if out_of_time() {
             listing.note(Incomplete::Deadline);
             break;
         }
