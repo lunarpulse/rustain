@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -31,15 +31,79 @@ pub(crate) fn conversation_root() -> Result<PathBuf> {
     Ok(data_dir_path()?.join("conversation"))
 }
 
+/// Make the names in directory `path` durable. Every sync of the conversation namespace goes
+/// through here, so that what is synced, and when, is read in one place.
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Create `dir` with any missing ancestors, owner-only itself, and make the whole chain of
+/// names durable. The names are synced whether or not this call created them: another starter
+/// may have created one and stopped before its own sync, and a name being visible says nothing
+/// about its being on disk. An existing `dir` is judged on a descriptor opened without
+/// following a link, so nothing else is ever given its mode.
+#[cfg(unix)]
+fn create_private_chain(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?
+        .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    sync_chain(dir)
+}
+
+/// Sync the parent of `dir` and of each ancestor this account owns: those are the names it may
+/// have created. The walk ends below the first directory of another account.
+#[cfg(unix)]
+fn sync_chain(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let account = unsafe { libc::geteuid() };
+    let physical = std::fs::canonicalize(dir)?;
+    for path in physical.ancestors() {
+        let Some(parent) = path.parent() else { break };
+        if std::fs::metadata(path)?.uid() != account {
+            break;
+        }
+        match sync_dir(parent) {
+            Ok(()) => {}
+            // A parent this account may not even read (a home directory's, on some hosts) had
+            // its entry made by another account, long before this one ran.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && std::fs::metadata(parent)?.uid() != account => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_chain(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
 /// The sender attempt-store directory, created owner-only on first use.
 pub fn conversation_attempts_dir() -> Result<PathBuf> {
     let dir = conversation_root()?;
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    create_private_chain(&dir)?;
     Ok(dir)
 }
 
@@ -430,10 +494,78 @@ mod daemon_path_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod create_private_chain_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_missing_chain_is_created_and_an_existing_directory_becomes_owner_only() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("a").join("b").join("conversation");
+        create_private_chain(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_chain(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn a_file_or_a_link_in_the_way_is_refused_and_keeps_its_mode() {
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("conversation");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(create_private_chain(&file).is_err());
+        assert_eq!(mode(&file), 0o644);
+        assert!(create_private_chain(&file.join("conversation")).is_err());
+
+        let target = base.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, to) in [("to-dir", &target), ("to-file", &file)] {
+            let link = base.path().join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            assert!(create_private_chain(&link).is_err(), "{name}");
+        }
+        assert_eq!(mode(&target), 0o755);
+        assert_eq!(mode(&file), 0o644);
+    }
+}
+
 #[cfg(test)]
 mod startup_panic_path_tests {
     use super::*;
     use serial_test::serial;
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(rustain_data_dir)]
+    fn a_missing_data_directory_chain_is_created_with_the_last_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("not").join("yet").join("data");
+        // SAFETY: serialized on the data-dir variable, as the neighbouring test.
+        unsafe {
+            std::env::set_var("RUSTAIN_DATA_DIR", &data);
+        }
+        let dir = conversation_attempts_dir();
+        unsafe {
+            std::env::remove_var("RUSTAIN_DATA_DIR");
+        }
+        let dir = dir.unwrap();
+        assert_eq!(dir, data.join("conversation"));
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(data.is_dir());
+    }
 
     #[test]
     #[serial(rustain_data_dir)]

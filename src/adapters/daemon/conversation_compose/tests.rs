@@ -104,10 +104,25 @@ fn selection_one_session_wake(other: &PeerId) -> ProfileSelection {
     selection
 }
 
+/// A daemon whose sandbox is configured off: the test directories live under `/tmp`, which
+/// the sandbox would otherwise treat as writable by tool commands.
 fn server(dir: &Path) -> (Arc<AttachServer>, EventBus) {
+    server_with(
+        dir,
+        AppConfig {
+            sandbox: crate::domain::models::SandboxConfig {
+                adapter: "noop".to_owned(),
+                ..Default::default()
+            },
+            ..AppConfig::default()
+        },
+    )
+}
+
+fn server_with(dir: &Path, config: AppConfig) -> (Arc<AttachServer>, EventBus) {
     let core = Arc::new(crate::adapters::daemon::runtime::DaemonCore::new(
         dir.to_path_buf(),
-        Arc::new(ArcSwap::from_pointee(AppConfig::default())),
+        Arc::new(ArcSwap::from_pointee(config)),
         Arc::new(NoOpMemory),
         Arc::new(NoOpStorage),
         Arc::new(NoOpSecurity),
@@ -173,8 +188,8 @@ fn front_door() -> Arc<VerifiedPeerFrameHandler> {
 }
 
 struct Host {
-    _dir: tempfile::TempDir,
-    _attempts: tempfile::TempDir,
+    _dir: Arc<tempfile::TempDir>,
+    _attempts: Arc<tempfile::TempDir>,
     _bus: EventBus,
     server: Arc<AttachServer>,
     listener: super::super::P2pListener,
@@ -214,8 +229,29 @@ async fn host_with(
     profile: ProfileSelection,
     local: LocalStart,
 ) -> Host {
-    let dir = tempfile::tempdir().expect("workspace");
-    let attempts = tempfile::tempdir().expect("attempts");
+    host_on(
+        seed,
+        other,
+        alias,
+        profile,
+        local,
+        Arc::new(tempfile::tempdir().expect("workspace")),
+        Arc::new(tempfile::tempdir().expect("attempts")),
+    )
+    .await
+}
+
+/// [`host_with`] on the given workspace and conversation root, which another host may
+/// share.
+async fn host_on(
+    seed: u8,
+    other: u8,
+    alias: &str,
+    profile: ProfileSelection,
+    local: LocalStart,
+    dir: Arc<tempfile::TempDir>,
+    attempts: Arc<tempfile::TempDir>,
+) -> Host {
     pair(
         dir.path(),
         Hex([other; 16]),
@@ -395,6 +431,294 @@ async fn the_operators_policy_binds_the_wire_scheduler_link_and_tool_and_fails_c
             matches!(last, DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
             "{last:?}"
         );
+    })
+    .await
+    .expect("bounded");
+}
+
+/// Whether `server` had no conversation receiver until now: the first call composes the
+/// session's receiver, so it runs only if a refused composition left none behind.
+fn had_no_receiver(server: &Arc<AttachServer>, workspace: &Path) -> bool {
+    let mut none_before = false;
+    server.conversation_session(|| {
+        none_before = true;
+        super::super::conversation_receiver::build(
+            workspace,
+            crate::adapters::conversation::policy::ConversationPolicy::disabled(),
+            crate::domain::services::conversation_mailbox::Startup::Continuation,
+        )
+    });
+    none_before
+}
+
+/// The record directories a conversation root holds, by name: one per workspace scope.
+fn record_dirs(root: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(root)
+        .expect("conversation root")
+        .map(|entry| entry.expect("entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Story 27.1, ADR-27-1-02 §5: the sender record is per workspace. Two workspaces of one
+/// account on one data directory both compose paired conversation, each with a record of
+/// its own under its scope; the first-start marker is the directory's, so only the first
+/// start there is proven fresh, and the second waits a window before an automatic wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_workspaces_on_one_data_directory_compose_with_separate_records_and_one_fresh_start() {
+    use crate::adapters::conversation::test_support::inject_local;
+    use crate::domain::models::conversation_delivery::HeldReason;
+    use crate::domain::services::conversation_mailbox::Boundary;
+
+    tokio::time::timeout(BOUND, async {
+        let root = Arc::new(tempfile::tempdir().expect("data dir"));
+        let first = host_on(
+            1,
+            2,
+            "a",
+            selection(Some(&peer(2))),
+            LocalStart::Off,
+            Arc::new(tempfile::tempdir().expect("workspace")),
+            Arc::clone(&root),
+        )
+        .await;
+        let second = host_on(
+            3,
+            4,
+            "b",
+            selection(Some(&peer(4))),
+            LocalStart::Off,
+            Arc::new(tempfile::tempdir().expect("workspace")),
+            Arc::clone(&root),
+        )
+        .await;
+        assert!(first.listener.conversation.is_some(), "the first composed");
+        assert!(
+            second.listener.conversation.is_some(),
+            "the second composed"
+        );
+
+        let records = record_dirs(root.path());
+        assert_eq!(records.len(), 2, "one record directory per workspace");
+        for record in &records {
+            assert!(
+                root.path()
+                    .join(record)
+                    .join("conversation-attempts.lock")
+                    .exists(),
+                "each record is its own store"
+            );
+        }
+        assert!(
+            !root.path().join("conversation-attempts.json").exists(),
+            "nothing is written at the root"
+        );
+        assert!(root.path().join("started").exists());
+
+        let wake = |host: &Host| {
+            let (receiver, _) = host
+                .server
+                .conversation_session(|| unreachable!("composed with the paired parts"));
+            inject_local(&receiver, "one", "local-a", "m1", "hello", true);
+            receiver.schedule(Boundary::Idle, None)
+        };
+        assert!(wake(&first).staged, "the first start is proven fresh");
+        let continued = wake(&second);
+        assert!(!continued.staged, "the second start is not");
+        assert!(matches!(
+            continued.held.first().map(|held| &held.reason),
+            Some(HeldReason::ColdStart)
+        ));
+    })
+    .await
+    .expect("bounded");
+}
+
+/// One workspace has one sender record and one owner: a second composition of the same
+/// workspace on the same data directory is refused and binds nothing while the first
+/// is alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_composition_of_the_same_workspace_is_refused_while_the_first_owns_its_record() {
+    tokio::time::timeout(BOUND, async {
+        let root = Arc::new(tempfile::tempdir().expect("data dir"));
+        let first = host_on(
+            1,
+            2,
+            "a",
+            selection(Some(&peer(2))),
+            LocalStart::Off,
+            Arc::new(tempfile::tempdir().expect("workspace")),
+            Arc::clone(&root),
+        )
+        .await;
+        assert!(first.listener.conversation.is_some());
+
+        let (again, _bus) = server(first._dir.path());
+        let deps = ConversationDeps {
+            server: again.clone(),
+            selection: selection(Some(&peer(2))),
+            attempts_dir: Some(root.path().to_path_buf()),
+        };
+        assert!(
+            compose(
+                &deps,
+                first._dir.path(),
+                first.listener.transport.clone(),
+                [1; 32]
+            )
+            .is_none(),
+            "the record is owned"
+        );
+        assert!(had_no_receiver(&again, first._dir.path()));
+        assert_eq!(record_dirs(root.path()).len(), 1, "no second record");
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A scope record that cannot be used turns paired conversation off (the daemon still
+/// composes) and is not repaired; a send record at the old path, the conversation root
+/// itself, is neither read nor changed by a daemon that composes without trouble.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_scope_turns_paired_conversation_off_and_an_old_record_is_left_alone() {
+    tokio::time::timeout(BOUND, async {
+        let broken = Arc::new(tempfile::tempdir().expect("data dir"));
+        std::fs::write(broken.path().join("scopes"), b"not a directory").expect("plant");
+        let off = host_on(
+            1,
+            2,
+            "a",
+            selection(Some(&peer(2))),
+            LocalStart::Off,
+            Arc::new(tempfile::tempdir().expect("workspace")),
+            Arc::clone(&broken),
+        )
+        .await;
+        assert!(off.listener.conversation.is_none(), "no scope, no sender");
+        assert_eq!(
+            std::fs::read(broken.path().join("scopes")).expect("still there"),
+            b"not a directory"
+        );
+
+        let root = Arc::new(tempfile::tempdir().expect("data dir"));
+        let old = root.path().join("conversation-attempts.json");
+        std::fs::write(&old, b"not json at all").expect("plant");
+        let on = host_on(
+            3,
+            4,
+            "b",
+            selection(Some(&peer(4))),
+            LocalStart::Off,
+            Arc::new(tempfile::tempdir().expect("workspace")),
+            Arc::clone(&root),
+        )
+        .await;
+        assert!(
+            on.listener.conversation.is_some(),
+            "the old path is not read"
+        );
+        assert_eq!(std::fs::read(&old).expect("old record"), b"not json at all");
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A record directory that is a link, a file, or has another mode turns paired conversation
+/// off, and nothing is written through it or repaired.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsafe_record_directory_turns_paired_conversation_off_and_is_left_alone() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    tokio::time::timeout(BOUND, async {
+        for plant in ["link", "file", "open"] {
+            let root = Arc::new(tempfile::tempdir().expect("data dir"));
+            let workspace = Arc::new(tempfile::tempdir().expect("workspace"));
+            let target = tempfile::tempdir().expect("link target");
+            let scope = SessionScope::open(root.path(), workspace.path()).expect("scope");
+            let record = root.path().join(scope.hex());
+            match plant {
+                "link" => symlink(target.path(), &record).expect("link"),
+                "file" => std::fs::write(&record, b"x").expect("file"),
+                _ => {
+                    std::fs::create_dir(&record).expect("dir");
+                    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o755))
+                        .expect("mode");
+                }
+            }
+            let before = std::fs::symlink_metadata(&record).expect("meta");
+            let host = host_on(
+                1,
+                2,
+                "a",
+                selection(Some(&peer(2))),
+                LocalStart::Off,
+                workspace,
+                Arc::clone(&root),
+            )
+            .await;
+            assert!(host.listener.conversation.is_none(), "{plant}: refused");
+            let after = std::fs::symlink_metadata(&record).expect("meta");
+            assert_eq!(
+                (before.mode(), before.ino()),
+                (after.mode(), after.ino()),
+                "{plant}"
+            );
+            assert_eq!(
+                std::fs::read_dir(target.path()).expect("target").count(),
+                0,
+                "{plant}: nothing is written through the link"
+            );
+        }
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A data directory that tool commands of a write-capable session could write is refused:
+/// a tool child could redirect the workspace's scope there. The same daemon with its
+/// sandbox off, which confines nothing, composes as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_directory_inside_a_writable_root_leaves_paired_conversation_off() {
+    tokio::time::timeout(BOUND, async {
+        let base = host(1, 2, "a", selection(None)).await;
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path().join("data").join("conversation");
+        let compose_with = |config: AppConfig| {
+            let (server, _bus) = server_with(workspace.path(), config);
+            let deps = ConversationDeps {
+                server: server.clone(),
+                selection: selection(Some(&peer(2))),
+                attempts_dir: Some(root.clone()),
+            };
+            let composed = compose(
+                &deps,
+                workspace.path(),
+                base.listener.transport.clone(),
+                [1; 32],
+            );
+            (composed, server)
+        };
+
+        let (refused, server) = compose_with(AppConfig::default());
+        assert!(
+            refused.is_none(),
+            "the sandbox's writable set holds the root"
+        );
+        assert!(!root.exists(), "nothing was created there");
+        assert!(had_no_receiver(&server, workspace.path()));
+
+        let (composed, _server) = compose_with(AppConfig {
+            sandbox: crate::domain::models::SandboxConfig {
+                adapter: "noop".to_owned(),
+                ..Default::default()
+            },
+            ..AppConfig::default()
+        });
+        assert!(composed.is_some(), "no sandbox, nothing to protect it with");
     })
     .await
     .expect("bounded");

@@ -2202,6 +2202,11 @@ impl AttachServer {
         self.held_surface.set(surface).is_ok()
     }
 
+    /// The daemon's configuration as the turn runtime resolves its sandbox from it.
+    pub(super) fn app_config(&self) -> Arc<crate::domain::models::AppConfig> {
+        self.core.config.load_full()
+    }
+
     /// The writer's consent route for conversation content: the same consent card every
     /// RAP frame uses, enforced (a daemon with no consent manager refuses conversation).
     #[must_use]

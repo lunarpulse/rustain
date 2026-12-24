@@ -581,6 +581,14 @@ pub enum SandboxResolveError {
          directory that does not contain it, narrow [sandbox].writable_roots, or use plan mode."
     )]
     HookRegistrationExposed,
+    #[error(
+        "a write-capable session here could write the paired conversation's private directory \
+         (`conversation` under your data directory, which holds the sender record and the \
+         session scopes). Run from a project directory that does not reach it, narrow \
+         [sandbox].writable_roots, move RUSTAIN_DATA_DIR out of the writable roots, or use \
+         plan mode."
+    )]
+    ConversationNamespaceExposed,
 }
 
 /// The one place hooks can be registered (Story 23.2a), when the platform has one.
@@ -596,6 +604,68 @@ pub(crate) fn registration_exposed(path: &Path, roots: &[PathBuf]) -> bool {
     config_exposed(path, roots)
 }
 
+/// Whether tool commands of a write-capable session could write `path`, or any directory on
+/// the way to it, or put something inside it: the same physical-path walk as
+/// [`registration_exposed`], over the writable set this session would have. A sandbox
+/// configured off has no writable set and confines nothing, so it answers `false`.
+pub(crate) fn tool_writable(
+    config: &crate::domain::models::SandboxConfig,
+    workspace: &Path,
+    host: &HostPaths,
+    path: &Path,
+) -> bool {
+    if config.adapter == "noop" {
+        return false;
+    }
+    let (roots, _) = writable_set(config, workspace, host);
+    roots_reach(path, &roots)
+}
+
+/// Whether any of `roots` is, holds, or lies inside `protected`, judged both ways by the one
+/// physical walk ([`config_exposed`]): a root that is `protected` or one of its ancestors
+/// exposes it, and a root inside it is found by asking whether that root is exposed by
+/// `protected` taken as the writable root. Names, links and mount aliases do not matter.
+fn roots_reach(protected: &Path, roots: &[PathBuf]) -> bool {
+    let as_root = [protected.to_path_buf()];
+    config_exposed(protected, roots)
+        || roots.iter().any(|root| {
+            // A file root is judged by the directory that holds it: the walk distrusts any
+            // file with a second name, which says nothing about lying inside `protected`.
+            let root = canonical_or_lexical(root);
+            let holder = if root.is_dir() {
+                Some(root.as_path())
+            } else {
+                root.parent()
+            };
+            holder.is_some_and(|dir| config_exposed(dir, &as_root))
+        })
+}
+
+/// The paired conversation's private directory, while it exists.
+fn existing_conversation_root() -> Option<PathBuf> {
+    crate::infrastructure::paths::conversation_root()
+        .ok()
+        .filter(|root| std::fs::symlink_metadata(root).is_ok())
+}
+
+/// The conversation half of [`admit_write_capability`], asked again at every confined launch:
+/// the directory may appear after this session was admitted, when another daemon on the same
+/// data directory turns conversation on. From then on this session launches no writer that
+/// reaches it.
+pub(crate) fn admit_launch(
+    policy: &SandboxPolicy,
+) -> Result<(), crate::adapters::sandbox::SandboxError> {
+    if let SandboxPolicy::WorkspaceWrite { writable_roots, .. } = policy
+        && let Some(root) = existing_conversation_root()
+        && roots_reach(&root, writable_roots)
+    {
+        return Err(crate::adapters::sandbox::SandboxError::RulesetBuildFailed(
+            SandboxResolveError::ConversationNamespaceExposed.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Story 23.2a: THE admission of write capability. A session whose tool commands can write the
 /// hook registration location (the file or any directory above it) could plant a hook that a
 /// later, unrelated session would trust, even while no hook exists yet. Every point that creates
@@ -604,21 +674,32 @@ pub(crate) fn registration_exposed(path: &Path, roots: &[PathBuf]) -> bool {
 /// plan approval and the stdio-MCP workspace-write ceiling all derive from an admitted scope), a
 /// permission-mode change that re-derives the write policy ([`apply_permission_mode`]), and a
 /// child checkout's write set (`for_child_checkout`, which serves subagent, task, cron and A2A
-/// children). Scoped to the registration location only.
+/// children). Two locations are protected: the hook registration location, and the paired
+/// conversation's private directory, which a tool child could use to redirect a workspace's
+/// scope or erase a sender record. The latter counts only while it exists, so an operator who
+/// never enabled conversation or local sessions sees no change; a root reaches it by being it,
+/// holding it, or lying inside it ([`roots_reach`]). A session admitted before it existed is
+/// judged again at each launch ([`admit_launch`]).
 pub(crate) fn admit_write_capability(roots: &[PathBuf]) -> Result<(), SandboxResolveError> {
-    admit_write_capability_for(hook_registration_path().as_deref(), roots)
+    admit_write_capability_for(
+        hook_registration_path().as_deref(),
+        existing_conversation_root().as_deref(),
+        roots,
+    )
 }
 
 fn admit_write_capability_for(
     registration: Option<&Path>,
+    conversation: Option<&Path>,
     roots: &[PathBuf],
 ) -> Result<(), SandboxResolveError> {
-    match registration {
-        Some(path) if registration_exposed(path, roots) => {
-            Err(SandboxResolveError::HookRegistrationExposed)
-        }
-        _ => Ok(()),
+    if registration.is_some_and(|path| registration_exposed(path, roots)) {
+        return Err(SandboxResolveError::HookRegistrationExposed);
     }
+    if conversation.is_some_and(|path| roots_reach(path, roots)) {
+        return Err(SandboxResolveError::ConversationNamespaceExposed);
+    }
+    Ok(())
 }
 
 /// Resolve `[sandbox]` for `workspace` and `mode` against the probed host
@@ -1657,6 +1738,61 @@ mod tests {
     }
 
     #[test]
+    fn tool_writable_judges_a_path_by_the_session_writable_set() {
+        // A root inside the path: found by the physical walk, also through a link.
+        let linked = tempfile::tempdir().unwrap();
+        let protected = linked.path().join("protected");
+        let nested = protected.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = linked.path().join("alias");
+        std::os::unix::fs::symlink(&protected, &alias).unwrap();
+        assert!(roots_reach(&protected, std::slice::from_ref(&nested)));
+        // A file root counts by where it lies, not by how many names it has.
+        let inside = nested.join("record");
+        std::fs::write(&inside, b"x").unwrap();
+        assert!(roots_reach(&protected, std::slice::from_ref(&inside)));
+        let unrelated = linked.path().join("cache");
+        std::fs::write(&unrelated, b"x").unwrap();
+        std::fs::hard_link(&unrelated, linked.path().join("cache-2")).unwrap();
+        assert!(!roots_reach(&protected, &[unrelated]));
+        assert!(roots_reach(&protected, &[alias.join("nested")]));
+        assert!(!roots_reach(&nested, &[linked.path().join("elsewhere")]));
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let host = HostPaths::default();
+        let config = crate::domain::models::SandboxConfig::default();
+        assert!(tool_writable(
+            &config,
+            &workspace,
+            &host,
+            &workspace.join("data")
+        ));
+        assert!(
+            tool_writable(&config, &workspace, &host, dir.path()),
+            "a path that holds a writable root"
+        );
+        assert!(!tool_writable(
+            &config,
+            &workspace,
+            &host,
+            &outside.join("data")
+        ));
+        let off = crate::domain::models::SandboxConfig {
+            adapter: "noop".to_owned(),
+            ..config
+        };
+        assert!(!tool_writable(
+            &off,
+            &workspace,
+            &host,
+            &workspace.join("data")
+        ));
+    }
+
+    #[test]
     fn object_identity_catches_an_alias_that_the_names_do_not() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -2387,7 +2523,7 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         let roots = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
         let admit =
-            |paths: &[&Path]| admit_write_capability_for(Some(&registration), &roots(paths));
+            |paths: &[&Path]| admit_write_capability_for(Some(&registration), None, &roots(paths));
         // The file and `.config/rustain` are absent; a root holding the home directory, the
         // config directory or `/` is refused whatever mode the session starts in.
         assert!(!registration.exists());
@@ -2429,7 +2565,125 @@ mod tests {
         // Control: a root that holds neither the link, its directory nor the real tree.
         assert!(admit(&[&project]).is_ok());
         // No platform location: nothing to protect.
-        assert!(admit_write_capability_for(None, &roots(&[&home])).is_ok());
+        assert!(admit_write_capability_for(None, None, &roots(&[&home])).is_ok());
+    }
+
+    /// The conversation directory is protected from every write-capable session of the
+    /// account, whatever its roots: refused when a root is it, holds it or lies inside it
+    /// (also through a link), admitted when it does not exist, and the hook rule is
+    /// unaffected.
+    #[test]
+    fn a_root_that_reaches_an_existing_conversation_directory_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(base.path()).unwrap();
+        let data = base.join("data");
+        let conversation = data.join("conversation");
+        let inside = conversation.join("scopes");
+        let sibling = base.join("project");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let roots = |paths: &[&Path]| paths.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>();
+        let admit = |paths: &[&Path], conversation: Option<&Path>| {
+            admit_write_capability_for(None, conversation, &roots(paths))
+        };
+        for reaching in [&conversation, &data, &base, &inside] {
+            assert!(
+                matches!(
+                    admit(&[&sibling, reaching], Some(&conversation)),
+                    Err(SandboxResolveError::ConversationNamespaceExposed)
+                ),
+                "{reaching:?}"
+            );
+        }
+        // Another spelling of the same directory, and a root inside it reached by a link.
+        let alias = base.join("alias");
+        symlink(&conversation, &alias).unwrap();
+        for aliased in [alias.clone(), alias.join("scopes")] {
+            assert!(
+                matches!(
+                    admit(&[&aliased], Some(&conversation)),
+                    Err(SandboxResolveError::ConversationNamespaceExposed)
+                ),
+                "{aliased:?}"
+            );
+        }
+        // An unrelated root is admitted, and so is any root while the directory is absent.
+        assert!(admit(&[&sibling], Some(&conversation)).is_ok());
+        assert!(
+            admit(&[&base], None).is_ok(),
+            "an absent directory protects nothing"
+        );
+        // The hook rule stays what it was.
+        let registration = base.join(".config/rustain/hooks.toml");
+        assert!(matches!(
+            admit_write_capability_for(Some(&registration), Some(&conversation), &roots(&[&base])),
+            Err(SandboxResolveError::HookRegistrationExposed)
+        ));
+    }
+
+    /// The conversation rule applies at session start and at a mode change, the two places
+    /// that derive write capability from roots.
+    #[test]
+    #[serial_test::serial(rustain_data_dir)]
+    fn a_session_whose_root_reaches_the_conversation_directory_is_refused_at_start_and_mode_change()
+    {
+        let data = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(data.path()).unwrap();
+        // SAFETY: serialized on the data-dir variable, as the other tests that set it.
+        unsafe {
+            std::env::set_var("RUSTAIN_DATA_DIR", &data);
+        }
+        let probe = SandboxProbe {
+            landlock: LandlockProbe::Unavailable {
+                reason: "test".into(),
+            },
+            host: HostPaths::default(),
+            inject_not_enforced: false,
+            macos: Default::default(),
+        };
+        let start = |mode| resolve_sandbox(&AppConfig::default(), &data, mode, &probe);
+        // Without the directory the same session is admitted, in every mode.
+        for mode in [PermissionMode::Plan, PermissionMode::Normal] {
+            assert!(start(mode).is_ok(), "{mode:?}");
+        }
+        assert!(admit_write_capability(std::slice::from_ref(&data)).is_ok());
+        let admitted = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![data.clone()],
+            read_only_paths: Vec::new(),
+            network: false,
+        };
+        assert!(admit_launch(&admitted).is_ok());
+
+        let conversation = data.join("conversation");
+        std::fs::create_dir(&conversation).unwrap();
+        // The session admitted a moment ago launches no writer any more, only a reader.
+        assert!(admit_launch(&admitted).is_err());
+        assert!(admit_launch(&SandboxPolicy::ReadOnly { network: false }).is_ok());
+        // The session's workspace holds the directory: refused at start, in every mode.
+        for mode in [PermissionMode::Plan, PermissionMode::Normal] {
+            assert!(
+                matches!(
+                    start(mode),
+                    Err(SandboxResolveError::ConversationNamespaceExposed)
+                ),
+                "{mode:?}"
+            );
+        }
+        // A mode change re-derives the write policy through the same admission, for a root
+        // that is, holds or lies inside the directory.
+        for root in [&data, &conversation, &conversation.join("scopes")] {
+            assert!(
+                matches!(
+                    admit_write_capability(std::slice::from_ref(root)),
+                    Err(SandboxResolveError::ConversationNamespaceExposed)
+                ),
+                "{root:?}"
+            );
+        }
+        unsafe {
+            std::env::remove_var("RUSTAIN_DATA_DIR");
+        }
     }
 
     #[test]

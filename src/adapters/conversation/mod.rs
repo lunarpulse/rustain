@@ -2,8 +2,11 @@
 //!
 //! Transport- and daemon-neutral: nothing here names the daemon or the peer transport.
 
+#[cfg(test)]
+mod local_tests;
 pub mod policy;
 pub mod receiver;
 pub mod scheduler;
+pub mod scope;
 #[cfg(test)]
 pub(crate) mod test_support;
