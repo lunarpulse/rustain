@@ -408,6 +408,26 @@ pub async fn run() -> Result<()> {
         return dispatch_export(session_id, file, otlp_endpoint).await;
     }
 
+    // `try` prints an embedded page: no logging, config, provider or terminal. Like the
+    // relay arm it carries no string literal; the sentences live in `adapters::try_pack`.
+    if let Some(Command::Try {
+        room,
+        scene,
+        playbook,
+    }) = &cli.command
+    {
+        return match crate::adapters::try_pack::try_room(*room, *scene, *playbook) {
+            Ok(page) => {
+                print!("{page}");
+                Ok(())
+            }
+            Err(refusal) => {
+                eprintln!("{refusal}");
+                Err(SubcommandExit(2).into())
+            }
+        };
+    }
+
     // 2. Initialize logging BEFORE config load so parse warnings are captured
     let _log_guard = logging::init(cli.log_level.as_deref().unwrap_or("info"))?;
     tracing::info!("Starting rustain...");

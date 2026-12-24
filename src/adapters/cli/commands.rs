@@ -554,6 +554,23 @@ pub enum Command {
         #[arg(long)]
         id: bool,
     },
+    /// Try the shared-room scenes without a provider key.
+    ///
+    /// `try --room --playbook` prints what each room scene asks you to do, what you
+    /// should see and what it proves, then exits. It starts nothing and needs no key,
+    /// network or terminal multiplexer. `--scene N` limits the page to that scene and the
+    /// scenes it needs first. Live and replay runs are not part of this build.
+    Try {
+        /// Use the room scenes
+        #[arg(long)]
+        room: bool,
+        /// Show only this scene and the scenes it needs first
+        #[arg(long, value_name = "N", requires = "room")]
+        scene: Option<u8>,
+        /// Print the playbook page and exit
+        #[arg(long, requires = "room")]
+        playbook: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

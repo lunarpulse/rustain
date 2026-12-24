@@ -4,9 +4,13 @@
 
 use std::collections::BTreeSet;
 
+use rustain::adapters::cli::commands::{CliParseFailure, Command, parse_cli_from};
 use rustain::adapters::try_pack::{
-    ALLOWED_KEYS, AWAIT_KINDS, Catalog, EMBEDDED_SCENES, INPUT_KINDS, MAX_SCENE_ID, MAX_TIMEOUT_MS,
-    SCENE_EXAMPLE_V1, SCENE_SCHEMA_V1, SIDES, SceneSource, Selection, UnknownScene,
+    ALLOWED_KEYS, AWAIT_KINDS, Catalog, EMBEDDED_ROOM_SCENES, EMBEDDED_SCENES, INPUT_KINDS,
+    MAX_SCENE_ID, MAX_TIMEOUT_MS, ROOM_ACTORS, ROOM_AWAIT_KINDS, ROOM_INPUT_KINDS, ROOM_KEYS,
+    ROOM_SCENE_EXAMPLE_V2, ROOM_SCENE_SCHEMA_V2, ROOM_SCENE_VERSION, ROOM_SIDES, RoomCatalog,
+    RoomPlan, RoomTryError, SCENE_EXAMPLE_V1, SCENE_SCHEMA_V1, SIDES, SceneSource, Selection,
+    UnknownScene, try_room,
 };
 use serde_json::{Value, json};
 
@@ -1478,5 +1482,1005 @@ fn an_invalid_pack_is_refused_at_every_use_and_never_partly_served() {
     assert_eq!(
         pack.render_page(5).unwrap_err(),
         PackUseError::Unknown(UnknownScene(5))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Version 2: the room pack (ADR-26-7-01, Amendment 2). A separate embedded catalogue
+// with its own schema; version 1 above is untouched and pinned by its own tests.
+// ---------------------------------------------------------------------------
+
+const ROOM_SCENES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/try-it/room/scenes");
+
+fn room_embedded() -> Vec<SceneSource<'static>> {
+    EMBEDDED_ROOM_SCENES.to_vec()
+}
+
+fn room_ids(plan: &RoomPlan<'_>) -> Vec<u8> {
+    plan.scenes().iter().map(|scene| scene.id).collect()
+}
+
+fn room_example_with(edit: impl FnOnce(&mut Value)) -> String {
+    let mut scene: Value = serde_json::from_str(ROOM_SCENE_EXAMPLE_V2).unwrap();
+    edit(&mut scene);
+    scene.to_string()
+}
+
+/// A room scene file `id` named `slug`, as `(file name, text)`.
+fn room_file(
+    id: u8,
+    slug: &str,
+    requires: Value,
+    steps: Value,
+    personas: Value,
+) -> (String, String) {
+    let json = json!({
+        "version": 2, "id": id, "scene": slug, "requires": requires,
+        "playbook": {"type": "Do it.", "expect": "See it.", "proves": "It works."},
+        "steps": steps, "personas": personas,
+    });
+    (format!("{id:02}-{slug}.json"), json.to_string())
+}
+
+fn room_rejection(files: &[SceneSource<'_>]) -> String {
+    RoomCatalog::from_sources(files)
+        .expect_err("the pack must be rejected")
+        .to_string()
+}
+
+/// Reject one scene file added to the embedded room pack; return the whole message.
+fn room_rejection_of(file: &str, text: &str) -> String {
+    let mut files = room_embedded();
+    files.push(source(file, text));
+    room_rejection(&files)
+}
+
+fn room_load_alone(file: &str, text: &str) -> Result<RoomCatalog, String> {
+    RoomCatalog::from_sources(&[source(file, text)]).map_err(|e| e.to_string())
+}
+
+fn room_schema_errors(instance: &Value) -> Vec<String> {
+    let schema: Value = serde_json::from_str(ROOM_SCENE_SCHEMA_V2).unwrap();
+    schema_errors(&schema, &schema, instance, "$")
+}
+
+#[test]
+fn room_pack_is_scenes_9_and_15_and_15_needs_9() {
+    let catalog = RoomCatalog::embedded().expect("shipped room scenes validate");
+    assert_eq!(catalog.scenes().map(|s| s.id).collect::<Vec<_>>(), [9, 15]);
+    assert!(catalog.scenes().all(|s| s.version == ROOM_SCENE_VERSION));
+    assert_eq!(catalog.get(9).unwrap().requires, Vec::<u8>::new());
+    assert_eq!(catalog.get(15).unwrap().requires, [9]);
+    assert_eq!(catalog.get(9).unwrap().scene, "create-room");
+    assert_eq!(catalog.get(15).unwrap().scene, "late-join");
+}
+
+#[test]
+fn room_embedded_list_matches_the_scenes_folder() {
+    let mut on_disk = BTreeSet::new();
+    for entry in std::fs::read_dir(ROOM_SCENES_DIR).unwrap() {
+        on_disk.insert(entry.unwrap().file_name().into_string().unwrap());
+    }
+    let listed: BTreeSet<String> = EMBEDDED_ROOM_SCENES
+        .iter()
+        .map(|s| s.file.to_owned())
+        .collect();
+    assert_eq!(
+        listed, on_disk,
+        "a room scene file must be listed in EMBEDDED_ROOM_SCENES"
+    );
+}
+
+#[test]
+fn planning_scene_15_runs_scene_9_first_and_planning_all_runs_both_once() {
+    let catalog = RoomCatalog::embedded().unwrap();
+    let fifteen = catalog.plan(Some(15)).unwrap();
+    assert_eq!(room_ids(&fifteen), [9, 15]);
+    assert_eq!(fifteen.selected(), Some(15));
+    let nine = catalog.plan(Some(9)).unwrap();
+    assert_eq!(room_ids(&nine), [9]);
+    let all = catalog.plan(None).unwrap();
+    assert_eq!(room_ids(&all), [9, 15]);
+    assert_eq!(all.selected(), None);
+    assert_eq!(catalog.plan(Some(10)).unwrap_err(), UnknownScene(10));
+}
+
+#[test]
+fn a_diamond_of_room_prerequisites_runs_the_shared_scene_once() {
+    let step =
+        json!([{"side": "dev", "await": {"kind": "visible", "text": "Hi", "timeout_ms": 1000}}]);
+    let files: Vec<(String, String)> = [
+        (1, json!([])),
+        (2, json!([1])),
+        (3, json!([1])),
+        (4, json!([2, 3])),
+    ]
+    .into_iter()
+    .map(|(id, requires)| room_file(id, &format!("s{id}"), requires, step.clone(), json!({})))
+    .collect();
+    let sources: Vec<SceneSource<'_>> = files.iter().map(|(f, t)| source(f, t)).collect();
+    let catalog = RoomCatalog::from_sources(&sources).unwrap();
+    assert_eq!(room_ids(&catalog.plan(Some(4)).unwrap()), [1, 2, 3, 4]);
+    assert_eq!(room_ids(&catalog.plan(Some(3)).unwrap()), [1, 3]);
+}
+
+#[test]
+fn the_room_example_validates_alone_and_is_not_a_shipped_scene() {
+    let catalog = room_load_alone("09-turn-rooms-on.json", ROOM_SCENE_EXAMPLE_V2)
+        .expect("the documented room example validates");
+    assert_eq!(catalog.scenes().count(), 1);
+    let shipped = RoomCatalog::embedded().unwrap();
+    assert!(shipped.scenes().all(|s| s.scene != "turn-rooms-on"));
+}
+
+#[test]
+fn every_variant_of_the_room_example_is_rejected() {
+    type Edit = fn(&mut Value);
+    // Example steps: 0 key, 1 visible, 2 key, 3 rooms_switch_decision `switch_dev`,
+    // 4 decide, 5 key, 6 visible.
+    let cases: [(&str, Edit, &str); 22] = [
+        (
+            "unknown field",
+            |s| s["extra"] = json!(1),
+            "unknown field `extra`",
+        ),
+        (
+            "a version 1 file",
+            |s| s["version"] = json!(1),
+            "unsupported scene version 1; the room pack reads version 2",
+        ),
+        (
+            "version as text",
+            |s| s["version"] = json!("2"),
+            "`version` must be the number 2",
+        ),
+        (
+            "an actor of version 1",
+            |s| s["steps"][0]["side"] = json!("hq"),
+            "unknown variant `hq`",
+        ),
+        (
+            "an actor the pack does not have",
+            |s| s["steps"][0]["side"] = json!("ops"),
+            "unknown variant `ops`",
+        ),
+        (
+            "a persona for an unknown actor",
+            |s| s["personas"]["hq"] = json!({"turns": []}),
+            "unknown field `hq`",
+        ),
+        (
+            "a guest link operation",
+            |s| s["steps"][3]["await"]["kind"] = json!("view_link"),
+            "unknown variant `view_link`",
+        ),
+        (
+            "third operation on a step",
+            |s| {
+                s["steps"][0]["await"] =
+                    json!({"kind": "visible", "text": "x", "timeout_ms": 1000});
+            },
+            "found more than one",
+        ),
+        (
+            "a letter key that could answer a decision",
+            |s| s["steps"][0]["input"]["value"] = json!("y"),
+            "`y` is not an allowed key",
+        ),
+        (
+            "a missing binding",
+            |s| s["steps"][4]["input"]["ref"] = json!("nope"),
+            "`nope` is not bound by an earlier step of this scene",
+        ),
+        (
+            "a decision that does not fit its type",
+            |s| s["steps"][4]["input"]["choice"] = json!("accept"),
+            "`accept` does not answer a rooms_switch_decision",
+        ),
+        (
+            "a decision of another actor",
+            |s| s["steps"][4]["side"] = json!("test"),
+            "is a decision of dev; test cannot decide it",
+        ),
+        (
+            "a forward reference",
+            |s| {
+                let decide = s["steps"][4].take();
+                s["steps"][4] = s["steps"][3].take();
+                s["steps"][3] = decide;
+            },
+            "not bound by an earlier step of this scene",
+        ),
+        (
+            "a decision used twice",
+            |s| {
+                let again = s["steps"][4].clone();
+                s["steps"].as_array_mut().unwrap().push(again);
+            },
+            "was already used",
+        ),
+        (
+            "an input on the relay",
+            |s| s["steps"][0]["side"] = json!("relay"),
+            "the relay takes no input",
+        ),
+        (
+            "a binding owned by the relay",
+            |s| s["steps"][3]["side"] = json!("relay"),
+            "side `relay` has none",
+        ),
+        (
+            "template syntax",
+            |s| s["steps"][1]["await"]["text"] = json!("{{room}}"),
+            "template syntax `{{`",
+        ),
+        (
+            "a wait of zero",
+            |s| s["steps"][1]["await"]["timeout_ms"] = json!(0),
+            "0 ms is outside 1..=30000",
+        ),
+        (
+            "a requirement that is not earlier",
+            |s| s["requires"] = json!([9]),
+            "requires scene 9, which is not an earlier scene",
+        ),
+        (
+            "null persona",
+            |s| s["personas"]["dev"] = Value::Null,
+            "found null",
+        ),
+        (
+            "an empty persona",
+            |s| s["personas"]["design"] = json!({"turns": []}),
+            "a persona needs at least one turn",
+        ),
+        (
+            "no steps",
+            |s| s["steps"] = json!([]),
+            "a scene needs at least one step",
+        ),
+    ];
+    for (name, edit, needle) in cases {
+        let text = room_example_with(edit);
+        let error = room_load_alone("09-turn-rooms-on.json", &text)
+            .expect_err(&format!("{name} must be rejected"));
+        assert!(
+            error.contains(needle),
+            "{name}: expected `{needle}` in {error}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_and_missing_room_requirements_are_rejected() {
+    let step =
+        json!([{"side": "dev", "await": {"kind": "visible", "text": "Hi", "timeout_ms": 1000}}]);
+    let (f9, t9) = room_file(9, "first", json!([15]), step.clone(), json!({}));
+    let (f15, t15) = room_file(15, "second", json!([9]), step.clone(), json!({}));
+    let message = room_rejection(&[source(&f9, &t9), source(&f15, &t15)]);
+    assert!(
+        message.contains("scene 9 requires scene 15, which is not an earlier scene"),
+        "{message}"
+    );
+
+    let (f15, t15) = room_file(15, "second", json!([9]), step.clone(), json!({}));
+    let message = room_rejection(&[source(&f15, &t15)]);
+    assert!(
+        message.contains("requires[0]: scene 9 is required but not in the pack"),
+        "{message}"
+    );
+
+    let (f15, t15) = room_file(15, "second", json!([15]), step, json!({}));
+    let message = room_rejection(&[source(&f15, &t15)]);
+    assert!(
+        message.contains("scene 15 requires scene 15, which is not an earlier scene"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_pack_holds_one_version() {
+    let v1 = &EMBEDDED_SCENES[0];
+    let message = room_rejection_of(v1.file, v1.json);
+    assert!(
+        message.contains("unsupported scene version 1; the room pack reads version 2"),
+        "{message}"
+    );
+    let room = &EMBEDDED_ROOM_SCENES[0];
+    let message = Catalog::from_sources(&[source(room.file, room.json)])
+        .expect_err("a version 2 file does not enter the version 1 pack")
+        .to_string();
+    assert!(
+        message.contains("unsupported scene version 2; this binary reads version 1"),
+        "{message}"
+    );
+}
+
+#[test]
+fn room_pack_level_duplicates_and_file_names_are_rejected() {
+    let step =
+        json!([{"side": "dev", "await": {"kind": "visible", "text": "Hi", "timeout_ms": 1000}}]);
+    let (_, same_number) = room_file(9, "other", json!([]), step.clone(), json!({}));
+    assert_rejects_room(
+        "09-other.json",
+        &same_number,
+        "scene number 9 is also used by 09-create-room.json",
+    );
+    let (_, same_slug) = room_file(10, "create-room", json!([]), step.clone(), json!({}));
+    assert_rejects_room(
+        "10-create-room.json",
+        &same_slug,
+        "slug `create-room` is also used by 09-create-room.json",
+    );
+    let (_, text) = room_file(11, "named", json!([]), step, json!({}));
+    assert_rejects_room(
+        "12-named.json",
+        &text,
+        "file name must be `11-named.json` to match its `id` and `scene`",
+    );
+}
+
+fn assert_rejects_room(file: &str, text: &str, needle: &str) {
+    let message = room_rejection_of(file, text);
+    assert!(
+        message.contains(needle),
+        "expected `{needle}` in:\n{message}"
+    );
+}
+
+/// A scene that uses every operation, binding type and persona shape of the room pack
+/// once, valid on its own.
+fn rich_room_scene() -> Value {
+    let timeout = 1000;
+    json!({
+        "version": 2, "id": 9, "scene": "rich", "requires": [],
+        "playbook": {"type": "Do it.", "expect": "See it.", "proves": "It works."},
+        "steps": [
+            {"side": "dev", "await": {"kind": "pair_link", "as": "link", "timeout_ms": timeout}},
+            {"side": "dev", "transfer": {"ref": "link", "to": "design"}},
+            {"side": "test", "await": {"kind": "pair_decision", "as": "vote", "timeout_ms": timeout}},
+            {"side": "test", "input": {"kind": "decide", "ref": "vote", "choice": "confirm"}},
+            {"side": "docs", "await": {"kind": "permission_decision", "as": "perm", "timeout_ms": timeout}},
+            {"side": "docs", "input": {"kind": "decide", "ref": "perm", "choice": "allow_once"}},
+            {"side": "dev", "await": {"kind": "room_invite_decision", "as": "invite", "timeout_ms": timeout}},
+            {"side": "dev", "input": {"kind": "decide", "ref": "invite", "choice": "decline"}},
+            {"side": "design", "await": {"kind": "rooms_switch_decision", "as": "switch", "timeout_ms": timeout}},
+            {"side": "design", "input": {"kind": "decide", "ref": "switch", "choice": "keep_off"}},
+            {"side": "test", "await": {"kind": "fact", "as": "fact", "timeout_ms": timeout}},
+            {"side": "docs", "input": {"kind": "text", "value": {"ref": "fact"}}},
+            {"side": "dev", "await": {"kind": "ask", "as": "question", "timeout_ms": timeout}},
+            {"side": "dev", "await": {"kind": "answered", "ref": "question", "timeout_ms": timeout}},
+            {"side": "dev", "input": {"kind": "key", "value": "room_new"}},
+            {"side": "relay", "await": {"kind": "visible", "text": "relay up", "timeout_ms": timeout}}
+        ],
+        "personas": {
+            "dev": {"turns": [{
+                "expect": "go",
+                "content": [{"type": "text", "text": "Asking."}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}
+            }]},
+            "design": {"turns": [{
+                "expect": {"ref": "fact"},
+                "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a"}}],
+                "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
+            }]}
+        }
+    })
+}
+
+#[test]
+fn a_room_scene_may_use_every_operation_and_a_fact_in_a_model_turn() {
+    let rich = rich_room_scene();
+    room_load_alone("09-rich.json", &rich.to_string()).expect("the rich room scene validates");
+    assert_eq!(room_schema_errors(&rich), Vec::<String>::new());
+
+    // A model turn matches a public fact only.
+    let mut opaque = rich.clone();
+    opaque["personas"]["design"]["turns"][0]["expect"] = json!({"ref": "invite"});
+    let error = room_load_alone("09-rich.json", &opaque.to_string()).unwrap_err();
+    assert!(
+        error.contains("`invite` is an opaque room_invite_decision"),
+        "{error}"
+    );
+
+    // A link is handed over by the actor that was issued it, to another actor.
+    let mut wrong_owner = rich.clone();
+    wrong_owner["steps"][1]["side"] = json!("test");
+    let error = room_load_alone("09-rich.json", &wrong_owner.to_string()).unwrap_err();
+    assert!(
+        error.contains("is a link issued by dev; test cannot hand it over"),
+        "{error}"
+    );
+    let mut to_self = rich.clone();
+    to_self["steps"][1]["transfer"]["to"] = json!("dev");
+    let error = room_load_alone("09-rich.json", &to_self.to_string()).unwrap_err();
+    assert!(error.contains("not back to its own"), "{error}");
+
+    // An answered receipt belongs to the actor that asked.
+    let mut other_asker = rich;
+    other_asker["steps"][13]["side"] = json!("test");
+    let error = room_load_alone("09-rich.json", &other_asker.to_string()).unwrap_err();
+    assert!(error.contains("is an ask of dev, not of test"), "{error}");
+}
+
+#[test]
+fn each_decision_type_accepts_only_its_own_choices() {
+    let table: [(&str, [&str; 2]); 4] = [
+        ("pair_decision", ["confirm", "deny"]),
+        ("permission_decision", ["allow_once", "deny"]),
+        ("room_invite_decision", ["accept", "decline"]),
+        ("rooms_switch_decision", ["turn_on", "keep_off"]),
+    ];
+    let every = [
+        "confirm",
+        "deny",
+        "allow_once",
+        "accept",
+        "decline",
+        "turn_on",
+        "keep_off",
+    ];
+    for (kind, fits) in table {
+        for choice in every {
+            let steps = json!([
+                {"side": "dev", "await": {"kind": kind, "as": "d", "timeout_ms": 1000}},
+                {"side": "dev", "input": {"kind": "decide", "ref": "d", "choice": choice}}
+            ]);
+            let (file, text) = room_file(9, "typed", json!([]), steps, json!({}));
+            let outcome = room_load_alone(&file, &text);
+            if fits.contains(&choice) {
+                assert!(outcome.is_ok(), "{kind} must accept {choice}: {outcome:?}");
+            } else {
+                let error = outcome.expect_err(&format!("{kind} must refuse {choice}"));
+                assert!(
+                    error.contains(&format!("`{choice}` does not answer a {kind}")),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn room_keys_are_a_closed_set_with_no_letter_that_answers_a_decision() {
+    for letter in ["y", "n", "t", "a", "d", "Y"] {
+        let text = room_example_with(|s| s["steps"][0]["input"]["value"] = json!(letter));
+        assert!(
+            room_load_alone("09-turn-rooms-on.json", &text).is_err(),
+            "key `{letter}` must not be allowed"
+        );
+    }
+    for (name, label) in ROOM_KEYS {
+        let text = room_example_with(|s| s["steps"][0]["input"]["value"] = json!(name));
+        room_load_alone("09-turn-rooms-on.json", &text)
+            .unwrap_or_else(|e| panic!("key `{name}` ({label}) must be allowed: {e}"));
+    }
+    let names: BTreeSet<&str> = ROOM_KEYS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names.len(), ROOM_KEYS.len(), "key names are unique");
+}
+
+#[test]
+fn the_room_schema_agrees_with_the_validator() {
+    let schema: Value = serde_json::from_str(ROOM_SCENE_SCHEMA_V2).expect("schema is JSON");
+    let defs = &schema["$defs"];
+    let strings = |value: &Value| -> BTreeSet<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let owned =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
+
+    assert_eq!(strings(&defs["side"]["enum"]), owned(&ROOM_SIDES));
+    assert_eq!(strings(&defs["actor"]["enum"]), owned(&ROOM_ACTORS));
+    let key_names: Vec<&str> = ROOM_KEYS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(strings(&defs["key"]["enum"]), owned(&key_names));
+    assert_eq!(defs["timeout_ms"]["maximum"], json!(MAX_TIMEOUT_MS));
+    assert_eq!(schema["properties"]["id"]["maximum"], json!(MAX_SCENE_ID));
+    assert_eq!(
+        schema["properties"]["version"]["const"],
+        json!(ROOM_SCENE_VERSION)
+    );
+    let personas: BTreeSet<String> = schema["properties"]["personas"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(personas, owned(&ROOM_ACTORS));
+
+    let mut await_kinds = BTreeSet::new();
+    for variant in defs["await"]["oneOf"].as_array().unwrap() {
+        let kind = &variant["properties"]["kind"];
+        match kind.get("const") {
+            Some(one) => drop(await_kinds.insert(one.as_str().unwrap().to_owned())),
+            None => await_kinds.extend(strings(&kind["enum"])),
+        }
+    }
+    assert_eq!(await_kinds, owned(&ROOM_AWAIT_KINDS));
+    let input_kinds: BTreeSet<String> = defs["input"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            v["properties"]["kind"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(input_kinds, owned(&ROOM_INPUT_KINDS));
+    let choices = defs["input"]["oneOf"][2]["properties"]["choice"]["enum"].clone();
+    assert_eq!(
+        strings(&choices),
+        owned(&[
+            "confirm",
+            "deny",
+            "allow_once",
+            "accept",
+            "decline",
+            "turn_on",
+            "keep_off"
+        ])
+    );
+
+    // Closed: every object schema forbids extra properties, except the one tool `input` bag.
+    fn open_objects(path: &str, value: &Value, open: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                let is_object = map.get("type") == Some(&json!("object"));
+                let has_shape = map.contains_key("properties") || map.contains_key("required");
+                if is_object && has_shape && map.get("additionalProperties") != Some(&json!(false))
+                {
+                    open.push(path.to_owned());
+                }
+                for (key, child) in map {
+                    open_objects(&format!("{path}/{key}"), child, open);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    open_objects(&format!("{path}/{index}"), child, open);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut open = Vec::new();
+    open_objects("#", &schema, &mut open);
+    assert!(
+        open.is_empty(),
+        "schema objects that allow unknown fields: {open:?}"
+    );
+}
+
+#[test]
+fn every_shipped_room_scene_and_the_example_satisfy_the_published_schema() {
+    let example: Value = serde_json::from_str(ROOM_SCENE_EXAMPLE_V2).unwrap();
+    assert_eq!(room_schema_errors(&example), Vec::<String>::new());
+    assert_eq!(EMBEDDED_ROOM_SCENES.len(), 2);
+    for scene in EMBEDDED_ROOM_SCENES {
+        let value: Value = serde_json::from_str(scene.json).unwrap();
+        assert_eq!(
+            room_schema_errors(&value),
+            Vec::<String>::new(),
+            "{}",
+            scene.file
+        );
+    }
+    // The version 1 schema refuses a room scene, and the room schema refuses version 1.
+    let v1_schema: Value = serde_json::from_str(SCENE_SCHEMA_V1).unwrap();
+    assert!(!schema_errors(&v1_schema, &v1_schema, &example, "$").is_empty());
+    let v1: Value = serde_json::from_str(EMBEDDED_SCENES[0].json).unwrap();
+    assert!(!room_schema_errors(&v1).is_empty());
+}
+
+#[test]
+fn what_the_room_schema_refuses_structurally_the_loader_refuses_too() {
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 9] = [
+        ("unknown field", |s| s["extra"] = json!(1)),
+        ("version 1", |s| s["version"] = json!(1)),
+        ("version as text", |s| s["version"] = json!("2")),
+        ("actor of version 1", |s| {
+            s["steps"][0]["side"] = json!("hq")
+        }),
+        ("guest link", |s| {
+            s["steps"][3]["await"]["kind"] = json!("view_link");
+        }),
+        ("letter key", |s| {
+            s["steps"][0]["input"]["value"] = json!("y")
+        }),
+        ("persona of version 1", |s| {
+            s["personas"]["srv"] = json!({"turns": []});
+        }),
+        ("decision choice of no type", |s| {
+            s["steps"][4]["input"]["choice"] = json!("approve");
+        }),
+        ("no operation", |s| {
+            s["steps"][0] = json!({"side": "dev"});
+        }),
+    ];
+    for (name, edit) in cases {
+        let mut scene: Value = serde_json::from_str(ROOM_SCENE_EXAMPLE_V2).unwrap();
+        edit(&mut scene);
+        assert!(
+            !room_schema_errors(&scene).is_empty(),
+            "the schema must refuse: {name}"
+        );
+        assert!(
+            room_load_alone("09-turn-rooms-on.json", &scene.to_string()).is_err(),
+            "the loader must refuse: {name}"
+        );
+    }
+}
+
+/// The page of every scene in the plan, split at its `Scene N` heading.
+fn scene_chunks(page: &str) -> Vec<&str> {
+    page.split("\nScene ").skip(1).collect()
+}
+
+/// `(number, text)` of each step line of one scene chunk, in order.
+fn step_lines(chunk: &str) -> Vec<(usize, &str)> {
+    chunk
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("  ")?;
+            let (number, text) = rest.split_once(". ")?;
+            Some((number.parse().ok()?, text))
+        })
+        .collect()
+}
+
+#[test]
+fn room_playbook_pages_are_complete_and_have_no_unresolved_binding() {
+    let catalog = RoomCatalog::embedded().unwrap();
+    let mut bindings = BTreeSet::new();
+    for file in EMBEDDED_ROOM_SCENES {
+        let value: Value = serde_json::from_str(file.json).unwrap();
+        for step in value["steps"].as_array().unwrap() {
+            if let Some(name) = step["await"]["as"].as_str() {
+                bindings.insert(name.to_owned());
+            }
+        }
+    }
+    assert!(!bindings.is_empty());
+
+    for selection in [Some(9), Some(15), None] {
+        let page = catalog.render_playbook(selection).unwrap();
+        let plan = catalog.plan(selection).unwrap();
+        let chunks = scene_chunks(&page);
+        assert_eq!(chunks.len(), plan.scenes().len(), "{page}");
+        for (chunk, scene) in chunks.iter().zip(plan.scenes()) {
+            assert!(
+                chunk.starts_with(&format!("{} · {}\n", scene.id, scene.scene)),
+                "{chunk}"
+            );
+            for text in [
+                &scene.playbook.instruction,
+                &scene.playbook.expect,
+                &scene.playbook.proves,
+            ] {
+                assert!(chunk.contains(text.as_str()), "{chunk}");
+            }
+            // Every step, numbered from 1 with no gap, and every reference points back at
+            // the step that produced it.
+            let lines = step_lines(chunk);
+            let numbers: Vec<usize> = lines.iter().map(|(n, _)| *n).collect();
+            assert_eq!(
+                numbers,
+                (1..=scene.steps.len()).collect::<Vec<_>>(),
+                "{chunk}"
+            );
+            for (number, text) in &lines {
+                for (at, _) in text.match_indices("step ") {
+                    let digits: String = text[at + 5..]
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    let target: usize = digits.parse().expect("a reference names a step number");
+                    assert!(target < *number, "step {number} points forward: {text}");
+                    assert!(
+                        lines[target - 1].1.starts_with(&format!(
+                            "{} waits ",
+                            scene.steps[target - 1].side.as_str()
+                        )),
+                        "step {number} must point at a wait: {text}"
+                    );
+                }
+            }
+        }
+        for name in &bindings {
+            assert!(
+                !page.contains(name.as_str()),
+                "binding `{name}` leaks:\n{page}"
+            );
+        }
+        assert!(!page.contains("an earlier step"), "{page}");
+        assert!(!page.contains(['{', '}']), "{page}");
+    }
+}
+
+#[test]
+fn the_playbook_points_each_decision_at_the_step_that_shows_it() {
+    let catalog = RoomCatalog::embedded().unwrap();
+    let page = catalog.render_playbook(Some(15)).unwrap();
+    let mut answered = 0;
+    for chunk in scene_chunks(&page) {
+        let lines = step_lines(chunk);
+        for (_, text) in &lines {
+            let Some((_, rest)) = text.split_once(" answers the decision of step ") else {
+                continue;
+            };
+            answered += 1;
+            let (digits, choice) = rest.split_once(": ").unwrap();
+            let shown = lines[digits.parse::<usize>().unwrap() - 1].1;
+            let expected = match choice {
+                "turn rooms on." => "for the \"Turn rooms on\" decision",
+                "accept." => "for the room invite to appear as a decision",
+                other => panic!("unexpected choice `{other}`"),
+            };
+            assert!(shown.contains(expected), "{text} -> {shown}");
+        }
+    }
+    // Scene 9: dev, test and docs turn rooms on; test and docs accept. Scene 15: design does both.
+    assert_eq!(answered, 5 + 2, "{page}");
+}
+
+#[test]
+fn the_playbook_says_what_each_key_is_in_the_words_of_the_screen() {
+    let page = RoomCatalog::embedded()
+        .unwrap()
+        .render_playbook(Some(9))
+        .unwrap();
+    for line in [
+        "dev presses ^X o.",
+        "dev presses [n] New room.",
+        "dev presses [t] Turn on.",
+        "dev presses Tab.",
+        "test presses ^X j.",
+        "dev types \"auth-flow\".",
+        "dev waits until \"You are not in a room.\" is on screen (at most 10 s).",
+        "test waits until \"Kira invited your agent\" is on screen (at most 15 s).",
+    ] {
+        assert!(
+            page.contains(&format!(". {line}\n")),
+            "missing `{line}` in:\n{page}"
+        );
+    }
+}
+
+fn shipped_room_scene(id: u8) -> Value {
+    let file = EMBEDDED_ROOM_SCENES
+        .iter()
+        .find(|s| s.file.starts_with(&format!("{id:02}-")))
+        .unwrap();
+    serde_json::from_str(file.json).unwrap()
+}
+
+/// Index of the first step of `side` that decides with `choice`.
+fn decide_at(scene: &Value, side: &str, choice: &str) -> Option<usize> {
+    scene["steps"].as_array().unwrap().iter().position(|step| {
+        step["side"] == side
+            && step["input"]["kind"] == "decide"
+            && step["input"]["choice"] == choice
+    })
+}
+
+/// Index of the first step of `side` that presses `key`.
+fn press_at(scene: &Value, side: &str, key: &str) -> Option<usize> {
+    scene["steps"].as_array().unwrap().iter().position(|step| {
+        step["side"] == side && step["input"]["kind"] == "key" && step["input"]["value"] == key
+    })
+}
+
+/// Index of the first step of `side` that waits for `text`.
+fn sees_at(scene: &Value, side: &str, text: &str) -> Option<usize> {
+    scene["steps"].as_array().unwrap().iter().position(|step| {
+        step["side"] == side && step["await"]["kind"] == "visible" && step["await"]["text"] == text
+    })
+}
+
+#[test]
+fn scene_9_turns_rooms_on_in_every_writer_before_anyone_is_invited() {
+    let scene = shipped_room_scene(9);
+    let create = press_at(&scene, "dev", "room_new").expect("dev opens the new room form");
+    for side in ["dev", "test", "docs"] {
+        let off = sees_at(&scene, side, "Rooms are off.")
+            .unwrap_or_else(|| panic!("{side} must be seen with rooms off"));
+        let on = decide_at(&scene, side, "turn_on")
+            .unwrap_or_else(|| panic!("{side} must turn rooms on"));
+        assert!(
+            off < on && on < create,
+            "{side}: off {off}, on {on}, create {create}"
+        );
+    }
+    for side in ["test", "docs"] {
+        let invited = sees_at(&scene, side, "Kira invited your agent").unwrap();
+        let accepted = decide_at(&scene, side, "accept").unwrap();
+        let joined = sees_at(&scene, side, "Joined auth-flow.").unwrap();
+        assert!(
+            create < invited && invited < accepted && accepted < joined,
+            "{side}"
+        );
+    }
+    // The creator never answers an invite, and nobody answers one for another operator.
+    assert_eq!(decide_at(&scene, "dev", "accept"), None);
+    assert_eq!(decide_at(&scene, "dev", "decline"), None);
+}
+
+#[test]
+fn scene_15_turns_rooms_on_for_design_then_invites_and_catches_it_up() {
+    let scene = shipped_room_scene(15);
+    let off = sees_at(&scene, "design", "Rooms are off.").unwrap();
+    let on = decide_at(&scene, "design", "turn_on").unwrap();
+    let invite = press_at(&scene, "dev", "member_invite").unwrap();
+    let invited = sees_at(&scene, "design", "Kira invited your agent").unwrap();
+    let accepted = decide_at(&scene, "design", "accept").unwrap();
+    let card = sees_at(&scene, "design", "You joined late. Where things stand:").unwrap();
+    let shared = press_at(&scene, "design", "share_summary").unwrap();
+    assert!(off < on && on < invited && invite < invited && invited < accepted);
+    assert!(accepted < card && card < shared);
+    assert!(sees_at(&scene, "dev", "4 members | you created it").is_some());
+    assert!(sees_at(&scene, "dev", "3 members | you created it").is_some());
+}
+
+#[test]
+fn a_room_page_words_a_fact_reference_by_its_step() {
+    let steps = json!([
+        {"side": "test", "await": {"kind": "fact", "as": "report", "timeout_ms": 5000}},
+        {"side": "docs", "input": {"kind": "text", "value": {"ref": "report"}}}
+    ]);
+    let personas = json!({
+        "dev": {"turns": [{
+            "expect": "go",
+            "content": [{"type": "text", "text": "Starting."}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}
+        }]},
+        "design": {"turns": [{
+            "expect": {"ref": "report"},
+            "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "r.txt"}}],
+            "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
+        }]}
+    });
+    let (file, text) = room_file(9, "fact-demo", json!([]), steps, personas);
+    let catalog = room_load_alone(&file, &text).unwrap();
+    let page = catalog.render_playbook(Some(9)).unwrap();
+    assert!(page.starts_with("Room pack playbook for scene 9"), "{page}");
+    assert!(page.contains("Needs first: nothing;"), "{page}");
+    assert!(
+        page.contains("  1. test waits for a tool result (at most 5 s).\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains("  2. docs types the tool result of step 1.\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains("  dev\n    1. When the request has \"go\":\n         says: Starting.\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "  design\n    1. When the request has the tool result of step 1:\n         calls Read {\"file_path\":\"r.txt\"}\n"
+        ),
+        "{page}"
+    );
+    assert!(
+        !page.contains("report"),
+        "the binding name never shows: {page}"
+    );
+}
+
+#[test]
+fn a_scene_needing_another_names_it_on_its_page() {
+    let catalog = RoomCatalog::embedded().unwrap();
+    let page = catalog.render_playbook(Some(15)).unwrap();
+    assert!(page.contains("Needs first: scene 9."), "{page}");
+    assert!(page.contains("Needs first: nothing;"), "{page}");
+    let nine = page.find("Scene 9 · create-room").unwrap();
+    let fifteen = page.find("Scene 15 · late-join").unwrap();
+    assert!(nine < fifteen);
+    let alone = catalog.render_playbook(Some(9)).unwrap();
+    assert!(!alone.contains("Scene 15"), "{alone}");
+    assert_eq!(
+        catalog.render_playbook(Some(10)).unwrap_err(),
+        UnknownScene(10)
+    );
+}
+
+#[test]
+fn try_room_prints_the_page_and_refuses_everything_else() {
+    let catalog = RoomCatalog::embedded().unwrap();
+    assert_eq!(
+        try_room(true, Some(15), true).unwrap(),
+        catalog.render_playbook(Some(15)).unwrap()
+    );
+    assert_eq!(
+        try_room(true, None, true).unwrap(),
+        catalog.render_playbook(None).unwrap()
+    );
+
+    for scene in [None, Some(9), Some(15)] {
+        let error = try_room(true, scene, false).unwrap_err();
+        assert_eq!(error, RoomTryError::NoRun);
+        let sentence = error.to_string();
+        assert!(sentence.contains("not part of this build"), "{sentence}");
+        assert!(sentence.contains("--playbook"), "{sentence}");
+        for promise in ["soon", "later", "will", "next", "coming", "release", "202"] {
+            assert!(
+                !sentence.to_lowercase().contains(promise),
+                "no promise (`{promise}`): {sentence}"
+            );
+        }
+    }
+    let error = try_room(false, None, true).unwrap_err();
+    assert_eq!(error, RoomTryError::NeedsRoom);
+    assert!(error.to_string().contains("--room"));
+    assert!(matches!(
+        try_room(true, Some(10), true),
+        Err(RoomTryError::Pack(
+            rustain::adapters::try_pack::PackUseError::Unknown(UnknownScene(10))
+        ))
+    ));
+}
+
+#[test]
+fn the_try_command_takes_scene_and_playbook_only_with_room() {
+    let parse = |args: &[&str]| {
+        parse_cli_from(args.iter().copied(), "test")
+            .ok()
+            .and_then(|parsed| parsed.cli.command)
+    };
+    match parse(&["rustain", "try", "--room", "--scene", "15", "--playbook"]) {
+        Some(Command::Try {
+            room,
+            scene,
+            playbook,
+        }) => assert!(room && scene == Some(15) && playbook),
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(
+        parse(&["rustain", "try", "--room"]),
+        Some(Command::Try {
+            room: true,
+            scene: None,
+            playbook: false
+        })
+    ));
+    for refused in [
+        &["rustain", "try", "--scene", "15"][..],
+        &["rustain", "try", "--playbook"][..],
+        &["rustain", "try", "--room", "--scene", "300"][..],
+        &["rustain", "try", "--room", "--scene", "x"][..],
+    ] {
+        assert!(
+            matches!(
+                parse_cli_from(refused.iter().copied(), "test"),
+                Err(CliParseFailure::Clap(_))
+            ),
+            "{refused:?} must be a usage error"
+        );
+    }
+}
+
+#[test]
+fn version_1_page_text_is_unchanged() {
+    let page = Catalog::embedded().unwrap().render_page(0).unwrap();
+    assert_eq!(
+        page,
+        "Scene 0 · set-up\n\
+         Runs first: nothing; this scene starts from a fresh run.\n\
+         \n\
+         What to do\n  Start the pack and open both terminals.\n\
+         \n\
+         What you should see\n  Both writer screens say REPLAY.\n\
+         \n\
+         What it proves\n  Both instances are running in replay mode.\n\
+         \n\
+         Recorded model replies\n  None: this scene needs no model reply.\n"
     );
 }

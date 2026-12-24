@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use super::model::{
     ALLOWED_KEYS, Actor, Await, Choice, ContentBlock, Input, MAX_SCENE_ID, MAX_TIMEOUT_MS, Operand,
-    Operation, Persona, Playbook, Scene, Side, StopReason, Transfer,
+    Operation, Persona, Playbook, ROOM_ACTORS, ROOM_KEYS, RoomActor, RoomAwait, RoomChoice,
+    RoomInput, RoomOperation, RoomScene, RoomSide, RoomTransfer, Scene, Side, StopReason, Transfer,
 };
 
 const MAX_STEPS: usize = 64;
@@ -51,6 +52,8 @@ enum BindingKind {
     ControlLink,
     Ask,
     Fact,
+    RoomInvite,
+    RoomsSwitch,
 }
 
 impl BindingKind {
@@ -63,6 +66,8 @@ impl BindingKind {
             Self::ControlLink => "control_link",
             Self::Ask => "ask",
             Self::Fact => "fact",
+            Self::RoomInvite => "room_invite_decision",
+            Self::RoomsSwitch => "rooms_switch_decision",
         }
     }
 
@@ -71,13 +76,16 @@ impl BindingKind {
     }
 
     const fn is_decision(self) -> bool {
-        matches!(self, Self::PairDecision | Self::PermissionDecision)
+        matches!(
+            self,
+            Self::PairDecision | Self::PermissionDecision | Self::RoomInvite | Self::RoomsSwitch
+        )
     }
 }
 
-struct Binding {
+struct Binding<A> {
     kind: BindingKind,
-    owner: Actor,
+    owner: A,
     /// A decision is decided once and a link is moved once; both are then spent.
     spent: bool,
 }
@@ -87,36 +95,57 @@ struct Binding {
 #[must_use]
 pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
     let mut issues = Vec::new();
-    if scene.id > MAX_SCENE_ID {
-        issues.push(Issue::new(
-            "id",
-            format!("scene number {} is above {MAX_SCENE_ID}", scene.id),
-        ));
-    }
-    check_slug(&mut issues, &scene.scene);
-    check_requires(&mut issues, scene);
-    check_playbook(&mut issues, &scene.playbook);
+    check_header(
+        &mut issues,
+        scene.id,
+        &scene.scene,
+        &scene.requires,
+        &scene.playbook,
+        scene.steps.len(),
+    );
 
-    if scene.steps.is_empty() {
-        issues.push(Issue::new("steps", "a scene needs at least one step"));
-    }
-    if scene.steps.len() > MAX_STEPS {
-        issues.push(Issue::new(
-            "steps",
-            format!("{} steps; at most {MAX_STEPS}", scene.steps.len()),
-        ));
-    }
-
-    let mut bindings: HashMap<&str, Binding> = HashMap::new();
+    let mut bindings: HashMap<&str, Binding<Actor>> = HashMap::new();
     for (index, step) in scene.steps.iter().enumerate() {
         let at = format!("steps[{index}]");
         check_step(&mut issues, &at, step.side, &step.operation, &mut bindings);
     }
 
     for (actor, persona) in scene.personas.present() {
-        check_persona(&mut issues, actor, persona, &bindings);
+        let base = format!("personas.{}", actor.side().as_str());
+        check_persona(&mut issues, &base, persona, &bindings);
     }
     issues
+}
+
+/// What every scene file has, whatever the version: number, slug, prerequisites, page text
+/// and a bounded, non-empty list of steps.
+fn check_header(
+    issues: &mut Vec<Issue>,
+    id: u8,
+    slug: &str,
+    requires: &[u8],
+    playbook: &Playbook,
+    steps: usize,
+) {
+    if id > MAX_SCENE_ID {
+        issues.push(Issue::new(
+            "id",
+            format!("scene number {id} is above {MAX_SCENE_ID}"),
+        ));
+    }
+    check_slug(issues, slug);
+    check_requires(issues, id, requires);
+    check_playbook(issues, playbook);
+
+    if steps == 0 {
+        issues.push(Issue::new("steps", "a scene needs at least one step"));
+    }
+    if steps > MAX_STEPS {
+        issues.push(Issue::new(
+            "steps",
+            format!("{steps} steps; at most {MAX_STEPS}"),
+        ));
+    }
 }
 
 fn check_slug(issues: &mut Vec<Issue>, slug: &str) {
@@ -141,17 +170,14 @@ pub fn is_slug(slug: &str) -> bool {
         })
 }
 
-fn check_requires(issues: &mut Vec<Issue>, scene: &Scene) {
+fn check_requires(issues: &mut Vec<Issue>, id: u8, requires: &[u8]) {
     let mut seen = Vec::new();
-    for (index, required) in scene.requires.iter().enumerate() {
+    for (index, required) in requires.iter().enumerate() {
         let at = format!("requires[{index}]");
-        if *required >= scene.id {
+        if *required >= id {
             issues.push(Issue::new(
                 at,
-                format!(
-                    "scene {} requires scene {required}, which is not an earlier scene",
-                    scene.id
-                ),
+                format!("scene {id} requires scene {required}, which is not an earlier scene"),
             ));
         } else if seen.contains(required) {
             issues.push(Issue::new(at, format!("scene {required} is listed twice")));
@@ -240,7 +266,7 @@ fn check_step<'a>(
     at: &str,
     side: Side,
     operation: &'a Operation,
-    bindings: &mut HashMap<&'a str, Binding>,
+    bindings: &mut HashMap<&'a str, Binding<Actor>>,
 ) {
     match operation {
         Operation::Await(await_) => check_await(issues, at, side, await_, bindings),
@@ -254,7 +280,7 @@ fn check_await<'a>(
     at: &str,
     side: Side,
     await_: &'a Await,
-    bindings: &mut HashMap<&'a str, Binding>,
+    bindings: &mut HashMap<&'a str, Binding<Actor>>,
 ) {
     check_timeout(issues, at, await_.timeout_ms());
     let at = format!("{at}.await");
@@ -324,7 +350,7 @@ fn check_input<'a>(
     at: &str,
     side: Side,
     input: &'a Input,
-    bindings: &mut HashMap<&'a str, Binding>,
+    bindings: &mut HashMap<&'a str, Binding<Actor>>,
 ) {
     let at = format!("{at}.input");
     if side == Side::Relay {
@@ -413,7 +439,7 @@ fn check_transfer(
     at: &str,
     side: Side,
     transfer: &Transfer,
-    bindings: &mut HashMap<&str, Binding>,
+    bindings: &mut HashMap<&str, Binding<Actor>>,
 ) {
     let at = format!("{at}.transfer");
     let Some(actor) = typed_actor(issues, &at, side, "a link") else {
@@ -453,12 +479,12 @@ fn check_transfer(
     spend(issues, &at, &transfer.reference, found);
 }
 
-fn lookup<'b>(
+fn lookup<'b, A>(
     issues: &mut Vec<Issue>,
     at: &str,
     name: &str,
-    bindings: &'b mut HashMap<&str, Binding>,
-) -> Option<&'b mut Binding> {
+    bindings: &'b mut HashMap<&str, Binding<A>>,
+) -> Option<&'b mut Binding<A>> {
     let found = bindings.get_mut(name);
     if found.is_none() {
         issues.push(Issue::new(
@@ -471,7 +497,7 @@ fn lookup<'b>(
     found
 }
 
-fn spend(issues: &mut Vec<Issue>, at: &str, name: &str, binding: &mut Binding) {
+fn spend<A>(issues: &mut Vec<Issue>, at: &str, name: &str, binding: &mut Binding<A>) {
     if binding.spent {
         issues.push(Issue::new(
             format!("{at}.ref"),
@@ -481,13 +507,12 @@ fn spend(issues: &mut Vec<Issue>, at: &str, name: &str, binding: &mut Binding) {
     binding.spent = true;
 }
 
-fn check_persona(
+fn check_persona<A>(
     issues: &mut Vec<Issue>,
-    actor: Actor,
+    base: &str,
     persona: &Persona,
-    bindings: &HashMap<&str, Binding>,
+    bindings: &HashMap<&str, Binding<A>>,
 ) {
-    let base = format!("personas.{}", actor.side().as_str());
     if persona.turns.is_empty() {
         issues.push(Issue::new(
             format!("{base}.turns"),
@@ -605,4 +630,282 @@ fn check_json_literal(issues: &mut Vec<Issue>, at: &str, value: &Value) {
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+}
+
+// ---------------------------------------------------------------------------
+// Version 2: the room pack. Same rules, same binding table, with the room's four
+// actors and its own decision types. Bindings are still local to one scene.
+// ---------------------------------------------------------------------------
+
+/// Validate one room scene. An empty result means the scene is valid on its own;
+/// pack-level rules are the room catalog's.
+#[must_use]
+pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    check_header(
+        &mut issues,
+        scene.id,
+        &scene.scene,
+        &scene.requires,
+        &scene.playbook,
+        scene.steps.len(),
+    );
+
+    let mut bindings: HashMap<&str, Binding<RoomActor>> = HashMap::new();
+    for (index, step) in scene.steps.iter().enumerate() {
+        let at = format!("steps[{index}]");
+        match &step.operation {
+            RoomOperation::Await(await_) => {
+                check_room_await(&mut issues, &at, step.side, await_, &mut bindings);
+            }
+            RoomOperation::Input(input) => {
+                check_room_input(&mut issues, &at, step.side, input, &mut bindings);
+            }
+            RoomOperation::Transfer(transfer) => {
+                check_room_transfer(&mut issues, &at, step.side, transfer, &mut bindings);
+            }
+        }
+    }
+
+    for (actor, persona) in scene.personas.present() {
+        let base = format!("personas.{}", actor.as_str());
+        check_persona(&mut issues, &base, persona, &bindings);
+    }
+    issues
+}
+
+fn typed_room_actor(
+    issues: &mut Vec<Issue>,
+    at: &str,
+    side: RoomSide,
+    what: &str,
+) -> Option<RoomActor> {
+    let actor = side.actor();
+    if actor.is_none() {
+        issues.push(Issue::new(
+            at,
+            format!(
+                "{what} is state of {}; side `{}` has none",
+                ROOM_ACTORS.join(", "),
+                side.as_str()
+            ),
+        ));
+    }
+    actor
+}
+
+fn check_room_await<'a>(
+    issues: &mut Vec<Issue>,
+    at: &str,
+    side: RoomSide,
+    await_: &'a RoomAwait,
+    bindings: &mut HashMap<&'a str, Binding<RoomActor>>,
+) {
+    check_timeout(issues, at, await_.timeout_ms());
+    let at = format!("{at}.await");
+    let (binding, kind) = match await_ {
+        RoomAwait::Visible { text, .. } => {
+            check_text(issues, &format!("{at}.text"), text, MAX_TEXT_BYTES);
+            return;
+        }
+        RoomAwait::Answered { reference, .. } => {
+            let Some(actor) = typed_room_actor(issues, &at, side, "an answered receipt") else {
+                return;
+            };
+            if let Some(found) = lookup(issues, &at, reference, bindings) {
+                if found.kind != BindingKind::Ask {
+                    issues.push(Issue::new(
+                        format!("{at}.ref"),
+                        format!("`{reference}` is a {}, not an ask", found.kind.label()),
+                    ));
+                } else if found.owner != actor {
+                    issues.push(Issue::new(
+                        format!("{at}.ref"),
+                        format!(
+                            "`{reference}` is an ask of {}, not of {}",
+                            found.owner.as_str(),
+                            side.as_str()
+                        ),
+                    ));
+                }
+            }
+            return;
+        }
+        RoomAwait::PairDecision { binding, .. } => (binding, BindingKind::PairDecision),
+        RoomAwait::PermissionDecision { binding, .. } => (binding, BindingKind::PermissionDecision),
+        RoomAwait::PairLink { binding, .. } => (binding, BindingKind::PairLink),
+        RoomAwait::Ask { binding, .. } => (binding, BindingKind::Ask),
+        RoomAwait::Fact { binding, .. } => (binding, BindingKind::Fact),
+        RoomAwait::RoomInviteDecision { binding, .. } => (binding, BindingKind::RoomInvite),
+        RoomAwait::RoomsSwitchDecision { binding, .. } => (binding, BindingKind::RoomsSwitch),
+    };
+    let Some(owner) = typed_room_actor(issues, &at, side, kind.label()) else {
+        return;
+    };
+    if !is_identifier(binding, MAX_IDENT_LEN) {
+        issues.push(Issue::new(
+            format!("{at}.as"),
+            format!("`{binding}` is not an identifier: ASCII letter first, then letters, digits or `_`, at most {MAX_IDENT_LEN}"),
+        ));
+    } else if bindings.contains_key(binding.as_str()) {
+        issues.push(Issue::new(
+            format!("{at}.as"),
+            format!("`{binding}` is already bound in this scene"),
+        ));
+    } else {
+        bindings.insert(
+            binding.as_str(),
+            Binding {
+                kind,
+                owner,
+                spent: false,
+            },
+        );
+    }
+}
+
+fn check_room_input<'a>(
+    issues: &mut Vec<Issue>,
+    at: &str,
+    side: RoomSide,
+    input: &'a RoomInput,
+    bindings: &mut HashMap<&'a str, Binding<RoomActor>>,
+) {
+    let at = format!("{at}.input");
+    if side == RoomSide::Relay {
+        issues.push(Issue::new(
+            &at,
+            "the relay takes no input; it is only observed",
+        ));
+        return;
+    }
+    match input {
+        RoomInput::Text { value } => match value {
+            Operand::Literal(text) => {
+                check_text(issues, &format!("{at}.value"), text, MAX_TEXT_BYTES);
+            }
+            Operand::Ref(operand) => {
+                if let Some(found) = lookup(issues, &at, &operand.reference, bindings)
+                    && found.kind != BindingKind::Fact
+                {
+                    issues.push(Issue::new(
+                        format!("{at}.value"),
+                        format!(
+                            "`{}` is a {}; only a public fact may be typed",
+                            operand.reference,
+                            found.kind.label()
+                        ),
+                    ));
+                }
+            }
+        },
+        RoomInput::Key { value } => {
+            if !ROOM_KEYS.iter().any(|(name, _)| name == value) {
+                let names: Vec<&str> = ROOM_KEYS.iter().map(|(name, _)| *name).collect();
+                issues.push(Issue::new(
+                    format!("{at}.value"),
+                    format!(
+                        "`{value}` is not an allowed key; one of {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+        RoomInput::Decide { reference, choice } => {
+            let Some(actor) = typed_room_actor(issues, &at, side, "a decision") else {
+                return;
+            };
+            let Some(found) = lookup(issues, &at, reference, bindings) else {
+                return;
+            };
+            if !found.kind.is_decision() {
+                issues.push(Issue::new(
+                    format!("{at}.ref"),
+                    format!("`{reference}` is a {}, not a decision", found.kind.label()),
+                ));
+                return;
+            }
+            if found.owner != actor {
+                issues.push(Issue::new(
+                    format!("{at}.ref"),
+                    format!(
+                        "`{reference}` is a decision of {}; {} cannot decide it",
+                        found.owner.as_str(),
+                        side.as_str()
+                    ),
+                ));
+            }
+            let fits = match found.kind {
+                BindingKind::PairDecision => {
+                    matches!(choice, RoomChoice::Confirm | RoomChoice::Deny)
+                }
+                BindingKind::PermissionDecision => {
+                    matches!(choice, RoomChoice::AllowOnce | RoomChoice::Deny)
+                }
+                BindingKind::RoomInvite => {
+                    matches!(choice, RoomChoice::Accept | RoomChoice::Decline)
+                }
+                BindingKind::RoomsSwitch => {
+                    matches!(choice, RoomChoice::TurnOn | RoomChoice::KeepOff)
+                }
+                _ => false,
+            };
+            if !fits {
+                issues.push(Issue::new(
+                    format!("{at}.choice"),
+                    format!(
+                        "`{}` does not answer a {}",
+                        choice.as_str(),
+                        found.kind.label()
+                    ),
+                ));
+            }
+            spend(issues, &at, reference, found);
+        }
+    }
+}
+
+fn check_room_transfer(
+    issues: &mut Vec<Issue>,
+    at: &str,
+    side: RoomSide,
+    transfer: &RoomTransfer,
+    bindings: &mut HashMap<&str, Binding<RoomActor>>,
+) {
+    let at = format!("{at}.transfer");
+    let Some(actor) = typed_room_actor(issues, &at, side, "a link") else {
+        return;
+    };
+    let Some(found) = lookup(issues, &at, &transfer.reference, bindings) else {
+        return;
+    };
+    if !found.kind.is_link() {
+        issues.push(Issue::new(
+            format!("{at}.ref"),
+            format!(
+                "`{}` is a {}, not a link",
+                transfer.reference,
+                found.kind.label()
+            ),
+        ));
+        return;
+    }
+    if found.owner != actor {
+        issues.push(Issue::new(
+            format!("{at}.ref"),
+            format!(
+                "`{}` is a link issued by {}; {} cannot hand it over",
+                transfer.reference,
+                found.owner.as_str(),
+                side.as_str()
+            ),
+        ));
+    }
+    if transfer.to == actor {
+        issues.push(Issue::new(
+            format!("{at}.to"),
+            "a link moves to another actor, not back to its own",
+        ));
+    }
+    spend(issues, &at, &transfer.reference, found);
 }

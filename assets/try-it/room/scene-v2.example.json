@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "id": 9,
+  "scene": "turn-rooms-on",
+  "requires": [],
+  "playbook": {"type": "Start the pack and open the room door in the dev writer.", "expect": "The writer says rooms are off. After you turn them on, the door says you are not in a room.", "proves": "Rooms are off until the operator turns them on."},
+  "steps": [
+    {"side": "dev", "input": {"kind": "key", "value": "ctrl_x_o"}},
+    {"side": "dev", "await": {"kind": "visible", "text": "Rooms are off.", "timeout_ms": 10000}},
+    {"side": "dev", "input": {"kind": "key", "value": "rooms_turn_on"}},
+    {"side": "dev", "await": {"kind": "rooms_switch_decision", "as": "switch_dev", "timeout_ms": 10000}},
+    {"side": "dev", "input": {"kind": "decide", "ref": "switch_dev", "choice": "turn_on"}},
+    {"side": "dev", "input": {"kind": "key", "value": "ctrl_x_o"}},
+    {"side": "dev", "await": {"kind": "visible", "text": "You are not in a room.", "timeout_ms": 10000}}
+  ],
+  "personas": {}
+}
