@@ -589,6 +589,11 @@ fn a_header_too_wide_for_the_frame_takes_the_narrow_spend_form_instead_of_a_cut_
         layout(&frame, 80, 24)[0].text,
         "agent-26a93ed9 | remote | last heard 30s ago | spend not reported"
     );
+    // Narrower still (a longer alias, a bordered frame): the identity is cut, never the status.
+    assert_eq!(
+        layout(&frame, 50, 16)[0].text,
+        "agent-26a93ed9 | remote | last heard 3 | spend n/r"
+    );
 }
 
 #[test]

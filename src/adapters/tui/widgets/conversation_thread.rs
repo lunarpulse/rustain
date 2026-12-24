@@ -161,8 +161,13 @@ pub fn layout(frame: &ThreadFrame<'_>, width: usize, height: usize) -> Vec<Row> 
     let identity = format!("{peer} | remote | {}", frame.peer.words);
     let mut header = format!("{identity} | spend not reported");
     if unicode_width::UnicodeWidthStr::width(header.as_str()) > width {
-        // The narrow form of `spend not reported` (CC-9): a cut phrase says nothing.
-        header = format!("{identity} | spend n/r");
+        // The narrow form of `spend not reported` (CC-9): a cut phrase says nothing, so the
+        // identity gives way to it.
+        let narrow = " | spend n/r";
+        header = format!(
+            "{}{narrow}",
+            clip(&identity, width.saturating_sub(narrow.len()))
+        );
     }
     let mut fixed_top = vec![Row {
         text: clip(&header, width),
