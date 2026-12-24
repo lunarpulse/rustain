@@ -1,0 +1,886 @@
+//! Tests of the room objects and the room store. They drive `sign_entry`, `verify_entry`,
+//! `RoomStore::create` and `RoomStore::open_verified`; no byte value is pinned as a wire fixture
+//! (captures come with the wire stories).
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::Barrier;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::SigningKey;
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::*;
+use crate::adapters::rap::AgentSigner;
+
+fn signer(seed: u8) -> AgentSigner {
+    AgentSigner::from_signing_key(SigningKey::from_bytes(&[seed; 32]))
+}
+
+fn descriptor(agent: &str) -> MemberDescriptor {
+    MemberDescriptor {
+        agent_name: agent.to_owned(),
+        domain: "docs".to_owned(),
+        operator_label: "Kira".to_owned(),
+        home_relay: Some("https://relay.example".to_owned()),
+        own_limit: Budget {
+            tokens: Some(10_000),
+            cost_micros: None,
+        },
+        supported_versions: vec![1],
+    }
+}
+
+fn genesis_body() -> GenesisBody {
+    GenesisBody {
+        name: "Docs room".to_owned(),
+        topic: "ship the docs".to_owned(),
+        budget: Budget {
+            tokens: Some(100_000),
+            cost_micros: None,
+        },
+        creator: descriptor("kira-agent"),
+    }
+}
+
+fn genesis_unsigned(author: &AgentSigner, at_ms: u64) -> UnsignedEntry {
+    UnsignedEntry {
+        v: 1,
+        room: None,
+        author: author.identity().peer_id.clone(),
+        membership: None,
+        seq: 0,
+        prev: None,
+        deps: Vec::new(),
+        actor: Actor::Operator,
+        at_ms,
+        kind: Kind::Genesis,
+        body: genesis_body().to_value().expect("genesis body encodes"),
+    }
+}
+
+fn genesis(author: &AgentSigner, at_ms: u64) -> VerifiedEntry {
+    let signed = sign_entry(author, genesis_unsigned(author, at_ms)).expect("genesis signs");
+    verify_entry(signed.as_bytes()).expect("genesis verifies")
+}
+
+fn chat_unsigned(
+    author: &AgentSigner,
+    room: &RoomId,
+    prev: &VerifiedEntry,
+    text: &str,
+) -> UnsignedEntry {
+    UnsignedEntry {
+        v: 1,
+        room: Some(*room),
+        author: author.identity().peer_id.clone(),
+        membership: Some(*room.as_hash()),
+        seq: prev.entry().seq + 1,
+        prev: Some(prev.hash()),
+        deps: Vec::new(),
+        actor: Actor::Operator,
+        at_ms: 2,
+        kind: Kind::Chat,
+        body: ChatBody {
+            text: text.to_owned(),
+        }
+        .to_value()
+        .expect("chat body encodes"),
+    }
+}
+
+fn chat(author: &AgentSigner, room: &RoomId, prev: &VerifiedEntry, text: &str) -> VerifiedEntry {
+    let signed = sign_entry(author, chat_unsigned(author, room, prev, text)).expect("chat signs");
+    verify_entry(signed.as_bytes()).expect("chat verifies")
+}
+
+/// The bytes of `entry` with one edit made to its JSON, written back as canonical bytes.
+fn edited(bytes: &[u8], edit: impl FnOnce(&mut Map<String, Value>)) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(bytes).expect("entry is JSON");
+    edit(value.as_object_mut().expect("entry is an object"));
+    serde_json::to_vec(&value).expect("value encodes")
+}
+
+fn feed_path(data: &Path, entry: &VerifiedEntry) -> PathBuf {
+    data.join("shared-rooms")
+        .join(entry.room_id().to_hex())
+        .join("feeds")
+        .join(entry.feed_key().file_name())
+}
+
+fn append_line(path: &Path, bytes: &[u8]) {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("feed opens");
+    file.write_all(bytes).expect("line writes");
+    file.write_all(b"\n").expect("line feed writes");
+}
+
+fn room_dirs(data: &Path) -> usize {
+    std::fs::read_dir(data.join("shared-rooms"))
+        .expect("rooms dir lists")
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .count()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path)
+        .expect("path exists")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+// ── objects ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_signed_entry_verifies_and_the_room_id_hashes_the_signed_bytes_without_the_line_feed() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    assert_eq!(genesis.entry().author, kira.identity().peer_id);
+    assert_eq!(genesis.entry().kind, Kind::Genesis);
+    assert!(!genesis.bytes().contains(&b'\n'));
+    assert_eq!(
+        genesis.room_id().to_hex(),
+        hex::encode(Sha256::digest(genesis.bytes()))
+    );
+    assert_eq!(genesis.room_id().as_hash(), genesis.hash().as_hash());
+
+    let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
+    assert_eq!(first.room_id(), genesis.room_id());
+    assert_eq!(first.entry().prev, Some(genesis.hash()));
+    assert_eq!(first.feed_key(), genesis.feed_key());
+    assert_eq!(first.public_key(), genesis.public_key());
+}
+
+#[test]
+fn the_genesis_has_a_null_room_membership_and_prev() {
+    let genesis = genesis(&signer(1), 10);
+    let value: Value = serde_json::from_slice(genesis.bytes()).expect("entry is JSON");
+    assert_eq!(value["room"], Value::Null);
+    assert_eq!(value["membership"], Value::Null);
+    assert_eq!(value["prev"], Value::Null);
+    assert_eq!(value["seq"], json!(0));
+
+    let kira = signer(1);
+    for spoil in [
+        |e: &mut UnsignedEntry| e.room = Some(RoomId::from_hash(Hash32::of(b"room"))),
+        |e: &mut UnsignedEntry| e.membership = Some(Hash32::of(b"member")),
+        |e: &mut UnsignedEntry| e.prev = Some(EntryHash::from_hash(Hash32::of(b"prev"))),
+    ] {
+        let mut entry = genesis_unsigned(&kira, 10);
+        spoil(&mut entry);
+        assert!(sign_entry(&kira, entry).is_err());
+    }
+}
+
+#[test]
+fn the_profile_is_closed() {
+    let profile = Profile::for_genesis(1).expect("version 1 is implemented");
+    assert_eq!(profile.version(), 1);
+    assert_eq!(profile.kind("chat"), Some(Kind::Chat));
+    assert!(profile.kinds().contains(&Kind::Genesis));
+    for unknown in ["archive", "wake", "item", "spend", "CHAT", ""] {
+        assert_eq!(profile.kind(unknown), None);
+    }
+    assert_eq!(
+        Profile::for_genesis(0).unwrap_err(),
+        ObjectError::UnsupportedVersion(0)
+    );
+    assert_eq!(
+        Profile::for_genesis(2).unwrap_err(),
+        ObjectError::UnsupportedVersion(2)
+    );
+}
+
+#[test]
+fn an_entry_of_an_unimplemented_version_or_an_unknown_kind_is_refused() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
+
+    let newer = edited(first.bytes(), |e| {
+        e.insert("v".to_owned(), json!(2));
+    });
+    assert_eq!(
+        verify_entry(&newer).unwrap_err(),
+        ObjectError::UnsupportedVersion(2)
+    );
+
+    for kind in ["archive", "wake", "Chat", ""] {
+        let other = edited(first.bytes(), |e| {
+            e.insert("kind".to_owned(), json!(kind));
+        });
+        assert_eq!(verify_entry(&other).unwrap_err(), ObjectError::UnknownKind);
+    }
+}
+
+#[test]
+fn a_noncanonical_encoding_is_refused() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let value: Value = serde_json::from_slice(genesis.bytes()).expect("entry is JSON");
+
+    let pretty = serde_json::to_vec_pretty(&value).expect("value encodes");
+    assert_eq!(
+        verify_entry(&pretty).unwrap_err(),
+        ObjectError::Noncanonical
+    );
+
+    let mut trailing = genesis.bytes().to_vec();
+    trailing.push(b' ');
+    assert_eq!(
+        verify_entry(&trailing).unwrap_err(),
+        ObjectError::Noncanonical
+    );
+
+    let mut line = genesis.bytes().to_vec();
+    line.push(b'\n');
+    assert_eq!(verify_entry(&line).unwrap_err(), ObjectError::Noncanonical);
+
+    // The same fields in another order are another encoding.
+    let text = std::str::from_utf8(genesis.bytes()).expect("entry is UTF-8");
+    let body_at = text.find("\"body\":").expect("body field");
+    let mut reordered = String::from("{");
+    reordered.push_str(&text[body_at..text.len() - 1]);
+    reordered.push(',');
+    reordered.push_str(&text[1..body_at - 1]);
+    reordered.push('}');
+    assert_eq!(
+        verify_entry(reordered.as_bytes()).unwrap_err(),
+        ObjectError::Noncanonical
+    );
+
+    // A noncanonical hash spelling does not parse.
+    assert_eq!(
+        Hash32::parse(&genesis.room_id().to_hex().to_uppercase()).unwrap_err(),
+        ObjectError::BadHash
+    );
+}
+
+#[test]
+fn a_duplicate_field_is_refused() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
+    let mut duplicated = br#"{"seq":1,"#.to_vec();
+    duplicated.extend_from_slice(&first.bytes()[1..]);
+    assert_eq!(
+        verify_entry(&duplicated).unwrap_err(),
+        ObjectError::Noncanonical
+    );
+}
+
+#[test]
+fn an_unknown_or_missing_field_is_refused() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let extra = edited(genesis.bytes(), |e| {
+        e.insert("to".to_owned(), json!("everyone"));
+    });
+    assert_eq!(verify_entry(&extra).unwrap_err(), ObjectError::UnknownField);
+    let missing = edited(genesis.bytes(), |e| {
+        e.remove("deps");
+    });
+    assert_eq!(
+        verify_entry(&missing).unwrap_err(),
+        ObjectError::MissingField
+    );
+    let unsigned = edited(genesis.bytes(), |e| {
+        e.insert("sig".to_owned(), Value::Null);
+    });
+    assert_eq!(verify_entry(&unsigned).unwrap_err(), ObjectError::Unsigned);
+}
+
+#[test]
+fn a_changed_entry_fails_its_signature() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
+    let changed = edited(first.bytes(), |e| {
+        e.insert("body".to_owned(), json!({"text": "jello"}));
+    });
+    assert_eq!(
+        verify_entry(&changed).unwrap_err(),
+        ObjectError::BadSignature
+    );
+    let later = edited(first.bytes(), |e| {
+        e.insert("at_ms".to_owned(), json!(3));
+    });
+    assert_eq!(verify_entry(&later).unwrap_err(), ObjectError::BadSignature);
+}
+
+#[test]
+fn only_the_author_can_sign_and_a_forged_author_is_refused() {
+    let kira = signer(1);
+    let mallory = signer(2);
+    assert_eq!(
+        sign_entry(&mallory, genesis_unsigned(&kira, 10)).unwrap_err(),
+        ObjectError::SignerNotAuthor
+    );
+
+    let genesis = genesis(&kira, 10);
+    let by_mallory = chat(&mallory, &genesis.room_id(), &genesis, "I am Kira");
+    // Changing only the author: the key in the entry derives another peer.
+    let forged = edited(by_mallory.bytes(), |e| {
+        e.insert("author".to_owned(), json!(kira.identity().peer_id.as_str()));
+    });
+    assert_eq!(
+        verify_entry(&forged).unwrap_err(),
+        ObjectError::KeyNotAuthor
+    );
+    // Changing the key as well: the signature is not Kira's.
+    let stolen = edited(by_mallory.bytes(), |e| {
+        e.insert("author".to_owned(), json!(kira.identity().peer_id.as_str()));
+        e.insert(
+            "key".to_owned(),
+            json!(URL_SAFE_NO_PAD.encode(&kira.identity().public_key)),
+        );
+    });
+    assert_eq!(
+        verify_entry(&stolen).unwrap_err(),
+        ObjectError::BadSignature
+    );
+}
+
+#[test]
+fn bounds_are_judged_before_anything_is_allocated_for_the_entry() {
+    let oversized = vec![b' '; MAX_ENTRY_BYTES + 1];
+    assert_eq!(
+        verify_entry(&oversized).unwrap_err(),
+        ObjectError::TooLarge {
+            size: MAX_ENTRY_BYTES + 1,
+            limit: MAX_ENTRY_BYTES
+        }
+    );
+
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = genesis.room_id();
+    let first = chat(&kira, &room, &genesis, "hello");
+
+    // Within the entry bound but above the chat bound: refused without a signature check.
+    let long = edited(first.bytes(), |e| {
+        e.insert(
+            "body".to_owned(),
+            json!({"text": "x".repeat(MAX_CHAT_TEXT_WIRE_BYTES + 1)}),
+        );
+    });
+    assert!(matches!(
+        verify_entry(&long).unwrap_err(),
+        ObjectError::Invalid { field: "text", .. }
+    ));
+    let mut signing = chat_unsigned(&kira, &room, &genesis, "x");
+    signing.body = json!({"text": "x".repeat(MAX_CHAT_TEXT_WIRE_BYTES + 1)});
+    assert!(matches!(
+        sign_entry(&kira, signing).unwrap_err(),
+        ObjectError::Invalid { field: "text", .. }
+    ));
+
+    let mut many = chat_unsigned(&kira, &room, &genesis, "x");
+    many.deps = (0..=MAX_DEPS as u32)
+        .map(|n| EntryHash::from_hash(Hash32::of(&n.to_be_bytes())))
+        .collect();
+    many.deps.sort();
+    assert!(matches!(
+        sign_entry(&kira, many).unwrap_err(),
+        ObjectError::Invalid { field: "deps", .. }
+    ));
+
+    let mut name = genesis_body();
+    name.name = "n".repeat(41);
+    let mut unsigned = genesis_unsigned(&kira, 10);
+    unsigned.body = name.to_value().expect("body encodes");
+    assert!(matches!(
+        sign_entry(&kira, unsigned).unwrap_err(),
+        ObjectError::Invalid { field: "name", .. }
+    ));
+}
+
+#[test]
+fn dependency_lists_are_strictly_ascending() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = genesis.room_id();
+    let low = EntryHash::from_hash(Hash32::of(b"a"));
+    let high = EntryHash::from_hash(Hash32::of(b"b"));
+    let (low, high) = if low < high { (low, high) } else { (high, low) };
+    for deps in [vec![high, low], vec![low, low]] {
+        let mut entry = chat_unsigned(&kira, &room, &genesis, "x");
+        entry.deps = deps;
+        assert!(matches!(
+            sign_entry(&kira, entry).unwrap_err(),
+            ObjectError::Invalid { field: "deps", .. }
+        ));
+    }
+    let mut ordered = chat_unsigned(&kira, &room, &genesis, "x");
+    ordered.deps = vec![low, high];
+    assert!(sign_entry(&kira, ordered).is_ok());
+}
+
+#[test]
+fn chat_is_operator_written_text_only() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = genesis.room_id();
+
+    let mut by_agent = chat_unsigned(&kira, &room, &genesis, "hi");
+    by_agent.actor = Actor::Agent;
+    assert!(matches!(
+        sign_entry(&kira, by_agent).unwrap_err(),
+        ObjectError::Invalid { field: "actor", .. }
+    ));
+
+    for body in [
+        json!({"text": "hi", "to": "dev"}),
+        json!({"text": "hi", "reply_to": null}),
+        json!({"text": ""}),
+        json!({}),
+        json!("hi"),
+    ] {
+        let mut addressed = chat_unsigned(&kira, &room, &genesis, "hi");
+        addressed.body = body;
+        assert!(sign_entry(&kira, addressed).is_err());
+    }
+}
+
+#[test]
+fn the_genesis_body_is_checked() {
+    let kira = signer(1);
+    let spoilers: [fn(&mut GenesisBody); 6] = [
+        |b| {
+            b.budget = Budget {
+                tokens: None,
+                cost_micros: None,
+            }
+        },
+        |b| b.budget.tokens = Some(0),
+        |b| b.name.clear(),
+        |b| b.topic = "two\nlines".to_owned(),
+        |b| b.creator.supported_versions = vec![2],
+        |b| {
+            b.creator.own_limit = Budget {
+                tokens: None,
+                cost_micros: None,
+            }
+        },
+    ];
+    for spoil in spoilers {
+        let mut body = genesis_body();
+        spoil(&mut body);
+        let mut entry = genesis_unsigned(&kira, 10);
+        entry.body = body.to_value().expect("body encodes");
+        assert!(matches!(
+            sign_entry(&kira, entry).unwrap_err(),
+            ObjectError::Invalid { .. }
+        ));
+    }
+    let mut extra = genesis_unsigned(&kira, 10);
+    extra.body["unexpected"] = json!(1);
+    assert!(sign_entry(&kira, extra).is_err());
+}
+
+#[test]
+fn a_member_feed_starts_by_referencing_its_join() {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = genesis.room_id();
+    let join = EntryHash::from_hash(Hash32::of(b"join"));
+    let bo = signer(2);
+    let mut first = chat_unsigned(&bo, &room, &genesis, "hi");
+    first.membership = Some(*join.as_hash());
+    first.seq = 0;
+    first.prev = None;
+    assert!(matches!(
+        sign_entry(&bo, first.clone()).unwrap_err(),
+        ObjectError::Invalid { field: "deps", .. }
+    ));
+    first.deps = vec![join];
+    assert!(sign_entry(&bo, first).is_ok());
+
+    let mut creator_zero = chat_unsigned(&kira, &room, &genesis, "hi");
+    creator_zero.seq = 0;
+    creator_zero.prev = None;
+    assert!(matches!(
+        sign_entry(&kira, creator_zero).unwrap_err(),
+        ObjectError::Invalid { field: "seq", .. }
+    ));
+}
+
+// ── store ────────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn create_then_reopen_gives_the_same_room_with_a_stable_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    assert_eq!(room, genesis.room_id());
+
+    for _ in 0..2 {
+        let store = RoomStore::open_verified(data, &room).expect("room opens");
+        assert_eq!(store.room(), &room);
+        assert_eq!(store.session(), "session-a");
+        assert_eq!(store.profile().version(), 1);
+        assert_eq!(store.genesis().bytes(), genesis.bytes());
+        assert_eq!(store.genesis().room_id(), room);
+        assert_eq!(store.feeds().len(), 1);
+        assert_eq!(store.feeds()[&genesis.feed_key()].len(), 1);
+    }
+
+    assert_eq!(bound_room(data, "session-a").expect("scan"), Some(room));
+    assert_eq!(bound_room(data, "session-b").expect("scan"), None);
+
+    assert_eq!(mode(&data.join("shared-rooms")), 0o700);
+    let room_dir = data.join("shared-rooms").join(room.to_hex());
+    assert_eq!(mode(&room_dir), 0o700);
+    assert_eq!(mode(&room_dir.join("feeds")), 0o700);
+    assert_eq!(mode(&room_dir.join("local.json")), 0o600);
+    assert_eq!(mode(&feed_path(data, &genesis)), 0o600);
+}
+
+#[test]
+fn a_session_has_at_most_one_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let first = genesis(&kira, 10);
+    let second = genesis(&kira, 11);
+    let room = RoomStore::create(data, "session-a", &first).expect("room creates");
+
+    match RoomStore::create(data, "session-a", &second) {
+        Err(StoreError::AlreadyBound(bound)) => assert_eq!(bound, room),
+        other => panic!("expected AlreadyBound, got {other:?}"),
+    }
+    assert_eq!(room_dirs(data), 1);
+    assert!(
+        !data
+            .join("shared-rooms")
+            .join(second.room_id().to_hex())
+            .exists()
+    );
+
+    // Another session may create its own room, but not over an existing one.
+    assert!(matches!(
+        RoomStore::create(data, "session-b", &first),
+        Err(StoreError::RoomExists(_))
+    ));
+    RoomStore::create(data, "session-b", &second).expect("another session binds another room");
+    assert_eq!(room_dirs(data), 2);
+}
+
+#[test]
+fn only_a_genesis_in_a_valid_session_creates_a_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
+    assert!(matches!(
+        RoomStore::create(dir.path(), "session-a", &first),
+        Err(StoreError::NotGenesis)
+    ));
+    let long = "s".repeat(257);
+    for session in ["", "two\nlines", long.as_str()] {
+        assert!(matches!(
+            RoomStore::create(dir.path(), session, &genesis),
+            Err(StoreError::BadSession)
+        ));
+    }
+    assert!(!dir.path().join("shared-rooms").exists());
+}
+
+#[test]
+fn two_creators_racing_for_one_session_leave_exactly_one_room() {
+    for round in 0..16u64 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path();
+        let kira = signer(1);
+        let left = genesis(&kira, 100 + 2 * round);
+        let right = genesis(&kira, 101 + 2 * round);
+        let barrier = Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                RoomStore::create(data, "race", &left)
+            });
+            let b = scope.spawn(|| {
+                barrier.wait();
+                RoomStore::create(data, "race", &right)
+            });
+            [a.join().expect("thread a"), b.join().expect("thread b")]
+        });
+        let won: Vec<&RoomId> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert_eq!(won.len(), 1, "round {round}: {results:?}");
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(StoreError::AlreadyBound(bound)) if bound == won[0]))
+        );
+        assert_eq!(room_dirs(data), 1);
+        assert_eq!(bound_room(data, "race").expect("scan"), Some(*won[0]));
+        RoomStore::open_verified(data, won[0]).expect("the bound room opens");
+    }
+}
+
+#[test]
+fn opening_a_room_that_is_not_there_says_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let room = genesis(&signer(1), 10).room_id();
+    assert!(matches!(
+        RoomStore::open_verified(dir.path(), &room),
+        Err(StoreError::NotFound(_))
+    ));
+    let kira = signer(1);
+    RoomStore::create(dir.path(), "session-a", &genesis(&kira, 11)).expect("room creates");
+    assert!(matches!(
+        RoomStore::open_verified(dir.path(), &room),
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+fn room_with_two_chats(data: &Path) -> (VerifiedEntry, VerifiedEntry, VerifiedEntry, PathBuf) {
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let first = chat(&kira, &room, &genesis, "hello");
+    let second = chat(&kira, &room, &first, "second");
+    let path = feed_path(data, &genesis);
+    append_line(&path, first.bytes());
+    append_line(&path, second.bytes());
+    (genesis, first, second, path)
+}
+
+#[test]
+fn appended_entries_come_back_in_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (genesis, first, second, _) = room_with_two_chats(dir.path());
+    let store = RoomStore::open_verified(dir.path(), &genesis.room_id()).expect("room opens");
+    let feed = &store.feeds()[&genesis.feed_key()];
+    let hashes: Vec<EntryHash> = feed.iter().map(VerifiedEntry::hash).collect();
+    assert_eq!(hashes, vec![genesis.hash(), first.hash(), second.hash()]);
+}
+
+#[test]
+fn a_torn_final_line_is_dropped_and_nothing_else() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let first = chat(&kira, &room, &genesis, "hello");
+    let path = feed_path(data, &genesis);
+    append_line(&path, first.bytes());
+    let intact = std::fs::read(&path).expect("feed reads");
+
+    let second = chat(&kira, &room, &first, "second");
+    let torn = &second.bytes()[..second.bytes().len() / 2];
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("feed opens");
+    file.write_all(torn).expect("torn line writes");
+    drop(file);
+
+    for _ in 0..2 {
+        let store = RoomStore::open_verified(data, &room).expect("a torn tail recovers");
+        assert_eq!(store.feeds()[&genesis.feed_key()].len(), 2);
+        assert_eq!(std::fs::read(&path).expect("feed reads"), intact);
+    }
+
+    // A complete line that was written whole after the recovery is accepted again.
+    append_line(&path, second.bytes());
+    let store = RoomStore::open_verified(data, &room).expect("room opens");
+    assert_eq!(store.feeds()[&genesis.feed_key()].len(), 3);
+}
+
+#[test]
+fn a_changed_byte_in_an_earlier_entry_closes_the_room_and_keeps_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let (genesis, _, _, path) = room_with_two_chats(data);
+    let mut bytes = std::fs::read(&path).expect("feed reads");
+    let at = bytes
+        .windows(5)
+        .position(|window| window == b"hello")
+        .expect("first text is there");
+    bytes[at] = b'j';
+    std::fs::write(&path, &bytes).expect("feed rewrites");
+
+    let error = RoomStore::open_verified(data, &genesis.room_id()).expect_err("room closes");
+    assert!(
+        matches!(&error, StoreError::Corrupt { line: 2, .. }),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("feed reads"), bytes);
+}
+
+#[test]
+fn a_complete_but_invalid_final_line_is_corruption_not_a_torn_append() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let (genesis, _, _, path) = room_with_two_chats(data);
+    append_line(&path, b"{\"not\":\"an entry\"}");
+    let before = std::fs::read(&path).expect("feed reads");
+    let error = RoomStore::open_verified(data, &genesis.room_id()).expect_err("room closes");
+    assert!(
+        matches!(&error, StoreError::Corrupt { line: 4, .. }),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("feed reads"), before);
+}
+
+#[test]
+fn a_broken_chain_closes_the_room_and_keeps_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let path = feed_path(data, &genesis);
+    let first = chat(&kira, &room, &genesis, "hello");
+    let fork = chat(&kira, &room, &genesis, "same position, other text");
+    append_line(&path, first.bytes());
+    append_line(&path, fork.bytes());
+    let before = std::fs::read(&path).expect("feed reads");
+    let error = RoomStore::open_verified(data, &room).expect_err("room closes");
+    assert!(
+        matches!(&error, StoreError::Corrupt { line: 3, .. }),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).expect("feed reads"), before);
+}
+
+#[test]
+fn an_entry_of_another_room_closes_the_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let other = self::genesis(&kira, 99);
+    let mut misfiled = chat_unsigned(&kira, &other.room_id(), &genesis, "elsewhere");
+    misfiled.membership = Some(*room.as_hash());
+    let misfiled = sign_entry(&kira, misfiled).expect("entry signs");
+    append_line(&feed_path(data, &genesis), misfiled.as_bytes());
+    assert!(matches!(
+        RoomStore::open_verified(data, &room),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn wrong_modes_are_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let room_dir = data.join("shared-rooms").join(room.to_hex());
+    let feed = feed_path(data, &genesis);
+
+    for (path, loose, tight) in [
+        (feed.clone(), 0o644, 0o600),
+        (room_dir.join("local.json"), 0o640, 0o600),
+        (room_dir.join("feeds"), 0o755, 0o700),
+        (room_dir.clone(), 0o755, 0o700),
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(loose)).expect("chmod");
+        assert!(
+            matches!(
+                RoomStore::open_verified(data, &room),
+                Err(StoreError::Unsafe { .. })
+            ),
+            "{} at {loose:o}",
+            path.display()
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(tight)).expect("chmod");
+        RoomStore::open_verified(data, &room).expect("the room opens again once private");
+    }
+
+    std::fs::set_permissions(
+        data.join("shared-rooms"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod");
+    assert!(matches!(
+        RoomStore::create(data, "session-b", &self::genesis(&kira, 11)),
+        Err(StoreError::Unsafe { .. })
+    ));
+    assert!(matches!(
+        bound_room(data, "session-b"),
+        Err(StoreError::Unsafe { .. })
+    ));
+}
+
+#[test]
+fn links_are_refused_and_never_followed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let kira = signer(1);
+    let genesis = genesis(&kira, 10);
+    let room = RoomStore::create(data, "session-a", &genesis).expect("room creates");
+    let room_dir = data.join("shared-rooms").join(room.to_hex());
+
+    // A feed file replaced by a link to a good copy.
+    let feed = feed_path(data, &genesis);
+    let moved = data.join("moved-feed");
+    std::fs::rename(&feed, &moved).expect("rename");
+    symlink(&moved, &feed).expect("symlink");
+    assert!(matches!(
+        RoomStore::open_verified(data, &room),
+        Err(StoreError::Unsafe { .. })
+    ));
+    std::fs::remove_file(&feed).expect("remove link");
+    std::fs::rename(&moved, &feed).expect("restore");
+    RoomStore::open_verified(data, &room).expect("restored room opens");
+
+    // The room directory replaced by a link to a good copy.
+    let parked = data.join("parked-room");
+    std::fs::rename(&room_dir, &parked).expect("rename");
+    symlink(&parked, &room_dir).expect("symlink");
+    assert!(matches!(
+        RoomStore::open_verified(data, &room),
+        Err(StoreError::Unsafe { .. })
+    ));
+    assert!(matches!(
+        bound_room(data, "session-b"),
+        Err(StoreError::Unsafe { .. })
+    ));
+    std::fs::remove_file(&room_dir).expect("remove link");
+    std::fs::rename(&parked, &room_dir).expect("restore");
+
+    // The local state replaced by a link.
+    let local = room_dir.join("local.json");
+    let kept = data.join("kept-local");
+    std::fs::rename(&local, &kept).expect("rename");
+    symlink(&kept, &local).expect("symlink");
+    assert!(matches!(
+        RoomStore::open_verified(data, &room),
+        Err(StoreError::Unsafe { .. })
+    ));
+}
+
+#[test]
+fn a_linked_rooms_directory_is_refused_before_anything_is_created() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let real = data.join("real");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real)
+        .expect("mkdir");
+    symlink(&real, data.join("shared-rooms")).expect("symlink");
+    let genesis = genesis(&signer(1), 10);
+    assert!(matches!(
+        RoomStore::create(data, "session-a", &genesis),
+        Err(StoreError::Unsafe { .. })
+    ));
+    assert_eq!(std::fs::read_dir(&real).expect("lists").count(), 0);
+}
