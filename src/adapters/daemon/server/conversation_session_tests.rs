@@ -507,3 +507,393 @@ fn a_local_wake_is_started_as_a_local_session_never_as_the_operator_or_a_peer() 
     assert!(source.from_other_party());
     assert!(source.policy_principal().is_none(), "no peer trust applies");
 }
+
+/// A provider that can prove acceptance, records each request it is given, asks for one
+/// tool call that needs approval and then finishes.
+struct RecordingProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    requests: parking_lot::Mutex<Vec<Vec<crate::domain::models::Message>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::StreamingProvider for RecordingProvider {
+    async fn stream_completion(
+        &self,
+        messages: Vec<crate::domain::models::Message>,
+        _options: crate::domain::models::CompletionOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, crate::domain::models::StreamChunk>,
+        crate::domain::errors::ProviderError,
+    > {
+        use crate::domain::models::{StopReason, StreamChunk};
+        use futures::StreamExt;
+        // What a real adapter does: bind the serialized request, say it was written and
+        // that the provider accepted it.
+        let last = messages.last().expect("a request has a message");
+        let body = serde_json::json!({"messages": [{
+            "role": "user",
+            "content": format!("{}{}", last.context_prefix.clone().unwrap_or_default(), last.content),
+        }]});
+        if let Some(exchange) = crate::adapters::provider::request_evidence::bind_current(
+            &serde_json::to_vec(&body).unwrap(),
+        ) {
+            exchange.sent(true);
+            exchange.accepted();
+        }
+        self.requests.lock().push(messages);
+        let chunks = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            vec![
+                StreamChunk::ToolUse {
+                    id: "local-wake-tool".to_owned(),
+                    name: "Bash".to_owned(),
+                    input: serde_json::json!({"command": "echo local"}),
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::ToolUse,
+                    explicit_terminal: true,
+                },
+            ]
+        } else {
+            vec![
+                StreamChunk::Text {
+                    content: "done".to_owned(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: StopReason::EndTurn,
+                    explicit_terminal: true,
+                },
+            ]
+        };
+        Ok(futures::stream::iter(chunks).boxed())
+    }
+    fn supports_request_evidence(&self) -> bool {
+        true
+    }
+    async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+        Ok(())
+    }
+    fn provider_id(&self) -> String {
+        "recording".to_owned()
+    }
+    fn list_models(&self) -> Vec<crate::domain::models::ModelDescriptor> {
+        vec![]
+    }
+    async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+        Ok(())
+    }
+    async fn connectivity_probe(
+        &self,
+    ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError> {
+        Ok(crate::domain::ports::ProbeOutcome {
+            latency: std::time::Duration::ZERO,
+        })
+    }
+}
+
+/// "Local wake", end to end through the daemon's own turn: a held local item, the writer's
+/// release over the real surface, the session's own scheduler and `DaemonSessionTurns`. The
+/// provider records its request and proves acceptance, and asks for one tool call that needs
+/// approval. Exactly one turn runs; its request holds the labelled body; the tool call is
+/// judged as a local session's (tainted: it needs approval, and the approval names the local
+/// session, never the operator's foreground turn).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_local_item_wakes_one_turn_whose_tool_call_is_judged_as_a_local_sessions() {
+    use crate::adapters::daemon::server::tests::mock_core_with_provider;
+    use crate::domain::models::ApprovalOutcome;
+    use crate::domain::models::tool_call::ApprovalSource;
+    use crate::domain::services::approval_runtime::ApprovalRuntimeEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(RecordingProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        requests: parking_lot::Mutex::new(Vec::new()),
+    });
+    let (core, _) = mock_core_with_provider(dir.path(), provider.clone());
+    let runtime = core.ensure_runtime().await.unwrap();
+    let mut approvals = runtime.approval.subscribe();
+    let (domain_tx, domain_rx) = mpsc::unbounded_channel();
+    let server = AttachServer::new(
+        core,
+        Arc::new(Mutex::new(crate::domain::models::Conversation {
+            id: "local-wake".into(),
+            ..Default::default()
+        })),
+        domain_tx,
+    );
+    let listener = tokio::net::UnixListener::bind(dir.path().join("wake.sock")).unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let service = {
+        let server = server.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            server.run(listener, domain_rx, None, None, shutdown).await;
+        })
+    };
+
+    // The session composes its receiver, scheduler, `DaemonSessionTurns` and surface.
+    let (receiver, _scheduler) = server.conversation_session(|| {
+        ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::disabled(),
+            Startup::ProvenFresh,
+            monotonic_ms(),
+            Arc::new(Qualified),
+        )
+    });
+    let mut writer = attach(&server, 1).await;
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        inject_local(&receiver, "laptop", "laptop-a", "m1", BODY, false),
+        crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+    ));
+    let listed = items(ask(&server, &mut writer, HeldPeerAction::List).await);
+    assert_eq!(listed.len(), 1);
+    // The writer releases it; the surface nudges the session's own scheduler.
+    server
+        .handle_client_frame_tiered(
+            ClientFrame::HeldPeerMessages {
+                action: decide(&listed[0], true),
+            },
+            AttachMode::ReadWrite,
+            ConnectionTier::TrustedLocal,
+            1,
+        )
+        .await;
+
+    let bound = std::time::Duration::from_secs(20);
+    let (id, source, tool) = loop {
+        let event = tokio::time::timeout(bound, approvals.recv())
+            .await
+            .expect("the woken turn asks for approval")
+            .unwrap();
+        if let ApprovalRuntimeEvent::Requested {
+            id, source, tool, ..
+        } = event
+        {
+            break (id, source, tool);
+        }
+    };
+    assert_eq!(tool, "Bash");
+    assert!(
+        matches!(&source, ApprovalSource::LocalSession { principal, .. }
+            if principal.as_str() == "laptop-a"),
+        "judged as a local session's call, not the operator's: {source:?}"
+    );
+    assert!(source.policy_principal().is_none());
+    runtime
+        .approval
+        .resolve(
+            &id,
+            ApprovalOutcome::Reject { feedback: None },
+            crate::domain::models::PermissionResolution::Operator,
+        )
+        .await;
+    // The turn ends; its lock is free again.
+    drop(
+        tokio::time::timeout(bound, server.turn_serial.lock())
+            .await
+            .expect("the turn settles"),
+    );
+
+    // One turn, one request that held the labelled body and a tool-result continuation.
+    let requests = provider.requests.lock().clone();
+    assert_eq!(requests.len(), 2, "one turn: the call and its continuation");
+    let first = requests[0].last().unwrap();
+    let text = format!(
+        "{}{}",
+        first.context_prefix.clone().unwrap_or_default(),
+        first.content
+    );
+    assert!(text.contains(BODY), "{text}");
+    assert!(text.contains("laptop (peer, unverified)"), "{text}");
+    assert!(
+        receipt_of_local(&receiver, "m1") == DeliveryReceipt::Admitted,
+        "the provider's acceptance admitted it"
+    );
+    assert!(receiver.staged_wake().is_none());
+    shutdown.cancel();
+    service.await.unwrap();
+}
+
+fn receipt_of_local(receiver: &ConversationReceiver, message: &str) -> DeliveryReceipt {
+    receipt(receiver, "local:laptop-a", message)
+}
+
+/// "Unknown kind", thread view: a thread asked for by an encoded local principal is refused
+/// by name, not answered empty; a paired alias keeps its answer.
+#[tokio::test]
+async fn a_thread_asked_for_by_a_local_principal_is_refused_by_the_thread_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = bare_server(dir.path());
+    let receiver = receiver(ConversationPolicy::disabled());
+    assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
+        Arc::clone(&receiver),
+        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        Arc::new(|| {}),
+        Arc::new(|_| true),
+    ))));
+    let mut writer = attach(&server, 1).await;
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+    inject_local(&receiver, "laptop", "laptop-a", "m1", BODY, false);
+
+    let outcome = ask(
+        &server,
+        &mut writer,
+        HeldPeerAction::Thread {
+            alias: "local:laptop-a".into(),
+            cursor: None,
+        },
+    )
+    .await;
+    let HeldPeerOutcome::Refused { reason } = outcome else {
+        panic!("a refusal expected, got {outcome:?}");
+    };
+    assert_eq!(
+        reason,
+        UnservedKind {
+            consumer: ConversationConsumer::ThreadView,
+            kind: "local"
+        }
+        .to_string()
+    );
+    assert!(reason.contains("thread view") && !reason.contains(BODY));
+    // A paired alias is answered as ever (here: a thread with nothing in it).
+    let paired = ask(
+        &server,
+        &mut writer,
+        HeldPeerAction::Thread {
+            alias: "srv".into(),
+            cursor: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(paired, HeldPeerOutcome::Thread { .. }),
+        "{paired:?}"
+    );
+}
+
+/// Aliases have no grammar beyond "not blank", so a paired peer may be named like a local
+/// key. Its thread is answered as ever, with its open ask; the same request with no such
+/// peer is refused by the thread view.
+#[tokio::test]
+async fn a_paired_peer_named_like_a_local_key_keeps_its_thread_and_open_ask() {
+    use crate::adapters::peer_authority::Pairings;
+    use crate::domain::models::conversation_delivery::AskAddressee;
+    use crate::domain::services::pairing::{Hex, Proof};
+
+    struct Named;
+    impl GrantAuthority for Named {
+        fn qualified(&self, _: &PeerId) -> Option<QualifiedGrant> {
+            Some(QualifiedGrant {
+                alias: "local:lab".into(),
+                generation: 1,
+                grant: GrantId::parse("g1").unwrap(),
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let peer_key = [4_u8; 32];
+    let journal = Pairings::for_workspace(dir.path());
+    let ceremony = Hex([7; 16]);
+    journal
+        .begin_pending(ceremony, "local:lab", Hex(peer_key))
+        .expect("begin pairing");
+    let grant = journal
+        .begin_proving(&ceremony)
+        .expect("proving")
+        .expect("the roster accepts the peer");
+    journal
+        .promote(&Proof {
+            ceremony,
+            peer: grant.remote.clone(),
+            relay: String::new(),
+            generation: grant.generation,
+            alias: grant.alias.clone(),
+            route_rev: grant.route_new.clone(),
+        })
+        .expect("promote");
+
+    let server = bare_server(dir.path());
+    let peer = PeerId::from_public_key(&peer_key).unwrap();
+    let policy: toml::Value = toml::from_str(&format!(
+        "[conversation]\nenabled = true\n[conversation.peers.{}]\naccept = \"hold\"\n",
+        peer.as_str()
+    ))
+    .unwrap();
+    let receiver = Arc::new(ConversationReceiver::new(
+        LocalPrincipal::parse("hq").unwrap(),
+        SessionIncarnation::from_bytes([1; 16]),
+        ConversationPolicy::from_tools_config(Some(&policy)).unwrap(),
+        Startup::ProvenFresh,
+        monotonic_ms(),
+        Arc::new(Named),
+    ));
+    assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
+        Arc::clone(&receiver),
+        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        Arc::new(|| {}),
+        Arc::new(|_| true),
+    ))));
+    let mut writer = attach(&server, 1).await;
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+    receiver
+        .admit(
+            &Allow,
+            VerifiedArrival {
+                peer,
+                alias: "local:lab".into(),
+                pair_generation: 1,
+                intent: DeliveryIntent::Ask(AskAddressee::Operator),
+                thread: ThreadId::parse("t").unwrap(),
+                message: MessageId::parse("ask1").unwrap(),
+                mode: DeliveryMode::Steer,
+                source_incarnation: SessionIncarnation::from_bytes([2; 16]),
+                destination_incarnation: SessionIncarnation::from_bytes([1; 16]),
+                grant: GrantId::parse("g1").unwrap(),
+                body: "a question from the paired peer".into(),
+                valid_for_ms: 600_000,
+                arrived: std::time::Instant::now(),
+            },
+        )
+        .await;
+
+    let HeldPeerOutcome::Thread {
+        alias,
+        watch,
+        open_asks,
+        ..
+    } = ask(
+        &server,
+        &mut writer,
+        HeldPeerAction::Thread {
+            alias: "local:lab".into(),
+            cursor: None,
+        },
+    )
+    .await
+    else {
+        panic!("a paired alias gets its thread, whatever it looks like");
+    };
+    assert_eq!(alias, "local:lab");
+    // (Its items are listed under the label's sanitized form, as before this story.)
+    let _ = watch;
+    assert_eq!(open_asks.len(), 1, "its open ask is there");
+
+    // No peer is named `local:other`: that one is a local key's, and refused by name.
+    let refused = ask(
+        &server,
+        &mut writer,
+        HeldPeerAction::Thread {
+            alias: "local:other".into(),
+            cursor: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&refused, HeldPeerOutcome::Refused { reason } if reason.contains("thread view")),
+        "{refused:?}"
+    );
+}

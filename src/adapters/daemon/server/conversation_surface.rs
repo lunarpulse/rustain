@@ -107,11 +107,45 @@ impl AttachServer {
             };
         }
         match self.held_surface.get() {
-            Some(surface) => surface.handle(conn_id, action).await,
+            Some(surface) => {
+                if let Some(refusal) = self.thread_view_refusal(&action).await {
+                    return refusal;
+                }
+                surface.handle(conn_id, action).await
+            }
             None => HeldPeerOutcome::Refused {
                 reason: "This daemon holds no peer conversation.".to_owned(),
             },
         }
+    }
+}
+
+impl AttachServer {
+    /// A thread is read by a paired peer's alias. An alias that parses as a local
+    /// principal's key and that no peer here carries names no such thread: refused by the
+    /// thread view, never answered with an empty one. A peer named exactly so is a paired
+    /// alias and gets its thread as ever; so does any alias the roster cannot decide
+    /// (unreadable, conflicting), which is never taken for a local key. Only an alias that
+    /// parses as a local key reads the roster, off the async thread.
+    async fn thread_view_refusal(&self, action: &HeldPeerAction) -> Option<HeldPeerOutcome> {
+        let HeldPeerAction::Thread { alias, .. } = action else {
+            return None;
+        };
+        let principal @ PrincipalKey::Local(_) = PrincipalKey::parse(alias).ok()? else {
+            return None;
+        };
+        let (workspace, named) = (self.core.workspace.clone(), alias.clone());
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::adapters::peer_authority::resolve_alias(&workspace, &named)
+        })
+        .await;
+        matches!(
+            resolved,
+            Ok(crate::adapters::peer_authority::AliasResolution::UnknownAlias)
+        )
+        .then(|| HeldPeerOutcome::Refused {
+            reason: UnservedKind::new(ConversationConsumer::ThreadView, &principal).to_string(),
+        })
     }
 }
 

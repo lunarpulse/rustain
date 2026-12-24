@@ -34,18 +34,32 @@ pub(super) fn host_label() -> LocalPrincipal {
 
 /// Whether this daemon can prove its conversation session is the first one it ever ran:
 /// the meters of an earlier process are gone, so anything but a first start holds for a
-/// full monotonic window before any wake (cold start). The marker is created on the first
-/// start, owner-only.
+/// full monotonic window before any wake (cold start). The marker is created exclusively
+/// (owner-only), so of any number of daemons starting at once on one directory exactly one
+/// creates it and is proven fresh; one that finds it, or cannot create it, is not.
 pub(super) fn startup(root: &Path) -> Startup {
-    let marker = root.join("started");
-    if marker.exists() {
-        return Startup::Continuation;
-    }
-    match std::fs::write(&marker, b"1") {
-        Ok(()) => Startup::ProvenFresh,
-        // Cannot record it: not provably fresh.
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("started"))
+    {
+        Ok(mut marker) => {
+            // Creating it is the claim; its content is not read.
+            let _ = std::io::Write::write_all(&mut marker, b"1");
+            Startup::ProvenFresh
+        }
+        // Another start created it first, or it cannot be recorded: not provably fresh.
         Err(_) => Startup::Continuation,
     }
+}
+
+/// Make sure the first-start marker exists, without judging anything: a receiver that is
+/// already running keeps the freshness it started with. Used when a front door joins a
+/// receiver composed earlier, so that the next start does not look like a first one.
+pub(super) fn ensure_marker(root: &Path) {
+    let _ = startup(root);
 }
 
 /// The session's receiver: the operator's `policy` (its wake limits apply to every kind of
@@ -99,4 +113,46 @@ pub(super) fn compose_for_local_sessions(
         build(workspace, loaded.policy, startup)
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Daemons that start at once on one directory: exactly one creates the marker and is
+    /// proven fresh, whatever the interleaving; the marker is owner-only.
+    #[test]
+    fn concurrent_first_starts_on_one_directory_give_exactly_one_proven_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let starts: Vec<_> = (0..16)
+                .map(|_| {
+                    let (root, barrier) = (dir.path().to_path_buf(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        startup(&root)
+                    })
+                })
+                .collect();
+            let fresh = starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .filter(|start| matches!(start, Startup::ProvenFresh))
+                .count();
+            assert_eq!(fresh, 1);
+            let mode = std::fs::metadata(dir.path().join("started"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert!(matches!(startup(dir.path()), Startup::Continuation));
+        }
+        // An unusable directory is never fresh.
+        assert!(matches!(
+            startup(Path::new("/nonexistent-s275/none")),
+            Startup::Continuation
+        ));
+    }
 }

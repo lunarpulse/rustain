@@ -85,6 +85,7 @@ fn selection(other: Option<&PeerId>) -> ProfileSelection {
 }
 
 /// [`selection`] with the session's wake meter set to one wake per window.
+#[cfg(target_os = "linux")]
 fn selection_one_session_wake(other: &PeerId) -> ProfileSelection {
     let mut selection = ProfileSelection::default();
     let config: toml::Value = toml::from_str(&format!(
@@ -188,7 +189,19 @@ impl Drop for Host {
 }
 
 async fn host(seed: u8, other: u8, alias: &str, profile: ProfileSelection) -> Host {
-    host_with(seed, other, alias, profile, false).await
+    host_with(seed, other, alias, profile, LocalStart::Off).await
+}
+
+/// Whether, and how, local sessions start before the paired composition.
+#[derive(Clone, Copy)]
+enum LocalStart {
+    Off,
+    /// The receiver is composed at start-up with a usable first-start marker directory.
+    #[cfg(target_os = "linux")]
+    Normal,
+    /// The receiver is composed at start-up, but its marker directory does not exist.
+    #[cfg(target_os = "linux")]
+    UnusableMarkerDir,
 }
 
 /// [`host`], optionally with local sessions on first: the session's receiver is composed
@@ -199,7 +212,7 @@ async fn host_with(
     other: u8,
     alias: &str,
     profile: ProfileSelection,
-    local_sessions_first: bool,
+    local: LocalStart,
 ) -> Host {
     let dir = tempfile::tempdir().expect("workspace");
     let attempts = tempfile::tempdir().expect("attempts");
@@ -211,16 +224,29 @@ async fn host_with(
     );
     let (server, bus) = server(dir.path());
     let shutdown = tokio_util::sync::CancellationToken::new();
-    if local_sessions_first {
-        assert!(
-            super::super::conversation_receiver::compose_for_local_sessions(
-                &server,
-                &profile,
-                dir.path(),
-                Some(attempts.path().to_path_buf()),
-            )
-        );
+    #[cfg(target_os = "linux")]
+    {
+        let marker_dir = match local {
+            LocalStart::Off => None,
+            LocalStart::Normal => Some(attempts.path().to_path_buf()),
+            LocalStart::UnusableMarkerDir => Some(attempts.path().join("missing")),
+        };
+        if let Some(marker_dir) = marker_dir {
+            assert!(
+                super::super::conversation_receiver::compose_for_local_sessions(
+                    &server,
+                    &profile,
+                    dir.path(),
+                    Some(marker_dir),
+                )
+            );
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        matches!(local, LocalStart::Off),
+        "local sessions exist on Linux only"
+    );
     let deps = ConversationDeps {
         server: server.clone(),
         selection: profile,
@@ -276,11 +302,35 @@ async fn a_daemon_whose_operator_did_not_enable_conversation_composes_none_of_it
             link.negotiate(&srv.peer).await.err(),
             Some(NotSentReason::Preflight)
         );
-        // And nothing of it is bound on the off daemon: it has no conversation session
-        // for the paired composition (or anyone) to claim.
+        // And nothing of it is bound on the off daemon: no session was composed, so no
+        // held-message surface was bound with it, and this probe's is the first.
+        let probe = Arc::new(
+            crate::adapters::conversation::receiver::ConversationReceiver::new(
+                crate::domain::models::conversation_delivery::LocalPrincipal::parse("probe")
+                    .unwrap(),
+                crate::domain::models::conversation_delivery::SessionIncarnation::from_bytes(
+                    [9; 16],
+                ),
+                ConversationPolicy::disabled(),
+                crate::domain::services::conversation_mailbox::Startup::ProvenFresh,
+                crate::adapters::conversation::receiver::monotonic_ms(),
+                Arc::new(
+                    crate::adapters::daemon::server::WorkspaceGrantAuthority::new(
+                        srv._dir.path().to_path_buf(),
+                    ),
+                ),
+            ),
+        );
         assert!(
-            !srv.server.claim_paired_conversation(),
-            "no session was composed"
+            srv.server.bind_held_surface(Arc::new(
+                crate::adapters::daemon::server::conversation_surface::ConversationSurface::new(
+                    probe,
+                    Arc::new(|_, _, _, _| Ok(())),
+                    Arc::new(|| {}),
+                    Arc::new(|_| false),
+                )
+            )),
+            "no session was composed on the off daemon"
         );
     })
     .await
@@ -417,7 +467,14 @@ async fn local_sessions_and_paired_conversation_share_one_receiver_and_one_wake_
 
     tokio::time::timeout(BOUND, async {
         let hq = host(1, 2, "srv", selection(Some(&peer(2)))).await;
-        let srv = host_with(2, 1, "hq", selection_one_session_wake(&peer(1)), true).await;
+        let srv = host_with(
+            2,
+            1,
+            "hq",
+            selection_one_session_wake(&peer(1)),
+            LocalStart::Normal,
+        )
+        .await;
         join(&hq, &srv).await;
         let link = hq.listener.conversation.clone().expect("hq composed");
         assert!(
@@ -520,6 +577,7 @@ async fn local_sessions_and_paired_conversation_share_one_receiver_and_one_wake_
     .expect("bounded");
 }
 
+#[cfg(target_os = "linux")]
 fn selection_from(conversation_table: &str) -> ProfileSelection {
     let mut selection = ProfileSelection::default();
     let config: toml::Value = toml::from_str(conversation_table).expect("toml");
@@ -605,4 +663,50 @@ async fn local_sessions_alone_compose_a_receiver_with_the_profiles_wake_limits_a
     );
     assert!(!none.claim_paired_conversation(), "no session exists");
     assert!(!marker.path().join("never").exists());
+}
+
+/// Local sessions composed the receiver but could not write the first-start marker (its
+/// directory was unusable), so the receiver is a continuation. When paired conversation then
+/// joins it, with its sender record open, the marker is written for the next start, and the
+/// running receiver is not made fresh: its first wake still holds for the cold-start window.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_composition_joining_a_receiver_writes_the_missing_marker_without_freshening_it() {
+    use crate::adapters::conversation::test_support::inject_local;
+    use crate::domain::models::conversation_delivery::HeldReason;
+    use crate::domain::services::conversation_mailbox::Boundary;
+
+    tokio::time::timeout(BOUND, async {
+        let srv = host_with(
+            2,
+            1,
+            "hq",
+            selection(Some(&peer(1))),
+            LocalStart::UnusableMarkerDir,
+        )
+        .await;
+        assert!(
+            srv.listener.conversation.is_some(),
+            "the paired parts composed"
+        );
+        assert!(
+            srv._attempts.path().join("started").exists(),
+            "the marker exists for the next start"
+        );
+        let (receiver, _) = srv
+            .server
+            .conversation_session(|| unreachable!("composed at start-up"));
+        assert!(matches!(
+            inject_local(&receiver, "one", "local-a", "m1", "first", true),
+            crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
+        ));
+        let scheduled = receiver.schedule(Boundary::Idle, None);
+        assert!(!scheduled.staged, "still a continuation: no wake yet");
+        assert!(matches!(
+            scheduled.held.first().map(|held| &held.reason),
+            Some(HeldReason::ColdStart)
+        ));
+    })
+    .await
+    .expect("bounded");
 }

@@ -24,10 +24,18 @@ pub struct PeerMessagePayload {
     pub generation: u64,
 }
 
-/// The source identity of one held message.
+/// The source identity of one held message. A paired peer's ID is hex and has no `:`, so
+/// its identity is `peer-message:<peer>:<message>` as always. A local principal's key
+/// (`local:<id>`) has one, and a message ID may: that key is length-prefixed, so two
+/// different (key, message) pairs can never spell the same identity, and the `#` of the
+/// prefix cannot appear in a peer ID, so it cannot equal a paired one either.
 #[must_use]
 pub fn source_of(peer: &str, message: &str) -> String {
-    format!("peer-message:{peer}:{message}")
+    if peer.contains(':') {
+        format!("peer-message:{}#{peer}:{message}", peer.len())
+    } else {
+        format!("peer-message:{peer}:{message}")
+    }
 }
 
 /// The item's identity.

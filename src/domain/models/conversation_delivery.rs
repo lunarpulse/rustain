@@ -169,13 +169,14 @@ impl PrincipalKey {
     }
 }
 
-/// The consumers of a principal's item that serve only some kinds of principal. (The
-/// wake start, the held list, the held decision and the thread view serve every kind, by
-/// exhaustive matches that name no wildcard.)
+/// The consumers that serve only some kinds of principal. (The wake start, the held list
+/// and the held decision serve every kind, by exhaustive matches that name no wildcard.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConversationConsumer {
     AnsweredHook,
     ReceiptPublisher,
+    /// A thread is a paired peer's conversation, read by its alias.
+    ThreadView,
 }
 
 impl ConversationConsumer {
@@ -184,6 +185,7 @@ impl ConversationConsumer {
         match self {
             Self::AnsweredHook => "answered hook",
             Self::ReceiptPublisher => "receipt publisher",
+            Self::ThreadView => "thread view",
         }
     }
 }

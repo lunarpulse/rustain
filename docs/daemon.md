@@ -1122,8 +1122,10 @@ Messaging between listed sessions is not part of this surface.
 A daemon launched with `RUSTAIN_LOCAL_SESSIONS=1` also composes its session's one
 conversation receiver at start-up, whether or not paired conversation is enabled. It
 brings no peer transport, relay connection, sender record, conversation tool or
-receipt publisher, and nothing can send to it yet, so the writer's held-message list
-answers empty and every paired frame is refused exactly as when conversation is off.
+receipt publisher of its own, and nothing can send to it yet, so the writer's
+held-message list answers empty. While paired conversation is off, every paired frame is
+refused exactly as when conversation is off; when it is on, its own parts are composed
+as described above and share this receiver.
 It does create the first-start marker `conversation/started` under the data
 directory (a start that cannot record it holds automatic wakes for one window). The
 profile's `peer_wakes` and `session_wakes` apply to every kind of sender. When paired

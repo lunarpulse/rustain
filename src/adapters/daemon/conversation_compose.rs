@@ -26,7 +26,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::conversation_receiver::{build, startup};
+use super::conversation_receiver::{build, ensure_marker, startup};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
 use crate::adapters::conversation_attempt_store::FileAttemptStore;
@@ -103,9 +103,17 @@ pub(super) fn compose(
     // The session's one receiver: composed here when this is the first front door, the
     // existing one when local sessions composed it at startup (or the other paired
     // listener got here first).
-    let (receiver, scheduler) = deps
-        .server
-        .conversation_session(|| build(workspace, loaded.policy.clone(), startup(&attempts_dir)));
+    let mut composed_here = false;
+    let (receiver, scheduler) = deps.server.conversation_session(|| {
+        composed_here = true;
+        build(workspace, loaded.policy.clone(), startup(&attempts_dir))
+    });
+    if !composed_here {
+        // Local sessions composed the receiver. If their marker directory was unusable no
+        // marker was written; now that the sender record is open, make sure one exists so
+        // the next start is not taken for a first one. The running receiver is not changed.
+        ensure_marker(&attempts_dir);
+    }
     if !deps.server.claim_paired_conversation() {
         tracing::warn!("conversation is off: this daemon already has a paired conversation");
         return None;

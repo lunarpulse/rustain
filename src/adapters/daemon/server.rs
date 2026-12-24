@@ -8425,7 +8425,7 @@ mod tests {
         mock_core_with_memory(workspace, chunks, Arc::new(NoOpMemory))
     }
 
-    fn mock_core_with_provider(
+    pub(super) fn mock_core_with_provider(
         workspace: &Path,
         provider: Arc<dyn StreamingProvider>,
     ) -> (Arc<DaemonCore>, Arc<dyn StoragePort>) {

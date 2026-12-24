@@ -115,7 +115,9 @@ pub(super) fn spawn(
 /// sender), and a milestone is told to that item's own sender, once.
 ///
 /// An item of a principal this publisher does not serve (it tells paired peers only) is
-/// reported once, through `reported`, and follows nothing: the paired items go on.
+/// reported through `reported`, and follows nothing: the paired items go on. Once per item
+/// holds as long as the item is in `reported`, which keeps at most `MAX_FOLLOWED` items; one
+/// that fell out of it (an arbitrary one is dropped) and arrives again is reported again.
 fn plan(
     receiver: &ConversationReceiver,
     followed: &mut HashMap<ItemKey, Followed>,
@@ -173,9 +175,9 @@ fn report_unserved(
         message: item.message().clone(),
     };
     if reported.len() >= MAX_FOLLOWED
-        && let Some(oldest) = reported.iter().next().cloned()
+        && let Some(dropped) = reported.iter().next().cloned()
     {
-        reported.remove(&oldest);
+        reported.remove(&dropped);
     }
     if reported.insert(key) {
         tracing::warn!(%error, "a conversation item is not followed by receipts");
