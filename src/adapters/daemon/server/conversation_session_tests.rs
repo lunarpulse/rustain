@@ -13,9 +13,9 @@
 use super::conversation_session::{PairedAnswers, answered_hook};
 use super::turn_interrupt::wake_origin;
 use super::*;
-use crate::adapters::conversation::policy::ConversationPolicy;
+use crate::adapters::conversation::policy::{Accept, ConversationPolicy};
 use crate::adapters::conversation::receiver::{
-    ConversationReceiver, VerifiedArrival, monotonic_ms,
+    Admission, ConversationReceiver, LocalArrival, LocalIntent, VerifiedArrival, monotonic_ms,
 };
 use crate::adapters::conversation::scheduler::{
     ConversationScheduler, ConversationTurnPort, RunningTurn,
@@ -27,13 +27,14 @@ use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
 use crate::domain::errors::AdapterCompositionError;
 use crate::domain::models::conversation_delivery::{
     ConversationConsumer, DeliveryIntent, DeliveryMode, DeliveryReceipt, EventKind, GrantId,
-    ItemKey, LocalPrincipal, MessageId, PrincipalKey, ReadHandle, ReadScope, SessionIncarnation,
-    ThreadId, UnservedKind, WatchResult,
+    ItemKey, LocalPrincipal, MessageId, PrincipalKey, ReadHandle, ReadScope, RefusalReason,
+    SessionIncarnation, ThreadId, UnservedKind, WatchResult,
 };
 use crate::domain::models::taint::ProvenanceTag;
 use crate::domain::models::{AppConfig, PortDimension, TurnOrigin, TurnRoute};
+use crate::domain::ports::StoragePort;
 use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
-use crate::domain::services::conversation_mailbox::{Boundary, Startup};
+use crate::domain::services::conversation_mailbox::{Boundary, IngestOutcome, Startup};
 use arc_swap::ArcSwap;
 
 const BODY: &str = "LOCAL-SESSION-BODY";
@@ -199,7 +200,10 @@ async fn a_held_local_item_is_listed_released_into_one_tainted_turn_and_discarde
     // scheduler itself, against a port that records the turn the daemon would start.
     assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
         Arc::clone(&receiver),
-        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        answered_hook(
+            Arc::new(std::sync::OnceLock::new()),
+            Arc::new(std::sync::OnceLock::new()),
+        ),
         Arc::new(|| {}),
         Arc::new({
             let server = Arc::downgrade(&server);
@@ -305,7 +309,10 @@ async fn a_paired_aliass_thread_never_returns_a_local_item_that_has_the_same_ali
     let receiver = receiver(ConversationPolicy::from_tools_config(Some(&policy)).unwrap());
     assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
         Arc::clone(&receiver),
-        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        answered_hook(
+            Arc::new(std::sync::OnceLock::new()),
+            Arc::new(std::sync::OnceLock::new()),
+        ),
         Arc::new(|| {}),
         Arc::new(|_| true),
     ))));
@@ -446,7 +453,7 @@ async fn the_session_composes_one_receiver_under_a_race_and_its_surface_exists_o
 #[test]
 fn the_answered_hook_names_itself_for_a_kind_it_has_no_record_for() {
     let answers: Arc<std::sync::OnceLock<PairedAnswers>> = Arc::new(std::sync::OnceLock::new());
-    let hook = answered_hook(Arc::clone(&answers));
+    let hook = answered_hook(Arc::clone(&answers), Arc::new(std::sync::OnceLock::new()));
     let thread = ThreadId::parse("t").unwrap();
     let (ask, reply) = (
         MessageId::parse("a").unwrap(),
@@ -730,7 +737,10 @@ async fn a_thread_asked_for_by_a_local_principal_is_refused_by_the_thread_view()
     let receiver = receiver(ConversationPolicy::disabled());
     assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
         Arc::clone(&receiver),
-        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        answered_hook(
+            Arc::new(std::sync::OnceLock::new()),
+            Arc::new(std::sync::OnceLock::new()),
+        ),
         Arc::new(|| {}),
         Arc::new(|_| true),
     ))));
@@ -833,7 +843,10 @@ async fn a_paired_peer_named_like_a_local_key_keeps_its_thread_and_open_ask() {
     ));
     assert!(server.bind_held_surface(Arc::new(ConversationSurface::new(
         Arc::clone(&receiver),
-        answered_hook(Arc::new(std::sync::OnceLock::new())),
+        answered_hook(
+            Arc::new(std::sync::OnceLock::new()),
+            Arc::new(std::sync::OnceLock::new()),
+        ),
         Arc::new(|| {}),
         Arc::new(|_| true),
     ))));
@@ -896,4 +909,618 @@ async fn a_paired_peer_named_like_a_local_key_keeps_its_thread_and_open_ask() {
         matches!(&refused, HeldPeerOutcome::Refused { reason } if reason.contains("thread view")),
         "{refused:?}"
     );
+}
+
+// ---- /clear replaces the session (Story 27.1 slice 2, part 2c; ADR-27-1-02 section 4) ----
+
+/// A server with no runtime to build (each attempt is a turn that started, and is counted)
+/// and the given storage.
+fn replacing_server(
+    dir: &std::path::Path,
+    storage: Arc<dyn StoragePort>,
+) -> (Arc<AttachServer>, Arc<std::sync::atomic::AtomicUsize>) {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    let core = Arc::new(crate::adapters::daemon::runtime::DaemonCore::new(
+        dir.to_path_buf(),
+        Arc::new(ArcSwap::from_pointee(AppConfig::default())),
+        Arc::new(NoOpMemory),
+        storage,
+        Arc::new(NoOpSecurity),
+        Arc::new(NoOpPersona),
+        Arc::new(crate::adapters::rap::PeerTopicStore::new()),
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(AdapterCompositionError::UnknownAdapter {
+                port: PortDimension::Tools,
+                name: "no runtime in a replacement test".into(),
+                available: vec![],
+            })
+        }),
+    ));
+    let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+    let server = AttachServer::new(
+        core,
+        Arc::new(Mutex::new(crate::domain::models::Conversation::default())),
+        domain_tx,
+    );
+    (server, turns)
+}
+
+const SESSION: &str = "session-aaaa";
+const SENDER: &str = "session-bbbb";
+
+/// The session's receiver, composed the way the daemon composes it, bound as a session.
+fn composed(server: &Arc<AttachServer>, policy: ConversationPolicy) -> Arc<ConversationReceiver> {
+    let (receiver, _scheduler) = server.conversation_session(|| {
+        ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            policy,
+            Startup::ProvenFresh,
+            monotonic_ms(),
+            Arc::new(Qualified),
+        )
+    });
+    assert!(receiver.bind_session(LocalPrincipal::parse(SESSION).unwrap()));
+    receiver
+}
+
+fn local_arrival(receiver: &ConversationReceiver, id: &str) -> LocalArrival {
+    LocalArrival {
+        source: LocalPrincipal::parse(SENDER).unwrap(),
+        display_id: "b1b2c3d4".into(),
+        thread: ThreadId::parse("t").unwrap(),
+        message: MessageId::parse(id).unwrap(),
+        mode: DeliveryMode::Steer,
+        source_incarnation: SessionIncarnation::from_bytes([2; 16]),
+        destination_incarnation: receiver.incarnation(),
+        body: BODY.into(),
+        lifetime_ms: 60_000,
+        arrived: std::time::Instant::now(),
+        intent: LocalIntent::Text,
+    }
+}
+
+fn told_of(server: &AttachServer) -> Arc<parking_lot::Mutex<Vec<SessionIncarnation>>> {
+    let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    assert!(
+        server.bind_session_replaced(Arc::new(move |incarnation| sink.lock().push(incarnation)))
+    );
+    assert!(
+        !server.bind_session_replaced(Arc::new(|_| {})),
+        "the listener is bound once"
+    );
+    told
+}
+
+#[tokio::test]
+async fn clear_while_a_wake_waits_for_the_turn_lock_starts_no_turn_and_leaves_nothing_in_the_successor()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, turns) = replacing_server(dir.path(), Arc::new(NoOpStorage));
+    let receiver = composed(&server, ConversationPolicy::disabled());
+    let told = told_of(&server);
+    let old = receiver.incarnation();
+    receiver.set_session_policy(Accept::Allow);
+    assert!(matches!(
+        receiver.admit_local(local_arrival(&receiver, "m1")),
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+    assert!(receiver.schedule(Boundary::Idle, None).staged);
+
+    // A running turn holds the lock. The `/clear` queues first and the wake claims what is
+    // staged, then queues behind it: the wake's turn gets the lock after the replacement.
+    let running = server.turn_serial.lock().await;
+    let clear = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move {
+            server
+                .drive_user_turn_from("/clear".to_owned(), None, None)
+                .await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let wake = tokio::spawn({
+        let server = Arc::clone(&server);
+        async move { server.drive_wake_turn().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        receiver.wake_staged(),
+        "both are waiting and the wake is still staged"
+    );
+    drop(running);
+    clear.await.unwrap();
+    wake.await.unwrap();
+
+    assert_eq!(turns.load(Ordering::SeqCst), 0, "no turn was started");
+    assert_ne!(receiver.incarnation(), old);
+    assert_eq!(*told.lock(), [receiver.incarnation()]);
+    assert!(receiver.staged_wake_claim().is_none());
+    assert!(receiver.with_mailbox(|mailbox| mailbox.principals().is_empty()));
+    assert_eq!(receiver.session_policy(), Accept::Hold);
+    let retired = receiver.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(
+        retired[0].receipt,
+        DeliveryReceipt::Refused(RefusalReason::StaleIncarnation)
+    );
+    assert_eq!(retired[0].destination_incarnation, old);
+}
+
+#[tokio::test]
+async fn a_failed_clearing_still_leaves_a_fresh_incarnation_and_nothing_held_from_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let storage = Arc::new(crate::adapters::filesystem::FileSystemStorage::new(file));
+    assert!(
+        storage
+            .save_conversation(&crate::domain::models::Conversation::default())
+            .await
+            .is_err(),
+        "this storage cannot clear"
+    );
+    let (server, _) = replacing_server(dir.path(), storage);
+    let receiver = composed(&server, ConversationPolicy::disabled());
+    let told = told_of(&server);
+    let old = receiver.incarnation();
+    let stale = local_arrival(&receiver, "before");
+    assert!(matches!(
+        receiver.admit_local(stale.clone()),
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+    receiver.allow_target(LocalPrincipal::parse(SENDER).unwrap(), old);
+
+    server
+        .drive_user_turn_from("/clear".to_owned(), None, None)
+        .await;
+
+    assert_ne!(
+        receiver.incarnation(),
+        old,
+        "the old incarnation stays dead"
+    );
+    assert_eq!(*told.lock(), [receiver.incarnation()]);
+    assert!(receiver.with_mailbox(|mailbox| mailbox.principals().is_empty()));
+    assert!(!receiver.target_allowed(&LocalPrincipal::parse(SENDER).unwrap(), old));
+    assert_eq!(
+        receiver.admit_local(stale),
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation))
+    );
+    assert!(matches!(
+        receiver.admit_local(local_arrival(&receiver, "after")),
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_paired_senders_next_frame_after_clear_meets_the_stale_incarnation_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = replacing_server(dir.path(), Arc::new(NoOpStorage));
+    let peer = PeerId::from_public_key(&[4; 32]).unwrap();
+    let policy: toml::Value = toml::from_str(&format!(
+        "[conversation]\nenabled = true\n[conversation.peers.{}]\naccept = \"hold\"\n",
+        peer.as_str()
+    ))
+    .unwrap();
+    let receiver = composed(
+        &server,
+        ConversationPolicy::from_tools_config(Some(&policy)).unwrap(),
+    );
+    let old = receiver.incarnation();
+    let frame = |id: &str, destination: SessionIncarnation| VerifiedArrival {
+        peer: peer.clone(),
+        alias: "srv".into(),
+        pair_generation: 1,
+        intent: DeliveryIntent::Text,
+        thread: ThreadId::parse("t").unwrap(),
+        message: MessageId::parse(id).unwrap(),
+        mode: DeliveryMode::Steer,
+        source_incarnation: SessionIncarnation::from_bytes([2; 16]),
+        destination_incarnation: destination,
+        grant: GrantId::parse("g1").unwrap(),
+        body: "from the paired peer".into(),
+        valid_for_ms: 600_000,
+        arrived: std::time::Instant::now(),
+    };
+    assert!(matches!(
+        receiver.admit(&Allow, frame("first", old)).await,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+
+    server
+        .drive_user_turn_from("/clear".to_owned(), None, None)
+        .await;
+
+    assert_eq!(
+        receiver.admit(&Allow, frame("second", old)).await,
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation)),
+        "the sender signed for the incarnation that ended"
+    );
+    assert!(matches!(
+        receiver
+            .admit(&Allow, frame("second", receiver.incarnation()))
+            .await,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+    let retired = receiver.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].grant, Some(GrantId::parse("g1").unwrap()));
+    assert_eq!(retired[0].destination_incarnation, old);
+}
+
+#[tokio::test]
+async fn a_daemon_without_a_receiver_clears_as_before_and_binds_no_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _) = replacing_server(dir.path(), Arc::new(NoOpStorage));
+    assert!(!server.bind_session_replaced(Arc::new(|_| {})));
+    server
+        .drive_user_turn_from("/clear".to_owned(), None, None)
+        .await;
+}
+
+/// Story 27.1 slice 2: two (and three) complete daemons of one account, each with its own
+/// scope, receiver, sender record and receipt publisher, exchanging messages over real
+/// sockets through the production listener, link and publisher. Held by default and
+/// released by the writer's own held-message act; the receipts come back to the sender that
+/// sent each message; `/clear` at a receiver tells its senders and publishes a new selector.
+#[cfg(target_os = "linux")]
+mod two_daemons {
+    use super::*;
+    use crate::adapters::conversation::attempts::Observed;
+    use crate::adapters::conversation::scope::SessionScope;
+    use crate::adapters::daemon::local_sessions::{LocalSessions, Plan};
+    use crate::adapters::local_sessions::link::{LocalLink, LocalSend, LocalSubmitted};
+    use crate::adapters::local_sessions::{SessionsBinding, lister};
+    use crate::domain::models::conversation_delivery::{AskAddressee, LocalAuthor};
+    use crate::domain::models::profile::ProfileSelection;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// A daemon with no runtime and a sandbox that confines nothing (the test directories
+    /// live under `/tmp`).
+    fn quiet_server(dir: &std::path::Path) -> Arc<AttachServer> {
+        let core = Arc::new(crate::adapters::daemon::runtime::DaemonCore::new(
+            dir.to_path_buf(),
+            Arc::new(ArcSwap::from_pointee(AppConfig {
+                sandbox: crate::domain::models::SandboxConfig {
+                    adapter: "noop".to_owned(),
+                    ..Default::default()
+                },
+                ..AppConfig::default()
+            })),
+            Arc::new(NoOpMemory),
+            Arc::new(NoOpStorage),
+            Arc::new(NoOpSecurity),
+            Arc::new(NoOpPersona),
+            Arc::new(crate::adapters::rap::PeerTopicStore::new()),
+            Box::new(|| {
+                Err(AdapterCompositionError::UnknownAdapter {
+                    port: PortDimension::Tools,
+                    name: "no runtime in a two-daemon test".into(),
+                    available: vec![],
+                })
+            }),
+        ));
+        let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+        AttachServer::new(
+            core,
+            Arc::new(Mutex::new(crate::domain::models::Conversation::default())),
+            domain_tx,
+        )
+    }
+
+    struct Daemon {
+        _workspace: tempfile::TempDir,
+        _root: tempfile::TempDir,
+        server: Arc<AttachServer>,
+        sessions: LocalSessions,
+        link: Arc<LocalLink>,
+        receiver: Arc<ConversationReceiver>,
+        binding: SessionsBinding,
+        writer: Attached,
+    }
+
+    impl Daemon {
+        async fn start(registry: &std::path::Path) -> Self {
+            let workspace = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let server = quiet_server(workspace.path());
+            let plan = Plan::new(registry.to_path_buf());
+            let binding = plan.binding();
+            let bound = plan
+                .bind(
+                    &server,
+                    &ProfileSelection::default(),
+                    workspace.path(),
+                    Some(root.path().to_path_buf()),
+                )
+                .expect("the scope opens and the receiver composes");
+            let record_dir = SessionScope::open(root.path(), workspace.path())
+                .unwrap()
+                .record_dir(root.path())
+                .unwrap();
+            let tracker = server
+                .shared_attempt_tracker(Arc::new(|| chrono::Utc::now().timestamp_millis()), || {
+                    crate::adapters::daemon::conversation_receiver::open_store(&record_dir)
+                })
+                .expect("a session exists")
+                .expect("the record opens");
+            let (sessions, link) = bound
+                .start(Arc::clone(&server), Some(tracker))
+                .expect("the daemon publishes");
+            let (receiver, _) = server.conversation_receiver().expect("composed");
+            let writer = attach(&server, 1).await;
+            server.last_writer_conn_id.store(1, Ordering::SeqCst);
+            Self {
+                _workspace: workspace,
+                _root: root,
+                server,
+                sessions,
+                link: link.expect("a link"),
+                receiver,
+                binding,
+                writer,
+            }
+        }
+
+        /// No wake turn starts here: an operator turn is "active". What is released stays
+        /// queued, and the test reads the receipts of the release itself.
+        fn no_wakes(&self) {
+            self.server
+                .operator_turn_active
+                .store(true, Ordering::Release);
+        }
+
+        fn selector(&self) -> String {
+            hex::encode(self.receiver.incarnation().as_bytes())
+        }
+
+        async fn send(&self, to: &Daemon, intent: DeliveryIntent, body: &str) -> LocalSubmitted {
+            self.link
+                .submit(LocalSend {
+                    target: to.selector(),
+                    author: LocalAuthor::Writer,
+                    thread: None,
+                    intent,
+                    mode: DeliveryMode::Queue,
+                    body: body.to_owned(),
+                })
+                .await
+                .expect("sent")
+        }
+
+        /// This daemon's writer lists what is held and releases (or discards) the item
+        /// `message` through the real held-message act.
+        async fn decide(&mut self, message: &str, release: bool) {
+            let held = items(ask(&self.server, &mut self.writer, HeldPeerAction::List).await);
+            let item = held
+                .iter()
+                .find(|item| item.message == message)
+                .unwrap_or_else(|| panic!("{message} is held: {held:?}"));
+            let outcome = ask(&self.server, &mut self.writer, decide(item, release)).await;
+            assert!(
+                matches!(
+                    outcome,
+                    HeldPeerOutcome::Released | HeldPeerOutcome::Discarded
+                ),
+                "{outcome:?}"
+            );
+        }
+
+        async fn events(&self, sent: &LocalSubmitted, count: usize) -> Vec<Observed> {
+            let mut seen = Vec::new();
+            let mut after = 0;
+            tokio::time::timeout(BOUND, async {
+                while seen.len() < count {
+                    let observation = self
+                        .link
+                        .observe(&sent.attempt, after, Duration::from_secs(5))
+                        .await
+                        .expect("tracked");
+                    after = observation.next;
+                    seen.extend(observation.events);
+                }
+            })
+            .await
+            .expect("the receipts arrive");
+            seen
+        }
+    }
+
+    fn receipts(seen: &[Observed]) -> Vec<DeliveryReceipt> {
+        seen.iter().map(|event| event.receipt.clone()).collect()
+    }
+
+    fn registry() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("rustain").join("sessions");
+        (tmp, base)
+    }
+
+    /// Held by default, then released by the receiving writer: the sender hears `held` at
+    /// once and `queued` when the release happens. A reply under the same hold is held at
+    /// the asker, is released by the asker's writer, and then settles the asker's own
+    /// record as answered (RR-275-5) while the replier hears `queued`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_ask_and_its_reply_are_released_by_each_writer_and_the_receipts_come_back() {
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let mut a = Daemon::start(&base).await;
+            let mut b = Daemon::start(&base).await;
+            a.no_wakes();
+            b.no_wakes();
+
+            let ask = a
+                .send(&b, DeliveryIntent::Ask(AskAddressee::Agent), "what is 6*7?")
+                .await;
+            assert!(matches!(
+                receipts(&a.events(&ask, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+            b.decide(ask.message.as_str(), true).await;
+            let seen = a.events(&ask, 2).await;
+            assert_eq!(receipts(&seen)[1], DeliveryReceipt::Queued);
+
+            // B's reply: A holds an expected reply too, with its ask reserved.
+            let wanted = b.link.open_asks_from(&a.selector());
+            assert_eq!(wanted.len(), 1, "{wanted:?}");
+            let reply = b
+                .send(&a, DeliveryIntent::Reply(wanted[0].0.clone()), "42")
+                .await;
+            assert!(matches!(
+                receipts(&b.events(&reply, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+            a.decide(reply.message.as_str(), true).await;
+
+            // The replier hears queued, from A's publisher, at B's selector; the asker's
+            // record of its ask says answered by that reply.
+            assert_eq!(
+                receipts(&b.events(&reply, 2).await)[1],
+                DeliveryReceipt::Queued
+            );
+            let answered = a.events(&ask, 3).await;
+            assert_eq!(
+                receipts(&answered)[2],
+                DeliveryReceipt::Answered(reply.message.clone())
+            );
+            drop((a.sessions, b.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
+
+    /// A refusal by the writer reaches exactly the sender of that message, and nobody
+    /// else: of two senders with the same message text, only one is told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_discarded_message_is_refused_to_its_own_sender_only() {
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let a = Daemon::start(&base).await;
+            let c = Daemon::start(&base).await;
+            let mut b = Daemon::start(&base).await;
+            b.no_wakes();
+
+            let from_a = a.send(&b, DeliveryIntent::Text, "same words").await;
+            let from_c = c.send(&b, DeliveryIntent::Text, "same words").await;
+            assert!(matches!(
+                receipts(&a.events(&from_a, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+            assert!(matches!(
+                receipts(&c.events(&from_c, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+            b.decide(from_a.message.as_str(), false).await;
+            assert_eq!(
+                receipts(&a.events(&from_a, 2).await)[1],
+                DeliveryReceipt::Refused(RefusalReason::WriterDiscarded)
+            );
+            // C's message, with the very same body, is still held and C was told nothing.
+            let observation = c
+                .link
+                .observe(&from_c.attempt, 1, Duration::from_millis(1))
+                .await
+                .expect("tracked");
+            assert!(observation.events.is_empty(), "{observation:?}");
+            drop((a.sessions, b.sessions, c.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
+
+    /// `/clear` at the receiver: its senders are told `refused` with the old incarnation,
+    /// its listed selector changes and `list_sessions` marks the new row as its own, the
+    /// old selector reaches nobody and the new one is reachable again from hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clearing_the_receiver_tells_its_senders_and_republishes_under_a_new_selector() {
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let a = Daemon::start(&base).await;
+            let b = Daemon::start(&base).await;
+            let old = b.selector();
+            assert_eq!(b.binding.selector.get(), Some(old.clone()));
+
+            let held = a.send(&b, DeliveryIntent::Text, "before the clear").await;
+            assert!(matches!(
+                receipts(&a.events(&held, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+
+            // The real /clear of the daemon, which replaces the session.
+            b.server
+                .drive_user_turn_from("/clear".to_owned(), None, None)
+                .await;
+            b.sessions.retirements_settled().await;
+
+            let new = b.selector();
+            assert_ne!(new, old, "a replacement is a new selector");
+            assert_eq!(b.binding.selector.get(), Some(new.clone()));
+            assert_eq!(
+                receipts(&a.events(&held, 2).await)[1],
+                DeliveryReceipt::Refused(RefusalReason::StaleIncarnation),
+                "told, with the incarnation that ended"
+            );
+
+            // Listed once, under the new selector, which is the row marked as b's own.
+            let listing = lister::list(
+                &base,
+                b.binding.selector.get().as_deref(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("lists");
+            let selectors: Vec<_> = listing
+                .rows
+                .iter()
+                .map(|row| row.selector.clone())
+                .collect();
+            assert!(selectors.contains(&new), "{selectors:?}");
+            assert!(!selectors.contains(&old), "{selectors:?}");
+            assert_eq!(
+                listing
+                    .rows
+                    .iter()
+                    .filter(|row| row.is_self)
+                    .map(|row| row.selector.clone())
+                    .collect::<Vec<_>>(),
+                vec![new.clone()]
+            );
+
+            // The old selector reaches nobody; the new one is held until the writer says.
+            let to_old = a
+                .link
+                .submit(LocalSend {
+                    target: old,
+                    author: LocalAuthor::Writer,
+                    thread: None,
+                    intent: DeliveryIntent::Text,
+                    mode: DeliveryMode::Queue,
+                    body: "to nobody".to_owned(),
+                })
+                .await;
+            assert_eq!(
+                to_old,
+                Err(
+                    crate::domain::ports::conversation_delivery::SubmitError::NotSent(
+                        crate::domain::models::conversation_delivery::NotSentReason::Preflight
+                    )
+                )
+            );
+            let to_new = a.send(&b, DeliveryIntent::Text, "after the clear").await;
+            assert!(matches!(
+                receipts(&a.events(&to_new, 1).await).as_slice(),
+                [DeliveryReceipt::Held(_)]
+            ));
+            drop((a.sessions, b.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
 }

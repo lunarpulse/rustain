@@ -808,10 +808,12 @@ async fn run_daemon_foreground(
     // Story 27.5 — with local sessions on, the session's one conversation receiver is
     // composed here, before any listener or channel can wake it. Paired conversation, when
     // it is on as well, joins this receiver rather than composing its own.
+    // The workspace's scope is opened here too: one that cannot be opened stops the start.
     #[cfg(target_os = "linux")]
-    if local_sessions_plan.is_some() {
-        conversation_receiver::compose_for_local_sessions(&server, &selection, &workspace, None);
-    }
+    let local_sessions_plan = match local_sessions_plan {
+        Some(plan) => Some(plan.bind(&server, &selection, &workspace, None)?),
+        None => None,
+    };
     // 23-8: the one process-lifetime capability exists only under the explicit
     // launch bit. `for_run()` does no I/O; grants are issued per direct operator
     // turn by the server, never read from config, env, profile or the wire.
@@ -961,9 +963,10 @@ async fn run_daemon_foreground(
     // Publish presence LAST among the listeners: the mesh listener can answer
     // before its registration becomes visible. A refused registry stops startup
     // before the PID readiness marker is written.
+    // No inbox and no sender yet: the listener answers `status` only.
     #[cfg(target_os = "linux")]
     let local_sessions = match local_sessions_plan {
-        Some(plan) => Some(plan.start(server.clone())?),
+        Some(plan) => Some(plan.start(server.clone(), None)?.0),
         None => None,
     };
 

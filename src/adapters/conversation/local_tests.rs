@@ -12,7 +12,8 @@ use futures::FutureExt;
 
 use super::policy::{Accept, ConversationPolicy};
 use super::receiver::{
-    Admission, ConversationReceiver, LOCAL_ITEM_LIFETIME_MS, LocalArrival, LocalIntent, Scheduled,
+    Admission, ConversationReceiver, LOCAL_ITEM_LIFETIME_MS, LocalArrival, LocalIntent,
+    MAX_RETIRED, Scheduled, SessionError, TurnScope,
 };
 use super::test_support::inject_local;
 use crate::adapters::provider::request_evidence::Witness;
@@ -20,9 +21,9 @@ use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     AnswerSettled, AskAddressee, AskHandle, ConversationItem, DecisionError, DecisionOutcome,
     DeliveryIntent, DeliveryMode, DeliveryReceipt, DestinationBinding, HeldDecision, HeldReason,
-    ItemKey, ItemParts, LocalPrincipal, MessageId, Origin, Principal, PrincipalKey, QuotaScope,
-    ReadHandle, ReadScope, RefusalReason, SESSION_PRINCIPAL_PREFIX, SessionIncarnation, ThreadId,
-    VerifiedItem, WatchResult, WriterLease,
+    ItemKey, ItemParts, LastConfirmed, LocalPrincipal, MessageId, Origin, Principal, PrincipalKey,
+    QuotaScope, ReadHandle, ReadScope, RefusalReason, SESSION_PRINCIPAL_PREFIX, SessionIncarnation,
+    ThreadId, VerifiedItem, WatchResult, WriterLease,
 };
 use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
 use crate::domain::services::conversation_mailbox::{
@@ -87,13 +88,17 @@ struct Harness {
 
 impl Harness {
     fn build(bound: bool) -> Self {
+        Self::started(bound, Startup::ProvenFresh)
+    }
+
+    fn started(bound: bool, startup: Startup) -> Self {
         let clock = Arc::new(AtomicU64::new(START_MS));
         let ticking = Arc::clone(&clock);
         let receiver = Arc::new(ConversationReceiver::new(
             principal("hq"),
             incarnation(1),
             ConversationPolicy::disabled(),
-            Startup::ProvenFresh,
+            startup,
             Arc::new(move || ticking.load(Ordering::SeqCst)),
             Arc::new(NoPairing),
         ));
@@ -264,6 +269,7 @@ impl Harness {
                     allow_unsolicited: allow,
                     deny: false,
                     can_interrupt: false,
+                    hold_expected: false,
                 },
                 now,
             )
@@ -479,6 +485,7 @@ fn a_local_session_reads_as_local_and_no_remote_alias_can_read_the_same() {
 #[test]
 fn an_ask_sent_from_here_is_settled_once_by_the_verified_addressee_and_never_by_another_session() {
     let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
     let first = h.ask_to(B, incarnation(2), "q1");
     h.register_ask(&first);
     let reply = h.reply(B, "r1", &first);
@@ -492,7 +499,7 @@ fn an_ask_sent_from_here_is_settled_once_by_the_verified_addressee_and_never_by_
                 reply: message("r1"),
             }),
         }),
-        "an expected reply is not unsolicited, so hold-by-default does not hold it"
+        "under allow an expected reply is queued and settles its ask at once"
     );
     assert_eq!(
         h.receiver
@@ -543,6 +550,7 @@ fn an_ask_sent_from_here_is_settled_once_by_the_verified_addressee_and_never_by_
 #[test]
 fn a_reply_to_a_local_ask_is_still_possible_after_thirty_minutes_and_not_after_an_hour() {
     let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
     let early = h.ask_to(B, incarnation(2), "q1");
     let late = h.ask_to(B, incarnation(2), "q2");
     h.register_ask(&early);
@@ -603,7 +611,8 @@ fn a_held_message_released_after_thirty_minutes_starts_and_after_an_hour_is_expi
 }
 
 #[test]
-fn an_ask_to_this_side_stays_answerable_for_the_later_of_five_minutes_and_its_own_validity() {
+fn a_local_ask_to_this_side_is_answerable_for_its_items_validity_and_a_paired_one_for_five_minutes()
+{
     let h = Harness::new();
     h.receiver.set_session_policy(Accept::Allow);
     let mut local = h.arrival(B, "ask-local", LocalIntent::Ask(AskAddressee::Agent));
@@ -640,7 +649,7 @@ fn an_ask_to_this_side_stays_answerable_for_the_later_of_five_minutes_and_its_ow
     assert_eq!(
         wanted(&h),
         (0, 1),
-        "the paired ask keeps its five minutes; the local one has its hour"
+        "the paired ask keeps its five minutes; the local one has its item's hour"
     );
     h.advance(30 * 60_000);
     tick(&h, "t3");
@@ -802,6 +811,488 @@ fn a_session_dropped_from_the_first_seen_table_is_a_newcomer_again_never_freer()
     let scheduled = h.wake();
     assert!(!scheduled.staged, "it shares the spent allowance again");
     assert_eq!(scheduled.held.len(), 1);
+}
+
+#[test]
+fn a_local_ask_ends_with_its_item_even_when_that_is_sooner_than_five_minutes() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    let mut short = h.arrival(B, "short", LocalIntent::Ask(AskAddressee::Agent));
+    short.lifetime_ms = 60_000;
+    h.admit(short);
+    let wanted = || {
+        h.receiver
+            .with_mailbox(|mailbox| mailbox.reply_wanted().len())
+    };
+    assert_eq!(wanted(), 1);
+    h.advance(59_999);
+    h.admit(h.text(C, "t1"));
+    assert_eq!(wanted(), 1, "one millisecond before its item runs out");
+    h.advance(1);
+    h.admit(h.text(C, "t2"));
+    assert_eq!(
+        wanted(),
+        0,
+        "the ask ends with its item, not five minutes later"
+    );
+}
+
+#[test]
+fn under_hold_an_expected_reply_is_held_with_its_ask_reserved_and_answers_only_when_released() {
+    let h = Harness::new();
+    let state = |ask: &AskHandle| {
+        h.receiver
+            .with_mailbox(|mailbox| mailbox.outbound_ask_state(ask))
+    };
+    let first = h.ask_to(B, incarnation(2), "q1");
+    h.register_ask(&first);
+    assert_eq!(
+        h.admit(h.reply(B, "r1", &first)),
+        Admission::Decided(IngestOutcome::Accepted {
+            receipt: DeliveryReceipt::Held(HeldReason::UnsolicitedDefault),
+            dropped: Vec::new(),
+            answered: None,
+        }),
+        "the writer's hold covers a reply that was asked for"
+    );
+    assert_eq!(state(&first), Some(AskState::Reserved(key(B, "r1"))));
+    assert_eq!(
+        h.admit(h.reply(B, "r2", &first)),
+        refused(RefusalReason::ParentReserved),
+        "a held reply keeps its ask"
+    );
+    assert_eq!(
+        h.release(&key(B, "r1")),
+        Ok(DecisionOutcome::Released {
+            answered: Some(AnswerSettled {
+                ask: first.clone(),
+                reply: message("r1"),
+            }),
+        })
+    );
+    assert_eq!(state(&first), Some(AskState::Consumed(key(B, "r1"))));
+
+    // A discarded reply gives its ask back.
+    let second = h.ask_to(B, incarnation(2), "q2");
+    h.register_ask(&second);
+    h.admit(h.reply(B, "r3", &second));
+    assert_eq!(state(&second), Some(AskState::Reserved(key(B, "r3"))));
+    h.receiver
+        .with_mailbox(|mailbox| mailbox.set_writer_epoch(Some(7)));
+    let generation = h.generation_of(&key(B, "r3"));
+    assert_eq!(
+        h.receiver.decide_held(
+            &key(B, "r3"),
+            generation,
+            HeldDecision::Discard,
+            &WriterLease::authenticated(7)
+        ),
+        Ok(DecisionOutcome::Discarded)
+    );
+    assert_eq!(state(&second), Some(AskState::Open));
+}
+
+#[test]
+fn refusing_withdraws_a_block_taken_but_not_confirmed_for_good_and_spares_a_confirmed_one() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "unconfirmed"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let unconfirmed = h.receiver.take(true).expect("the staged block");
+    h.admit(h.text(C, "confirmed"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let confirmed = h.receiver.take(true).expect("the second block");
+    assert!(h.receiver.confirm(confirmed.id));
+
+    h.receiver.set_session_policy(Accept::Refuse);
+    h.receiver.set_session_policy(Accept::Allow);
+    assert!(
+        !h.receiver.confirm(unconfirmed.id),
+        "a refusal withdraws it, and allowing again does not give it back"
+    );
+    assert_eq!(
+        h.receipt(&key(B, "unconfirmed")),
+        Some(DeliveryReceipt::Refused(RefusalReason::ConsentDeclined))
+    );
+    h.receiver.settled(confirmed.id, Witness::Accepted);
+    assert_eq!(
+        h.receipt(&key(C, "confirmed")),
+        Some(DeliveryReceipt::Admitted),
+        "a block already on a request keeps its provider evidence"
+    );
+}
+
+#[test]
+fn an_arrival_is_timed_from_when_it_arrived_not_from_when_the_lock_came_free() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    let mut arrival = h.text(B, "old");
+    arrival.arrived = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(40))
+        .expect("an instant 40 seconds ago");
+    h.admit(arrival);
+    let until = h
+        .receiver
+        .with_mailbox(|mailbox| mailbox.valid_until(&key(B, "old")))
+        .expect("the item is held");
+    let left = until - h.now();
+    assert!(
+        (19_000..=20_000).contains(&left),
+        "60 s asked, 40 s spent: {left} ms left"
+    );
+}
+
+#[test]
+fn the_clock_is_read_only_while_the_receiver_is_locked() {
+    use std::sync::atomic::AtomicBool;
+    let held = Arc::new(AtomicBool::new(false));
+    let early = Arc::new(AtomicBool::new(false));
+    let (flag, seen) = (Arc::clone(&held), Arc::clone(&early));
+    let receiver = Arc::new(ConversationReceiver::new(
+        principal("hq"),
+        incarnation(1),
+        ConversationPolicy::disabled(),
+        Startup::ProvenFresh,
+        Arc::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                seen.store(true, Ordering::SeqCst);
+            }
+            START_MS
+        }),
+        Arc::new(NoPairing),
+    ));
+    assert!(receiver.bind_session(principal(ME)));
+    let h = Harness {
+        receiver,
+        clock: Arc::new(AtomicU64::new(START_MS)),
+    };
+    h.receiver.set_session_policy(Accept::Allow);
+    let arrival = h.text(B, "m1");
+    let started = AtomicBool::new(false);
+    let admission = std::thread::scope(|scope| {
+        let worker = h.receiver.with_mailbox(|_| {
+            held.store(true, Ordering::SeqCst);
+            let worker = scope.spawn(|| {
+                started.store(true, Ordering::SeqCst);
+                h.admit(arrival)
+            });
+            while !started.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            // The worker is at, or blocked on, the lock this closure holds. A clock read
+            // before the lock would show up well inside this bound.
+            let deadline = Instant::now() + std::time::Duration::from_millis(100);
+            while Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            held.store(false, Ordering::SeqCst);
+            worker
+        });
+        worker.join().expect("the worker finishes")
+    });
+    assert!(matches!(
+        admission,
+        Admission::Decided(IngestOutcome::Accepted { .. })
+    ));
+    assert!(
+        !early.load(Ordering::SeqCst),
+        "the clock was read before the receiver's lock was taken"
+    );
+}
+
+#[test]
+fn the_shared_newcomer_meter_warns_once_per_episode_however_many_newcomers_it_refuses() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    for n in 1..=5 {
+        h.admit(h.text(&format!("session-new{n}"), "a1"));
+        assert!(h.wake().staged, "new{n}");
+    }
+    for n in 6..=9 {
+        h.admit(h.text(&format!("session-new{n}"), "a1"));
+        let scheduled = h.wake();
+        assert!(!scheduled.staged);
+        assert_eq!(scheduled.held.len(), 1);
+        assert_eq!(
+            scheduled.held[0].warn,
+            n == 6,
+            "only the first newcomer it refuses is announced (new{n})"
+        );
+    }
+    // A new window: the meter lets wakes through again, which ends the episode.
+    h.advance(WINDOW_MS);
+    for n in 10..=14 {
+        h.admit(h.text(&format!("session-new{n}"), "a1"));
+        assert!(h.wake().staged, "new{n}");
+    }
+    for n in 15..=16 {
+        h.admit(h.text(&format!("session-new{n}"), "a1"));
+        let scheduled = h.wake();
+        assert_eq!(scheduled.held.len(), 1);
+        assert_eq!(
+            scheduled.held[0].warn,
+            n == 15,
+            "a new episode warns once (new{n})"
+        );
+    }
+}
+
+#[test]
+fn replacing_the_session_retires_everything_and_forgets_policy_asks_and_targets() {
+    let h = Harness::new();
+    let held = key(B, "held");
+    h.admit(h.text(B, "held"));
+    let generation = h.generation_of(&held);
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.arrival(C, "ask-in", LocalIntent::Ask(AskAddressee::Agent)));
+    h.admit(h.text(C, "queued"));
+    let sent = h.ask_to(B, incarnation(2), "q1");
+    h.register_ask(&sent);
+    h.receiver.allow_target(principal(B), incarnation(2));
+    let old = h.receiver.incarnation();
+    let reply_to_old = h.reply(B, "r-old", &sent);
+
+    h.receiver.close_session();
+    assert_eq!(
+        h.admit(h.text(B, "late")),
+        refused(RefusalReason::StaleIncarnation),
+        "no admission while closed"
+    );
+    assert!(!h.receiver.schedule(Boundary::Idle, None).staged);
+    assert!(h.receiver.take(true).is_none());
+    h.receiver
+        .with_mailbox(|mailbox| mailbox.set_writer_epoch(Some(7)));
+    assert_eq!(
+        h.receiver.decide_held(
+            &held,
+            generation,
+            HeldDecision::Release,
+            &WriterLease::authenticated(7)
+        ),
+        Err(DecisionError::NoSuchItem),
+        "the writer's decision on a retired item is refused"
+    );
+    assert_eq!(
+        h.receiver.open_session(old),
+        Err(SessionError::Reused),
+        "the old value is dead"
+    );
+
+    let fresh = incarnation(5);
+    assert_eq!(h.receiver.open_session(fresh), Ok(()));
+    assert_eq!(
+        h.receiver.open_session(incarnation(6)),
+        Err(SessionError::AlreadyOpen)
+    );
+    assert_eq!(h.receiver.incarnation(), fresh);
+    assert_eq!(h.receiver.session_policy(), Accept::Hold);
+    assert!(!h.receiver.target_allowed(&principal(B), incarnation(2)));
+    assert!(h.holds_nothing());
+    h.receiver.with_mailbox(|mailbox| {
+        assert!(mailbox.reply_wanted().is_empty());
+        assert_eq!(mailbox.outbound_ask_state(&sent), None);
+        let handle = ReadHandle::authorize(ReadScope::Session, old);
+        assert!(matches!(
+            mailbox.watch(&handle, None),
+            WatchResult::Refused(_)
+        ));
+        mailbox.set_writer_epoch(Some(7));
+    });
+    assert_eq!(
+        h.admit(reply_to_old),
+        refused(RefusalReason::StaleIncarnation),
+        "a reply signed for the old incarnation"
+    );
+    assert_eq!(
+        h.receiver.decide_held(
+            &held,
+            generation,
+            HeldDecision::Release,
+            &WriterLease::authenticated(7)
+        ),
+        Err(DecisionError::NoSuchItem)
+    );
+    assert_eq!(
+        accepted_receipt(h.admit(h.text(B, "again"))),
+        DeliveryReceipt::Held(HeldReason::UnsolicitedDefault),
+        "the successor is back to hold"
+    );
+
+    let mut retired = h.receiver.take_retired();
+    retired.sort_by(|a, b| a.key.message.cmp(&b.key.message));
+    assert_eq!(
+        retired
+            .iter()
+            .map(|item| item.key.clone())
+            .collect::<Vec<_>>(),
+        [key(C, "ask-in"), held, key(C, "queued")]
+    );
+    for item in &retired {
+        assert_eq!(
+            item.receipt,
+            DeliveryReceipt::Refused(RefusalReason::StaleIncarnation)
+        );
+        assert_eq!(item.destination_incarnation, old);
+        assert_eq!(item.source_incarnation, incarnation(2));
+        assert_eq!(item.thread, thread());
+        assert_eq!(item.grant, None);
+    }
+    assert!(h.receiver.take_retired().is_empty(), "each is told once");
+}
+
+#[test]
+fn a_wake_staged_before_the_replacement_is_gone_and_no_claim_matches_the_successor() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "m1"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let (who, id, old) = h.receiver.staged_wake_claim().expect("a wake is staged");
+    assert!(h.receiver.staged_wake_for(&who, id, old));
+    assert!(
+        !h.receiver.staged_wake_for(&who, id, incarnation(99)),
+        "the same wake under another incarnation is not this one"
+    );
+
+    h.receiver.close_session();
+    h.receiver.open_session(incarnation(5)).expect("fresh");
+    assert!(!h.receiver.wake_staged());
+    assert!(!h.receiver.staged_wake_for(&who, id, old));
+    assert!(h.receiver.take(true).is_none());
+    assert!(h.holds_nothing());
+    assert_eq!(h.receipt(&key(B, "m1")), None);
+
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "m2"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let (who2, id2, fresh) = h.receiver.staged_wake_claim().expect("its own wake");
+    assert_eq!(fresh, incarnation(5));
+    assert_ne!(id2, id, "a take number is never issued twice");
+    assert!(!h.receiver.staged_wake_for(&who2, id2, old));
+    assert!(h.receiver.staged_wake_for(&who2, id2, fresh));
+}
+
+#[test]
+fn a_replacement_keeps_what_the_session_spent_and_a_running_cold_start_hold() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    for n in 1..=5 {
+        h.admit(h.text(B, &format!("w{n}")));
+        assert!(h.wake().staged, "w{n}");
+    }
+    h.receiver.close_session();
+    h.receiver.open_session(incarnation(5)).expect("fresh");
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "w6"));
+    let limited = h.wake();
+    assert!(!limited.staged, "clearing never buys new wakes");
+    assert_eq!(limited.held.len(), 1);
+    assert!(matches!(
+        limited.held[0].reason,
+        HeldReason::WakeLimit { .. }
+    ));
+
+    let cold = Harness::started(true, Startup::Continuation);
+    cold.receiver.set_session_policy(Accept::Allow);
+    cold.admit(cold.text(B, "m1"));
+    assert_eq!(cold.wake().held[0].reason, HeldReason::ColdStart);
+    cold.advance(WINDOW_MS / 2);
+    cold.receiver.close_session();
+    cold.receiver.open_session(incarnation(5)).expect("fresh");
+    cold.receiver.set_session_policy(Accept::Allow);
+    cold.admit(cold.text(B, "m2"));
+    assert_eq!(
+        cold.wake().held[0].reason,
+        HeldReason::ColdStart,
+        "the hold that was running still runs"
+    );
+    cold.advance(WINDOW_MS / 2 + 1);
+    cold.admit(cold.text(B, "m3"));
+    assert!(cold.wake().staged, "and it ends when it would have");
+}
+
+#[test]
+fn a_hook_of_the_replaced_session_settles_and_ends_nothing_of_its_successor() {
+    let h = Harness::new();
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "old"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let (who, wake_id, _) = h.receiver.staged_wake_claim().expect("a wake is staged");
+    let hook = h.receiver.scoped(TurnScope {
+        generation: 1,
+        wake_for: Some(who),
+        wake_id: Some(wake_id),
+    });
+    assert!(hook.staged());
+    hook.step_began();
+    let taken = hook.take(true).expect("the wake");
+    assert!(hook.confirm(taken.id), "the block is on its request");
+
+    h.receiver.close_session();
+    h.receiver.open_session(incarnation(5)).expect("fresh");
+    h.receiver.set_session_policy(Accept::Allow);
+    h.admit(h.text(B, "new"));
+    assert!(h.receiver.schedule(Boundary::Idle, None).staged);
+    let successor = h.receiver.take(true).expect("the successor's block");
+    assert_ne!(successor.id, taken.id);
+    h.receiver.step_began();
+
+    // The old request finishes, and its hook is still being called.
+    hook.witness(taken.id, Witness::Accepted);
+    hook.settled(taken.id, Witness::Accepted);
+    assert!(!hook.confirm(successor.id));
+    assert!(hook.take(true).is_none());
+    assert!(!hook.staged());
+    hook.step_ended();
+    assert!(
+        h.receiver
+            .with_mailbox(|mailbox| mailbox.current_step())
+            .is_some(),
+        "the successor's step is still running"
+    );
+    assert_eq!(h.receipt(&key(B, "new")), Some(DeliveryReceipt::Queued));
+    assert!(h.receiver.confirm(successor.id));
+    h.receiver.settled(successor.id, Witness::Accepted);
+    assert_eq!(h.receipt(&key(B, "new")), Some(DeliveryReceipt::Admitted));
+
+    let retired = h.receiver.take_retired();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].key, key(B, "old"));
+    assert_eq!(
+        retired[0].receipt,
+        DeliveryReceipt::Unknown(LastConfirmed::Queued),
+        "a block that was on a request may have been sent"
+    );
+}
+
+#[test]
+fn the_retired_items_waiting_to_be_published_are_bounded_and_the_newest_are_kept() {
+    let h = Harness::new();
+    let senders = ["session-s1", "session-s2", "session-s3", "session-s4"];
+    let rounds = MAX_RETIRED / 128 + 1;
+    for round in 0..rounds {
+        for sender in senders {
+            for n in 0..32 {
+                h.admit(h.text(sender, &format!("r{round}-{sender}-{n}")));
+            }
+        }
+        h.receiver.close_session();
+        let next = incarnation(10 + u8::try_from(round).unwrap());
+        h.receiver.open_session(next).expect("fresh");
+    }
+    let retired = h.receiver.take_retired();
+    assert_eq!(retired.len(), MAX_RETIRED);
+    let last = format!("r{}-session-s4-31", rounds - 1);
+    assert!(
+        retired
+            .iter()
+            .any(|item| item.key.message == message(&last))
+    );
+    assert!(
+        !retired
+            .iter()
+            .any(|item| item.key.message == message("r0-session-s1-0")),
+        "the oldest were dropped"
+    );
 }
 
 #[test]

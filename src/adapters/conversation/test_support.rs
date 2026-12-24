@@ -60,6 +60,7 @@ pub(crate) fn inject_local(
                 allow_unsolicited: allow,
                 deny: false,
                 can_interrupt: false,
+                hold_expected: false,
             },
             now,
         )

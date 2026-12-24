@@ -27,19 +27,19 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::conversation_receiver::{build, ensure_marker, startup};
+use super::conversation_receiver::{
+    build, conversation_root, fresh_incarnation, open_store, startup,
+};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
 use crate::adapters::conversation::scope::{SessionScope, sync_dir};
-use crate::adapters::conversation_attempt_store::FileAttemptStore;
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,
     WorkspacePeerDirectory,
 };
 use crate::domain::ports::PeerTransport;
-use crate::domain::ports::conversation_delivery::AttemptStore;
 
-mod publisher;
+pub(in crate::adapters::daemon) mod publisher;
 
 #[cfg(test)]
 mod tests;
@@ -70,9 +70,12 @@ fn wall_ms() -> i64 {
 /// Compose the conversation if, and only if, the operator's profile enables it.
 ///
 /// Returns `None` (and binds nothing) when conversation is off or cannot be composed
-/// safely: a workspace scope that cannot be opened, or an attempt store that cannot be
-/// opened (another daemon owns it, an unreadable file), leaves conversation off and says
-/// why, instead of sending without a durable record.
+/// safely: a conversation directory that this session's tools could write, a workspace
+/// scope that cannot be opened, a first-start marker that is not durable, or an attempt
+/// store that cannot be opened (another daemon owns it, an unreadable file) leaves
+/// conversation off and says why, instead of sending without a durable record. Every one
+/// of those is settled before a receiver of its own is composed, so a refusal leaves no
+/// receiver, hook or surface behind.
 pub(super) fn compose(
     deps: &ConversationDeps,
     workspace: &Path,
@@ -86,31 +89,13 @@ pub(super) fn compose(
     if !loaded.policy.enabled() {
         return None;
     }
-    let root = match deps
-        .attempts_dir
-        .clone()
-        .map_or_else(crate::infrastructure::paths::conversation_attempts_dir, Ok)
-    {
-        Ok(dir) => dir,
+    let root = match conversation_root(&deps.server, workspace, deps.attempts_dir.clone()) {
+        Ok(root) => root,
         Err(error) => {
-            tracing::warn!(%error, "conversation is off: its private directory is unavailable");
+            tracing::warn!("conversation is off: {error:#}");
             return None;
         }
     };
-    if crate::infrastructure::sandbox::tool_writable(
-        &deps.server.app_config().sandbox,
-        workspace,
-        &crate::infrastructure::sandbox::HostPaths::detect(),
-        &root,
-    ) {
-        tracing::warn!(
-            root = %root.display(),
-            "conversation is off: a tool command of this session could write the conversation \
-             directory under RUSTAIN_DATA_DIR. Point RUSTAIN_DATA_DIR at a directory outside \
-             the workspace and the sandbox's writable roots, or narrow [sandbox].writable_roots"
-        );
-        return None;
-    }
     let scope = match SessionScope::open(&root, workspace) {
         Ok(scope) => scope,
         Err(error) => {
@@ -125,32 +110,51 @@ pub(super) fn compose(
             return None;
         }
     };
-    let store: Arc<dyn AttemptStore> = match FileAttemptStore::open(&record_dir) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            tracing::warn!(%error, "conversation is off: its send record cannot be opened");
-            return None;
+    // The first-start marker is created here, and its name, like the scope's directory
+    // names, must be durable before any send. A receiver composed earlier keeps the
+    // freshness it started with; this only makes sure the marker exists.
+    let first_start = startup(&root);
+    if let Err(error) = sync_dir(&root) {
+        tracing::warn!(%error, "conversation is off: its first-start marker is not durable");
+        return None;
+    }
+    // The sender record is opened before any receiver of ours is published. When local
+    // sessions already opened it, this front door joins their tracker instead.
+    let store = if deps.server.has_attempt_tracker() {
+        None
+    } else {
+        match open_store(&record_dir) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                tracing::warn!(%error, "conversation is off: its send record cannot be opened");
+                return None;
+            }
         }
     };
     // The session's one receiver: composed here when this is the first front door, the
     // existing one when local sessions composed it at startup (or the other paired
     // listener got here first).
-    let mut composed_here = false;
     let (receiver, scheduler) = deps.server.conversation_session(|| {
-        composed_here = true;
-        build(workspace, loaded.policy.clone(), startup(&root))
+        build(
+            workspace,
+            loaded.policy.clone(),
+            first_start,
+            fresh_incarnation(),
+        )
     });
-    if !composed_here {
-        // Local sessions composed the receiver. If their marker directory was unusable no
-        // marker was written; now that the sender record is open, make sure one exists so
-        // the next start is not taken for a first one. The running receiver is not changed.
-        ensure_marker(&root);
-    }
-    // The marker's name, like the scope's directory names, must be durable before any send.
-    if let Err(error) = sync_dir(&root) {
-        tracing::warn!(%error, "conversation is off: its first-start marker is not durable");
-        return None;
-    }
+    let wall: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(wall_ms);
+    let opened = || store.ok_or("the sender record was not opened");
+    let attempts = match deps
+        .server
+        .shared_attempt_tracker(Arc::clone(&wall), opened)
+    {
+        Some(Ok(attempts)) => attempts,
+        Some(Err(reason)) => {
+            tracing::warn!("conversation is off: {reason}");
+            return None;
+        }
+        None => return None,
+    };
     if !deps.server.claim_paired_conversation() {
         tracing::warn!("conversation is off: this daemon already has a paired conversation");
         return None;
@@ -162,12 +166,12 @@ pub(super) fn compose(
     host.bind_scheduler(scheduler);
 
     let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&secret_key));
-    let link = ConversationLink::new(
+    let link = ConversationLink::with_tracker(
         transport,
         signer,
         host.clone() as Arc<dyn ConversationHost>,
-        store,
-        wall_ms,
+        wall,
+        attempts,
     );
     let wire = Arc::new(ConversationWire::new(
         host.clone() as Arc<dyn ConversationHost>,
@@ -193,7 +197,17 @@ pub(super) fn compose(
                 );
             }
         }));
-    publisher::spawn(&receiver, &host, &link);
+    if let Some(publisher) = deps.server.receipt_publisher() {
+        publisher.serve_paired(&link);
+        // With local sessions on, the listener of a replacement is theirs and tells these
+        // senders too; on a daemon with paired conversation only, it is this one.
+        let retired = Arc::downgrade(&publisher);
+        deps.server.bind_session_replaced(Arc::new(move |_| {
+            if let Some(publisher) = retired.upgrade() {
+                tokio::spawn(async move { publisher.tell_retired().await });
+            }
+        }));
+    }
     tracing::info!("paired conversation is on for this daemon (operator policy)");
     Some(Composed { wire, link })
 }
