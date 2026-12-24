@@ -53,6 +53,33 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The UID the kernel shows for every account that this user namespace does not
+/// map, both in socket credentials and in file ownership.
+pub fn overflow_uid() -> u32 {
+    overflow_uid_from(std::fs::read_to_string("/proc/sys/kernel/overflowuid").ok())
+}
+
+/// [`overflow_uid`] over the setting's text; the kernel's default when it cannot
+/// be read.
+pub fn overflow_uid_from(setting: Option<String>) -> u32 {
+    const KERNEL_DEFAULT: u32 = 65534;
+    setting
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(KERNEL_DEFAULT)
+}
+
+/// A process running as the overflow UID cannot tell itself from any unmapped
+/// stranger, so no UID comparison below would mean anything: refuse it.
+pub fn check_own_uid(overflow_uid: u32) -> Result<(), Refusal> {
+    if euid() == overflow_uid {
+        return Err(Refusal(
+            "this process runs as the user ID that the kernel shows for every unmapped \
+             account, so it cannot recognize its own sessions; run it under an ordinary user ID",
+        ));
+    }
+    Ok(())
+}
+
 /// `/proc/self/fd/<fd>/<name>`: a child of an open directory.
 pub fn through(dir: &File, name: impl AsRef<OsStr>) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name.as_ref())
