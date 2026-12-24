@@ -6,7 +6,10 @@
 //! chain, the authority fold or the membership allow it is a question for the store and the
 //! projection.
 
-use super::object::{Actor, ChatBody, GenesisBody, ObjectError, UnsignedEntry, invalid};
+use super::object::{
+    Actor, ChatBody, GenesisBody, InviteBody, JoinBody, ObjectError, RefusedBody, RemoveBody,
+    TermsBody, UnsignedEntry, check_leave_body, invalid,
+};
 
 /// One signed entry, as canonical bytes without the storage line feed.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -24,6 +27,24 @@ pub const MAX_ROOM_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CHAT_TEXT_LOCAL_BYTES: usize = 4 * 1024;
 /// A `chat` text accepted from the wire.
 pub const MAX_CHAT_TEXT_WIRE_BYTES: usize = 32 * 1024;
+/// Entries of one feed kept back for authority entries and their causal dependencies.
+pub const FEED_RESERVE_ENTRIES: u64 = 256;
+/// Bytes of one feed kept back for authority entries and their causal dependencies.
+pub const FEED_RESERVE_BYTES: u64 = 2 * 1024 * 1024;
+/// Entries of one room kept back for authority entries and their causal dependencies.
+pub const ROOM_RESERVE_ENTRIES: u64 = 1_024;
+/// Bytes of one room kept back for authority entries and their causal dependencies.
+pub const ROOM_RESERVE_BYTES: u64 = 8 * 1024 * 1024;
+/// Entries waiting in the pending area for their causal past.
+pub const MAX_PENDING_OBJECTS: usize = 256;
+/// Bytes waiting in the pending area.
+pub const MAX_PENDING_BYTES: u64 = 4 * 1024 * 1024;
+/// Pending objects kept back for authority entries and their causal dependencies.
+pub const PENDING_RESERVE_OBJECTS: usize = 32;
+/// Pending bytes kept back for authority entries and their causal dependencies.
+pub const PENDING_RESERVE_BYTES: u64 = 512 * 1024;
+/// Current members of a room, the creator included (E28-FR-02, owner 2026-12-19).
+pub const MAX_MEMBERS: usize = 16;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -43,6 +64,16 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether the kind changes who may act (AD-2802): it is judged against the authority
+    /// strata, and the store keeps room for it when ordinary posts no longer fit.
+    #[must_use]
+    pub const fn is_authority(self) -> bool {
+        matches!(
+            self,
+            Self::Genesis | Self::Invite | Self::Join | Self::Leave | Self::Remove | Self::Terms
+        )
+    }
+
     /// The name the kind has on the wire.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -102,6 +133,12 @@ impl Profile {
         self.version
     }
 
+    /// Current members this version admits, the creator included.
+    #[must_use]
+    pub fn max_members(&self) -> usize {
+        MAX_MEMBERS
+    }
+
     /// The kinds of this profile, and no others.
     #[must_use]
     pub fn kinds(&self) -> &'static [Kind] {
@@ -150,9 +187,8 @@ impl Profile {
                 if entry.seq != 0 || !entry.deps.is_empty() {
                     return Err(invalid("seq", "genesis is the first entry and has no deps"));
                 }
-                GenesisBody::from_value(&entry.body, self.version)?;
             }
-            kind => {
+            _ => {
                 let (Some(room), Some(membership)) = (entry.room, entry.membership) else {
                     return Err(invalid(
                         "room",
@@ -167,14 +203,39 @@ impl Profile {
                         return Err(invalid("deps", "a member feed starts at its join"));
                     }
                 }
-                if kind == Kind::Chat {
-                    if entry.actor != Actor::Operator {
-                        return Err(invalid("actor", "chat is written by the operator"));
-                    }
-                    ChatBody::from_value(&entry.body)?;
-                } else if !entry.body.is_object() {
-                    return Err(invalid("body", "not an object"));
+            }
+        }
+        self.check_body(entry)
+    }
+
+    /// The body of each kind: exactly the fields the design gives it, within their bounds.
+    fn check_body(&self, entry: &UnsignedEntry) -> Result<(), ObjectError> {
+        let body = &entry.body;
+        match entry.kind {
+            Kind::Genesis => {
+                GenesisBody::from_value(body, self.version)?;
+            }
+            Kind::Invite => {
+                InviteBody::from_value(body)?;
+            }
+            Kind::Join => {
+                JoinBody::from_value(body, self.version)?;
+            }
+            Kind::Leave => check_leave_body(body)?,
+            Kind::Remove => {
+                RemoveBody::from_value(body)?;
+            }
+            Kind::Terms => {
+                TermsBody::from_value(body)?;
+            }
+            Kind::Refused => {
+                RefusedBody::from_value(body)?;
+            }
+            Kind::Chat => {
+                if entry.actor != Actor::Operator {
+                    return Err(invalid("actor", "chat is written by the operator"));
                 }
+                ChatBody::from_value(body)?;
             }
         }
         Ok(())

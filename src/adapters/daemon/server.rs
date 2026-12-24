@@ -75,6 +75,7 @@ use crate::adapters::conversation::receiver::SenderConsent;
 pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id};
 mod reply_acts;
 mod retro_share;
+mod shared_room;
 use rap_inbound::DaemonPeerConsumer;
 mod team;
 use team::TeamSendPayload;
@@ -84,6 +85,8 @@ mod attach_audience_tests;
 mod conversation_session_tests;
 #[cfg(test)]
 mod held_audience_tests;
+#[cfg(test)]
+mod shared_room_tests;
 mod turn_interrupt;
 
 /// Per-connection bounded writer queue depth. A connection that cannot keep up is
@@ -609,6 +612,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::PeerShareResult { .. }
             | DaemonFrame::PeerOwnerResult { .. }
             | DaemonFrame::HeldPeerMessages { .. }
+            | DaemonFrame::CreateRoomResult { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -1354,7 +1358,7 @@ pub struct AttachServer {
     blocked_waiting: Arc<AtomicUsize>,
     next_conn_id: AtomicU64,
     /// Connection id of the most recently granted ReadWrite attachment.
-    last_writer_conn_id: AtomicU64,
+    last_writer_conn_id: Arc<AtomicU64>,
     /// See [`ConnRegistry::writers_gone`]; shared with the registry.
     writers_gone: Arc<AtomicU64>,
     approval_gate: Arc<ApprovalGate>,
@@ -1429,6 +1433,9 @@ pub struct AttachServer {
     /// default no turn has a conversation hook and nothing is scheduled.
     conversation_session: std::sync::OnceLock<ConversationSession>,
     held_surface: std::sync::OnceLock<Arc<conversation_surface::ConversationSurface>>,
+    /// The writer's room store (Story 28.1), bound once by the composition. Absent: `CreateRoom`
+    /// is refused and nothing is created.
+    shared_rooms: std::sync::OnceLock<Arc<crate::adapters::shared_room::RoomHost>>,
     /// Generations of cancelled turns whose hook tree could not be proved stopped.
     /// The scheduler reads the outcome of the exact generation it cancelled; the last
     /// few are kept.
@@ -2032,7 +2039,7 @@ impl AttachServer {
             node_tree,
             blocked_waiting: Arc::new(AtomicUsize::new(0)),
             next_conn_id: AtomicU64::new(1),
-            last_writer_conn_id: AtomicU64::new(0),
+            last_writer_conn_id: Arc::new(AtomicU64::new(0)),
             writers_gone,
             approval_gate,
             turn_serial: Arc::new(Mutex::new(())),
@@ -2058,6 +2065,7 @@ impl AttachServer {
             peer_owner: std::sync::OnceLock::new(),
             conversation_session: std::sync::OnceLock::new(),
             held_surface: std::sync::OnceLock::new(),
+            shared_rooms: std::sync::OnceLock::new(),
             unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
@@ -4535,6 +4543,22 @@ impl AttachServer {
             ClientFrame::HeldPeerMessages { action } => {
                 let outcome = self.held_peer_messages(conn_id, mode, tier, action).await;
                 self.send_to(conn_id, DaemonFrame::HeldPeerMessages { outcome })
+                    .await;
+            }
+            ClientFrame::CreateRoom {
+                name,
+                topic,
+                budget,
+                own_limit,
+            } => {
+                let ask = shared_room::RoomAsk {
+                    name,
+                    topic,
+                    budget,
+                    own_limit,
+                };
+                let outcome = self.create_room(conn_id, mode, tier, ask).await;
+                self.send_to(conn_id, DaemonFrame::CreateRoomResult { outcome })
                     .await;
             }
             ClientFrame::PeerOwner { request } => {

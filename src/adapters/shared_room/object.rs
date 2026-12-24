@@ -27,6 +27,11 @@ use crate::domain::models::PeerId;
 
 /// Domain prefix of a room entry signature.
 pub const ENTRY_DOMAIN: &[u8] = b"rustain.room.entry.";
+/// Domain prefix of an acceptance statement signature.
+pub const ACCEPT_DOMAIN: &[u8] = b"rustain.room.accept.";
+/// Domain of a terms digest. The digest is not signed by itself; the domain keeps it apart from
+/// every other hash in a room.
+const TERMS_DOMAIN: &[u8] = b"rustain.room.terms.";
 
 /// Bytes of one descriptor text field (agent name, domain, operator label).
 const MAX_LABEL_BYTES: usize = 64;
@@ -76,6 +81,25 @@ pub(super) fn invalid(field: &'static str, reason: &'static str) -> ObjectError 
 /// A SHA-256 digest, written as 64 lowercase hex characters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Hash32([u8; 32]);
+
+/// Why a stored or offered entry is refused as a record fact (`refused` entries, AD-2805). A
+/// closed set: the reason is never free text from the sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// An acceptance arrived after the invite's 24 hours (judged by the inviter's host).
+    Expired,
+    /// The terms changed after the acceptance was signed.
+    TermsChanged,
+    RoomFull,
+    NotAuthority,
+    /// The sender is not a current member.
+    NotMember,
+    /// The sender was removed.
+    Removed,
+    /// The sender left.
+    Left,
+}
 
 impl Hash32 {
     #[must_use]
@@ -312,6 +336,40 @@ where
     Ok(parsed)
 }
 
+/// The terms of a room: what an invite shows and an acceptance binds (AD-2804). The name never
+/// changes; the creator changes the topic and the budget with a `terms` entry (SW-30).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Terms {
+    pub name: String,
+    pub topic: String,
+    pub budget: Budget,
+}
+
+impl Terms {
+    /// SHA-256 over the domain, then each field length-prefixed or tagged, so two different
+    /// terms never share a preimage.
+    #[must_use]
+    pub fn digest(&self) -> Hash32 {
+        let mut hasher = Sha256::new();
+        hasher.update(TERMS_DOMAIN);
+        hasher.update([0x01]);
+        for text in [&self.name, &self.topic] {
+            hasher.update((text.len() as u64).to_be_bytes());
+            hasher.update(text.as_bytes());
+        }
+        for dimension in [self.budget.tokens, self.budget.cost_micros] {
+            match dimension {
+                Some(value) => {
+                    hasher.update([1]);
+                    hasher.update(value.to_be_bytes());
+                }
+                None => hasher.update([0]),
+            }
+        }
+        Hash32(hasher.finalize().into())
+    }
+}
+
 /// The body of the genesis entry: the room's terms and its creator's descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -335,6 +393,257 @@ impl GenesisBody {
         parsed.budget.check("budget")?;
         parsed.creator.check("creator", version)?;
         Ok(parsed)
+    }
+
+    /// The terms this genesis opens the room with.
+    #[must_use]
+    pub fn terms(&self) -> Terms {
+        Terms {
+            name: self.name.clone(),
+            topic: self.topic.clone(),
+            budget: self.budget,
+        }
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a v1 `invite`: the invitee exactly as the inviter's pairing holds it, the digest
+/// of the terms the invite shows, and the inviter's issue time (display only; the inviter's
+/// host judges expiry on its own monotonic clock, AD-2804).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InviteBody {
+    pub invitee: PeerId,
+    pub invitee_key: String,
+    pub invitee_relay: Option<String>,
+    pub terms_digest: Hash32,
+    pub issued_ms: u64,
+}
+
+impl InviteBody {
+    /// # Errors
+    ///
+    /// The body is not exactly an invite body, the key does not belong to the invitee, or the
+    /// relay is not one short line.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not an invite body")?;
+        let key: [u8; 32] = decode_fixed(&parsed.invitee_key)
+            .map_err(|_| invalid("invitee_key", "not an Ed25519 key in base64url"))?;
+        if URL_SAFE_NO_PAD.encode(key) != parsed.invitee_key {
+            return Err(ObjectError::Noncanonical);
+        }
+        if !parsed.invitee.matches_public_key(&key) {
+            return Err(invalid("invitee_key", "does not belong to the invitee"));
+        }
+        if let Some(relay) = &parsed.invitee_relay {
+            one_line("invitee_relay", relay, MAX_RELAY_BYTES, false)?;
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The invitee's consent, bound to one invite and to the terms digest it saw (AD-2804,
+/// AD-2811). It is signed under its own domain, so it can be wrapped unchanged in a `join`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAcceptance {
+    pub invite: EntryHash,
+    pub terms_digest: Hash32,
+    pub joiner: PeerId,
+    pub key: String,
+    pub descriptor: MemberDescriptor,
+    pub sig: String,
+}
+
+/// What the invitee decides; the signer adds its identity and the signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsignedAcceptance {
+    pub invite: EntryHash,
+    pub terms_digest: Hash32,
+    pub descriptor: MemberDescriptor,
+}
+
+impl SignedAcceptance {
+    /// The bytes the signature covers: the canonical JSON of the statement with `sig: null`.
+    fn unsigned_bytes(&self) -> Result<Vec<u8>, ObjectError> {
+        let mut value = serde_json::to_value(self).map_err(|_| ObjectError::Malformed)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("sig".to_owned(), Value::Null);
+        }
+        serde_json::to_vec(&value).map_err(|_| ObjectError::Malformed)
+    }
+
+    /// Check the key against the joiner, the descriptor against the room's `version` and the
+    /// signature against the key.
+    ///
+    /// # Errors
+    ///
+    /// Any of them fails.
+    pub fn verify(&self, version: u16) -> Result<(), ObjectError> {
+        let key: [u8; 32] = decode_fixed(&self.key)?;
+        if URL_SAFE_NO_PAD.encode(key) != self.key {
+            return Err(ObjectError::Noncanonical);
+        }
+        if !self.joiner.matches_public_key(&key) {
+            return Err(ObjectError::KeyNotAuthor);
+        }
+        self.descriptor.check("descriptor", version)?;
+        let signature: [u8; 64] = decode_fixed(&self.sig)?;
+        VerifyingKey::from_bytes(&key)
+            .map_err(|_| ObjectError::BadSignature)?
+            .verify_strict(
+                &preimage(ACCEPT_DOMAIN, &self.unsigned_bytes()?),
+                &Signature::from_bytes(&signature),
+            )
+            .map_err(|_| ObjectError::BadSignature)
+    }
+}
+
+/// Sign an acceptance with `signer`, who becomes the joiner. The descriptor is judged against
+/// the room's `version` first, so an out-of-profile statement is never signed.
+///
+/// # Errors
+///
+/// The descriptor breaks a bound, or the statement cannot be encoded.
+pub fn sign_acceptance(
+    signer: &AgentSigner,
+    version: u16,
+    unsigned: UnsignedAcceptance,
+) -> Result<SignedAcceptance, ObjectError> {
+    let identity = signer.identity();
+    let mut statement = SignedAcceptance {
+        invite: unsigned.invite,
+        terms_digest: unsigned.terms_digest,
+        joiner: identity.peer_id.clone(),
+        key: URL_SAFE_NO_PAD.encode(&identity.public_key),
+        descriptor: unsigned.descriptor,
+        sig: String::new(),
+    };
+    statement.descriptor.check("descriptor", version)?;
+    let signature = signer.sign_detached(&preimage(ACCEPT_DOMAIN, &statement.unsigned_bytes()?));
+    statement.sig = URL_SAFE_NO_PAD.encode(signature.as_bytes());
+    Ok(statement)
+}
+
+/// The body of a v1 `join`: the acceptance statement, wrapped unchanged. The inviter's host
+/// appends it after its own checks (AD-2804); the fold judges it again from the record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinBody {
+    pub acceptance: SignedAcceptance,
+}
+
+impl JoinBody {
+    /// # Errors
+    ///
+    /// The body is not exactly a wrapped acceptance, or the acceptance does not verify.
+    pub fn from_value(body: &Value, version: u16) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a join body")?;
+        parsed.acceptance.verify(version)?;
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// A v1 `leave` has no fields: the author leaves its own membership.
+///
+/// # Errors
+///
+/// The body is anything but an empty object.
+pub fn check_leave_body(body: &Value) -> Result<(), ObjectError> {
+    if body.as_object().is_some_and(serde_json::Map::is_empty) {
+        Ok(())
+    } else {
+        Err(invalid("body", "a leave has no fields"))
+    }
+}
+
+/// The body of a v1 `remove`: the member whose membership ends. Creator only (SW-30); one that
+/// names the creator is invalid (AD-2802).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveBody {
+    pub target: PeerId,
+}
+
+impl RemoveBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{target}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a remove body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a v1 `terms`: the topic and budget in force from this entry on. Creator only
+/// (SW-30). The name never changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TermsBody {
+    pub topic: String,
+    pub budget: Budget,
+}
+
+impl TermsBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{topic, budget}` or breaks a bound of the genesis terms.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a terms body")?;
+        one_line("topic", &parsed.topic, MAX_TOPIC_BYTES, true)?;
+        parsed.budget.check("budget")?;
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a v1 `refused`: the entry the author's host refused and why. Record-layer
+/// evidence only (AD-2805); it is never an input to the authority fold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusedBody {
+    pub target: EntryHash,
+    pub reason: RefusalReason,
+}
+
+impl RefusedBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{target, reason}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a refused body")
     }
 
     /// # Errors
@@ -500,21 +809,23 @@ const FIELDS: [&str; 13] = [
     "v",
 ];
 
-fn canonical(wire: &Wire) -> Result<Vec<u8>, ObjectError> {
-    let value = serde_json::to_value(wire).map_err(|_| ObjectError::Malformed)?;
+/// The canonical compact sorted-key JSON of `value`.
+pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, ObjectError> {
+    let value = serde_json::to_value(value).map_err(|_| ObjectError::Malformed)?;
     serde_json::to_vec(&value).map_err(|_| ObjectError::Malformed)
 }
 
-fn preimage(unsigned: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ENTRY_DOMAIN.len() + 9 + unsigned.len());
-    out.extend_from_slice(ENTRY_DOMAIN);
+/// What a signature covers: `domain ‖ 0x01 ‖ u64be(len(S)) ‖ S` (AD-2811).
+pub(super) fn preimage(domain: &[u8], unsigned: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(domain.len() + 9 + unsigned.len());
+    out.extend_from_slice(domain);
     out.push(0x01);
     out.extend_from_slice(&(unsigned.len() as u64).to_be_bytes());
     out.extend_from_slice(unsigned);
     out
 }
 
-fn decode_fixed<const N: usize>(text: &str) -> Result<[u8; N], ObjectError> {
+pub(super) fn decode_fixed<const N: usize>(text: &str) -> Result<[u8; N], ObjectError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(text)
         .map_err(|_| ObjectError::Malformed)?;
@@ -548,7 +859,7 @@ pub fn sign_entry(signer: &AgentSigner, entry: UnsignedEntry) -> Result<SignedEn
         body: entry.body,
         sig: None,
     };
-    let signature = signer.sign_detached(&preimage(&canonical(&wire)?));
+    let signature = signer.sign_detached(&preimage(ENTRY_DOMAIN, &canonical(&wire)?));
     wire.sig = Some(URL_SAFE_NO_PAD.encode(signature.as_bytes()));
     let bytes = canonical(&wire)?;
     if bytes.len() > MAX_ENTRY_BYTES {
@@ -614,7 +925,7 @@ pub fn verify_entry(bytes: &[u8]) -> Result<VerifiedEntry, ObjectError> {
     VerifyingKey::from_bytes(&public_key)
         .map_err(|_| ObjectError::BadSignature)?
         .verify_strict(
-            &preimage(&unsigned_bytes),
+            &preimage(ENTRY_DOMAIN, &unsigned_bytes),
             &Signature::from_bytes(&signature),
         )
         .map_err(|_| ObjectError::BadSignature)?;

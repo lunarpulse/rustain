@@ -4,8 +4,10 @@
 //! shared-rooms/.bindings.lock          binding lock (data-dir wide)
 //! shared-rooms/<room-id>/local.json    bound session, protocol version
 //! shared-rooms/<room-id>/room.lock     per-room lock
-//! shared-rooms/<room-id>/feeds/<peer-id>.<membership>.jsonl
-//! shared-rooms/<room-id>/pending/
+//! shared-rooms/<room-id>/feeds/<peer-id>.<membership>.jsonl   one chain per feed
+//! shared-rooms/<room-id>/forks.jsonl   fork evidence: entries held off their chains
+//! shared-rooms/<room-id>/pending/<entry-hash>.json   entries waiting for their causes
+//! shared-rooms/<room-id>/heads.jsonl   the latest head statement of each member
 //! ```
 //!
 //! Directories are `0700` and files `0600`, owned by this user, and judged without following a
@@ -13,31 +15,50 @@
 //! appears all at once: it is staged in `.staging`, synced, renamed into place and the parent
 //! synced, so the binding to its session is durable when [`RoomStore::create`] returns.
 //!
-//! [`RoomStore::open_verified`] rebuilds the room from its feed files and verifies every entry
-//! and every chain link. Only a final line without its line feed (a torn append, never
+//! [`RoomStore::open_verified`] rebuilds the room from its files and verifies every entry and
+//! every chain link. Only a final line without its line feed (a torn append, never
 //! acknowledged) is dropped, under the room lock. Anything else wrong closes the room with an
 //! error and leaves every byte as it was.
+//!
+//! Writes. [`RoomStore::ingest`] takes anybody's verified entry and [`RoomStore::append_local`]
+//! signs this host's own. Both run under the room lock, after checking that no other owner
+//! changed the files since this store read them, and both return only after `fsync`: an entry
+//! that was acknowledged is on disk, and one that was not may or may not be, never half. A
+//! repeated entry changes nothing. An entry that stays in the pending area is promoted, in
+//! hash order, as soon as its causes are stored, also at open, so a crash between two steps of
+//! a cascade is finished by the next open.
 
-use std::collections::BTreeMap;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use thiserror::Error;
 
-use super::binding::{BINDING_LOCK, LOCAL_FILE, LocalState, check_session, lock, read_local, scan};
-use super::object::{EntryHash, FeedKey, RoomId, VerifiedEntry, verify_entry};
-use super::profile::{
-    Kind, MAX_ENTRY_BYTES, MAX_FEED_BYTES, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES, Profile,
+use super::binding::{
+    BINDING_LOCK, LOCAL_FILE, LocalState, LockGuard, check_session, lock, read_local, scan,
 };
+use super::evidence::{VerifiedHeads, verify_heads};
+use super::feeds::{Feeds, Limits, Place, Verdict};
+use super::fold::{EntryStatus, Projection, VerifiedSet, VoidReason, fold};
+use super::object::{
+    Actor, EntryHash, FeedKey, ObjectError, RoomId, UnsignedEntry, VerifiedEntry, sign_entry,
+    verify_entry,
+};
+use super::profile::{Kind, MAX_DEPS, MAX_ENTRY_BYTES, Profile};
 use crate::adapters::peer_authority::write_atomically;
+use crate::adapters::rap::AgentSigner;
 
 pub(super) const ROOMS_DIR: &str = "shared-rooms";
 const FEEDS_DIR: &str = "feeds";
 const PENDING_DIR: &str = "pending";
 const ROOM_LOCK: &str = "room.lock";
 const STAGING: &str = ".staging";
+const FORKS_FILE: &str = "forks.jsonl";
+const HEADS_FILE: &str = "heads.jsonl";
+/// The head statements of one room: one per member, each at most 16 KiB.
+const MAX_HEADS_FILE: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -71,6 +92,22 @@ pub enum StoreError {
         line: usize,
         reason: String,
     },
+    #[error("the entry belongs to another room or to another protocol version")]
+    OutsideRoom,
+    #[error("the entry cannot be built or signed: {0}")]
+    Object(#[from] ObjectError),
+    #[error("the entry's chain is inconsistent: {0}")]
+    BadChain(&'static str),
+    #[error("the {0} bound is reached")]
+    Quota(&'static str),
+    #[error("the room changed on disk since this store read it; open it again")]
+    Stale,
+    #[error("this host's agent is not a current member of the room")]
+    NotMember,
+    #[error("the entry would need more dependencies than an entry may carry")]
+    TooManyDeps,
+    #[error("the room's own record refuses the entry: {0:?}")]
+    Refused(VoidReason),
 }
 
 pub(super) fn io(op: &'static str) -> impl FnOnce(std::io::Error) -> StoreError {
@@ -188,14 +225,90 @@ fn sync_dir(path: &Path) -> Result<(), StoreError> {
         .map_err(io("syncing a directory"))
 }
 
+/// What an arriving entry turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// Stored as the next entry of its feed.
+    Stored,
+    /// Stored as fork evidence: its feed's slot was taken by another entry.
+    Forked,
+    /// A cause is missing: it waits in the pending area and is not projected yet.
+    Pending,
+    /// Held or waiting already: nothing changed.
+    Repeat,
+}
+
+/// The result of [`RoomStore::ingest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delta {
+    pub arrival: Arrival,
+    /// Every entry that became stored by this call, in the order written: the arriving entry,
+    /// if it was stored, then the pending entries it completed.
+    pub stored: Vec<EntryHash>,
+}
+
+impl Delta {
+    /// Whether the stored set grew, so heads changed and a new head statement is due.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        !self.stored.is_empty()
+    }
+}
+
+/// An entry this host's agent wants to write; the store adds the position and the signature.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub actor: Actor,
+    pub at_ms: u64,
+    pub kind: Kind,
+    pub body: Value,
+}
+
+/// The sizes of the files the store keeps, as it last saw them. A different answer means
+/// another owner wrote since, and this store's memory is out of date.
+#[derive(Debug, PartialEq, Eq)]
+struct Fingerprint(Vec<(String, u64)>);
+
+/// The length of a regular file, or `None` when there is no such file.
+fn len_opt(path: &Path) -> Result<Option<u64>, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io("reading file metadata")(error)),
+    }
+}
+
+fn fingerprint(room_dir: &Path) -> Result<Fingerprint, StoreError> {
+    let mut files = Vec::new();
+    for dir in [FEEDS_DIR, PENDING_DIR] {
+        for item in std::fs::read_dir(room_dir.join(dir)).map_err(io("listing a room directory"))? {
+            let item = item.map_err(io("listing a room directory"))?;
+            let meta = item.metadata().map_err(io("reading file metadata"))?;
+            files.push((
+                format!("{dir}/{}", item.file_name().to_string_lossy()),
+                meta.len(),
+            ));
+        }
+    }
+    for name in [FORKS_FILE, HEADS_FILE] {
+        if let Some(len) = len_opt(&room_dir.join(name))? {
+            files.push((name.to_owned(), len));
+        }
+    }
+    files.sort();
+    Ok(Fingerprint(files))
+}
+
 /// A room opened and verified from disk.
 #[derive(Debug)]
 pub struct RoomStore {
     room: RoomId,
+    room_dir: PathBuf,
     session: String,
     profile: Profile,
     genesis: VerifiedEntry,
-    feeds: BTreeMap<FeedKey, Vec<VerifiedEntry>>,
+    feeds: Feeds,
+    fingerprint: Fingerprint,
 }
 
 impl RoomStore {
@@ -237,13 +350,21 @@ impl RoomStore {
         Ok(room)
     }
 
-    /// Open `room` and verify every entry in its feeds.
+    /// Open `room` and verify every entry in its files.
     ///
     /// # Errors
     ///
     /// The room is missing, unsafe, locked by another owner, or corrupt. Corruption closes the
     /// room and leaves its files unchanged; only a torn final line is dropped.
     pub fn open_verified(data_dir: &Path, room: &RoomId) -> Result<Self, StoreError> {
+        Self::open_with(data_dir, room, Limits::DEFAULT)
+    }
+
+    pub(super) fn open_with(
+        data_dir: &Path,
+        room: &RoomId,
+        limits: Limits,
+    ) -> Result<Self, StoreError> {
         let rooms = data_dir.join(ROOMS_DIR);
         let room_dir = rooms.join(room.to_hex());
         if !check_dir_opt(&rooms)? || !check_dir_opt(&room_dir)? {
@@ -253,7 +374,8 @@ impl RoomStore {
         let local = read_local(&room_dir)?;
         let feeds_dir = room_dir.join(FEEDS_DIR);
         check_dir(&feeds_dir)?;
-        check_dir(&room_dir.join(PENDING_DIR))?;
+        let pending_dir = room_dir.join(PENDING_DIR);
+        check_dir(&pending_dir)?;
         let files = list_feeds(&feeds_dir)?;
         let creator = files
             .iter()
@@ -264,28 +386,21 @@ impl RoomStore {
             return Err(corrupt("feeds", 0, "the room has no single creator feed"));
         };
 
-        let mut reader = FeedReader {
-            room: *room,
-            version: None,
-            entries: 0,
-            bytes: 0,
-        };
-        let mut feeds = BTreeMap::new();
-        feeds.insert(
-            creator.clone(),
-            reader.read(creator, &feeds_dir.join(creator.file_name()))?,
-        );
-        let genesis = feeds
-            .get(creator)
-            .and_then(|entries| entries.first())
+        let mut totals = Totals::default();
+        let mut version = None;
+        let creator_entries = read_feed(
+            &feeds_dir,
+            creator,
+            room,
+            &limits,
+            &mut totals,
+            &mut version,
+        )?;
+        let genesis = creator_entries
+            .first()
             .filter(|first| first.entry().kind == Kind::Genesis)
             .cloned()
             .ok_or_else(|| corrupt(&creator.file_name(), 1, "no genesis in the creator feed"))?;
-        for (key, name) in &files {
-            if key != creator {
-                feeds.insert(key.clone(), reader.read(key, &feeds_dir.join(name))?);
-            }
-        }
         let profile = Profile::for_genesis(genesis.entry().v)
             .map_err(|error| corrupt("genesis", 1, error.to_string()))?;
         if local.version != profile.version() {
@@ -295,13 +410,68 @@ impl RoomStore {
                 "the version differs from the genesis",
             ));
         }
-        Ok(Self {
+        let mut feeds = Feeds::new(&genesis, limits)
+            .map_err(|error| corrupt("genesis", 1, error.to_string()))?;
+        for entry in creator_entries.into_iter().skip(1) {
+            feeds
+                .commit(entry, Place::Main)
+                .map_err(|error| corrupt(&creator.file_name(), 0, error.to_string()))?;
+        }
+        for (key, _) in files.iter().filter(|(key, _)| key != creator) {
+            let entries = read_feed(&feeds_dir, key, room, &limits, &mut totals, &mut version)?;
+            for entry in entries {
+                feeds
+                    .commit(entry, Place::Main)
+                    .map_err(|error| corrupt(&key.file_name(), 0, error.to_string()))?;
+            }
+        }
+
+        let forks = room_dir.join(FORKS_FILE);
+        if len_opt(&forks)?.is_some() {
+            read_lines(
+                &forks,
+                FORKS_FILE,
+                limits.room_bytes,
+                &mut totals,
+                &limits,
+                |entry, _| {
+                    if entry.room_id() != *room {
+                        return Err("the entry belongs to another room");
+                    }
+                    if version != Some(entry.entry().v) {
+                        return Err("the entry is outside the room's version");
+                    }
+                    if feeds.holds(&entry.hash()) {
+                        return Err("the entry is stored twice");
+                    }
+                    feeds
+                        .commit(entry, Place::Fork)
+                        .map_err(|_| "the entry belongs to another room")
+                },
+            )?;
+        }
+        feeds
+            .close_check()
+            .map_err(|reason| corrupt("feeds", 0, reason))?;
+        load_pending(&pending_dir, &mut feeds, room, profile)?;
+        load_heads(&room_dir, &mut feeds, room)?;
+
+        let mut store = Self {
             room: *room,
+            room_dir,
             session: local.session,
             profile,
             genesis,
             feeds,
-        })
+            fingerprint: Fingerprint(Vec::new()),
+        };
+        // A crash between two steps of a promotion leaves entries whose causes are stored.
+        store.promote(&mut Delta {
+            arrival: Arrival::Repeat,
+            stored: Vec::new(),
+        })?;
+        store.fingerprint = fingerprint(&store.room_dir)?;
+        Ok(store)
     }
 
     #[must_use]
@@ -325,11 +495,325 @@ impl RoomStore {
         &self.genesis
     }
 
-    /// Every feed, each in sequence order.
-    #[must_use]
-    pub fn feeds(&self) -> &BTreeMap<FeedKey, Vec<VerifiedEntry>> {
-        &self.feeds
+    /// The feeds that have a chain, in key order.
+    pub fn feed_keys(&self) -> impl Iterator<Item = &FeedKey> {
+        self.feeds.keys()
     }
+
+    /// The chain of `key`, in sequence order.
+    pub fn feed<'a>(&'a self, key: &FeedKey) -> impl Iterator<Item = &'a VerifiedEntry> + use<'a> {
+        self.feeds.chain(key)
+    }
+
+    /// Entries held off their chains: the proof of every fork.
+    pub fn fork_evidence(&self) -> impl Iterator<Item = &VerifiedEntry> {
+        self.feeds.off_chain()
+    }
+
+    /// Entries waiting for their causes. They are not in [`Self::set`].
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.feeds.pending_len()
+    }
+
+    /// Everything stored, which is what the fold sees.
+    #[must_use]
+    pub fn set(&self) -> &VerifiedSet {
+        self.feeds.set()
+    }
+
+    /// The room as this host's stored set shows it. A pure fold, recomputed on every call.
+    #[must_use]
+    pub fn projection(&self) -> Projection {
+        fold(self.feeds.set(), self.profile)
+    }
+
+    /// Take the room lock and confirm that nobody else changed the files since this store
+    /// read them.
+    fn begin(&self) -> Result<LockGuard, StoreError> {
+        let guard = lock(&self.room_dir.join(ROOM_LOCK))?;
+        if fingerprint(&self.room_dir)? != self.fingerprint {
+            return Err(StoreError::Stale);
+        }
+        Ok(guard)
+    }
+
+    /// Store `entry`, whoever wrote it. The author's current membership is not a condition
+    /// here: the fold judges every stored entry, and a departed author's history is kept.
+    ///
+    /// The entry is stored, held as fork evidence, or parked until its causes arrive; a
+    /// repeat changes nothing. Entries that were waiting for it are promoted in the same call.
+    /// Everything is on disk when this returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// The entry is of another room or version, its chain contradicts what is held, a storage
+    /// bound is reached (authority entries and their dependencies keep a reserve), another
+    /// owner changed the room, or a file cannot be written.
+    pub fn ingest(&mut self, entry: VerifiedEntry) -> Result<Delta, StoreError> {
+        let _guard = self.begin()?;
+        // A failure after a write leaves the fingerprint behind the files: the next call says
+        // `Stale` and the room is opened again from what is on disk.
+        let delta = self.offer(entry)?;
+        self.fingerprint = fingerprint(&self.room_dir)?;
+        Ok(delta)
+    }
+
+    /// Write `draft` as the next entry of this host's own feed, signed by `signer`.
+    ///
+    /// The entry is judged against this copy of the record first (AD-2802: the host that acts
+    /// checks the action against its own copy), so a creator-target removal, a creator leave,
+    /// a non-creator's invite or any other entry the fold would void is refused and nothing is
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// `signer` is not the room's creator or a current member; the entry would be void; it
+    /// cannot be built, signed or stored (see [`Self::ingest`]).
+    pub fn append_local(
+        &mut self,
+        signer: &AgentSigner,
+        draft: Draft,
+    ) -> Result<VerifiedEntry, StoreError> {
+        let _guard = self.begin()?;
+        let author = signer.identity().peer_id.clone();
+        let (membership, join) = if author == self.genesis.entry().author {
+            (*self.room.as_hash(), None)
+        } else {
+            let projection = self.projection();
+            let member = projection
+                .current_member(&author)
+                .ok_or(StoreError::NotMember)?;
+            let join = member.joined.ok_or(StoreError::NotMember)?;
+            (*join.as_hash(), Some(join))
+        };
+        let key = FeedKey {
+            author: author.clone(),
+            membership,
+        };
+        let (seq, prev) = self.feeds.next_of(&key);
+        let deps = self
+            .feeds
+            .deps_for(&key, if seq == 0 { join } else { None });
+        if deps.len() > MAX_DEPS {
+            return Err(StoreError::TooManyDeps);
+        }
+        let signed = sign_entry(
+            signer,
+            UnsignedEntry {
+                v: self.profile.version(),
+                room: Some(self.room),
+                author,
+                membership: Some(membership),
+                seq,
+                prev,
+                deps,
+                actor: draft.actor,
+                at_ms: draft.at_ms,
+                kind: draft.kind,
+                body: draft.body,
+            },
+        )?;
+        let entry = verify_entry(signed.as_bytes())?;
+        let hash = entry.hash();
+        let added = self
+            .feeds
+            .set_mut()
+            .insert(entry.clone())
+            .map_err(|_| StoreError::OutsideRoom)?;
+        let status = fold(self.feeds.set(), self.profile).status(&hash);
+        if added {
+            self.feeds.set_mut().remove(&hash);
+        }
+        match status {
+            Some(EntryStatus::Valid) => {}
+            Some(EntryStatus::Void(found)) => return Err(StoreError::Refused(found.reason)),
+            None => {
+                return Err(StoreError::BadChain(
+                    "a cause of the new entry is not stored",
+                ));
+            }
+        }
+        self.offer(entry.clone())?;
+        self.fingerprint = fingerprint(&self.room_dir)?;
+        Ok(entry)
+    }
+
+    /// Keep `heads` as its attester's head statement unless a later one is kept already.
+    /// `true` when it was kept. Durable when this returns.
+    ///
+    /// # Errors
+    ///
+    /// The statement is of another room, its attester is not the creator or named by a stored
+    /// join, the statements would pass their bound, or the file cannot be written.
+    pub fn record_heads(&mut self, heads: VerifiedHeads) -> Result<bool, StoreError> {
+        let _guard = self.begin()?;
+        if *heads.room() != self.room {
+            return Err(StoreError::OutsideRoom);
+        }
+        if !self.feeds.knows(heads.attester()) {
+            return Err(StoreError::NotMember);
+        }
+        let attester = heads.attester();
+        if self
+            .feeds
+            .set()
+            .heads()
+            .any(|held| held.attester() == attester && held.rank() >= heads.rank())
+        {
+            return Ok(false);
+        }
+        let mut kept: Vec<&VerifiedHeads> = self
+            .feeds
+            .set()
+            .heads()
+            .filter(|held| held.attester() != attester)
+            .collect();
+        kept.push(&heads);
+        kept.sort_by(|a, b| a.attester().cmp(b.attester()));
+        let mut text = String::new();
+        for statement in kept {
+            let line = std::str::from_utf8(statement.bytes())
+                .map_err(|_| StoreError::Write("a head statement is not UTF-8".to_owned()))?;
+            text.push_str(line);
+            text.push('\n');
+        }
+        if text.len() as u64 > MAX_HEADS_FILE {
+            return Err(StoreError::Quota("head statements"));
+        }
+        write_atomically(&self.room_dir.join(HEADS_FILE), "heads", &text)
+            .map_err(StoreError::Write)?;
+        sync_dir(&self.room_dir)?;
+        self.feeds
+            .set_mut()
+            .insert_heads(heads)
+            .map_err(|_| StoreError::OutsideRoom)?;
+        self.fingerprint = fingerprint(&self.room_dir)?;
+        Ok(true)
+    }
+
+    /// Classify, store or park one entry, then promote what it completed. No lock, no
+    /// fingerprint: the callers hold the room lock.
+    fn offer(&mut self, entry: VerifiedEntry) -> Result<Delta, StoreError> {
+        self.feeds.check(&entry)?;
+        let mut delta = Delta {
+            arrival: Arrival::Repeat,
+            stored: Vec::new(),
+        };
+        if self.feeds.is_pending(&entry.hash()) {
+            return Ok(delta);
+        }
+        match self.feeds.classify(&entry)? {
+            Verdict::Repeat => return Ok(delta),
+            Verdict::Wait => {
+                self.feeds.admit_pending(&entry)?;
+                self.park_file(&entry)?;
+                self.feeds.park(entry);
+                delta.arrival = Arrival::Pending;
+                return Ok(delta);
+            }
+            Verdict::Place(place) => {
+                self.feeds.admit(&entry)?;
+                self.persist(&entry, place)?;
+                delta.arrival = match place {
+                    Place::Main => Arrival::Stored,
+                    Place::Fork => Arrival::Forked,
+                };
+                delta.stored.push(entry.hash());
+                self.feeds.commit(entry, place)?;
+            }
+        }
+        self.promote(&mut delta)?;
+        Ok(delta)
+    }
+
+    /// Store every pending entry whose causes are stored now, lowest hash first, until none
+    /// is left. An entry that no longer fits stays pending; one whose chain contradicts a
+    /// stored cause can never be stored and is dropped.
+    fn promote(&mut self, delta: &mut Delta) -> Result<(), StoreError> {
+        loop {
+            let mut progressed = false;
+            for hash in self.feeds.pending_hashes() {
+                let Some(entry) = self.feeds.pending_entry(&hash).cloned() else {
+                    continue;
+                };
+                match self.feeds.classify(&entry) {
+                    Ok(Verdict::Wait) => continue,
+                    Ok(Verdict::Place(place)) => {
+                        match self.feeds.admit(&entry) {
+                            Ok(()) => {}
+                            Err(StoreError::Quota(_)) => continue,
+                            Err(other) => return Err(other),
+                        }
+                        self.persist(&entry, place)?;
+                        self.unpark_file(&hash)?;
+                        self.feeds.unpark(&hash);
+                        delta.stored.push(hash);
+                        self.feeds.commit(entry, place)?;
+                    }
+                    Ok(Verdict::Repeat) | Err(StoreError::BadChain(_)) => {
+                        self.unpark_file(&hash)?;
+                        self.feeds.unpark(&hash);
+                    }
+                    Err(other) => return Err(other),
+                }
+                progressed = true;
+                break;
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Append `entry` to its chain file or to the fork file, durable.
+    fn persist(&self, entry: &VerifiedEntry, place: Place) -> Result<(), StoreError> {
+        let mut line = entry.bytes().to_vec();
+        line.push(b'\n');
+        match place {
+            Place::Main => append_to(
+                &self.room_dir.join(FEEDS_DIR),
+                &entry.feed_key().file_name(),
+                &line,
+            ),
+            Place::Fork => append_to(&self.room_dir, FORKS_FILE, &line),
+        }
+    }
+
+    fn park_file(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+        let dir = self.room_dir.join(PENDING_DIR);
+        let body = std::str::from_utf8(entry.bytes())
+            .map_err(|_| StoreError::Write("an entry is not UTF-8".to_owned()))?;
+        write_atomically(&dir.join(format!("{}.json", entry.hash())), "pending", body)
+            .map_err(StoreError::Write)?;
+        sync_dir(&dir)
+    }
+
+    fn unpark_file(&self, hash: &EntryHash) -> Result<(), StoreError> {
+        let dir = self.room_dir.join(PENDING_DIR);
+        match std::fs::remove_file(dir.join(format!("{hash}.json"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("removing a pending entry")(error)),
+        }
+        sync_dir(&dir)
+    }
+}
+
+/// Append one line to `dir/name` and make it durable. A file that did not exist is made
+/// reachable by syncing its directory.
+fn append_to(dir: &Path, name: &str, line: &[u8]) -> Result<(), StoreError> {
+    let path = dir.join(name);
+    let fresh = len_opt(&path)?.is_none();
+    let mut file = open_private(&path, true, true)?;
+    file.seek(SeekFrom::End(0))
+        .map_err(io("seeking to the end of a feed"))?;
+    file.write_all(line).map_err(io("appending to a feed"))?;
+    file.sync_all().map_err(io("syncing a feed"))?;
+    if fresh {
+        sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 fn remove_stale(staging: &Path) -> Result<(), StoreError> {
@@ -397,100 +881,215 @@ fn list_feeds(feeds_dir: &Path) -> Result<Vec<(FeedKey, String)>, StoreError> {
     Ok(files)
 }
 
-/// Reads feeds one after the other, carrying the room's totals and its version.
-struct FeedReader {
-    room: RoomId,
-    version: Option<u16>,
+/// The room's running totals while its files are read.
+#[derive(Default)]
+struct Totals {
     entries: u64,
     bytes: u64,
 }
 
-impl FeedReader {
-    /// Verify one feed file and return its entries. A final line without a line feed is a torn
-    /// append and is cut off; every other defect is an error and changes nothing.
-    fn read(&mut self, key: &FeedKey, path: &Path) -> Result<Vec<VerifiedEntry>, StoreError> {
-        let name = key.file_name();
-        let file = open_private(path, true, false)?;
-        let len = file.metadata().map_err(io("reading file metadata"))?.len();
-        self.bytes = self.bytes.saturating_add(len);
-        if len > MAX_FEED_BYTES || self.bytes > MAX_ROOM_BYTES {
-            return Err(corrupt(&name, 0, "above its size bound"));
-        }
+/// Verify the entry lines of one file and hand each to `accept` with its line number. A final
+/// line without its line feed is a torn append and is cut off; every other defect is an error
+/// and changes nothing.
+fn read_lines(
+    path: &Path,
+    name: &str,
+    max_len: u64,
+    totals: &mut Totals,
+    limits: &Limits,
+    mut accept: impl FnMut(VerifiedEntry, usize) -> Result<(), &'static str>,
+) -> Result<(), StoreError> {
+    let file = open_private(path, true, false)?;
+    let len = file.metadata().map_err(io("reading file metadata"))?.len();
+    totals.bytes = totals.bytes.saturating_add(len);
+    if len > max_len || totals.bytes > limits.room_bytes {
+        return Err(corrupt(name, 0, "above its size bound"));
+    }
 
-        let mut entries: Vec<VerifiedEntry> = Vec::new();
-        let mut good_len = 0u64;
-        let mut torn = false;
-        let mut reader = BufReader::new(&file);
-        let limit = MAX_ENTRY_BYTES as u64 + 1;
-        loop {
-            let mut line = Vec::new();
-            let read = reader
-                .by_ref()
-                .take(limit)
-                .read_until(b'\n', &mut line)
-                .map_err(io("reading a feed"))?;
-            if read == 0 {
-                break;
+    let mut number = 0usize;
+    let mut good_len = 0u64;
+    let mut torn = false;
+    let mut reader = BufReader::new(&file);
+    let limit = MAX_ENTRY_BYTES as u64 + 1;
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .by_ref()
+            .take(limit)
+            .read_until(b'\n', &mut line)
+            .map_err(io("reading a feed"))?;
+        if read == 0 {
+            break;
+        }
+        number += 1;
+        if line.last() != Some(&b'\n') {
+            if read as u64 == limit {
+                return Err(corrupt(name, number, "a line above the entry bound"));
             }
-            let number = entries.len() + 1;
-            if line.last() != Some(&b'\n') {
-                if read as u64 == limit {
-                    return Err(corrupt(&name, number, "a line above the entry bound"));
-                }
-                torn = true;
-                break;
-            }
-            line.pop();
-            let entry =
-                verify_entry(&line).map_err(|error| corrupt(&name, number, error.to_string()))?;
-            self.link(key, entries.last(), &entry)
-                .map_err(|reason| corrupt(&name, number, reason))?;
-            self.version = Some(entry.entry().v);
+            torn = true;
+            break;
+        }
+        line.pop();
+        let entry =
+            verify_entry(&line).map_err(|error| corrupt(name, number, error.to_string()))?;
+        accept(entry, number).map_err(|reason| corrupt(name, number, reason))?;
+        good_len += read as u64;
+        totals.entries += 1;
+        if totals.entries > limits.room_entries {
+            return Err(corrupt(name, number, "above the room's entry bound"));
+        }
+    }
+    drop(reader);
+    if torn {
+        file.set_len(good_len)
+            .map_err(io("cutting a torn final line"))?;
+        file.sync_all().map_err(io("syncing a feed"))?;
+    }
+    Ok(())
+}
+
+/// Read one chain file: every entry of `key`, each linked to the one before it.
+fn read_feed(
+    feeds_dir: &Path,
+    key: &FeedKey,
+    room: &RoomId,
+    limits: &Limits,
+    totals: &mut Totals,
+    version: &mut Option<u16>,
+) -> Result<Vec<VerifiedEntry>, StoreError> {
+    let name = key.file_name();
+    let mut entries: Vec<VerifiedEntry> = Vec::new();
+    let mut previous: Option<(EntryHash, u64)> = None;
+    read_lines(
+        &feeds_dir.join(&name),
+        &name,
+        limits.feed_bytes,
+        totals,
+        limits,
+        |entry, _| {
+            link(room, key, version, previous, &entry)?;
+            previous = Some((entry.hash(), entry.entry().seq));
             entries.push(entry);
-            good_len += read as u64;
-            self.entries += 1;
-            if self.entries > MAX_ROOM_ENTRIES {
-                return Err(corrupt(&name, number, "above the room's entry bound"));
-            }
-        }
-        drop(reader);
-        if torn {
-            file.set_len(good_len)
-                .map_err(io("cutting a torn final line"))?;
-            file.sync_all().map_err(io("syncing a feed"))?;
-        }
-        Ok(entries)
-    }
+            Ok(())
+        },
+    )?;
+    Ok(entries)
+}
 
-    /// The rules a feed adds to a verified entry: its place, its chain, its room and version.
-    fn link(
-        &self,
-        key: &FeedKey,
-        previous: Option<&VerifiedEntry>,
-        entry: &VerifiedEntry,
-    ) -> Result<(), &'static str> {
-        let body = entry.entry();
-        if entry.feed_key() != *key {
-            return Err("the entry belongs to another feed");
-        }
-        if entry.room_id() != self.room {
-            return Err("the entry belongs to another room");
-        }
-        if self.version.is_some_and(|version| version != body.v) {
-            return Err("the entry is outside the room's version");
-        }
-        let index = previous.map_or(0, |last| last.entry().seq + 1);
-        if body.seq != index {
-            return Err("the sequence number does not follow the feed");
-        }
-        let expected_prev: Option<EntryHash> = previous.map(VerifiedEntry::hash);
-        if body.prev != expected_prev {
-            return Err("the entry does not chain to its predecessor");
-        }
-        let creator_start = key.membership == *self.room.as_hash() && index == 0;
-        if creator_start != (body.kind == Kind::Genesis) {
-            return Err("genesis is the first entry of the creator feed and only there");
-        }
-        Ok(())
+/// The rules a chain file adds to a verified entry: its place, its chain, its room and version.
+fn link(
+    room: &RoomId,
+    key: &FeedKey,
+    version: &mut Option<u16>,
+    previous: Option<(EntryHash, u64)>,
+    entry: &VerifiedEntry,
+) -> Result<(), &'static str> {
+    let body = entry.entry();
+    if entry.feed_key() != *key {
+        return Err("the entry belongs to another feed");
     }
+    if entry.room_id() != *room {
+        return Err("the entry belongs to another room");
+    }
+    if version.is_some_and(|held| held != body.v) {
+        return Err("the entry is outside the room's version");
+    }
+    let index = previous.map_or(0, |(_, seq)| seq + 1);
+    if body.seq != index {
+        return Err("the sequence number does not follow the feed");
+    }
+    if body.prev != previous.map(|(hash, _)| hash) {
+        return Err("the entry does not chain to its predecessor");
+    }
+    let creator_start = key.membership == *room.as_hash() && index == 0;
+    if creator_start != (body.kind == Kind::Genesis) {
+        return Err("genesis is the first entry of the creator feed and only there");
+    }
+    *version = Some(body.v);
+    Ok(())
+}
+
+/// Read the pending area. A temporary file of an interrupted write was never acknowledged and
+/// is removed; a pending entry that was stored in the meantime (a crash between the two
+/// steps of a promotion) is removed too; every other defect closes the room.
+fn load_pending(
+    dir: &Path,
+    feeds: &mut Feeds,
+    room: &RoomId,
+    profile: Profile,
+) -> Result<(), StoreError> {
+    let mut found: Vec<VerifiedEntry> = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(io("listing the pending area"))? {
+        let item = item.map_err(io("listing the pending area"))?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| corrupt("pending", 0, "a file name is not UTF-8"))?;
+        let path = item.path();
+        let meta = item.metadata().map_err(io("reading file metadata"))?;
+        judge(&path, &meta, false)?;
+        if name.starts_with("pending") && name.ends_with(".tmp") {
+            std::fs::remove_file(&path).map_err(io("removing an interrupted write"))?;
+            continue;
+        }
+        let hash = name
+            .strip_suffix(".json")
+            .and_then(|stem| EntryHash::parse(stem).ok())
+            .ok_or_else(|| corrupt(&name, 0, "not a pending entry name"))?;
+        let bytes = read_private(&path, MAX_ENTRY_BYTES as u64)?;
+        let entry = verify_entry(&bytes).map_err(|error| corrupt(&name, 0, error.to_string()))?;
+        if entry.hash() != hash {
+            return Err(corrupt(&name, 0, "the name is not the entry's hash"));
+        }
+        if entry.room_id() != *room || entry.entry().v != profile.version() {
+            return Err(corrupt(
+                &name,
+                0,
+                "the entry belongs to another room or version",
+            ));
+        }
+        if feeds.holds(&hash) {
+            std::fs::remove_file(&path).map_err(io("removing a stored pending entry"))?;
+            continue;
+        }
+        found.push(entry);
+    }
+    found.sort_by_key(VerifiedEntry::hash);
+    for entry in found {
+        feeds
+            .admit_pending(&entry)
+            .map_err(|error| corrupt("pending", 0, error.to_string()))?;
+        feeds.park(entry);
+    }
+    sync_dir(dir)
+}
+
+/// Read the kept head statements. Their attesters must be the creator or named by a stored
+/// join, as when they were written.
+fn load_heads(room_dir: &Path, feeds: &mut Feeds, room: &RoomId) -> Result<(), StoreError> {
+    let path = room_dir.join(HEADS_FILE);
+    if len_opt(&path)?.is_none() {
+        return Ok(());
+    }
+    let bytes = read_private(&path, MAX_HEADS_FILE)?;
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let heads =
+            verify_heads(line).map_err(|error| corrupt(HEADS_FILE, number, error.to_string()))?;
+        if heads.room() != room || !feeds.knows(heads.attester()) {
+            return Err(corrupt(
+                HEADS_FILE,
+                number,
+                "a statement of another room or of a stranger",
+            ));
+        }
+        feeds
+            .set_mut()
+            .insert_heads(heads)
+            .map_err(|error| corrupt(HEADS_FILE, number, error.to_string()))?;
+    }
+    Ok(())
 }

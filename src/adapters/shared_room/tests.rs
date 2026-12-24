@@ -2,6 +2,7 @@
 //! `RoomStore::create` and `RoomStore::open_verified`; no byte value is pinned as a wire fixture
 //! (captures come with the wire stories).
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
@@ -14,14 +15,23 @@ use ed25519_dalek::SigningKey;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
+use super::evidence::{HeadRef, sign_heads, verify_heads};
+use super::feeds::Limits;
+use super::fold::{EntryStatus, VerifiedSet, VoidReason};
+use super::object::{
+    InviteBody, JoinBody, RefusalReason, RefusedBody, RemoveBody, SignedAcceptance, Terms,
+    TermsBody, UnsignedAcceptance, sign_acceptance,
+};
+use super::store::{Arrival, Draft};
 use super::*;
 use crate::adapters::rap::AgentSigner;
+use crate::domain::models::PeerId;
 
-fn signer(seed: u8) -> AgentSigner {
+pub(super) fn signer(seed: u8) -> AgentSigner {
     AgentSigner::from_signing_key(SigningKey::from_bytes(&[seed; 32]))
 }
 
-fn descriptor(agent: &str) -> MemberDescriptor {
+pub(super) fn descriptor(agent: &str) -> MemberDescriptor {
     MemberDescriptor {
         agent_name: agent.to_owned(),
         domain: "docs".to_owned(),
@@ -63,7 +73,7 @@ fn genesis_unsigned(author: &AgentSigner, at_ms: u64) -> UnsignedEntry {
     }
 }
 
-fn genesis(author: &AgentSigner, at_ms: u64) -> VerifiedEntry {
+pub(super) fn genesis(author: &AgentSigner, at_ms: u64) -> VerifiedEntry {
     let signed = sign_entry(author, genesis_unsigned(author, at_ms)).expect("genesis signs");
     verify_entry(signed.as_bytes()).expect("genesis verifies")
 }
@@ -105,14 +115,14 @@ fn edited(bytes: &[u8], edit: impl FnOnce(&mut Map<String, Value>)) -> Vec<u8> {
     serde_json::to_vec(&value).expect("value encodes")
 }
 
-fn feed_path(data: &Path, entry: &VerifiedEntry) -> PathBuf {
+pub(super) fn feed_path(data: &Path, entry: &VerifiedEntry) -> PathBuf {
     data.join("shared-rooms")
         .join(entry.room_id().to_hex())
         .join("feeds")
         .join(entry.feed_key().file_name())
 }
 
-fn append_line(path: &Path, bytes: &[u8]) {
+pub(super) fn append_line(path: &Path, bytes: &[u8]) {
     let mut file = OpenOptions::new()
         .append(true)
         .open(path)
@@ -135,6 +145,260 @@ fn mode(path: &Path) -> u32 {
         .permissions()
         .mode()
         & 0o777
+}
+
+// ── scenario builders (shared with the fold tests) ───────────────────────────────────────────
+
+pub(super) fn text(words: &str) -> Value {
+    json!({ "text": words })
+}
+
+fn member_descriptor(operator: &str) -> MemberDescriptor {
+    MemberDescriptor {
+        agent_name: format!("{operator}-agent"),
+        domain: "docs".to_owned(),
+        operator_label: operator.to_owned(),
+        home_relay: None,
+        own_limit: Budget {
+            tokens: Some(5_000),
+            cost_micros: None,
+        },
+        supported_versions: vec![1],
+    }
+}
+
+pub(super) fn invite_body(invitee: &AgentSigner, terms: &Terms) -> Value {
+    InviteBody {
+        invitee: invitee.identity().peer_id.clone(),
+        invitee_key: URL_SAFE_NO_PAD.encode(&invitee.identity().public_key),
+        invitee_relay: Some("https://relay.example".to_owned()),
+        terms_digest: terms.digest(),
+        issued_ms: 5,
+    }
+    .to_value()
+    .expect("invite body encodes")
+}
+
+pub(super) fn acceptance(
+    invitee: &AgentSigner,
+    invite: &VerifiedEntry,
+    digest: Hash32,
+    operator: &str,
+) -> SignedAcceptance {
+    sign_acceptance(
+        invitee,
+        1,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: digest,
+            descriptor: member_descriptor(operator),
+        },
+    )
+    .expect("acceptance signs")
+}
+
+pub(super) fn join_body(acceptance: &SignedAcceptance) -> Value {
+    JoinBody {
+        acceptance: acceptance.clone(),
+    }
+    .to_value()
+    .expect("join body encodes")
+}
+
+pub(super) fn remove_body(target: &PeerId) -> Value {
+    RemoveBody {
+        target: target.clone(),
+    }
+    .to_value()
+    .expect("remove body encodes")
+}
+
+pub(super) fn terms_body(topic: &str, budget: Budget) -> Value {
+    TermsBody {
+        topic: topic.to_owned(),
+        budget,
+    }
+    .to_value()
+    .expect("terms body encodes")
+}
+
+pub(super) fn refused_body(target: &VerifiedEntry, reason: RefusalReason) -> Value {
+    RefusedBody {
+        target: target.hash(),
+        reason,
+    }
+    .to_value()
+    .expect("refused body encodes")
+}
+
+pub(super) fn tokens(count: u64) -> Budget {
+    Budget {
+        tokens: Some(count),
+        cost_micros: None,
+    }
+}
+
+/// One author's chain: signs each next entry on top of the last.
+pub(super) struct Chain {
+    pub signer: AgentSigner,
+    room: RoomId,
+    key: FeedKey,
+    join: Option<EntryHash>,
+    last: Option<VerifiedEntry>,
+}
+
+impl Chain {
+    pub(super) fn creator(signer: AgentSigner, genesis: &VerifiedEntry) -> Self {
+        Self {
+            signer,
+            room: genesis.room_id(),
+            key: genesis.feed_key(),
+            join: None,
+            last: Some(genesis.clone()),
+        }
+    }
+
+    pub(super) fn member(signer: AgentSigner, join: &VerifiedEntry) -> Self {
+        let key = FeedKey::member(signer.identity().peer_id.clone(), &join.hash());
+        Self {
+            signer,
+            room: join.room_id(),
+            key,
+            join: Some(join.hash()),
+            last: None,
+        }
+    }
+
+    pub(super) fn peer(&self) -> PeerId {
+        self.signer.identity().peer_id.clone()
+    }
+
+    pub(super) fn key(&self) -> &FeedKey {
+        &self.key
+    }
+
+    /// The next entry on top of the last, not yet part of the chain. `deps` are entries of
+    /// other feeds in the author's causal past; a member's first entry adds its join.
+    pub(super) fn build(&self, deps: &[&VerifiedEntry], kind: Kind, body: Value) -> VerifiedEntry {
+        let seq = self.last.as_ref().map_or(0, |prev| prev.entry().seq + 1);
+        let mut hashes: Vec<EntryHash> = deps.iter().map(|dep| dep.hash()).collect();
+        if seq == 0 {
+            hashes.extend(self.join);
+        }
+        hashes.sort();
+        hashes.dedup();
+        let signed = sign_entry(
+            &self.signer,
+            UnsignedEntry {
+                v: 1,
+                room: Some(self.room),
+                author: self.peer(),
+                membership: Some(self.key.membership),
+                seq,
+                prev: self.last.as_ref().map(VerifiedEntry::hash),
+                deps: hashes,
+                actor: Actor::Operator,
+                at_ms: seq + 2,
+                kind,
+                body,
+            },
+        )
+        .expect("entry signs");
+        verify_entry(signed.as_bytes()).expect("entry verifies")
+    }
+
+    /// Make `entry` the last of the chain.
+    pub(super) fn adopt(&mut self, entry: &VerifiedEntry) {
+        self.last = Some(entry.clone());
+    }
+
+    pub(super) fn push(
+        &mut self,
+        deps: &[&VerifiedEntry],
+        kind: Kind,
+        body: Value,
+    ) -> VerifiedEntry {
+        let entry = self.build(deps, kind, body);
+        self.adopt(&entry);
+        entry
+    }
+
+    pub(super) fn say(&mut self, deps: &[&VerifiedEntry], words: &str) -> VerifiedEntry {
+        self.push(deps, Kind::Chat, text(words))
+    }
+}
+
+/// A room with its creator, Kira, who admits members one at a time.
+pub(super) struct Scene {
+    pub genesis: VerifiedEntry,
+    pub kira: Chain,
+    pub terms: Terms,
+}
+
+impl Scene {
+    pub(super) fn new() -> Self {
+        let kira = signer(1);
+        let root = genesis(&kira, 10);
+        let terms = GenesisBody::from_value(&root.entry().body, 1)
+            .expect("genesis body reads")
+            .terms();
+        Self {
+            kira: Chain::creator(kira, &root),
+            genesis: root,
+            terms,
+        }
+    }
+
+    pub(super) fn room(&self) -> RoomId {
+        self.genesis.room_id()
+    }
+
+    /// Kira invites `who` on the current terms; `who` accepts; Kira appends the join.
+    pub(super) fn admit(
+        &mut self,
+        who: &AgentSigner,
+        operator: &str,
+    ) -> (VerifiedEntry, VerifiedEntry) {
+        let invite = self
+            .kira
+            .push(&[], Kind::Invite, invite_body(who, &self.terms));
+        let accepted = acceptance(who, &invite, self.terms.digest(), operator);
+        let join = self.kira.push(&[], Kind::Join, join_body(&accepted));
+        (invite, join)
+    }
+
+    /// Kira sets new terms and remembers them.
+    pub(super) fn change_terms(&mut self, topic: &str, budget: Budget) -> VerifiedEntry {
+        let entry = self.kira.push(&[], Kind::Terms, terms_body(topic, budget));
+        self.terms.topic = topic.to_owned();
+        self.terms.budget = budget;
+        entry
+    }
+}
+
+pub(super) fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for at in 0..items.len() {
+        let mut rest = items.to_vec();
+        let head = rest.remove(at);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, head.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// The set holding `genesis` and `entries`.
+pub(super) fn set_of(genesis: &VerifiedEntry, entries: &[&VerifiedEntry]) -> VerifiedSet {
+    let mut set = VerifiedSet::new(genesis).expect("a genesis opens a set");
+    for entry in entries {
+        set.insert((*entry).clone()).expect("same room");
+    }
+    set
 }
 
 // ── objects ──────────────────────────────────────────────────────────────────────────────────
@@ -531,8 +795,8 @@ fn create_then_reopen_gives_the_same_room_with_a_stable_id() {
         assert_eq!(store.profile().version(), 1);
         assert_eq!(store.genesis().bytes(), genesis.bytes());
         assert_eq!(store.genesis().room_id(), room);
-        assert_eq!(store.feeds().len(), 1);
-        assert_eq!(store.feeds()[&genesis.feed_key()].len(), 1);
+        assert_eq!(store.feed_keys().count(), 1);
+        assert_eq!(store.feed(&genesis.feed_key()).count(), 1);
     }
 
     assert_eq!(bound_room(data, "session-a").expect("scan"), Some(room));
@@ -662,8 +926,10 @@ fn appended_entries_come_back_in_order() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (genesis, first, second, _) = room_with_two_chats(dir.path());
     let store = RoomStore::open_verified(dir.path(), &genesis.room_id()).expect("room opens");
-    let feed = &store.feeds()[&genesis.feed_key()];
-    let hashes: Vec<EntryHash> = feed.iter().map(VerifiedEntry::hash).collect();
+    let hashes: Vec<EntryHash> = store
+        .feed(&genesis.feed_key())
+        .map(VerifiedEntry::hash)
+        .collect();
     assert_eq!(hashes, vec![genesis.hash(), first.hash(), second.hash()]);
 }
 
@@ -690,14 +956,14 @@ fn a_torn_final_line_is_dropped_and_nothing_else() {
 
     for _ in 0..2 {
         let store = RoomStore::open_verified(data, &room).expect("a torn tail recovers");
-        assert_eq!(store.feeds()[&genesis.feed_key()].len(), 2);
+        assert_eq!(store.feed(&genesis.feed_key()).count(), 2);
         assert_eq!(std::fs::read(&path).expect("feed reads"), intact);
     }
 
     // A complete line that was written whole after the recovery is accepted again.
     append_line(&path, second.bytes());
     let store = RoomStore::open_verified(data, &room).expect("room opens");
-    assert_eq!(store.feeds()[&genesis.feed_key()].len(), 3);
+    assert_eq!(store.feed(&genesis.feed_key()).count(), 3);
 }
 
 #[test]
@@ -883,4 +1149,926 @@ fn a_linked_rooms_directory_is_refused_before_anything_is_created() {
         Err(StoreError::Unsafe { .. })
     ));
     assert_eq!(std::fs::read_dir(&real).expect("lists").count(), 0);
+}
+
+// ── bodies of the remaining kinds ────────────────────────────────────────────────────────────
+
+fn creator_entry(scene: &Scene, kind: Kind, body: Value) -> UnsignedEntry {
+    UnsignedEntry {
+        v: 1,
+        room: Some(scene.room()),
+        author: scene.kira.peer(),
+        membership: Some(*scene.room().as_hash()),
+        seq: 1,
+        prev: Some(scene.genesis.hash()),
+        deps: Vec::new(),
+        actor: Actor::Operator,
+        at_ms: 2,
+        kind,
+        body,
+    }
+}
+
+fn signs(scene: &Scene, kind: Kind, body: Value) -> Result<SignedEntry, ObjectError> {
+    sign_entry(&signer(1), creator_entry(scene, kind, body))
+}
+
+fn with_field(body: Value, name: &str, value: Value) -> Value {
+    let mut fields = body.as_object().expect("an object body").clone();
+    fields.insert(name.to_owned(), value);
+    Value::Object(fields)
+}
+
+fn without_field(body: Value, name: &str) -> Value {
+    let mut fields = body.as_object().expect("an object body").clone();
+    fields.remove(name);
+    Value::Object(fields)
+}
+
+#[test]
+fn an_invite_body_is_closed_and_binds_the_invitee_to_its_key() {
+    let scene = Scene::new();
+    let mina = signer(2);
+    let good = invite_body(&mina, &scene.terms);
+    signs(&scene, Kind::Invite, good.clone()).expect("a well-formed invite signs");
+
+    let other_key = URL_SAFE_NO_PAD.encode(&signer(3).identity().public_key);
+    for bad in [
+        with_field(good.clone(), "role", json!("operator")),
+        without_field(good.clone(), "terms_digest"),
+        without_field(good.clone(), "invitee_relay"),
+        with_field(good.clone(), "invitee_key", json!(other_key)),
+        with_field(good.clone(), "invitee_key", json!("short")),
+        with_field(good.clone(), "invitee_relay", json!("two\nlines")),
+        with_field(good.clone(), "invitee_relay", json!("r".repeat(257))),
+        with_field(good.clone(), "invitee_relay", json!("")),
+        with_field(good.clone(), "terms_digest", json!("ABC")),
+        with_field(good.clone(), "issued_ms", json!(-1)),
+        with_field(good.clone(), "invitee", json!("not-a-peer")),
+        json!([]),
+    ] {
+        assert!(signs(&scene, Kind::Invite, bad.clone()).is_err(), "{bad}");
+    }
+    let no_relay = with_field(good, "invitee_relay", Value::Null);
+    signs(&scene, Kind::Invite, no_relay).expect("a null relay is allowed");
+}
+
+#[test]
+fn a_join_wraps_the_acceptance_unchanged_and_the_acceptance_is_signed_by_the_joiner() {
+    let scene = Scene::new();
+    let mina = signer(2);
+    let invite = Chain::creator(signer(1), &scene.genesis).build(
+        &[],
+        Kind::Invite,
+        invite_body(&mina, &scene.terms),
+    );
+    let accepted = acceptance(&mina, &invite, scene.terms.digest(), "Mina");
+    signs(&scene, Kind::Join, join_body(&accepted)).expect("a wrapped acceptance signs");
+
+    let mut other_operator = accepted.clone();
+    other_operator.descriptor.operator_label = "Someone else".to_owned();
+    let mut other_digest = accepted.clone();
+    other_digest.terms_digest = Hash32::of(b"other terms");
+    let mut other_invite = accepted.clone();
+    other_invite.invite = EntryHash::from_hash(Hash32::of(b"other invite"));
+    let mut other_joiner = accepted.clone();
+    other_joiner.joiner = signer(3).identity().peer_id.clone();
+    let mut bad_version = accepted.clone();
+    bad_version.descriptor.supported_versions = vec![2];
+    for bad in [
+        other_operator,
+        other_digest,
+        other_invite,
+        other_joiner,
+        bad_version,
+    ] {
+        assert!(
+            signs(&scene, Kind::Join, join_body(&bad)).is_err(),
+            "a changed statement must not verify"
+        );
+    }
+    let good = join_body(&accepted);
+    for bad in [
+        json!({}),
+        with_field(good.clone(), "note", json!("x")),
+        json!({ "acceptance": with_field(good["acceptance"].clone(), "extra", json!(1)) }),
+        json!({ "acceptance": without_field(good["acceptance"].clone(), "sig") }),
+    ] {
+        assert!(signs(&scene, Kind::Join, bad).is_err());
+    }
+    // The statement is bound to the invite and the terms it names, not to a room entry.
+    assert_eq!(accepted.invite, invite.hash());
+    assert_eq!(accepted.terms_digest, scene.terms.digest());
+    assert!(
+        sign_acceptance(
+            &mina,
+            2,
+            UnsignedAcceptance {
+                invite: invite.hash(),
+                terms_digest: scene.terms.digest(),
+                descriptor: accepted.descriptor.clone(),
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn leave_remove_terms_and_refused_bodies_are_closed() {
+    let scene = Scene::new();
+    signs(&scene, Kind::Leave, json!({})).expect("a leave has no fields");
+    for bad in [
+        json!({"why": "tired"}),
+        json!([]),
+        json!(null),
+        json!("leave"),
+    ] {
+        assert!(signs(&scene, Kind::Leave, bad).is_err());
+    }
+
+    let target = signer(2).identity().peer_id.clone();
+    signs(&scene, Kind::Remove, remove_body(&target)).expect("a removal names its target");
+    for bad in [
+        json!({}),
+        json!({"target": "nobody"}),
+        with_field(remove_body(&target), "reason", json!("spam")),
+    ] {
+        assert!(signs(&scene, Kind::Remove, bad).is_err());
+    }
+
+    let good = terms_body("a topic", tokens(10));
+    signs(&scene, Kind::Terms, good.clone()).expect("terms sign");
+    for bad in [
+        without_field(good.clone(), "budget"),
+        with_field(good.clone(), "name", json!("renamed")),
+        terms_body("two\nlines", tokens(10)),
+        terms_body(&"t".repeat(101), tokens(10)),
+        terms_body("topic", tokens(0)),
+        terms_body(
+            "topic",
+            Budget {
+                tokens: None,
+                cost_micros: None,
+            },
+        ),
+    ] {
+        assert!(signs(&scene, Kind::Terms, bad).is_err());
+    }
+
+    let refused = refused_body(&scene.genesis, RefusalReason::NotMember);
+    signs(&scene, Kind::Refused, refused.clone()).expect("a refusal names entry and reason");
+    for bad in [
+        with_field(refused.clone(), "reason", json!("because I said so")),
+        with_field(refused.clone(), "target", json!("xyz")),
+        without_field(refused.clone(), "reason"),
+        with_field(refused, "detail", json!("free text")),
+    ] {
+        assert!(signs(&scene, Kind::Refused, bad).is_err());
+    }
+}
+
+#[test]
+fn the_terms_digest_changes_with_every_term_and_keeps_dimensions_apart() {
+    let scene = Scene::new();
+    let base = scene.terms.clone();
+    let mut digests = vec![base.digest()];
+    let mut renamed = base.clone();
+    renamed.name.push('!');
+    let mut retopic = base.clone();
+    retopic.topic.push('!');
+    let mut tokens_only = base.clone();
+    tokens_only.budget = Budget {
+        tokens: Some(5),
+        cost_micros: None,
+    };
+    let mut money_only = base.clone();
+    money_only.budget = Budget {
+        tokens: None,
+        cost_micros: Some(5),
+    };
+    for changed in [renamed, retopic, tokens_only, money_only] {
+        digests.push(changed.digest());
+    }
+    digests.sort();
+    digests.dedup();
+    assert_eq!(digests.len(), 5);
+    assert_eq!(base.digest(), scene.terms.clone().digest());
+}
+
+// ── ingest ───────────────────────────────────────────────────────────────────────────────────
+
+fn open_room(data: &Path, scene: &Scene) -> RoomStore {
+    RoomStore::create(data, "session-a", &scene.genesis).expect("room creates");
+    RoomStore::open_verified(data, &scene.room()).expect("room opens")
+}
+
+fn open_small(data: &Path, scene: &Scene, limits: Limits) -> RoomStore {
+    RoomStore::create(data, "session-a", &scene.genesis).expect("room creates");
+    RoomStore::open_with(data, &scene.room(), limits).expect("room opens")
+}
+
+/// Every file of the room that holds record, by relative name.
+fn snapshot(data: &Path, room: &RoomId) -> BTreeMap<String, Vec<u8>> {
+    let dir = data.join("shared-rooms").join(room.to_hex());
+    let mut out = BTreeMap::new();
+    for sub in ["feeds", "pending"] {
+        for item in std::fs::read_dir(dir.join(sub)).expect("lists") {
+            let item = item.expect("entry");
+            let name = format!("{sub}/{}", item.file_name().to_string_lossy());
+            out.insert(name, std::fs::read(item.path()).expect("reads"));
+        }
+    }
+    for name in ["forks.jsonl", "heads.jsonl"] {
+        if let Ok(bytes) = std::fs::read(dir.join(name)) {
+            out.insert(name.to_owned(), bytes);
+        }
+    }
+    out
+}
+
+fn pending_files(data: &Path, room: &RoomId) -> usize {
+    std::fs::read_dir(
+        data.join("shared-rooms")
+            .join(room.to_hex())
+            .join("pending"),
+    )
+    .expect("lists")
+    .count()
+}
+
+/// Kira, Mina and her first post, and Kira's removal of Mina that has not seen that post.
+struct Concurrent {
+    scene: Scene,
+    entries: Vec<VerifiedEntry>,
+}
+
+fn concurrent_removal() -> Concurrent {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let post = chain.say(&[], "hello");
+    let removal = scene
+        .kira
+        .push(&[], Kind::Remove, remove_body(&chain.peer()));
+    Concurrent {
+        scene,
+        entries: vec![invite, join, post, removal],
+    }
+}
+
+#[test]
+fn every_arrival_order_through_the_store_gives_one_room_on_disk() {
+    let case = concurrent_removal();
+    let mut first: Option<(super::fold::Projection, BTreeMap<String, Vec<u8>>)> = None;
+    for order in permutations(&case.entries) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_room(dir.path(), &case.scene);
+        for entry in order {
+            store.ingest(entry).expect("ingests");
+        }
+        assert_eq!(store.pending_len(), 0);
+        assert_eq!(pending_files(dir.path(), &case.scene.room()), 0);
+        let found = (store.projection(), snapshot(dir.path(), &case.scene.room()));
+        // A reopened store is the same room again.
+        let reopened =
+            RoomStore::open_verified(dir.path(), &case.scene.room()).expect("room reopens");
+        assert_eq!(reopened.projection(), found.0);
+        match &first {
+            None => first = Some(found),
+            Some(known) => assert_eq!(*known, found),
+        }
+    }
+    let (projection, _) = first.expect("an order ran");
+    let post = &case.entries[2];
+    let removal = &case.entries[3];
+    assert_eq!(
+        projection.status(&post.hash()),
+        Some(EntryStatus::Void(super::fold::Void {
+            reason: VoidReason::Removed,
+            by: Some(removal.hash())
+        }))
+    );
+}
+
+#[test]
+fn an_entry_waits_outside_the_projection_until_its_cause_is_stored() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let post = chain.say(&[], "hello");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+
+    let waiting = store.ingest(post.clone()).expect("a waiting entry is kept");
+    assert_eq!(waiting.arrival, Arrival::Pending);
+    assert!(waiting.stored.is_empty() && !waiting.changed());
+    assert_eq!(store.pending_len(), 1);
+    assert_eq!(pending_files(dir.path(), &scene.room()), 1);
+    assert!(store.set().get(&post.hash()).is_none());
+    assert!(store.projection().posts().is_empty());
+
+    assert_eq!(
+        store.ingest(invite).expect("ingests").arrival,
+        Arrival::Stored
+    );
+    // The join completes the post's past: it is stored with it, in that order.
+    let done = store.ingest(join.clone()).expect("ingests");
+    assert_eq!(done.arrival, Arrival::Stored);
+    assert_eq!(done.stored, vec![join.hash(), post.hash()]);
+    assert_eq!(store.pending_len(), 0);
+    assert_eq!(pending_files(dir.path(), &scene.room()), 0);
+    assert_eq!(store.projection().posts().len(), 1);
+}
+
+#[test]
+fn a_repeated_entry_changes_nothing() {
+    let case = concurrent_removal();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &case.scene);
+    for entry in &case.entries {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    // One more entry that is still waiting for its predecessor.
+    let mut far = Chain::member(signer(2), &case.entries[1]);
+    far.adopt(&case.entries[2]);
+    let _skipped = far.say(&[], "skipped");
+    let waiting = far.say(&[], "waiting");
+    assert_eq!(
+        store.ingest(waiting.clone()).expect("waits").arrival,
+        Arrival::Pending
+    );
+
+    let projection = store.projection();
+    let files = snapshot(dir.path(), &case.scene.room());
+    let pending = store.pending_len();
+    for entry in case.entries.iter().chain([&waiting, &case.scene.genesis]) {
+        let delta = store.ingest(entry.clone()).expect("a repeat is accepted");
+        assert_eq!(delta.arrival, Arrival::Repeat);
+        assert!(delta.stored.is_empty());
+    }
+    assert_eq!(store.projection(), projection);
+    assert_eq!(snapshot(dir.path(), &case.scene.room()), files);
+    assert_eq!(store.pending_len(), pending);
+}
+
+#[test]
+fn a_fork_is_kept_as_evidence_whichever_branch_arrives_first() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let before = chain.say(&[], "before");
+    let left = chain.build(&[], Kind::Chat, text("left"));
+    let right = chain.build(&[], Kind::Chat, text("right"));
+    let mut projections = Vec::new();
+    for (first, second) in [(&left, &right), (&right, &left)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_room(dir.path(), &scene);
+        for entry in [&invite, &join, &before, first] {
+            store.ingest(entry.clone()).expect("ingests");
+        }
+        let delta = store.ingest(second.clone()).expect("the fork is kept");
+        assert_eq!(delta.arrival, Arrival::Forked);
+        assert_eq!(delta.stored, vec![second.hash()]);
+        let evidence: Vec<EntryHash> = store.fork_evidence().map(VerifiedEntry::hash).collect();
+        assert_eq!(evidence, vec![second.hash()]);
+        let projection = store.projection();
+        assert_eq!(projection.equivocations().len(), 1);
+        let reopened =
+            RoomStore::open_verified(dir.path(), &scene.room()).expect("a forked room reopens");
+        assert_eq!(reopened.projection(), projection);
+        assert_eq!(reopened.fork_evidence().count(), 1);
+        projections.push(projection);
+    }
+    assert_eq!(projections[0], projections[1]);
+}
+
+#[test]
+fn an_entry_of_another_room_or_a_contradicting_chain_is_refused() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    store.ingest(invite.clone()).expect("ingests");
+
+    let other = genesis(&signer(1), 99);
+    let foreign = Chain::creator(signer(1), &other).build(&[], Kind::Chat, text("x"));
+    assert!(matches!(
+        store.ingest(foreign),
+        Err(StoreError::OutsideRoom)
+    ));
+    assert!(matches!(store.ingest(other), Err(StoreError::OutsideRoom)));
+
+    // A member entry whose dependency is an entry of its own feed contradicts the record.
+    let mut chain = Chain::member(signer(2), &join);
+    store.ingest(join.clone()).expect("ingests");
+    let first = chain.say(&[], "one");
+    store.ingest(first.clone()).expect("ingests");
+    let second = chain.build(&[&first], Kind::Chat, text("two"));
+    assert!(matches!(store.ingest(second), Err(StoreError::BadChain(_))));
+    assert_eq!(store.projection().posts().len(), 1);
+}
+
+#[test]
+fn a_full_room_and_a_full_pending_area_still_accept_a_removal() {
+    // A room of ten entries keeps three for authority: ordinary entries stop at seven.
+    let mut scene = Scene::new();
+    let (ia, ja) = scene.admit(&signer(2), "Mina");
+    let (ib, jb) = scene.admit(&signer(3), "Joon");
+    let mut mina = Chain::member(signer(2), &ja);
+    let mut joon = Chain::member(signer(3), &jb);
+    let p0 = mina.say(&[], "p0");
+    let q0 = joon.say(&[], "q0");
+    let p1 = mina.say(&[], "p1");
+    let q1 = joon.say(&[], "q1");
+    let removal = scene
+        .kira
+        .push(&[&p1], Kind::Remove, remove_body(&mina.peer()));
+    let limits = Limits {
+        room_entries: 10,
+        room_reserve_entries: 3,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    for entry in [&ia, &ja, &ib, &jb, &p0, &q0] {
+        store.ingest(entry.clone()).expect("fits");
+    }
+    // The room holds seven entries: full for posts.
+    assert!(matches!(
+        store.ingest(p1.clone()),
+        Err(StoreError::Quota("room"))
+    ));
+    assert!(store.set().get(&p1.hash()).is_none());
+
+    // The removal depends on that post. It waits, and the post it waits for may now use the
+    // reserve; an unrelated post may not.
+    let waiting = store.ingest(removal.clone()).expect("a removal is kept");
+    assert_eq!(waiting.arrival, Arrival::Pending);
+    assert!(matches!(
+        store.ingest(q1.clone()),
+        Err(StoreError::Quota("room"))
+    ));
+    let done = store.ingest(p1.clone()).expect("the needed post fits");
+    assert_eq!(done.stored, vec![p1.hash(), removal.hash()]);
+    assert!(matches!(
+        store.projection().members()[1].state,
+        super::fold::MemberState::Removed { .. }
+    ));
+    assert_eq!(
+        store.projection().status(&p1.hash()),
+        Some(EntryStatus::Valid)
+    );
+
+    // Authority keeps the reserve to the bound, and not a byte past it.
+    let terms = scene.change_terms("later", tokens(9));
+    store
+        .ingest(terms)
+        .expect("the last place is for authority");
+    assert!(matches!(store.ingest(q1), Err(StoreError::Quota("room"))));
+    let one_more = scene.change_terms("later still", tokens(8));
+    assert!(matches!(
+        store.ingest(one_more),
+        Err(StoreError::Quota("room"))
+    ));
+}
+
+#[test]
+fn a_feed_bound_holds_back_ordinary_entries_but_not_a_leave() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut mina = Chain::member(signer(2), &join);
+    let p0 = mina.say(&[], "p0");
+    let p1 = mina.say(&[], "p1");
+    let leave = mina.push(&[], Kind::Leave, json!({}));
+    let limits = Limits {
+        feed_entries: 3,
+        feed_reserve_entries: 1,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    for entry in [&invite, &join, &p0, &p1] {
+        store.ingest(entry.clone()).expect("fits");
+    }
+    // The feed holds two entries: the third place is the reserve's.
+    let mut tail = Chain::member(signer(2), &join);
+    tail.adopt(&p1);
+    let p2 = tail.say(&[], "p2");
+    assert!(matches!(store.ingest(p2), Err(StoreError::Quota("feed"))));
+    store.ingest(leave).expect("a leave uses the reserve");
+}
+
+#[test]
+fn a_full_pending_area_keeps_its_reserve_for_authority() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut mina = Chain::member(signer(2), &join);
+    let posts: Vec<VerifiedEntry> = (0..6).map(|n| mina.say(&[], &format!("p{n}"))).collect();
+    let removal = scene
+        .kira
+        .push(&[&posts[5]], Kind::Remove, remove_body(&mina.peer()));
+    let limits = Limits {
+        pending_objects: 4,
+        pending_reserve_objects: 2,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    store.ingest(invite).expect("ingests");
+    store.ingest(join).expect("ingests");
+
+    // Posts whose predecessors are missing wait; two fit as ordinary entries.
+    for waiting in [&posts[3], &posts[4]] {
+        let delta = store.ingest(waiting.clone()).expect("waits");
+        assert_eq!(delta.arrival, Arrival::Pending);
+    }
+    assert!(matches!(
+        store.ingest(posts[2].clone()),
+        Err(StoreError::Quota("pending area"))
+    ));
+    // The removal waits for the last post and takes the reserve; so does that post.
+    let delta = store.ingest(removal.clone()).expect("the removal is kept");
+    assert_eq!(delta.arrival, Arrival::Pending);
+    assert_eq!(
+        store.ingest(posts[5].clone()).expect("needed").arrival,
+        Arrival::Pending
+    );
+    assert_eq!(store.pending_len(), 4);
+    assert_eq!(pending_files(dir.path(), &scene.room()), 4);
+    // The pending area is full for everyone now.
+    assert!(matches!(
+        store.ingest(posts[2].clone()),
+        Err(StoreError::Quota("pending area"))
+    ));
+}
+
+// ── crash recovery ───────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_crash_between_append_and_reply_recovers_to_the_same_state() {
+    let case = concurrent_removal();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let (projection, files) = {
+        let mut store = open_room(data, &case.scene);
+        for entry in &case.entries {
+            // The entry is durable when this returns; the reply is then lost with the process.
+            store.ingest(entry.clone()).expect("ingests");
+        }
+        (store.projection(), snapshot(data, &case.scene.room()))
+    };
+    let mut store = RoomStore::open_verified(data, &case.scene.room()).expect("room reopens");
+    assert_eq!(store.projection(), projection);
+    assert_eq!(snapshot(data, &case.scene.room()), files);
+    // The sender, never told, sends again: nothing changes.
+    for entry in &case.entries {
+        assert_eq!(
+            store.ingest(entry.clone()).expect("repeat").arrival,
+            Arrival::Repeat
+        );
+    }
+    assert_eq!(snapshot(data, &case.scene.room()), files);
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("file creates");
+    file.write_all(bytes).expect("file writes");
+}
+
+#[test]
+fn a_crash_inside_a_promotion_is_finished_by_the_next_open() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let post = chain.say(&[], "hello");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let room = scene.room();
+    let pending_path = data
+        .join("shared-rooms")
+        .join(room.to_hex())
+        .join("pending")
+        .join(format!("{}.json", post.hash()));
+
+    // Crash after the entry was appended but before its pending file was removed.
+    let mut store = open_room(data, &scene);
+    store.ingest(invite.clone()).expect("ingests");
+    store.ingest(post.clone()).expect("waits");
+    let parked = std::fs::read(&pending_path).expect("the pending file is there");
+    store.ingest(join.clone()).expect("promotes");
+    drop(store);
+    assert!(!pending_path.exists());
+    write_private(&pending_path, &parked);
+    let store = RoomStore::open_verified(data, &room).expect("the leftover is cleaned");
+    assert_eq!(store.pending_len(), 0);
+    assert!(!pending_path.exists());
+    assert_eq!(store.projection().posts().len(), 1);
+    assert_eq!(store.feed(chain.key()).count(), 1);
+    drop(store);
+
+    // Crash after the cause was stored but before the waiting entry was promoted.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let mut store = open_room(data, &scene);
+    store.ingest(invite).expect("ingests");
+    store.ingest(join).expect("ingests");
+    drop(store);
+    let pending_path = data
+        .join("shared-rooms")
+        .join(room.to_hex())
+        .join("pending")
+        .join(format!("{}.json", post.hash()));
+    write_private(&pending_path, post.bytes());
+    let store = RoomStore::open_verified(data, &room).expect("the open promotes it");
+    assert_eq!(store.pending_len(), 0);
+    assert!(!pending_path.exists());
+    assert_eq!(store.projection().posts().len(), 1);
+}
+
+#[test]
+fn a_damaged_pending_file_or_one_of_a_stranger_closes_the_room() {
+    let mut scene = Scene::new();
+    let (_, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let post = chain.say(&[], "hello");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    drop(open_room(data, &scene));
+    let pending = data
+        .join("shared-rooms")
+        .join(scene.room().to_hex())
+        .join("pending");
+
+    // A name that is not the entry's hash.
+    let wrong = pending.join(format!("{}.json", scene.genesis.hash()));
+    write_private(&wrong, post.bytes());
+    assert!(matches!(
+        RoomStore::open_verified(data, &scene.room()),
+        Err(StoreError::Corrupt { .. })
+    ));
+    std::fs::remove_file(&wrong).expect("removes");
+
+    // An entry of another room.
+    let other = genesis(&signer(1), 99);
+    let foreign = Chain::creator(signer(1), &other).build(&[], Kind::Chat, text("x"));
+    let misfiled = pending.join(format!("{}.json", foreign.hash()));
+    write_private(&misfiled, foreign.bytes());
+    assert!(matches!(
+        RoomStore::open_verified(data, &scene.room()),
+        Err(StoreError::Corrupt { .. })
+    ));
+    assert!(misfiled.exists(), "a closed room keeps its files");
+}
+
+// ── writing as this host's agent ─────────────────────────────────────────────────────────────
+
+fn draft(kind: Kind, body: Value) -> Draft {
+    Draft {
+        actor: Actor::Operator,
+        at_ms: 1_000,
+        kind,
+        body,
+    }
+}
+
+#[test]
+fn append_local_builds_position_and_dependencies_from_this_copy() {
+    let scene = Scene::new();
+    let (kira, mina) = (signer(1), signer(2));
+    let kira_dir = tempfile::tempdir().expect("tempdir");
+    let mina_dir = tempfile::tempdir().expect("tempdir");
+    let mut host = open_room(kira_dir.path(), &scene);
+    let mut guest = open_room(mina_dir.path(), &scene);
+
+    let invite = host
+        .append_local(&kira, draft(Kind::Invite, invite_body(&mina, &scene.terms)))
+        .expect("the creator invites");
+    assert_eq!(invite.entry().seq, 1);
+    assert_eq!(invite.entry().prev, Some(scene.genesis.hash()));
+    assert!(invite.entry().deps.is_empty());
+    let accepted = acceptance(&mina, &invite, scene.terms.digest(), "Mina");
+    let join = host
+        .append_local(&kira, draft(Kind::Join, join_body(&accepted)))
+        .expect("the creator confirms");
+
+    // Mina's host holds the proof closure, then writes its first entry: seq 0, at her
+    // membership, with the join among its dependencies.
+    guest.ingest(invite.clone()).expect("ingests");
+    guest.ingest(join.clone()).expect("ingests");
+    let first = guest
+        .append_local(&mina, draft(Kind::Chat, text("hello from Mina")))
+        .expect("a member writes");
+    assert_eq!(first.entry().seq, 0);
+    assert_eq!(first.entry().prev, None);
+    assert_eq!(first.entry().membership, Some(*join.hash().as_hash()));
+    assert_eq!(first.entry().deps, vec![join.hash()]);
+    let second = guest
+        .append_local(&mina, draft(Kind::Chat, text("again")))
+        .expect("a member writes");
+    assert_eq!(second.entry().prev, Some(first.hash()));
+    assert!(second.entry().deps.is_empty(), "no other feed changed");
+
+    // Kira receives them. Her next entry names the head that changed, once.
+    host.ingest(first.clone()).expect("ingests");
+    host.ingest(second.clone()).expect("ingests");
+    let note = host
+        .append_local(&kira, draft(Kind::Chat, text("welcome")))
+        .expect("the creator posts");
+    assert_eq!(note.entry().deps, vec![second.hash()]);
+    let next = host
+        .append_local(&kira, draft(Kind::Chat, text("and")))
+        .expect("the creator posts");
+    assert!(next.entry().deps.is_empty());
+    let projection = host.projection();
+    assert_eq!(projection.posts().len(), 4);
+    assert!(
+        projection
+            .posts()
+            .iter()
+            .all(|post| post.status == EntryStatus::Valid)
+    );
+    drop(host);
+    let reopened = RoomStore::open_verified(kira_dir.path(), &scene.room()).expect("reopens");
+    assert_eq!(reopened.projection(), projection);
+}
+
+#[test]
+fn append_local_refuses_what_the_fold_would_void_and_writes_nothing() {
+    let mut scene = Scene::new();
+    let (kira, mina) = (signer(1), signer(2));
+    let (invite, join) = scene.admit(&mina, "Mina");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let mut store = open_room(data, &scene);
+    store.ingest(invite).expect("ingests");
+    store.ingest(join).expect("ingests");
+    let files = snapshot(data, &scene.room());
+    let projection = store.projection();
+
+    // The creator cannot remove herself or leave.
+    assert!(matches!(
+        store.append_local(
+            &kira,
+            draft(Kind::Remove, remove_body(&kira.identity().peer_id))
+        ),
+        Err(StoreError::Refused(VoidReason::CreatorTarget))
+    ));
+    assert!(matches!(
+        store.append_local(&kira, draft(Kind::Leave, json!({}))),
+        Err(StoreError::Refused(VoidReason::CreatorLeave))
+    ));
+    // A member cannot invite, remove or change terms.
+    assert!(matches!(
+        store.append_local(&mina, draft(Kind::Terms, terms_body("mine", tokens(1)))),
+        Err(StoreError::Refused(VoidReason::NotAuthority))
+    ));
+    assert!(matches!(
+        store.append_local(
+            &mina,
+            draft(Kind::Remove, remove_body(&kira.identity().peer_id))
+        ),
+        Err(StoreError::Refused(VoidReason::NotAuthority))
+    ));
+    // A stranger is not a member at all.
+    assert!(matches!(
+        store.append_local(&signer(9), draft(Kind::Chat, text("hi"))),
+        Err(StoreError::NotMember)
+    ));
+    // An entry that breaks the profile is never signed.
+    assert!(matches!(
+        store.append_local(&kira, draft(Kind::Chat, json!({"text": ""}))),
+        Err(StoreError::Object(_))
+    ));
+    assert_eq!(snapshot(data, &scene.room()), files);
+    assert_eq!(store.projection(), projection);
+    RoomStore::open_verified(data, &scene.room()).expect("the room still opens");
+}
+
+#[test]
+fn a_member_who_left_or_was_removed_cannot_write_again() {
+    let mut scene = Scene::new();
+    let (kira, mina, joon) = (signer(1), signer(2), signer(3));
+    let (ia, ja) = scene.admit(&mina, "Mina");
+    let (ib, jb) = scene.admit(&joon, "Joon");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&ia, &ja, &ib, &jb] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let mina_host_dir = tempfile::tempdir().expect("tempdir");
+    let mut mina_host = open_room(mina_host_dir.path(), &scene);
+    for entry in [&ia, &ja] {
+        mina_host.ingest(entry.clone()).expect("ingests");
+    }
+    mina_host
+        .append_local(&mina, draft(Kind::Leave, json!({})))
+        .expect("a member leaves");
+    assert!(matches!(
+        mina_host.append_local(&mina, draft(Kind::Chat, text("after"))),
+        Err(StoreError::NotMember)
+    ));
+
+    store
+        .append_local(
+            &kira,
+            draft(Kind::Remove, remove_body(&joon.identity().peer_id)),
+        )
+        .expect("the creator removes");
+    assert!(
+        store
+            .projection()
+            .current_member(&joon.identity().peer_id)
+            .is_none()
+    );
+    assert!(matches!(
+        store.append_local(&joon, draft(Kind::Chat, text("still here?"))),
+        Err(StoreError::NotMember)
+    ));
+}
+
+#[test]
+fn two_stores_of_one_room_never_overwrite_each_other() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut first = open_room(dir.path(), &scene);
+    let mut second = RoomStore::open_verified(dir.path(), &scene.room()).expect("opens twice");
+    first.ingest(invite.clone()).expect("ingests");
+    assert!(matches!(second.ingest(invite), Err(StoreError::Stale)));
+    assert!(matches!(
+        second.ingest(join.clone()),
+        Err(StoreError::Stale)
+    ));
+    let mut reopened = RoomStore::open_verified(dir.path(), &scene.room()).expect("reopens");
+    reopened.ingest(join).expect("a fresh store writes");
+    assert_eq!(reopened.projection().members().len(), 2);
+}
+
+// ── head statements in the store ─────────────────────────────────────────────────────────────
+
+#[test]
+fn head_statements_are_kept_per_attester_durably_and_only_for_known_members() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let post = scene.kira.say(&[], "post");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path();
+    let mut store = open_room(data, &scene);
+    for entry in [&invite, &join, &post] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let head = HeadRef {
+        author: scene.kira.peer(),
+        membership: *scene.room().as_hash(),
+        seq: post.entry().seq,
+        entry: post.hash(),
+    };
+    let statement = |who: &AgentSigner, at: u64, heads: Vec<HeadRef>| {
+        verify_heads(
+            sign_heads(who, scene.room(), heads, at)
+                .expect("signs")
+                .as_bytes(),
+        )
+        .expect("verifies")
+    };
+    let mina = signer(2);
+    assert!(
+        store
+            .record_heads(statement(&mina, 5, vec![head.clone()]))
+            .expect("a member's statement is kept")
+    );
+    assert!(
+        !store
+            .record_heads(statement(&mina, 4, Vec::new()))
+            .expect("an older statement is not kept")
+    );
+    assert!(matches!(
+        store.record_heads(statement(&signer(9), 5, vec![head.clone()])),
+        Err(StoreError::NotMember)
+    ));
+    let other = genesis(&signer(1), 99);
+    let foreign = verify_heads(
+        sign_heads(&mina, other.room_id(), Vec::new(), 9)
+            .expect("signs")
+            .as_bytes(),
+    )
+    .expect("verifies");
+    assert!(matches!(
+        store.record_heads(foreign),
+        Err(StoreError::OutsideRoom)
+    ));
+
+    let reopened = RoomStore::open_verified(data, &scene.room()).expect("reopens");
+    let outcome = super::evidence::record_outcome(
+        &reopened.projection(),
+        post.hash(),
+        mina.identity().peer_id.clone(),
+    );
+    assert_eq!(outcome, super::evidence::RecordOutcome::Stored);
 }

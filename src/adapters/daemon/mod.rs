@@ -805,6 +805,14 @@ async fn run_daemon_foreground(
     server
         .configure_consent_policy(effective_policy.clone())
         .await;
+    // Story 28.1 — the writer's `CreateRoom` gets its store. Binding reads and creates
+    // nothing; with rooms off every frame is refused before a key or file is touched.
+    match crate::infrastructure::paths::data_dir_path() {
+        Ok(data_dir) => {
+            server.bind_shared_rooms(data_dir);
+        }
+        Err(error) => tracing::warn!(%error, "daemon: shared rooms need a data directory"),
+    }
     // Story 27.5 — with local sessions on, the session's one conversation receiver is
     // composed here, before any listener or channel can wake it. Paired conversation, when
     // it is on as well, joins this receiver rather than composing its own.

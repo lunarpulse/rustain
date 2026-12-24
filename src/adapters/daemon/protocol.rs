@@ -77,7 +77,10 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// requests (Story 26.3: `Converse`, `Observe`, `Submitted`, `Events`), which no earlier build
 /// speaks: they ride with the first number that has them. Local IPC only: no peer wire
 /// changes.
-pub const PROTOCOL_VERSION: u32 = 19;
+/// v20 (Story 28.1, slice 2): the writer's `CreateRoom` and its `CreateRoomResult`. A v19 peer
+/// on either side does not know the frame; the exact-match version makes the combination fail
+/// at the handshake, before any room is asked for. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -823,6 +826,18 @@ pub enum ClientFrame {
     /// every frame: an observer, a peer connection or a connection that lost the
     /// lease is refused, so no hidden control can vote.
     Pair { action: PairAction },
+    /// The writer creates a shared room bound to this session (Story 28.1, AD-2808): the
+    /// room's name, a one-line topic, its budget and the writer's own limit. TrustedLocal,
+    /// read-write, **and** the connection that holds the writer lease, checked at dispatch
+    /// and again immediately before the room is written; an observer, a stale lease or
+    /// another tier is refused and nothing is created. With rooms off it is refused before
+    /// any key or file is touched. Answered with [`DaemonFrame::CreateRoomResult`].
+    CreateRoom {
+        name: String,
+        topic: String,
+        budget: crate::adapters::shared_room::Budget,
+        own_limit: crate::adapters::shared_room::Budget,
+    },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1244,6 +1259,19 @@ impl std::fmt::Debug for HeldPeerItem {
     }
 }
 
+/// The answer to a [`ClientFrame::CreateRoom`]: the room that now exists, or the one reason
+/// none was made. A refusal carries no text the writer typed and no path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CreateRoomOutcome {
+    Created {
+        view: crate::adapters::shared_room::RoomView,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::RoomRefusal,
+    },
+}
+
 /// The answer to a [`ClientFrame::HeldPeerMessages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1532,6 +1560,8 @@ pub enum DaemonFrame {
     PeerOwnerResult { outcome: PeerOwnerOutcome },
     /// The answer to a [`ClientFrame::HeldPeerMessages`], to its connection alone.
     HeldPeerMessages { outcome: HeldPeerOutcome },
+    /// The answer to a [`ClientFrame::CreateRoom`], to its connection alone.
+    CreateRoomResult { outcome: CreateRoomOutcome },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
     /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
     PairState {

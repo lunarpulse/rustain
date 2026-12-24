@@ -1,0 +1,473 @@
+//! The in-memory index of the entries a host stores (AD-2801 rules 1 to 3, the record model),
+//! and every decision about where an arriving entry goes. It does no I/O: the store asks,
+//! writes, and then commits.
+//!
+//! An arriving entry is one of
+//!
+//! - already held, or already waiting: nothing changes;
+//! - missing a cause (`prev` or an entry of `deps`): it waits in the bounded pending area and
+//!   is not projected until its causal past is complete;
+//! - complete, and the next entry of its feed: it extends the feed's chain;
+//! - complete, and in a slot its feed already filled (or continuing such an entry): fork
+//!   evidence. Both branches are kept, and the fold voids the feed from the fork on.
+//!
+//! The bounds are checked before anything is allocated or written. Ordinary entries stop at
+//! the bound less a reserve. The reserve is for authority entries and for the entries an
+//! authority entry waits on, so that a removal can still be stored in a full room (AD-2802).
+//! Nothing here ever drops a cause to fit a bound: an entry that does not fit is refused
+//! with an error and stays the sender's.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::fold::{SetError, VerifiedSet};
+use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
+use super::profile::{
+    FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
+    MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES,
+    PENDING_RESERVE_BYTES, PENDING_RESERVE_OBJECTS, ROOM_RESERVE_BYTES, ROOM_RESERVE_ENTRIES,
+};
+use super::store::StoreError;
+use crate::domain::models::PeerId;
+
+/// The storage bounds of one room. [`Limits::DEFAULT`] is the plan's; tests use smaller ones.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub feed_entries: u64,
+    pub feed_bytes: u64,
+    pub room_entries: u64,
+    pub room_bytes: u64,
+    pub feed_reserve_entries: u64,
+    pub feed_reserve_bytes: u64,
+    pub room_reserve_entries: u64,
+    pub room_reserve_bytes: u64,
+    pub pending_objects: usize,
+    pub pending_bytes: u64,
+    pub pending_reserve_objects: usize,
+    pub pending_reserve_bytes: u64,
+}
+
+impl Limits {
+    pub(super) const DEFAULT: Self = Self {
+        feed_entries: MAX_FEED_ENTRIES,
+        feed_bytes: MAX_FEED_BYTES,
+        room_entries: MAX_ROOM_ENTRIES,
+        room_bytes: MAX_ROOM_BYTES,
+        feed_reserve_entries: FEED_RESERVE_ENTRIES,
+        feed_reserve_bytes: FEED_RESERVE_BYTES,
+        room_reserve_entries: ROOM_RESERVE_ENTRIES,
+        room_reserve_bytes: ROOM_RESERVE_BYTES,
+        pending_objects: MAX_PENDING_OBJECTS,
+        pending_bytes: MAX_PENDING_BYTES,
+        pending_reserve_objects: PENDING_RESERVE_OBJECTS,
+        pending_reserve_bytes: PENDING_RESERVE_BYTES,
+    };
+}
+
+/// Where a complete entry is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// The next entry of its feed's chain.
+    Main,
+    /// Off the chain: the other half of a fork, or an entry continuing one.
+    Fork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Held already.
+    Repeat,
+    /// A cause is missing.
+    Wait,
+    Place(Place),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Count {
+    entries: u64,
+    bytes: u64,
+}
+
+/// The size of an entry's line in a feed file.
+fn line_size(entry: &VerifiedEntry) -> u64 {
+    entry.bytes().len() as u64 + 1
+}
+
+#[derive(Debug)]
+pub(super) struct Feeds {
+    limits: Limits,
+    room: RoomId,
+    version: u16,
+    set: VerifiedSet,
+    main: BTreeMap<FeedKey, Vec<EntryHash>>,
+    off_chain: BTreeSet<EntryHash>,
+    pending: BTreeMap<EntryHash, VerifiedEntry>,
+    pending_bytes: u64,
+    per_feed: BTreeMap<FeedKey, Count>,
+    total: Count,
+    /// The creator and every key a held join names: who may attest heads.
+    peers: BTreeSet<PeerId>,
+}
+
+impl Feeds {
+    /// A room holding its genesis.
+    pub(super) fn new(genesis: &VerifiedEntry, limits: Limits) -> Result<Self, SetError> {
+        let set = VerifiedSet::new(genesis)?;
+        let key = genesis.feed_key();
+        let size = line_size(genesis);
+        let mut main = BTreeMap::new();
+        main.insert(key.clone(), vec![genesis.hash()]);
+        let mut per_feed = BTreeMap::new();
+        per_feed.insert(
+            key,
+            Count {
+                entries: 1,
+                bytes: size,
+            },
+        );
+        let mut peers = BTreeSet::new();
+        peers.insert(genesis.entry().author.clone());
+        Ok(Self {
+            limits,
+            room: genesis.room_id(),
+            version: genesis.entry().v,
+            set,
+            main,
+            off_chain: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            per_feed,
+            total: Count {
+                entries: 1,
+                bytes: size,
+            },
+            peers,
+        })
+    }
+
+    pub(super) fn set(&self) -> &VerifiedSet {
+        &self.set
+    }
+
+    pub(super) fn set_mut(&mut self) -> &mut VerifiedSet {
+        &mut self.set
+    }
+
+    /// Whether `peer` is the creator or named by a held join.
+    pub(super) fn knows(&self, peer: &PeerId) -> bool {
+        self.peers.contains(peer)
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &FeedKey> {
+        self.main.keys()
+    }
+
+    /// The chain of `key`, in sequence order.
+    pub(super) fn chain<'a>(
+        &'a self,
+        key: &FeedKey,
+    ) -> impl Iterator<Item = &'a VerifiedEntry> + use<'a> {
+        self.main
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|hash| self.set.get(hash))
+    }
+
+    /// The entries held off their chains: fork evidence.
+    pub(super) fn off_chain(&self) -> impl Iterator<Item = &VerifiedEntry> {
+        self.off_chain.iter().filter_map(|hash| self.set.get(hash))
+    }
+
+    pub(super) fn holds(&self, hash: &EntryHash) -> bool {
+        self.set.get(hash).is_some()
+    }
+
+    pub(super) fn is_pending(&self, hash: &EntryHash) -> bool {
+        self.pending.contains_key(hash)
+    }
+
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn pending_hashes(&self) -> Vec<EntryHash> {
+        self.pending.keys().copied().collect()
+    }
+
+    pub(super) fn pending_entry(&self, hash: &EntryHash) -> Option<&VerifiedEntry> {
+        self.pending.get(hash)
+    }
+
+    /// The entry must belong to this room and to this room's version.
+    pub(super) fn check(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+        if entry.room_id() != self.room || entry.entry().v != self.version {
+            return Err(StoreError::OutsideRoom);
+        }
+        Ok(())
+    }
+
+    /// What to do with `entry`, judged on what is held; nothing changes.
+    pub(super) fn classify(&self, entry: &VerifiedEntry) -> Result<Verdict, StoreError> {
+        if self.holds(&entry.hash()) {
+            return Ok(Verdict::Repeat);
+        }
+        let head = entry.entry();
+        let key = entry.feed_key();
+        let mut waiting = false;
+        if let Some(cause) = &head.prev {
+            match self.set.get(cause) {
+                Some(held) => {
+                    if held.feed_key() != key || held.entry().seq + 1 != head.seq {
+                        return Err(StoreError::BadChain(
+                            "the predecessor is not the previous entry of this feed",
+                        ));
+                    }
+                }
+                None => waiting = true,
+            }
+        }
+        for cause in &head.deps {
+            match self.set.get(cause) {
+                Some(held) => {
+                    if held.feed_key() == key {
+                        return Err(StoreError::BadChain(
+                            "a dependency names the entry's own feed",
+                        ));
+                    }
+                }
+                None => waiting = true,
+            }
+        }
+        if waiting {
+            return Ok(Verdict::Wait);
+        }
+        let chain = self.main.get(&key);
+        let length = chain.map_or(0, Vec::len) as u64;
+        let tip = chain.and_then(|hashes| hashes.last());
+        Ok(Verdict::Place(
+            if head.seq == length && head.prev.as_ref() == tip {
+                Place::Main
+            } else {
+                Place::Fork
+            },
+        ))
+    }
+
+    /// Whether `entry` fits in the feed and the room: up to the bound less the reserve for an
+    /// ordinary entry, up to the bound for one with a claim on the reserve.
+    fn fits(&self, entry: &VerifiedEntry, reserve: bool) -> Result<(), &'static str> {
+        let size = line_size(entry);
+        let feed = self
+            .per_feed
+            .get(&entry.feed_key())
+            .copied()
+            .unwrap_or_default();
+        let limits = &self.limits;
+        let (feed_entries, feed_bytes, room_entries, room_bytes) = if reserve {
+            (
+                limits.feed_entries,
+                limits.feed_bytes,
+                limits.room_entries,
+                limits.room_bytes,
+            )
+        } else {
+            (
+                limits
+                    .feed_entries
+                    .saturating_sub(limits.feed_reserve_entries),
+                limits.feed_bytes.saturating_sub(limits.feed_reserve_bytes),
+                limits
+                    .room_entries
+                    .saturating_sub(limits.room_reserve_entries),
+                limits.room_bytes.saturating_sub(limits.room_reserve_bytes),
+            )
+        };
+        if feed.entries + 1 > feed_entries || feed.bytes + size > feed_bytes {
+            return Err("feed");
+        }
+        if self.total.entries + 1 > room_entries || self.total.bytes + size > room_bytes {
+            return Err("room");
+        }
+        Ok(())
+    }
+
+    /// The entries some pending authority entry waits on, and what those wait on in turn: the
+    /// causal dependencies that share the authority reserve.
+    fn needed(&self) -> BTreeSet<EntryHash> {
+        let mut needed = BTreeSet::new();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (hash, entry) in &self.pending {
+                if entry.entry().kind.is_authority() || needed.contains(hash) {
+                    let head = entry.entry();
+                    for cause in head.prev.iter().chain(head.deps.iter()) {
+                        grew |= needed.insert(*cause);
+                    }
+                }
+            }
+        }
+        needed
+    }
+
+    /// Whether `entry` may use the reserve: it is authority, or an authority entry waits on it.
+    fn claims_reserve(&self, entry: &VerifiedEntry) -> bool {
+        entry.entry().kind.is_authority() || self.needed().contains(&entry.hash())
+    }
+
+    /// Check the storage bounds for putting `entry` in a feed file.
+    pub(super) fn admit(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+        if self.fits(entry, false).is_ok() {
+            return Ok(());
+        }
+        let scope = if self.claims_reserve(entry) {
+            match self.fits(entry, true) {
+                Ok(()) => return Ok(()),
+                Err(scope) => scope,
+            }
+        } else {
+            self.fits(entry, false).err().unwrap_or("room")
+        };
+        Err(StoreError::Quota(scope))
+    }
+
+    /// Check the pending area's bounds for parking `entry`.
+    pub(super) fn admit_pending(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+        let size = entry.bytes().len() as u64;
+        let limits = &self.limits;
+        let ordinary = self.pending.len()
+            < limits
+                .pending_objects
+                .saturating_sub(limits.pending_reserve_objects)
+            && self.pending_bytes + size
+                <= limits
+                    .pending_bytes
+                    .saturating_sub(limits.pending_reserve_bytes);
+        if ordinary {
+            return Ok(());
+        }
+        if self.claims_reserve(entry)
+            && self.pending.len() < limits.pending_objects
+            && self.pending_bytes + size <= limits.pending_bytes
+        {
+            return Ok(());
+        }
+        Err(StoreError::Quota("pending area"))
+    }
+
+    /// Record a stored entry. The caller has written it; nothing is checked here.
+    pub(super) fn commit(&mut self, entry: VerifiedEntry, place: Place) -> Result<(), StoreError> {
+        self.check(&entry)?;
+        let key = entry.feed_key();
+        let hash = entry.hash();
+        let size = line_size(&entry);
+        let count = self.per_feed.entry(key.clone()).or_default();
+        count.entries += 1;
+        count.bytes += size;
+        self.total.entries += 1;
+        self.total.bytes += size;
+        match place {
+            Place::Main => self.main.entry(key).or_default().push(hash),
+            Place::Fork => {
+                self.off_chain.insert(hash);
+            }
+        }
+        if entry.entry().kind == Kind::Join
+            && let Ok(join) = JoinBody::from_value(&entry.entry().body, self.version)
+        {
+            self.peers.insert(join.acceptance.joiner);
+        }
+        self.set
+            .insert(entry)
+            .map_err(|_| StoreError::OutsideRoom)?;
+        Ok(())
+    }
+
+    pub(super) fn park(&mut self, entry: VerifiedEntry) {
+        self.pending_bytes += entry.bytes().len() as u64;
+        self.pending.insert(entry.hash(), entry);
+    }
+
+    pub(super) fn unpark(&mut self, hash: &EntryHash) {
+        if let Some(entry) = self.pending.remove(hash) {
+            self.pending_bytes = self
+                .pending_bytes
+                .saturating_sub(entry.bytes().len() as u64);
+        }
+    }
+
+    /// Every stored entry has its causes stored, and they are what the entry says they are.
+    pub(super) fn close_check(&self) -> Result<(), &'static str> {
+        for entry in self.set.iter() {
+            let head = entry.entry();
+            if let Some(cause) = &head.prev {
+                match self.set.get(cause) {
+                    Some(held)
+                        if held.feed_key() == entry.feed_key()
+                            && held.entry().seq + 1 == head.seq => {}
+                    _ => return Err("an entry's predecessor is not stored"),
+                }
+            }
+            for cause in &head.deps {
+                match self.set.get(cause) {
+                    Some(held) if held.feed_key() != entry.feed_key() => {}
+                    _ => return Err("an entry's dependency is not stored"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The next `seq` and `prev` of `key`'s chain.
+    pub(super) fn next_of(&self, key: &FeedKey) -> (u64, Option<EntryHash>) {
+        let chain = self.main.get(key);
+        (
+            chain.map_or(0, Vec::len) as u64,
+            chain.and_then(|hashes| hashes.last()).copied(),
+        )
+    }
+
+    /// The `deps` of the next entry of `key`: the head of every other feed that changed in the
+    /// author's copy since its previous entry, plus `join` when the entry is a member's first.
+    pub(super) fn deps_for(&self, key: &FeedKey, join: Option<EntryHash>) -> Vec<EntryHash> {
+        let tip = self.main.get(key).and_then(|hashes| hashes.last()).copied();
+        let seen = tip.map(|tip| self.past_counts(&tip)).unwrap_or_default();
+        let mut deps = Vec::new();
+        for (other, chain) in &self.main {
+            if other == key {
+                continue;
+            }
+            let known = seen.get(other).copied().unwrap_or(0);
+            if chain.len() as u64 > known
+                && let Some(head) = chain.last()
+            {
+                deps.push(*head);
+            }
+        }
+        deps.extend(join);
+        deps.sort();
+        deps.dedup();
+        deps
+    }
+
+    /// For every feed, how many of its entries lie in the causal past of `from`.
+    fn past_counts(&self, from: &EntryHash) -> BTreeMap<FeedKey, u64> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![*from];
+        let mut counts: BTreeMap<FeedKey, u64> = BTreeMap::new();
+        while let Some(hash) = stack.pop() {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let Some(entry) = self.set.get(&hash) else {
+                continue;
+            };
+            let head = entry.entry();
+            let slot = counts.entry(entry.feed_key()).or_insert(0);
+            *slot = (*slot).max(head.seq + 1);
+            stack.extend(head.prev.iter().copied());
+            stack.extend(head.deps.iter().copied());
+        }
+        counts
+    }
+}
