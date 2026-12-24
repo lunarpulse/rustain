@@ -1475,7 +1475,9 @@ def test_the_stage_shows_one_updating_delivery_line_and_the_thread_reopens_from_
         _wait(lambda: stage_state() == "admitted", "the Stage line saying admitted", 60)
         # srv's writer answers in the thread; hq's consent card for the answer, then `answered`.
         srv_tui.send(f"/talk {hq_alias}\r")
-        _says(srv_tui, "spend not reported", "srv's thread header", 30)
+        # At 60 columns the header with `last heard .. ago` takes the narrow spend form.
+        _says(srv_tui, "spend not reported" if width >= 80 else "spend n/r",
+              "srv's thread header", 30)
         _typed(srv_tui, "an answer")
         srv_tui.send(CTRL_X_ENTER)
         _says(srv_tui, f"you -> {hq_alias}", "srv's own answer")
