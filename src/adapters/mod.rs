@@ -19,6 +19,7 @@ pub mod child_env;
 pub mod cli;
 pub mod clipboard_adapter;
 pub mod command_registry;
+pub mod conversation;
 pub mod conversation_attempt_store;
 pub mod daemon;
 pub mod daily_log_memory;

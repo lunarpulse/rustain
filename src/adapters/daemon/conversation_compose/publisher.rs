@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::server::{ConversationReceiver, DaemonConversationHost};
+use super::super::server::DaemonConversationHost;
+use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::rap::{ConversationHost, ConversationLink, ReceiptBody, WIRE_VERSION};
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
@@ -187,8 +188,8 @@ fn remember(
 mod tests {
     use super::*;
 
-    use crate::adapters::daemon::server::conversation_policy::ConversationPolicy;
-    use crate::adapters::daemon::server::{SenderConsent, VerifiedArrival, monotonic_ms};
+    use crate::adapters::conversation::policy::ConversationPolicy;
+    use crate::adapters::conversation::receiver::{SenderConsent, VerifiedArrival, monotonic_ms};
     use crate::adapters::provider::request_evidence::Witness;
     use crate::domain::models::conversation_delivery::{
         Cursor, DeliveryIntent, DeliveryMode, LocalPrincipal, MessageId,
@@ -210,7 +211,7 @@ mod tests {
 
     struct Allow;
     #[async_trait::async_trait]
-    impl crate::adapters::daemon::server::SenderConsent for Allow {
+    impl crate::adapters::conversation::receiver::SenderConsent for Allow {
         async fn conversation_consent(
             &self,
             _: &PeerId,

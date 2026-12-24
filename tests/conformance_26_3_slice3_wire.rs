@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use rustain::adapters::conversation_attempt_store::FileAttemptStore;
-use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
-use rustain::adapters::daemon::server::{
-    ConversationReceiver, DaemonConversationHost, SenderConsent, WorkspaceGrantAuthority,
-    monotonic_ms,
+use rustain::adapters::conversation::policy::ConversationPolicy;
+use rustain::adapters::conversation::receiver::{
+    ConversationReceiver, SenderConsent, monotonic_ms,
 };
+use rustain::adapters::conversation_attempt_store::FileAttemptStore;
+use rustain::adapters::daemon::server::{DaemonConversationHost, WorkspaceGrantAuthority};
 use rustain::adapters::iroh::IrohPeerIngress;
 use rustain::adapters::peer_authority::Pairings;
 use rustain::adapters::rap::{

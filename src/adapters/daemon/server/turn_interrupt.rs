@@ -33,9 +33,9 @@
 //! token against the turn task, aborts a task whose provider stream never
 //! yields, and emits the ordered `Cancelled` terminal chunk, so the normal
 //! event projection and persistence fold run exactly as for any cancelled turn.
-use super::conversation_scheduler::RunningTurn;
-use super::rap_inbound::TurnScope;
 use super::*;
+use crate::adapters::conversation::receiver::TurnScope;
+use crate::adapters::conversation::scheduler::RunningTurn;
 use crate::adapters::daemon::protocol::{
     InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
 };

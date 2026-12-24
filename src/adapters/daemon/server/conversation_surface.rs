@@ -7,8 +7,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::rap_inbound::ConversationReceiver;
 use super::{AttachMode, AttachServer, ConnectionTier};
+use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::daemon::protocol::{
     HeldPeerAction, HeldPeerItem, HeldPeerOutcome, RedactedText,
 };
@@ -312,8 +312,8 @@ impl ConversationSurface {
 mod tests {
     use super::*;
 
-    use crate::adapters::daemon::server::conversation_policy::ConversationPolicy;
-    use crate::adapters::daemon::server::{SenderConsent, VerifiedArrival};
+    use crate::adapters::conversation::policy::ConversationPolicy;
+    use crate::adapters::conversation::receiver::{SenderConsent, VerifiedArrival};
     use crate::domain::models::conversation_delivery::{
         DeliveryIntent, DeliveryMode, GrantId, LocalPrincipal, SessionIncarnation,
     };
@@ -354,7 +354,7 @@ mod tests {
             SessionIncarnation::from_bytes([1; 16]),
             ConversationPolicy::from_tools_config(Some(&value)).unwrap(),
             Startup::ProvenFresh,
-            crate::adapters::daemon::server::monotonic_ms(),
+            crate::adapters::conversation::receiver::monotonic_ms(),
             standing.clone(),
         ));
         arrive(&receiver, &peer, id).await;

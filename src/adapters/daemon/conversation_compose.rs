@@ -24,11 +24,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::server::conversation_policy::ConversationPolicy;
-use super::server::{
-    AttachServer, ConversationReceiver, DaemonConversationHost, WorkspaceGrantAuthority,
-    monotonic_ms,
-};
+use super::server::{AttachServer, DaemonConversationHost, WorkspaceGrantAuthority};
+use crate::adapters::conversation::policy::ConversationPolicy;
+use crate::adapters::conversation::receiver::{ConversationReceiver, monotonic_ms};
 use crate::adapters::conversation_attempt_store::FileAttemptStore;
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,

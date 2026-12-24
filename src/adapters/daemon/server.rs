@@ -67,14 +67,11 @@ pub(crate) mod pair;
 mod parked_cancel;
 mod peer_rows;
 use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
-pub mod conversation_policy;
-pub mod conversation_scheduler;
 pub mod conversation_surface;
 mod rap_inbound;
-pub use rap_inbound::{
-    Admission, ConversationReceiver, DaemonConversationHost, Scheduled, ScopedHook, SenderConsent,
-    TurnScope, VerifiedArrival, WorkspaceGrantAuthority, grant_id, monotonic_ms,
-};
+use crate::adapters::conversation::receiver::{ConversationReceiver, SenderConsent};
+use crate::adapters::conversation::scheduler::ConversationScheduler;
+pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id};
 mod reply_acts;
 mod retro_share;
 use rap_inbound::DaemonPeerConsumer;
@@ -1319,7 +1316,7 @@ const PEER_RESPONSE_ROW_PREFIX: &str = "peer-response-";
 /// and the scheduler that acts around them.
 struct ConversationSession {
     receiver: Arc<ConversationReceiver>,
-    scheduler: Arc<conversation_scheduler::ConversationScheduler>,
+    scheduler: Arc<ConversationScheduler>,
 }
 
 /// The live peer transport as the daemon's IPC sees it: it answers one
@@ -2210,14 +2207,9 @@ impl AttachServer {
     pub fn bind_conversation(
         self: &Arc<Self>,
         receiver: Arc<ConversationReceiver>,
-    ) -> Option<Arc<conversation_scheduler::ConversationScheduler>> {
-        let port = Arc::new(conversation_scheduler::DaemonSessionTurns::new(
-            Arc::downgrade(self),
-        ));
-        let scheduler = Arc::new(conversation_scheduler::ConversationScheduler::new(
-            Arc::clone(&receiver),
-            port,
-        ));
+    ) -> Option<Arc<ConversationScheduler>> {
+        let port = Arc::new(rap_inbound::DaemonSessionTurns::new(Arc::downgrade(self)));
+        let scheduler = Arc::new(ConversationScheduler::new(Arc::clone(&receiver), port));
         self.conversation_session
             .set(ConversationSession {
                 receiver,

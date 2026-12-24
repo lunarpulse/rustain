@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
-use rustain::adapters::daemon::server::conversation_scheduler::{
-    ConversationScheduler, ConversationTurnPort, RunningTurn,
-};
-use rustain::adapters::daemon::server::{
+use rustain::adapters::conversation::policy::ConversationPolicy;
+use rustain::adapters::conversation::receiver::{
     Admission, ConversationReceiver, SenderConsent, VerifiedArrival,
+};
+use rustain::adapters::conversation::scheduler::{
+    ConversationScheduler, ConversationTurnPort, RunningTurn,
 };
 use rustain::adapters::rap::VerifiedPeerConsent;
 use rustain::domain::models::PeerId;

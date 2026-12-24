@@ -26,7 +26,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use super::rap_inbound::ConversationReceiver;
+use super::receiver::ConversationReceiver;
 use crate::domain::services::conversation_mailbox::Boundary;
 
 /// The turn running when the scheduler sampled the session: its generation and, only
@@ -52,53 +52,6 @@ pub trait ConversationTurnPort: Send + Sync {
     /// Start a turn whose only new input is the staged wake. `false` means no turn
     /// started (the wake goes unsent).
     async fn start_turn(&self) -> bool;
-}
-
-/// The daemon session's own turns, as the scheduler drives them: the one
-/// conversation's `turn_serial`, active-turn slot and wake turn. Holds the server
-/// weakly so a scheduler never keeps a shut-down daemon alive.
-pub struct DaemonSessionTurns {
-    server: std::sync::Weak<super::AttachServer>,
-}
-
-impl DaemonSessionTurns {
-    #[must_use]
-    pub fn new(server: std::sync::Weak<super::AttachServer>) -> Self {
-        Self { server }
-    }
-}
-
-#[async_trait]
-impl ConversationTurnPort for DaemonSessionTurns {
-    fn idle(&self) -> bool {
-        self.server.upgrade().is_some_and(|server| {
-            !server
-                .operator_turn_active
-                .load(std::sync::atomic::Ordering::Acquire)
-                && server.turn_serial.try_lock().is_ok()
-        })
-    }
-
-    async fn running_turn(&self) -> Option<RunningTurn> {
-        self.server.upgrade()?.running_conversation_turn().await
-    }
-
-    async fn turn_ended(&self, generation: u64) -> bool {
-        let Some(server) = self.server.upgrade() else {
-            return false;
-        };
-        // The turn lock is held until the turn has settled; what it says about
-        // cleanup is the outcome the cancelled generation itself recorded.
-        drop(server.turn_serial.lock().await);
-        !server.cleanup_unproved(generation)
-    }
-
-    async fn start_turn(&self) -> bool {
-        match self.server.upgrade() {
-            Some(server) => server.drive_wake_turn().await,
-            None => false,
-        }
-    }
 }
 
 /// What one scheduling run did.
