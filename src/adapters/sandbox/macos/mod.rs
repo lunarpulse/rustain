@@ -61,6 +61,7 @@ impl<A: MacosApplier + 'static> SandboxManager for MacosSandbox<A> {
     }
 
     async fn apply(&self, cmd: &mut Command, policy: &SandboxPolicy) -> Result<(), SandboxError> {
+        crate::infrastructure::sandbox::admit_launch(policy)?;
         let profile = translate(policy, &self.deny)?;
         self.applier.apply_profile(cmd, &profile)
     }

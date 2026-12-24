@@ -76,19 +76,7 @@ impl SessionScope {
     }
 }
 
-/// Make the names in directory `path` durable. Every sync of the conversation namespace goes
-/// through here, so that what is synced, and when, is read in one place.
-pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
-}
+pub(crate) use crate::infrastructure::paths::sync_dir;
 
 #[cfg(unix)]
 mod record {
