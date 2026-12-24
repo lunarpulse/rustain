@@ -166,12 +166,47 @@ const SCENE: Shape = Shape::Object(&[
     ),
 ]);
 
+/// The room pack's scene (`scene-v2.schema.json`): version 1's steps and turns, the
+/// closed set of four persona keys.
+const ROOM_SCENE: Shape = Shape::Object(&[
+    ("version", Shape::Number),
+    ("id", Shape::Number),
+    ("scene", Shape::String),
+    ("requires", Shape::Array(&Shape::Number)),
+    (
+        "playbook",
+        Shape::Object(&[
+            ("type", Shape::String),
+            ("expect", Shape::String),
+            ("proves", Shape::String),
+        ]),
+    ),
+    ("steps", Shape::Array(&STEP)),
+    (
+        "personas",
+        Shape::Object(&[
+            ("dev", PERSONA),
+            ("test", PERSONA),
+            ("docs", PERSONA),
+            ("design", PERSONA),
+        ]),
+    ),
+]);
+
 /// Check a parsed scene against the schema's structural shapes.
 ///
 /// # Errors
 /// The first position whose JSON type is not the schema's, with its path.
 pub(super) fn check_shapes(scene: &Value) -> Result<(), String> {
     walk("", scene, &SCENE)
+}
+
+/// Check a parsed room scene against the version 2 schema's structural shapes.
+///
+/// # Errors
+/// The first position whose JSON type is not the schema's, with its path.
+pub(super) fn check_room_shapes(scene: &Value) -> Result<(), String> {
+    walk("", scene, &ROOM_SCENE)
 }
 
 const fn kind(value: &Value) -> &'static str {
