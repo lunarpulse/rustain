@@ -33,9 +33,9 @@
 //! token against the turn task, aborts a task whose provider stream never
 //! yields, and emits the ordered `Cancelled` terminal chunk, so the normal
 //! event projection and persistence fold run exactly as for any cancelled turn.
-use super::conversation_scheduler::RunningTurn;
-use super::rap_inbound::TurnScope;
 use super::*;
+use crate::adapters::conversation::receiver::TurnScope;
+use crate::adapters::conversation::scheduler::RunningTurn;
 use crate::adapters::daemon::protocol::{
     InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
 };
@@ -53,6 +53,20 @@ pub(super) enum TurnInput {
     /// The wake the scheduler staged for this peer; the turn re-checks, under the turn
     /// lock, that exactly that wake is still staged for it.
     PeerWake(PrincipalKey, u64),
+}
+
+/// The origin of the turn that carries a staged wake: never the operator's. A paired
+/// peer's wake is judged as a remote peer's; a local session's has its own origin, which
+/// holds a local principal and no peer ID, and every restriction of the peer's.
+pub(super) fn wake_origin(principal: &PrincipalKey) -> TurnOrigin {
+    match principal {
+        PrincipalKey::Peer(peer) => TurnOrigin::RemotePeer {
+            principal: PolicyPrincipal::rap(peer.clone()),
+        },
+        PrincipalKey::Local(local) => TurnOrigin::LocalSession {
+            principal: local.clone(),
+        },
+    }
 }
 
 /// What kind of turn holds the slot. Only a terminal-origin turn is
@@ -631,24 +645,18 @@ impl AttachServer {
         .await
     }
 
-    /// A turn the paired-conversation scheduler starts: the staged peer block is its
-    /// only new input and its origin is the paired peer (never the operator). `false`
+    /// A turn the conversation scheduler starts: the staged block is its only new input
+    /// and its origin is the paired peer or the local session (never the operator). `false`
     /// when there is nothing staged any more (another turn already carried it) or no
     /// conversation is bound.
     pub(super) async fn drive_wake_turn(&self) -> bool {
         let Some(session) = self.conversation_session.get() else {
             return false;
         };
-        let Some((principal @ PrincipalKey::Peer(_), wake_id)) = session.receiver.staged_wake()
-        else {
+        let Some((principal, wake_id)) = session.receiver.staged_wake() else {
             return false;
         };
-        let PrincipalKey::Peer(peer) = principal.clone() else {
-            return false;
-        };
-        let origin = TurnOrigin::RemotePeer {
-            principal: PolicyPrincipal::rap(peer),
-        };
+        let origin = wake_origin(&principal);
         self.drive_turn_inner(
             TurnInput::PeerWake(principal, wake_id),
             ChannelKind::Terminal,

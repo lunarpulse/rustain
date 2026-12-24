@@ -60,8 +60,18 @@ use super::tools::ToolCallInfo;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOrigin {
     Interactive,
-    Acp { session_id: String },
-    RemotePeer { principal: PolicyPrincipal },
+    Acp {
+        session_id: String,
+    },
+    RemotePeer {
+        principal: PolicyPrincipal,
+    },
+    /// A wake of a same-user local session (Story 27.5). It carries a local principal,
+    /// never a peer ID: it can match no peer trust rule and no standing grant. Every
+    /// restriction a remote peer's wake gets applies to it as well.
+    LocalSession {
+        principal: super::conversation_delivery::LocalPrincipal,
+    },
     Subagent,
     Cron,
     Channel,
@@ -73,6 +83,7 @@ pub enum TurnRoute {
     Interactive,
     Acp,
     RemotePeer,
+    LocalSession,
     Subagent,
     Cron,
     Channel,
@@ -85,6 +96,7 @@ impl TurnOrigin {
             Self::Interactive => TurnRoute::Interactive,
             Self::Acp { .. } => TurnRoute::Acp,
             Self::RemotePeer { .. } => TurnRoute::RemotePeer,
+            Self::LocalSession { .. } => TurnRoute::LocalSession,
             Self::Subagent => TurnRoute::Subagent,
             Self::Cron => TurnRoute::Cron,
             Self::Channel => TurnRoute::Channel,
@@ -99,6 +111,9 @@ impl TurnOrigin {
             Self::Interactive => super::agent_node::NodeOrigin::Interactive,
             Self::Acp { .. } => super::agent_node::NodeOrigin::Interactive,
             Self::RemotePeer { .. } => super::agent_node::NodeOrigin::Remote,
+            // No reader consults this today; `Remote` is the node origin that carries the
+            // restrictions of a turn another party started, never `Interactive`.
+            Self::LocalSession { .. } => super::agent_node::NodeOrigin::Remote,
             Self::Subagent => super::agent_node::NodeOrigin::Subagent,
             Self::Cron => super::agent_node::NodeOrigin::Cron,
             Self::Channel => super::agent_node::NodeOrigin::Channel,
@@ -123,6 +138,10 @@ impl TurnOrigin {
             Self::RemotePeer { principal } => {
                 super::tool_call::ApprovalSource::remote_peer(conversation_id.to_owned(), principal)
             }
+            Self::LocalSession { principal } => super::tool_call::ApprovalSource::LocalSession {
+                conversation_id: conversation_id.to_owned(),
+                principal: principal.clone(),
+            },
         }
     }
 
@@ -137,8 +156,12 @@ impl TurnOrigin {
     /// (which 17.1b left the peer path routing through — the hole R-D closes).
     pub fn provenance(&self) -> super::taint::ProvenanceTag {
         match self {
-            Self::RemotePeer { .. } => super::taint::ProvenanceTag::SelfOriginated,
-            _ => super::taint::ProvenanceTag::UserOriginated,
+            Self::RemotePeer { .. } | Self::LocalSession { .. } => {
+                super::taint::ProvenanceTag::SelfOriginated
+            }
+            Self::Interactive | Self::Acp { .. } | Self::Subagent | Self::Cron | Self::Channel => {
+                super::taint::ProvenanceTag::UserOriginated
+            }
         }
     }
 }

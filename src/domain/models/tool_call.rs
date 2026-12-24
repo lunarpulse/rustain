@@ -79,6 +79,12 @@ pub enum ApprovalSource {
         task_id: String,
         subagent_type: String,
     },
+    /// A turn a same-user local session woke (Story 27.5). It names the local principal
+    /// and no peer: it carries no policy principal and no peer trust applies to it.
+    LocalSession {
+        conversation_id: String,
+        principal: crate::domain::models::conversation_delivery::LocalPrincipal,
+    },
 }
 
 impl ApprovalSource {
@@ -89,6 +95,12 @@ impl ApprovalSource {
             peer_id: principal.peer().clone(),
             principal: Some(principal.clone()),
         }
+    }
+
+    /// Whether the request came from a turn another party started (a remote peer or a
+    /// local session): its history is shown as that party's, never as the operator's.
+    pub fn from_other_party(&self) -> bool {
+        matches!(self, Self::RemotePeer { .. } | Self::LocalSession { .. })
     }
 
     pub fn policy_principal(&self) -> Option<&PolicyPrincipal> {
@@ -109,6 +121,9 @@ impl ApprovalSource {
                 conversation_id, ..
             }
             | ApprovalSource::RemotePeer {
+                conversation_id, ..
+            }
+            | ApprovalSource::LocalSession {
                 conversation_id, ..
             } => conversation_id,
             ApprovalSource::BackgroundAgent {
@@ -170,6 +185,17 @@ impl ApprovalSource {
                 crate::domain::models::agent_id::AgentId::from_validated(length_prefixed_scope(&[
                     conversation_id,
                     task_id,
+                ]))
+            }
+            // Three components, so no two-component scope (a peer's) can equal it.
+            ApprovalSource::LocalSession {
+                conversation_id,
+                principal,
+            } => {
+                crate::domain::models::agent_id::AgentId::from_validated(length_prefixed_scope(&[
+                    conversation_id,
+                    "local-session",
+                    principal.as_str(),
                 ]))
             }
         }

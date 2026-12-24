@@ -14,10 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustain::adapters::anthropic::{AnthropicAdapter, AuthMode};
-use rustain::adapters::daemon::server::conversation_policy::{
-    ConversationPolicy, WORKSPACE_POLICY_IGNORED,
-};
-use rustain::adapters::daemon::server::{
+use rustain::adapters::conversation::policy::{ConversationPolicy, WORKSPACE_POLICY_IGNORED};
+use rustain::adapters::conversation::receiver::{
     Admission, ConversationReceiver, SenderConsent, VerifiedArrival,
 };
 use rustain::adapters::provider::request_evidence::{self, RequestEvidence, Witness};
@@ -932,8 +930,8 @@ async fn a_first_attempt_that_never_wrote_does_not_refuse_an_item_a_retry_then_d
 
 #[tokio::test]
 async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_its_own_turn() {
-    use rustain::adapters::daemon::server::TurnScope;
-    use rustain::adapters::daemon::server::conversation_scheduler::RunningTurn;
+    use rustain::adapters::conversation::receiver::TurnScope;
+    use rustain::adapters::conversation::scheduler::RunningTurn;
     use rustain::domain::services::conversation_mailbox::Boundary;
     let operator = |generation| TurnScope {
         generation,

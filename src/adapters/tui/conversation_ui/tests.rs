@@ -416,6 +416,52 @@ fn a_release_removes_the_card_only_when_the_daemon_says_released_and_a_refusal_k
     );
 }
 
+/// A local principal's key and a message ID may both hold `:`. Two held messages whose
+/// `peer:message` text is the same string are still two cards, and each acts on its own.
+#[test]
+fn two_held_messages_whose_joined_text_collides_stay_two_cards_that_each_act_on_their_own() {
+    let mut state = rig();
+    let item = |peer: &str, message: &str| HeldPeerItem {
+        peer: peer.to_owned(),
+        message: message.to_owned(),
+        ..held_item("please look")
+    };
+    on_held(
+        &mut state,
+        HeldPeerOutcome::Items {
+            items: vec![item("local:a", "b:c"), item("local:a:b", "c")],
+        },
+    );
+    let first = peer_message::key_of("local:a", "b:c");
+    let second = peer_message::key_of("local:a:b", "c");
+    assert_ne!(first, second);
+    assert!(state.decisions.item(&first).is_some());
+    assert!(state.decisions.item(&second).is_some());
+
+    let payload = PeerMessagePayload {
+        peer: "local:a".to_owned(),
+        alias: "srv".to_owned(),
+        message: "b:c".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
+        generation: 4,
+    };
+    state.conversation.in_flight = None;
+    decide(&mut state, &payload, true);
+    let frames = tick(&mut state);
+    assert!(matches!(
+        frames.as_slice(),
+        [ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::Decide { peer, message, .. }
+        }] if peer == "local:a" && message == "b:c"
+    ));
+    on_held(&mut state, HeldPeerOutcome::Released);
+    assert!(state.decisions.item(&first).is_none(), "its own card went");
+    assert!(
+        state.decisions.item(&second).is_some(),
+        "the other message's card stays"
+    );
+}
+
 #[test]
 fn a_read_only_client_decides_nothing_and_opens_nothing() {
     let mut state = TuiState::new(80, 24);

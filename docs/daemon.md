@@ -1116,3 +1116,20 @@ connections are handled per daemon (a further one is closed at accept with no
 bytes); a lister inspects at most 256 entries with 8 probes at once. The operation
 carries no content and cannot attach, send, wake, take a lease or change policy.
 Messaging between listed sessions is not part of this surface.
+
+### One conversation receiver per session (Story 27.5)
+
+A daemon launched with `RUSTAIN_LOCAL_SESSIONS=1` also composes its session's one
+conversation receiver at start-up, whether or not paired conversation is enabled. It
+brings no peer transport, relay connection, sender record, conversation tool or
+receipt publisher of its own, and no local session can send to it yet. While paired
+conversation is off, the writer's held-message list is therefore empty and every paired
+frame is refused exactly as when conversation is off; when it is on, its own parts are
+composed as described above and share this receiver.
+It does create the first-start marker `conversation/started` under the data
+directory (a start that cannot record it holds automatic wakes for one window). The
+profile's `peer_wakes` and `session_wakes` apply to every kind of sender. When paired
+conversation is enabled as well, it is served by that same receiver, so a paired and a
+local sender spend one session wake meter. An invalid `[tools.config.conversation]`
+table composes no receiver, for either kind. A daemon with neither opt-in composes
+none, and the held-message frames are refused as before.

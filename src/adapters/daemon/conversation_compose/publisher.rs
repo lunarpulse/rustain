@@ -10,16 +10,17 @@
 //! ambiguous provider dispatch is published as nothing, so the sender's record ends at its
 //! last confirmed milestone), and anything about a revoked pairing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::super::server::{ConversationReceiver, DaemonConversationHost};
+use super::super::server::DaemonConversationHost;
+use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::rap::{ConversationHost, ConversationLink, ReceiptBody, WIRE_VERSION};
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
-    DeliveryReceipt, EventKind, GrantId, ItemKey, PrincipalKey, ReadHandle, ReadScope,
-    RefusalReason, SessionIncarnation, ThreadId, WatchResult,
+    ConversationConsumer, DeliveryReceipt, EventKind, GrantId, ItemKey, PrincipalKey, ReadHandle,
+    ReadScope, RefusalReason, SessionIncarnation, ThreadId, UnservedKind, WatchResult,
 };
 
 /// Longest one receipt frame may take; a sender that cannot be reached simply stays at
@@ -63,6 +64,7 @@ pub(super) fn spawn(
     tokio::spawn(async move {
         let mut cursor = None;
         let mut followed: HashMap<ItemKey, Followed> = HashMap::new();
+        let mut reported: HashSet<ItemKey> = HashSet::new();
         loop {
             let (Some(receiver), Some(host), Some(link)) =
                 (receiver.upgrade(), host.upgrade(), link.upgrade())
@@ -78,7 +80,11 @@ pub(super) fn spawn(
                 WatchResult::Reset { snapshot, next } => {
                     followed.clear();
                     for held in snapshot.items {
-                        remember(&receiver, &mut followed, &held.item, Some(held.receipt));
+                        if let Err(error) =
+                            remember(&receiver, &mut followed, &held.item, Some(held.receipt))
+                        {
+                            report_unserved(&mut reported, &held.item, &error);
+                        }
                     }
                     cursor = Some(next);
                 }
@@ -88,7 +94,7 @@ pub(super) fn spawn(
                 }
                 WatchResult::Refused(_) => cursor = None,
             }
-            for (key, peer, body) in plan(&receiver, &mut followed, kinds) {
+            for (key, peer, body) in plan(&receiver, &mut followed, &mut reported, kinds) {
                 let receipt = body.receipt.clone();
                 let _ = tokio::time::timeout(SEND_BOUND, link.send_receipt(&peer, body)).await;
                 if matches!(
@@ -107,9 +113,15 @@ pub(super) fn spawn(
 /// The receipt frames the events call for, in order: `(item, recipient, body)`. An event
 /// names the exact item it is about (sender and message id: an id alone is unique only per
 /// sender), and a milestone is told to that item's own sender, once.
+///
+/// An item of a principal this publisher does not serve (it tells paired peers only) is
+/// reported through `reported`, and follows nothing: the paired items go on. Once per item
+/// holds as long as the item is in `reported`, which keeps at most `MAX_FOLLOWED` items; one
+/// that fell out of it (an arbitrary one is dropped) and arrives again is reported again.
 fn plan(
     receiver: &ConversationReceiver,
     followed: &mut HashMap<ItemKey, Followed>,
+    reported: &mut HashSet<ItemKey>,
     events: Vec<EventKind>,
 ) -> Vec<(ItemKey, PeerId, ReceiptBody)> {
     let mut told = Vec::new();
@@ -122,7 +134,9 @@ fn plan(
                         message: item.message().clone(),
                     })
                 });
-                remember(receiver, followed, &item, held);
+                if let Err(error) = remember(receiver, followed, &item, held) {
+                    report_unserved(reported, &item, &error);
+                }
             }
             EventKind::Item { key, receipt } => {
                 let Some(entry) = followed.get_mut(&key) else {
@@ -150,21 +164,48 @@ fn plan(
     told
 }
 
+/// Say, once per item, that the publisher does not serve its principal.
+fn report_unserved(
+    reported: &mut HashSet<ItemKey>,
+    item: &crate::domain::models::conversation_delivery::ConversationItem,
+    error: &UnservedKind,
+) {
+    let key = ItemKey {
+        principal: item.origin().principal().key(),
+        message: item.message().clone(),
+    };
+    if reported.len() >= MAX_FOLLOWED
+        && let Some(dropped) = reported.iter().next().cloned()
+    {
+        reported.remove(&dropped);
+    }
+    if reported.insert(key) {
+        tracing::warn!(%error, "a conversation item is not followed by receipts");
+    }
+}
+
 fn remember(
     receiver: &ConversationReceiver,
     followed: &mut HashMap<ItemKey, Followed>,
     item: &crate::domain::models::conversation_delivery::ConversationItem,
     told: Option<DeliveryReceipt>,
-) {
-    let PrincipalKey::Peer(peer) = item.origin().principal().key() else {
-        return;
+) -> Result<(), UnservedKind> {
+    let principal = item.origin().principal().key();
+    let peer = match &principal {
+        PrincipalKey::Peer(peer) => peer.clone(),
+        PrincipalKey::Local(_) => {
+            return Err(UnservedKind::new(
+                ConversationConsumer::ReceiptPublisher,
+                &principal,
+            ));
+        }
     };
     let key = ItemKey {
-        principal: PrincipalKey::Peer(peer.clone()),
+        principal,
         message: item.message().clone(),
     };
     let Some(grant) = receiver.grant_of(&key) else {
-        return;
+        return Ok(());
     };
     if followed.len() >= MAX_FOLLOWED
         && let Some(oldest) = followed.keys().next().cloned()
@@ -181,14 +222,15 @@ fn remember(
             told,
         },
     );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::adapters::daemon::server::conversation_policy::ConversationPolicy;
-    use crate::adapters::daemon::server::{SenderConsent, VerifiedArrival, monotonic_ms};
+    use crate::adapters::conversation::policy::ConversationPolicy;
+    use crate::adapters::conversation::receiver::{SenderConsent, VerifiedArrival, monotonic_ms};
     use crate::adapters::provider::request_evidence::Witness;
     use crate::domain::models::conversation_delivery::{
         Cursor, DeliveryIntent, DeliveryMode, LocalPrincipal, MessageId,
@@ -210,7 +252,7 @@ mod tests {
 
     struct Allow;
     #[async_trait::async_trait]
-    impl crate::adapters::daemon::server::SenderConsent for Allow {
+    impl crate::adapters::conversation::receiver::SenderConsent for Allow {
         async fn conversation_consent(
             &self,
             _: &PeerId,
@@ -287,7 +329,7 @@ mod tests {
         arrive(&receiver, 2, "m1").await;
         let (arrivals, seen) = events_since(&receiver, 0);
         let mut followed = HashMap::new();
-        assert!(plan(&receiver, &mut followed, arrivals).is_empty());
+        assert!(plan(&receiver, &mut followed, &mut HashSet::new(), arrivals).is_empty());
         // Only peer 1's provider call is made: its block is taken and accepted. Peer 2's
         // message, with the very same id, stays queued.
         let injection = receiver.take(true).expect("peer 1's block is served");
@@ -300,7 +342,12 @@ mod tests {
                 .iter()
                 .map(|(key, entry)| (key.clone(), entry.clone()))
                 .collect();
-            let told = plan(&receiver, &mut followed, milestones.clone());
+            let told = plan(
+                &receiver,
+                &mut followed,
+                &mut HashSet::new(),
+                milestones.clone(),
+            );
             assert_eq!(told.len(), 1, "one milestone, one recipient: {told:?}");
             let (key, to, body) = &told[0];
             assert_eq!(*to, peer(1));
@@ -308,5 +355,68 @@ mod tests {
             assert_eq!(body.to, peer(1).as_str());
             assert_eq!(body.receipt, DeliveryReceipt::Admitted);
         }
+    }
+
+    /// A principal the publisher does not serve (it tells paired peers only) is an error that
+    /// names the publisher, reported once per item, and the paired items keep flowing.
+    #[tokio::test]
+    async fn a_local_item_is_reported_once_and_paired_items_keep_their_receipts() {
+        use crate::adapters::conversation::test_support::{inject_local, local_item};
+        use crate::domain::models::conversation_delivery::ConversationConsumer;
+
+        let policy: toml::Value = toml::from_str(&format!(
+            "[conversation]\nenabled = true\n[conversation.peers.{}]\naccept = \"allow\"\n",
+            peer(1).as_str()
+        ))
+        .unwrap();
+        let receiver = ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::from_tools_config(Some(&policy)).unwrap(),
+            Startup::ProvenFresh,
+            monotonic_ms(),
+            Arc::new(Standing),
+        );
+        receiver.step_began();
+        arrive(&receiver, 1, "m1").await;
+        inject_local(
+            &receiver,
+            "laptop",
+            "laptop-a",
+            "l1",
+            "from a local session",
+            true,
+        );
+        let (arrivals, seen) = events_since(&receiver, 0);
+
+        // The local item is no one this publisher tells: a typed error naming it.
+        let mut followed = HashMap::new();
+        let verified = local_item(&receiver, "laptop", "laptop-a", "l2", "x");
+        let error = remember(&receiver, &mut followed, &verified.item, None)
+            .expect_err("a local item is not followed");
+        assert_eq!(error.consumer, ConversationConsumer::ReceiptPublisher);
+        assert!(error.to_string().contains("receipt publisher"), "{error}");
+        assert!(followed.is_empty());
+
+        // Planned twice (a snapshot and the events can both carry it), it is reported once.
+        let mut reported = HashSet::new();
+        assert!(plan(&receiver, &mut followed, &mut reported, arrivals.clone()).is_empty());
+        assert!(plan(&receiver, &mut followed, &mut reported, arrivals).is_empty());
+        assert_eq!(reported.len(), 1, "once per item");
+        assert!(
+            reported
+                .iter()
+                .all(|key| matches!(key.principal, PrincipalKey::Local(_)))
+        );
+
+        // The paired item still gets its milestone.
+        let injection = receiver.take(true).expect("the queued block is served");
+        receiver.witness(injection.id, Witness::Accepted);
+        let (milestones, _) = events_since(&receiver, seen);
+        let told = plan(&receiver, &mut followed, &mut reported, milestones);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].1, peer(1));
+        assert_eq!(told[0].2.receipt, DeliveryReceipt::Admitted);
+        assert_eq!(reported.len(), 1);
     }
 }

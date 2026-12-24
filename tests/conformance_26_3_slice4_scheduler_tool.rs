@@ -12,15 +12,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rustain::adapters::composite_toolset_adapter::CompositeToolsetAdapter;
-use rustain::adapters::conversation_attempt_store::FileAttemptStore;
-use rustain::adapters::daemon::server::conversation_policy::ConversationPolicy;
-use rustain::adapters::daemon::server::conversation_scheduler::{
+use rustain::adapters::conversation::policy::ConversationPolicy;
+use rustain::adapters::conversation::receiver::{
+    Admission, ConversationReceiver, SenderConsent, VerifiedArrival,
+};
+use rustain::adapters::conversation::scheduler::{
     ConversationScheduler, ConversationTurnPort, Ran, RunningTurn,
 };
-use rustain::adapters::daemon::server::{
-    Admission, ConversationReceiver, DaemonConversationHost, SenderConsent, VerifiedArrival,
-    WorkspaceGrantAuthority,
-};
+use rustain::adapters::conversation_attempt_store::FileAttemptStore;
+use rustain::adapters::daemon::server::{DaemonConversationHost, WorkspaceGrantAuthority};
 use rustain::adapters::peer_authority::Pairings;
 use rustain::adapters::rap::{
     AgentSigner, Answer, CONVERSATION_TOOL_NAME, ConversationHost, ConversationLink,
@@ -1163,7 +1163,7 @@ async fn a_staged_wake_whose_item_outlived_its_signed_validity_is_refused_not_st
 // ---- CE-263-03 / CE-263-07 / CE-263-02: the last decisions before an effect ------------------
 
 use crate::common::conversation_grants::{Grants, grant};
-use rustain::adapters::daemon::server::TurnScope;
+use rustain::adapters::conversation::receiver::TurnScope;
 
 struct RevokingConsent {
     grants: Arc<Grants>,

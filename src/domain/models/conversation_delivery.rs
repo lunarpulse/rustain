@@ -122,6 +122,92 @@ pub enum PrincipalKey {
     Local(LocalPrincipal),
 }
 
+/// The prefix that marks an encoded local principal. A peer ID is lowercase hex, so no
+/// peer ID begins with it, and the `:` in it is not a hex digit, so `PeerId::parse` can
+/// never accept an encoded local key.
+const LOCAL_KEY_PREFIX: &str = "local:";
+
+/// A string that names no principal.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("not a principal key")]
+pub struct PrincipalKeyError;
+
+impl PrincipalKey {
+    /// The opaque string the writer frames carry for this principal: a peer ID as it
+    /// always was, or `local:` and the local principal. The one encoder.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Peer(peer) => peer.as_str().to_owned(),
+            Self::Local(local) => format!("{LOCAL_KEY_PREFIX}{}", local.as_str()),
+        }
+    }
+
+    /// The one parser of [`Self::encode`]'s output. Anything that is neither a valid
+    /// peer ID nor `local:` and a valid local principal is refused.
+    ///
+    /// # Errors
+    /// [`PrincipalKeyError`] when `text` names no principal.
+    pub fn parse(text: &str) -> Result<Self, PrincipalKeyError> {
+        match text.strip_prefix(LOCAL_KEY_PREFIX) {
+            Some(local) => LocalPrincipal::parse(local)
+                .map(Self::Local)
+                .map_err(|_| PrincipalKeyError),
+            None => PeerId::parse(text)
+                .map(Self::Peer)
+                .map_err(|_| PrincipalKeyError),
+        }
+    }
+
+    /// A word for the kind, for messages.
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Peer(_) => "paired peer",
+            Self::Local(_) => "local",
+        }
+    }
+}
+
+/// The consumers that serve only some kinds of principal. (The wake start, the held list
+/// and the held decision serve every kind, by exhaustive matches that name no wildcard.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConversationConsumer {
+    AnsweredHook,
+    ReceiptPublisher,
+    /// A thread is a paired peer's conversation, read by its alias.
+    ThreadView,
+}
+
+impl ConversationConsumer {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AnsweredHook => "answered hook",
+            Self::ReceiptPublisher => "receipt publisher",
+            Self::ThreadView => "thread view",
+        }
+    }
+}
+
+/// A consumer met a kind of principal it does not serve. It is reported, never skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("the {} does not serve {} principals", .consumer.name(), .kind)]
+pub struct UnservedKind {
+    pub consumer: ConversationConsumer,
+    pub kind: &'static str,
+}
+
+impl UnservedKind {
+    #[must_use]
+    pub fn new(consumer: ConversationConsumer, principal: &PrincipalKey) -> Self {
+        Self {
+            consumer,
+            kind: principal.kind_name(),
+        }
+    }
+}
+
 impl Principal {
     #[must_use]
     pub fn key(&self) -> PrincipalKey {
@@ -957,4 +1043,76 @@ pub enum DecisionError {
     StaleGeneration,
     #[error("that receipt cannot settle this item")]
     BadSettlement,
+}
+
+#[cfg(test)]
+mod principal_key_tests {
+    use super::*;
+
+    fn peer_id(seed: u8) -> PeerId {
+        PeerId::from_public_key(&[seed; 32]).unwrap()
+    }
+
+    /// A paired item's string is the peer ID itself, byte for byte as before, and no valid
+    /// peer ID can be read as a local principal.
+    #[test]
+    fn a_peer_key_is_the_peer_id_and_no_valid_peer_id_parses_as_a_local_key() {
+        for seed in 0..=255_u8 {
+            let id = peer_id(seed);
+            let key = PrincipalKey::Peer(id.clone());
+            let text = key.encode();
+            assert_eq!(text, id.as_str());
+            assert!(!text.starts_with(LOCAL_KEY_PREFIX));
+            assert_eq!(PrincipalKey::parse(&text), Ok(key));
+        }
+    }
+
+    /// No encoded local principal is a peer ID, even one named to look like a peer ID, and
+    /// every one reads back as exactly that local principal.
+    #[test]
+    fn a_local_key_round_trips_and_no_local_principal_parses_as_a_peer() {
+        // A peer ID is 68 hex digits and a local principal at most 64 characters, so the
+        // closest a local principal can come is a peer ID's first 64 digits.
+        let spelled_like_a_peer = peer_id(7).as_str()[..64].to_owned();
+        let longest = "a".repeat(64);
+        for name in [
+            "a",
+            "laptop-a",
+            "owned-children",
+            "A.b_c:d-e",
+            "local",
+            "local:x",
+            spelled_like_a_peer.as_str(),
+            longest.as_str(),
+        ] {
+            let local = LocalPrincipal::parse(name).unwrap();
+            let key = PrincipalKey::Local(local.clone());
+            let text = key.encode();
+            assert!(PeerId::parse(text.clone()).is_err(), "{text} is no peer ID");
+            assert_eq!(PrincipalKey::parse(&text), Ok(key));
+        }
+    }
+
+    #[test]
+    fn nothing_else_names_a_principal() {
+        let upper = peer_id(7).as_str().to_uppercase();
+        for text in [
+            "",
+            "local:",
+            "local:a b",
+            "local:\u{e9}",
+            "LOCAL:a",
+            "Local:a",
+            "zz",
+            "1220",
+            upper.as_str(),
+            " local:a",
+        ] {
+            assert_eq!(
+                PrincipalKey::parse(text),
+                Err(PrincipalKeyError),
+                "{text:?}"
+            );
+        }
+    }
 }

@@ -32,6 +32,8 @@ pub(crate) mod channel_approvals;
 pub(crate) mod consent;
 #[cfg(all(unix, feature = "p2p"))]
 mod conversation_compose;
+#[cfg(all(unix, any(target_os = "linux", feature = "p2p")))]
+mod conversation_receiver;
 #[cfg(unix)]
 mod crash;
 #[cfg(all(unix, feature = "p2p"))]
@@ -803,6 +805,13 @@ async fn run_daemon_foreground(
     server
         .configure_consent_policy(effective_policy.clone())
         .await;
+    // Story 27.5 — with local sessions on, the session's one conversation receiver is
+    // composed here, before any listener or channel can wake it. Paired conversation, when
+    // it is on as well, joins this receiver rather than composing its own.
+    #[cfg(target_os = "linux")]
+    if local_sessions_plan.is_some() {
+        conversation_receiver::compose_for_local_sessions(&server, &selection, &workspace, None);
+    }
     // 23-8: the one process-lifetime capability exists only under the explicit
     // launch bit. `for_run()` does no I/O; grants are issued per direct operator
     // turn by the server, never read from config, env, profile or the wire.

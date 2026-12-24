@@ -152,3 +152,51 @@ fn acp_wire_session_format_still_round_trips() {
         Some("conversation-42")
     );
 }
+
+/// Story 27.5 (P5): a local session's wake carries a local principal and no peer ID, and
+/// everything that reads a turn's origin or route restricts it exactly as it restricts a
+/// remote peer's wake: tainted dispatch, no hooks, never the operator's route, an approval
+/// source of another party's turn with no peer trust attached.
+#[test]
+fn a_local_session_wake_is_restricted_like_a_remote_peers_and_matches_no_peer_trust() {
+    use rustain::domain::models::PermissionMode;
+    use rustain::domain::models::conversation_delivery::LocalPrincipal;
+    use rustain::domain::models::hooks::{HookAdmission, HookIneligible};
+    use rustain::domain::models::taint::ProvenanceTag;
+    use rustain::domain::models::turn::TurnRoute;
+
+    let remote = TurnOrigin::RemotePeer {
+        principal: PolicyPrincipal::rap(peer_id()),
+    };
+    let local = TurnOrigin::LocalSession {
+        principal: LocalPrincipal::parse("laptop-a").unwrap(),
+    };
+    assert_eq!(local.route(), TurnRoute::LocalSession);
+    assert_ne!(local.route(), TurnRoute::Interactive);
+    assert_eq!(local.provenance(), ProvenanceTag::SelfOriginated);
+    assert_eq!(local.provenance(), remote.provenance());
+    assert_eq!(local.node_origin(), remote.node_origin());
+    for origin in [&remote, &local] {
+        assert_eq!(
+            HookAdmission::evaluate(PermissionMode::Yolo, Some(origin.route()), false, false),
+            HookAdmission::Ineligible(HookIneligible::NonLocalTurn)
+        );
+    }
+
+    let remote_source = remote.approval_source("c1");
+    let local_source = local.approval_source("c1");
+    assert!(remote_source.from_other_party() && local_source.from_other_party());
+    assert!(matches!(local_source, ApprovalSource::LocalSession { .. }));
+    assert!(
+        local_source.policy_principal().is_none(),
+        "no pinned or pseudonymous peer rule can match it"
+    );
+    assert!(remote_source.policy_principal().is_some());
+    assert_eq!(local_source.conversation_id(), "c1");
+    // A local principal that is nearly a peer ID is still no peer's scope.
+    let spelled = TurnOrigin::LocalSession {
+        principal: LocalPrincipal::parse(&peer_id().as_str()[..64]).unwrap(),
+    }
+    .approval_source("c1");
+    assert_ne!(spelled.scope_agent_id(), remote_source.scope_agent_id());
+}
