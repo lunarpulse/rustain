@@ -1109,8 +1109,8 @@ The path is walked one verified directory at a time. The registry, its parent an
 everything inside are never links. An earlier component may be a link, such as
 `/var/run` or a linked home, if it is owned by that UID or root and its own directory is
 not writable by group or others (sticky included). rustain walks the link's target the
-same way, with at most eight links. A target that contains `..`, starts with `.` or is
-`/` itself is refused.
+same way, with at most eight links. A target with a `..` component, a leading `.`
+component or no component other than `/` is refused.
 
 A violation fails closed with a local error: the daemon refuses to start, and
 `sessions list` exits 1. The error names the component of the location that failed and
