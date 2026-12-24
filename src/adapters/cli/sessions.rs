@@ -65,9 +65,7 @@ pub async fn run_list(
         Err(refusal) => {
             let _ = writeln!(
                 err,
-                "rustain sessions: the live-session directory is not safe to read \
-                 ({refusal}); it must be owned by you with mode 0700, hold no links \
-                 and grant no ACL access"
+                "rustain sessions: the live-session directory cannot be used safely: {refusal}"
             );
             1
         }

@@ -389,7 +389,7 @@ async fn an_ancestor_another_account_could_replace_entries_in_is_refused() {
     let a = Live::start(&base).await;
     chmod(&tmp.path().join("rustain"), 0o777);
     assert!(listing_is_refused(&base).await);
-    assert!(registry::open_root(&base, true).is_err());
+    assert!(registry::open_root(&base, true, fsx::overflow_uid()).is_err());
     chmod(&tmp.path().join("rustain"), 0o700);
     a.exit().await;
 }
@@ -1106,4 +1106,177 @@ async fn a_full_backlog_is_an_incomplete_listing_not_a_complete_empty_one() {
     assert!(listing.rows.is_empty());
     assert_eq!(listing.incomplete, vec![Incomplete::Refused], "{listing:?}");
     drop((filler, listener, publication));
+}
+
+// ── Slice 1b: ADR-27-1-01 Amendment 1, points 3, 6 and 7 ────────────────────
+
+/// A UID this test does not run as, standing in for the kernel's overflow UID.
+fn somebody_else() -> u32 {
+    fsx::euid().wrapping_add(1)
+}
+
+#[tokio::test]
+async fn the_overflow_uid_neither_publishes_nor_lists_and_an_ordinary_uid_does_both() {
+    let (tmp, base) = base();
+    let cancel = CancellationToken::new();
+    let in_time = || tokio::time::Instant::now() + super::TOTAL_DEADLINE;
+
+    // Nothing exists yet: the refusal is not an empty list, and creates nothing.
+    let listed = lister::list_until(&base, None, &cancel, in_time(), fsx::euid()).await;
+    assert!(
+        listed
+            .expect_err("refused")
+            .to_string()
+            .contains("unmapped")
+    );
+    assert!(Publication::create_as(&base, &Incarnation::new(), fsx::euid()).is_err());
+    assert!(!tmp.path().join("rustain").exists());
+
+    // Control: the same calls under an ordinary UID.
+    let incarnation = Incarnation::new();
+    let created = Publication::create_as(&base, &incarnation, somebody_else());
+    assert!(created.is_ok());
+    drop(created);
+    let live = Live::start(&base).await;
+    let listing = lister::list_until(&base, None, &cancel, in_time(), somebody_else())
+        .await
+        .unwrap();
+    assert_eq!(selectors(&listing), vec![live.selector()]);
+    // Strangers shown as root would pass the ancestor rule: refused for everyone.
+    assert!(
+        lister::list_until(&base, None, &cancel, in_time(), 0)
+            .await
+            .is_err()
+    );
+    assert!(Publication::create_as(&base, &Incarnation::new(), 0).is_err());
+    // A live session does not turn the refusal into a row either.
+    assert!(
+        lister::list_until(&base, None, &cancel, in_time(), fsx::euid())
+            .await
+            .is_err()
+    );
+    live.exit().await;
+}
+
+#[test]
+fn an_unreadable_overflow_setting_means_the_kernel_default() {
+    assert_eq!(fsx::overflow_uid_from(Some("12345\n".to_owned())), 12345);
+    for setting in [None, Some(String::new()), Some("nobody".to_owned())] {
+        assert_eq!(fsx::overflow_uid_from(setting), 65534);
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_spent_before_the_first_probe_is_an_incomplete_listing() {
+    let (_tmp, base) = base();
+    let live = Live::start(&base).await;
+    let cancel = CancellationToken::new();
+    let spent = tokio::time::Instant::now();
+    let listing = lister::list_until(&base, None, &cancel, spent, somebody_else())
+        .await
+        .unwrap();
+    assert!(listing.rows.is_empty(), "no probe was started: {listing:?}");
+    assert_eq!(listing.incomplete, vec![Incomplete::Deadline]);
+
+    // Control: the same registry lists completely with time left.
+    let listing = list(&base).await;
+    assert_eq!(selectors(&listing), vec![live.selector()]);
+    assert!(listing.is_complete());
+
+    live.exit().await;
+
+    // Neither an empty registry nor an absent one is an empty success then.
+    let absent = base.with_file_name("elsewhere");
+    for base in [&base, &absent] {
+        let listing = lister::list_until(base, None, &cancel, spent, somebody_else())
+            .await
+            .unwrap();
+        assert_eq!(listing.incomplete, vec![Incomplete::Deadline], "{base:?}");
+        assert!(list(base).await.is_complete(), "control: {base:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_names_the_supplied_component_and_never_a_registry_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let refusal = async |base: &Path| {
+        let listed = lister::list(base, None, &cancel)
+            .await
+            .expect_err("listing is refused");
+        let Err(published) = Publication::create(base, &Incarnation::new()) else {
+            panic!("publishing is refused");
+        };
+        assert_eq!(listed, published, "both refuse for the same reason");
+        listed
+    };
+
+    // The group-writable ancestor is named, not its parent or its child.
+    let team = tmp.path().join("team");
+    let base = team.join("run").join("rustain").join("sessions");
+    private_dir(&base);
+    chmod(&team, 0o770);
+    let said = refusal(&base).await.to_string();
+    assert!(said.starts_with(&format!("{team:?}: ")), "{said}");
+    assert!(said.contains("XDG_RUNTIME_DIR"), "names a remedy: {said}");
+    chmod(&team, 0o700);
+
+    // Behind a link, the operator's own component is named, not the target.
+    let hidden = tmp.path().join("hidden-target");
+    private_dir(&hidden);
+    chmod(&hidden, 0o770);
+    let link = tmp.path().join("link");
+    symlink("hidden-target", &link).unwrap();
+    let said = refusal(&link.join("rustain").join("sessions"))
+        .await
+        .to_string();
+    assert!(said.starts_with(&format!("{link:?} ")), "{said}");
+    assert!(!said.contains("hidden-target"), "{said}");
+
+    // A refused registry holding hostile names: its own path, and none of them.
+    std::fs::create_dir(base.join("s-\u{1b}[31mhostile")).unwrap();
+    std::fs::create_dir(base.join(format!("s-{}", "ab".repeat(16)))).unwrap();
+    chmod(&base, 0o750);
+    let refused = refusal(&base).await;
+    let said = refused.to_string();
+    assert!(said.starts_with(&format!("{base:?}: ")), "{said}");
+    assert!(said.contains("0700"), "names a remedy: {said}");
+    assert!(
+        !said.contains("hostile") && !said.contains("abab"),
+        "{said}"
+    );
+
+    // Control characters in the operator's own path reach no terminal raw.
+    let odd = tmp.path().join("odd\u{1b}[31m");
+    private_dir(&odd);
+    chmod(&odd, 0o777);
+    let said = refusal(&odd.join("rustain").join("sessions"))
+        .await
+        .to_string();
+    assert!(!said.contains('\u{1b}'), "{said:?}");
+
+    // The model's tool gives the reason and no path at all.
+    use super::tool::SessionTools;
+    use crate::domain::ports::ToolSetPort;
+    let tools = SessionTools::wrap(
+        Arc::new(crate::adapters::noop::NoOpToolSet),
+        super::SessionsBinding {
+            base: base.clone(),
+            selector: Incarnation::new().selector(),
+        },
+    );
+    let result = tools
+        .execute(
+            crate::domain::models::LIST_SESSIONS_TOOL_NAME,
+            serde_json::json!({}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert!(
+        result.content.contains(refused.reason.0) && !result.content.contains('/'),
+        "{}",
+        result.content
+    );
 }

@@ -120,12 +120,89 @@ pub fn base_from(xdg_runtime_dir: Option<&str>, data_dir: &Path) -> Result<PathB
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Zone {
     Prefix,
     Parent,
     Registry,
 }
+
+/// Why the registry root cannot be used. It names the failing component of the
+/// location the operator supplied and how to correct it, for the operator's own
+/// terminal and log. A name found inside the registry is never part of it, and a
+/// surface a model reads shows only [`Self::reason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootRefusal {
+    pub reason: Refusal,
+    place: Option<Place>,
+}
+
+/// The component of the supplied location at which the walk stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    path: PathBuf,
+    spot: Spot,
+}
+
+/// Where a component of the walk stands in the supplied location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spot {
+    /// Components below `/`; 0 is `/` itself.
+    depth: usize,
+    zone: Zone,
+    /// The component is an accepted link, and the walk is in its target.
+    in_link_target: bool,
+}
+
+impl RootRefusal {
+    fn at(reason: Refusal, base: &Path, spot: Spot) -> Self {
+        Self {
+            reason,
+            place: Some(Place {
+                path: base.components().take(spot.depth + 1).collect(),
+                spot,
+            }),
+        }
+    }
+}
+
+impl From<Refusal> for RootRefusal {
+    fn from(reason: Refusal) -> Self {
+        Self {
+            reason,
+            place: None,
+        }
+    }
+}
+
+impl std::fmt::Display for RootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(place) = &self.place else {
+            return write!(f, "{}", self.reason);
+        };
+        // `Debug` quotes the path and escapes control characters.
+        write!(f, "{:?}", place.path)?;
+        if place.spot.in_link_target {
+            f.write_str(" (in the target of this link)")?;
+        }
+        write!(f, ": {}", self.reason)?;
+        if self.reason == fsx::IO {
+            return Ok(());
+        }
+        f.write_str(match place.spot.zone {
+            Zone::Registry => {
+                "; it must be a real directory owned by you, with mode 0700 and no access \
+                 control list"
+            }
+            Zone::Prefix | Zone::Parent => {
+                "; it must belong to you or root, and nobody else may be able to replace it or \
+                 what it holds. Correct it, or set XDG_RUNTIME_DIR to a private directory"
+            }
+        })
+    }
+}
+
+impl std::error::Error for RootRefusal {}
 
 /// Open the registry root through verified descriptors, from `/` down. Returns
 /// `Ok(None)` when it does not exist and `create` is false: absence is an empty
@@ -137,15 +214,21 @@ enum Zone {
 /// redirect it; the registry and its parent must be real directories. The last
 /// component is the registry (owned, 0700, no ACL); earlier ones must not be
 /// replaceable by other accounts.
-pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
+///
+/// Publishing and listing both enter here, so neither runs as `overflow_uid`, not
+/// even to report an empty list.
+pub fn open_root(
+    base: &Path,
+    create: bool,
+    overflow_uid: u32,
+) -> Result<Option<File>, RootRefusal> {
+    fsx::check_own_uid(overflow_uid)?;
     if !base.is_absolute()
         || !base
             .components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
     {
-        return Err(Refusal(
-            "the registry location is not a plain absolute path",
-        ));
+        return Err(Refusal("the registry location is not a plain absolute path").into());
     }
     let parts: Vec<OsString> = base
         .components()
@@ -155,7 +238,7 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
         })
         .collect();
     if parts.len() < 3 {
-        return Err(Refusal("the registry location is too shallow"));
+        return Err(Refusal("the registry location is too shallow").into());
     }
     // Walk the supplied path from `/`, one verified descriptor at a time. The last
     // two components (the registry and its parent) must be real directories. An
@@ -163,10 +246,15 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
     // the link is owned by root or us and its parent is not group/other writable
     // (`/var/run` -> `/run`). Its target is walked the same way, never resolved by
     // the kernel; `..`, a long chain or any other link is refused.
-    let mut dir = fsx::open_dir(Path::new("/"))?;
-    fsx::check_dir(&dir, DirPolicy::Ancestor)?;
+    let filesystem_root = Spot {
+        depth: 0,
+        zone: Zone::Prefix,
+        in_link_target: false,
+    };
+    let mut dir =
+        open_filesystem_root().map_err(|reason| RootRefusal::at(reason, base, filesystem_root))?;
     let count = parts.len();
-    let mut queue: std::collections::VecDeque<(OsString, Zone)> = parts
+    let mut queue: std::collections::VecDeque<(OsString, Spot)> = parts
         .into_iter()
         .enumerate()
         .map(|(index, name)| {
@@ -177,73 +265,132 @@ pub fn open_root(base: &Path, create: bool) -> Result<Option<File>, Refusal> {
             } else {
                 Zone::Prefix
             };
-            (name, zone)
+            let spot = Spot {
+                depth: index + 1,
+                zone,
+                in_link_target: false,
+            };
+            (name, spot)
         })
         .collect();
     let mut links = 0;
-    while let Some((name, zone)) = queue.pop_front() {
-        let child = fsx::through(&dir, &name);
-        let mut made_here = false;
-        if create {
-            match DirBuilder::new().mode(0o700).create(&child) {
-                Ok(()) => made_here = true,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
+    while let Some((name, spot)) = queue.pop_front() {
+        let step = descend(&dir, &name, spot.zone, create, &mut links)
+            .map_err(|reason| RootRefusal::at(reason, base, spot))?;
+        match step {
+            Step::Into(next) => dir = next,
+            Step::Absent => return Ok(None),
+            Step::Follow { restart, target } => {
+                if let Some(root) = restart {
+                    dir = root;
+                }
+                // The target's components are not the operator's words: they keep
+                // the place of the link that led to them.
+                let spot = Spot {
+                    in_link_target: true,
+                    ..spot
+                };
+                for name in target.into_iter().rev() {
+                    queue.push_front((name, spot));
+                }
             }
         }
-        let next = match fsx::open_dir(&child) {
-            Ok(next) => next,
-            Err(refusal) if !create && refusal == fsx::MISSING => return Ok(None),
-            Err(refusal) => {
-                let is_link = std::fs::symlink_metadata(&child)
-                    .is_ok_and(|meta| meta.file_type().is_symlink());
-                if zone != Zone::Prefix || !is_link {
-                    return Err(refusal);
-                }
-                links += 1;
-                if links > 8 {
-                    return Err(Refusal("too many links in the registry path"));
-                }
-                let owner = std::fs::symlink_metadata(&child)?.uid();
-                let parent_mode = dir.metadata()?.mode();
-                if (owner != 0 && owner != fsx::euid()) || parent_mode & 0o022 != 0 {
-                    return Err(Refusal("a link another account could redirect"));
-                }
-                let target = std::fs::read_link(&child)?;
-                let mut resolved = Vec::new();
-                for part in target.components() {
-                    match part {
-                        Component::Normal(name) => resolved.push(name.to_owned()),
-                        Component::RootDir => {}
-                        _ => return Err(Refusal("a link with a non-plain target")),
-                    }
-                }
-                if resolved.is_empty() {
-                    return Err(Refusal("a link with a non-plain target"));
-                }
-                if target.is_absolute() {
-                    dir = fsx::open_dir(Path::new("/"))?;
-                    fsx::check_dir(&dir, DirPolicy::Ancestor)?;
-                }
-                for name in resolved.into_iter().rev() {
-                    queue.push_front((name, Zone::Prefix));
-                }
-                continue;
-            }
-        };
-        if made_here {
-            // Our own fresh directory: only undo a restrictive umask.
-            next.set_permissions(Permissions::from_mode(0o700))?;
-        }
-        let policy = if zone == Zone::Registry {
-            DirPolicy::Private
-        } else {
-            DirPolicy::Ancestor
-        };
-        fsx::check_dir(&next, policy)?;
-        dir = next;
     }
     Ok(Some(dir))
+}
+
+/// What opening one component of the walk led to.
+enum Step {
+    /// The verified directory to continue from.
+    Into(File),
+    /// It does not exist, and nothing may be created.
+    Absent,
+    /// An accepted link: walk `target` next, from `restart` if it is absolute.
+    Follow {
+        restart: Option<File>,
+        target: Vec<OsString>,
+    },
+}
+
+fn open_filesystem_root() -> Result<File, Refusal> {
+    let root = fsx::open_dir(Path::new("/"))?;
+    fsx::check_dir(&root, DirPolicy::Ancestor)?;
+    Ok(root)
+}
+
+/// Open and judge `name` in the verified directory `dir`.
+fn descend(
+    dir: &File,
+    name: &OsString,
+    zone: Zone,
+    create: bool,
+    links: &mut usize,
+) -> Result<Step, Refusal> {
+    let child = fsx::through(dir, name);
+    let mut made_here = false;
+    if create {
+        match DirBuilder::new().mode(0o700).create(&child) {
+            Ok(()) => made_here = true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let next = match fsx::open_dir(&child) {
+        Ok(next) => next,
+        Err(refusal) if !create && refusal == fsx::MISSING => return Ok(Step::Absent),
+        Err(refusal) => {
+            let is_link =
+                std::fs::symlink_metadata(&child).is_ok_and(|meta| meta.file_type().is_symlink());
+            if zone != Zone::Prefix || !is_link {
+                return Err(refusal);
+            }
+            return follow_link(dir, &child, links);
+        }
+    };
+    if made_here {
+        // Our own fresh directory: only undo a restrictive umask.
+        next.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    let policy = if zone == Zone::Registry {
+        DirPolicy::Private
+    } else {
+        DirPolicy::Ancestor
+    };
+    fsx::check_dir(&next, policy)?;
+    Ok(Step::Into(next))
+}
+
+/// Accept the link `child` of `dir` only if no other account can redirect it.
+fn follow_link(dir: &File, child: &Path, links: &mut usize) -> Result<Step, Refusal> {
+    *links += 1;
+    if *links > 8 {
+        return Err(Refusal("too many links in the registry path"));
+    }
+    let owner = std::fs::symlink_metadata(child)?.uid();
+    let parent_mode = dir.metadata()?.mode();
+    if (owner != 0 && owner != fsx::euid()) || parent_mode & 0o022 != 0 {
+        return Err(Refusal(
+            "a link that another account owns or could replace in its directory",
+        ));
+    }
+    let link = std::fs::read_link(child)?;
+    let mut target = Vec::new();
+    for part in link.components() {
+        match part {
+            Component::Normal(name) => target.push(name.to_owned()),
+            Component::RootDir => {}
+            _ => return Err(Refusal("a link with a non-plain target")),
+        }
+    }
+    if target.is_empty() {
+        return Err(Refusal("a link with a non-plain target"));
+    }
+    let restart = if link.is_absolute() {
+        Some(open_filesystem_root()?)
+    } else {
+        None
+    };
+    Ok(Step::Follow { restart, target })
 }
 
 /// A fixed-format incarnation directory name: `s-` and 32 lowercase hex digits.
@@ -254,13 +401,20 @@ pub fn is_incarnation_name(name: &str) -> bool {
 
 /// Registry entry names inside an opened root, bounded by [`MAX_CANDIDATES`].
 /// Returns the fixed-format names and whether more existed than were returned.
-pub fn candidate_names(root: &File) -> Result<(Vec<String>, bool), Refusal> {
+/// `out_of_time` ends the scan early; the caller, who owns the clock, asks it again.
+pub fn candidate_names(
+    root: &File,
+    out_of_time: impl Fn() -> bool,
+) -> Result<(Vec<String>, bool), Refusal> {
     // Bound the raw scan too, so a flood of junk names cannot spin the lister.
     const MAX_SCANNED: usize = 4096;
     let mut names = Vec::new();
     let mut truncated = false;
     let mut scanned = 0usize;
     for entry in std::fs::read_dir(fsx::through(root, "."))? {
+        if out_of_time() {
+            break;
+        }
         let entry = entry?;
         scanned += 1;
         if scanned > MAX_SCANNED {
@@ -298,8 +452,27 @@ impl Publication {
     /// listener inside it. Nothing is listed yet: call [`Self::publish`] once the
     /// listener is being served. Stale entries of dead daemons are reaped under
     /// the registry lock first.
-    pub fn create(base: &Path, incarnation: &Incarnation) -> Result<(Self, UnixListener), Refusal> {
-        let root = open_root(base, true)?.ok_or(Refusal("the registry could not be created"))?;
+    pub fn create(
+        base: &Path,
+        incarnation: &Incarnation,
+    ) -> Result<(Self, UnixListener), RootRefusal> {
+        Self::create_as(base, incarnation, fsx::overflow_uid())
+    }
+
+    /// [`Self::create`] with the overflow UID given.
+    pub fn create_as(
+        base: &Path,
+        incarnation: &Incarnation,
+        overflow_uid: u32,
+    ) -> Result<(Self, UnixListener), RootRefusal> {
+        let root = open_root(base, true, overflow_uid)?
+            .ok_or(Refusal("the registry could not be created"))?;
+        Ok(Self::create_in(root, incarnation)?)
+    }
+
+    /// [`Self::create`] in an opened registry. Its refusals concern this
+    /// incarnation's own new entry and name no component of the location.
+    fn create_in(root: File, incarnation: &Incarnation) -> Result<(Self, UnixListener), Refusal> {
         let registry_lock = open_registry_lock(&root)?;
         fsx::lock_exclusive(&registry_lock)?;
         reap_stale(&root);
@@ -419,7 +592,7 @@ fn remove_known_files(dir: &File) {
 /// known files and the then-empty directory are removed; an entry that does not
 /// verify, or holds anything else, is left exactly as found.
 fn reap_stale(root: &File) {
-    let Ok((names, _)) = candidate_names(root) else {
+    let Ok((names, _)) = candidate_names(root, || false) else {
         return;
     };
     for name in names {

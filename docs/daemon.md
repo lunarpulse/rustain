@@ -1092,19 +1092,39 @@ through the registered read-only `list_sessions` tool, with the asking session's
 row marked `"self": true`. An unreachable or unsafe directory is not an empty list:
 an incomplete listing (more than 256 entries, a responder at capacity or past its
 one-second deadline, or the three-second total) prints what it found, says so on
-stderr and exits 1; `--json` carries `"complete": false`.
+stderr and exits 1; `--json` carries `"complete": false`. The three seconds count from
+the start of the listing, including opening and scanning the directory; a single
+filesystem call that blocks is not interrupted.
 
 Where it lives: `$XDG_RUNTIME_DIR/rustain/sessions/`, else `run/sessions/` under
 the rustain data directory. Each daemon start creates its own random `s-<id>/`
 directory holding a `0600` signing seed (`token`), a `0600` socket (`mesh.sock`), a
 `0600` lock held for its lifetime and a bounded `registration.json` renamed into
 place only after the listener can answer. The registry and every entry directory
-are `0700`, owned by the effective UID, free of ACLs and links; the whole path is walked without following any link (a
-symlinked `$XDG_RUNTIME_DIR` or data directory is refused); every ancestor must
-be owned by that UID or root and not replaceable by others. A violation fails
-closed with a local error (the daemon refuses to start; `sessions list` exits 1)
-and nothing outside the registry is read or deleted. A graceful stop withdraws the
-entry; a crash leaves at most an unlisted stale entry that the next daemon reaps.
+are `0700`, owned by the effective UID and free of ACLs. Every ancestor must be owned
+by that UID or root and not be writable by group or others, even for a private group; a
+sticky directory such as `/tmp` is the exception.
+
+The path is walked one verified directory at a time. The registry, its parent and
+everything inside are never links. An earlier component may be a link, such as
+`/var/run` or a linked home, if it is owned by that UID or root and its own directory is
+not writable by group or others (sticky included). rustain walks the link's target the
+same way, with at most eight links. A target with a `..` component, a leading `.`
+component or no component other than `/` is refused.
+
+A violation fails closed with a local error: the daemon refuses to start, and
+`sessions list` exits 1. The error names the component of the location that failed and
+what to correct there; a name found inside the registry is never repeated. The usual
+remedy is to set `XDG_RUNTIME_DIR` to a private directory. The `list_sessions` tool gives
+the model the reason without the path. Nothing outside the registry is deleted.
+
+Neither publishing nor listing runs as the kernel's overflow UID
+(`/proc/sys/kernel/overflowuid`, 65534 by default). The kernel shows every unmapped
+account as that UID, so a process running as it cannot tell itself from strangers. If
+that setting is 0, both refuse for every account, because a stranger would look like root.
+
+A graceful stop withdraws the entry; a crash leaves at most an unlisted stale entry that
+the next daemon reaps.
 
 Authority is never a name or path. The listener checks the kernel peer UID before
 reading or writing anything and drops other UIDs silently. The lister opens each

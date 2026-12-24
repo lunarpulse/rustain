@@ -16,10 +16,11 @@ use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::fsx::{self, DirPolicy, Refusal};
-use super::registry::{self, Record};
+use super::registry::{self, Record, RootRefusal};
 use super::wire::{self, Hello, OP_STATUS, SessionState, StatusReply, VERSION};
 use super::{MAX_CONCURRENT_PROBES, MAX_REGISTRATION_BYTES, PROBE_DEADLINE, TOTAL_DEADLINE};
 
@@ -95,25 +96,54 @@ enum Outcome {
 /// List the live sessions under `base`. `own_selector` marks the caller's own
 /// row. A missing registry is an empty, complete listing; an unsafe one is a
 /// refusal naming what is wrong in fixed words.
+///
+/// [`TOTAL_DEADLINE`] covers the whole listing, from opening the registry on. It
+/// is checked between steps: one filesystem call that blocks in the kernel is not
+/// interrupted.
 pub async fn list(
     base: &Path,
     own_selector: Option<&str>,
     cancel: &CancellationToken,
-) -> Result<Listing, Refusal> {
+) -> Result<Listing, RootRefusal> {
+    let deadline = Instant::now() + TOTAL_DEADLINE;
+    list_until(base, own_selector, cancel, deadline, fsx::overflow_uid()).await
+}
+
+/// [`list`] with the deadline and the overflow UID given.
+pub async fn list_until(
+    base: &Path,
+    own_selector: Option<&str>,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    overflow_uid: u32,
+) -> Result<Listing, RootRefusal> {
     let mut listing = Listing::default();
-    let Some(root) = registry::open_root(base, false)? else {
+    let out_of_time = || Instant::now() >= deadline;
+    let opened = registry::open_root(base, false, overflow_uid)?;
+    if out_of_time() {
+        listing.note(Incomplete::Deadline);
+        return Ok(listing);
+    }
+    let Some(root) = opened else {
         return Ok(listing);
     };
-    let (names, truncated) = registry::candidate_names(&root)?;
+    let (names, truncated) = registry::candidate_names(&root, out_of_time)?;
     if truncated {
         listing.note(Incomplete::Truncated);
     }
+    if out_of_time() {
+        listing.note(Incomplete::Deadline);
+        return Ok(listing);
+    }
 
     let root = Arc::new(root);
-    let deadline = tokio::time::Instant::now() + TOTAL_DEADLINE;
     let mut pending = names.into_iter();
     let mut probes: JoinSet<Outcome> = JoinSet::new();
-    loop {
+    while pending.len() > 0 || !probes.is_empty() {
+        if out_of_time() {
+            listing.note(Incomplete::Deadline);
+            break;
+        }
         while probes.len() < MAX_CONCURRENT_PROBES {
             let Some(name) = pending.next() else { break };
             let root = root.clone();
@@ -123,9 +153,6 @@ pub async fn list(
                     Err(_) => Outcome::Incomplete(Incomplete::TimedOut),
                 }
             });
-        }
-        if probes.is_empty() {
-            break;
         }
         tokio::select! {
             joined = probes.join_next() => match joined {

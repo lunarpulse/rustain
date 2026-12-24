@@ -52,7 +52,11 @@ impl SessionTools {
         let own = Some(self.binding.selector.as_str());
         let (content, is_error) = match lister::list(&self.binding.base, own, cancel).await {
             Ok(listing) => (lister::render_json(&listing), false),
-            Err(refusal) => (format!("sessions are unavailable: {refusal}"), true),
+            // The model gets the reason only: the full refusal names a local path.
+            Err(refusal) => (
+                format!("sessions are unavailable: {}", refusal.reason),
+                true,
+            ),
         };
         ToolResult {
             tool_use_id: tool_use_id.to_owned(),
