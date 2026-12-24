@@ -7,11 +7,19 @@
 //! sender record (`<conversation root>/<scope>/`) and is the principal a local session
 //! sends as. It survives restarts. Moving the workspace or deleting the record makes a new
 //! scope; an unreadable, unsafe or malformed record is refused, never replaced or repaired.
+//!
+//! Every directory of the namespace is opened without following a link and judged on the
+//! descriptor (a directory, this account's, exactly 0700) before anything is read or written
+//! below it. Every name this module creates is made durable before it returns: the scope
+//! file is synced, then `scopes/` (also when the record already existed, because its creator
+//! may have crashed before its own sync), then the conversation root, which holds the names
+//! `scopes` and `<scope>`, then the root's parent, which holds the root's own name.
 
 use std::path::{Path, PathBuf};
 
 use crate::domain::models::conversation_delivery::{LocalPrincipal, SESSION_PRINCIPAL_PREFIX};
 
+#[cfg(unix)]
 const SCOPES_DIR: &str = "scopes";
 const ID_BYTES: usize = 16;
 
@@ -40,7 +48,7 @@ impl SessionScope {
     pub fn open(conversation_root: &Path, workspace: &Path) -> Result<Self, ScopeError> {
         let canonical = workspace.canonicalize().map_err(ScopeError::Workspace)?;
         let key = blake3::hash(canonical.as_os_str().as_encoded_bytes()).to_hex();
-        record::load_or_create(&conversation_root.join(SCOPES_DIR), key.as_str()).map(Self)
+        record::load_or_create(conversation_root, key.as_str()).map(Self)
     }
 
     /// The ID as 32 lowercase hexadecimal digits.
@@ -57,11 +65,28 @@ impl SessionScope {
             .expect("a scope principal is always a valid identifier")
     }
 
-    /// This scope's private record directory under the conversation root, created owner-only.
-    pub fn record_dir(&self, conversation_root: &Path) -> std::io::Result<PathBuf> {
+    /// This scope's private record directory under the conversation root. It is created
+    /// 0700; one that exists must already be a directory of this account, exactly 0700, and
+    /// not a link, or it is refused and left as it is. Its name is made durable in the root.
+    pub fn record_dir(&self, conversation_root: &Path) -> Result<PathBuf, ScopeError> {
         let dir = conversation_root.join(self.hex());
         record::private_dir(&dir)?;
+        sync_dir(conversation_root).map_err(ScopeError::Io)?;
         Ok(dir)
+    }
+}
+
+/// Make the names in directory `path` durable. Every sync of the conversation namespace goes
+/// through here, so that what is synced, and when, is read in one place.
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -74,10 +99,25 @@ mod record {
 
     use rand_core::{OsRng, RngCore};
 
-    use super::{ID_BYTES, ScopeError};
+    use super::{ID_BYTES, ScopeError, sync_dir};
 
-    pub(super) fn private_dir(path: &Path) -> std::io::Result<()> {
-        DirBuilder::new().recursive(true).mode(0o700).create(path)
+    /// Create `path` 0700 if it is missing, then open it without following a link and judge
+    /// the descriptor. An existing directory is never repaired.
+    pub(super) fn private_dir(path: &Path) -> Result<(), ScopeError> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(ScopeError::Io)?;
+        let held = open_no_follow(path, libc::O_DIRECTORY)?
+            .ok_or(ScopeError::Unsafe("its directory vanished"))?;
+        let meta = held.metadata().map_err(ScopeError::Io)?;
+        judge(
+            &meta,
+            meta.is_dir(),
+            "its directory is not a directory",
+            0o700,
+        )
     }
 
     /// The record's owner, kind and mode are judged on the opened descriptor.
@@ -115,23 +155,25 @@ mod record {
         }
     }
 
-    pub(super) fn load_or_create(dir: &Path, key: &str) -> Result<[u8; ID_BYTES], ScopeError> {
-        private_dir(dir).map_err(ScopeError::Io)?;
-        let held = open_no_follow(dir, libc::O_DIRECTORY)?
-            .ok_or(ScopeError::Unsafe("its directory vanished"))?;
-        let meta = held.metadata().map_err(ScopeError::Io)?;
-        judge(
-            &meta,
-            meta.is_dir(),
-            "its directory is not a directory",
-            0o700,
-        )?;
-        let path = dir.join(key);
-        if let Some(id) = read(&path)? {
-            return Ok(id);
+    pub(super) fn load_or_create(root: &Path, key: &str) -> Result<[u8; ID_BYTES], ScopeError> {
+        let dir = root.join(super::SCOPES_DIR);
+        private_dir(&dir)?;
+        // The root holds the name `scopes`, and its parent the root's own.
+        sync_dir(root).map_err(ScopeError::Io)?;
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent).map_err(ScopeError::Io)?;
         }
-        create(dir, &path)?;
-        read(&path)?.ok_or(ScopeError::Unsafe("it vanished after its creation"))
+        let path = dir.join(key);
+        let id = match read(&path)? {
+            Some(id) => id,
+            None => {
+                create(&dir, &path)?;
+                read(&path)?.ok_or(ScopeError::Unsafe("it vanished after its creation"))?
+            }
+        };
+        // Also when the record already existed: its creator may have crashed before it synced.
+        sync_dir(&dir).map_err(ScopeError::Io)?;
+        Ok(id)
     }
 
     fn read(path: &Path) -> Result<Option<[u8; ID_BYTES]>, ScopeError> {
@@ -185,9 +227,7 @@ mod record {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(ScopeError::Io(error)),
         }
-        File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(ScopeError::Io)
+        Ok(())
     }
 }
 
@@ -197,8 +237,8 @@ mod record {
 
     use super::{ID_BYTES, ScopeError};
 
-    pub(super) fn private_dir(path: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(path)
+    pub(super) fn private_dir(_: &Path) -> Result<(), ScopeError> {
+        Err(ScopeError::Unsupported)
     }
 
     pub(super) fn load_or_create(_: &Path, _: &str) -> Result<[u8; ID_BYTES], ScopeError> {

@@ -596,6 +596,24 @@ pub(crate) fn registration_exposed(path: &Path, roots: &[PathBuf]) -> bool {
     config_exposed(path, roots)
 }
 
+/// Whether tool commands of a write-capable session could write `path`, or any directory on
+/// the way to it, or put something inside it: the same physical-path walk as
+/// [`registration_exposed`], over the writable set this session would have. A sandbox
+/// configured off has no writable set and confines nothing, so it answers `false`.
+pub(crate) fn tool_writable(
+    config: &crate::domain::models::SandboxConfig,
+    workspace: &Path,
+    host: &HostPaths,
+    path: &Path,
+) -> bool {
+    if config.adapter == "noop" {
+        return false;
+    }
+    let (roots, _) = writable_set(config, workspace, host);
+    let inside = canonical_or_lexical(path);
+    config_exposed(path, &roots) || roots.iter().any(|root| root.starts_with(&inside))
+}
+
 /// Story 23.2a: THE admission of write capability. A session whose tool commands can write the
 /// hook registration location (the file or any directory above it) could plant a hook that a
 /// later, unrelated session would trust, even while no hook exists yet. Every point that creates
@@ -1654,6 +1672,43 @@ mod tests {
     fn the_conversation_attempt_namespace_is_in_the_tool_child_deny_set() {
         let root = crate::infrastructure::paths::conversation_root().unwrap();
         assert!(HostPaths::detect().credential_files.contains(&root));
+    }
+
+    #[test]
+    fn tool_writable_judges_a_path_by_the_session_writable_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let host = HostPaths::default();
+        let config = crate::domain::models::SandboxConfig::default();
+        assert!(tool_writable(
+            &config,
+            &workspace,
+            &host,
+            &workspace.join("data")
+        ));
+        assert!(
+            tool_writable(&config, &workspace, &host, dir.path()),
+            "a path that holds a writable root"
+        );
+        assert!(!tool_writable(
+            &config,
+            &workspace,
+            &host,
+            &outside.join("data")
+        ));
+        let off = crate::domain::models::SandboxConfig {
+            adapter: "noop".to_owned(),
+            ..config
+        };
+        assert!(!tool_writable(
+            &off,
+            &workspace,
+            &host,
+            &workspace.join("data")
+        ));
     }
 
     #[test]

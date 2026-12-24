@@ -249,6 +249,40 @@ fn a_scopes_directory_that_is_open_to_others_or_a_link_is_refused() {
 }
 
 #[test]
+fn an_unsafe_record_directory_is_refused_and_left_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = make_dir(tmp.path(), "ws");
+
+    // A link: refused, and nothing is written at its target.
+    let root = tmp.path().join("linked");
+    let scope = SessionScope::open(&root, &workspace).unwrap();
+    let target = make_dir(tmp.path(), "target");
+    symlink(&target, root.join(scope.hex())).unwrap();
+    let error = scope.record_dir(&root).unwrap_err();
+    assert!(is_unsafe(&error), "{error:?}");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    assert_eq!(std::fs::read_link(root.join(scope.hex())).unwrap(), target);
+
+    // Another mode: refused, not repaired.
+    let root = tmp.path().join("open");
+    let scope = SessionScope::open(&root, &workspace).unwrap();
+    let dir = root.join(scope.hex());
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let error = scope.record_dir(&root).unwrap_err();
+    assert!(is_unsafe(&error), "{error:?}");
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o750);
+
+    // A file: refused, not replaced.
+    let root = tmp.path().join("file");
+    let scope = SessionScope::open(&root, &workspace).unwrap();
+    let file = root.join(scope.hex());
+    std::fs::write(&file, b"keep").unwrap();
+    assert!(scope.record_dir(&root).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+}
+
+#[test]
 fn the_record_directory_is_private_and_named_by_the_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("conversation");

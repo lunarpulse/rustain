@@ -30,7 +30,7 @@ use std::sync::Arc;
 use super::conversation_receiver::{build, ensure_marker, startup};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
-use crate::adapters::conversation::scope::SessionScope;
+use crate::adapters::conversation::scope::{SessionScope, sync_dir};
 use crate::adapters::conversation_attempt_store::FileAttemptStore;
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,
@@ -97,6 +97,20 @@ pub(super) fn compose(
             return None;
         }
     };
+    if crate::infrastructure::sandbox::tool_writable(
+        &deps.server.app_config().sandbox,
+        workspace,
+        &crate::infrastructure::sandbox::HostPaths::detect(),
+        &root,
+    ) {
+        tracing::warn!(
+            root = %root.display(),
+            "conversation is off: a tool command of this session could write the conversation \
+             directory under RUSTAIN_DATA_DIR. Point RUSTAIN_DATA_DIR at a directory outside \
+             the workspace and the sandbox's writable roots, or narrow [sandbox].writable_roots"
+        );
+        return None;
+    }
     let scope = match SessionScope::open(&root, workspace) {
         Ok(scope) => scope,
         Err(error) => {
@@ -131,6 +145,11 @@ pub(super) fn compose(
         // marker was written; now that the sender record is open, make sure one exists so
         // the next start is not taken for a first one. The running receiver is not changed.
         ensure_marker(&root);
+    }
+    // The marker's name, like the scope's directory names, must be durable before any send.
+    if let Err(error) = sync_dir(&root) {
+        tracing::warn!(%error, "conversation is off: its first-start marker is not durable");
+        return None;
     }
     if !deps.server.claim_paired_conversation() {
         tracing::warn!("conversation is off: this daemon already has a paired conversation");

@@ -57,14 +57,18 @@ fn acquire_owner_lock(dir: &Path) -> Result<Option<std::fs::File>, AttemptStoreE
     {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
+        // A link planted at the lock name is never followed, and only a regular file of
+        // this account can be the lock.
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(dir.join(LOCK_NAME))
             .map_err(|_| AttemptStoreError::Unwritable)?;
+        own_regular_file(&file).map_err(|_| AttemptStoreError::Unwritable)?;
         let give_up = std::time::Instant::now() + OWNER_LOCK_PATIENCE;
         loop {
             // SAFETY: `file` owns a valid descriptor for the whole call.
@@ -85,6 +89,41 @@ fn acquire_owner_lock(dir: &Path) -> Result<Option<std::fs::File>, AttemptStoreE
     {
         let _ = dir;
         Ok(None)
+    }
+}
+
+/// A regular file of this account: nothing else may be the store's lock or record.
+#[cfg(unix)]
+fn own_regular_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if meta.is_file() && meta.uid() == unsafe { libc::geteuid() } {
+        Ok(())
+    } else {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// The record file's text. A link at the name is never followed, and only a regular file
+/// of this account is read.
+fn read_store_file(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        own_regular_file(&file)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read_to_string(path)
     }
 }
 
@@ -111,7 +150,7 @@ impl FileAttemptStore {
         // owner creates after the check above is not ours to recover or rewrite. The
         // first write takes the lock and reloads the file under it (`ensure_owner`).
         let mut records: Vec<AttemptRecord> = if owned {
-            match std::fs::read_to_string(&path) {
+            match read_store_file(&path) {
                 Ok(text) => {
                     serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?
                 }
@@ -158,7 +197,7 @@ impl FileAttemptStore {
         let dir = self.path.parent().ok_or(AttemptStoreError::Unwritable)?;
         std::fs::create_dir_all(dir).map_err(|_| AttemptStoreError::Unwritable)?;
         let lock = acquire_owner_lock(dir)?;
-        match std::fs::read_to_string(&self.path) {
+        match read_store_file(&self.path) {
             Ok(text) => {
                 let mut loaded: Vec<AttemptRecord> =
                     serde_json::from_str(&text).map_err(|_| AttemptStoreError::Unreadable)?;
@@ -232,5 +271,45 @@ impl AttemptStore for FileAttemptStore {
 
     fn records(&self) -> Vec<AttemptRecord> {
         self.lock().clone()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// A link at the record or the lock name is never followed: the store is refused, and
+    /// neither the link nor its target is touched.
+    #[test]
+    fn a_link_at_the_record_or_lock_name_is_refused_and_not_followed() {
+        for name in [FILE_NAME, LOCK_NAME] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("elsewhere");
+            std::fs::write(&target, b"[]").unwrap();
+            let store_dir = dir.path().join("store");
+            std::fs::create_dir(&store_dir).unwrap();
+            symlink(&target, store_dir.join(name)).unwrap();
+
+            assert!(FileAttemptStore::open(&store_dir).is_err(), "{name}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"[]", "{name}");
+            assert_eq!(
+                std::fs::read_link(store_dir.join(name)).unwrap(),
+                target,
+                "{name}"
+            );
+        }
+    }
+
+    /// A directory at the record name is not a regular file of this account.
+    #[test]
+    fn a_directory_at_the_record_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE_NAME)).unwrap();
+        assert!(matches!(
+            FileAttemptStore::open(dir.path()),
+            Err(AttemptStoreError::Unreadable)
+        ));
     }
 }
