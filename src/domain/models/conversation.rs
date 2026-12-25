@@ -160,6 +160,14 @@ impl ChatMessage {
             .contains(&ContentBlockType::EphemeralDisplay)
     }
 
+    /// A row that shows what the owner's background tasks wrote: peer text the host composed
+    /// itself, never a human's. A peer's row is the same shape with another authorship, so
+    /// only this one is named for its tasks.
+    pub fn is_background_result(&self) -> bool {
+        self.content_blocks.contains(&ContentBlockType::PeerText)
+            && self.authorship == super::provenance::Authorship::Unknown
+    }
+
     /// Explicit or structurally retained legacy peer-display lineage.
     pub fn is_peer_display(&self) -> bool {
         self.history_source == HistorySource::PeerDisplay

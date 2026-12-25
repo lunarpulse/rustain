@@ -1038,6 +1038,8 @@ pub(crate) fn result_row(block: String) -> crate::domain::models::ChatMessage {
         content_blocks: vec![crate::domain::models::ContentBlockType::PeerText],
         created_at: crate::domain::models::session_meta::now_unix(),
         synthetic: false,
+        // Not the operator's and not an agent's: the header and the export say so.
+        authorship: crate::domain::models::Authorship::Unknown,
         history_source: crate::domain::models::HistorySource::PeerDisplay,
         ..Default::default()
     }

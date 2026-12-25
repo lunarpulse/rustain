@@ -369,7 +369,9 @@ mod tests {
     #[tokio::test]
     async fn a_protected_sidecar_is_never_found_by_the_ordinary_recovery_scan() {
         let dir = tempfile::tempdir().unwrap();
-        let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        // The protected sidecar is a sibling of the spool directory, so the spool lives one
+        // level down: a temp directory's own root would put the sidecar in its parent.
+        let spool = SubagentSpool::new(dir.path().join("spool")).await.unwrap();
         let namespace = ProtectedNamespace::fresh();
         let (owned, ordinary) = (AgentId::new(), AgentId::new());
         spool

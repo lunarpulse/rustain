@@ -1162,6 +1162,9 @@ async fn run_turn_body(
     // issued any tool effect). A switch never follows it; it is not reset when a
     // tool result starts the next iteration.
     let mut latched = false;
+    // Set when a conversation block rode a request of this turn: like `latched` it ends any
+    // switch, but the notice says what happened (a message was attached), not that output did.
+    let mut block_carried = false;
     // A switch's replacement attempt joins the failed attempt's owning trace.
     let mut carried_trace: Option<[u8; 16]> = None;
     // The next loop pass re-admits after a switch instead of starting a new
@@ -1482,7 +1485,7 @@ async fn run_turn_body(
                 // judged against this destination's evidence and settled by this request. No
                 // replacement destination may be sent it, or sent the turn without it.
                 if carried.is_some() {
-                    latched = true;
+                    block_carried = true;
                 }
                 // A wake's block is the input of the whole turn: the working history keeps it
                 // on the wake's own row, so every later request of this turn (after a tool
@@ -2747,9 +2750,17 @@ async fn run_turn_body(
                         let mut probe = options.clone();
                         probe.system_prompt.clone_from(prompt);
                         probe.max_tokens = *max_tokens;
-                        plan.next(cursor, &e, latched, alternate, &probe)
+                        plan.next(cursor, &e, latched || block_carried, alternate, &probe)
                     } else {
-                        plan.next(cursor, &e, latched, &messages, &options)
+                        plan.next(cursor, &e, latched || block_carried, &messages, &options)
+                    };
+                    let next = match next {
+                        Next::Stop(crate::domain::models::failover::StopCause::NoReplay(
+                            reason,
+                        )) if !latched => {
+                            Next::Stop(crate::domain::models::failover::StopCause::Carried(reason))
+                        }
+                        other => other,
                     };
                     match next {
                         Next::Switch(reason) => {

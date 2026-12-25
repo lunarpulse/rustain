@@ -653,6 +653,7 @@ fn render_message<'a>(
     // Fork marker (if any) comes first, then bookmark, then the role label.
     // Keeps order stable so visual tests can match on the prefix sequence.
     let role_text = match msg.role {
+        MessageRole::User if msg.is_background_result() => "Background task result:",
         MessageRole::User => "You:",
         MessageRole::Assistant => "Assistant:",
         MessageRole::System => "System:",
@@ -5261,6 +5262,10 @@ mod parts_aware_tests {
         let theme = Theme::dark();
         let rendered = render_msg(&message, 80, &theme, false, false, None, None, false);
         let rows: Vec<String> = rendered.iter().map(ToString::to_string).collect();
+        assert!(
+            rows[0].contains("Background task result:") && !rows[0].contains("You:"),
+            "the header names the tasks, not the operator: {rows:?}"
+        );
         assert!(
             rows.iter().all(|row| !row.contains('⤷')),
             "no host-synthesized glyph: {rows:?}"

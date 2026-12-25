@@ -1734,6 +1734,18 @@ mod turn_tests {
             "{events:?}"
         );
         assert!(events.iter().all(|e| e != "text"));
+        let stop = events
+            .iter()
+            .find(|e| e.contains("Provider failover stopped"))
+            .expect("one stop notice");
+        assert!(
+            stop.contains("a message from another session or a background task attached"),
+            "{stop}"
+        );
+        assert!(
+            !stop.contains("output or a tool effect"),
+            "no output happened: {stop}"
+        );
         assert_eq!(hook.taken.load(Ordering::SeqCst), 1, "never taken twice");
         assert_eq!(
             hook.settled.load(Ordering::SeqCst),
