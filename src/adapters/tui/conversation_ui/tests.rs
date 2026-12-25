@@ -1041,6 +1041,8 @@ fn a_wake_limit_is_warned_once_per_episode_with_its_scope_and_window() {
 
 fn agent_note(peer: &str, message: &str, state: SendState, words: &str) -> AgentSendNote {
     AgentSendNote {
+        // One attempt per peer and message, as the daemon mints them.
+        attempt: format!("{peer}/{message}"),
         peer: peer.to_owned(),
         message: message.to_owned(),
         kind: "a question".to_owned(),
@@ -1155,6 +1157,37 @@ fn an_agent_send_raises_one_notice_per_state_and_none_on_first_read() {
     );
     assert!(all[1].ends_with("expired)."), "{all:?}");
     assert!(state.modal_stack.is_empty());
+}
+
+/// A send is one attempt for its whole life. When its peer's alias changes under it (a
+/// revoked peer reads `(peer)`), the writer is not told of the state it already knows again.
+#[test]
+fn a_peer_whose_alias_changes_does_not_make_a_known_send_new() {
+    let mut state = rig();
+    let held = agent_note(
+        "srv",
+        "m1",
+        SendState::Held,
+        "held: hold mode, waits for the operator",
+    );
+    agent_sends(&mut state, vec![held.clone()]);
+    let renamed = AgentSendNote {
+        peer: "(peer)".to_owned(),
+        ..held
+    };
+    agent_sends(&mut state, vec![renamed.clone()]);
+    assert!(
+        notices(&state).is_empty(),
+        "the same attempt, the same state: {:?}",
+        notices(&state)
+    );
+    let refused = AgentSendNote {
+        state: SendState::Refused,
+        words: "refused: the peer is revoked".to_owned(),
+        ..renamed
+    };
+    agent_sends(&mut state, vec![refused]);
+    assert_eq!(notices(&state).len(), 1, "{:?}", notices(&state));
 }
 
 #[test]

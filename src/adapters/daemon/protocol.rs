@@ -82,7 +82,8 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// sessions, the targets this session's agent may write to) and the read of the live
 /// sessions. A v19 peer on either side fails at the handshake, before any of it.
 /// v21 (Story 26.10): `SessionsAction::AgentSends` and `SessionsOutcome::AgentSends`, the
-/// writer's body-free read of what its own agent sent to paired peers. A v20 peer fails at
+/// writer's body-free read of what its own agent sent to paired peers, each send carrying its
+/// attempt id. A v20 peer fails at
 /// the handshake, before any of it. Local IPC only: no peer wire changes.
 pub const PROTOCOL_VERSION: u32 = 21;
 
@@ -1344,6 +1345,9 @@ pub enum SessionsAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSendNote {
+    /// The sender-side attempt, stable for the send's life: a display tells sends apart by
+    /// it, never by alias (a revoked peer's alias changes) or message ID.
+    pub attempt: String,
     /// The peer's alias as the roster has it now; `(peer)` when it is no longer known.
     pub peer: String,
     pub message: String,

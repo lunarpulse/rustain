@@ -167,10 +167,11 @@ pub struct ConversationUi {
 struct AgentSends {
     notes: Vec<AgentSendNote>,
     read_at: Option<Instant>,
-    announced: BTreeMap<(String, String), SendState>,
+    /// The last state announced for each send, by its attempt.
+    announced: BTreeMap<String, SendState>,
     seeded: bool,
-    /// The newest send as `(peer, message, state)` and when that last changed.
-    newest: Option<((String, String, SendState), Instant)>,
+    /// The newest send as `(attempt, state)` and when that last changed.
+    newest: Option<((String, SendState), Instant)>,
 }
 
 impl Default for ConversationUi {
@@ -950,22 +951,19 @@ fn follow_sends(state: &mut TuiState, sends: &[SendNote]) {
 
 /// One notice per state of each of the agent's sends that the writer should know of, none
 /// for a state already announced, none for what was there when this client first looked.
-/// The Stage follows the newest. Sends are told apart by peer and message together: another
-/// peer's message with the same ID is another send.
+/// The Stage follows the newest. Sends are told apart by their attempt: another peer's message
+/// with the same ID is another send, and a peer whose alias changed is the same one.
 fn follow_agent_sends(state: &mut TuiState, sends: &[AgentSendNote]) {
     let now = state.notifications.now();
     let ui = &mut state.conversation;
     let first = !ui.agent.seeded;
     ui.agent.seeded = true;
-    ui.agent.announced.retain(|(peer, message), _| {
-        sends
-            .iter()
-            .any(|send| &send.peer == peer && &send.message == message)
-    });
+    ui.agent
+        .announced
+        .retain(|attempt, _| sends.iter().any(|send| &send.attempt == attempt));
     let mut notices: Vec<(bool, String)> = Vec::new();
     for send in sends {
-        let key = (send.peer.clone(), send.message.clone());
-        let before = ui.agent.announced.insert(key, send.state);
+        let before = ui.agent.announced.insert(send.attempt.clone(), send.state);
         if first || before == Some(send.state) {
             continue;
         }
@@ -987,9 +985,7 @@ fn follow_agent_sends(state: &mut TuiState, sends: &[AgentSendNote]) {
             ),
         ));
     }
-    let newest = sends
-        .first()
-        .map(|send| (send.peer.clone(), send.message.clone(), send.state));
+    let newest = sends.first().map(|send| (send.attempt.clone(), send.state));
     if newest != ui.agent.newest.as_ref().map(|(seen, _)| seen.clone()) {
         ui.agent.newest = newest.map(|seen| (seen, now));
     }

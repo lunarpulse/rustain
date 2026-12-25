@@ -369,6 +369,8 @@ pub const MAX_AGENT_SENDS: usize = 8;
 /// what kind, how, and what the sender's own record says became of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSend {
+    /// The sender-side attempt: one send, whatever its peer is called later.
+    pub attempt: AttemptId,
     pub peer: PeerId,
     pub message: MessageId,
     pub kind: AttemptIntent,
@@ -476,6 +478,7 @@ impl ConversationLink {
                     return None;
                 };
                 Some(AgentSend {
+                    attempt: record.id,
                     peer,
                     message: record.message,
                     kind: record.intent,

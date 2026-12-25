@@ -441,7 +441,7 @@ async fn the_agent_sends_answer_goes_to_the_current_writer_only_and_names_nobody
     use crate::adapters::daemon::protocol::{SendState, SessionsOutcome};
     use crate::adapters::rap::AgentSend;
     use crate::domain::models::conversation_delivery::{
-        AttemptIntent, DeliveryReceipt, GrantId, HeldReason, MessageId,
+        AttemptId, AttemptIntent, DeliveryReceipt, GrantId, HeldReason, MessageId,
     };
     use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
 
@@ -507,6 +507,7 @@ async fn the_agent_sends_answer_goes_to_the_current_writer_only_and_names_nobody
     let peer = PeerId::from_public_key(&[4; 32]).unwrap();
     assert!(server.bind_agent_sends(Arc::new(move || {
         vec![AgentSend {
+            attempt: AttemptId::parse("a-9").unwrap(),
             peer: peer.clone(),
             message: MessageId::parse("m-9").unwrap(),
             kind: AttemptIntent::Ask,

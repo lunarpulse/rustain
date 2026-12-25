@@ -138,6 +138,10 @@ impl ToolSetPort for SessionTools {
         self.inner.post_transition_verify().await
     }
 
+    async fn settle_commands(&self) -> usize {
+        self.inner.settle_commands().await
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self.inner.as_any()
     }

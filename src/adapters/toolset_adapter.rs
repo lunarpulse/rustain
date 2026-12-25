@@ -131,6 +131,10 @@ pub struct ToolSetAdapter {
     /// and writes into a checkout being captured. Off for ordinary sessions,
     /// where a command may legitimately leave a background process.
     reap_descendants: bool,
+    /// The process groups of this adapter's Bash commands that have not ended. A command that
+    /// is cancelled, times out or is dropped has its whole group killed; the group stays here
+    /// until it is proved gone, so [`ToolSetPort::settle_commands`] can finish and judge it.
+    commands: Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>,
     /// Story 11.1 — shared memory-port slot for the `remember` builtin tool.
     /// `None` until wired at the composition root; read via `load_full()` so a
     /// profile swap (which re-publishes into this slot) is always respected.
@@ -428,6 +432,64 @@ async fn wait_group_gone(_leader: Option<u32>) -> bool {
     true
 }
 
+/// One Bash command's process group while the command runs. Ending the call any way but
+/// normal completion (a dropped future after a cancellation, a timeout) kills the whole
+/// group, not only the direct child, and waits for it to be gone.
+struct CommandGroup {
+    registry: Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>,
+    group: Option<u32>,
+    settled: bool,
+}
+
+impl CommandGroup {
+    fn start(
+        registry: &Arc<parking_lot::Mutex<std::collections::HashSet<u32>>>,
+        group: Option<u32>,
+    ) -> Self {
+        if let Some(group) = group {
+            registry.lock().insert(group);
+        }
+        Self {
+            registry: Arc::clone(registry),
+            group,
+            settled: false,
+        }
+    }
+
+    /// The command ended on its own path. With `forget`, the group leaves the registry; a
+    /// group that is not proved gone stays for [`ToolSetAdapter::settle_commands`].
+    fn settle(&mut self, forget: bool) {
+        self.settled = true;
+        if let (true, Some(group)) = (forget, self.group) {
+            self.registry.lock().remove(&group);
+        }
+    }
+}
+
+impl Drop for CommandGroup {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        // The call was dropped before its own end (an aborted turn). Everything the command
+        // started goes with it, and a bounded wait proves it.
+        kill_group(self.group);
+        #[cfg(unix)]
+        if let Some(group) = self.group.and_then(|pid| i32::try_from(pid).ok()) {
+            for _ in 0..25 {
+                // SAFETY: signal 0 only probes for existence.
+                let probe = unsafe { libc::kill(-group, 0) };
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if group_absent(probe, errno) {
+                    self.registry.lock().remove(&(group as u32));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 impl ToolSetAdapter {
     pub fn new(
         workspace_path: PathBuf,
@@ -475,6 +537,7 @@ impl ToolSetAdapter {
             sandbox,
             sandbox_policy,
             reap_descendants: false,
+            commands: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             memory: None,
             memory_write_gate: None,
             expose_activate_skill: true,
@@ -1051,6 +1114,7 @@ impl ToolSetAdapter {
             .spawn()
             .map_err(|e| ToolError::ExecutionFailed(format!("spawn: {e}")))?;
 
+        let mut command_group = CommandGroup::start(&self.commands, child.id());
         let child_stdout = child.stdout.take();
         let child_stderr = child.stderr.take();
         let spawn_instant = std::time::Instant::now();
@@ -1114,14 +1178,12 @@ impl ToolSetAdapter {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    if reap_descendants {
-                        kill_group(group);
-                    }
+                    // Cancelled: the whole group goes, whatever started it, and it is
+                    // proved gone before this returns.
+                    kill_group(group);
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    if reap_descendants {
-                        gone = wait_group_gone(group).await;
-                    }
+                    gone = wait_group_gone(group).await;
                     (None, true, None, gone)
                 }
                 _ = async {
@@ -1130,14 +1192,10 @@ impl ToolSetAdapter {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if reap_descendants {
-                        kill_group(group);
-                    }
+                    kill_group(group);
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    if reap_descendants {
-                        gone = wait_group_gone(group).await;
-                    }
+                    gone = wait_group_gone(group).await;
                     (None, true, None, gone)
                 }
                 res = timed => match res {
@@ -1150,14 +1208,10 @@ impl ToolSetAdapter {
                     }
                     Ok(Err(e)) => (None, false, Some(ToolError::ExecutionFailed(format!("wait: {e}"))), true),
                     Err(_) => {
-                        if reap_descendants {
-                            kill_group(group);
-                        }
+                        kill_group(group);
                         let _ = child.start_kill();
                         let _ = child.wait().await;
-                        if reap_descendants {
-                            gone = wait_group_gone(group).await;
-                        }
+                        gone = wait_group_gone(group).await;
                         (None, false, None, gone)
                     }
                 }
@@ -1187,6 +1241,11 @@ impl ToolSetAdapter {
             None => wait_child(child, cancel.clone(), None, timeout_ms, reap_descendants).await,
         };
 
+        // A command that ended on its own keeps whatever it deliberately left running (unless
+        // the host reaps descendants); every other end proved its group gone, or leaves it
+        // registered for `settle_commands` to finish and judge.
+        let completed = exit_status.is_some() && !was_cancelled;
+        command_group.settle((completed && !reap_descendants) || gone);
         #[cfg(feature = "test-acp-fixture")]
         let gone = gone && !confined.is_some_and(|c| c.inject_group_present);
         if confined.is_some() && !gone {
@@ -1942,6 +2001,20 @@ impl std::fmt::Debug for ToolSetAdapter {
 
 #[async_trait]
 impl ToolSetPort for ToolSetAdapter {
+    async fn settle_commands(&self) -> usize {
+        let pending: Vec<u32> = self.commands.lock().iter().copied().collect();
+        let mut unproved = 0;
+        for group in pending {
+            kill_group(Some(group));
+            if wait_group_gone(Some(group)).await {
+                self.commands.lock().remove(&group);
+            } else {
+                unproved += 1;
+            }
+        }
+        unproved
+    }
+
     /// The root `execute_write` resolves relative `file_path`s against
     /// (`workspace_path.join(file_path)`), so the display-diff read-back can
     /// derive the identical snapshot key (Story 19.1 code review).
@@ -3696,6 +3769,127 @@ mod tests {
             .execute("Bash", serde_json::json!({"command": "sleep 10"}), cancel)
             .await;
         assert!(matches!(result, Err(ToolError::Cancelled)));
+    }
+
+    /// A grandchild (its own shell, written to leave a marker a moment later). Only ending
+    /// the whole process group keeps it from writing.
+    const GRANDCHILD: &str = "sh -c 'sleep 1.5; touch marker'; echo done";
+
+    async fn marker_stays_absent(dir: &std::path::Path) -> bool {
+        // Past the time the grandchild would have needed.
+        tokio::time::sleep(std::time::Duration::from_millis(2_600)).await;
+        !dir.join("marker").exists()
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_bash_call_ends_its_whole_process_group_before_it_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adapter = make_adapter(tmp.path());
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            canceller.cancel();
+        });
+        let result = adapter
+            .execute("Bash", serde_json::json!({"command": GRANDCHILD}), cancel)
+            .await;
+        assert!(matches!(result, Err(ToolError::Cancelled)), "{result:?}");
+        assert!(
+            marker_stays_absent(tmp.path()).await,
+            "the grandchild outlived the cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_bash_call_ends_its_whole_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adapter = make_adapter(tmp.path());
+        let result = adapter
+            .execute(
+                "Bash",
+                serde_json::json!({"command": GRANDCHILD, "timeout": 300}),
+                test_cancel(),
+            )
+            .await;
+        assert!(matches!(result, Err(ToolError::Timeout)), "{result:?}");
+        assert!(
+            marker_stays_absent(tmp.path()).await,
+            "the grandchild outlived the timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_bash_call_ends_its_whole_process_group_and_settles_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adapter = make_adapter(tmp.path());
+        let running = {
+            let adapter = adapter.clone();
+            tokio::spawn(async move {
+                adapter
+                    .execute(
+                        "Bash",
+                        serde_json::json!({"command": GRANDCHILD}),
+                        test_cancel(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The turn is aborted: the call's future is dropped where it stands.
+        running.abort();
+        let _ = running.await;
+        assert!(
+            marker_stays_absent(tmp.path()).await,
+            "the grandchild outlived the dropped call"
+        );
+        assert_eq!(
+            adapter.settle_commands().await,
+            0,
+            "nothing is left unproved after the group is gone"
+        );
+        assert!(adapter.commands.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_command_that_ends_normally_keeps_what_it_deliberately_left_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let adapter = make_adapter(tmp.path());
+        let result = adapter
+            .execute(
+                "Bash",
+                serde_json::json!({"command": "sh -c 'sleep 1; touch marker' & echo started"}),
+                test_cancel(),
+            )
+            .await
+            .expect("the command ends on its own");
+        assert!(result.content.contains("started"));
+        assert!(
+            adapter.commands.lock().is_empty(),
+            "a finished command is not tracked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2_000)).await;
+        assert!(
+            tmp.path().join("marker").exists(),
+            "a deliberate background process is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn settling_commands_ends_a_group_that_nobody_is_waiting_for() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let adapter = make_adapter(tmp.path());
+        let mut orphan = std::process::Command::new("sleep");
+        orphan.arg("30").process_group(0);
+        let mut orphan = orphan.spawn().expect("spawn");
+        adapter.commands.lock().insert(orphan.id());
+        // Its parent (here) reaps it, as init would an orphan; a zombie is still in its group.
+        let reaper = std::thread::spawn(move || orphan.wait().expect("reaped"));
+        assert_eq!(adapter.settle_commands().await, 0);
+        let status = reaper.join().expect("reaper");
+        assert!(!status.success(), "it was killed: {status:?}");
+        assert!(adapter.commands.lock().is_empty());
     }
 
     #[tokio::test]

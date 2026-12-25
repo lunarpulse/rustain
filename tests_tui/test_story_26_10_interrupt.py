@@ -45,7 +45,9 @@ def _cli_send_long(world, alias, body, *args, wait):
 def _slow_step(seconds):
     """srv's first model turn: a Bash step that outlives the interrupt, and says so when done."""
     return _tool_turn("Check the disk", "Bash", {
-        "command": f"sleep {seconds}; touch {MARKER}; echo stepdone",
+        # The marker is written by a grandchild (its own shell), so that only ending the whole
+        # process group, not the direct child, keeps it from appearing.
+        "command": f"sh -c 'sleep {seconds}; touch {MARKER}'; echo stepdone",
         "description": "wait, then say so"})
 
 
@@ -214,8 +216,14 @@ def test_a_held_interrupt_released_after_it_expired_is_refused_and_the_step_fini
         asked, last = [], {}
         srv_tui, looking = _start_the_step(run, evidence, asked, last)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(_cli_send_long, run.hq, srv_alias, "stop that and look at /var",
-                                  "--mode", "interrupt", wait="150")
+            sent_at = time.monotonic()
+
+            def send_and_time():
+                done = _cli_send_long(run.hq, srv_alias, "stop that and look at /var",
+                                      "--mode", "interrupt", wait="150")
+                return done, time.monotonic() - sent_at
+
+            pending = pool.submit(send_and_time)
             # srv's writer is asked for the sender's standing consent first (answered as a person
             # would, from the queue: a streaming turn raises no card over its stream), then the
             # interrupt is held on its card.
@@ -229,9 +237,15 @@ def test_a_held_interrupt_released_after_it_expired_is_refused_and_the_step_fini
             _wait(lambda: looking(lambda: "Needs you" not in " ".join(_screen_of(srv_tui).split())
                                   and "Decision: Peer message" not in _screen_of(srv_tui)),
                   "the expired interrupt's card gone", 120)
+            card_gone_after = time.monotonic() - sent_at
             _wait(lambda: looking(pending.done), "hq's CLI finishing", 170)
-            text = pending.result().stdout + pending.result().stderr
+            sent, told_after = pending.result()
+            text = sent.stdout + sent.stderr
         (evidence / "hq.send.txt").write_text(text)
+        # RR-2610-8, measured: when srv retired the held item and when its sender was told, both
+        # in seconds after the send started (the signed validity is 60 s).
+        (evidence / "timing.json").write_text(json.dumps(
+            {"card_gone_after_s": round(card_gone_after, 1), "sender_told_after_s": round(told_after, 1)}))
         assert "expired" in text, text
         assert "admitted" not in text, text
         _wait(lambda: looking(lambda: len(_model_calls(evidence, "srv")) >= 2),

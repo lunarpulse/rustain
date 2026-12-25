@@ -353,6 +353,7 @@ fn agent_note_of(send: &AgentSend, alias: String, now_ms: u64) -> AgentSendNote 
     let effective = effective_receipt(&send.receipt, &send.late);
     let state = state_of_receipt(effective);
     AgentSendNote {
+        attempt: send.attempt.as_str().to_owned(),
         peer: alias,
         message: send.message.as_str().to_owned(),
         kind: match send.kind {

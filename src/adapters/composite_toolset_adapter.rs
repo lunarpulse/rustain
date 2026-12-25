@@ -1242,6 +1242,10 @@ impl ToolSetPort for CompositeToolsetAdapter {
         Ok(())
     }
 
+    async fn settle_commands(&self) -> usize {
+        self.builtin.settle_commands().await
+    }
+
     async fn post_transition_verify(&self) -> Result<(), TransitionError> {
         for client in &self.mcp_clients {
             let state = client.state();

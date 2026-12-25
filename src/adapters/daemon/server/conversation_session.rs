@@ -188,6 +188,17 @@ impl AttachServer {
         self.conversation_session.get()?.publisher.get().cloned()
     }
 
+    /// Hand `notice` to the next attached writer, once for the daemon's life: a later call is
+    /// ignored, and so is one after a writer has been told.
+    pub fn queue_writer_notice(&self, notice: &str) {
+        if !self
+            .writer_notice_queued
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.writer_notice.lock() = Some(notice.to_owned());
+        }
+    }
+
     /// Claim the session for the paired composition: `true` once. A second paired
     /// composition (the configured listener and a later lazy one) gets `false` and
     /// composes nothing.

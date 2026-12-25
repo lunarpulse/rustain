@@ -154,7 +154,8 @@ impl ConversationScheduler {
             // boundary, immediately before the token is fired.
             let receiver = Arc::clone(&self.receiver);
             let pending = pending.clone();
-            fired = tokio::task::spawn_blocking(move || receiver.commit_cancel(&pending))
+            let bound = self.cleanup_bound;
+            fired = tokio::task::spawn_blocking(move || receiver.commit_cancel(&pending, bound))
                 .await
                 .unwrap_or(false);
             ran.cancelled = fired;

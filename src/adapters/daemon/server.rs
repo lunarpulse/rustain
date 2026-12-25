@@ -1437,6 +1437,15 @@ pub struct AttachServer {
     /// The scheduler reads the outcome of the exact generation it cancelled; the last
     /// few are kept.
     unproved_cleanup: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// The highest turn generation whose turn has ended (settled, aborted or refused), so
+    /// the scheduler can wait for one exact generation rather than for the turn lock that
+    /// another waiting turn may take first.
+    generation_ended: tokio::sync::watch::Sender<u64>,
+    /// A fixed notice the next attached writer is told once (the profile permits peer
+    /// interrupt: a profile written while the key was inert now takes effect). Queued at most
+    /// once per daemon and handed over once.
+    writer_notice: parking_lot::Mutex<Option<String>>,
+    writer_notice_queued: std::sync::atomic::AtomicBool,
     /// The host's pairing, set once by the daemon composition (Story 26.2). Absent:
     /// a pairing frame is answered "this build cannot pair".
     pair_port: std::sync::OnceLock<Arc<dyn pair::PairPort>>,
@@ -2064,6 +2073,9 @@ impl AttachServer {
             held_surface: std::sync::OnceLock::new(),
             sessions_directory: std::sync::OnceLock::new(),
             unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            generation_ended: tokio::sync::watch::channel(0).0,
+            writer_notice: parking_lot::Mutex::new(None),
+            writer_notice_queued: std::sync::atomic::AtomicBool::new(false),
             pair_port: std::sync::OnceLock::new(),
             pending_consent,
             pending_consent_cards: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -5009,6 +5021,27 @@ impl AttachServer {
     async fn emit_session_queue_notices(&self, conn_id: u64) {
         let workspace = &self.core.workspace;
         let now = chrono::Utc::now().timestamp_millis();
+
+        // The daemon's one fixed notice for its writer, once.
+        let pending = self.writer_notice.lock().take();
+        if let Some(message) = pending {
+            let enqueued = self
+                .send_to(
+                    conn_id,
+                    DaemonFrame::Event(RawEvent {
+                        conversation_id: None,
+                        timestamp_ms: now,
+                        kind: RawEventKind::SystemNotice {
+                            level: crate::domain::models::NoticeLevel::Warning,
+                            message: message.clone(),
+                        },
+                    }),
+                )
+                .await;
+            if !enqueued {
+                *self.writer_notice.lock() = Some(message);
+            }
+        }
 
         // ── Purge notice (12.2c AC7 — unchanged) ──
         if let Some(notice) = super::session_queue::read_purge_notice(workspace) {
@@ -13847,6 +13880,53 @@ mod tests {
             "consolidation marker must be cleared (empty-recent fast path)"
         );
 
+        shutdown.cancel();
+        h.abort();
+    }
+
+    /// Story 26.10 review F2610-4: the fixed interrupt-permission notice reaches the attached
+    /// writer, once, and not a second writer that attaches later; a second queueing is ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_interrupt_permission_notice_is_told_to_the_first_writer_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let (core, _storage) = mock_core(ws, vec![]);
+        let conversation = Arc::new(Mutex::new(Conversation {
+            id: "q-conv".into(),
+            ..Default::default()
+        }));
+        let (bus, domain_rx) = EventBus::new(64);
+        let socket = ws.join("n.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = AttachServer::new(core, conversation, bus.domain_tx.clone());
+        let notice = crate::adapters::conversation::policy::INTERRUPT_PERMITTED;
+        server.queue_writer_notice(notice);
+        server.queue_writer_notice("a second queueing is ignored");
+        let shutdown = CancellationToken::new();
+        let srv = server.clone();
+        let sd = shutdown.clone();
+        let h = tokio::spawn(async move { srv.run(listener, domain_rx, None, None, sd).await });
+
+        let mut told = 0;
+        for index in 0..2u8 {
+            let mut c = UnixStream::connect(&socket).await.unwrap();
+            let signer = test_signer(5 + index);
+            let _ = attach_with_proof(&mut c, false, ConnectionTier::TrustedLocal, &signer).await;
+            while let Ok(Ok(Some(DaemonFrame::Event(raw)))) = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                read_frame::<_, DaemonFrame>(&mut c),
+            )
+            .await
+            {
+                if let RawEventKind::SystemNotice { message, .. } = raw.kind {
+                    assert_ne!(message, "a second queueing is ignored");
+                    if message == notice {
+                        told += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(told, 1, "one writer, once");
         shutdown.cancel();
         h.abort();
     }

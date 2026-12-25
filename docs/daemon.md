@@ -36,8 +36,11 @@ Use the peer ID, not its alias, for the policy key. `allow` permits automatic
 queueing. `can_interrupt = true` lets that paired peer's `interrupt` message stop
 the step that was running when it arrived (it is independent of `accept`, and a
 `refuse` rule never interrupts); a profile that sets it for any peer raises one fixed
-notice saying so. Without it an interrupt is refused as not permitted and the step
-finishes. Expiry and revocation are checked again at the moment of cancelling, and an
+notice saying so, told once to the attached writer and logged. A permitted peer can
+interrupt again and again (at most the message limits allow), and the permission is read
+once when the daemon composes: removing the key takes a restart, while `peer revoke` acts at
+once. A permitted peer can also stop a turn that carries another peer's message. Without it an interrupt is refused as not permitted and the step
+finishes. Expiry and revocation are checked again at the moment of cancelling (an interrupt that would expire before the cleanup can end is refused as expired and cancels nothing), and an
 interrupt between local sessions is always refused. `hold` parks unsolicited
 content for the writer; `refuse` refuses it. An unlisted peer defaults to hold
 with no agent-send permission. Sender consent is enforced
@@ -47,8 +50,9 @@ target and ordinary tool permission; the operator's `peer send` does not need
 that agent permission. What the agent sends is shown to the attached writer, and to
 nobody else: one Stage line for the newest, `agent -> srv [steer] queued 3s`, one notice
 when a send ends held, refused, expired, not sent, unknown or answered (once per state,
-and none for what was already there when you attached), and the list in `/sessions`. The
-read is body-free (peer alias, kind, mode, the receipt in words and its age) and keeps
+and none for what was already there when you attached). A send refused before an attempt
+exists (the agent's tool call is turned away) shows no line; `/sessions` lists what you
+sent, not what your agent sent. The read is body-free (peer alias, kind, mode, the receipt in words and its age) and keeps
 only the newest eight sends in memory, so a daemon restart forgets the display (the
 sender's record keeps the attempts). A read-only attachment and a stale writer are told
 there is nothing to follow; a Peer-tier attachment is refused. Peer text is attributed,

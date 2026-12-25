@@ -692,7 +692,22 @@ impl AttachServer {
         self.unproved_cleanup.lock().contains(&generation)
     }
 
-    fn note_unproved_cleanup(&self, generation: u64) {
+    /// Wait until the turn of `generation` has ended, then say whether its cleanup was clean:
+    /// the generation's own end, not the turn lock another waiting turn may take first.
+    pub(super) async fn generation_cleanup_proved(&self, generation: u64) -> bool {
+        let mut ended = self.generation_ended.subscribe();
+        if ended.wait_for(|done| *done >= generation).await.is_err() {
+            return false;
+        }
+        !self.cleanup_unproved(generation)
+    }
+
+    pub(super) fn note_generation_ended(&self, generation: u64) {
+        self.generation_ended
+            .send_modify(|done| *done = (*done).max(generation));
+    }
+
+    pub(super) fn note_unproved_cleanup(&self, generation: u64) {
         let mut unproved = self.unproved_cleanup.lock();
         unproved.insert(generation);
         while unproved.len() > 16 {
@@ -782,6 +797,11 @@ impl AttachServer {
                 .lock()
                 .await
                 .begin_turn(cancellable.then_some(&cancel)),
+        };
+        // Whatever way this turn ends, its generation is then reported ended.
+        let _ended = GenerationEnd {
+            server: self,
+            generation: generation.0,
         };
         let steering = mailbox.map(|(_, mailbox)| mailbox);
         let channel_turn = matches!(turn_origin, TurnOrigin::Channel);
@@ -982,6 +1002,13 @@ impl AttachServer {
                         #[rustfmt::skip]
                         let _ = self.domain_tx.send(AppEvent::SystemNotice { conversation_id: None, level: crate::domain::models::NoticeLevel::Error, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC6 — the interrupt owner reports that a hook tree could not be proved stopped
                     }
+                    // The commands the aborted turn started: every process group is ended
+                    // and waited for; one that survives is unproved cleanup as well.
+                    let survivors = rt.tools.settle_commands().await;
+                    if survivors > 0 {
+                        self.note_unproved_cleanup(generation.0);
+                        tracing::warn!(survivors, "a cancelled command's process group could not be proved gone");
+                    }
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
                     self.settle_offloads().await;
@@ -1101,3 +1128,15 @@ impl AttachServer {
 
 #[cfg(test)]
 mod tests;
+
+/// Reports a turn's generation ended when the turn's driver ends, on every path.
+struct GenerationEnd<'a> {
+    server: &'a AttachServer,
+    generation: u64,
+}
+
+impl Drop for GenerationEnd<'_> {
+    fn drop(&mut self) {
+        self.server.note_generation_ended(self.generation);
+    }
+}

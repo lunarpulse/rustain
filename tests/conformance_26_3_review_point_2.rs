@@ -505,6 +505,46 @@ async fn an_expiry_that_passes_after_the_selection_fires_no_cancellation_and_the
     }
 }
 
+/// Cancelling the step and then losing the message helps nobody: an interrupt whose validity
+/// does not outlast the cleanup the cancellation must wait for (the scheduler's bound) is
+/// refused as expired at the commit, and the step is left running. The control, whose validity
+/// outlasts the bound, fires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupt_whose_validity_does_not_outlast_the_cleanup_bound_cancels_nothing() {
+    // The scheduler of these tests waits at most 300 ms for a cleanup.
+    for (valid_for_ms, fired) in [(5_000, true), (200, false)] {
+        let authority = Authority::new();
+        let (rx, _) = receiver(policy(&[(1, "allow", true)]), Arc::clone(&authority));
+        let token = CancellationToken::new();
+        let port = Arc::new(Port {
+            running: Some(RunningTurn {
+                generation: 1,
+                token: Some(token.clone()),
+            }),
+            starts: AtomicUsize::new(0),
+        });
+        let sched = scheduler(&rx, &port);
+        rx.step_began();
+        let mut message = arrival(1, "i1", DeliveryMode::Interrupt, "stop");
+        message.valid_for_ms = valid_for_ms;
+        assert!(accepted(&admit(&rx, message).await));
+        let ran = tokio::time::timeout(BOUND, sched.run(Boundary::StepResult))
+            .await
+            .expect("bounded");
+        assert_eq!(token.is_cancelled(), fired, "{valid_for_ms} ms: {ran:?}");
+        assert_eq!(ran.cancelled, fired, "{ran:?}");
+        if !fired {
+            assert_eq!(
+                receipt(&rx, &key(1, "i1")),
+                Some(DeliveryReceipt::Refused(RefusalReason::Expired)),
+                "the sender hears that it expired, and the step runs on"
+            );
+            assert!(!ConversationRequestHook::staged(rx.as_ref()));
+            assert_eq!(port.starts.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
 // ---- SEC-263-3: the writer lease is judged at the commit --------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

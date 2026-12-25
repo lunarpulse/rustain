@@ -1185,9 +1185,23 @@ impl ConversationReceiver {
                                     token: token.clone(),
                                 });
                             }
-                            _ => {
+                            // Only an unfenced schedule fires at the selection itself.
+                            (false, _) => {
                                 token.cancel();
                                 out.cancelled = true;
+                            }
+                            // A fenced schedule fires only through the commit's fresh
+                            // decision about a readable item; one that cannot be read is
+                            // refused as a stale step, never cancelled without the commit.
+                            (true, None) => {
+                                for item in &wake.items {
+                                    let _ = state.mailbox.settle(
+                                        &key_of(item),
+                                        DeliveryReceipt::Refused(RefusalReason::StaleStep),
+                                    );
+                                    out.refused.push((key_of(item), RefusalReason::StaleStep));
+                                }
+                                return out;
                             }
                         }
                     }
@@ -1230,12 +1244,16 @@ impl ConversationReceiver {
     /// since the selection leaves the protected step running and refuses the interrupt
     /// and its replacement. Blocking (a fresh authority read); returns whether the token
     /// was fired.
-    pub fn commit_cancel(&self, pending: &PendingCancel) -> bool {
+    pub fn commit_cancel(
+        &self,
+        pending: &PendingCancel,
+        cleanup_bound: std::time::Duration,
+    ) -> bool {
         let PrincipalKey::Peer(peer) = &pending.key.principal else {
-            return self.commit_cancel_with(pending, None);
+            return self.commit_cancel_with(pending, None, cleanup_bound);
         };
         let current = self.authority.qualified(peer).map(|q| q.grant);
-        self.commit_cancel_with(pending, Some(current))
+        self.commit_cancel_with(pending, Some(current), cleanup_bound)
     }
 
     /// `current`: the pairing's grant as just decided (`None` outside a pairing: a local
@@ -1244,13 +1262,16 @@ impl ConversationReceiver {
         &self,
         pending: &PendingCancel,
         current: Option<Option<GrantId>>,
+        cleanup_bound: std::time::Duration,
     ) -> bool {
         let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         // The expiry half of the fresh decision: a wake whose item outlived its signed
-        // validity since the selection is retired as expired here, so no cancellation fires
-        // on authority the sender no longer signed for.
-        self.drop_stale_staged(&mut state);
+        // validity since the selection, or whose validity does not outlast the cleanup the
+        // cancellation must wait for, is retired as expired here. Cancelling would stop the
+        // step and then lose the message that justified it.
+        let margin = u64::try_from(cleanup_bound.as_millis()).unwrap_or(u64::MAX);
+        self.drop_stale_staged(&mut state, margin);
         let intact = state
             .staged
             .as_ref()
@@ -1300,8 +1321,8 @@ impl ConversationReceiver {
     /// Retire a staged wake whose items have outlived their signed validity: an item
     /// past its horizon is refused as expired, the rest as never dispatched. A wake
     /// is only ever started or carried on authority the sender still signed for.
-    fn drop_stale_staged(&self, state: &mut ReceiverState) {
-        let now = (self.now_ms)();
+    fn drop_stale_staged(&self, state: &mut ReceiverState, margin_ms: u64) {
+        let now = (self.now_ms)().saturating_add(margin_ms);
         let Some(staged) = state.staged.as_ref() else {
             return;
         };
@@ -1347,7 +1368,7 @@ impl ConversationReceiver {
     #[must_use]
     pub fn staged_wake_claim(&self) -> Option<(PrincipalKey, u64, SessionIncarnation)> {
         let mut state = self.state.lock();
-        self.drop_stale_staged(&mut state);
+        self.drop_stale_staged(&mut state, 0);
         Self::wake_principal(&state).map(|principal| {
             let id = state
                 .staged
@@ -1629,7 +1650,7 @@ impl ConversationReceiver {
         if !Self::serves(&state, incarnation) {
             return None;
         }
-        self.drop_stale_staged(&mut state);
+        self.drop_stale_staged(&mut state, 0);
         if expects_wake && state.staged.is_none() {
             return None;
         }
@@ -1736,7 +1757,7 @@ impl ConversationRequestHook for ScopedHook {
         // Only this turn's own first request may take a wake: a steer bound to a
         // running turn waits for a step result, and another turn's wake is not ours.
         let mut state = self.receiver.state.lock();
-        self.receiver.drop_stale_staged(&mut state);
+        self.receiver.drop_stale_staged(&mut state, 0);
         let staged = ConversationReceiver::serves(&state, Some(self.incarnation))
             && self.scope.wake_for.is_some()
             && self.scope.wake_id == state.staged.as_ref().map(|staged| staged.injection.id)
