@@ -8,11 +8,12 @@ use crate::domain::models::MessageRole;
 use crate::domain::models::NoticeLevel;
 use crate::domain::models::agent::AgentDef;
 use crate::domain::models::conversation::{ChatMessage, generate_message_id};
+use crate::domain::models::owned_work::OwnedRefusal;
 use crate::domain::models::plan::{
     DelegationInfo, Plan, PlanDeviationKind, PlanStatus, PlanTask, PlanTaskStatus, TaskResult,
 };
 use crate::domain::models::tab::ConversationId;
-use crate::domain::ports::EventEmitter;
+use crate::domain::ports::{EventEmitter, LaunchContext, WorkOrigin, scope_launch};
 use crate::domain::services::delegation_decider::DelegationDecider;
 use crate::domain::services::launch_spec_builder::LaunchSpecBuilder;
 use crate::domain::services::markdown_source;
@@ -38,6 +39,10 @@ pub struct PlanRuntime {
     /// Latest route hook; the guard is held only to clone the `Arc`, never across an await.
     route_hook: RwLock<Option<RouteHook>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: held only to clone the hook Arc, never across .await
     plans: RwLock<HashMap<String, PlanRuntimeState>>,
+    /// The origin of the turn that proposed each plan, retained from the proposal so the
+    /// launches that follow an approval count as the work they are. A plan without one is
+    /// ordinary operator work.
+    origins: RwLock<HashMap<String, WorkOrigin>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: held only to clone or insert, never across .await
     /// Source of unique local-dispatch identities.
     dispatch_seq: std::sync::atomic::AtomicU64,
 }
@@ -97,6 +102,8 @@ pub enum DelegateTaskError {
     RouteRefused(String),
     #[error("plan {plan_id} is being cancelled; no further task is launched")]
     PlanCancelling { plan_id: String },
+    #[error("the delegated task was not started: {0}")]
+    LaunchRefused(OwnedRefusal),
     #[error("plan {plan_id} or task {task_number} not found at delegate_task call site")]
     NotFound { plan_id: String, task_number: u32 },
 }
@@ -106,8 +113,27 @@ impl PlanRuntime {
         Arc::new(PlanRuntime {
             route_hook: RwLock::new(None),
             plans: RwLock::new(HashMap::new()),
+            origins: RwLock::new(HashMap::new()),
             dispatch_seq: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Retain the origin of the turn that proposed `plan_id`, before it is approved.
+    pub fn retain_origin(&self, plan_id: &str, origin: WorkOrigin) {
+        self.origins
+            .write()
+            .unwrap()
+            .insert(plan_id.to_owned(), origin);
+    }
+
+    /// The launch scope of one delegated task of `plan_id`: none for a plan with no retained
+    /// origin, otherwise one unit reserved from the origin's lineage, or a refusal.
+    fn reserve_launch(&self, plan_id: &str) -> Result<Option<LaunchContext>, OwnedRefusal> {
+        let origin = self.origins.read().unwrap().get(plan_id).cloned();
+        match origin {
+            Some(origin) => Ok(origin.reserve_launches(1)?.pop()),
+            None => Ok(None),
+        }
     }
 
     /// Install the route resolver. The latest hook wins, so a delegation after
@@ -1508,15 +1534,23 @@ impl PlanRuntime {
                 .child_token()
         };
 
-        let task_handle = match runner
-            .launch(
-                spec,
-                child_cancel,
-                None,
-                crate::domain::models::AgentId::new(),
-            )
-            .await
-        {
+        let launched = match self.reserve_launch(plan_id) {
+            Err(refusal) => Err(DelegateTaskError::LaunchRefused(refusal)),
+            Ok(scope) => {
+                let launch = runner.launch(
+                    spec,
+                    child_cancel,
+                    None,
+                    crate::domain::models::AgentId::new(),
+                );
+                let started = match scope {
+                    Some(scope) => scope_launch(scope, launch).await,
+                    None => launch.await,
+                };
+                started.map_err(DelegateTaskError::LaunchFailed)
+            }
+        };
+        let task_handle = match launched {
             Ok(handle) => handle,
             Err(e) => {
                 // Revert on launch failure
@@ -1545,7 +1579,7 @@ impl PlanRuntime {
                     task_number,
                     status: PlanTaskStatus::Pending,
                 });
-                return Err(DelegateTaskError::LaunchFailed(e));
+                return Err(e);
             }
         };
 
@@ -1843,6 +1877,7 @@ impl PlanRuntime {
     /// Story 6.4: remove runtime state for a plan that has been cancelled
     /// without a running task (no-turn-complete path).
     pub async fn remove_plan(&self, plan_id: &str) {
+        self.origins.write().unwrap().remove(plan_id);
         let mut plans = self.plans.write().unwrap();
         plans.remove(plan_id);
     }

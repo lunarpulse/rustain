@@ -19,7 +19,8 @@ use crate::domain::models::{
 };
 use crate::domain::ports::local_trace::{TraceRecorder, warn_recording_failed_once};
 use crate::domain::ports::{
-    SecurityPort, StoragePort, StreamingProvider, ToolSetPort, UsageLedgerPort,
+    BackgroundHost, OwnedCall, OwnerKey, ParentRoute, SecurityPort, StoragePort, StreamingProvider,
+    ToolSetPort, UsageLedgerPort, WorkOrigin,
 };
 use crate::domain::services::model_router::ResolvedModel;
 use crate::domain::services::tool_scheduler::{ToolExecutionBound, ToolScheduler, TurnHooks};
@@ -57,6 +58,142 @@ tokio::task_local! {
     /// closed or joined by another turn. Absent means no hook can run in this turn. A spawned
     /// task does not inherit it, so a subagent or a child never reaches the parent's runner.
     pub static HOOKS: HookScope;
+}
+
+tokio::task_local! {
+    /// What the host of a writable interactive tab scoped around the ONE turn it started:
+    /// the session that owns background work, the grant it runs under and the origin of the
+    /// turn's work. Absent for every other host and tab (`ask`, ACP, the daemon, a read-only
+    /// tab, an attach client), so none of them can build an [`OwnedCall`]. A spawned task
+    /// does not inherit it.
+    pub static OWNED_TURN: OwnedTurnScope;
+}
+
+/// The trusted host facts of one writable-tab turn (see [`OWNED_TURN`]).
+#[derive(Clone)]
+pub struct OwnedTurnScope {
+    pub owner: OwnerKey,
+    pub grant: crate::domain::models::CapabilityToken,
+    pub session_cancel: CancellationToken,
+    pub origin: WorkOrigin,
+}
+
+/// Run one turn with `scope` as its owner facts (`None`: the turn has none).
+pub async fn with_owned_turn<F: Future>(scope: Option<OwnedTurnScope>, turn: F) -> F::Output {
+    match scope {
+        Some(scope) => OWNED_TURN.scope(scope, turn).await,
+        None => turn.await,
+    }
+}
+
+/// The route of the provider this attempt is dispatched to, sampled at the dispatch itself: a
+/// router answers for the delegate it would use, never for its own (always unproven) identity.
+fn sample_parent_route(dispatch: &Arc<dyn StreamingProvider>, model: &str) -> ParentRoute {
+    let delegate = dispatch.delegate(None);
+    let served: &dyn StreamingProvider = delegate.as_deref().unwrap_or(dispatch.as_ref());
+    ParentRoute {
+        provider_id: served.provider_id(),
+        model: model.to_owned(),
+        acceptance: served.supports_request_evidence(),
+    }
+}
+
+/// What the host of this turn says about background work, handed to the scheduler with each
+/// batch. A call description exists only when the host scoped owner facts around this turn and
+/// a dispatch sampled its route; every other turn carries the reason its host starts none. An
+/// operator's turn whose context holds material the operator did not write (a fetched page, a
+/// peer's text) starts no background work either, because that material would be spending the
+/// operator's lineage; its blocking calls run as in any turn without owner facts. A
+/// result-driven turn keeps its lineage: everything it starts is metered.
+fn background_for(
+    scope: Option<&OwnedTurnScope>,
+    route: Option<&ParentRoute>,
+    context_tainted: bool,
+    refusal: &'static str,
+    agent: Option<&crate::domain::models::AgentToolRestriction>,
+    skill: Option<&crate::domain::models::SkillToolRestriction>,
+) -> BackgroundHost {
+    let Some((scope, route)) = scope.zip(route) else {
+        return BackgroundHost::Refused(refusal);
+    };
+    if context_tainted && matches!(scope.origin, WorkOrigin::Operator(_)) {
+        return BackgroundHost::Refused(TAINTED_TURN);
+    }
+    BackgroundHost::Owned(OwnedCall {
+        owner: scope.owner.clone(),
+        grant: scope.grant.clone(),
+        restrictions: crate::domain::models::DelegationRestrictions::new(
+            agent.cloned(),
+            skill.cloned(),
+        ),
+        session_cancel: scope.session_cancel.clone(),
+        parent_route: route.clone(),
+        origin: scope.origin.clone(),
+    })
+}
+
+/// Why an operator's turn with foreign material in its context starts no background work.
+const TAINTED_TURN: &str = "this turn holds material its operator did not write";
+
+#[cfg(test)]
+mod background_for_tests {
+    use super::*;
+    use crate::domain::models::owned_work::LineageSet;
+
+    fn host(origin: WorkOrigin, tainted: bool) -> BackgroundHost {
+        let scope = OwnedTurnScope {
+            owner: crate::domain::ports::OwnerKey {
+                tab: 0,
+                conversation: "conv".to_owned(),
+                incarnation:
+                    crate::domain::models::conversation_delivery::SessionIncarnation::from_bytes(
+                        [1; 16],
+                    ),
+            },
+            grant: crate::domain::models::CapabilityToken::r1_root(
+                crate::domain::models::AgentId::root(),
+            ),
+            session_cancel: CancellationToken::new(),
+            origin,
+        };
+        let route = ParentRoute {
+            provider_id: "anthropic".to_owned(),
+            model: "m".to_owned(),
+            acceptance: true,
+        };
+        background_for(Some(&scope), Some(&route), tainted, "no host", None, None)
+    }
+
+    #[test]
+    fn foreign_material_stops_background_work_and_leaves_blocking_calls_alone() {
+        assert!(matches!(
+            host(WorkOrigin::operator(), false),
+            BackgroundHost::Owned(_)
+        ));
+        // `Refused` is the answer under which the tool set runs a blocking call exactly as
+        // without owner facts; an owned call with no lineage would refuse that call too.
+        assert!(matches!(
+            host(WorkOrigin::operator(), true),
+            BackgroundHost::Refused(TAINTED_TURN)
+        ));
+    }
+
+    #[test]
+    fn foreign_material_never_frees_a_result_driven_turn_from_its_lineage() {
+        let lineage = LineageSet::seed(1);
+        let BackgroundHost::Owned(call) = host(WorkOrigin::Result(Some(lineage)), true) else {
+            panic!("a result-driven turn keeps its owner facts");
+        };
+        assert_eq!(
+            call.origin.reserve_launches(1).map(|c| c.len()).ok(),
+            Some(1)
+        );
+        assert!(call.origin.reserve_launches(2).is_err());
+        assert!(matches!(
+            host(WorkOrigin::Result(None), true),
+            BackgroundHost::Owned(call) if call.origin.reserve_launches(1).is_err()
+        ));
+    }
 }
 
 /// What a host scoped around a turn about the operator's hooks (see [`HOOKS`]).
@@ -996,6 +1133,20 @@ async fn run_turn_body(
     // One monotonically advancing cursor per turn: a switch stays selected for
     // every later operation of this turn and is never carried to another turn.
     let mut cursor = 0usize;
+    // The host's owner facts for this turn: only a turn the interactive host of a writable tab
+    // started under its own origin can describe an owned call.
+    let owned_turn = OWNED_TURN
+        .try_with(Clone::clone)
+        .ok()
+        .filter(|_| matches!(turn_origin, TurnOrigin::Interactive));
+    // What a host that starts no background work tells the model that asks for it.
+    let host_refusal: &'static str = if ask_execution.is_some() {
+        "ask is one-shot"
+    } else if matches!(turn_origin, TurnOrigin::Acp { .. }) {
+        "ACP requires client prompts"
+    } else {
+        "background tasks start only from an operator turn in a writable interactive session"
+    };
     // Irreversible: set when this turn has delivered any model fragment (and so
     // issued any tool effect). A switch never follows it; it is not reset when a
     // tool result starts the next iteration.
@@ -1233,6 +1384,11 @@ async fn run_turn_body(
             Some(plan) => Arc::clone(&plan.targets()[cursor].provider),
             None => Arc::clone(&provider),
         };
+        // Sampled at the concrete dispatch this attempt's response (and so its tool calls)
+        // belongs to; the route of a later attempt or selection is never read back.
+        let parent_route = owned_turn
+            .as_ref()
+            .map(|_| sample_parent_route(&dispatch, &options.model));
         let mut unsettled = UnsettledReceipt::new(
             Arc::clone(&ledger),
             UsageLedgerEntry {
@@ -2085,6 +2241,7 @@ async fn run_turn_body(
                                 .try_with(|effort| *effort)
                                 .unwrap_or_default(),
                             work: crate::domain::ports::work_events(),
+                            background: None,
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -2238,7 +2395,17 @@ async fn run_turn_body(
                                                 provenance,
                                                 Some(turn_origin.route()),
                                                 tool_bound,
-                                                task_context.clone(),
+                                                crate::domain::models::TaskCallContext {
+                                                    background: Some(background_for(
+                                                        owned_turn.as_ref(),
+                                                        parent_route.as_ref(),
+                                                        context_tainted,
+                                                        host_refusal,
+                                                        agent_restriction.as_ref(),
+                                                        skill_restriction.as_ref(),
+                                                    )),
+                                                    ..task_context.clone()
+                                                },
                                                 hooks.as_ref(),
                                             )
                                             .await
@@ -2284,7 +2451,17 @@ async fn run_turn_body(
                                         provenance,
                                         Some(turn_origin.route()),
                                         tool_bound,
-                                        task_context.clone(),
+                                        crate::domain::models::TaskCallContext {
+                                            background: Some(background_for(
+                                                owned_turn.as_ref(),
+                                                parent_route.as_ref(),
+                                                context_tainted,
+                                                host_refusal,
+                                                agent_restriction.as_ref(),
+                                                skill_restriction.as_ref(),
+                                            )),
+                                            ..task_context.clone()
+                                        },
                                         hooks.as_ref(),
                                     )
                                     .await

@@ -36,6 +36,7 @@ use super::task_panel_bridge::{self, TaskCtx};
 use super::terminal_status_bridge;
 #[cfg(feature = "session-visit")]
 use super::visit_open;
+use super::wave_launch::launch_wave_request;
 use crate::adapters::command_registry::CommandRegistry;
 use crate::adapters::file_scanner;
 use crate::adapters::palette_registry::PaletteRegistry;
@@ -73,113 +74,6 @@ use ratatui::layout::Rect;
 /// Timeout for background tasks (title generation, session save).
 /// Separate from shutdown persist timeout (2s) which is more critical.
 const BACKGROUND_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-pub(super) fn launch_wave_request(
-    state: &mut TuiState,
-    app_state: &AppState,
-    conversation_id: crate::domain::models::tab::ConversationId,
-    mut request: crate::domain::ports::ForkJoinRequest,
-) {
-    // The in-flight marker is set synchronously at launch, so two launches (two
-    // tabs) can never overlap: the second is refused, not interleaved.
-    if state.active_wave_id.is_some() {
-        let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
-            conversation_id: Some(conversation_id),
-            level: crate::domain::models::NoticeLevel::Warning,
-            message: "A fan-out wave is already running; wait for it or cancel it first."
-                .to_string(),
-        });
-        state.needs_redraw = true;
-        return;
-    }
-    let Some(orchestrator) = app_state.orchestrator.clone() else {
-        let _ = app_state.event_bus.emit_domain(AppEvent::SystemNotice {
-            conversation_id: Some(conversation_id),
-            level: crate::domain::models::NoticeLevel::Warning,
-            message: "/fanout unavailable: subagent orchestrator is not configured.".to_string(),
-        });
-        state.needs_redraw = true;
-        return;
-    };
-
-    request.session_id = Some(conversation_id.as_str().to_owned());
-    let event_bus = app_state.event_bus.clone();
-    let wave_cancel = tokio_util::sync::CancellationToken::new();
-    state.wave_cancel = Some(wave_cancel.clone());
-    let wave_id = state.begin_wave_fanout();
-    spawn_wave_run(
-        orchestrator,
-        event_bus,
-        conversation_id,
-        request,
-        wave_cancel,
-        wave_id,
-    );
-    state.needs_redraw = true;
-}
-
-/// Spawn a fan-out wave on the orchestrator and publish its terminal outcome on
-/// the event bus — the spawn-and-publish core of the `/fanout` front door.
-///
-/// Extracted as a `pub(crate)` seam (Story 17.3d-RC-B / RC-1) so the front-door
-/// keystone can enter the EXACT production path — `run_wave` on the real
-/// orchestrator, then `WaveRunReady` / `WaveTerminated` on the real `EventBus` —
-/// without constructing a full `AppState` / `TuiState`. `wave_cancel` IS the
-/// root wave-cancel token that `state.request_wave_cancel` fires; its
-/// child-token tree terminates every descendant.
-#[doc(hidden)]
-pub fn spawn_wave_run(
-    orchestrator: Arc<dyn crate::domain::ports::Orchestrator>,
-    event_bus: Arc<crate::infrastructure::runtime::event_bus::EventBus>,
-    conversation_id: crate::domain::models::tab::ConversationId,
-    request: crate::domain::ports::ForkJoinRequest,
-    wave_cancel: CancellationToken,
-    wave_id: u64,
-) {
-    let conv_id = conversation_id;
-    let wave = tokio::spawn(async move {
-        use crate::domain::ports::Orchestrator;
-        orchestrator.run_wave(request, wave_cancel, None).await
-    });
-    tokio::spawn(async move {
-        match wave.await {
-            Ok(Ok(handle)) => {
-                let snap = handle.snapshot();
-                let summary = snap.outcome.synthesis.summary.clone();
-                let _ = event_bus.emit_domain(AppEvent::WaveRunReady(handle));
-                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
-                    conversation_id: Some(conv_id),
-                    level: crate::domain::models::NoticeLevel::Info,
-                    message: format!("Fan-out complete: {summary}"),
-                });
-            }
-            Ok(Err(e)) => {
-                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
-                    conversation_id: Some(conv_id.clone()),
-                    level: crate::domain::models::NoticeLevel::Warning,
-                    message: format!("Fan-out failed: {e}"),
-                });
-                let _ = event_bus.emit_domain(AppEvent::WaveTerminated { id: wave_id });
-            }
-            Err(join_err) if join_err.is_panic() => {
-                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
-                    conversation_id: Some(conv_id.clone()),
-                    level: crate::domain::models::NoticeLevel::Warning,
-                    message: "Fan-out task panicked — see logs.".to_string(),
-                });
-                let _ = event_bus.emit_domain(AppEvent::WaveTerminated { id: wave_id });
-            }
-            Err(_) => {
-                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
-                    conversation_id: Some(conv_id.clone()),
-                    level: crate::domain::models::NoticeLevel::Info,
-                    message: "Fan-out task was cancelled.".to_string(),
-                });
-                let _ = event_bus.emit_domain(AppEvent::WaveTerminated { id: wave_id });
-            }
-        }
-    });
-}
 
 fn wave_result_rows(
     snap: &crate::domain::ports::wave_handle::WaveSnapshot,
@@ -402,6 +296,10 @@ async fn next_terminal_event(
 /// text, and the queued messages those handlers enqueue) receive it. Every other
 /// origin (plan approval/rejection, agent hand-off, fallback agent, skill and
 /// peer/channel turns, recovery, retries) stays off.
+///
+/// `owned_grant` is the delegation grant of the composed subagent provider, `None` when there
+/// is none. With it, the turns this loop starts in a writable tab describe their background-
+/// capable `task` calls; without it none does.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     terminal: &mut Tui,
@@ -429,6 +327,7 @@ pub async fn run(
         Arc<crate::adapters::mcp::task_driver::McpTaskRuntime>,
     >,
     recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
+    owned_grant: Option<crate::domain::models::CapabilityToken>,
 ) -> Result<()> {
     let domain_tx = app_state.event_bus.domain_tx.clone();
     let mut config_arc = app_state.app_config.load_full(); // Story 8.1 AC-7 — live ArcSwap snapshot
@@ -818,8 +717,12 @@ pub async fn run(
     // queued message whose per-message grant (`TurnQueue::enqueue_local_input`,
     // read by `dequeue_with_local_input`) is set. The plain form always passes
     // `None`; the grant is never derived from `synthetic`, mode or origin.
+    // The owner facts of every writable tab's background work: one session per tab and
+    // conversation, fenced when the tab closes or its conversation is loaded or replaced.
+    let mut owned_sessions = super::turn_driver::OwnedSessions::new(owned_grant);
+
     macro_rules! submit_turn {
-        (@rec $recording:expr, $track_children:expr; $text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
+        (@rec $recording:expr, $track_children:expr, $operator:expr; $text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
             async {
                 // A new producer starts only after the last turn's save and settlement joined.
                 super::tui_turn_lifecycle::fence_final_save(&mut _pending_save).await;
@@ -831,6 +734,20 @@ pub async fn run(
                     &mut conversation,
                     &mut streaming,
                     &mut state.pending_resolved_model,
+                );
+                owned_sessions
+                    .reconcile(
+                        &tab_manager,
+                        (tab_manager.active_tab_id(), &conversation.id),
+                        || get_subagent_provider(&app_state.agent_core),
+                    )
+                    .await;
+                let owned = owned_sessions.scope_for(
+                    tab_manager.active_tab_id(),
+                    &conversation.id,
+                    !tab_manager.active_tab().read_only,
+                    $operator,
+                    &app_state.session_cancel,
                 );
                 turn_driver
                     .submit_with(
@@ -851,18 +768,19 @@ pub async fn run(
                         },
                         $recording,
                         $track_children,
+                        owned,
                     )
                     .await
             }
         };
         (local_input($granted:expr); $($args:tt)*) => {
-            submit_turn!(@rec if $granted { recording.clone() } else { None }, false; $($args)*)
+            submit_turn!(@rec if $granted { recording.clone() } else { None }, false, $granted; $($args)*)
         };
         ($text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr; $track_children:expr) => {
-            submit_turn!(@rec None, $track_children; $text, $images, $synthetic, $activation, $agent, $cancel)
+            submit_turn!(@rec None, $track_children, false; $text, $images, $synthetic, $activation, $agent, $cancel)
         };
         ($($args:tt)*) => {
-            submit_turn!(@rec None, false; $($args)*)
+            submit_turn!(@rec None, false, false; $($args)*)
         };
     }
 
@@ -909,7 +827,7 @@ pub async fn run(
                 } else {
                     let _skill_snap = skill_activator.snapshot_for_turn(&conversation.id).await;
                     let _agent_snap = agent_activator.snapshot(&conversation.id).await;
-                    submit_turn!(@rec if local_input && plan_dispatch.is_none() { recording.clone() } else { None }, plan_dispatch.is_some(); $text, Vec::new(), $synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
+                    submit_turn!(@rec if local_input && plan_dispatch.is_none() { recording.clone() } else { None }, plan_dispatch.is_some(), local_input && plan_dispatch.is_none(); $text, Vec::new(), $synthetic, _skill_snap, _agent_snap, tab_manager.reset_and_clone_turn_cancel()).await;
                     if let Some(dispatch) = plan_dispatch.as_ref()
                         && let Some(producer) = turn_lifecycle.producer_identity(&conversation.id)
                     {
@@ -1247,6 +1165,15 @@ pub async fn run(
     );
 
     loop {
+        // A closed tab, or a conversation loaded or replaced in its tab, ends its session
+        // here at the latest, before any further event of the loop is handled.
+        owned_sessions
+            .reconcile(
+                &tab_manager,
+                (tab_manager.active_tab_id(), &conversation.id),
+                || get_subagent_provider(&app_state.agent_core),
+            )
+            .await;
         #[cfg(feature = "a2a")]
         synchronize_surface(&mut state, &app_state, &tab_manager, &conversation).await;
         // A finished Visit read applies only when no admitted input is waiting (an already-ready
@@ -4399,6 +4326,7 @@ pub async fn run(
                                                     &app_state,
                                                     conversation.id.clone(),
                                                     request,
+                                                    crate::domain::ports::WorkOrigin::operator(),
                                                 );
                                             }
                                             Err(err) => {
@@ -5161,6 +5089,11 @@ pub async fn run(
                     }
                     #[cfg(feature = "a2a")] AppEvent::TeamProposalReady { proposal } => crate::infrastructure::runtime::team_proposal_bridge::proposal_ready(&mut state, &app_state, proposal).await,
                     AppEvent::PlanProposed { conversation_id, plan } => {
+                        // The plan keeps the origin of the turn that proposed it, through
+                        // its approval, so what it launches counts as that work.
+                        if let Some(origin) = owned_sessions.origin_of(&conversation_id) {
+                            plan_runtime.retain_origin(&plan.id, origin.clone());
+                        }
                         if let Some((notice, start)) = handlers::plan_card::handle_plan_proposed(
                             &mut conversation, &mut state, &conversation_id, plan,
                             security.current_mode(),
@@ -6950,6 +6883,11 @@ pub async fn run(
             .await;
         }
     }
+
+    // Leaving the application ends every owned session: children are cancelled and drained.
+    owned_sessions
+        .close_all(|| get_subagent_provider(&app_state.agent_core))
+        .await;
 
     // Story 9.1 P-2: Shutdown MCP child processes before terminal teardown
     #[cfg(feature = "mcp")]

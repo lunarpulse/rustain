@@ -2398,4 +2398,74 @@ mod turn_tests {
             "only A's failed open was charged"
         );
     }
+
+    /// Story 27.2: a later attempt of the same logical child runs on the same
+    /// account. Each operation is debited once, the second attempt continues the
+    /// first's total, and one that no longer fits sends nothing.
+    #[tokio::test]
+    async fn a_later_attempt_on_the_same_allowance_continues_the_total_and_is_refused_when_spent() {
+        use crate::infrastructure::subagent::{ChildBudgetPolicy, ChildSpend};
+        let pricing = std::collections::HashMap::from([("a/m".to_string(), priced(100.0))]);
+        // max_tokens 10 reserves 1 000 micros per operation; 4 tokens measure 400.
+        let policy = ChildBudgetPolicy::new(None, Some(1_500), pricing).unwrap();
+        let spend = ChildSpend::new(&policy, None);
+        let (events, _rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
+        let mut options = CompletionOptions {
+            reasoning: Default::default(),
+            session_id: None,
+            model: "m".into(),
+            max_tokens: 10,
+            system_prompt: String::new(),
+            temperature: None,
+            tools: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        let attempt = |name: &str, script: Arc<Script>| {
+            ChildRouting::new(
+                vec![PlannedTarget {
+                    target: ModelTarget::new("a", "m"),
+                    provider: script,
+                    context_window: Some(100_000),
+                }],
+                &ChildRoute {
+                    role: "r".into(),
+                    session_id: "sess".into(),
+                    targets: Vec::new(),
+                },
+                None,
+                ModelTier::CheapAgentic,
+                0,
+                true,
+            )
+            .with_child(name, Some(spend.clone()))
+        };
+
+        for (name, left) in [("first", 1_100), ("second", 700)] {
+            let script = Script::new("a", vec![measured_answer(4)]);
+            let mut routing = attempt(name, script.clone());
+            let (mut stream, mut receipt) = routing
+                .open(&[], &mut options, &events, &cancel)
+                .await
+                .expect("the operation fits what is left");
+            {
+                use futures::StreamExt as _;
+                while let Some(chunk) = stream.next().await {
+                    receipt.observe(&chunk);
+                }
+            }
+            receipt.settle().await.unwrap();
+            routing.join_receipts().await.unwrap();
+            assert_eq!(script.count(), 1);
+            assert_eq!(spend.remaining().1, Some(left), "{name} debited once");
+        }
+
+        let script = Script::new("a", vec![answer()]);
+        let mut routing = attempt("third", script.clone());
+        let Err(text) = routing.open(&[], &mut options, &events, &cancel).await else {
+            panic!("an operation that no longer fits must be refused");
+        };
+        assert!(text.contains("not sent"), "{text}");
+        assert_eq!(script.count(), 0, "nothing reached the provider");
+        assert_eq!(spend.remaining().1, Some(700), "and nothing was charged");
+    }
 }

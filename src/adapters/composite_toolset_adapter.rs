@@ -111,6 +111,9 @@ struct SubagentCallContext<'a> {
     /// a Session Visit capture (candidate, default off).
     #[cfg(feature = "session-visit")]
     route: Option<crate::domain::models::turn::TurnRoute>,
+    /// What the host of this call's turn says about background work; `None` is a call no
+    /// host described, never another call's.
+    background: Option<&'a crate::domain::ports::BackgroundHost>,
 }
 
 impl SubagentCallContext<'_> {
@@ -121,6 +124,7 @@ impl SubagentCallContext<'_> {
         parent_effort: crate::domain::models::reasoning::Reasoning::ModelDefault,
         #[cfg(feature = "session-visit")]
         route: None,
+        background: None,
     };
 }
 
@@ -232,18 +236,28 @@ impl CompositeToolsetAdapter {
                 serde_json::json!(ctx.conversation_id),
             );
         }
+        // A trusted interactive `task` call may open a Session Visit capture: the one entry
+        // checks it with the call's owner facts, together with every other task path.
         #[cfg(feature = "session-visit")]
-        if capability_id.tool == "task"
+        let visit_root = (capability_id.tool == "task"
             && ctx.route == Some(crate::domain::models::turn::TurnRoute::Interactive)
-            && !ctx.conversation_id.is_empty()
-        {
-            return provider
-                .invoke_interactive_task(ctx.conversation_id, input, cancel)
-                .await
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()));
-        }
+            && !ctx.conversation_id.is_empty())
+        .then_some(ctx.conversation_id);
+        #[cfg(not(feature = "session-visit"))]
+        let visit_root: Option<&str> = None;
+        let call = match ctx.background {
+            Some(crate::domain::ports::BackgroundHost::Owned(call)) => Some(call),
+            Some(crate::domain::ports::BackgroundHost::Refused(reason))
+                if input.get("background").and_then(serde_json::Value::as_bool) == Some(true) =>
+            {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "background tasks are not available here: {reason}"
+                )));
+            }
+            Some(crate::domain::ports::BackgroundHost::Refused(_)) | None => None,
+        };
         provider
-            .invoke(capability_id, input, cancel)
+            .invoke_scoped(capability_id, input, cancel, call, visit_root)
             .await
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
     }
@@ -1103,6 +1117,7 @@ impl ToolSetPort for CompositeToolsetAdapter {
                         parent_effort: invocation.parent_effort,
                         #[cfg(feature = "session-visit")]
                         route: invocation.route,
+                        background: invocation.background,
                     },
                 )
                 .await;

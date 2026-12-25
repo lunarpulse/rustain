@@ -97,6 +97,9 @@ mod conformance_23_7_worktree_confinement;
 #[path = "../conformance_23_7_worktree_lifecycle.rs"]
 mod conformance_23_7_worktree_lifecycle;
 
+#[path = "../conformance_27_2_owned_launch.rs"]
+mod conformance_27_2_owned_launch;
+
 #[path = "../conformance_subagent_approval_routing.rs"]
 mod conformance_subagent_approval_routing;
 

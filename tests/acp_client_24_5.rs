@@ -700,7 +700,7 @@ impl World {
 
     fn run_request(&self, request: ForkJoinRequest) -> Wave {
         let cancel = CancellationToken::new();
-        rustain::infrastructure::runtime::event_loop::spawn_wave_run(
+        rustain::infrastructure::runtime::wave_launch::spawn_wave_run(
             self.executor.clone() as Arc<dyn Orchestrator>,
             self.bus.clone(),
             "conv-24-5".to_string(),

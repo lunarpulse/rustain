@@ -2415,6 +2415,9 @@ pub async fn run() -> Result<()> {
     // out of the subagent subsystem entirely, so `/fanout` is unavailable there
     // by construction.
     let mut orchestrator: Option<Arc<dyn crate::domain::ports::Orchestrator>> = None;
+    // The delegation grant the interactive host describes background-capable calls with. Set
+    // only where the subagent provider is composed with it; without it no turn can describe one.
+    let mut owned_grant: Option<crate::domain::models::CapabilityToken> = None;
     // Story 18.2 (AC3) — the TUI's read seam onto the durable room journal.
     // Captured here because the journal is opened inside the composite-toolset
     // branch below; the TUI receives the domain port, never the concrete
@@ -3126,6 +3129,7 @@ pub async fn run() -> Result<()> {
             subagent_provider
                 .set_authority(authority_provider.clone(), root_authority.clone())
                 .await;
+            owned_grant = Some(root_authority.clone());
 
             let fork_join_executor = Arc::new(
                 crate::infrastructure::orchestrator::ForkJoinExecutor::new(
@@ -3506,6 +3510,7 @@ pub async fn run() -> Result<()> {
         #[cfg(feature = "mcp")]
         mcp_task_runtimes,
         recording,
+        owned_grant,
     )
     .await;
 

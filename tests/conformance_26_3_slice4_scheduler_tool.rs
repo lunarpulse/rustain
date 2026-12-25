@@ -780,6 +780,7 @@ async fn call(
         parent_ctx_tokens: 0,
         parent_trace: None,
         parent_effort: rustain::domain::models::reasoning::Reasoning::ModelDefault,
+        background: None,
     };
     tokio::time::timeout(
         BOUND,
