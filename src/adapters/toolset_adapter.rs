@@ -457,7 +457,8 @@ impl CommandGroup {
     }
 
     /// The command ended on its own path. With `forget`, the group leaves the registry; a
-    /// group that is not proved gone stays for [`ToolSetAdapter::settle_commands`].
+    /// cancelled call whose group is not proved gone stays for
+    /// [`ToolSetAdapter::settle_commands`].
     fn settle(&mut self, forget: bool) {
         self.settled = true;
         if let (true, Some(group)) = (forget, self.group) {
@@ -468,24 +469,11 @@ impl CommandGroup {
 
 impl Drop for CommandGroup {
     fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        // The call was dropped before its own end (an aborted turn). Everything the command
-        // started goes with it, and a bounded wait proves it.
-        kill_group(self.group);
-        #[cfg(unix)]
-        if let Some(group) = self.group.and_then(|pid| i32::try_from(pid).ok()) {
-            for _ in 0..25 {
-                // SAFETY: signal 0 only probes for existence.
-                let probe = unsafe { libc::kill(-group, 0) };
-                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                if group_absent(probe, errno) {
-                    self.registry.lock().remove(&(group as u32));
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+        // The call was dropped before its own end (an aborted turn): everything the command
+        // started goes with it. The group stays registered; the bounded wait that proves it
+        // gone is `settle_commands`, never a sleep on the thread that drops the call.
+        if !self.settled {
+            kill_group(self.group);
         }
     }
 }
@@ -1242,10 +1230,10 @@ impl ToolSetAdapter {
         };
 
         // A command that ended on its own keeps whatever it deliberately left running (unless
-        // the host reaps descendants); every other end proved its group gone, or leaves it
-        // registered for `settle_commands` to finish and judge.
-        let completed = exit_status.is_some() && !was_cancelled;
-        command_group.settle((completed && !reap_descendants) || gone);
+        // the host reaps descendants). Only a cancelled call whose group is not proved gone
+        // stays registered, for `settle_commands` to finish and judge: a number kept for
+        // longer could by then name another program's group.
+        command_group.settle(gone || !was_cancelled);
         #[cfg(feature = "test-acp-fixture")]
         let gone = gone && !confined.is_some_and(|c| c.inject_group_present);
         if confined.is_some() && !gone {
@@ -2002,13 +1990,13 @@ impl std::fmt::Debug for ToolSetAdapter {
 #[async_trait]
 impl ToolSetPort for ToolSetAdapter {
     async fn settle_commands(&self) -> usize {
-        let pending: Vec<u32> = self.commands.lock().iter().copied().collect();
+        // Each group is judged once and then forgotten: a group that cannot be proved gone
+        // counts this one time, and its number is never signalled again.
+        let pending: Vec<u32> = self.commands.lock().drain().collect();
         let mut unproved = 0;
         for group in pending {
             kill_group(Some(group));
-            if wait_group_gone(Some(group)).await {
-                self.commands.lock().remove(&group);
-            } else {
+            if !wait_group_gone(Some(group)).await {
                 unproved += 1;
             }
         }

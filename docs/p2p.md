@@ -49,7 +49,7 @@ writer), and `interrupt`. An interrupt stops the exact step that was running
 when it arrived, only when the receiving host's own profile sets `can_interrupt`
 for your peer (and does not refuse it); the receiver re-reads the pairing and
 the message's validity just before it cancels, and its replacement waits until
-the cancelled step is proved cleaned up. Without that permission the receiver
+the cancelled step is proved cleaned up (the process group of each command it ran; a program that moved to its own group, as under `timeout` or `setsid`, is not covered. A command that is stopped or times out takes down what it started, also outside a paired session). Without that permission the receiver
 refuses it as not permitted and the running step finishes. Nothing in the
 message or the sender can grant it, and an interrupt between local sessions
 stays refused. The receiver can hold even other

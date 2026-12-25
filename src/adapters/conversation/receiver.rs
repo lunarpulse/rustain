@@ -1441,7 +1441,7 @@ impl ConversationReceiver {
         incarnation: SessionIncarnation,
     ) -> Option<StagedOwned> {
         let mut state = self.state.lock();
-        self.drop_stale_staged(&mut state);
+        self.drop_stale_staged(&mut state, 0);
         let staged = state.staged.as_ref()?;
         (staged.injection.id == wake_id
             && state.mailbox.incarnation() == incarnation

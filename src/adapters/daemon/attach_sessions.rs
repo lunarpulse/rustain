@@ -4,9 +4,7 @@
 //! The client resolves nothing and changes nothing itself: what it shows is the daemon's
 //! answer, and the daemon decides who may change what and which session an ID names.
 
-use super::protocol::{
-    AgentSendNote, ClientFrame, SendNote, SessionAccept, SessionsAction, SessionsOutcome,
-};
+use super::protocol::{ClientFrame, SendNote, SessionAccept, SessionsAction, SessionsOutcome};
 
 /// What the writer is told when the form is wrong.
 const USAGE: &str = "Usage: /sessions | /sessions policy accept|hold|refuse | /sessions allow-send <id> | /sessions withdraw-send <id>. An ID is at least eight characters of one that /sessions shows.";
