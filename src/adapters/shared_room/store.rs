@@ -28,6 +28,7 @@
 //! hash order, as soon as its causes are stored, also at open, so a crash between two steps of
 //! a cascade is finished by the next open.
 
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -40,7 +41,7 @@ use thiserror::Error;
 use super::binding::{
     BINDING_LOCK, LOCAL_FILE, LocalState, LockGuard, check_session, lock, read_local, scan,
 };
-use super::evidence::{VerifiedHeads, verify_heads};
+use super::evidence::{HeadRef, MAX_HEAD_REFS, VerifiedHeads, covering, verify_heads};
 use super::feeds::{Feeds, Limits, Place, Verdict};
 use super::fold::{EntryStatus, Projection, VerifiedSet, VoidReason, fold};
 use super::invites::reserved_sessions;
@@ -49,8 +50,10 @@ use super::object::{
     verify_entry,
 };
 use super::profile::{Kind, MAX_ENTRY_BYTES, Profile};
+use super::wire::{FeedWant, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, MAX_PULL_HASHES, Pull};
 use crate::adapters::peer_authority::write_atomically;
 use crate::adapters::rap::AgentSigner;
+use crate::domain::models::PeerId;
 
 pub(super) const ROOMS_DIR: &str = "shared-rooms";
 const FEEDS_DIR: &str = "feeds";
@@ -379,6 +382,52 @@ impl RoomStore {
         Self::create_inner(data_dir, session, genesis, Some(invite), || true)
     }
 
+    /// Bind the kept copy of `room` to `session`, which accepted `invite`: the room of an
+    /// earlier membership, taken over by a new one. The session must be free or already this
+    /// room's, and no other invite may hold a reservation on it. The copy's record is not
+    /// touched.
+    ///
+    /// # Errors
+    ///
+    /// The session is invalid, bound to another room or reserved by another invite; the room
+    /// is not here or cannot be read; the binding cannot be written.
+    pub(super) fn rebind(
+        data_dir: &Path,
+        room: &RoomId,
+        session: &str,
+        invite: &EntryHash,
+    ) -> Result<(), StoreError> {
+        check_session(session)?;
+        let rooms = data_dir.join(ROOMS_DIR);
+        let _binding = lock(&rooms.join(BINDING_LOCK))?;
+        match scan(&rooms, session)? {
+            Some(held) if held != *room => return Err(StoreError::AlreadyBound(held)),
+            _ => {}
+        }
+        let reserved = reserved_sessions(&rooms)?
+            .into_iter()
+            .any(|(held, waiting)| held == session && waiting != *invite);
+        if reserved {
+            return Err(StoreError::SessionReserved);
+        }
+        let room_dir = rooms.join(room.to_hex());
+        if !check_dir_opt(&room_dir)? {
+            return Err(StoreError::NotFound(*room));
+        }
+        let _room_lock = lock(&room_dir.join(ROOM_LOCK))?;
+        let local = read_local(&room_dir)?;
+        if local.session == session {
+            return Ok(());
+        }
+        let body = serde_json::to_string(&LocalState {
+            session: session.to_owned(),
+            version: local.version,
+        })
+        .map_err(|error| StoreError::Write(error.to_string()))?;
+        write_atomically(&room_dir.join(LOCAL_FILE), "local", &body).map_err(StoreError::Write)?;
+        sync_dir(&room_dir)
+    }
+
     fn create_inner(
         data_dir: &Path,
         session: &str,
@@ -577,6 +626,96 @@ impl RoomStore {
         self.feeds.chain(key)
     }
 
+    /// The chain of `key` from sequence `from` on.
+    pub fn feed_from<'a>(
+        &'a self,
+        key: &FeedKey,
+        from: u64,
+    ) -> impl Iterator<Item = &'a VerifiedEntry> + use<'a> {
+        self.feeds.chain_from(key, from)
+    }
+
+    /// Whether `peer` is the creator or named by a held join: someone whose head statement
+    /// this copy keeps.
+    #[must_use]
+    pub fn knows(&self, peer: &PeerId) -> bool {
+        self.feeds.knows(peer)
+    }
+
+    /// The head of every feed this copy holds, current members' feeds first, at most
+    /// [`MAX_HEAD_REFS`] of them: what this host's own head statement attests.
+    #[must_use]
+    pub fn head_refs(&self) -> Vec<HeadRef> {
+        let projection = self.projected();
+        let mut refs: Vec<(bool, HeadRef)> = self
+            .feeds
+            .keys()
+            .filter_map(|key| {
+                let tip = self.feeds.tip(key)?;
+                Some((
+                    projection.current_member(&key.author).is_none(),
+                    HeadRef {
+                        author: key.author.clone(),
+                        membership: key.membership,
+                        seq: tip.entry().seq,
+                        entry: tip.hash(),
+                    },
+                ))
+            })
+            .collect();
+        refs.sort_by_key(|(former, _)| *former);
+        refs.truncate(MAX_HEAD_REFS);
+        refs.into_iter().map(|(_, head)| head).collect()
+    }
+
+    /// What this copy lacks, judged by what `theirs` says its attester holds and by the causes
+    /// of the entries waiting here: the pull that asks for it. `None` when nothing is lacking.
+    #[must_use]
+    pub fn pull_for(&self, theirs: Option<&VerifiedHeads>) -> Option<Pull> {
+        let mut feeds = Vec::new();
+        let mut hashes = Vec::new();
+        for head in theirs.map_or(&[][..], VerifiedHeads::refs) {
+            let key = FeedKey {
+                author: head.author.clone(),
+                membership: head.membership,
+            };
+            let (next, _) = self.feeds.next_of(&key);
+            if head.seq >= next {
+                feeds.push(FeedWant {
+                    feed: key,
+                    from_seq: next,
+                });
+            } else if !self.feeds.holds(&head.entry) && hashes.len() < MAX_PULL_HASHES {
+                hashes.push(head.entry);
+            }
+        }
+        for cause in self.feeds.missing_causes() {
+            if hashes.len() >= MAX_PULL_HASHES {
+                break;
+            }
+            if !hashes.contains(&cause) {
+                hashes.push(cause);
+            }
+        }
+        if feeds.is_empty() && hashes.is_empty() {
+            return None;
+        }
+        Some(Pull {
+            feeds,
+            hashes,
+            max_objects: u16::try_from(MAX_PAGE_OBJECTS).unwrap_or(u16::MAX),
+            max_bytes: u32::try_from(MAX_PAGE_BYTES).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Whether this copy holds something `theirs` does not cover: its attester is behind.
+    #[must_use]
+    pub fn behind(&self, theirs: &VerifiedHeads) -> bool {
+        self.head_refs()
+            .iter()
+            .any(|ours| !covering(theirs, self.feeds.set(), ours.entry))
+    }
+
     /// Entries held off their chains: the proof of every fork.
     pub fn fork_evidence(&self) -> impl Iterator<Item = &VerifiedEntry> {
         self.feeds.off_chain()
@@ -600,6 +739,12 @@ impl RoomStore {
     pub fn projected(&self) -> &Projection {
         self.projected
             .get_or_init(|| fold(self.feeds.set(), self.profile))
+    }
+
+    /// Whether the fold is cached: a test hook for "a repeat does not drop it".
+    #[cfg(test)]
+    pub(super) fn is_folded(&self) -> bool {
+        self.projected.get().is_some()
     }
 
     /// An owned copy of [`Self::projected`].
@@ -670,8 +815,8 @@ impl RoomStore {
         let (membership, join) = if author == self.genesis.entry().author {
             (*self.room.as_hash(), None)
         } else {
-            let projection = self.projection();
-            let member = projection
+            let member = self
+                .projected()
                 .current_member(&author)
                 .ok_or(StoreError::NotMember)?;
             let join = member.joined.ok_or(StoreError::NotMember)?;
@@ -682,9 +827,20 @@ impl RoomStore {
             membership,
         };
         let (seq, prev) = self.feeds.next_of(&key);
+        let departed: BTreeSet<FeedKey> = self
+            .projected()
+            .members()
+            .iter()
+            .filter(|member| !member.holds_place)
+            .filter_map(|member| {
+                member
+                    .joined
+                    .map(|join| FeedKey::member(member.peer.clone(), &join))
+            })
+            .collect();
         let deps = self
             .feeds
-            .deps_for(&key, if seq == 0 { join } else { None });
+            .deps_for(&key, if seq == 0 { join } else { None }, &departed);
         let signed = sign_entry(
             signer,
             UnsignedEntry {
@@ -726,8 +882,9 @@ impl RoomStore {
         Ok(entry)
     }
 
-    /// Keep `heads` as its attester's head statement unless a later one is kept already.
-    /// `true` when it was kept. Durable when this returns.
+    /// Keep `heads` as a head statement of its attester, ranked by the positions it names and
+    /// never by its clock (see [`VerifiedSet::insert_heads`]). `true` when it was kept.
+    /// Durable when this returns.
     ///
     /// # Errors
     ///
@@ -741,25 +898,25 @@ impl RoomStore {
         if !self.feeds.knows(heads.attester()) {
             return Err(StoreError::NotMember);
         }
-        let attester = heads.attester();
-        if self
+        let attester = heads.attester().clone();
+        let Some(kept) = self
             .feeds
             .set()
-            .heads()
-            .any(|held| held.attester() == attester && held.rank() >= heads.rank())
-        {
+            .heads_after(&heads)
+            .map_err(|_| StoreError::OutsideRoom)?
+        else {
             return Ok(false);
-        }
-        let mut kept: Vec<&VerifiedHeads> = self
+        };
+        let mut all: Vec<&VerifiedHeads> = self
             .feeds
             .set()
             .heads()
-            .filter(|held| held.attester() != attester)
+            .filter(|held| *held.attester() != attester)
             .collect();
-        kept.push(&heads);
-        kept.sort_by(|a, b| a.attester().cmp(b.attester()));
+        all.extend(kept.iter());
+        all.sort_by(|a, b| (a.attester(), a.hash()).cmp(&(b.attester(), b.hash())));
         let mut text = String::new();
-        for statement in kept {
+        for statement in all {
             let line = std::str::from_utf8(statement.bytes())
                 .map_err(|_| StoreError::Write("a head statement is not UTF-8".to_owned()))?;
             text.push_str(line);
@@ -772,10 +929,7 @@ impl RoomStore {
             .map_err(StoreError::Write)?;
         sync_dir(&self.room_dir)?;
         self.projected = OnceLock::new();
-        self.feeds
-            .set_mut()
-            .insert_heads(heads)
-            .map_err(|_| StoreError::OutsideRoom)?;
+        self.feeds.set_mut().set_heads(attester, kept);
         self.fingerprint = fingerprint(&self.room_dir)?;
         Ok(true)
     }
@@ -783,8 +937,6 @@ impl RoomStore {
     /// Classify, store or park one entry, then promote what it completed. No lock, no
     /// fingerprint: the callers hold the room lock.
     fn offer(&mut self, entry: VerifiedEntry) -> Result<Delta, StoreError> {
-        // Whatever this stores or parks, the fold computed before it is out of date.
-        self.projected = OnceLock::new();
         self.feeds.check(&entry)?;
         let mut delta = Delta {
             arrival: Arrival::Repeat,
@@ -810,6 +962,9 @@ impl RoomStore {
                     Place::Fork => Arrival::Forked,
                 };
                 delta.stored.push(entry.hash());
+                // Only a changed stored set makes the cached fold out of date: a repeat, and
+                // an entry that waits, change nothing the fold sees.
+                self.projected = OnceLock::new();
                 self.feeds.commit(entry, place)?;
             }
         }
@@ -839,6 +994,7 @@ impl RoomStore {
                         self.unpark_file(&hash)?;
                         self.feeds.unpark(&hash);
                         delta.stored.push(hash);
+                        self.projected = OnceLock::new();
                         self.feeds.commit(entry, place)?;
                     }
                     Ok(Verdict::Repeat) | Err(StoreError::BadChain(_)) => {

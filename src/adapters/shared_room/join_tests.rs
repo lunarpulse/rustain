@@ -493,7 +493,7 @@ async fn answer_to(
 // ── accept and confirm ───────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn accepting_makes_a_member_on_both_hosts_and_pulls_the_proof() {
+async fn accepting_makes_a_member_on_both_hosts_and_the_proof_comes_with_the_join() {
     let (net, kira, mina, _scene, room) = kira_and_mina();
     let invite = kira.offer(&room, &mina).await;
     settle(&[&kira, &mina]).await;
@@ -538,10 +538,14 @@ async fn accepting_makes_a_member_on_both_hosts_and_pulls_the_proof() {
     assert_eq!(
         mina.entries(&room, Kind::Genesis).len(),
         1,
-        "the creator's feed came by the proof pull"
+        "the creator's feed came with the join"
     );
-    assert_eq!(net.count(&kira.peer, "pull"), 1);
-    assert!(net.count(&mina.peer, "entries") >= 1);
+    assert_eq!(
+        net.count(&kira.peer, "pull"),
+        0,
+        "the proof is the join's own frames: nothing is pulled before the join"
+    );
+    assert!(net.count(&mina.peer, "result") >= 1);
 }
 
 #[tokio::test]
@@ -715,7 +719,7 @@ async fn an_answer_that_waits_past_the_deadline_is_refused_as_expired() {
         .expect("accepted");
     settle(&[&kira, &mina]).await;
 
-    kira.mono.advance(Deadline::LIFE);
+    kira.mono.advance(Deadline::LIFE + Duration::from_secs(1));
     net.bring_up(&kira.peer);
     mina.clock.advance(Duration::from_secs(61));
     mina.join.tick().await;
@@ -787,7 +791,7 @@ async fn a_deadline_reached_with_no_answer_expires_the_invite_on_the_inviters_ti
     settle(&[&kira, &mina]).await;
     assert_eq!(kira.sent_state(&room, &invite), SentState::Offered);
 
-    kira.mono.advance(Deadline::LIFE);
+    kira.mono.advance(Deadline::LIFE + Duration::from_secs(1));
     kira.join.tick().await;
     settle(&[&kira, &mina]).await;
 
@@ -996,7 +1000,7 @@ async fn a_crash_after_the_join_and_before_the_books_resumes_to_the_same_join() 
 }
 
 #[tokio::test]
-async fn a_page_of_history_that_answers_a_pull_is_stored() {
+async fn a_page_of_history_that_answers_a_pull_this_host_sent_is_stored() {
     let (_net, kira, mina, _scene, room) = kira_and_mina();
     joined(&kira, &mina, &room).await;
     kira.host
@@ -1010,20 +1014,13 @@ async fn a_page_of_history_that_answers_a_pull_is_stored() {
         .expect("the creator posts");
     assert!(mina.entries(&room, Kind::Chat).is_empty());
 
-    let pull = Pull {
-        feeds: vec![FeedWant {
-            feed: FeedKey::creator(kira.peer.clone(), &room),
-            from_seq: 0,
-        }],
-        hashes: Vec::new(),
-        max_objects: 64,
-        max_bytes: 512 * 1024,
-    };
-    mina.join
-        .send(&room, 1, &kira.peer, RoomOp::Pull(pull))
-        .await
-        .expect("the pull is sent");
-    settle(&[&kira, &mina]).await;
+    // Kira's statement shows what it holds; Mina sees what it lacks and pulls it.
+    for _ in 0..3 {
+        for node in [&kira, &mina] {
+            node.ops.sync().cycle().await;
+            settle(&[&kira, &mina]).await;
+        }
+    }
 
     assert_eq!(
         mina.entries(&room, Kind::Chat).len(),
@@ -1255,7 +1252,7 @@ async fn accept_refuses_a_bad_limit_an_unknown_invite_and_a_session_that_is_take
         .await
         .expect("accepted");
     settle(&[&kira, &mina]).await;
-    let stored = RoomStore::create(mina.data.path(), "session-mina", &Scene::new().genesis);
+    let stored = RoomStore::create(mina.data.path(), "session-mina", &unrelated_room());
     assert!(
         matches!(stored, Err(StoreError::SessionReserved)),
         "a waiting session creates no room: {stored:?}"
@@ -1425,6 +1422,16 @@ fn stored(from: &AgentSigner, at: u8, state: ReceivedState) -> StoredReceived {
         session: None,
         answer: None,
         answered: false,
+        expires: None,
+        leave: None,
+        leave_sent: false,
+    }
+}
+
+fn some_time() -> ClockReading {
+    ClockReading {
+        boot: Hex([1; 16]),
+        nanos: 0,
     }
 }
 
@@ -1433,12 +1440,15 @@ fn the_book_keeps_a_bounded_number_and_forgets_only_what_is_settled() {
     let mut file = super::super::invites::BookFile::default();
     for at in 0..u8::try_from(MAX_RECEIVED).expect("small") {
         let from = signer(20 + at);
-        file.add_received(stored(&from, at, ReceivedState::Open))
+        file.add_received(stored(&from, at, ReceivedState::Open), &some_time())
             .expect("room for it");
     }
     let next = stored(&signer(90), 90, ReceivedState::Open);
     assert!(
-        matches!(file.add_received(next.clone()), Err(BookError::Full)),
+        matches!(
+            file.add_received(next.clone(), &some_time()),
+            Err(BookError::Full)
+        ),
         "every kept invite waits"
     );
     assert_eq!(file.received.len(), MAX_RECEIVED);
@@ -1446,7 +1456,8 @@ fn the_book_keeps_a_bounded_number_and_forgets_only_what_is_settled() {
     // One is settled: it is the one that goes.
     file.received[3].state = ReceivedState::Declined;
     let gone = file.received[3].hash;
-    file.add_received(next).expect("a settled invite made room");
+    file.add_received(next, &some_time())
+        .expect("a settled invite made room");
     assert_eq!(file.received.len(), MAX_RECEIVED);
     assert!(file.received.iter().all(|held| held.hash != gone));
     assert!(
@@ -1463,7 +1474,7 @@ fn the_book_survives_a_restart_and_a_corrupt_one_is_closed() {
     assert!(book.received().is_empty());
     let held = stored(&signer(2), 1, ReceivedState::Open);
     let hash = held.hash;
-    book.update(|file| file.add_received(held).map(|()| ((), true)))
+    book.update(|file| file.add_received(held, &some_time()).map(|()| ((), true)))
         .expect("stored");
 
     let again = InviteBook::open(data.path()).expect("reopens");
@@ -1495,7 +1506,11 @@ fn a_deadline_is_a_reading_of_its_own_boot() {
     };
     let limit = 10 + u64::try_from(Deadline::LIFE.as_nanos()).expect("fits");
     assert!(!deadline.expired(&later(limit - 1)));
-    assert!(deadline.expired(&later(limit)));
+    assert!(
+        !deadline.expired(&later(limit)),
+        "an answer at exactly 24 hours is inside the deadline"
+    );
+    assert!(deadline.expired(&later(limit + 1)));
     let other_boot = ClockReading {
         boot: Hex([4; 16]),
         nanos: 11,
@@ -1509,4 +1524,620 @@ fn a_deadline_is_a_reading_of_its_own_boot() {
         nanos: 0,
     };
     assert!(Deadline::after(&clockless).is_none());
+}
+
+// ── the review of the join: what the record decides, who may leave, and what the loop does ───
+
+/// A room that is not the invite's: a free session can make one.
+fn unrelated_room() -> VerifiedEntry {
+    super::super::tests::genesis(&signer(77), 5)
+}
+
+fn lease() -> WriterLease {
+    WriterLease::authenticated(1)
+}
+
+/// Kira's row for `invite` goes back to the state a crash before the book write leaves.
+fn forget_the_join(kira: &Node, room: &RoomId, invite: &EntryHash) {
+    kira.book
+        .change_sent(invite, |held| held.state = SentState::Offered)
+        .expect("book changes");
+    assert!(kira.book.sent(room).iter().all(|row| row.state.is_open()));
+}
+
+#[tokio::test]
+async fn the_invite_frame_carries_no_record_and_the_invitee_holds_none_before_the_join() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    for text in ["first", "second"] {
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::Post {
+                    text: text.to_owned(),
+                },
+            )
+            .expect("the creator posts");
+    }
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+
+    let request = kira
+        .host
+        .read_room(&room, |store| invite_request(store, &invite))
+        .expect("room is held")
+        .expect("the invite is in the record");
+    let RoomOp::Invite(frame) = request.op else {
+        panic!("an invite frame");
+    };
+    assert!(
+        frame.closure.is_empty(),
+        "genesis and the invite entry are the whole proof"
+    );
+    assert_eq!(mina.received_state(&invite), ReceivedState::Open);
+    assert!(
+        mina.files().iter().all(|file| !file.contains("feeds")),
+        "no feed, no post: {:?}",
+        mina.files()
+    );
+    assert!(mina.join.staging.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_room_longer_than_one_page_is_joined_by_pages_that_hold_only_the_proof() {
+    let (net, kira, mina, mut scene, room) = kira_and_mina();
+    let mut store = RoomStore::open_verified(kira.data.path(), &room).expect("room opens");
+    for at in 0..70 {
+        store
+            .ingest(scene.kira.say(&[], &format!("post {at}")))
+            .expect("post is stored");
+    }
+    drop(store);
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    assert!(
+        mina.entries(&room, Kind::Chat).is_empty() && mina.host.read_room(&room, |_| ()).is_err(),
+        "nothing of the record before the join"
+    );
+
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+    assert_eq!(mina.members(&room).len(), 2);
+    assert!(
+        mina.join.staging.lock().is_empty(),
+        "the staged proof is gone"
+    );
+    assert!(
+        net.count(&mina.peer, "result") >= 2,
+        "the proof came in more than one page"
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_join_is_never_reported_as_expired_after_a_reboot() {
+    let (_net, kira, mut mina, _scene, room) = kira_and_mina();
+    let invite = joined(&kira, &mina, &room).await;
+    let join = kira.entries(&room, Kind::Join);
+    forget_the_join(&kira, &room, &invite);
+    mina.book
+        .change_received(&invite, |held| {
+            held.state = ReceivedState::Waiting;
+            held.answered = false;
+        })
+        .expect("book changes");
+    mina.restart();
+
+    // The inviter's host rebooted: its row's deadline is another boot's.
+    kira.mono.reboot();
+    kira.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert!(
+        matches!(kira.sent_state(&room, &invite), SentState::Joined { .. }),
+        "{:?}",
+        kira.sent_state(&room, &invite)
+    );
+
+    // The invitee asks again and gets the same join, not a refusal.
+    mina.clock.advance(Duration::from_secs(61));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+    assert_eq!(kira.entries(&room, Kind::Join), join, "no second join");
+    assert!(kira.entries(&room, Kind::Refused).is_empty());
+}
+
+#[tokio::test]
+async fn a_recorded_join_wins_over_a_terms_change_that_came_after() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = joined(&kira, &mina, &room).await;
+    forget_the_join(&kira, &room, &invite);
+    kira.host
+        .apply(
+            &lease(),
+            "session-kira",
+            RoomAction::Terms {
+                topic: "ship the changelog".to_owned(),
+                budget: tokens(100_000),
+            },
+        )
+        .expect("the creator changes the topic");
+
+    kira.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert!(
+        matches!(kira.sent_state(&room, &invite), SentState::Joined { .. }),
+        "{:?}",
+        kira.sent_state(&room, &invite)
+    );
+    assert_eq!(
+        mina.net.count(&mina.peer, "void"),
+        0,
+        "nobody is told an invite is void that holds a join"
+    );
+}
+
+#[test]
+fn a_row_that_settled_keeps_its_state_when_a_review_writes_late() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let book = InviteBook::open(data.path()).expect("book opens");
+    let hash = EntryHash::from_hash(Hash32::of(b"row"));
+    let join = EntryHash::from_hash(Hash32::of(b"join"));
+    let deadline = Deadline::after(&some_time()).expect("a clock");
+    book.update(|file| {
+        file.add_sent(StoredSent {
+            hash,
+            to: peer(&signer(2)),
+            room: Scene::new().room(),
+            version: 1,
+            deadline,
+            state: SentState::Joined { join },
+            notified: false,
+        })
+        .map(|()| ((), true))
+    })
+    .expect("row stored");
+
+    let applied = book
+        .change_sent_open(&hash, |held| held.state = SentState::Expired)
+        .expect("book reads");
+
+    assert!(!applied);
+    assert_eq!(
+        book.sent_one(&hash).expect("reads").expect("held").state,
+        SentState::Joined { join }
+    );
+}
+
+#[tokio::test]
+async fn a_former_member_that_is_invited_again_joins_on_a_new_session() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    joined(&kira, &mina, &room).await;
+    mina.host
+        .apply(&lease(), "session-mina", RoomAction::Leave)
+        .expect("Mina leaves");
+    let leave = mina.entries(&room, Kind::Leave).remove(0);
+    kira.host
+        .ingest(&room, leave)
+        .expect("Kira holds the leave");
+    assert_eq!(kira.members(&room), vec![kira.peer.clone()]);
+
+    let second = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    mina.join
+        .accept(&second, "session-mina-2", tokens(5_000))
+        .await
+        .expect("a former member may accept");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&second), ReceivedState::Joined);
+    assert_eq!(mina.members(&room).len(), 2);
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina-2").expect("scans"),
+        Some(room),
+        "the kept copy is the new session's"
+    );
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina").expect("scans"),
+        None,
+        "and the old session is free"
+    );
+    mina.host
+        .view_for("session-mina-2", ViewAudience::Writer)
+        .expect("the new session sees the room");
+    assert_eq!(kira.members(&room).len(), 2);
+}
+
+#[tokio::test]
+async fn a_former_member_may_join_again_on_the_session_that_kept_the_copy() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    joined(&kira, &mina, &room).await;
+    mina.host
+        .apply(&lease(), "session-mina", RoomAction::Leave)
+        .expect("Mina leaves");
+    kira.host
+        .ingest(&room, mina.entries(&room, Kind::Leave).remove(0))
+        .expect("Kira holds the leave");
+
+    let second = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    mina.join
+        .accept(&second, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&second), ReceivedState::Joined);
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina").expect("scans"),
+        Some(room)
+    );
+    assert_eq!(mina.members(&room).len(), 2);
+}
+
+#[tokio::test]
+async fn an_answer_that_waits_can_be_withdrawn_and_the_session_is_free_at_once() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    assert!(
+        matches!(
+            RoomStore::create(mina.data.path(), "session-mina", &unrelated_room()),
+            Err(StoreError::SessionReserved)
+        ),
+        "a waiting session is held"
+    );
+
+    mina.join.withdraw(&invite).await.expect("withdrawn");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&invite), ReceivedState::Withdrawn);
+    assert!(
+        RoomStore::create(mina.data.path(), "session-mina", &unrelated_room()).is_ok(),
+        "the session is free"
+    );
+    assert_eq!(
+        mina.join.withdraw(&invite).await,
+        Ok(()),
+        "withdrawing twice is one withdrawal"
+    );
+
+    // The inviter returns: it is told with the ordinary decline.
+    net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(61));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(
+        kira.sent_state(&room, &invite),
+        SentState::Declined(InviteDecline::Declined)
+    );
+    assert!(kira.entries(&room, Kind::Join).is_empty());
+}
+
+#[tokio::test]
+async fn a_join_that_comes_after_a_withdrawal_is_answered_with_a_signed_leave() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    // The inviter completes the join, and its confirmation is lost on the way.
+    net.lose_next(&mina.peer, "result");
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    assert_eq!(kira.entries(&room, Kind::Join).len(), 1);
+    assert_eq!(mina.received_state(&invite), ReceivedState::Waiting);
+
+    // The operator takes the answer back; the inviter, told, sends the proof again.
+    mina.join.withdraw(&invite).await.expect("withdrawn");
+    settle(&[&kira, &mina]).await;
+
+    assert!(
+        mina.host.read_room(&room, |_| ()).is_err(),
+        "this host never entered the room"
+    );
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina").expect("scans"),
+        None
+    );
+    let leaves = kira.entries(&room, Kind::Leave);
+    assert_eq!(leaves.len(), 1, "the inviter holds the signed leave");
+    assert_eq!(leaves[0].entry().author, mina.peer);
+    let left = kira
+        .host
+        .read_room(&room, |store| {
+            store
+                .projected()
+                .members()
+                .iter()
+                .find(|member| member.peer == mina.peer)
+                .map(|member| member.state)
+        })
+        .expect("room is held");
+    assert!(matches!(left, Some(MemberState::Left { .. })), "{left:?}");
+    assert!(
+        mina.book
+            .read()
+            .expect("book reads")
+            .received
+            .iter()
+            .all(|held| held.leave_sent),
+        "the leave was taken"
+    );
+}
+
+#[tokio::test]
+async fn an_answer_nobody_confirms_ends_on_this_hosts_boot_clock() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(
+        mina.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::Expired)
+    );
+    assert!(
+        RoomStore::create(mina.data.path(), "session-mina", &unrelated_room()).is_ok(),
+        "the session is free"
+    );
+}
+
+#[tokio::test]
+async fn a_card_that_ran_out_of_time_never_blocks_the_next_invite() {
+    let net = Arc::new(Net::default());
+    let kira = Node::new(&net, 1);
+    let mina = Node::new(&net, 2);
+    kira.pairs.pair(&mina.signer);
+    mina.pairs.pair(&kira.signer);
+    let mut rooms = Vec::new();
+    for at in 0..=MAX_RECEIVED_PER_PEER {
+        let scene = Scene {
+            genesis: super::super::tests::genesis(
+                &kira.signer,
+                200 + u64::try_from(at).expect("small"),
+            ),
+            ..Scene::new()
+        };
+        kira.create(&scene, &format!("session-kira-{at}"));
+        rooms.push(scene.room());
+    }
+    let mut invites = Vec::new();
+    for room in &rooms[..MAX_RECEIVED_PER_PEER] {
+        invites.push(kira.offer(room, &mina).await);
+    }
+    settle(&[&kira, &mina]).await;
+
+    // Their time passes here; nobody answered.
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    assert_eq!(
+        mina.join
+            .accept(&invites[0], "session-mina", tokens(1_000))
+            .await,
+        Err(RoomRefusal::InviteNotOpen),
+        "an expired card cannot be accepted"
+    );
+    let fourth = kira.offer(&rooms[MAX_RECEIVED_PER_PEER], &mina).await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&fourth), ReceivedState::Open);
+    for old in &invites {
+        assert_eq!(
+            mina.received_state(old),
+            ReceivedState::Refused(InviteRefusal::Expired)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_at_exactly_24_hours_is_accepted() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    kira.mono.advance(Deadline::LIFE);
+    net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(61));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+}
+
+#[tokio::test]
+async fn a_review_that_finds_nothing_to_do_goes_quiet_and_a_later_write_wakes_it() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    kira.join.tick().await;
+    assert!(!kira.join.active.load(Ordering::SeqCst), "nothing to do");
+
+    let invite = kira.offer(&room, &mina).await;
+    assert!(
+        kira.join.active.load(Ordering::SeqCst),
+        "a new invite is work"
+    );
+    settle(&[&kira, &mina]).await;
+    kira.join.tick().await;
+    assert!(
+        kira.join.active.load(Ordering::SeqCst),
+        "an invite that waits for its answer is work: {invite}"
+    );
+}
+
+#[tokio::test]
+async fn the_loop_ends_when_the_join_half_is_dropped_and_does_nothing_with_rooms_off() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    let before = net.count(&kira.peer, "answer");
+    mina.set_enabled(false);
+    mina.clock.advance(Duration::from_secs(61));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(
+        net.count(&kira.peer, "answer"),
+        before,
+        "rooms off: nothing is sent"
+    );
+
+    // A join half of its own: when the last strong hold goes, the loop ends.
+    let lone = Node::new(&net, 7);
+    let weak = Arc::downgrade(&lone.join);
+    let running = tokio::spawn(RoomJoin::run(weak));
+    tokio::task::yield_now().await;
+    let Node {
+        join, ops, host, ..
+    } = lone;
+    net.nodes.lock().remove(&peer(&signer(7)));
+    drop((ops, host));
+    drop(join);
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the loop ends")
+        .expect("without a panic");
+}
+
+#[test]
+fn a_busy_book_does_not_hold_the_opener_up() {
+    let data = tempfile::tempdir().expect("temp dir");
+    let book = InviteBook::open(data.path()).expect("an empty book opens");
+    let held = stored(&signer(2), 1, ReceivedState::Open);
+    book.update(|file| file.add_received(held, &some_time()).map(|()| ((), true)))
+        .expect("stored");
+    let rooms = data.path().join("shared-rooms");
+    let _taken = super::super::binding::lock(&rooms.join(super::super::binding::BINDING_LOCK))
+        .expect("lock is taken");
+
+    let started = std::time::Instant::now();
+    let reopened = InviteBook::open(data.path()).expect("opens while the lock is held");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(reopened.received().len(), 1, "and reads");
+}
+
+#[tokio::test]
+async fn an_answer_the_closed_sets_cannot_name_is_not_signed_or_told_as_one() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let first = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    // A second invite to the same peer, as a creator's own tools can write.
+    let digest = kira.digest(&room);
+    let wall = 7;
+    let second = kira
+        .host
+        .with_room_mut(&room, |store| {
+            store.append_local(
+                &kira.signer,
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: wall,
+                    kind: Kind::Invite,
+                    body: InviteBody {
+                        invitee: mina.peer.clone(),
+                        invitee_key: b64(&mina.signer.identity().public_key),
+                        invitee_relay: None,
+                        terms_digest: digest,
+                        issued_ms: wall,
+                    }
+                    .to_value()?,
+                },
+            )
+        })
+        .expect("the creator invites again")
+        .hash();
+    let deadline = Deadline::after(&kira.mono.reading()).expect("a clock");
+    kira.book
+        .update(|file| {
+            file.add_sent(StoredSent {
+                hash: second,
+                to: mina.peer.clone(),
+                room,
+                version: 1,
+                deadline,
+                state: SentState::Offered,
+                notified: false,
+            })
+            .map(|()| ((), true))
+        })
+        .expect("row stored");
+    // The first is accepted: the join spends the consent, and the second is void as "a member
+    // already", which no refusal of the closed sets names.
+    mina.join
+        .accept(&first, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    assert_eq!(mina.received_state(&first), ReceivedState::Joined);
+
+    let acceptance = acceptance_of(&mina.signer, &second, digest, tokens(1_000));
+    let reply = answer_to(&kira, &mina.signer, room, second, &acceptance).await;
+
+    assert_eq!(reply, RoomReply::Refused(LinkRefusal::NotAuthorized));
+    assert!(
+        kira.entries(&room, Kind::Refused).is_empty(),
+        "nothing false is signed"
+    );
+    assert_eq!(kira.entries(&room, Kind::Join).len(), 1);
+    assert_eq!(kira.sent_state(&room, &second), SentState::Offered);
+}
+
+#[test]
+fn only_the_reasons_the_closed_sets_name_are_told() {
+    use super::super::fold::TermsChange;
+    let changed = TermsChange {
+        topic: true,
+        budget: false,
+    };
+    assert_eq!(
+        void_refusal(VoidReason::TermsChanged(changed)),
+        Some(JoinRefusal::TermsChanged)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::RoomFull),
+        Some(JoinRefusal::RoomFull)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::NotAuthority),
+        Some(JoinRefusal::NotAuthority)
+    );
+    for unnamed in [
+        VoidReason::AlreadyMember,
+        VoidReason::AcceptanceMismatch,
+        VoidReason::InviteUsed,
+        VoidReason::UnknownInvite,
+        VoidReason::Equivocated,
+    ] {
+        assert_eq!(void_refusal(unnamed), None, "{unnamed:?}");
+    }
 }

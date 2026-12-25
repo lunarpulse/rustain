@@ -376,6 +376,8 @@ pub struct VoidView {
 #[serde(rename_all = "camelCase")]
 pub struct RoomView {
     pub room: RoomId,
+    /// This host's own agent: which of the members is "you".
+    pub you: PeerId,
     pub name: String,
     pub topic: String,
     pub version: u16,
@@ -396,7 +398,12 @@ pub struct RoomView {
 impl RoomView {
     /// The view of the room `set` holds, as `projection` folds it, for `audience`.
     #[must_use]
-    pub fn project(set: &VerifiedSet, projection: &Projection, audience: ViewAudience) -> Self {
+    pub fn project(
+        set: &VerifiedSet,
+        projection: &Projection,
+        audience: ViewAudience,
+        you: &PeerId,
+    ) -> Self {
         let (terms, _) = projection.terms();
         let members: Vec<MemberView> = projection
             .members()
@@ -497,6 +504,7 @@ impl RoomView {
         voided.sort_by_key(|(at, row)| (*at, row.entry));
         Self {
             room: *projection.room(),
+            you: you.clone(),
             name: terms.name.clone(),
             topic: terms.topic.clone(),
             version: projection.version(),
@@ -525,6 +533,7 @@ impl RoomView {
             &set,
             &fold(&set, profile),
             ViewAudience::Writer,
+            &genesis.entry().author,
         ))
     }
 

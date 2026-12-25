@@ -1577,7 +1577,8 @@ async fn compose_p2p_listener(
                 crate::infrastructure::runtime::peer_bridge::IrohRoomTransport(transport.clone()),
             ),
             signer,
-        );
+        )
+        .await;
         if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {
             tracing::warn!("shared rooms were already bound to this ingress");
         }

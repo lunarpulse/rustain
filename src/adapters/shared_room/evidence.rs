@@ -10,7 +10,14 @@
 //!
 //! A head statement is `{room, attester, key, heads, at_ms, sig}` signed under
 //! `rustain.room.heads.`. It covers an entry when the attested head of the entry's feed has a
-//! `seq` at or above the entry's and the chain this host holds from that head back contains it.
+//! `seq` at or above the entry's and the chain this host holds from that head back contains it
+//! ([`covering`]).
+//!
+//! Statements are ranked by position, never by the clock: a copy only grows, so a statement
+//! replaces a held one of the same attester when, for every feed the held one names, it names an
+//! equal or higher position ([`VerifiedHeads::replaces`]). An old statement therefore changes
+//! nothing, a statement with a far-future `at_ms` is no better than its positions, and what a
+//! member once attested as stored stays stored.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +27,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::fold::VerifiedSet;
 use super::object::{
     EntryHash, Hash32, ObjectError, RefusalReason, RoomId, canonical, decode_fixed, invalid,
     preimage,
@@ -124,10 +132,64 @@ impl VerifiedHeads {
         self.signed.hash
     }
 
-    /// Which of one attester's statements is kept: the later, then the greater hash.
-    pub(super) fn rank(&self) -> (u64, Hash32) {
-        (self.at_ms, self.signed.hash)
+    /// Whether this statement names, for every feed `older` names, an equal or higher
+    /// position. Two heads at one `seq` are equal only when they are one entry: a fork is not
+    /// a position the other statement reaches.
+    pub(super) fn reaches(&self, older: &Self) -> bool {
+        older.heads.iter().all(|old| {
+            self.heads.iter().any(|new| {
+                new.author == old.author
+                    && new.membership == old.membership
+                    && (new.seq > old.seq || (new.seq == old.seq && new.entry == old.entry))
+            })
+        })
     }
+
+    /// Whether this statement takes the place of `older`, a statement of the same attester:
+    /// it reaches every position `older` names and, when `older` reaches it back too (the
+    /// same positions), it has the greater hash, so the choice never depends on arrival order.
+    pub(super) fn replaces(&self, older: &Self) -> bool {
+        self.reaches(older) && (!older.reaches(self) || self.signed.hash > older.signed.hash)
+    }
+}
+
+/// Whether `heads` covers `entry` (AD-2805): the attested head of the entry's feed is at or
+/// above the entry and the chain held in `set` from that head back reaches it. The chain is
+/// followed by `prev` hash, so a fork's other branch is not mistaken for the entry's own.
+///
+/// An entry `set` does not hold is covered by nothing.
+#[must_use]
+pub fn covering(heads: &VerifiedHeads, set: &VerifiedSet, entry: EntryHash) -> bool {
+    let Some(target) = set.get(&entry) else {
+        return false;
+    };
+    let feed = target.feed_key();
+    let seq = target.entry().seq;
+    heads
+        .heads
+        .iter()
+        .filter(|head| {
+            head.author == feed.author && head.membership == feed.membership && head.seq >= seq
+        })
+        .any(|tip| {
+            let mut at = tip.entry;
+            loop {
+                if at == entry {
+                    return true;
+                }
+                let Some(held) = set.get(&at) else {
+                    return false;
+                };
+                let step = held.entry();
+                if step.seq <= seq {
+                    return false;
+                }
+                match step.prev {
+                    Some(prev) => at = prev,
+                    None => return false,
+                }
+            }
+        })
 }
 
 fn check(heads: &[HeadRef]) -> Result<(), ObjectError> {

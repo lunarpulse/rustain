@@ -28,7 +28,7 @@
 //! once, within the same wait. A receiver's late answer, after the wait, is never read, so it
 //! changes nothing. Retry timing belongs to the caller; [`Backoff`] is the schedule.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,7 +46,8 @@ use super::join::RoomJoin;
 use super::local::{RoomHost, RoomRefusal};
 use super::object::{EntryHash, FeedKey, InviteBody, RoomId, VerifiedEntry, verify_entry};
 use super::profile::MAX_ENTRY_BYTES;
-use super::store::RoomStore;
+use super::store::{Arrival, RoomStore};
+use super::sync::RoomSync;
 use super::wire::{
     EncodeError, LinkRefusal, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull, RoomOp,
     RoomReply, RoomRequest, encode_link,
@@ -185,6 +186,51 @@ pub enum SendError {
     NotTaken(FrameRefusal),
     #[error("the receiver's answer was not a room answer")]
     BadAnswer,
+    /// A page for this asker is being sent; this one replaced any older page waiting behind it.
+    #[error("a page is already going to this member; this one waits behind it")]
+    Coalesced,
+    /// Too many members have a page going at once; this one was not sent.
+    #[error("too many pages are going out at once")]
+    Busy,
+}
+
+/// Pages of history that may be going out at once, over all askers.
+pub const MAX_PAGES_IN_FLIGHT: usize = 16;
+
+/// A claim on a keyed slot, released when the claimant is dropped, whether it finished or its
+/// future was dropped half way (a timeout, a `select!`, an aborted task).
+struct Claim<'a, K: std::hash::Hash + Eq, V> {
+    map: &'a Mutex<HashMap<K, V>>,
+    key: K,
+    armed: bool,
+}
+
+impl<'a, K: std::hash::Hash + Eq, V> Claim<'a, K, V> {
+    fn new(map: &'a Mutex<HashMap<K, V>>, key: K) -> Self {
+        Self {
+            map,
+            key,
+            armed: true,
+        }
+    }
+
+    /// The claimant has released the slot itself, under the map's lock.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<K: std::hash::Hash + Eq, V> Drop for Claim<'_, K, V> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.map.lock().remove(&self.key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PageSlot {
+    waiting: Option<RoomRequest>,
 }
 
 /// The retry schedule the caller of a send keeps: 1, 2, 4, … seconds, never above 60, back to
@@ -255,6 +301,9 @@ pub struct RoomLink {
     /// The position each destination expects next in this host's frame feed.
     lanes: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<FeedPosition>>>>,
     heads: Mutex<HashMap<(RoomId, PeerId), HeadSlot>>,
+    /// The pages going out: one per (room, asker), at most `page_cap` over all of them.
+    pages: Mutex<HashMap<(RoomId, PeerId), PageSlot>>,
+    page_cap: usize,
 }
 
 impl RoomLink {
@@ -277,7 +326,25 @@ impl RoomLink {
             wait,
             lanes: Mutex::new(HashMap::new()),
             heads: Mutex::new(HashMap::new()),
+            pages: Mutex::new(HashMap::new()),
+            page_cap: MAX_PAGES_IN_FLIGHT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_page_cap(mut self, cap: usize) -> Self {
+        self.page_cap = cap;
+        self
+    }
+
+    /// This host's agent key: the attester of its head statements.
+    pub(super) fn signer(&self) -> &AgentSigner {
+        &self.signer
+    }
+
+    /// The clock the send schedules read.
+    pub(super) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// The route `request` would travel, if this host may send it now.
@@ -313,6 +380,62 @@ impl RoomLink {
         if request.to != route.peer {
             return Err(SendError::StaleRoute);
         }
+        if matches!(request.op, RoomOp::Entries { .. }) {
+            return self.send_page(route, request).await;
+        }
+        self.deliver(route, request).await
+    }
+
+    /// Send a page of history. At most one page goes to each (room, asker) at a time: a page
+    /// that arrives while one is going replaces any older one waiting behind it, and goes out
+    /// when that one ends, so an honest member's next page is never lost and a member that
+    /// pulls faster than it reads costs two pages, not a queue. Over all askers at most
+    /// `page_cap` pages are held.
+    async fn send_page(
+        &self,
+        route: &RoomRoute,
+        request: RoomRequest,
+    ) -> Result<RoomReply, SendError> {
+        let key = (request.room, request.to.clone());
+        {
+            let mut pages = self.pages.lock();
+            if let Some(slot) = pages.get_mut(&key) {
+                slot.waiting = Some(request);
+                return Err(SendError::Coalesced);
+            }
+            if pages.len() >= self.page_cap {
+                return Err(SendError::Busy);
+            }
+            pages.insert(key.clone(), PageSlot::default());
+        }
+        let mut claim = Claim::new(&self.pages, key.clone());
+        let mut sent = self.deliver(route, request).await;
+        loop {
+            let next = {
+                let mut pages = self.pages.lock();
+                match pages.get_mut(&key).and_then(|slot| slot.waiting.take()) {
+                    Some(next) if sent.is_ok() => next,
+                    // Done, or failed: what waited is dropped with the failure.
+                    _ => {
+                        pages.remove(&key);
+                        claim.disarm();
+                        return sent;
+                    }
+                }
+            };
+            sent = match self.route(&next).await {
+                Ok(route) => self.deliver(&route, next).await,
+                Err(error) => Err(error),
+            };
+        }
+    }
+
+    /// One delivery attempt, judged afresh.
+    async fn deliver(
+        &self,
+        route: &RoomRoute,
+        request: RoomRequest,
+    ) -> Result<RoomReply, SendError> {
         if self.route(&request).await? != *route {
             return Err(SendError::StaleRoute);
         }
@@ -353,6 +476,7 @@ impl RoomLink {
             }
             slot.in_flight = true;
         }
+        let mut claim = Claim::new(&self.heads, key.clone());
         let mut statement = statement;
         let outcome = loop {
             let request = RoomRequest {
@@ -371,6 +495,7 @@ impl RoomLink {
                 (Ok(_), Some(newer)) => statement = newer,
                 (sent, _) => {
                     slots.remove(&key);
+                    claim.disarm();
                     break sent;
                 }
             }
@@ -458,13 +583,24 @@ impl StoreRoutes {
         paired: Option<String>,
     ) -> Result<RoomRoute, SendError> {
         let book = self.book.as_ref().ok_or(SendError::UnknownRoom)?;
-        let named = ask.invite.ok_or(SendError::UnknownRoom)?;
-        let held = book
-            .received_one(&named)
-            .ok()
-            .flatten()
-            .ok_or(SendError::UnknownRoom)?;
-        let answering = matches!(held.state, ReceivedState::Waiting | ReceivedState::Declined);
+        let held = match ask.invite {
+            Some(named) => book.received_one(&named).ok().flatten(),
+            // A frame that names no invite: the one entry a host that never entered a room
+            // owes the inviter, its `leave`.
+            None => book.read().ok().and_then(|file| {
+                file.received.into_iter().find(|held| {
+                    held.room == ask.room
+                        && held.from == ask.to
+                        && held.leave.is_some()
+                        && !held.leave_sent
+                })
+            }),
+        }
+        .ok_or(SendError::UnknownRoom)?;
+        let answering = matches!(
+            held.state,
+            ReceivedState::Waiting | ReceivedState::Declined | ReceivedState::Withdrawn
+        ) || (held.leave.is_some() && !held.leave_sent);
         if held.room != ask.room || held.from != ask.to || !answering {
             return Err(SendError::NotMember);
         }
@@ -515,7 +651,14 @@ impl RoomRoutes for StoreRoutes {
         match self.host.read_room(&ask.room, |store| {
             resolve(store, ask, local, paired.clone())
         }) {
-            Ok(route) => route,
+            Ok(Ok(route)) => Ok(route),
+            // A copy kept from an earlier membership: this host is no member of it now, and
+            // can still be an invitee answering an invite to it. What it may not do as a
+            // non-member stays refused as before.
+            Ok(Err(SendError::NotMember)) => self
+                .invitee_route(ask, paired)
+                .map_err(|_| SendError::NotMember),
+            Ok(Err(other)) => Err(other),
             // No copy of the room here: this host can be an invitee answering.
             Err(RoomRefusal::NotInRoom) => self.invitee_route(ask, paired),
             Err(RoomRefusal::RoomsOff) => Err(SendError::RoomsOff),
@@ -560,29 +703,30 @@ pub trait RoomOps: Send + Sync {
 }
 
 /// The operations this build serves: the four join frames (through the join half, when one is
-/// composed), `push` and `entries` into the room's store, and `pull` out of it.
+/// composed), and the member operations (`heads`, `pull`, `entries`, `push`) through the sync
+/// half every `StoreOps` owns ([`RoomSync`]).
 ///
-/// Catch-up belongs to a later slice. Until it lands, every other operation gets the closed
-/// refusal [`LinkRefusal::NotAuthorized`]: nothing is stored, no answer pretends otherwise,
-/// and the sender learns this host does not do that. A host composed without the join half
-/// refuses the join frames the same way.
+/// A host composed without the join half refuses the join frames with the closed refusal
+/// [`LinkRefusal::NotAuthorized`]: nothing is stored and the sender learns this host does not
+/// do that.
 pub struct StoreOps {
-    host: Arc<RoomHost>,
-    link: Arc<RoomLink>,
     join: Option<Arc<RoomJoin>>,
-    /// The pages being sent back, so a test can wait for them.
-    tasks: tokio_util::task::TaskTracker,
+    sync: Arc<RoomSync>,
 }
 
 impl StoreOps {
     #[must_use]
     pub fn new(host: Arc<RoomHost>, link: Arc<RoomLink>) -> Self {
         Self {
-            host,
-            link,
+            sync: RoomSync::new(host, link),
             join: None,
-            tasks: tokio_util::task::TaskTracker::new(),
         }
+    }
+
+    /// The sync half: head statements, catch-up and the loop that drives them.
+    #[must_use]
+    pub fn sync(&self) -> &Arc<RoomSync> {
+        &self.sync
     }
 
     /// Serve the join frames through `join`.
@@ -592,52 +736,10 @@ impl StoreOps {
         self
     }
 
-    /// Wait until every page sent back so far has finished.
+    /// Wait until every background send of the sync half so far has finished.
     #[cfg(test)]
     pub(super) async fn settled(&self) {
-        self.tasks.close();
-        self.tasks.wait().await;
-        self.tasks.reopen();
-    }
-
-    async fn push(&self, room: RoomId, entries: Vec<ObjectBytes>) -> RoomReply {
-        let host = Arc::clone(&self.host);
-        tokio::task::spawn_blocking(move || match ingest_all(&host, room, &entries) {
-            Ok(()) => RoomReply::Accepted,
-            Err(refusal) => RoomReply::Refused(refusal),
-        })
-        .await
-        .unwrap_or(RoomReply::Refused(LinkRefusal::NotAuthorized))
-    }
-
-    /// Answer a pull with a page of the room's history as a frame of its own, sent after the
-    /// pull itself has been answered.
-    async fn pull(&self, room: RoomId, version: u16, asker: PeerId, pull: Pull) -> RoomReply {
-        let host = Arc::clone(&self.host);
-        let page = tokio::task::spawn_blocking(move || serve_page(&host, &room, &pull))
-            .await
-            .unwrap_or(Err(LinkRefusal::NotAuthorized));
-        let (entries, more) = match page {
-            Ok(page) => page,
-            Err(refusal) => return RoomReply::Refused(refusal),
-        };
-        let link = Arc::clone(&self.link);
-        self.tasks.spawn(async move {
-            let request = RoomRequest {
-                version,
-                room,
-                to: asker,
-                op: RoomOp::Entries { entries, more },
-            };
-            let sent = match link.route(&request).await {
-                Ok(route) => link.send(&route, request).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = sent {
-                tracing::debug!(%error, "shared room: a page of history was not delivered");
-            }
-        });
-        RoomReply::Accepted
+        self.sync.settled().await;
     }
 }
 
@@ -658,23 +760,27 @@ impl RoomOps for StoreOps {
                 Some(join) => join.handle(permit, request).await,
                 None => RoomReply::Refused(LinkRefusal::NotAuthorized),
             },
-            (PermitScope::Member, _) => match request.op {
-                // A page of history answers a pull: it is stored as pushed entries are.
-                RoomOp::Push { entries } | RoomOp::Entries { entries, .. } => {
-                    self.push(request.room, entries).await
+            (PermitScope::Member, _) => {
+                // A frame from a member proves it is reachable now: what waited on its backoff
+                // is due.
+                self.sync.heard(&request.room, &permit.peer);
+                let (room, version, from) = (request.room, request.version, permit.peer);
+                match request.op {
+                    RoomOp::Push { entries } => self.sync.on_push(from, room, entries).await,
+                    RoomOp::Entries { entries, .. } => {
+                        self.sync.on_entries(from, room, entries).await
+                    }
+                    RoomOp::Pull(pull) => self.sync.serve(room, version, from, pull).await,
+                    RoomOp::Heads { statement } => self.sync.on_heads(from, room, statement).await,
+                    _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
                 }
-                RoomOp::Pull(pull) => {
-                    self.pull(request.room, request.version, permit.peer, pull)
-                        .await
-                }
-                _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
-            },
+            }
             _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
         }
     }
 }
 
-fn refusal_of(refusal: RoomRefusal) -> LinkRefusal {
+pub(super) fn refusal_of(refusal: RoomRefusal) -> LinkRefusal {
     match refusal {
         RoomRefusal::RoomsOff => LinkRefusal::RoomsOff,
         RoomRefusal::NotInRoom => LinkRefusal::UnknownRoom,
@@ -685,8 +791,29 @@ fn refusal_of(refusal: RoomRefusal) -> LinkRefusal {
     }
 }
 
+/// What storing a page of entries did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Ingested {
+    /// Entries newly stored, fork evidence included.
+    pub stored: usize,
+    /// Entries newly parked until their causes arrive.
+    pub parked: usize,
+}
+
+impl Ingested {
+    /// Whether the page moved the copy: something was stored, or something new is waiting for
+    /// causes a pull by hash can ask for.
+    pub(super) fn progress(self) -> bool {
+        self.stored > 0 || self.parked > 0
+    }
+}
+
 /// Verify every entry first, then store them: a page with one invalid entry stores none.
-fn ingest_all(host: &RoomHost, room: RoomId, entries: &[ObjectBytes]) -> Result<(), LinkRefusal> {
+pub(super) fn ingest_all(
+    host: &RoomHost,
+    room: RoomId,
+    entries: &[ObjectBytes],
+) -> Result<Ingested, LinkRefusal> {
     let mut verified = Vec::with_capacity(entries.len());
     for bytes in entries {
         let entry = verify_entry(bytes.as_bytes()).map_err(|_| LinkRefusal::Malformed)?;
@@ -695,15 +822,20 @@ fn ingest_all(host: &RoomHost, room: RoomId, entries: &[ObjectBytes]) -> Result<
         }
         verified.push(entry);
     }
+    let mut got = Ingested::default();
     for entry in verified {
-        host.ingest(&room, entry).map_err(refusal_of)?;
+        let delta = host.ingest(&room, entry).map_err(refusal_of)?;
+        got.stored += delta.stored.len();
+        if delta.arrival == Arrival::Pending {
+            got.parked += 1;
+        }
     }
-    Ok(())
+    Ok(got)
 }
 
 /// The entries `pull` asks for, from this one room, unchanged, within the page bounds. `more`
 /// says an asked-for entry did not fit.
-fn serve_page(
+pub(super) fn serve_page(
     host: &RoomHost,
     room: &RoomId,
     pull: &Pull,
@@ -712,23 +844,86 @@ fn serve_page(
         .map_err(refusal_of)?
 }
 
+/// One page of `pull`, in causal order.
+///
+/// The asker names, for each feed, the first sequence it lacks, so it holds everything below
+/// that. The page takes the next entry of the feed whose causes are all held by the asker or
+/// already in the page (lowest hash first among the ready ones), so every prefix of the page is
+/// closed under causes and the asker can store it as it reads it, never parking more than the
+/// causes a page boundary cuts. Fork evidence of the asked feeds follows the chains, then the
+/// entries named by hash.
 fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), LinkRefusal> {
     let max_objects = usize::from(pull.max_objects).clamp(1, MAX_PAGE_OBJECTS);
     let max_bytes = usize::try_from(pull.max_bytes)
         .unwrap_or(usize::MAX)
         .clamp(MAX_ENTRY_BYTES, MAX_PAGE_BYTES);
-    let from_feeds = pull.feeds.iter().flat_map(|want| {
-        let key: &FeedKey = &want.feed;
-        store
-            .feed(key)
-            .filter(move |entry: &&VerifiedEntry| entry.entry().seq >= want.from_seq)
-    });
-    let by_hash = pull.hashes.iter().filter_map(|hash| store.set().get(hash));
-    let mut seen = HashSet::new();
-    let mut page = Vec::new();
+    let mut firsts: BTreeMap<FeedKey, u64> = BTreeMap::new();
+    for want in &pull.feeds {
+        firsts
+            .entry(want.feed.clone())
+            .and_modify(|first| *first = (*first).min(want.from_seq))
+            .or_insert(want.from_seq);
+    }
+    let mut cursors: Vec<_> = firsts
+        .iter()
+        .map(|(key, first)| store.feed_from(key, *first).peekable())
+        .collect();
+    let mut page: Vec<ObjectBytes> = Vec::new();
     let mut bytes = 0usize;
-    for entry in from_feeds.chain(by_hash) {
-        if !seen.insert(entry.hash()) {
+    let mut emitted: HashSet<EntryHash> = HashSet::new();
+    let mut more = false;
+    let held_by_asker = |dep: &EntryHash, emitted: &HashSet<EntryHash>| {
+        store.set().get(dep).is_none_or(|held| {
+            firsts
+                .get(&held.feed_key())
+                .is_none_or(|first| held.entry().seq < *first || emitted.contains(dep))
+        })
+    };
+    loop {
+        let mut best: Option<(usize, EntryHash)> = None;
+        for (at, cursor) in cursors.iter_mut().enumerate() {
+            if let Some(entry) = cursor.peek()
+                && entry
+                    .entry()
+                    .deps
+                    .iter()
+                    .all(|dep| held_by_asker(dep, &emitted))
+                && best.is_none_or(|(_, hash)| entry.hash() < hash)
+            {
+                best = Some((at, entry.hash()));
+            }
+        }
+        let Some((at, _)) = best else {
+            more = cursors.iter_mut().any(|cursor| cursor.peek().is_some());
+            break;
+        };
+        let Some(entry) = cursors[at].peek().copied() else {
+            break;
+        };
+        if page.len() == max_objects || bytes.saturating_add(entry.bytes().len()) > max_bytes {
+            more = true;
+            break;
+        }
+        bytes += entry.bytes().len();
+        page.push(ObjectBytes::entry(entry.bytes().to_vec()).map_err(|_| LinkRefusal::TooLarge)?);
+        emitted.insert(entry.hash());
+        cursors[at].next();
+    }
+    if more {
+        return Ok((page, true));
+    }
+    let mut forks: Vec<&VerifiedEntry> = store
+        .fork_evidence()
+        .filter(|entry| {
+            firsts
+                .get(&entry.feed_key())
+                .is_some_and(|first| entry.entry().seq >= *first)
+        })
+        .collect();
+    forks.sort_by_key(|entry| (entry.entry().seq, entry.hash()));
+    let by_hash = pull.hashes.iter().filter_map(|hash| store.set().get(hash));
+    for entry in forks.into_iter().chain(by_hash) {
+        if emitted.contains(&entry.hash()) {
             continue;
         }
         if page.len() == max_objects || bytes.saturating_add(entry.bytes().len()) > max_bytes {
@@ -736,6 +931,7 @@ fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), L
         }
         bytes += entry.bytes().len();
         page.push(ObjectBytes::entry(entry.bytes().to_vec()).map_err(|_| LinkRefusal::TooLarge)?);
+        emitted.insert(entry.hash());
     }
     Ok((page, false))
 }

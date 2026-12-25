@@ -27,8 +27,8 @@ use tokio::sync::watch;
 use super::act::{InviteDoor, PairedPeers};
 use super::admission::AdmissionCache;
 use super::object::{
-    Actor, Budget, GenesisBody, MemberDescriptor, RoomId, UnsignedEntry, check_label, sign_entry,
-    verify_entry,
+    Actor, Budget, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId, UnsignedEntry,
+    check_label, sign_entry, verify_entry,
 };
 use super::profile::{Kind, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile};
 use super::store::{RoomStore, StoreError};
@@ -37,7 +37,7 @@ use crate::adapters::rap::{AgentSigner, IdentityKeyStore, KeyStoreError};
 use crate::domain::clock::Clock;
 use crate::domain::models::conversation_delivery::WriterLease;
 use crate::domain::models::failover::ModelTarget;
-use crate::domain::models::{AppConfig, PeerId};
+use crate::domain::models::{AppConfig, PeerId, RoomsConfig};
 use crate::domain::services::model_router::{ModelResolutionRequest, resolve_effective_model};
 use crate::infrastructure::runtime::ask_limits::route_has_tariff;
 
@@ -85,6 +85,8 @@ pub enum RoomRefusal {
     IdentityUnreadable,
     /// This session has no identifier a room can be bound to.
     NoSession,
+    /// No operator label is configured and the system reports no usable account name.
+    NoOperatorLabel,
     /// This session is already bound to a room.
     AlreadyInRoom,
     /// A room with exactly these bytes was created here in the same instant.
@@ -143,8 +145,6 @@ pub enum RoomRefusal {
     InviteBookFull,
     /// The invited host has rooms turned off.
     PeerRoomsOff,
-    /// The invite cannot be sent in a form the other host can check.
-    InviteUnsupported,
 }
 
 impl RoomRefusal {
@@ -171,6 +171,9 @@ impl RoomRefusal {
             Self::NoIdentity => "This host has no peer identity yet, so it cannot sign a room.",
             Self::IdentityUnreadable => "This host's peer identity could not be read safely.",
             Self::NoSession => "This session has no identifier to bind a room to.",
+            Self::NoOperatorLabel => {
+                "No operator label: set [rooms] operator, or give the account a usable name."
+            }
             Self::AlreadyInRoom => "This session is already in a room.",
             Self::RoomCollision => "An identical room was just created here; try again.",
             Self::StoreBusy => "Another change to the rooms is in progress; try again.",
@@ -203,7 +206,6 @@ impl RoomRefusal {
             Self::RoomFull => "The room is full.",
             Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
             Self::PeerRoomsOff => "Rooms are off on their side.",
-            Self::InviteUnsupported => "That invite cannot be sent.",
         }
     }
 }
@@ -231,6 +233,11 @@ pub struct RoomHost {
     /// Bumped whenever the invites this host holds change; attached clients are told once per
     /// change, coalesced by the receiver.
     invites: watch::Sender<u64>,
+    /// Bumped whenever the stored record of some room grew: the sync half wakes on it.
+    record: watch::Sender<u64>,
+    /// The user configuration file the rooms switch edits; absent: the operator's default
+    /// location.
+    pub(super) config_path: OnceLock<PathBuf>,
 }
 
 impl RoomHost {
@@ -253,7 +260,23 @@ impl RoomHost {
             door: OnceLock::new(),
             peers: RwLock::new(None),
             invites: watch::channel(0).0,
+            record: watch::channel(0).0,
+            config_path: OnceLock::new(),
         }
+    }
+
+    /// Tell the sync half that the stored record of some room grew: an entry was written or
+    /// stored. Cheap and never blocks; changes that follow each other before the receiver looks
+    /// are one change.
+    pub fn record_changed(&self) {
+        self.record
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// A receiver that wakes on every [`Self::record_changed`].
+    #[must_use]
+    pub fn watch_record(&self) -> watch::Receiver<u64> {
+        self.record.subscribe()
     }
 
     /// Tell the attached clients that the invites this host holds changed: one arrived, one was
@@ -294,13 +317,14 @@ impl RoomHost {
     ///
     /// The [`RoomRefusal`] that says why no room was created.
     pub fn create(&self, lease: &WriterLease, new: NewRoom) -> Result<RoomView, RoomRefusal> {
-        let labels = {
+        let (labels, operator) = {
             let config = self.config.load();
             if !config.rooms.enabled {
                 return Err(RoomRefusal::RoomsOff);
             }
             check_limits(&new, &config)?;
-            config.rooms.clone()
+            let operator = operator_label(&config.rooms).ok_or(RoomRefusal::NoOperatorLabel)?;
+            (config.rooms.clone(), operator)
         };
         if new.session.is_empty() {
             return Err(RoomRefusal::NoSession);
@@ -309,7 +333,7 @@ impl RoomHost {
         let creator = MemberDescriptor {
             agent_name: labels.agent,
             domain: labels.domain,
-            operator_label: labels.operator,
+            operator_label: operator,
             home_relay: None,
             own_limit: new.own_limit,
             supported_versions: (1..=Profile::HIGHEST_VERSION).collect(),
@@ -350,6 +374,50 @@ impl RoomHost {
         .map_err(refusal_of)?;
         self.admission.invalidate();
         Ok(view)
+    }
+}
+
+/// The operator label this host declares: the configured one, else the account name the system
+/// reports for the effective user of the process (never the environment). `None` when neither
+/// is a valid label (`check_label`, 40 bytes).
+#[must_use]
+pub fn operator_label(rooms: &RoomsConfig) -> Option<String> {
+    match &rooms.operator {
+        Some(configured) => check_label(configured, MAX_LABEL_BYTES)
+            .is_ok()
+            .then(|| configured.clone()),
+        None => account_name().filter(|name| check_label(name, MAX_LABEL_BYTES).is_ok()),
+    }
+}
+
+/// The account name the system reports for the effective user of this process.
+fn account_name() -> Option<String> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call and `buffer` outlives the use of `entry`.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 64 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwuid_r` filled `entry`, and `pw_name` points into `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry.as_ptr()).pw_name) };
+        return name.to_str().ok().map(str::to_owned);
     }
 }
 

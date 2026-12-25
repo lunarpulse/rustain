@@ -435,51 +435,12 @@ fn rooms_key_error(key: &str, layer: &str) -> DomainError {
     config_error(format!("invalid configuration at rooms.{key} in {layer}"))
 }
 
-/// A configured room label: one valid line of declared text. The environment and `-c` type
-/// their values (`1234` arrives as a number), so a number is read as the digits typed.
+/// A configured room label: a string that is one valid line of declared text. (The typed
+/// configuration refuses a non-string first, so a number never gets here.)
 fn room_label(value: &Value) -> Option<String> {
-    let text = match value {
-        Value::String(text) => text.clone(),
-        Value::Number(number) => number.to_string(),
-        _ => return None,
-    };
-    check_label(&text, MAX_LABEL_BYTES).ok()?;
-    Some(text)
-}
-
-/// The account name the system reports for the effective user of this process, never the
-/// environment. `None` when there is none or it is not a valid label.
-fn account_name() -> Option<String> {
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    let mut buffer = vec![0u8; 1024];
-    loop {
-        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-        let mut found: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: every pointer is valid for the call and `buffer` outlives the use of `entry`.
-        let status = unsafe {
-            libc::getpwuid_r(
-                uid,
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        if status == libc::ERANGE && buffer.len() < 64 * 1024 {
-            buffer.resize(buffer.len() * 2, 0);
-            continue;
-        }
-        if status != 0 || found.is_null() {
-            return None;
-        }
-        // SAFETY: `getpwuid_r` filled `entry`, and `pw_name` points into `buffer`.
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry.as_ptr()).pw_name) };
-        let name = name.to_str().ok()?;
-        return check_label(name, MAX_LABEL_BYTES)
-            .is_ok()
-            .then(|| name.to_owned());
-    }
+    let text = value.as_str()?;
+    check_label(text, MAX_LABEL_BYTES).ok()?;
+    Some(text.to_owned())
 }
 
 fn config_error(reason: impl std::fmt::Display) -> DomainError {
@@ -841,8 +802,8 @@ impl ConfigSnapshot {
     /// file named with `--config-file`, the user config, the default. Each key is resolved on
     /// its own: the first layer that sets it wins, `false` included. A malformed winning value
     /// (a switch that is not a boolean, a label that is not one valid line of text) is an error
-    /// that names the key and the layer, never the value. `operator` defaults to the account
-    /// name of the process's effective user.
+    /// that names the key and the layer, never the value. An unset `operator` stays unset: the
+    /// host resolves it to the account name where it builds a descriptor.
     fn resolve_rooms(
         &self,
         cli: &Cli,
@@ -893,19 +854,14 @@ impl ConfigSnapshot {
             rooms.enabled = enabled.ok_or_else(|| rooms_key_error("enabled", label))?;
             source = layer.clone();
         }
-        for (key, slot) in [
-            ("operator", &mut rooms.operator),
-            ("agent", &mut rooms.agent),
-            ("domain", &mut rooms.domain),
-        ] {
+        for (key, slot) in [("agent", &mut rooms.agent), ("domain", &mut rooms.domain)] {
             if let Some((value, _, label)) = winning(&layers, key) {
                 *slot = room_label(value).ok_or_else(|| rooms_key_error(key, label))?;
             }
         }
-        if winning(&layers, "operator").is_none() {
-            if let Some(name) = account_name() {
-                rooms.operator = name;
-            }
+        if let Some((value, _, label)) = winning(&layers, "operator") {
+            let operator = room_label(value).ok_or_else(|| rooms_key_error("operator", label))?;
+            rooms.operator = Some(operator);
         }
         Ok((rooms, source))
     }

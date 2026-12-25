@@ -8,6 +8,11 @@
 use std::time::Duration;
 
 use ratatui::layout::Rect;
+use rustain::adapters::daemon::protocol::{DaemonFrame, SwitchOutcome};
+use rustain::adapters::shared_room::{
+    Budget, CardInviter, CardMember, CardShares, DeclaredLabels, EntryHash, InviteCard,
+    ReceivedState, RoomId, RoomsLayer, RoomsSwitch,
+};
 use rustain::adapters::tui::app::{InputAction, handle_input};
 use rustain::adapters::tui::decision_queue::{
     self, Arrival, DecisionDraft, DecisionEffect, DecisionKind, DecisionSubject, waiting,
@@ -15,18 +20,65 @@ use rustain::adapters::tui::decision_queue::{
 use rustain::adapters::tui::handlers::context_warning::{
     handle_clear_context_warning, handle_upsert_context_warning,
 };
+use rustain::adapters::tui::keymap::RoomCmd;
 use rustain::adapters::tui::presentation::{self, RouteEffect, Surface, geometry, is_open};
 use rustain::adapters::tui::quit_confirm::{QuitFacts, QuitHost};
 use rustain::adapters::tui::state::TuiState;
 use rustain::domain::events::DomainKey;
-use rustain::domain::models::ImageAttachment;
 use rustain::domain::models::visual::DeleteConfirmTarget;
+use rustain::domain::models::{ImageAttachment, PeerId};
 use rustain::infrastructure::runtime::event_loop::begin_delete_confirmation;
 
 use super::support::{
     advance, clocked, facts, key, layout_of, paint, ready, route, row_of, row_text, screen,
     special, status_row,
 };
+
+fn labels(agent: &str, operator: &str) -> DeclaredLabels {
+    DeclaredLabels {
+        agent_name: agent.to_owned(),
+        domain: String::new(),
+        operator_label: operator.to_owned(),
+        unverified: true,
+    }
+}
+
+/// A room invite as the daemon pushes it to the writer.
+fn invite_card() -> InviteCard {
+    let peer = |n: u8| PeerId::from_public_key(&[n; 32]).expect("a key of 32 bytes");
+    InviteCard {
+        invite: EntryHash::parse(&"09".repeat(32)).expect("a hash"),
+        room: RoomId::parse(&"ab".repeat(32)).expect("a hash"),
+        room_name: "auth-flow".to_owned(),
+        topic: "Add a --retries option to the fetch command".to_owned(),
+        budget: Budget {
+            tokens: Some(200_000),
+            cost_micros: Some(6_000_000),
+        },
+        inviter: CardInviter {
+            peer: peer(1),
+            alias: Some("Kira".to_owned()),
+            declared: labels("dev", "Kira"),
+        },
+        roster: vec![CardMember {
+            peer: peer(1),
+            alias: Some("Kira".to_owned()),
+            declared: labels("dev", "Kira"),
+            introduced_by: None,
+        }],
+        shares: CardShares {
+            agent_name: "test".to_owned(),
+            domain: "test".to_owned(),
+            operator_label: "Mina".to_owned(),
+            tokens_measurable: true,
+            money_measurable: true,
+        },
+        received_ms: 0,
+        expires_ms: 86_400_000,
+        state: ReceivedState::Open,
+        blocked: None,
+    }
+}
 
 fn image() -> ImageAttachment {
     ImageAttachment {
@@ -107,17 +159,45 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
                 "the held peer message is raised by the conversation host (conversation_ui tests)"
             )
         }
+        // Rooms are raised from what the daemon said, through the door and its pump.
+        DecisionKind::RoomsOn => {
+            state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+                outcome: SwitchOutcome::Switch {
+                    switch: RoomsSwitch {
+                        enabled: false,
+                        layer: RoomsLayer::Default,
+                        config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+                    },
+                },
+            });
+            state.rooms.on_key(RoomCmd::Open);
+            state.rooms.on_key(RoomCmd::TurnOn);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomInvite => {
+            state.rooms.apply(&DaemonFrame::RoomInvites {
+                cards: vec![invite_card()],
+            });
+            decision_queue::room::pump(state);
+            // An arrival is counted, never focused: the operator opens it.
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room::invite_key(&invite_card().invite)
+            ));
+        }
     }
     assert!(presentation::consistent(state));
 }
 
-const ALL: [DecisionKind; 6] = [
+const ALL: [DecisionKind; 8] = [
     DecisionKind::Recovery,
     DecisionKind::Carryover,
     DecisionKind::Budget,
     DecisionKind::ContextWarning,
     DecisionKind::LargeImage,
     DecisionKind::DeleteConversations,
+    DecisionKind::RoomsOn,
+    DecisionKind::RoomInvite,
 ];
 
 #[test]

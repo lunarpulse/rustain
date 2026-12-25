@@ -30,11 +30,14 @@ mod question;
 mod recipient;
 pub mod reply;
 mod retract;
+pub mod room;
 mod skill_trust;
 mod ticket;
 
 #[cfg(test)]
 mod cards_tests;
+#[cfg(test)]
+mod room_tests;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};

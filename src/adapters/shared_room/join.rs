@@ -16,9 +16,23 @@
 //! in the book with no trace anywhere else, and shows it. `accept` signs the acceptance,
 //! persists it, and stays `Waiting`, asking again on the backoff, until a join that verifies
 //! arrives or a refusal does. Until then no room directory exists here: there is nothing to
-//! read, pull or post. The join is verified on a scratch set before anything is written, then
-//! the room is created from the genesis, bound to the accepting session, and filled with the
-//! closure and the join.
+//! read, pull or post. The confirmation comes as a run of `join_result` frames, each one page
+//! of the join's causal past beside the join entry, so a room of any size within the room
+//! bounds can be joined: the invitee stages the pages in memory, and when every cause of every
+//! staged entry is staged the join is verified on a scratch set before anything is written.
+//! Only then is the room created from the genesis, bound to the accepting session, and filled
+//! with the proof in causal order. A restart in the middle loses only the staged pages: the
+//! answer is asked again and the inviter sends the run again. Nothing past the proof is sent
+//! before the join: the rest of the record comes by catch-up, as a member.
+//!
+//! The record is read before the book, always: a join in it answers every question about its
+//! invite, whatever a clock or a terms change says after it. An invitee does not wait for ever:
+//! a card ends 24 hours after its receipt, an acceptance 24 hours after it was signed (this
+//! host's boot clock), and the operator may [`RoomJoin::withdraw`] a waiting answer at once. An
+//! answer that ended that way and is confirmed anyway is not entered: this host signs its own
+//! `leave` for that membership and sends it to the inviter, and never holds the room. The
+//! invite frame carries genesis and the invite entry and nothing else of the record; the proof
+//! pages come only with a join that is in the record.
 //!
 //! # What is judged where
 //!
@@ -32,36 +46,38 @@
 //! ([`Monotonic`]). Retry times are readings of the injected [`Clock`]. The wall clock appears
 //! only as display time in entries.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use parking_lot::Mutex;
+use serde_json::json;
+use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
 use super::admission::{PermitScope, RoomPermit};
-use super::binding::{check_session, scan};
+use super::binding::{bound_room, check_session, scan};
 use super::fold::{EntryStatus, InviteState, MemberState, VerifiedSet, VoidReason, fold};
 use super::invites::{
-    BookError, Deadline, InviteBook, InviteVoid, MAX_SENT, ReceivedState, SentState, StoredAnswer,
-    StoredReceived, StoredRoster, StoredSent, StoredTerms,
+    BookError, Deadline, InviteBook, InviteRefusal, InviteVoid, MAX_SENT, ReceivedState, SentState,
+    StoredAnswer, StoredReceived, StoredRoster, StoredSent, StoredTerms,
 };
 use super::link::{Backoff, RoomLink, SendError};
 use super::local::{RoomHost, RoomRefusal};
 use super::object::{
-    Actor, Budget, EntryHash, FeedKey, GenesisBody, InviteBody, JoinBody, MemberDescriptor,
-    ObjectError, RefusalReason, RefusedBody, RoomId, SignedAcceptance, Terms, UnsignedAcceptance,
-    VerifiedEntry, sign_acceptance, verify_entry,
+    Actor, Budget, EntryHash, GenesisBody, InviteBody, JoinBody, MemberDescriptor, ObjectError,
+    RefusalReason, RefusedBody, RoomId, SignedAcceptance, Terms, UnsignedAcceptance, UnsignedEntry,
+    VerifiedEntry, sign_acceptance, sign_entry, verify_entry,
 };
-use super::profile::{Kind, MAX_ENTRY_BYTES, Profile};
+use super::profile::{Kind, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES, Profile};
 use super::store::{Draft, RoomStore, StoreError};
 use super::wire::{
-    self, Answer, DeclineReason, FeedWant, Invite, JoinOutcome, JoinRefusal, LinkRefusal,
-    MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull, RoomOp, RoomReply, RoomRequest,
-    RosterLine,
+    self, Answer, DeclineReason, Invite, JoinOutcome, JoinRefusal, LinkRefusal, MAX_PAGE_BYTES,
+    MAX_PAGE_OBJECTS, ObjectBytes, RoomOp, RoomReply, RoomRequest, RosterLine,
 };
 use crate::adapters::rap::AgentSigner;
 use crate::domain::clock::Clock;
@@ -95,6 +111,11 @@ impl Monotonic for SystemMonotonic {
     }
 }
 
+/// How often the daemon's loop looks while there is work.
+const TICK: Duration = Duration::from_secs(1);
+/// How often it looks at the switch while rooms are off. It does nothing else.
+const OFF_LOOK: Duration = Duration::from_secs(10);
+
 /// How often an accepted answer is asked about again once the inviter has taken it, in case the
 /// confirmation was lost on its way.
 const ASK_AGAIN: Duration = Backoff::CEILING;
@@ -108,6 +129,9 @@ enum Job {
     Void(EntryHash),
     /// Send (or send again) a received invite's answer.
     Answer(EntryHash),
+    /// Tell the inviter this host does not enter the room its late join opened: the signed
+    /// `leave`.
+    Leave(EntryHash),
 }
 
 /// How one attempt at a [`Job`] ended.
@@ -133,7 +157,8 @@ struct Retry {
 /// What the answer to an invite settled to, judged inside one room transaction.
 enum Decided {
     Joined {
-        outcome: JoinOutcome,
+        /// The run of `join_result` frames that confirms the join, in order.
+        outcomes: Vec<JoinOutcome>,
         join: EntryHash,
         /// This call appended the join.
         fresh: bool,
@@ -141,8 +166,120 @@ enum Decided {
     Refused(JoinRefusal),
     /// The same invite, answered with a different acceptance than the one it joined with.
     Mismatch,
-    /// The room is past what one page proves; nothing was written.
-    TooLarge,
+    /// The record gives no reason the closed sets can name (the invitee is a member already,
+    /// the acceptance is not by the invited key, the invite was used, the creator's feed
+    /// forked): nothing is signed and no reason is told.
+    Barred,
+}
+
+/// What a `join_result` frame did on the invitee's host.
+enum Landing {
+    /// Nothing changed: a refusal was recorded, or the join landed already.
+    Settled,
+    /// A page of the proof was kept; the proof is not whole yet.
+    Staged,
+    /// The join came after the answer was withdrawn or expired: the signed `leave` is kept
+    /// and goes to the inviter.
+    Leaving,
+    /// The proof was whole and verified, and the room now exists here.
+    Landed,
+}
+
+/// The proof of one join as its pages arrive: kept in memory and written nowhere until it is
+/// whole and the join verifies.
+struct Stage {
+    join: VerifiedEntry,
+    entries: HashMap<EntryHash, VerifiedEntry>,
+    bytes: u64,
+    /// Causes of the join and of staged entries that are not staged yet, the genesis aside.
+    missing: HashSet<EntryHash>,
+    genesis: EntryHash,
+}
+
+impl Stage {
+    fn new(join: VerifiedEntry, genesis: EntryHash) -> Self {
+        let mut stage = Self {
+            join,
+            entries: HashMap::new(),
+            bytes: 0,
+            missing: HashSet::new(),
+            genesis,
+        };
+        let join = stage.join.clone();
+        stage.note_causes(&join);
+        stage
+    }
+
+    fn note_causes(&mut self, entry: &VerifiedEntry) {
+        let head = entry.entry();
+        for cause in head.prev.iter().chain(head.deps.iter()) {
+            if *cause != self.genesis && !self.entries.contains_key(cause) {
+                self.missing.insert(*cause);
+            }
+        }
+    }
+
+    fn add(&mut self, entry: VerifiedEntry) {
+        let hash = entry.hash();
+        if self.entries.contains_key(&hash) {
+            return;
+        }
+        self.bytes += entry.bytes().len() as u64;
+        self.missing.remove(&hash);
+        self.note_causes(&entry);
+        self.entries.insert(hash, entry);
+    }
+
+    /// Whether the staged proof is past what a room may hold.
+    fn over(&self) -> bool {
+        self.entries.len() as u64 > MAX_ROOM_ENTRIES || self.bytes > MAX_ROOM_BYTES
+    }
+
+    fn whole(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+/// `entries` with every entry after its causes (lowest hash first among the ready ones): the
+/// order a store takes them without parking any.
+fn causal_order(mut entries: HashMap<EntryHash, VerifiedEntry>) -> Vec<VerifiedEntry> {
+    let mut blocked: HashMap<EntryHash, usize> = HashMap::new();
+    let mut effects: HashMap<EntryHash, Vec<EntryHash>> = HashMap::new();
+    let mut ready = BinaryHeap::new();
+    for (hash, entry) in &entries {
+        let head = entry.entry();
+        let causes: HashSet<EntryHash> = head
+            .prev
+            .iter()
+            .chain(head.deps.iter())
+            .filter(|cause| entries.contains_key(cause))
+            .copied()
+            .collect();
+        if causes.is_empty() {
+            ready.push(Reverse(*hash));
+        } else {
+            blocked.insert(*hash, causes.len());
+            for cause in causes {
+                effects.entry(cause).or_default().push(*hash);
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(entries.len());
+    while let Some(Reverse(hash)) = ready.pop() {
+        if let Some(entry) = entries.remove(&hash) {
+            ordered.push(entry);
+        }
+        for next in effects.remove(&hash).unwrap_or_default() {
+            if let Some(count) = blocked.get_mut(&next) {
+                *count -= 1;
+                if *count == 0 {
+                    blocked.remove(&next);
+                    ready.push(Reverse(next));
+                }
+            }
+        }
+    }
+    ordered
 }
 
 /// The join half of a host: both directions.
@@ -155,9 +292,23 @@ pub struct RoomJoin {
     mono: Arc<dyn Monotonic>,
     clock: Arc<dyn Clock>,
     schedule: Mutex<HashMap<Job, Retry>>,
+    /// The proofs being received, by invite.
+    staging: Mutex<HashMap<EntryHash, Stage>>,
     /// Whether anything may still need a retry or a review; cleared by a review that finds none.
     active: AtomicBool,
+    /// Counts every write that makes work: a review that began before one cannot clear
+    /// `active` on a book it read before.
+    writes: AtomicU64,
+    /// Wakes the daemon's loop when work appears, and when this half is dropped.
+    wake: Arc<Notify>,
     tasks: TaskTracker,
+}
+
+impl Drop for RoomJoin {
+    fn drop(&mut self) {
+        // The loop holds this half weakly and sleeps on the notification: wake it to end.
+        self.wake.notify_one();
+    }
 }
 
 type Judged<T> = Result<Result<T, RoomRefusal>, StoreError>;
@@ -257,51 +408,38 @@ fn past<'a>(store: &'a RoomStore, target: &EntryHash) -> Vec<&'a VerifiedEntry> 
     found
 }
 
-/// The entries that prove `target`, as one frame carries them: its causal past within the page
-/// bounds, `spent` bytes of the frame being used already.
-fn closure_of(store: &RoomStore, target: &EntryHash, spent: usize) -> Vec<ObjectBytes> {
-    let mut left = MAX_PAGE_BYTES.saturating_sub(spent);
-    let mut closure = Vec::new();
-    for entry in past(store, target) {
-        let size = entry.bytes().len();
-        if closure.len() == MAX_PAGE_OBJECTS || size > left {
-            break;
-        }
-        let Ok(object) = ObjectBytes::entry(entry.bytes().to_vec()) else {
-            break;
-        };
-        left -= size;
-        closure.push(object);
-    }
-    closure
-}
-
-/// Whether the whole causal past of a join appended now fits one frame, so that the invitee
-/// can verify it. A longer past needs the paged bootstrap of the catch-up slice.
-fn provable(store: &RoomStore) -> bool {
-    let tip = store.feed(&store.genesis().feed_key()).last();
-    let Some(tip) = tip else {
-        return false;
-    };
-    let found = past(store, &tip.hash());
-    let bytes: usize = found
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>()
-        .saturating_add(tip.bytes().len())
-        .saturating_add(2 * MAX_ENTRY_BYTES)
-        .saturating_add(store.genesis().bytes().len());
-    found.len() + 2 <= MAX_PAGE_OBJECTS && bytes <= MAX_PAGE_BYTES
-}
-
-/// The `join_result` that confirms the join entry `join` of this copy.
-fn joined_outcome(store: &RoomStore, join: &EntryHash) -> Option<JoinOutcome> {
+/// The run of `join_result` frames that confirms the join entry `join` of this copy: the join
+/// beside the whole causal past of it, the genesis aside, in pages that each fit one frame.
+/// The invitee knows the run is whole when every cause of what it holds is held.
+fn joined_outcomes(store: &RoomStore, join: &EntryHash) -> Option<Vec<JoinOutcome>> {
     let entry = store.set().get(join)?;
-    let bytes = ObjectBytes::entry(entry.bytes().to_vec()).ok()?;
-    Some(JoinOutcome::Joined {
-        closure: closure_of(store, join, entry.bytes().len()),
-        join: bytes,
-    })
+    let join_object = ObjectBytes::entry(entry.bytes().to_vec()).ok()?;
+    let room_for = MAX_PAGE_BYTES.saturating_sub(entry.bytes().len());
+    let mut pages: Vec<Vec<ObjectBytes>> = vec![Vec::new()];
+    let mut left = room_for;
+    for held in past(store, join) {
+        let size = held.bytes().len();
+        if pages
+            .last()
+            .is_none_or(|page| page.len() == MAX_PAGE_OBJECTS)
+            || size > left
+        {
+            pages.push(Vec::new());
+            left = room_for;
+        }
+        let object = ObjectBytes::entry(held.bytes().to_vec()).ok()?;
+        left = left.saturating_sub(size);
+        pages.last_mut()?.push(object);
+    }
+    Some(
+        pages
+            .into_iter()
+            .map(|closure| JoinOutcome::Joined {
+                join: join_object.clone(),
+                closure,
+            })
+            .collect(),
+    )
 }
 
 /// The `invite` frame of the invite entry `invite` of this copy.
@@ -322,14 +460,15 @@ fn invite_request(store: &RoomStore, invite: &EntryHash) -> Option<RoomRequest> 
             agent_name: member.descriptor.agent_name.clone(),
         })
         .collect();
-    let spent = genesis.as_bytes().len() + invite_bytes.as_bytes().len();
     Some(RoomRequest {
         version: projection.version(),
         room: *projection.room(),
         to: body.invitee,
         op: RoomOp::Invite(Box::new(Invite {
             genesis,
-            closure: closure_of(store, invite, spent),
+            // Genesis and the invite entry are the whole proof of a version 1 invite, which the
+            // creator signs. Nothing of the record goes to a peer that has not joined.
+            closure: Vec::new(),
             invite: invite_bytes,
             terms: wire::Terms {
                 name: terms.name.clone(),
@@ -351,11 +490,14 @@ fn refusal_reason(reason: JoinRefusal) -> Option<RefusalReason> {
     }
 }
 
-fn void_refusal(reason: VoidReason) -> JoinRefusal {
+/// The refusal the closed sets can name for a join the record voids; `None` for a reason they
+/// cannot (a member already, a key that is not the invited one, a used invite, a fork).
+fn void_refusal(reason: VoidReason) -> Option<JoinRefusal> {
     match reason {
-        VoidReason::TermsChanged(_) => JoinRefusal::TermsChanged,
-        VoidReason::RoomFull => JoinRefusal::RoomFull,
-        _ => JoinRefusal::NotAuthority,
+        VoidReason::TermsChanged(_) => Some(JoinRefusal::TermsChanged),
+        VoidReason::RoomFull => Some(JoinRefusal::RoomFull),
+        VoidReason::NotAuthority => Some(JoinRefusal::NotAuthority),
+        _ => None,
     }
 }
 
@@ -367,10 +509,15 @@ fn refused_state(reason: JoinRefusal) -> SentState {
 }
 
 impl RoomHost {
+    /// Drop the open copy of `room`: the next read opens it again from the files.
+    fn forget_room(&self, room: &RoomId) {
+        self.stores.lock().remove(room);
+    }
+
     /// Run `change` on the one open copy of `room` this host keeps, under its lock, so two
     /// changes to one room never interleave. A copy another owner outdated is read again from
     /// the signed files, once.
-    fn with_room_mut<T>(
+    pub(super) fn with_room_mut<T>(
         &self,
         room: &RoomId,
         mut change: impl FnMut(&mut RoomStore) -> Result<T, StoreError>,
@@ -388,7 +535,12 @@ impl RoomHost {
                     slot.insert(RoomStore::open_verified(self.data_dir(), room)?)
                 }
             };
-            match change(store) {
+            let held = store.set().len();
+            let outcome = change(store);
+            if store.set().len() != held {
+                self.record_changed();
+            }
+            match outcome {
                 Err(StoreError::Stale) => {
                     stores.remove(room);
                 }
@@ -421,14 +573,24 @@ impl RoomJoin {
             mono,
             clock,
             schedule: Mutex::new(HashMap::new()),
+            staging: Mutex::new(HashMap::new()),
             // The first review after a start finds what the last run left.
             active: AtomicBool::new(true),
+            writes: AtomicU64::new(0),
+            wake: Arc::new(Notify::new()),
             tasks: TaskTracker::new(),
         })
     }
 
     fn me(&self) -> &PeerId {
         &self.signer.identity().peer_id
+    }
+
+    /// Work appeared: the next review looks, and the loop wakes.
+    fn work(&self) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 
     fn wall_ms(&self) -> u64 {
@@ -477,7 +639,7 @@ impl RoomJoin {
             .blocking(move |this| this.offer_blocking(&room, &to))
             .await
             .ok_or(RoomRefusal::Internal)??;
-        self.active.store(true, Ordering::Release);
+        self.work();
         self.host.invites_changed();
         match self.attempt(Job::Invite(made)).await {
             Some(Attempt::RoomsOff) => Err(RoomRefusal::PeerRoomsOff),
@@ -518,16 +680,10 @@ impl RoomJoin {
             if projection.current_member(to).is_some() {
                 return Ok(Err(RoomRefusal::AlreadyMember));
             }
-            let members = projection
-                .members()
-                .iter()
-                .filter(|member| member.state == MemberState::Current)
-                .count();
-            if members >= store.profile().max_members() {
+            // The fold's own count: a member that left on a fork branch holds its place until the
+            // creator removes it, for the offer as for the join.
+            if projection.places_held() >= store.profile().max_members() {
                 return Ok(Err(RoomRefusal::RoomFull));
-            }
-            if !provable(store) {
-                return Ok(Err(RoomRefusal::InviteUnsupported));
             }
             let body = InviteBody {
                 invitee: to.clone(),
@@ -575,7 +731,7 @@ impl RoomJoin {
         invite: &EntryHash,
         answer: &Answer,
         received: &ClockReading,
-    ) -> Result<Option<(JoinOutcome, Option<EntryHash>)>, LinkRefusal> {
+    ) -> Result<Option<(Vec<JoinOutcome>, Option<EntryHash>)>, LinkRefusal> {
         if !self.host.rooms_enabled() {
             return Err(LinkRefusal::RoomsOff);
         }
@@ -589,11 +745,26 @@ impl RoomJoin {
             .map_err(|error| link_refusal(&error))?
             .filter(|sent| sent.room == *room && sent.to == *from)
             .ok_or(LinkRefusal::NotMember)?;
+        // The record is read before the book: a join in it is the answer to everything, whatever
+        // the row says of a clock or a terms change that came after.
+        let recorded = match sent.state {
+            SentState::Joined { join } => Some(join),
+            _ => self.recorded_join(room, invite),
+        };
         let bytes = match answer {
             Answer::Decline(reason) => {
+                if let Some(join) = recorded {
+                    // A no to an invite whose join is in the record: the proof goes again, so
+                    // that the invitee can answer it with its own `leave`.
+                    let outcomes = self.proof_of(room, &join)?;
+                    self.book
+                        .change_sent(invite, |held| held.state = SentState::Joined { join })
+                        .map_err(|error| link_refusal(&error))?;
+                    return Ok(Some((outcomes, None)));
+                }
                 if sent.state.is_open() {
                     self.book
-                        .change_sent(invite, |held| {
+                        .change_sent_open(invite, |held| {
                             held.state = SentState::Declined((*reason).into());
                         })
                         .map_err(|error| link_refusal(&error))?;
@@ -608,33 +779,36 @@ impl RoomJoin {
         if acceptance.invite != *invite || acceptance.joiner != *from {
             return Err(LinkRefusal::NotAuthorized);
         }
-        let decided = match sent.state {
-            SentState::Declined(_) | SentState::RoomsOff => {
-                return Err(LinkRefusal::NotAuthorized);
-            }
-            SentState::Voided(reason) => Decided::Refused(match reason {
-                InviteVoid::TermsChanged => JoinRefusal::TermsChanged,
-                InviteVoid::Archived => JoinRefusal::Archived,
-            }),
-            SentState::Refused(reason) => Decided::Refused(reason.into()),
-            SentState::Expired => Decided::Refused(JoinRefusal::Expired),
-            SentState::Joined { join } => self.recover(room, invite, &join, &acceptance)?,
-            SentState::Sending | SentState::Offered => {
-                self.judge(room, invite, &sent, &acceptance, received)?
+        let decided = if let Some(join) = recorded {
+            self.recover(room, invite, &join, &acceptance)?
+        } else {
+            match sent.state {
+                SentState::Declined(_) | SentState::RoomsOff => {
+                    return Err(LinkRefusal::NotAuthorized);
+                }
+                SentState::Voided(reason) => Decided::Refused(match reason {
+                    InviteVoid::TermsChanged => JoinRefusal::TermsChanged,
+                    InviteVoid::Archived => JoinRefusal::Archived,
+                }),
+                SentState::Refused(reason) => Decided::Refused(reason.into()),
+                SentState::Expired => Decided::Refused(JoinRefusal::Expired),
+                SentState::Joined { .. } => return Err(LinkRefusal::NotAuthorized),
+                SentState::Sending | SentState::Offered => {
+                    self.judge(room, invite, &sent, &acceptance, received)?
+                }
             }
         };
         match decided {
-            Decided::Mismatch => Err(LinkRefusal::NotAuthorized),
-            Decided::TooLarge => Err(LinkRefusal::TooLarge),
+            Decided::Mismatch | Decided::Barred => Err(LinkRefusal::NotAuthorized),
             Decided::Refused(reason) => {
                 self.book
                     .change_sent(invite, |held| held.state = refused_state(reason))
                     .map_err(|error| link_refusal(&error))?;
                 self.host.invites_changed();
-                Ok(Some((JoinOutcome::Refused(reason), None)))
+                Ok(Some((vec![JoinOutcome::Refused(reason)], None)))
             }
             Decided::Joined {
-                outcome,
+                outcomes,
                 join,
                 fresh,
             } => {
@@ -642,9 +816,36 @@ impl RoomJoin {
                     .change_sent(invite, |held| held.state = SentState::Joined { join })
                     .map_err(|error| link_refusal(&error))?;
                 self.host.invites_changed();
-                Ok(Some((outcome, fresh.then_some(join))))
+                Ok(Some((outcomes, fresh.then_some(join))))
             }
         }
+    }
+
+    /// The join the record holds for `invite`, if it holds one.
+    fn recorded_join(&self, room: &RoomId, invite: &EntryHash) -> Option<EntryHash> {
+        self.host
+            .read_room(room, |store| {
+                store
+                    .projected()
+                    .invites()
+                    .iter()
+                    .find(|held| held.entry == *invite)
+                    .and_then(|held| match held.state {
+                        InviteState::Joined { join } => Some(join),
+                        _ => None,
+                    })
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// The run of frames that proves `join`, from this host's copy of the record.
+    fn proof_of(&self, room: &RoomId, join: &EntryHash) -> Result<Vec<JoinOutcome>, LinkRefusal> {
+        self.host
+            .read_room(room, |store| joined_outcomes(store, join))
+            .ok()
+            .flatten()
+            .ok_or(LinkRefusal::NotAuthorized)
     }
 
     /// The result of a join that is in the record, for the same acceptance that made it.
@@ -681,7 +882,7 @@ impl RoomJoin {
                 .iter()
                 .find(|held| held.entry == *invite)
             else {
-                return Ok(Decided::Refused(JoinRefusal::NotAuthority));
+                return Ok(Decided::Barred);
             };
             match held.state {
                 InviteState::Joined { join } => {
@@ -691,7 +892,10 @@ impl RoomJoin {
                 }
                 InviteState::Expired { .. } => return Ok(Decided::Refused(JoinRefusal::Expired)),
                 InviteState::Void(found) => {
-                    return Ok(Decided::Refused(void_refusal(found.reason)));
+                    return Ok(match void_refusal(found.reason) {
+                        Some(reason) => Decided::Refused(reason),
+                        None => Decided::Barred,
+                    });
                 }
                 InviteState::Open => {}
             }
@@ -703,9 +907,6 @@ impl RoomJoin {
             }
             if acceptance.terms_digest != projection.terms().0.digest() {
                 return self.refuse(store, invite, JoinRefusal::TermsChanged, wall);
-            }
-            if !provable(store) {
-                return Ok(Decided::TooLarge);
             }
             let body = JoinBody {
                 acceptance: acceptance.clone(),
@@ -723,18 +924,19 @@ impl RoomJoin {
             match appended {
                 Ok(entry) => {
                     let join = entry.hash();
-                    let outcome = joined_outcome(store, &join).ok_or(StoreError::BadChain(
+                    let outcomes = joined_outcomes(store, &join).ok_or(StoreError::BadChain(
                         "the join entry is not in the stored set",
                     ))?;
                     Ok(Decided::Joined {
-                        outcome,
+                        outcomes,
                         join,
                         fresh: true,
                     })
                 }
-                Err(StoreError::Refused(reason)) => {
-                    self.refuse(store, invite, void_refusal(reason), wall)
-                }
+                Err(StoreError::Refused(reason)) => match void_refusal(reason) {
+                    Some(named) => self.refuse(store, invite, named, wall),
+                    None => Ok(Decided::Barred),
+                },
                 Err(StoreError::NotMember) => Ok(Decided::Refused(JoinRefusal::NotAuthority)),
                 Err(other) => Err(other),
             }
@@ -872,7 +1074,7 @@ impl RoomJoin {
             .await
             .ok_or(RoomRefusal::Internal)??;
         if state == ReceivedState::Waiting {
-            self.active.store(true, Ordering::Release);
+            self.work();
             self.host.invites_changed();
             self.kick(Job::Answer(invite));
         }
@@ -899,17 +1101,34 @@ impl RoomJoin {
             ReceivedState::Open => {}
             _ => return Err(RoomRefusal::InviteNotOpen),
         }
+        let now = self.mono.reading();
+        if stored.expires.is_some_and(|limit| limit.expired(&now)) {
+            // The card ran out of time here: it ends now, and says so.
+            self.book
+                .change_received_open(invite, |held| {
+                    held.state = ReceivedState::Refused(InviteRefusal::Expired);
+                })
+                .map_err(|error| book_refusal(&error))?;
+            self.host.invites_changed();
+            return Err(RoomRefusal::InviteNotOpen);
+        }
         check_session(session).map_err(|_| RoomRefusal::NoSession)?;
+        // A session whose room this host keeps after leaving it may join that room again.
+        let rejoin = matches!(
+            bound_room(self.host.data_dir(), session),
+            Ok(Some(kept)) if kept == stored.room && self.is_former_member(&kept)
+        );
         let entry = unb64(&stored.invite)
             .and_then(|bytes| verify_entry(&bytes).ok())
             .ok_or(RoomRefusal::Internal)?;
         let body =
             InviteBody::from_value(&entry.entry().body).map_err(|_| RoomRefusal::Internal)?;
         let labels = self.host.config.load().rooms.clone();
+        let operator = super::local::operator_label(&labels).ok_or(RoomRefusal::NoOperatorLabel)?;
         let descriptor = MemberDescriptor {
             agent_name: labels.agent,
             domain: labels.domain,
-            operator_label: labels.operator,
+            operator_label: operator,
             home_relay: None,
             own_limit,
             supported_versions: (1..=Profile::HIGHEST_VERSION).collect(),
@@ -927,9 +1146,14 @@ impl RoomJoin {
         let statement = b64(&acceptance_bytes(&acceptance).map_err(|_| RoomRefusal::Internal)?);
         let rooms = self.book.rooms_dir();
         let session_owned = session.to_owned();
+        let expires = Deadline::after(&now);
         self.book
             .update(|file| {
-                if scan(&rooms, &session_owned)?.is_some()
+                let taken = match scan(&rooms, &session_owned)? {
+                    Some(kept) => !(rejoin && kept == stored.room),
+                    None => false,
+                };
+                if taken
                     || file.received.iter().any(|held| {
                         held.hash != *invite
                             && held.state == ReceivedState::Waiting
@@ -947,11 +1171,66 @@ impl RoomJoin {
                         held.session = Some(session_owned);
                         held.answer = Some(StoredAnswer::Accept(statement));
                         held.answered = false;
+                        held.expires = expires;
                         Ok((Ok(ReceivedState::Waiting), true))
                     }
                     state @ (ReceivedState::Waiting | ReceivedState::Joined) => {
                         Ok((Ok(state), false))
                     }
+                    _ => Ok((Err(RoomRefusal::InviteNotOpen), false)),
+                }
+            })
+            .map_err(|error| book_refusal(&error))?
+    }
+
+    /// Whether this host keeps a copy of `room` in which it is no current member.
+    fn is_former_member(&self, room: &RoomId) -> bool {
+        let me = self.me();
+        self.host
+            .read_room(room, |store| store.projected().current_member(me).is_none())
+            .unwrap_or(false)
+    }
+
+    /// Take back an accepted answer that still waits. The card ends as withdrawn and the
+    /// session is free at once; the inviter is told with the ordinary decline if it can be
+    /// reached. A join it confirms anyway is not entered: this host answers it with its own
+    /// signed `leave`.
+    ///
+    /// # Errors
+    ///
+    /// Rooms are off, the invite is unknown or is not an answer that waits, or the files
+    /// cannot be written.
+    pub async fn withdraw(self: &Arc<Self>, invite: &EntryHash) -> Result<(), RoomRefusal> {
+        let invite = *invite;
+        self.blocking(move |this| this.withdraw_blocking(&invite))
+            .await
+            .ok_or(RoomRefusal::Internal)??;
+        self.staging.lock().remove(&invite);
+        // The answer that was taken is not asked again at its slow pace: the decline goes now.
+        self.schedule.lock().remove(&Job::Answer(invite));
+        self.work();
+        self.host.invites_changed();
+        self.kick(Job::Answer(invite));
+        Ok(())
+    }
+
+    fn withdraw_blocking(&self, invite: &EntryHash) -> Result<(), RoomRefusal> {
+        if !self.host.rooms_enabled() {
+            return Err(RoomRefusal::RoomsOff);
+        }
+        self.book
+            .update(|file| {
+                let Some(held) = file.received_mut(invite) else {
+                    return Ok((Err(RoomRefusal::UnknownInvite), false));
+                };
+                match held.state {
+                    ReceivedState::Waiting => {
+                        held.state = ReceivedState::Withdrawn;
+                        // The acceptance stays: a join that comes later is checked against it.
+                        held.answered = false;
+                        Ok((Ok(()), true))
+                    }
+                    ReceivedState::Withdrawn => Ok((Ok(()), false)),
                     _ => Ok((Err(RoomRefusal::InviteNotOpen), false)),
                 }
             })
@@ -974,7 +1253,7 @@ impl RoomJoin {
         self.blocking(move |this| this.decline_blocking(&invite, reason))
             .await
             .ok_or(RoomRefusal::Internal)??;
-        self.active.store(true, Ordering::Release);
+        self.work();
         self.host.invites_changed();
         self.kick(Job::Answer(invite));
         Ok(())
@@ -1028,7 +1307,7 @@ impl RoomJoin {
                 self.on_answer(from, room, version, invite, answer).await
             }
             RoomOp::JoinResult { invite, outcome } if invite == named => {
-                self.on_result(from, room, version, invite, outcome).await
+                self.on_result(from, room, invite, outcome).await
             }
             _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
         }
@@ -1046,6 +1325,7 @@ impl RoomJoin {
             .await
             .unwrap_or(RoomReply::Refused(LinkRefusal::NotAuthorized));
         if reply == RoomReply::Accepted {
+            self.work();
             self.host.invites_changed();
         }
         reply
@@ -1115,6 +1395,7 @@ impl RoomJoin {
                 return Err(LinkRefusal::Malformed);
             }
         }
+        let now = self.mono.reading();
         let stored = StoredReceived {
             hash: entry.hash(),
             from: from.clone(),
@@ -1142,13 +1423,18 @@ impl RoomJoin {
             session: None,
             answer: None,
             answered: false,
+            // This host's own clock, from the receipt on: the card does not outlive the
+            // inviter's 24 hours by more than the time it took to arrive.
+            expires: Deadline::after(&now),
+            leave: None,
+            leave_sent: false,
         };
         self.book
             .update(|file| {
                 if file.received.iter().any(|held| held.hash == stored.hash) {
                     return Ok(((), false));
                 }
-                file.add_received(stored).map(|()| ((), true))
+                file.add_received(stored, &now).map(|()| ((), true))
             })
             .map_err(|error| link_refusal(&error))
     }
@@ -1217,14 +1503,19 @@ impl RoomJoin {
         match settled {
             Err(refusal) => RoomReply::Refused(refusal),
             Ok(None) => RoomReply::Accepted,
-            Ok(Some((outcome, fresh))) => {
+            Ok(Some((outcomes, fresh))) => {
                 let this = Arc::clone(self);
                 self.spawn(async move {
-                    let sent = this
-                        .send(&room, version, &to, RoomOp::JoinResult { invite, outcome })
-                        .await;
-                    if let Err(error) = sent {
-                        tracing::debug!(%error, "shared room: a join result was not delivered");
+                    // One page after the other: a page the invitee did not take ends the run,
+                    // and its next ask starts the run again.
+                    for outcome in outcomes {
+                        let sent = this
+                            .send(&room, version, &to, RoomOp::JoinResult { invite, outcome })
+                            .await;
+                        if !matches!(sent, Ok(RoomReply::Accepted)) {
+                            tracing::debug!("shared room: a join result was not delivered");
+                            break;
+                        }
                     }
                     if let Some(join) = fresh {
                         this.announce(room, invite, join, to).await;
@@ -1239,7 +1530,6 @@ impl RoomJoin {
         self: &Arc<Self>,
         from: PeerId,
         room: RoomId,
-        version: u16,
         invite: EntryHash,
         outcome: JoinOutcome,
     ) -> RoomReply {
@@ -1249,28 +1539,28 @@ impl RoomJoin {
             .unwrap_or(Err(LinkRefusal::NotAuthorized));
         match landed {
             Err(refusal) => RoomReply::Refused(refusal),
-            Ok(None) => {
+            Ok(Landing::Staged) => RoomReply::Accepted,
+            Ok(Landing::Leaving) => {
+                self.work();
                 self.host.invites_changed();
+                self.kick(Job::Leave(invite));
                 RoomReply::Accepted
             }
-            Ok(Some(inviter)) => {
+            Ok(Landing::Settled | Landing::Landed) => {
                 self.host.invites_changed();
-                let this = Arc::clone(self);
-                self.spawn(async move { this.pull_proof(room, version, inviter).await });
                 RoomReply::Accepted
             }
         }
     }
 
-    /// Take the inviter's result for an invite this host accepted. `Some(inviter)` when the join
-    /// was verified and the room now exists here.
+    /// Take one frame of the inviter's result for an invite this host accepted.
     fn receive_result(
         &self,
         from: &PeerId,
         room: &RoomId,
         invite: &EntryHash,
         outcome: JoinOutcome,
-    ) -> Result<Option<PeerId>, LinkRefusal> {
+    ) -> Result<Landing, LinkRefusal> {
         if !self.host.rooms_enabled() {
             return Err(LinkRefusal::RoomsOff);
         }
@@ -1284,34 +1574,148 @@ impl RoomJoin {
             JoinOutcome::Refused(reason) => {
                 if stored.state.is_open() {
                     self.book
-                        .change_received(invite, |held| {
+                        .change_received_open(invite, |held| {
                             held.state = ReceivedState::Refused(reason.into());
                         })
                         .map_err(|error| link_refusal(&error))?;
+                    self.staging.lock().remove(invite);
                 }
-                Ok(None)
+                Ok(Landing::Settled)
             }
             JoinOutcome::Joined { join, closure } => {
                 match stored.state {
-                    ReceivedState::Joined => return Ok(None),
+                    ReceivedState::Joined => return Ok(Landing::Settled),
                     ReceivedState::Waiting => {}
+                    // The answer was taken back or ran out, and the inviter joined this host
+                    // all the same: it does not enter the room, it leaves.
+                    ReceivedState::Withdrawn | ReceivedState::Refused(InviteRefusal::Expired)
+                        if matches!(stored.answer, Some(StoredAnswer::Accept(_))) =>
+                    {
+                        self.staging.lock().remove(invite);
+                        return self.leave_unentered(&stored, &join);
+                    }
                     _ => return Err(LinkRefusal::NotAuthorized),
                 }
-                self.land(&stored, &join, &closure)?;
-                Ok(Some(stored.from))
+                let Some(stage) = self.stage(&stored, &join, &closure)? else {
+                    return Ok(Landing::Staged);
+                };
+                self.land(&stored, stage)?;
+                Ok(Landing::Landed)
             }
         }
     }
 
-    /// Verify a join on a scratch set, then make the room: created from the genesis, bound to
-    /// the accepting session, filled with the closure and the join. Nothing is written before
-    /// the join verifies.
-    fn land(
+    /// Sign this host's `leave` for the membership `join` opens, which this host never
+    /// entered, and keep it until the inviter has taken it. The join is checked to be the one
+    /// this host's own acceptance made.
+    fn leave_unentered(
+        &self,
+        stored: &StoredReceived,
+        join: &ObjectBytes,
+    ) -> Result<Landing, LinkRefusal> {
+        if stored.leave.is_some() {
+            return Ok(Landing::Settled);
+        }
+        let invalid = |_| LinkRefusal::Malformed;
+        let join = verify_entry(join.as_bytes()).map_err(invalid)?;
+        let Some(StoredAnswer::Accept(statement)) = &stored.answer else {
+            return Err(LinkRefusal::NotAuthorized);
+        };
+        let accepted = unb64(statement)
+            .ok_or(LinkRefusal::NotAuthorized)
+            .and_then(|bytes| read_acceptance(&bytes, stored.version).map_err(invalid))?;
+        let wrapped = JoinBody::from_value(&join.entry().body, stored.version).map_err(invalid)?;
+        if join.entry().kind != Kind::Join
+            || join.room_id() != stored.room
+            || join.entry().author != stored.from
+            || wrapped.acceptance != accepted
+        {
+            return Err(LinkRefusal::Malformed);
+        }
+        let signed = sign_entry(
+            &self.signer,
+            UnsignedEntry {
+                v: stored.version,
+                room: Some(stored.room),
+                author: self.me().clone(),
+                membership: Some(*join.hash().as_hash()),
+                seq: 0,
+                prev: None,
+                deps: vec![join.hash()],
+                actor: Actor::Operator,
+                at_ms: self.wall_ms(),
+                kind: Kind::Leave,
+                body: json!({}),
+            },
+        )
+        .map_err(|_| LinkRefusal::NotAuthorized)?;
+        let leave = b64(signed.as_bytes());
+        self.book
+            .change_received(&stored.hash, |held| {
+                if held.leave.is_none() {
+                    held.leave = Some(leave);
+                    held.leave_sent = false;
+                }
+            })
+            .map_err(|error| link_refusal(&error))?;
+        Ok(Landing::Leaving)
+    }
+
+    /// Keep one page of a join's proof. The proof is handed back, taken out of the staging
+    /// area, once every cause of everything staged is staged.
+    fn stage(
         &self,
         stored: &StoredReceived,
         join: &ObjectBytes,
         closure: &[ObjectBytes],
-    ) -> Result<(), LinkRefusal> {
+    ) -> Result<Option<Stage>, LinkRefusal> {
+        let invalid = |_| LinkRefusal::Malformed;
+        let join = verify_entry(join.as_bytes()).map_err(invalid)?;
+        if join.entry().kind != Kind::Join
+            || join.room_id() != stored.room
+            || join.entry().author != stored.from
+        {
+            return Err(LinkRefusal::Malformed);
+        }
+        let genesis = unb64(&stored.genesis)
+            .and_then(|bytes| verify_entry(&bytes).ok())
+            .ok_or(LinkRefusal::NotAuthorized)?;
+        let mut proof = Vec::with_capacity(closure.len());
+        for held in closure {
+            let entry = verify_entry(held.as_bytes()).map_err(invalid)?;
+            if entry.room_id() != stored.room {
+                return Err(LinkRefusal::Malformed);
+            }
+            proof.push(entry);
+        }
+        let mut staging = self.staging.lock();
+        // A run for another join entry of the same invite starts the proof over.
+        let fresh = staging
+            .get(&stored.hash)
+            .is_none_or(|held| held.join.hash() != join.hash());
+        if fresh {
+            staging.insert(stored.hash, Stage::new(join, genesis.hash()));
+        }
+        let Some(stage) = staging.get_mut(&stored.hash) else {
+            return Err(LinkRefusal::NotAuthorized);
+        };
+        for entry in proof {
+            stage.add(entry);
+        }
+        if stage.over() {
+            staging.remove(&stored.hash);
+            return Err(LinkRefusal::TooLarge);
+        }
+        if stage.whole() {
+            return Ok(staging.remove(&stored.hash));
+        }
+        Ok(None)
+    }
+
+    /// Verify a whole proof on a scratch set, then make the room: created from the genesis,
+    /// bound to the accepting session, filled with the proof and the join in causal order.
+    /// Nothing is written before the join verifies.
+    fn land(&self, stored: &StoredReceived, stage: Stage) -> Result<(), LinkRefusal> {
         let invalid = |_| LinkRefusal::Malformed;
         let Some(StoredAnswer::Accept(statement)) = &stored.answer else {
             return Err(LinkRefusal::NotAuthorized);
@@ -1325,23 +1729,14 @@ impl RoomJoin {
         let genesis = unb64(&stored.genesis)
             .and_then(|bytes| verify_entry(&bytes).ok())
             .ok_or(LinkRefusal::NotAuthorized)?;
-        let join = verify_entry(join.as_bytes()).map_err(invalid)?;
-        let proof = closure
-            .iter()
-            .map(|held| verify_entry(held.as_bytes()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(invalid)?;
+        let Stage { join, entries, .. } = stage;
         let wrapped = JoinBody::from_value(&join.entry().body, stored.version).map_err(invalid)?;
-        if join.entry().kind != Kind::Join
-            || join.room_id() != stored.room
-            || join.entry().author != stored.from
-            || wrapped.acceptance != accepted
-        {
+        if wrapped.acceptance != accepted {
             return Err(LinkRefusal::Malformed);
         }
         let me = self.me();
         let mut scratch = VerifiedSet::new(&genesis).map_err(|_| LinkRefusal::Malformed)?;
-        for entry in proof.iter().chain(std::iter::once(&join)) {
+        for entry in entries.values().chain(std::iter::once(&join)) {
             scratch
                 .insert(entry.clone())
                 .map_err(|_| LinkRefusal::Malformed)?;
@@ -1358,12 +1753,25 @@ impl RoomJoin {
         match RoomStore::create_joined(self.host.data_dir(), session, &genesis, &stored.hash) {
             Ok(_) => {}
             Err(StoreError::AlreadyBound(held)) if held == stored.room => {}
+            // A copy of this room is kept from an earlier membership: the new membership
+            // takes it over, bound to the session that accepted.
+            Err(StoreError::RoomExists(held)) if held == stored.room => {
+                RoomStore::rebind(self.host.data_dir(), &held, session, &stored.hash).map_err(
+                    |error| {
+                        tracing::warn!(%error, "shared room: the kept room could not be rebound");
+                        LinkRefusal::NotAuthorized
+                    },
+                )?;
+                self.host.forget_room(&held);
+            }
             Err(error) => {
                 tracing::warn!(%error, "shared room: the room of a confirmed join could not be made");
                 return Err(LinkRefusal::NotAuthorized);
             }
         }
-        for entry in proof.into_iter().chain(std::iter::once(join)) {
+        let mut everything = entries;
+        everything.insert(join.hash(), join);
+        for entry in causal_order(everything) {
             self.host.ingest(&stored.room, entry).map_err(|error| {
                 tracing::warn!(%error, "shared room: a confirmed join could not be stored");
                 LinkRefusal::NotAuthorized
@@ -1373,24 +1781,6 @@ impl RoomJoin {
             .change_received(&stored.hash, |held| held.state = ReceivedState::Joined)
             .map_err(|error| link_refusal(&error))?;
         Ok(())
-    }
-
-    /// Ask the inviter for the creator's feed: the proof part a new member needs. The full
-    /// catch-up is the next slice's; the pages that come back are stored like pushed entries.
-    async fn pull_proof(self: &Arc<Self>, room: RoomId, version: u16, inviter: PeerId) {
-        let feed = FeedKey::creator(inviter.clone(), &room);
-        let pull = Pull {
-            feeds: vec![FeedWant { feed, from_seq: 0 }],
-            hashes: Vec::new(),
-            max_objects: u16::try_from(MAX_PAGE_OBJECTS).unwrap_or(u16::MAX),
-            max_bytes: u32::try_from(MAX_PAGE_BYTES).unwrap_or(u32::MAX),
-        };
-        if let Err(error) = self
-            .send(&room, version, &inviter, RoomOp::Pull(pull))
-            .await
-        {
-            tracing::debug!(%error, "shared room: the proof pull was not delivered");
-        }
     }
 
     // ── sending and retrying ─────────────────────────────────────────────────────────────────
@@ -1462,6 +1852,7 @@ impl RoomJoin {
             Job::Invite(hash) => self.deliver_invite(&hash).await,
             Job::Void(hash) => self.deliver_void(&hash).await,
             Job::Answer(hash) => self.deliver_answer(&hash).await,
+            Job::Leave(hash) => self.deliver_leave(&hash).await,
         };
         self.finish(job, outcome);
         Some(outcome)
@@ -1570,6 +1961,10 @@ impl RoomJoin {
             (ReceivedState::Declined, Some(StoredAnswer::Decline(reason))) if !stored.answered => {
                 (Answer::Decline((*reason).into()), false)
             }
+            // A withdrawn acceptance is told as the ordinary decline.
+            (ReceivedState::Withdrawn, Some(StoredAnswer::Accept(_))) if !stored.answered => {
+                (Answer::Decline(DeclineReason::Declined), false)
+            }
             _ => return Attempt::Done,
         };
         let op = RoomOp::Answer {
@@ -1597,6 +1992,43 @@ impl RoomJoin {
         }
     }
 
+    async fn deliver_leave(self: &Arc<Self>, hash: &EntryHash) -> Attempt {
+        let hash = *hash;
+        let Some(Some(stored)) = self
+            .blocking(move |this| this.book.received_one(&hash).ok().flatten())
+            .await
+        else {
+            return Attempt::Failed;
+        };
+        let Some(entry) = stored
+            .leave
+            .as_deref()
+            .filter(|_| !stored.leave_sent)
+            .and_then(unb64)
+            .and_then(|bytes| ObjectBytes::entry(bytes).ok())
+        else {
+            return Attempt::Done;
+        };
+        let op = RoomOp::Push {
+            entries: vec![entry],
+        };
+        match self
+            .send(&stored.room, stored.version, &stored.from, op)
+            .await
+        {
+            Ok(RoomReply::Accepted) => {
+                self.blocking(move |this| {
+                    this.book
+                        .change_received(&hash, |held| held.leave_sent = true)
+                        .ok()
+                })
+                .await;
+                Attempt::Done
+            }
+            _ => Attempt::Failed,
+        }
+    }
+
     /// Review everything that may need work and start what is due: expire invites whose
     /// deadline passed, void the ones whose terms moved, and retry deliveries on their backoff.
     /// The daemon calls this about once a second; tests call it with an injected clock.
@@ -1614,6 +2046,8 @@ impl RoomJoin {
     }
 
     fn review(&self) -> Vec<Job> {
+        // Writes that land after this point leave the loop awake, whatever this book says.
+        let seen = self.writes.load(Ordering::SeqCst);
         let Ok(book) = self.book.read() else {
             return Vec::new();
         };
@@ -1625,12 +2059,17 @@ impl RoomJoin {
             match sent.state {
                 SentState::Sending | SentState::Offered => {
                     busy = true;
-                    if sent.deadline.expired(&now) {
+                    if let Some(join) = self.recorded_join(&sent.room, &sent.hash) {
+                        // The record decides: a join in it is never an expired or voided invite.
+                        changed |= self.set_sent(&sent.hash, SentState::Joined { join }, true);
+                    } else if sent.deadline.expired(&now) {
                         changed |= self.set_sent(&sent.hash, SentState::Expired, true);
                     } else if self.terms_moved(sent) {
                         let void = SentState::Voided(InviteVoid::TermsChanged);
-                        changed |= self.set_sent(&sent.hash, void, false);
-                        jobs.push(Job::Void(sent.hash));
+                        if self.set_sent(&sent.hash, void, false) {
+                            changed = true;
+                            jobs.push(Job::Void(sent.hash));
+                        }
                     } else if sent.state == SentState::Sending {
                         jobs.push(Job::Invite(sent.hash));
                     }
@@ -1643,26 +2082,50 @@ impl RoomJoin {
             }
         }
         for held in &book.received {
+            if held.state.is_open() && held.expires.is_some_and(|limit| limit.expired(&now)) {
+                // This host's own clock ends a card that was never answered, and an answer
+                // that was never confirmed.
+                let ended = self
+                    .book
+                    .change_received_open(&held.hash, |card| {
+                        card.state = ReceivedState::Refused(InviteRefusal::Expired);
+                    })
+                    .unwrap_or(false);
+                if ended {
+                    self.staging.lock().remove(&held.hash);
+                    changed = true;
+                    continue;
+                }
+            }
             let owes = match (&held.state, &held.answer) {
                 (ReceivedState::Waiting, Some(StoredAnswer::Accept(_))) => true,
-                (ReceivedState::Declined, Some(StoredAnswer::Decline(_))) => !held.answered,
+                (ReceivedState::Declined, Some(StoredAnswer::Decline(_)))
+                | (ReceivedState::Withdrawn, Some(StoredAnswer::Accept(_))) => !held.answered,
                 _ => false,
             };
             if owes {
                 busy = true;
                 jobs.push(Job::Answer(held.hash));
             }
+            if held.leave.is_some() && !held.leave_sent {
+                busy = true;
+                jobs.push(Job::Leave(held.hash));
+            }
         }
-        self.active.store(busy, Ordering::Release);
+        self.active.store(false, Ordering::SeqCst);
+        if busy || self.writes.load(Ordering::SeqCst) != seen {
+            self.active.store(true, Ordering::SeqCst);
+        }
         if changed {
             self.host.invites_changed();
         }
         jobs
     }
 
+    /// Settle an open row to `state`, if it is still open when the change is written.
     fn set_sent(&self, hash: &EntryHash, state: SentState, notified: bool) -> bool {
         self.book
-            .change_sent(hash, |held| {
+            .change_sent_open(hash, |held| {
                 held.state = state;
                 held.notified = notified;
             })
@@ -1684,11 +2147,29 @@ impl RoomJoin {
             .unwrap_or(false)
     }
 
-    /// Ask the daemon's loop to keep ticking: about once a second until the join half is
-    /// dropped.
-    pub async fn run(this: std::sync::Weak<Self>) {
+    /// The daemon's loop. It holds the join half weakly and ends when the half is dropped. It
+    /// sleeps until work appears; with work it looks about once a second, and with rooms off it
+    /// does nothing but read the switch every ten seconds.
+    pub async fn run(this: Weak<Self>) {
+        let Some(wake) = this.upgrade().map(|join| Arc::clone(&join.wake)) else {
+            return;
+        };
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let pause = match this.upgrade() {
+                None => return,
+                Some(join) if !join.host.rooms_enabled() => Some(OFF_LOOK),
+                Some(join) if join.active.load(Ordering::SeqCst) => Some(TICK),
+                Some(_) => None,
+            };
+            match pause {
+                Some(pause) => {
+                    tokio::select! {
+                        () = tokio::time::sleep(pause) => {}
+                        () = wake.notified() => {}
+                    }
+                }
+                None => wake.notified().await,
+            }
             let Some(join) = this.upgrade() else {
                 return;
             };
@@ -1714,7 +2195,7 @@ fn recovered(
         return Some(Decided::Mismatch);
     }
     Some(Decided::Joined {
-        outcome: joined_outcome(store, join)?,
+        outcomes: joined_outcomes(store, join)?,
         join: *join,
         fresh: false,
     })

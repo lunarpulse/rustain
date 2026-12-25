@@ -16,7 +16,7 @@ use crate::adapters::shared_room::{
     Actor, Budget, Draft, EntryKind, GenesisBody, InviteBody, JoinBody, Kind, LeaseProbe,
     MemberDescriptor, MemberStateView, NewRoom, OutcomeView, RoomAction, RoomHost, RoomId,
     RoomRefusal, RoomStore, RoomView, UnsignedAcceptance, UnsignedEntry, VerifiedEntry,
-    ViewAudience, VoidWhy, bound_room, sign_acceptance, sign_entry, verify_entry,
+    ViewAudience, VoidWhy, bound_room, operator_label, sign_acceptance, sign_entry, verify_entry,
 };
 use crate::domain::clock::{MockClock, SystemClock};
 use crate::domain::errors::AdapterCompositionError;
@@ -499,7 +499,7 @@ async fn the_creators_labels_come_from_the_configuration() {
     let labelled = AppConfig {
         rooms: RoomsConfig {
             enabled: true,
-            operator: "Kira".to_owned(),
+            operator: Some("Kira".to_owned()),
             agent: "scribe".to_owned(),
             domain: "docs".to_owned(),
         },
@@ -518,6 +518,49 @@ async fn the_creators_labels_come_from_the_configuration() {
     assert_eq!(body.creator.operator_label, "Kira");
     assert_eq!(body.creator.agent_name, "scribe");
     assert_eq!(body.creator.domain, "docs");
+}
+
+/// An unset operator stays unset in the configuration; the label is resolved where the
+/// descriptor is built: the account name of the effective user, never the environment. A
+/// configured label wins, and an invalid one yields no label, so no room is created with it.
+#[tokio::test]
+async fn an_unset_operator_resolves_to_the_account_name_where_the_descriptor_is_built() {
+    assert_eq!(RoomsConfig::default().operator, None);
+    assert_eq!(AppConfig::default().rooms, RoomsConfig::default());
+    let account = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    let account = String::from_utf8_lossy(&account.stdout).trim().to_owned();
+    let unset = RoomsConfig::default();
+    assert_eq!(operator_label(&unset), Some(account.clone()));
+    let set = |label: &str| RoomsConfig {
+        operator: Some(label.to_owned()),
+        ..RoomsConfig::default()
+    };
+    assert_eq!(operator_label(&set("Kira")), Some("Kira".to_owned()));
+    assert_eq!(operator_label(&set("Ki\u{202e}ra")), None);
+    assert_eq!(operator_label(&set("")), None);
+
+    let data = tempfile::tempdir().unwrap();
+    IdentityKeyStore::new(data.path())
+        .load_or_generate()
+        .unwrap();
+    let live = Arc::new(ArcSwap::from_pointee(config(true)));
+    let mut rig = Rig::new(data.path(), "session-a", &live).await;
+    let view = created(rig.create().await);
+    assert_eq!(view.members[0].operator_label, account);
+
+    live.store(Arc::new(AppConfig {
+        rooms: RoomsConfig {
+            enabled: true,
+            ..set("Ki\u{202e}ra")
+        },
+        ..AppConfig::default()
+    }));
+    rig.session("session-b").await;
+    assert_eq!(rig.refused().await, RoomRefusal::NoOperatorLabel);
+    assert_eq!(bound_room(data.path(), "session-b").unwrap(), None);
 }
 
 /// Text that is not one visible line (a line separator, a direction override, a zero-width
@@ -1011,7 +1054,11 @@ async fn a_solo_creator_posts_restarts_and_sees_the_post() {
     assert_eq!(first.text, "first");
     assert_eq!(first.actor, Actor::Operator);
     assert_eq!(first.author, signer.identity().peer_id);
-    assert_eq!(first.operator_label.as_deref(), Some("operator"));
+    assert_eq!(
+        first.operator_label,
+        operator_label(&live.load().rooms),
+        "unset: the account name"
+    );
     assert!(first.outcomes.is_empty(), "nobody else to hold it");
     viewed(rig.act(post("second\nline two")).await);
 
@@ -1589,7 +1636,7 @@ mod invites {
     };
     use crate::domain::models::PeerId;
     use async_trait::async_trait;
-    use std::sync::Mutex as StdMutex;
+    use parking_lot::Mutex as SyncMutex;
 
     const SECRET_LABEL: &str = "SECRET-DECLARED-LABEL";
 
@@ -1644,26 +1691,26 @@ mod invites {
     /// The join half as a test sees it: what it holds, and every call made on it.
     #[derive(Default)]
     struct FakeDoor {
-        held: StdMutex<Vec<ReceivedInvite>>,
-        calls: StdMutex<Vec<String>>,
+        held: SyncMutex<Vec<ReceivedInvite>>,
+        calls: SyncMutex<Vec<String>>,
         /// Run inside `received`, which the host calls after it judged the request and before
         /// it carries the answer out.
-        during: StdMutex<Option<Box<dyn Fn() + Send>>>,
+        during: SyncMutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl FakeDoor {
         fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
+            self.calls.lock().clone()
         }
     }
 
     #[async_trait]
     impl InviteDoor for FakeDoor {
         fn received(&self) -> Vec<ReceivedInvite> {
-            if let Some(hook) = self.during.lock().unwrap().as_ref() {
+            if let Some(hook) = self.during.lock().as_ref() {
                 hook();
             }
-            self.held.lock().unwrap().clone()
+            self.held.lock().clone()
         }
 
         fn sent(&self, _room: &RoomId) -> Vec<SentInvite> {
@@ -1671,10 +1718,7 @@ mod invites {
         }
 
         async fn offer(&self, room: &RoomId, to: &PeerId) -> Result<EntryHash, RoomRefusal> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("offer {room} {to}"));
+            self.calls.lock().push(format!("offer {room} {to}"));
             Ok(hash("sent"))
         }
 
@@ -1686,7 +1730,6 @@ mod invites {
         ) -> Result<ReceivedState, RoomRefusal> {
             self.calls
                 .lock()
-                .unwrap()
                 .push(format!("accept {invite} {session} {own_limit:?}"));
             Ok(ReceivedState::Waiting)
         }
@@ -1698,8 +1741,12 @@ mod invites {
         ) -> Result<(), RoomRefusal> {
             self.calls
                 .lock()
-                .unwrap()
                 .push(format!("decline {invite} {reason:?}"));
+            Ok(())
+        }
+
+        async fn withdraw(&self, invite: &EntryHash) -> Result<(), RoomRefusal> {
+            self.calls.lock().push(format!("withdraw {invite}"));
             Ok(())
         }
     }
@@ -1727,7 +1774,7 @@ mod invites {
     /// A rig whose host has the fake join half and the fake pairings bound.
     fn wired(rig: &Rig, held: Vec<ReceivedInvite>) -> Arc<FakeDoor> {
         let door = Arc::new(FakeDoor::default());
-        *door.held.lock().unwrap() = held;
+        *door.held.lock() = held;
         let host = rig.server.shared_room_host().expect("a host");
         assert!(host.bind_door(door.clone()));
         host.bind_peers(pairs());
@@ -1836,6 +1883,53 @@ mod invites {
         assert_eq!(door.calls().len(), 1);
     }
 
+    /// Taking back an answer is the writer's alone, and only while the answer still waits: an
+    /// observer, a peer and a replaced writer are refused before the join half is called, an
+    /// open card and an unknown one are refused by the host, and the writer's own frame on a
+    /// waiting card reaches the join half once and answers `Withdrawn`.
+    #[tokio::test]
+    async fn only_the_writer_withdraws_and_only_a_waiting_answer() {
+        let data = tempfile::tempdir().unwrap();
+        let live = Arc::new(ArcSwap::from_pointee(config(true)));
+        let mut rig = Rig::new(data.path(), "session-a", &live).await;
+        let mut waiting = received("w", tokens(100));
+        waiting.state = ReceivedState::Waiting;
+        let door = wired(&rig, vec![waiting, received("o", tokens(100))]);
+        let local = ConnectionTier::TrustedLocal;
+        let mut mirror = attach(&rig.server, 2, AttachMode::ReadOnly, local).await;
+        let mut peer_conn =
+            attach(&rig.server, 3, AttachMode::ReadWrite, ConnectionTier::Peer).await;
+        let mut replaced = attach(&rig.server, 4, AttachMode::ReadWrite, local).await;
+        let withdraw = |name: &str| answer(hash(name), InviteChoice::Withdraw, None);
+
+        for (who, want) in [
+            (&mut mirror, RoomRefusal::NotWriter),
+            (&mut peer_conn, RoomRefusal::NotTrustedLocal),
+            (&mut replaced, RoomRefusal::NotWriter),
+        ] {
+            let outcome = invite_frame(&rig.server, who, withdraw("w")).await;
+            assert_eq!(refused(&outcome), want);
+        }
+        assert!(door.calls().is_empty(), "nothing reached the join half");
+
+        // A card that is open, or not held at all, has no answer to take back.
+        let outcome = ask(&mut rig, withdraw("o")).await;
+        assert_eq!(refused(&outcome), RoomRefusal::InviteNotOpen);
+        let outcome = ask(&mut rig, withdraw("nobody")).await;
+        assert_eq!(refused(&outcome), RoomRefusal::UnknownInvite);
+        assert!(door.calls().is_empty(), "still nothing");
+
+        let outcome = ask(&mut rig, withdraw("w")).await;
+        assert!(matches!(
+            outcome,
+            InviteOutcome::Answered {
+                state: ReceivedState::Withdrawn,
+                ..
+            }
+        ));
+        assert_eq!(door.calls(), vec![format!("withdraw {}", hash("w"))]);
+    }
+
     /// The card carries everything the invite card shows: the inviter as the viewer's own alias
     /// with its declared labels marked unverified, the terms, who was introduced by whom, and
     /// what accepting would sign.
@@ -1843,7 +1937,7 @@ mod invites {
     async fn a_card_shows_the_alias_the_unverified_labels_and_what_accepting_shares() {
         let data = tempfile::tempdir().unwrap();
         let mut cfg = config(true);
-        cfg.rooms.operator = "Lena".to_owned();
+        cfg.rooms.operator = Some("Lena".to_owned());
         cfg.rooms.agent = "lena-agent".to_owned();
         cfg.rooms.domain = "docs".to_owned();
         cfg.model = "unpriced-model".to_owned();
@@ -1984,7 +2078,7 @@ mod invites {
         let shown = cards(ask(&mut rig, InviteAction::ListInvites).await).remove(0);
 
         // The inviter replaced its card: same room, same inviter, another invite.
-        *door.held.lock().unwrap() = vec![received("new", tokens(500))];
+        *door.held.lock() = vec![received("new", tokens(500))];
         let outcome = ask(&mut rig, accept(shown.invite, tokens(5))).await;
         assert_eq!(refused(&outcome), RoomRefusal::UnknownInvite);
         let outcome = ask(&mut rig, answer(shown.invite, InviteChoice::Decline, None)).await;
@@ -1997,13 +2091,13 @@ mod invites {
         // An invite that is no longer waiting cannot be answered either.
         let mut waiting = received("new", tokens(500));
         waiting.state = ReceivedState::Waiting;
-        *door.held.lock().unwrap() = vec![waiting];
+        *door.held.lock() = vec![waiting];
         let outcome = ask(&mut rig, accept(hash("new"), tokens(5))).await;
         assert_eq!(refused(&outcome), RoomRefusal::InviteNotOpen);
         assert!(door.calls().is_empty());
 
         // Control: the card as it stands is answered.
-        *door.held.lock().unwrap() = vec![received("new", tokens(500))];
+        *door.held.lock() = vec![received("new", tokens(500))];
         ask(&mut rig, accept(hash("new"), tokens(5))).await;
         assert_eq!(door.calls().len(), 1);
     }
@@ -2137,7 +2231,7 @@ mod invites {
 
         // The switch turns off while the answer is being judged.
         let off = Arc::clone(&live);
-        *door.during.lock().unwrap() = Some(Box::new(move || off.store(Arc::new(config(false)))));
+        *door.during.lock() = Some(Box::new(move || off.store(Arc::new(config(false)))));
         let outcome = ask(&mut rig, accept(hash("a"), tokens(5))).await;
         assert_eq!(refused(&outcome), RoomRefusal::RoomsOff);
         assert!(door.calls().is_empty());
@@ -2145,7 +2239,7 @@ mod invites {
 
         // The writer is replaced while the answer is being judged.
         let writer = Arc::clone(&rig.server.last_writer_conn_id);
-        *door.during.lock().unwrap() = Some(Box::new(move || writer.store(9, Ordering::SeqCst)));
+        *door.during.lock() = Some(Box::new(move || writer.store(9, Ordering::SeqCst)));
         let outcome = ask(&mut rig, accept(hash("a"), tokens(5))).await;
         assert_eq!(refused(&outcome), RoomRefusal::NotWriter);
         assert!(door.calls().is_empty());
@@ -2184,7 +2278,7 @@ mod invites {
             attach(&rig.server, 3, AttachMode::ReadWrite, ConnectionTier::Peer).await;
         let host = rig.server.shared_room_host().unwrap();
 
-        door.held.lock().unwrap().push(received("a", tokens(100)));
+        door.held.lock().push(received("a", tokens(100)));
         host.invites_changed();
         let DaemonFrame::RoomInvites { cards } = next_frame(&mut rig.writer.rx).await else {
             panic!("the writer is pushed the cards");
@@ -2207,7 +2301,7 @@ mod invites {
         // The same cards again are not pushed; the next real change is the next frame.
         host.invites_changed();
         host.invites_changed();
-        door.held.lock().unwrap().push(received("b", tokens(100)));
+        door.held.lock().push(received("b", tokens(100)));
         host.invites_changed();
         let DaemonFrame::RoomInvites { cards } = next_frame(&mut rig.writer.rx).await else {
             panic!("the writer is pushed the cards");
@@ -2225,7 +2319,7 @@ mod invites {
         // A void card is still the writer's to read, but no decision waits for it.
         let mut void = received("a", tokens(100));
         void.state = ReceivedState::Waiting;
-        door.held.lock().unwrap()[0] = void;
+        door.held.lock()[0] = void;
         host.invites_changed();
         let DaemonFrame::RoomInvites { cards } = next_frame(&mut rig.writer.rx).await else {
             panic!("the writer is pushed the cards");
@@ -2295,5 +2389,260 @@ mod invites {
                 action: InviteAction::ListInvites
             }
         ));
+    }
+}
+
+/// Story 28.1, slice 7: the rooms switch through the real server, with every layer that can
+/// decide, a failed write, another session's membership and a lease that is not the writer's.
+mod switch {
+    use super::*;
+    use crate::adapters::daemon::protocol::SwitchOutcome;
+    use crate::adapters::shared_room::{RoomsLayer, SwitchAction, SwitchRefusal};
+    use crate::domain::models::RoomsSettingSource;
+
+    fn sourced(on: bool, source: RoomsSettingSource) -> AppConfig {
+        AppConfig {
+            rooms_source: source,
+            ..config(on)
+        }
+    }
+
+    async fn ask(server: &AttachServer, who: &mut Attached, action: SwitchAction) -> SwitchOutcome {
+        let frame = ClientFrame::RoomsSwitch { action };
+        server
+            .handle_client_frame_tiered(frame, who.mode, who.tier, who.id)
+            .await;
+        let DaemonFrame::RoomsSwitchResult { outcome } = who.rx.try_recv().expect("an answer")
+        else {
+            panic!("the answer to RoomsSwitch is a RoomsSwitchResult");
+        };
+        assert!(who.rx.try_recv().is_err(), "exactly one answer");
+        outcome
+    }
+
+    fn refusal_of(outcome: SwitchOutcome) -> SwitchRefusal {
+        match outcome {
+            SwitchOutcome::Refused { reason } => reason,
+            SwitchOutcome::Switch { switch } => panic!("expected a refusal, got {switch:?}"),
+        }
+    }
+
+    /// A rig whose switch edits `<dir>/config.toml`.
+    async fn rigged(live: &Arc<ArcSwap<AppConfig>>) -> (Rig, tempfile::TempDir, tempfile::TempDir) {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::new(data.path(), "session-a", live).await;
+        let host = rig.server.shared_room_host().expect("a bound host");
+        assert!(host.bind_config_path(&dir.path().join("config.toml")));
+        (rig, data, dir)
+    }
+
+    fn file_of(dir: &tempfile::TempDir) -> Option<String> {
+        std::fs::read_to_string(dir.path().join("config.toml")).ok()
+    }
+
+    #[tokio::test]
+    async fn turning_rooms_on_writes_the_user_file_and_takes_effect_at_once() {
+        let live = Arc::new(ArcSwap::from_pointee(config(false)));
+        let (mut rig, data, dir) = rigged(&live).await;
+        IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .unwrap();
+        assert_eq!(rig.refused().await, RoomRefusal::RoomsOff);
+
+        let SwitchOutcome::Switch { switch } = ask(
+            &rig.server,
+            &mut rig.writer,
+            SwitchAction::Set { enable: true },
+        )
+        .await
+        else {
+            panic!("turned on");
+        };
+        assert!(switch.enabled);
+        assert_eq!(switch.layer, RoomsLayer::User);
+        let path = dir.path().join("config.toml");
+        assert_eq!(switch.config_path, Some(path.display().to_string()));
+        let written = file_of(&dir).expect("the user file exists");
+        assert!(written.contains("[rooms]") && written.contains("enabled = true"));
+        assert!(live.load().rooms.enabled);
+        assert_eq!(live.load().rooms_source, RoomsSettingSource::User);
+        // Effective with no restart: the very next frame creates a room.
+        created(rig.create().await);
+
+        // Turning it off while this session's agent is in the room is refused, by name, and
+        // writes nothing.
+        let outcome = ask(
+            &rig.server,
+            &mut rig.writer,
+            SwitchAction::Set { enable: false },
+        )
+        .await;
+        assert_eq!(
+            refusal_of(outcome),
+            SwitchRefusal::InRoom {
+                room: NAME.to_owned()
+            }
+        );
+        assert_eq!(file_of(&dir), Some(written));
+        assert!(live.load().rooms.enabled, "still on");
+    }
+
+    #[tokio::test]
+    async fn turning_rooms_off_with_no_room_refuses_the_next_frame() {
+        let live = Arc::new(ArcSwap::from_pointee(config(false)));
+        let (mut rig, data, dir) = rigged(&live).await;
+        IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .unwrap();
+        for enable in [true, false] {
+            let outcome = ask(&rig.server, &mut rig.writer, SwitchAction::Set { enable }).await;
+            assert!(
+                matches!(outcome, SwitchOutcome::Switch { switch } if switch.enabled == enable)
+            );
+        }
+        assert!(file_of(&dir).unwrap().contains("enabled = false"));
+        assert_eq!(rig.refused().await, RoomRefusal::RoomsOff);
+    }
+
+    #[tokio::test]
+    async fn a_member_of_another_session_keeps_rooms_on() {
+        let live = Arc::new(ArcSwap::from_pointee(config(true)));
+        let (mut rig, data, dir) = rigged(&live).await;
+        IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .unwrap();
+        created(rig.create().await);
+        rig.session("session-b").await;
+        let outcome = ask(
+            &rig.server,
+            &mut rig.writer,
+            SwitchAction::Set { enable: false },
+        )
+        .await;
+        assert_eq!(
+            refusal_of(outcome),
+            SwitchRefusal::InOtherSession {
+                room: NAME.to_owned()
+            }
+        );
+        assert_eq!(file_of(&dir), None, "nothing was written");
+        assert!(live.load().rooms.enabled);
+    }
+
+    /// Each layer above the user file decides, whichever way it decides: the answer names it
+    /// and neither the file nor the live setting changes.
+    #[tokio::test]
+    async fn a_higher_layer_is_named_and_nothing_changes() {
+        let layers = [
+            (RoomsSettingSource::Override, RoomsLayer::Override),
+            (RoomsSettingSource::Environment, RoomsLayer::Environment),
+            (
+                RoomsSettingSource::ExplicitFile("/etc/rustain.toml".into()),
+                RoomsLayer::ExplicitFile {
+                    path: Some("/etc/rustain.toml".to_owned()),
+                },
+            ),
+        ];
+        for (source, layer) in layers {
+            for (on, enable) in [(false, true), (true, false)] {
+                let live = Arc::new(ArcSwap::from_pointee(sourced(on, source.clone())));
+                let (mut rig, _data, dir) = rigged(&live).await;
+                let outcome = ask(&rig.server, &mut rig.writer, SwitchAction::Set { enable }).await;
+                assert_eq!(
+                    refusal_of(outcome),
+                    SwitchRefusal::HigherLayer {
+                        layer: layer.clone()
+                    }
+                );
+                assert_eq!(file_of(&dir), None, "{source:?}: no file");
+                assert_eq!(live.load().rooms.enabled, on, "{source:?}: unchanged");
+                // The read says the same, and tells a read-only mirror no path.
+                let local = ConnectionTier::TrustedLocal;
+                let mut mirror = attach(&rig.server, 2, AttachMode::ReadOnly, local).await;
+                let SwitchOutcome::Switch { switch } =
+                    ask(&rig.server, &mut mirror, SwitchAction::Get).await
+                else {
+                    panic!("a mirror reads the switch");
+                };
+                assert_eq!(switch.enabled, on);
+                assert_eq!(switch.config_path, None);
+                if let RoomsLayer::ExplicitFile { path } = &switch.layer {
+                    assert_eq!(*path, None, "the mirror is not told the file's path");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_says_so_and_changes_nothing() {
+        let live = Arc::new(ArcSwap::from_pointee(config(false)));
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(data.path(), "session-a", &live).await;
+        // The configuration path is a directory: it cannot be written.
+        let host = rig.server.shared_room_host().unwrap();
+        assert!(host.bind_config_path(dir.path()));
+        let outcome = ask(
+            &rig.server,
+            &mut rig.writer,
+            SwitchAction::Set { enable: true },
+        )
+        .await;
+        assert_eq!(
+            refusal_of(outcome),
+            SwitchRefusal::NotSaved {
+                config_path: dir.path().display().to_string()
+            }
+        );
+        assert!(!live.load().rooms.enabled, "rooms are still off");
+        assert_eq!(live.load().rooms_source, RoomsSettingSource::Default);
+    }
+
+    /// Only the current trusted-local read-write writer turns the switch; a lease lost after
+    /// dispatch is caught inside the host, before the file is touched.
+    #[tokio::test]
+    async fn only_the_current_writer_turns_the_switch() {
+        let live = Arc::new(ArcSwap::from_pointee(config(false)));
+        let (mut rig, _data, dir) = rigged(&live).await;
+        let local = ConnectionTier::TrustedLocal;
+        let mut mirror = attach(&rig.server, 2, AttachMode::ReadOnly, local).await;
+        let mut peer = attach(&rig.server, 3, AttachMode::ReadWrite, ConnectionTier::Peer).await;
+        let mut replaced = attach(&rig.server, 4, AttachMode::ReadWrite, local).await;
+        let on = SwitchAction::Set { enable: true };
+        for (who, reason) in [
+            (&mut mirror, RoomRefusal::NotWriter),
+            (&mut peer, RoomRefusal::NotTrustedLocal),
+            (&mut replaced, RoomRefusal::NotWriter),
+        ] {
+            let outcome = ask(&rig.server, who, on).await;
+            assert_eq!(refusal_of(outcome), SwitchRefusal::Gate { reason });
+        }
+        let outcome = ask(&rig.server, &mut peer, SwitchAction::Get).await;
+        assert_eq!(
+            refusal_of(outcome),
+            SwitchRefusal::Gate {
+                reason: RoomRefusal::NotTrustedLocal
+            }
+        );
+        assert_eq!(file_of(&dir), None);
+        assert!(!live.load().rooms.enabled);
+
+        let data = tempfile::tempdir().unwrap();
+        let lost = host(data.path(), &live, false);
+        assert!(lost.bind_config_path(&dir.path().join("config.toml")));
+        let lease = WriterLease::authenticated(1);
+        let refused = lost.set_switch(&lease, "session-a", true).unwrap_err();
+        assert_eq!(
+            refused,
+            SwitchRefusal::Gate {
+                reason: RoomRefusal::NotWriter
+            }
+        );
+        assert_eq!(file_of(&dir), None, "the lease was asked before the file");
+
+        // Control: the writer itself turns it on.
+        let outcome = ask(&rig.server, &mut rig.writer, on).await;
+        assert!(matches!(outcome, SwitchOutcome::Switch { switch } if switch.enabled));
     }
 }

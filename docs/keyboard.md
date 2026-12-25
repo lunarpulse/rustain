@@ -39,6 +39,7 @@ Reach: *portable* keys work in every terminal; *extended keyboard* keys need a k
 | `Ctrl+X, Q` | Decisions: open the Needs-you queue (status cue: Needs you) | local, attached | portable |  |
 | `Ctrl+X, J` | Jump to the next agent that needs you (opens its window) | local, attached | portable | not available in an attached session |
 | `Ctrl+X, F` | Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel) | local, attached | portable | not available in an attached session |
+| `Ctrl+X, O` | Open the room, or the door to turn rooms on and create one; a standalone session answers that rooms live in the daemon | local, attached | portable |  |
 | `Ctrl+X, Enter` | Send the composer from any terminal (multi-line safe send) | local, attached | portable |  |
 | `Ctrl+X, Esc` | Close the menu without doing anything | local, attached | portable |  |
 | `Ctrl+X, Ctrl+C` | Close the menu without doing anything | local, attached | portable |  |
@@ -974,3 +975,59 @@ Also inherits: Decisions.
 |---|---|---|---|---|
 | `Enter` | Read the peer thread without adopting its content | local, attached | portable |  |
 | `x` | Dismiss this reply arrival | local, attached | portable |  |
+
+## Room
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Close the room and return to the session; the composer draft is kept | attached | portable |  |
+| `Esc` | Close the room and return to the session; the composer draft is kept | attached | portable |  |
+| `t` | Turn rooms on: opens the confirmation that writes the setting | attached | portable |  |
+| `T` | Turn rooms off once your agent is in no room: opens the confirmation | attached | portable |  |
+| `n` | Open the form for a new room | attached | portable |  |
+| `m` | Open or fold the members block | attached | portable |  |
+| `i` | Invite an agent paired with you, or invite the selected member again | attached | portable |  |
+| `d` | Show or hide the details of the selected entry | attached | portable |  |
+| `W` | Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm | attached | portable |  |
+| `Up` | Select the previous entry, member or picker row | attached | portable |  |
+| `k` | Select the previous entry, member or picker row | attached | portable |  |
+| `Down` | Select the next entry, member or picker row | attached | portable |  |
+| `j` | Select the next entry, member or picker row | attached | portable |  |
+| `Enter` | Act on the selected row; the verb is painted on the row | attached | portable |  |
+| `Ctrl+X` | Open the menu above the room | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the room | attached | portable |  |
+
+## Room form
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Leave the form without creating a room | attached | portable |  |
+| `Esc` | Leave the form without creating a room | attached | portable |  |
+| `Tab` | Move to the next field of the form | attached | portable |  |
+| `Shift+Tab` | Move to the previous field of the form | attached | portable |  |
+| `Up` | Focus the previous agent in the picker | attached | portable |  |
+| `Down` | Focus the next agent in the picker | attached | portable |  |
+| `Space` | Pick or unpick the focused agent; in a text field a space is typed | attached | portable |  |
+| `Enter` | Create the room and invite the picked agents | attached | portable |  |
+| `Backspace` | Delete the last character of the focused field | attached | portable |  |
+| `Ctrl+X` | Open the menu above the form | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without leaving the form | attached | portable |  |
+
+## Turn rooms on
+
+Also inherits: Decisions.
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `y` | Write the rooms setting as shown; it is live at once | attached | portable |  |
+| `n` | Leave the rooms setting as it is | attached | portable |  |
+
+## Room invite
+
+Also inherits: Decisions.
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `y` | Accept the invite with the limit shown; the inviter's machine then confirms | attached | portable |  |
+| `n` | Decline the invite: nothing is joined | attached | portable |  |
+| `l` | Set your limit for the room | attached | portable |  |

@@ -35,11 +35,11 @@ use rustain::adapters::shared_room::{
 use rustain::domain::clock::MockClock;
 use rustain::domain::models::{
     AgentEnvelope, AgentId, AgentMessage, AppConfig, CorrelationId, FeedPosition, FrameOutcome,
-    FrameRefusal, FrameVerdict, MessageKind, PeerId, RelayMode,
+    FrameRefusal, FrameReply, FrameVerdict, MessageKind, PeerId, RelayMode,
 };
 use rustain::domain::ports::{
-    AgentMessageBus, InboundFrame, PeerDeliveryRecord, PeerInteractionRecorder, PeerTransport,
-    RelationshipDeliveryPolicy, TransportRefusalRecord,
+    AgentMessageBus, FrameResponder, InboundFrame, PeerDeliveryRecord, PeerInteractionRecorder,
+    PeerTransport, RelationshipDeliveryPolicy, TransportRefusalRecord,
 };
 use rustain::infrastructure::subagent::{LocalMessageBus, NodeTree};
 use tokio::sync::mpsc;
@@ -266,6 +266,18 @@ fn admit(
     member: &AgentSigner,
     name: &str,
 ) -> EntryHash {
+    admit_via(data, genesis, creator, member, name, None)
+}
+
+/// [`admit`] for a member whose record names `relay`, the one the other members reach it by.
+fn admit_via(
+    data: &Path,
+    genesis: &VerifiedEntry,
+    creator: &AgentSigner,
+    member: &AgentSigner,
+    name: &str,
+    relay: Option<&str>,
+) -> EntryHash {
     let terms = GenesisBody::from_value(&genesis.entry().body, 1)
         .expect("genesis body reads")
         .terms();
@@ -280,7 +292,7 @@ fn admit(
                 body: InviteBody {
                     invitee: member.identity().peer_id.clone(),
                     invitee_key: URL_SAFE_NO_PAD.encode(&member.identity().public_key),
-                    invitee_relay: None,
+                    invitee_relay: relay.map(str::to_owned),
                     terms_digest: terms.digest(),
                     issued_ms: 5,
                 }
@@ -388,6 +400,9 @@ struct Server {
     id: PeerId,
     signer: AgentSigner,
     config: Arc<ArcSwap<AppConfig>>,
+    host: Arc<RoomHost>,
+    /// Where the allowlist lives.
+    workspace: PathBuf,
     ops: Arc<RecordingOps>,
     delivered: mpsc::UnboundedReceiver<String>,
     /// Held so the front door's receipt channel stays open: a closed one refuses the frame.
@@ -425,20 +440,23 @@ async fn server(paired: &[u8], enabled: bool) -> Server {
         )
         .expect("compose ingress"),
     );
+    let room_host = host(data.clone(), &config);
     assert!(ingress.bind_rooms(
         id.clone(),
-        host(data.clone(), &config),
+        Arc::clone(&room_host) as Arc<dyn RoomAuthority>,
         Arc::clone(&ops) as Arc<dyn RoomOps>,
     ));
     let shutdown = CancellationToken::new();
     tokio::spawn(Arc::clone(&ingress).run(shutdown.clone()));
     Server {
+        workspace: tmp.path().to_path_buf(),
         _tmp: tmp,
         data,
         transport,
         id,
         signer: signer(17),
         config,
+        host: room_host,
         ops,
         delivered,
         _domain: domain,
@@ -458,6 +476,9 @@ struct Client {
     signer: AgentSigner,
     next: FeedPosition,
     server: PeerId,
+    /// The server's room host, so a client can have the member hint built before it sends: the
+    /// ingress refuses a room frame until the hint knows the sender.
+    host: Arc<RoomHost>,
 }
 
 impl Client {
@@ -480,10 +501,14 @@ impl Client {
             signer: signer(seed),
             next: FeedPosition::start(),
             server: server.id.clone(),
+            host: Arc::clone(&server.host),
         }
     }
 
     async fn send(&mut self, envelope: AgentEnvelope<serde_json::Value>) -> FrameVerdict {
+        // Builds the hint when it is due and rooms are on; the ingress would do it on a
+        // blocking thread of its own, after refusing this very frame.
+        RoomAuthority::refresh_members(&*self.host);
         let verdict = self
             .transport
             .send_to(&self.server, envelope.clone())
@@ -821,11 +846,12 @@ async fn off() {
             "a stranger is still told nothing"
         );
 
-        // And off again, on the connection that is already open.
+        // And off again, on the connection that is already open. A member that is not paired
+        // has no standing now: it meets the allowlist refusal, as any unadmitted key does.
         server.config.store(Arc::new(AppConfig::default()));
         assert_eq!(
             mina.room(room, pull_op()).await.outcome(),
-            FrameOutcome::Unanswered
+            FrameOutcome::Refused(FrameRefusal::NotAdmitted)
         );
         let named = pat.room(room, pull_op()).await;
         assert_eq!(
@@ -882,6 +908,10 @@ struct Seam {
 }
 
 fn seam(paired: &[u8], scope: PermitScope) -> Seam {
+    seam_with(paired, Arc::new(OpenDoor { scope }))
+}
+
+fn seam_with(paired: &[u8], authority: Arc<dyn RoomAuthority>) -> Seam {
     let tmp = tempfile::tempdir().expect("tempdir");
     write_allowlist(tmp.path(), paired);
     let clock = Arc::new(AtomicI64::new(NOW_MS));
@@ -898,7 +928,7 @@ fn seam(paired: &[u8], scope: PermitScope) -> Seam {
     let (ops, handled) = RecordingOps::new();
     assert!(ingress.bind_rooms(
         local.clone(),
-        Arc::new(OpenDoor { scope }),
+        authority,
         Arc::clone(&ops) as Arc<dyn RoomOps>,
     ));
     let shutdown = CancellationToken::new();
@@ -916,7 +946,125 @@ fn seam(paired: &[u8], scope: PermitScope) -> Seam {
     }
 }
 
+/// An authority with a roster the test edits, a member hint that can be made stale and rebuilt
+/// behind a gate, and a switch that can go off between the ingress's read and the judgment.
+struct Roster {
+    members: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+    learned: parking_lot::Mutex<std::collections::HashSet<PeerId>>,
+    stale: std::sync::atomic::AtomicBool,
+    gate: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    started: mpsc::UnboundedSender<()>,
+    done: mpsc::UnboundedSender<()>,
+    off_on_authorize: std::sync::atomic::AtomicBool,
+}
+
+/// What a test holds of a gated roster: the gate and the two signals of its rebuild.
+struct Rebuild {
+    release: std::sync::mpsc::Sender<()>,
+    started: mpsc::UnboundedReceiver<()>,
+    done: mpsc::UnboundedReceiver<()>,
+}
+
+impl Roster {
+    fn open(members: &[u8]) -> Arc<Self> {
+        let (started, _) = mpsc::unbounded_channel();
+        let (done, _) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            members: parking_lot::Mutex::new(members.iter().map(|seed| peer_of(*seed)).collect()),
+            learned: parking_lot::Mutex::new(Default::default()),
+            stale: std::sync::atomic::AtomicBool::new(false),
+            gate: parking_lot::Mutex::new(None),
+            started,
+            done,
+            off_on_authorize: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Knows nobody until its hint is rebuilt, which blocks until the test releases it; the
+    /// rebuild then learns `learn`.
+    fn gated(learn: &[u8]) -> (Arc<Self>, Rebuild) {
+        let (release, gate) = std::sync::mpsc::channel();
+        let (started, started_rx) = mpsc::unbounded_channel();
+        let (done, done_rx) = mpsc::unbounded_channel();
+        let roster = Arc::new(Self {
+            members: parking_lot::Mutex::new(Default::default()),
+            learned: parking_lot::Mutex::new(learn.iter().map(|seed| peer_of(*seed)).collect()),
+            stale: std::sync::atomic::AtomicBool::new(true),
+            gate: parking_lot::Mutex::new(Some(gate)),
+            started,
+            done,
+            off_on_authorize: std::sync::atomic::AtomicBool::new(false),
+        });
+        (
+            roster,
+            Rebuild {
+                release,
+                started: started_rx,
+                done: done_rx,
+            },
+        )
+    }
+}
+
+impl RoomAuthority for Roster {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn may_open(&self, endpoint: &PeerId) -> bool {
+        self.members.lock().contains(endpoint)
+    }
+
+    fn members_stale(&self) -> bool {
+        self.stale.load(Ordering::SeqCst)
+    }
+
+    fn refresh_members(&self) {
+        let _ = self.started.send(());
+        if let Some(gate) = self.gate.lock().take() {
+            let _ = gate.recv();
+        }
+        let learned = std::mem::take(&mut *self.learned.lock());
+        self.members.lock().extend(learned);
+        self.stale.store(false, Ordering::SeqCst);
+        let _ = self.done.send(());
+    }
+
+    fn authorize(
+        &self,
+        hop: &rustain::adapters::shared_room::wire::VerifiedHop,
+        request: &RoomRequest,
+    ) -> Result<RoomPermit, LinkRefusal> {
+        if self.off_on_authorize.load(Ordering::SeqCst) {
+            return Err(LinkRefusal::RoomsOff);
+        }
+        Ok(RoomPermit {
+            room: request.room,
+            peer: hop.signer().clone(),
+            scope: PermitScope::Member,
+        })
+    }
+}
+
 impl Seam {
+    /// Like `deliver`, but with an answer channel: `Err` on it means nothing was said.
+    async fn deliver_answered(
+        &self,
+        envelope: AgentEnvelope<serde_json::Value>,
+        from: &AgentSigner,
+    ) -> tokio::sync::oneshot::Receiver<FrameReply> {
+        let (responder, verdict) = FrameResponder::channel();
+        self.frames
+            .send(InboundFrame {
+                envelope,
+                peer_id: from.identity().peer_id.clone(),
+                responder: Some(responder),
+            })
+            .await
+            .expect("the ingress is listening");
+        verdict
+    }
+
     async fn deliver(&self, envelope: AgentEnvelope<serde_json::Value>, from: &AgentSigner) {
         self.frames
             .send(InboundFrame {
@@ -1046,6 +1194,210 @@ async fn rate() {
 }
 
 #[tokio::test]
+async fn hint() {
+    in_time(async {
+        let (roster, mut rebuild) = Roster::gated(&[MINA]);
+        let mut seam = seam_with(&[200], roster);
+        let mina = signer(MINA);
+        let frame = seam.room_frame(&mina, &FeedPosition::start());
+
+        // The hint knows nobody yet: the frame is refused, and the rebuild starts off the loop.
+        seam.deliver(frame.clone(), &mina).await;
+        in_time(rebuild.started.recv())
+            .await
+            .expect("a rebuild started");
+        // The rebuild is held open. A paired peer's frame does not wait for it.
+        seam.barrier(200, "during-the-rebuild").await;
+        assert_eq!(seam.ops.count(), 0);
+
+        // Once it is ready, the same frame (its position was not spent) is taken.
+        rebuild.release.send(()).expect("the rebuild is waiting");
+        in_time(rebuild.done.recv())
+            .await
+            .expect("the rebuild finished");
+        seam.deliver(frame, &mina).await;
+        assert_eq!(seam.handled().await, mina.identity().peer_id);
+        seam.shutdown.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rollover() {
+    in_time(async {
+        let room_slots = MAX_PEER_WORKERS - PAIRED_SLOT_RESERVE;
+        let seeds: Vec<u8> = (1..=u8::try_from(room_slots).expect("small")).collect();
+        let roster = Roster::open(&seeds);
+        let mut seam = seam_with(&[200], Arc::clone(&roster) as Arc<dyn RoomAuthority>);
+
+        // Every room slot is taken by a member with two frames ready.
+        let mut second = Vec::new();
+        for seed in &seeds {
+            let from = signer(*seed);
+            let first = seam.room_frame(&from, &FeedPosition::start());
+            second.push(seam.room_frame(&from, &after(&first)));
+            seam.deliver(first, &from).await;
+        }
+        for _ in &seeds {
+            seam.handled().await;
+        }
+
+        // All of them are removed. Their next frame, a second later, starts a new window: the
+        // frame is refused like any unadmitted peer's and the slot is given back with it.
+        roster.members.lock().clear();
+        seam.clock.store(NOW_MS + 1_000, Ordering::SeqCst);
+        for (seed, frame) in seeds.iter().zip(second) {
+            seam.deliver(frame, &signer(*seed)).await;
+        }
+        seam.barrier(200, "after-the-removals").await;
+        assert_eq!(
+            seam.ops.count(),
+            room_slots,
+            "no removed member was served again"
+        );
+
+        // A newly introduced member gets a slot at once. Held by dead slots it would not.
+        let newcomer = signer(150);
+        roster
+            .members
+            .lock()
+            .insert(newcomer.identity().peer_id.clone());
+        let frame = seam.room_frame(&newcomer, &FeedPosition::start());
+        seam.deliver(frame, &newcomer).await;
+        assert_eq!(seam.handled().await, newcomer.identity().peer_id);
+        seam.shutdown.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn became_paired() {
+    in_time(async {
+        let roster = Roster::open(&[MINA]);
+        let mut seam = seam_with(&[200], roster);
+        let mina = signer(MINA);
+        let burst = ROOM_FRAMES_PER_SECOND as usize + 5;
+        let mut frames = Vec::new();
+        let mut position = FeedPosition::start();
+        for _ in 0..(ROOM_FRAMES_PER_SECOND as usize + burst) {
+            let envelope = seam.room_frame(&mina, &position);
+            position = after(&envelope);
+            frames.push(envelope);
+        }
+
+        // A member: one second of frames fills its window.
+        for envelope in frames.iter().take(ROOM_FRAMES_PER_SECOND as usize) {
+            seam.deliver(envelope.clone(), &mina).await;
+            seam.handled().await;
+        }
+
+        // It is paired now. With the next window its next frame gives it a paired slot, which
+        // has no room rate: more than a room window's worth is taken in one second.
+        write_allowlist(seam._tmp.path(), &[200, MINA]);
+        seam.clock.store(NOW_MS + 1_000, Ordering::SeqCst);
+        for envelope in frames.iter().skip(ROOM_FRAMES_PER_SECOND as usize) {
+            seam.deliver(envelope.clone(), &mina).await;
+            seam.handled().await;
+        }
+        assert_eq!(seam.ops.count(), frames.len());
+        seam.shutdown.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn switch_race() {
+    in_time(async {
+        let roster = Roster::open(&[MINA]);
+        roster.off_on_authorize.store(true, Ordering::SeqCst);
+        let seam = seam_with(&[PAT], roster);
+
+        // The switch went off between the ingress's read and the judgment. A paired sender is
+        // told; one that is only introduced hears nothing.
+        let pat = signer(PAT);
+        let envelope = seam.room_frame(&pat, &FeedPosition::start());
+        let told = in_time(seam.deliver_answered(envelope, &pat).await)
+            .await
+            .expect("a paired sender is answered");
+        assert_eq!(
+            told.answer.as_deref(),
+            Some(refused(LinkRefusal::RoomsOff).as_str())
+        );
+        let mina = signer(MINA);
+        let envelope = seam.room_frame(&mina, &FeedPosition::start());
+        let silent = in_time(seam.deliver_answered(envelope, &mina).await).await;
+        assert!(silent.is_err(), "an introduced sender is told nothing");
+        seam.shutdown.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoked() {
+    in_time(async {
+        let mut server = server(&[PAT], false).await;
+        let genesis = create_room(&server.data, "s", &server.signer, 10);
+        let room = genesis.room_id();
+        let mut pat = Client::connect(PAT, &server).await;
+
+        // Rooms off: a paired peer is told so, and holds its slot.
+        let named = pat.room(room, pull_op()).await;
+        assert_eq!(
+            answer_of(&named),
+            Some(refused(LinkRefusal::RoomsOff).as_str())
+        );
+
+        // Revoked, it meets the allowlist refusal for a room frame as for any other kind, and
+        // the same frame can be sent again: nothing of it was committed to the replay window.
+        write_allowlist(&server.workspace, &[]);
+        let to = server.id.clone();
+        let envelope = pat.frame_to(room, &to, pull_op());
+        for _ in 0..2 {
+            let verdict = pat.send(envelope.clone()).await;
+            assert_eq!(
+                verdict.outcome(),
+                FrameOutcome::Refused(FrameRefusal::NotAdmitted)
+            );
+            assert!(
+                verdict.answer().is_none(),
+                "no room answer for a revoked key"
+            );
+        }
+        let ordinary = pat.ordinary(MessageKind::PeerMessage, "x").await;
+        assert_eq!(
+            ordinary.outcome(),
+            FrameOutcome::Refused(FrameRefusal::NotAdmitted)
+        );
+
+        // Paired again, the very same frame is a fresh one: it is answered, so the refusals
+        // above spent no position.
+        write_allowlist(&server.workspace, &[PAT]);
+        let verdict = pat.send(envelope.clone()).await;
+        assert_eq!(
+            answer_of(&verdict),
+            Some(refused(LinkRefusal::RoomsOff).as_str())
+        );
+
+        // With rooms on, a revoked key that is no member meets the same refusal.
+        let mut on = AppConfig::default();
+        on.rooms.enabled = true;
+        server.config.store(Arc::new(on));
+        write_allowlist(&server.workspace, &[]);
+        let to = server.id.clone();
+        let next = pat.frame_to(room, &to, pull_op());
+        let verdict = pat.send(next.clone()).await;
+        assert_eq!(
+            verdict.outcome(),
+            FrameOutcome::Refused(FrameRefusal::NotAdmitted)
+        );
+        assert_eq!(server.ops.count(), 0);
+        assert!(server.delivered.try_recv().is_err());
+        server.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn bootstrap() {
     in_time(async {
         let invite = EntryHash::from_hash(Hash32::of(b"invite"));
@@ -1077,9 +1429,10 @@ async fn bootstrap() {
 // its address changes, its disk does not.
 
 use rustain::adapters::shared_room::{
-    Deadline, InviteBook, InviteRefusal, InviteVoid, MemberState, Monotonic, PairedGrant,
-    PairedKeys, PairedRoutes, ReceivedState, RoomAction, RoomJoin, RoomLink, RoomRefusal,
-    RoomRoute, RoomTransport, SentState, StoreOps, StoreRoutes, Switch, bound_room,
+    Deadline, EntryStatus, InviteBook, InviteRefusal, InviteVoid, Member, MemberState, Monotonic,
+    PairedGrant, PairedKeys, PairedRoutes, Post, ReceivedState, RecordOutcome, RefusalReason,
+    RefusedBody, RoomAction, RoomJoin, RoomLink, RoomRefusal, RoomRoute, RoomSync, RoomTransport,
+    SentState, StoreOps, StoreRoutes, Switch, VoidReason, bound_room, record_outcome,
 };
 use rustain::domain::models::conversation_delivery::WriterLease;
 use rustain::domain::services::pairing::{ClockReading, Hex};
@@ -1208,6 +1561,9 @@ struct Host {
     host: Arc<RoomHost>,
     book: Arc<InviteBook>,
     join: Arc<RoomJoin>,
+    sync: Arc<RoomSync>,
+    /// The clock the link's retries and the sync schedule read.
+    clock: Arc<MockClock>,
     shutdown: CancellationToken,
     _delivered: mpsc::UnboundedReceiver<String>,
     _domain: mpsc::UnboundedReceiver<rustain::domain::events::AppEvent>,
@@ -1232,6 +1588,9 @@ async fn boot(disk: &Disk) -> Host {
         clock.clone(),
         Arc::new(|_| true),
     ));
+    // A daemon builds the hint that admits an introduced member's first frame when it is
+    // composed, not on that frame.
+    host.refresh_members();
     let book = Arc::new(InviteBook::open(&disk.data()).expect("the book opens"));
     let switch: Switch = {
         let config = Arc::clone(&config);
@@ -1244,7 +1603,7 @@ async fn boot(disk: &Disk) -> Host {
         Arc::new(Direct(Arc::clone(&transport))),
         Arc::new(routes),
         switch,
-        clock,
+        clock.clone(),
         Duration::from_secs(3),
     ));
     let join = RoomJoin::new(
@@ -1256,8 +1615,9 @@ async fn boot(disk: &Disk) -> Host {
         disk.mono.clone(),
         disk.retries.clone(),
     );
-    let ops: Arc<dyn RoomOps> =
-        Arc::new(StoreOps::new(Arc::clone(&host), link).with_join(Arc::clone(&join)));
+    let store_ops = StoreOps::new(Arc::clone(&host), link).with_join(Arc::clone(&join));
+    let sync = Arc::clone(store_ops.sync());
+    let ops: Arc<dyn RoomOps> = Arc::new(store_ops);
     let (handler, delivered, domain) = front_door();
     let ingress = Arc::new(
         IrohPeerIngress::with_now(
@@ -1277,6 +1637,8 @@ async fn boot(disk: &Disk) -> Host {
         host,
         book,
         join,
+        sync,
+        clock,
         shutdown,
         _delivered: delivered,
         _domain: domain,
@@ -1481,7 +1843,9 @@ async fn terms_clock() {
                 },
             )
             .expect("the creator changes the topic");
-        kira_disk.mono.advance(Deadline::LIFE);
+        kira_disk
+            .mono
+            .advance(Deadline::LIFE + Duration::from_secs(1));
         for disk in [&mina_disk, &joon_disk] {
             disk.retries.advance(Duration::from_secs(61));
         }
@@ -1624,4 +1988,936 @@ async fn capacity() {
         second.stop().await;
     })
     .await;
+}
+
+// ── Catch-up over real QUIC (Story 28.1, slice 6) ─────────────────────────────────────────────
+//
+// The sync half of each host is driven by the test: one pass is one `cycle`, and a pass ends
+// when every send every host started has finished. The retry clock of each host is its own
+// injected one, so a host that was away owes its statements on the backoff and the test says
+// when the time has passed.
+
+const RELAY: &str = "https://relay.example";
+
+/// Every send every host started has finished.
+async fn drain(hosts: &[&Host]) {
+    for _ in 0..3 {
+        for host in hosts {
+            host.join.settled().await;
+            host.sync.settled().await;
+        }
+    }
+}
+
+/// One pass of `host`'s sync half, and the sends it and the others started.
+async fn pass(host: &Host, all: &[&Host]) {
+    host.sync.cycle().await;
+    drain(all).await;
+}
+
+/// Passes of every host until the exchange has nothing left to say.
+async fn quiesce(hosts: &[&Host]) {
+    for _ in 0..6 {
+        for host in hosts {
+            pass(host, hosts).await;
+        }
+    }
+}
+
+/// Each host looks at the rooms on its disk, as it does when the daemon starts.
+async fn start_all(hosts: &[&Host]) {
+    for host in hosts {
+        host.sync.start().await;
+    }
+    drain(hosts).await;
+}
+
+/// `to` holds the room `from` holds now, bound to `session`.
+fn replicate(from: &Path, to: &Path, session: &str, genesis: &VerifiedEntry) {
+    let source = open(from, genesis);
+    RoomStore::create(to, session, genesis).expect("replica is created");
+    let mut replica = open(to, genesis);
+    for entry in source.set().iter() {
+        if entry.hash() != genesis.hash() {
+            replica.ingest(entry.clone()).expect("entry is replicated");
+        }
+    }
+}
+
+/// `who` writes a chat into its own feed on `data`, behind its host's back.
+fn write_chat(data: &Path, genesis: &VerifiedEntry, who: &AgentSigner, words: &str) {
+    open(data, genesis)
+        .append_local(
+            who,
+            Draft {
+                actor: Actor::Operator,
+                at_ms: 7,
+                kind: Kind::Chat,
+                body: serde_json::json!({ "text": words }),
+            },
+        )
+        .expect("chat is stored");
+}
+
+/// The writer of `host` posts `words`; the post's entry hash.
+fn posted(host: &Host, room: &RoomId, session: &str, words: &str) -> EntryHash {
+    host.host
+        .apply(
+            &lease(),
+            session,
+            RoomAction::Post {
+                text: words.to_owned(),
+            },
+        )
+        .expect("the writer posts");
+    host.host
+        .read_room(room, |store| {
+            store
+                .projected()
+                .posts()
+                .iter()
+                .find(|post| post.text == words)
+                .map(|post| post.entry)
+        })
+        .expect("the room is held")
+        .expect("the post is in the record")
+}
+
+/// The valid posts of the room, in room order.
+fn chats(host: &Host, room: &RoomId) -> Vec<String> {
+    host.host
+        .read_room(room, |store| {
+            store
+                .projected()
+                .posts()
+                .iter()
+                .filter(|post| post.status == EntryStatus::Valid)
+                .map(|post| post.text.clone())
+                .collect()
+        })
+        .expect("the room is held")
+}
+
+/// What `who`'s own evidence says about `entry`, on `host`'s copy.
+fn outcome(host: &Host, room: &RoomId, entry: EntryHash, who: u8) -> RecordOutcome {
+    host.host
+        .read_room(room, |store| {
+            record_outcome(store.projected(), entry, peer_of(who))
+        })
+        .expect("the room is held")
+}
+
+#[tokio::test]
+async fn three_missed() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA, JOON]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let joon_disk = Disk::new(JOON, &[KIRA]);
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon")] {
+            admit_via(
+                &kira_disk.data(),
+                &genesis,
+                &signer(KIRA),
+                &signer(seed),
+                name,
+                Some(RELAY),
+            );
+        }
+        replicate(
+            &kira_disk.data(),
+            &mina_disk.data(),
+            "session-mina",
+            &genesis,
+        );
+        replicate(
+            &kira_disk.data(),
+            &joon_disk.data(),
+            "session-joon",
+            &genesis,
+        );
+        let held_by_joon = open(&joon_disk.data(), &genesis).set().len();
+
+        // The docs host (Joon) is away. Kira writes, Mina reads and answers, Kira reads that.
+        let kira = boot(&kira_disk).await;
+        let mina = boot(&mina_disk).await;
+        introduce(&[&kira, &mina]).await;
+        start_all(&[&kira, &mina]).await;
+        let first = posted(&kira, &room, "session-kira", "A1");
+        quiesce(&[&kira, &mina]).await;
+        let second = posted(&mina, &room, "session-mina", "B1");
+        quiesce(&[&kira, &mina]).await;
+        let third = posted(&kira, &room, "session-kira", "A2");
+        quiesce(&[&kira, &mina]).await;
+        assert_eq!(chats(&mina, &room), ["A1", "B1", "A2"]);
+        assert_eq!(
+            outcome(&kira, &room, first, MINA),
+            RecordOutcome::Stored,
+            "Mina's statement covers the post"
+        );
+        assert_eq!(
+            outcome(&kira, &room, first, JOON),
+            RecordOutcome::Pending,
+            "nothing from the member that is away"
+        );
+
+        // Joon restarts: what it missed is the three entries, and no more.
+        let joon = boot(&joon_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        for host in [&kira, &mina] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        start_all(&[&joon]).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        let (held, waiting) = joon
+            .host
+            .read_room(&room, |store| (store.set().len(), store.pending_len()))
+            .expect("the room is held");
+        assert_eq!(held, held_by_joon + 3, "exactly the three it missed");
+        assert_eq!(waiting, 0);
+        assert_eq!(chats(&joon, &room), ["A1", "B1", "A2"]);
+        for entry in [first, second, third] {
+            assert_eq!(outcome(&kira, &room, entry, JOON), RecordOutcome::Stored);
+        }
+
+        // Joon signs a refusal of the first post: that member's outcome is the refusal, and
+        // Mina's stays stored.
+        open(&joon_disk.data(), &genesis)
+            .append_local(
+                &signer(JOON),
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 9,
+                    kind: Kind::Refused,
+                    body: RefusedBody {
+                        target: first,
+                        reason: RefusalReason::NotMember,
+                    }
+                    .to_value()
+                    .expect("refusal body"),
+                },
+            )
+            .expect("the refusal is signed");
+        quiesce(&[&kira, &mina, &joon]).await;
+        assert_eq!(
+            outcome(&kira, &room, first, JOON),
+            RecordOutcome::Refused(RefusalReason::NotMember)
+        );
+        assert_eq!(outcome(&kira, &room, first, MINA), RecordOutcome::Stored);
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cold_pull() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA, JOON]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let joon_disk = Disk::new(JOON, &[KIRA]);
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon")] {
+            admit_via(
+                &kira_disk.data(),
+                &genesis,
+                &signer(KIRA),
+                &signer(seed),
+                name,
+                Some(RELAY),
+            );
+        }
+        // Joon holds the room as it was admitted; Mina holds two posts more; Kira a third that
+        // nobody else has.
+        replicate(
+            &kira_disk.data(),
+            &joon_disk.data(),
+            "session-joon",
+            &genesis,
+        );
+        write_chat(&kira_disk.data(), &genesis, &signer(KIRA), "P1");
+        write_chat(&kira_disk.data(), &genesis, &signer(KIRA), "P2");
+        replicate(
+            &kira_disk.data(),
+            &mina_disk.data(),
+            "session-mina",
+            &genesis,
+        );
+        write_chat(&kira_disk.data(), &genesis, &signer(KIRA), "P3");
+
+        // Kira is down. Mina and Joon are not paired with each other: the record introduced
+        // them. Both start cold, and the one that has the history serves the other.
+        let mina = boot(&mina_disk).await;
+        let joon = boot(&joon_disk).await;
+        introduce(&[&mina, &joon]).await;
+        start_all(&[&mina, &joon]).await;
+        quiesce(&[&mina, &joon]).await;
+        assert_eq!(chats(&joon, &room), ["P1", "P2"]);
+        assert_eq!(chats(&mina, &room), ["P1", "P2"]);
+
+        // Kira returns: what only it held is taken by both.
+        let kira = boot(&kira_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        for host in [&mina, &joon] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        start_all(&[&kira]).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        for host in [&kira, &mina, &joon] {
+            assert_eq!(chats(host, &room), ["P1", "P2", "P3"]);
+        }
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+    })
+    .await;
+}
+
+/// Append to the creator's feed of `genesis`' room one entry of a kind no profile knows. It
+/// is signed by the creator, on the right chain: only its kind is outside the profile.
+fn plant_unknown_kind(data: &Path, genesis: &VerifiedEntry, creator_seed: u8) {
+    use ed25519_dalek::Signer as _;
+    use std::io::Write as _;
+    let room = genesis.room_id();
+    let feeds = data.join("shared-rooms").join(room.to_hex()).join("feeds");
+    let file = std::fs::read_dir(&feeds)
+        .expect("the feeds directory")
+        .next()
+        .expect("a feed")
+        .expect("a readable entry")
+        .path();
+    let mut entry: serde_json::Value =
+        serde_json::from_slice(genesis.bytes()).expect("the genesis is JSON");
+    entry["kind"] = "wake".into();
+    entry["room"] = room.to_hex().into();
+    entry["membership"] = room.to_hex().into();
+    entry["prev"] = room.to_hex().into();
+    entry["seq"] = 1.into();
+    entry["sig"] = serde_json::Value::Null;
+    let unsigned = serde_json::to_vec(&entry).expect("canonical bytes");
+    let mut message = b"rustain.room.entry.".to_vec();
+    message.push(1);
+    message.extend_from_slice(&(unsigned.len() as u64).to_be_bytes());
+    message.extend_from_slice(&unsigned);
+    let signature = signing_key(creator_seed).sign(&message);
+    entry["sig"] = URL_SAFE_NO_PAD.encode(signature.to_bytes()).into();
+    let mut line = serde_json::to_vec(&entry).expect("canonical bytes");
+    line.push(b'\n');
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .expect("the feed opens")
+        .write_all(&line)
+        .expect("the entry is appended");
+}
+
+#[tokio::test]
+async fn unknown_kind() {
+    in_time(async {
+        // A frame of a room version this build does not implement: the sender is told the
+        // receiver needs another build, and no operation runs.
+        let server = server(&[], true).await;
+        let genesis = create_room(&server.data, "s", &server.signer, 10);
+        admit(
+            &server.data,
+            &genesis,
+            &server.signer,
+            &signer(MINA),
+            "Mina",
+        );
+        let mut mina = Client::connect(MINA, &server).await;
+        let local = mina.signer.identity().peer_id.as_str().to_owned();
+        let text = format!(
+            r#"{{"op":{{"pull":{{"feeds":[],"hashes":[],"max_bytes":1024,"max_objects":8}}}},"room":"{}","to":"{}","v":99}}"#,
+            genesis.room_id().to_hex(),
+            server.id.as_str()
+        );
+        let envelope = mina
+            .signer
+            .sign(
+                AgentId::from_peer_path(&format!("{local}/room-link")).expect("sender"),
+                AgentId::from_peer_path(&format!("{local}/room-link-peer")).expect("recipient"),
+                CorrelationId::new("room-newer".to_owned()),
+                MessageKind::Room,
+                String::new(),
+                mina.next.next_sequence,
+                NOW_MS + 60_000,
+                "nonce-newer".to_owned(),
+                mina.next.prev_hash.clone(),
+                serde_json::Value::String(text),
+            )
+            .expect("the frame signs");
+        let verdict = mina.send(envelope).await;
+        assert_eq!(
+            answer_of(&verdict),
+            Some(refused(LinkRefusal::UnsupportedVersion).as_str())
+        );
+        assert_eq!(server.ops.count(), 0, "no operation ran");
+        server.stop().await;
+
+        // A signed entry outside the profile, found after a restart: the room whose record
+        // holds it is closed, and a room beside it works.
+        let disk = Disk::new(KIRA, &[]);
+        let halted = create_room(&disk.data(), "session-a", &signer(KIRA), 10);
+        let other = create_room(&disk.data(), "session-b", &signer(KIRA), 11);
+        let kira = boot(&disk).await;
+        assert!(kira.host.read_room(&halted.room_id(), |_| ()).is_ok());
+        kira.stop().await;
+        plant_unknown_kind(&disk.data(), &halted, KIRA);
+        let kira = boot(&disk).await;
+        assert!(
+            kira.host.read_room(&halted.room_id(), |_| ()).is_err(),
+            "authority is not evaluated past a kind this build does not know"
+        );
+        let post = |session: &str| {
+            kira.host.apply(
+                &lease(),
+                session,
+                RoomAction::Post {
+                    text: "hello".to_owned(),
+                },
+            )
+        };
+        assert_eq!(post("session-a").unwrap_err(), RoomRefusal::RoomUnreadable);
+        post("session-b").expect("the other room is unaffected");
+        assert!(kira.host.read_room(&other.room_id(), |_| ()).is_ok());
+        kira.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn big_room() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        // The creator's feed is two hundred entries long: past what one frame carries.
+        let mut store = open(&kira_disk.data(), &genesis);
+        for n in 0..200 {
+            store
+                .append_local(
+                    &signer(KIRA),
+                    Draft {
+                        actor: Actor::Operator,
+                        at_ms: 7,
+                        kind: Kind::Chat,
+                        body: serde_json::json!({ "text": format!("note {n}") }),
+                    },
+                )
+                .expect("chat is stored");
+        }
+        drop(store);
+
+        let kira = boot(&kira_disk).await;
+        let mina = boot(&mina_disk).await;
+        introduce(&[&kira, &mina]).await;
+        let invite = kira
+            .join
+            .offer(&room, &peer_of(MINA))
+            .await
+            .expect("a long record can be offered");
+        settle(&[&kira, &mina]).await;
+        mina.join
+            .accept(&invite, "session-mina", tokens(1_000))
+            .await
+            .expect("accepted");
+        settle(&[&mina, &kira, &mina]).await;
+
+        assert_eq!(mina.received(&invite), ReceivedState::Joined);
+        assert_eq!(mina.members(&room), 2);
+        assert_eq!(
+            chats(&mina, &room).len(),
+            200,
+            "the whole proof came, page by page"
+        );
+        kira.stop().await;
+        mina.stop().await;
+    })
+    .await;
+}
+
+/// The members and posts of `host`'s copy of `room`.
+fn summary(host: &Host, room: &RoomId) -> (Vec<Member>, Vec<Post>) {
+    host.host
+        .read_room(room, |store| {
+            let projection = store.projected();
+            (projection.members().to_vec(), projection.posts().to_vec())
+        })
+        .expect("the room is held")
+}
+
+#[tokio::test]
+async fn removal_orders() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA, JOON, PAT]);
+        let others: Vec<Disk> = [MINA, JOON, PAT]
+            .into_iter()
+            .map(|seed| Disk::new(seed, &[KIRA]))
+            .collect();
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon"), (PAT, "Pat")] {
+            admit_via(
+                &kira_disk.data(),
+                &genesis,
+                &signer(KIRA),
+                &signer(seed),
+                name,
+                Some(RELAY),
+            );
+        }
+        for (disk, session) in others
+            .iter()
+            .zip(["session-mina", "session-joon", "session-pat"])
+        {
+            replicate(&kira_disk.data(), &disk.data(), session, &genesis);
+        }
+        let [mina_disk, joon_disk, pat_disk] = [&others[0], &others[1], &others[2]];
+
+        let kira = boot(&kira_disk).await;
+        let mina = boot(mina_disk).await;
+        let joon = boot(joon_disk).await;
+        let first = [&kira, &mina, &joon];
+        introduce(&first).await;
+        start_all(&first).await;
+
+        // Concurrent: the creator removes Mina while Mina posts, neither having read the other.
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::Remove {
+                    target: peer_of(MINA),
+                },
+            )
+            .expect("the creator removes Mina");
+        posted(&mina, &room, "session-mina", "concurrent");
+
+        // Joon reads the post, then the removal.
+        pass(&mina, &first).await;
+        pass(&joon, &first).await;
+        assert_eq!(chats(&joon, &room), ["concurrent"]);
+        pass(&kira, &first).await;
+        pass(&joon, &first).await;
+        assert!(chats(&joon, &room).is_empty(), "the removal voids the post");
+
+        // Pat is late: it reads the removal from Kira first, and the post, which it can no
+        // longer have from Mina, from Joon.
+        let pat = boot(pat_disk).await;
+        let all = [&kira, &mina, &joon, &pat];
+        introduce(&all).await;
+        for host in [&kira, &joon] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        start_all(&[&pat]).await;
+        pass(&kira, &all).await;
+        pass(&pat, &all).await;
+        assert!(
+            summary(&pat, &room).1.is_empty(),
+            "only the removal has arrived"
+        );
+        pass(&joon, &all).await;
+        pass(&pat, &all).await;
+        quiesce(&[&kira, &joon, &pat]).await;
+
+        let (joon_members, joon_posts) = summary(&joon, &room);
+        let (pat_members, pat_posts) = summary(&pat, &room);
+        assert_eq!(joon_members, pat_members);
+        assert_eq!(joon_posts, pat_posts);
+        assert_eq!(joon_posts.len(), 1);
+        assert!(matches!(
+            joon_posts[0].status,
+            EntryStatus::Void(found) if found.reason == VoidReason::Removed
+        ));
+        assert!(joon_members.iter().any(|member| {
+            member.peer == peer_of(MINA) && matches!(member.state, MemberState::Removed { .. })
+        }));
+        for host in [kira, mina, joon, pat] {
+            host.stop().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn terms_orders() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let joon_disk = Disk::new(JOON, &[KIRA]);
+        let answered_first = create_room(&kira_disk.data(), "session-kira-1", &signer(KIRA), 10);
+        let terms_first = create_room(&kira_disk.data(), "session-kira-2", &signer(KIRA), 11);
+        let (one, two) = (answered_first.room_id(), terms_first.room_id());
+        for (genesis, session) in [
+            (&answered_first, "session-joon-1"),
+            (&terms_first, "session-joon-2"),
+        ] {
+            admit_via(
+                &kira_disk.data(),
+                genesis,
+                &signer(KIRA),
+                &signer(JOON),
+                "Joon",
+                Some(RELAY),
+            );
+            replicate(&kira_disk.data(), &joon_disk.data(), session, genesis);
+        }
+        let kira = boot(&kira_disk).await;
+        let mina = boot(&mina_disk).await;
+        let joon = boot(&joon_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        start_all(&[&kira, &mina, &joon]).await;
+
+        // Room one: Mina's acceptance reaches Kira, and then the terms change.
+        let invite_one = kira
+            .join
+            .offer(&one, &peer_of(MINA))
+            .await
+            .expect("offered");
+        settle(&[&kira, &mina]).await;
+        mina.join
+            .accept(&invite_one, "session-mina-1", tokens(1_000))
+            .await
+            .expect("accepted");
+        settle(&[&mina, &kira, &mina]).await;
+        assert_eq!(mina.received(&invite_one), ReceivedState::Joined);
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira-1",
+                RoomAction::Terms {
+                    topic: "ship the changelog".to_owned(),
+                    budget: tokens(100_000),
+                },
+            )
+            .expect("the creator changes the topic");
+
+        // Room two: the terms change, and then Mina's acceptance reaches Kira.
+        let invite_two = kira
+            .join
+            .offer(&two, &peer_of(MINA))
+            .await
+            .expect("offered");
+        settle(&[&kira, &mina]).await;
+        kira.stop().await;
+        mina.join
+            .accept(&invite_two, "session-mina-2", tokens(1_000))
+            .await
+            .expect("accepted");
+        settle(&[&mina]).await;
+        let kira = boot(&kira_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira-2",
+                RoomAction::Terms {
+                    topic: "ship the changelog".to_owned(),
+                    budget: tokens(100_000),
+                },
+            )
+            .expect("the creator changes the topic");
+        mina_disk.retries.advance(Duration::from_secs(61));
+        mina.join.tick().await;
+        settle(&[&mina, &kira, &joon]).await;
+        assert_eq!(
+            mina.received(&invite_two),
+            ReceivedState::Refused(InviteRefusal::TermsChanged)
+        );
+
+        // However the two arrived, every member holding the room ends with the same record.
+        start_all(&[&kira]).await;
+        for host in [&mina, &joon] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        quiesce(&[&kira, &mina, &joon]).await;
+        let record = |host: &Host, room: &RoomId| {
+            host.host
+                .read_room(room, |store| {
+                    let projection = store.projected();
+                    (
+                        projection.members().to_vec(),
+                        projection.terms().0.digest(),
+                        projection.invites().to_vec(),
+                        projection.refusals().to_vec(),
+                    )
+                })
+                .expect("the room is held")
+        };
+        for room in [&one, &two] {
+            assert_eq!(record(&kira, room), record(&joon, room));
+        }
+        assert_eq!(kira.members(&one), 3, "Mina joined the first room");
+        assert_eq!(joon.members(&one), 3);
+        assert_eq!(kira.members(&two), 2, "and never the second");
+        assert_eq!(joon.members(&two), 2);
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+    })
+    .await;
+}
+
+// ── The production send path over a real relay (review L-03) ──────────────────────────────────
+
+/// The frame a host sends through `IrohRoomTransport`, `send_room_frame` and the real route
+/// source, over a self-hosted relay: it arrives and is answered, no route, pin, address,
+/// cached connection or journal line is left on the sender, and a route whose relay the
+/// sender did not configure is refused before anything is dialed. (A key that is not the
+/// peer's cannot be made into a route at all: `link_tests` pins that.)
+#[cfg(all(feature = "relay-server", feature = "p2p-test-utils", debug_assertions))]
+mod production_send {
+    use super::*;
+    use rustain::adapters::cli::relay::serve::{ServeArgs, ServePlan};
+    use rustain::adapters::relay_config::load_workspace_relay_config;
+    use rustain::adapters::relay_server::{RelayExit, serve, spawn_relay};
+    use rustain::adapters::shared_room::{RoomLink, SendError, StoreRoutes, Switch};
+    use rustain::domain::clock::SystemClock;
+    use rustain::domain::models::FrameReply;
+    use rustain::domain::ports::{PeerAddress, PeerTransportError};
+    use rustain::domain::services::peer_reach_filter::describe_reach;
+    use rustain::infrastructure::paths::workspace_relay_config_path;
+    use rustain::infrastructure::runtime::peer_bridge::{IrohRoomTransport, WorkspacePairedRoutes};
+
+    const SENDER: u8 = 81;
+    const MEMBER: u8 = 82;
+    const OUTSIDER: u8 = 83;
+
+    fn serve_args(cert: &Path, key: &Path, https: Option<String>) -> ServeArgs {
+        ServeArgs {
+            http_addr: Some("127.0.0.1:0".to_owned()),
+            https_addr: Some(https.unwrap_or_else(|| "127.0.0.1:0".to_owned())),
+            quic_addr: Some("127.0.0.1:0".to_owned()),
+            hostname: Some("127.0.0.1".to_owned()),
+            cert: Some(cert.to_path_buf()),
+            key: Some(key.to_path_buf()),
+            dev: false,
+            print_service_unit: false,
+            admission_workspace: None,
+            open: true,
+        }
+    }
+
+    /// The files under `root` with their sizes.
+    fn tree(root: &Path) -> Vec<(String, u64)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64)>) {
+            let Ok(items) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for item in items.flatten() {
+                let meta = item.metadata().expect("metadata reads");
+                if meta.is_dir() {
+                    walk(&item.path(), root, out);
+                } else {
+                    let path = item.path();
+                    let name = path.strip_prefix(root).expect("under root").display();
+                    out.push((name.to_string(), meta.len()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    /// This endpoint's first own address that names a relay: the wait is on the address
+    /// watcher's event, never on a delay.
+    async fn await_relay_address(transport: &IrohPeerTransport) -> PeerAddress {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let watcher = transport.republish_address_on_change(cancel.clone(), move |address| {
+            let _ = tx.send(address);
+        });
+        tokio::pin!(watcher);
+        loop {
+            tokio::select! {
+                () = &mut watcher => panic!("the watcher ended before a relay was established"),
+                received = rx.recv() => {
+                    let address = received.expect("the watcher sink is alive");
+                    if describe_reach(&address)
+                        .iter()
+                        .any(|rendered| rendered.starts_with("relay "))
+                    {
+                        cancel.cancel();
+                        return address;
+                    }
+                }
+            }
+        }
+    }
+
+    fn request(room: RoomId, to: PeerId, genesis: &VerifiedEntry) -> RoomRequest {
+        RoomRequest {
+            version: 1,
+            room,
+            to,
+            op: RoomOp::Push {
+                entries: vec![ObjectBytes::entry(genesis.bytes().to_vec()).expect("an entry")],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_room_frame_crosses_the_relay_and_leaves_nothing_behind() {
+        in_time(async {
+            let tls = tempfile::tempdir().expect("tls dir");
+            let certificate = rcgen::generate_simple_self_signed(vec![
+                "localhost".to_owned(),
+                "127.0.0.1".to_owned(),
+            ])
+            .expect("a self-signed certificate");
+            let (cert, key) = (tls.path().join("relay.crt"), tls.path().join("relay.key"));
+            std::fs::write(&cert, certificate.cert.pem()).expect("certificate");
+            std::fs::write(&key, certificate.signing_key.serialize_pem()).expect("key");
+            let relay = spawn_relay(&ServePlan::resolve(&serve_args(&cert, &key, None)).unwrap())
+                .await
+                .expect("our own relay starts");
+            let bound = relay.https_addr().expect("the relay listener is bound");
+            let url = ServePlan::resolve(&serve_args(&cert, &key, Some(bound.to_string())))
+                .expect("a plan naming the bound port")
+                .shareable_url()
+                .expect("the URL its own client keeps");
+
+            // The sender's workspace configures that relay and nothing else.
+            let workspace = tempfile::tempdir().expect("workspace");
+            let config = workspace_relay_config_path(workspace.path());
+            std::fs::create_dir_all(config.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &config,
+                serde_json::json!({ "mode": "configured", "relays": [url] }).to_string(),
+            )
+            .expect("relay.json");
+            let mode = || load_workspace_relay_config(&config).mode();
+
+            // The member's host is on the relay and answers what arrives.
+            let member = Arc::new(
+                IrohPeerTransport::bind_without_direct_paths(
+                    signing_key(MEMBER).to_bytes(),
+                    HashMap::new(),
+                    &mode(),
+                )
+                .await
+                .expect("bind the member"),
+            );
+            let mut inbound = member.inbound().expect("inbound");
+            await_relay_address(&member).await;
+            let receive = tokio::spawn(async move {
+                let mut frame = inbound.recv().await.expect("a frame arrives");
+                let responder = frame.responder.take().expect("an answer channel");
+                responder.answer(FrameReply {
+                    outcome: FrameOutcome::Accepted,
+                    expected: None,
+                    answer: Some(accepted()),
+                });
+                frame.envelope
+            });
+
+            // The sender's room: the member is named by the relay it reaches, an outsider by
+            // one the sender did not configure.
+            let data = tempfile::tempdir().expect("data dir");
+            let creator = signer(SENDER);
+            let genesis = create_room(data.path(), "session-send", &creator, 1);
+            admit_via(
+                data.path(),
+                &genesis,
+                &creator,
+                &signer(MEMBER),
+                "Mina",
+                Some(&url),
+            );
+            admit_via(
+                data.path(),
+                &genesis,
+                &creator,
+                &signer(OUTSIDER),
+                "Pat",
+                Some("https://not-configured.example/"),
+            );
+            let live = rooms_config(true);
+            let rooms = host(data.path().to_path_buf(), &live);
+            let sender = Arc::new(
+                IrohPeerTransport::bind_without_direct_paths(
+                    signing_key(SENDER).to_bytes(),
+                    HashMap::new(),
+                    &mode(),
+                )
+                .await
+                .expect("bind the sender"),
+            );
+            let switch: Switch = Arc::new(|| true);
+            let link = RoomLink::new(
+                creator.clone(),
+                Arc::new(IrohRoomTransport(Arc::clone(&sender))),
+                Arc::new(StoreRoutes::new(
+                    rooms,
+                    Arc::new(WorkspacePairedRoutes::new(workspace.path().to_path_buf())),
+                )),
+                switch,
+                Arc::new(SystemClock::default()),
+                WAIT,
+            );
+            // Every read of the authority takes the roster lock (`.rustain/p2p.json.lock`, the
+            // decision's own barrier), so the lock file belongs to the baseline: one ordinary
+            // read first, then the trees that a send must leave as they are.
+            let _ =
+                rustain::adapters::peer_authority::admission(workspace.path(), &peer_of(MEMBER));
+            let (files, rooms_dir) = (tree(workspace.path()), tree(data.path()));
+            let nothing_left = |sender: &IrohPeerTransport, who: &PeerId| {
+                assert!(!sender.has_route(who), "no route was installed");
+                assert!(sender.route_rev(who).is_none());
+            };
+
+            // A member reached through the configured relay: it arrives, signed as a room
+            // frame, and the answer is the member's.
+            let to = request(genesis.room_id(), peer_of(MEMBER), &genesis);
+            let route = link.route(&to).await.expect("a current member");
+            assert_eq!(route.relay(), url);
+            let reply = link.send(&route, to).await.expect("the frame is answered");
+            assert_eq!(reply, RoomReply::Accepted);
+            let envelope = receive.await.expect("the member's task");
+            assert_eq!(envelope.header.kind, MessageKind::Room);
+            nothing_left(&sender, &peer_of(MEMBER));
+            assert_eq!(
+                sender.active_connection_count().await,
+                0,
+                "no cached connection"
+            );
+            assert_eq!(
+                tree(workspace.path()),
+                files,
+                "no pin, address or journal line"
+            );
+            assert_eq!(tree(data.path()), rooms_dir, "the room itself is untouched");
+
+            // A member whose only relay is one this host did not configure: refused by the
+            // transport before any dial.
+            let to = request(genesis.room_id(), peer_of(OUTSIDER), &genesis);
+            let route = link.route(&to).await.expect("a current member");
+            let refused = link.send(&route, to).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(SendError::Transport(PeerTransportError::Address(_)))
+                ),
+                "{refused:?}"
+            );
+            nothing_left(&sender, &peer_of(OUTSIDER));
+            assert_eq!(sender.active_connection_count().await, 0);
+            assert_eq!(tree(workspace.path()), files);
+
+            sender.shutdown().await.expect("shutdown the sender");
+            member.shutdown().await.expect("shutdown the member");
+            assert_eq!(
+                serve(relay, std::future::ready(())).await,
+                RelayExit::Cancelled
+            );
+        })
+        .await;
+    }
 }

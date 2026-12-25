@@ -85,6 +85,8 @@ pub struct IrohPeerIngress {
     /// The shared-room front door (Story 28.1). Empty by default: with nothing bound a room
     /// frame is refused exactly like a kind this build has never heard of.
     rooms: std::sync::OnceLock<RoomFrontDoor>,
+    /// Set while a rebuild of the room authority's member hint runs on a blocking thread.
+    hint_refreshing: std::sync::atomic::AtomicBool,
 }
 
 /// What ingress needs to dispatch a room frame (AD-2803): this host's own identity for the
@@ -99,20 +101,34 @@ struct RoomFrontDoor {
 struct Slot {
     sender: mpsc::Sender<InboundFrame>,
     scope: SlotScope,
+    window: RateWindow,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotScope {
     /// The peer is paired: its slot stays for the life of the ingress, as before.
     Paired,
     /// The peer is not paired and is a member of a room of this host: bounded, rate-limited,
     /// and given back when idle.
-    Room(RateWindow),
+    Room,
+}
+
+/// What a slot's window made of one frame.
+#[derive(PartialEq, Eq)]
+enum Take {
+    /// Inside the current one-second window.
+    Within,
+    /// The first frame of a new window: the slot's standing is judged again.
+    Rolled,
+    /// A room slot over its rate: the frame is dropped before any state is read.
+    Over,
 }
 
 /// Frames taken in the current one-second window, on the ingress clock.
 struct RateWindow {
     started_ms: i64,
     taken: u32,
+    /// The last frame this slot took. A dropped frame does not move it.
     last_ms: i64,
 }
 
@@ -125,26 +141,27 @@ impl RateWindow {
         }
     }
 
-    fn take(&mut self, now_ms: i64) -> bool {
-        self.last_ms = now_ms;
+    fn take(&mut self, now_ms: i64, limited: bool) -> Take {
         // A clock that went backwards opens a new window rather than freezing the old one.
-        if now_ms < self.started_ms || now_ms - self.started_ms >= 1_000 {
+        let rolled = now_ms < self.started_ms || now_ms - self.started_ms >= 1_000;
+        if rolled {
             self.started_ms = now_ms;
             self.taken = 0;
         }
-        if self.taken >= ROOM_FRAMES_PER_SECOND {
-            return false;
+        if limited && self.taken >= ROOM_FRAMES_PER_SECOND {
+            return Take::Over;
         }
-        self.taken += 1;
-        true
+        self.taken = self.taken.saturating_add(1);
+        self.last_ms = now_ms;
+        if rolled { Take::Rolled } else { Take::Within }
     }
 }
 
 impl Slot {
     fn is_free(&self, now_ms: i64) -> bool {
         self.sender.is_closed()
-            || matches!(&self.scope, SlotScope::Room(window)
-                if now_ms.saturating_sub(window.last_ms) >= ROOM_SLOT_IDLE_MS)
+            || (self.scope == SlotScope::Room
+                && now_ms.saturating_sub(self.window.last_ms) >= ROOM_SLOT_IDLE_MS)
     }
 }
 
@@ -213,6 +230,7 @@ impl IrohPeerIngress {
             now: Arc::new(now),
             conversation: std::sync::OnceLock::new(),
             rooms: std::sync::OnceLock::new(),
+            hint_refreshing: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -317,9 +335,12 @@ impl IrohPeerIngress {
             // that has been idle for a minute is given back the same way.
             let now = (self.now)();
             workers.retain(|_, slot| !slot.is_free(now));
+            // The workers that ended are finished tasks: take their cells out of the set.
+            while tasks.try_join_next().is_some() {}
 
             let total = workers.len();
-            let slot = match workers.entry(frame.peer_id.clone()) {
+            let peer = frame.peer_id.clone();
+            let slot = match workers.entry(peer.clone()) {
                 Entry::Occupied(slot) => slot.into_mut(),
                 Entry::Vacant(vacant) => {
                     match self.open_slot(total, &frame, now, &mut tasks).await {
@@ -329,17 +350,35 @@ impl IrohPeerIngress {
                 }
             };
 
-            if let SlotScope::Room(window) = &mut slot.scope
-                && !window.take(now)
-            {
+            let take = slot.window.take(now, slot.scope == SlotScope::Room);
+            if take == Take::Over {
                 tracing::warn!(
-                    peer = %frame.peer_id,
+                    peer = %peer,
                     "peer frame dropped: this room endpoint is over its frame rate"
                 );
                 continue;
             }
+            // A slot's standing is decided when it is opened and again once per window: a peer
+            // that was revoked or removed does not keep an unlimited or unbounded slot, and one
+            // that has become paired gets a paired slot with its next frame.
+            let mut doomed = false;
+            if take == Take::Rolled {
+                let is_room_frame = frame.envelope.header.kind == MessageKind::Room;
+                if self.dialable(&peer).await {
+                    slot.scope = SlotScope::Paired;
+                } else if is_room_frame && self.room_member(&peer) {
+                    slot.scope = SlotScope::Room;
+                } else {
+                    // No standing left. This frame still reaches the worker, which refuses it
+                    // as any frame from a peer that is not admitted; the slot ends with it.
+                    doomed = true;
+                }
+            }
             if let Err(error) = slot.sender.try_send(frame) {
                 tracing::warn!(error = %error, "peer frame refused: peer queue is full");
+            }
+            if doomed {
+                workers.remove(&peer);
             }
         }
 
@@ -400,25 +439,54 @@ impl IrohPeerIngress {
                 );
                 return None;
             }
-            let authority = Arc::clone(&door.authority);
-            let endpoint = frame.peer_id.clone();
-            let may_open = tokio::task::spawn_blocking(move || authority.may_open(&endpoint)).await;
-            if !matches!(may_open, Ok(true)) {
+            // Answered from the hint as it is; a stale one is rebuilt on a blocking thread this
+            // loop does not wait for. Until the hint knows the peer the frame is refused.
+            self.refresh_member_hint(door);
+            if !door.authority.may_open(&frame.peer_id) {
                 tracing::warn!(
                     peer = %frame.peer_id,
                     "room frame refused before a worker slot was created: not a room member"
                 );
                 return None;
             }
-            SlotScope::Room(RateWindow::new(now))
+            SlotScope::Room
         };
         let depth = match scope {
             SlotScope::Paired => PEER_QUEUE_DEPTH,
-            SlotScope::Room(_) => ROOM_QUEUE_DEPTH,
+            SlotScope::Room => ROOM_QUEUE_DEPTH,
         };
         let (sender, receiver) = mpsc::channel(depth);
         tasks.spawn(peer_worker(Arc::clone(self), receiver));
-        Some(Slot { sender, scope })
+        Some(Slot {
+            sender,
+            scope,
+            window: RateWindow::new(now),
+        })
+    }
+
+    /// Whether the room authority takes `peer` for a current member of a room of this host,
+    /// asking for a rebuild of its hint first when it is due. Never waits for the rebuild.
+    fn room_member(self: &Arc<Self>, peer: &PeerId) -> bool {
+        let Some(door) = self.rooms.get() else {
+            return false;
+        };
+        self.refresh_member_hint(door);
+        door.authority.may_open(peer)
+    }
+
+    /// Rebuild the authority's member hint on a blocking thread, if it is due and no rebuild
+    /// is running. The dispatch loop never reads a room and never waits for this.
+    fn refresh_member_hint(self: &Arc<Self>, door: &RoomFrontDoor) {
+        use std::sync::atomic::Ordering;
+        if !door.authority.members_stale() || self.hint_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let authority = Arc::clone(&door.authority);
+        let ingress = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            authority.refresh_members();
+            ingress.hint_refreshing.store(false, Ordering::Release);
+        });
     }
 
     /// Report suppressed refusal volume to the log. ⛔ Never to the journal.
@@ -565,11 +633,18 @@ impl IrohPeerIngress {
         // judged by its own rules: pairing is one input, not the gate (AD-2803). With no room
         // host bound it falls through, and is refused as any other kind this ingress does not
         // carry.
+        //
+        // Pairing is not the only standing: a sender that is not paired is a room sender only
+        // while rooms are on and it is a current member of a room of this host. Anyone else —
+        // rooms off, a revoked or unknown key — meets the allowlist refusal below, with its
+        // answer, its durable row and its replay window exactly as for any other kind.
         if frame.envelope.header.kind == MessageKind::Room
             && let Some(door) = self.rooms.get()
         {
             let paired = matches!(verdict, PeerDialVerdict::Admit);
-            return self.admit_room(door, frame, paired).await;
+            if paired || door.authority.may_open(&frame.peer_id) {
+                return self.admit_room(door, frame, paired).await;
+            }
         }
 
         match verdict {
@@ -713,6 +788,8 @@ impl IrohPeerIngress {
         };
         let permit = match verdict {
             Ok(permit) => permit,
+            // The switch went off after it was read above: only a paired sender is told.
+            Err(LinkRefusal::RoomsOff) if !paired => return None,
             Err(refusal) => return Some(RoomReply::Refused(refusal)),
         };
         // Pairing alone gives no room access; it is the one thing a bootstrap needs besides

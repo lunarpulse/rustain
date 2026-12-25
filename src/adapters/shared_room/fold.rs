@@ -48,6 +48,11 @@ pub enum SetError {
     OtherRoom,
 }
 
+/// Head statements one attester may have kept at once. Honest statements only grow, so one
+/// replaces the last; the rest are statements that name incomparable positions (a fork), and a
+/// hostile attester cannot make a host keep more.
+pub const MAX_STATEMENTS_PER_ATTESTER: usize = 4;
+
 /// Every verified entry and head statement a host holds for one room. Insertion is idempotent
 /// and its order never shows: the set is keyed by entry hash.
 #[derive(Clone, Debug)]
@@ -57,7 +62,7 @@ pub struct VerifiedSet {
     terms: Terms,
     creator: MemberDescriptor,
     entries: BTreeMap<EntryHash, VerifiedEntry>,
-    heads: BTreeMap<PeerId, VerifiedHeads>,
+    heads: BTreeMap<PeerId, Vec<VerifiedHeads>>,
 }
 
 impl VerifiedSet {
@@ -108,25 +113,63 @@ impl VerifiedSet {
         }
     }
 
-    /// Add a head statement. One statement per attester is kept: the later by `at_ms`, then by
-    /// hash, so the choice does not depend on arrival order. `true` when it was kept.
+    /// Add a head statement. A statement is ranked by the positions it names, never by its
+    /// clock: it replaces a held one of its attester when it reaches every position that one
+    /// names, and it is dropped when a held one replaces it. `true` when it was kept.
     ///
     /// # Errors
     ///
     /// The statement belongs to another room.
     pub fn insert_heads(&mut self, heads: VerifiedHeads) -> Result<bool, SetError> {
+        match self.heads_after(&heads)? {
+            Some(kept) => {
+                self.heads.insert(heads.attester().clone(), kept);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The statements `heads`' attester would have kept after `heads` arrived, or `None` when
+    /// it changes nothing: it is held already, an older statement of the same positions wins,
+    /// or the attester has as many incomparable statements as are kept.
+    ///
+    /// # Errors
+    ///
+    /// The statement belongs to another room.
+    pub(super) fn heads_after(
+        &self,
+        heads: &VerifiedHeads,
+    ) -> Result<Option<Vec<VerifiedHeads>>, SetError> {
         if *heads.room() != self.room {
             return Err(SetError::OtherRoom);
         }
-        if self
+        let held = self
             .heads
             .get(heads.attester())
-            .is_some_and(|held| held.rank() >= heads.rank())
+            .map_or(&[][..], Vec::as_slice);
+        if held
+            .iter()
+            .any(|old| old.hash() == heads.hash() || old.replaces(heads))
         {
-            return Ok(false);
+            return Ok(None);
         }
-        self.heads.insert(heads.attester().clone(), heads);
-        Ok(true)
+        let mut kept: Vec<VerifiedHeads> = held
+            .iter()
+            .filter(|old| !heads.replaces(old))
+            .cloned()
+            .collect();
+        if kept.len() >= MAX_STATEMENTS_PER_ATTESTER {
+            return Ok(None);
+        }
+        kept.push(heads.clone());
+        kept.sort_by_key(VerifiedHeads::hash);
+        Ok(Some(kept))
+    }
+
+    /// Replace the statements kept for `attester` by `kept`, as [`Self::heads_after`] made them.
+    pub(super) fn set_heads(&mut self, attester: PeerId, kept: Vec<VerifiedHeads>) {
+        self.heads.insert(attester, kept);
     }
 
     #[must_use]
@@ -149,9 +192,9 @@ impl VerifiedSet {
         self.entries.values()
     }
 
-    /// The kept head statements, one per attester.
+    /// The kept head statements: normally one per attester.
     pub fn heads(&self) -> impl Iterator<Item = &VerifiedHeads> {
-        self.heads.values()
+        self.heads.values().flatten()
     }
 }
 
@@ -242,6 +285,11 @@ pub struct Member {
     pub invited_by: Option<PeerId>,
     pub invite: Option<EntryHash>,
     pub state: MemberState,
+    /// Whether the membership still takes one of the room's places. It does until the creator
+    /// removes the member or a valid creator entry has the member's `leave` in its causal
+    /// past: the rule that judges a join against the cap and a removal against its target. A
+    /// `leave` that only stands on a fork branch ends admission (`state`) and holds its place.
+    pub holds_place: bool,
     /// The `seq` from which the member's feed is void because it forked.
     pub equivocated: Option<u64>,
 }
@@ -358,6 +406,25 @@ impl Projection {
         self.members
             .iter()
             .find(|member| member.peer == *peer && member.state == MemberState::Current)
+    }
+
+    /// Places in use: the memberships that hold one, the creator's included.
+    #[must_use]
+    pub fn places_held(&self) -> usize {
+        self.members
+            .iter()
+            .filter(|member| member.holds_place)
+            .count()
+    }
+
+    /// Whether `peer` holds a place, so that the creator can still remove it and a join must
+    /// count it. True for a current member, and for one whose `leave` is not yet in the past
+    /// of any valid creator entry.
+    #[must_use]
+    pub fn holds_place(&self, peer: &PeerId) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.peer == *peer && member.holds_place)
     }
 
     /// The membership a post's author wrote under.
@@ -933,10 +1000,16 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
     }
 
     // Outputs, in room order.
+    // The last creator seq the fold judged: entries from a creator fork on are void and free
+    // nothing.
+    let horizon = graph.fork[CREATOR_FEED].map_or(u64::MAX, |(at, _)| at.saturating_sub(1));
     let members: Vec<Member> = creator
         .members
         .iter()
         .map(|record| {
+            let left = record.feed.and_then(|feed| graph.first_leave[feed]);
+            let holds_place = record.removed.is_none()
+                && !left.is_some_and(|(_, leave)| graph.seen_by(leave, horizon));
             let state = if let Some(removal) = record.removed {
                 MemberState::Removed {
                     entry: graph.hash(removal),
@@ -962,6 +1035,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
                     .map(|invite| graph.nodes[invite].entry.entry().author.clone()),
                 invite: record.invite.map(|invite| graph.hash(invite)),
                 state,
+                holds_place,
                 equivocated: record
                     .feed
                     .and_then(|feed| graph.fork[feed])
@@ -1112,7 +1186,7 @@ fn evidence_of(
         {
             continue;
         }
-        let mut tips: Vec<EntryHash> = statement
+        let tips: Vec<EntryHash> = statement
             .refs()
             .iter()
             .filter(|head| {
@@ -1126,12 +1200,16 @@ fn evidence_of(
             })
             .map(|head| head.entry)
             .collect();
+        attested
+            .entry(statement.attester().clone())
+            .or_default()
+            .extend(tips);
+    }
+    attested.retain(|_, tips| {
         tips.sort();
         tips.dedup();
-        if !tips.is_empty() {
-            attested.insert(statement.attester().clone(), tips);
-        }
-    }
+        !tips.is_empty()
+    });
     let forks = graph
         .fork
         .iter()

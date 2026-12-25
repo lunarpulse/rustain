@@ -23,8 +23,9 @@ use super::fold::{SetError, VerifiedSet};
 use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
 use super::profile::{
     FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_DEPS, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
-    MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES,
-    PENDING_RESERVE_BYTES, PENDING_RESERVE_OBJECTS, ROOM_RESERVE_BYTES, ROOM_RESERVE_ENTRIES,
+    MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_PENDING_PER_AUTHOR, MAX_ROOM_BYTES,
+    MAX_ROOM_ENTRIES, PENDING_RESERVE_BYTES, PENDING_RESERVE_OBJECTS, ROOM_RESERVE_BYTES,
+    ROOM_RESERVE_ENTRIES,
 };
 use super::store::StoreError;
 use crate::domain::models::PeerId;
@@ -44,6 +45,7 @@ pub(super) struct Limits {
     pub pending_bytes: u64,
     pub pending_reserve_objects: usize,
     pub pending_reserve_bytes: u64,
+    pub pending_per_author: usize,
 }
 
 impl Limits {
@@ -60,6 +62,7 @@ impl Limits {
         pending_bytes: MAX_PENDING_BYTES,
         pending_reserve_objects: PENDING_RESERVE_OBJECTS,
         pending_reserve_bytes: PENDING_RESERVE_BYTES,
+        pending_per_author: MAX_PENDING_PER_AUTHOR,
     };
 }
 
@@ -173,6 +176,43 @@ impl Feeds {
             .into_iter()
             .flatten()
             .filter_map(|hash| self.set.get(hash))
+    }
+
+    /// The chain of `key` from sequence `from` on.
+    pub(super) fn chain_from<'a>(
+        &'a self,
+        key: &FeedKey,
+        from: u64,
+    ) -> impl Iterator<Item = &'a VerifiedEntry> + use<'a> {
+        let skip = usize::try_from(from).unwrap_or(usize::MAX);
+        self.main
+            .get(key)
+            .into_iter()
+            .flat_map(move |hashes| hashes.iter().skip(skip))
+            .filter_map(|hash| self.set.get(hash))
+    }
+
+    /// The last entry of `key`'s chain.
+    pub(super) fn tip(&self, key: &FeedKey) -> Option<&VerifiedEntry> {
+        self.main
+            .get(key)
+            .and_then(|hashes| hashes.last())
+            .and_then(|hash| self.set.get(hash))
+    }
+
+    /// The causes of pending entries that are neither stored nor waiting: what a pull by hash
+    /// asks for.
+    pub(super) fn missing_causes(&self) -> Vec<EntryHash> {
+        let mut missing = BTreeSet::new();
+        for entry in self.pending.values() {
+            let head = entry.entry();
+            for cause in head.prev.iter().chain(head.deps.iter()) {
+                if !self.holds(cause) && !self.pending.contains_key(cause) {
+                    missing.insert(*cause);
+                }
+            }
+        }
+        missing.into_iter().collect()
     }
 
     /// The entries held off their chains: fork evidence.
@@ -384,9 +424,23 @@ impl Feeds {
     }
 
     /// Check the pending area's bounds for parking `entry`.
+    ///
+    /// An entry that claims no reserve also counts against its author: one key cannot hold
+    /// more than `pending_per_author` places, which nothing ever frees but the cause arriving.
+    /// This is storage policy only: pending entries are not projected, so hosts that differ
+    /// here still fold the same room.
     pub(super) fn admit_pending(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
         let size = entry.bytes().len() as u64;
         let limits = &self.limits;
+        let author = &entry.entry().author;
+        let held = self
+            .pending
+            .values()
+            .filter(|other| other.entry().author == *author)
+            .count();
+        if held >= limits.pending_per_author && !self.claims_reserve(entry) {
+            return Err(StoreError::Quota("pending author"));
+        }
         let ordinary = self.pending.len()
             < limits
                 .pending_objects
@@ -493,15 +547,29 @@ impl Feeds {
     ///
     /// It never fails. A member's first entry measures change from the join's causal past, not
     /// from nothing. If more than [`MAX_DEPS`] heads remain the join comes first, then the
-    /// creator's head, then the lowest hashes.
-    pub(super) fn deps_for(&self, key: &FeedKey, join: Option<EntryHash>) -> Vec<EntryHash> {
+    /// creator's head, then the heads of memberships that still hold a place, lowest hash
+    /// first, then those of `departed` memberships.
+    ///
+    /// What an honest reader loses when heads are dropped: the entry does not cite them, so
+    /// those entries are not in its causal past. Validity never depends on that for them: an
+    /// entry is judged against the creator's entries only, and the creator keeps every
+    /// current member's head (at most 15 beside its own feed). What is dropped first is the
+    /// newest entries of members who left or were removed, which are void or already judged,
+    /// and only then the heads of the highest-hash current members, which a peer still gets
+    /// from head statements and by pulling.
+    pub(super) fn deps_for(
+        &self,
+        key: &FeedKey,
+        join: Option<EntryHash>,
+        departed: &BTreeSet<FeedKey>,
+    ) -> Vec<EntryHash> {
         let tip = self.main.get(key).and_then(|hashes| hashes.last()).copied();
         let seen = tip
             .or(join)
             .map(|basis| self.past_counts(&basis))
             .unwrap_or_default();
         let mut creator_head = None;
-        let mut others = Vec::new();
+        let mut others: Vec<(bool, EntryHash)> = Vec::new();
         for (other, chain) in &self.main {
             let known = seen.get(other).copied().unwrap_or(0);
             if other == key || chain.len() as u64 <= known {
@@ -511,14 +579,14 @@ impl Feeds {
                 if *other == self.creator {
                     creator_head = Some(*head);
                 } else {
-                    others.push(*head);
+                    others.push((departed.contains(other), *head));
                 }
             }
         }
         others.sort();
         let mut deps: Vec<EntryHash> = join.into_iter().chain(creator_head).collect();
         let room = MAX_DEPS.saturating_sub(deps.len());
-        deps.extend(others.into_iter().take(room));
+        deps.extend(others.into_iter().take(room).map(|(_, head)| head));
         deps.sort();
         deps.dedup();
         deps

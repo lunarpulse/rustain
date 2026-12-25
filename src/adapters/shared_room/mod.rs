@@ -17,6 +17,7 @@
 //! - [`wire`]: the frame one host sends another about a room (AD-2811).
 //! - [`invites`]: the invites this host holds, of both directions, durable (AD-2804).
 //! - [`join`]: inviting a paired peer, answering an invite and confirming the join (AD-2804).
+//! - [`sync`]: head statements, catch-up by pull and the loop that drives them (AD-2801, AD-2805).
 
 mod act;
 mod admission;
@@ -34,6 +35,8 @@ mod object;
 mod profile;
 mod setting;
 mod store;
+mod switch;
+mod sync;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -46,8 +49,8 @@ pub use act::{
 pub use admission::{PermitScope, RoomAuthority, RoomPermit};
 pub use binding::bound_room;
 pub use evidence::{
-    HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, record_outcome, sign_heads,
-    verify_heads,
+    HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, covering, record_outcome,
+    sign_heads, verify_heads,
 };
 pub use fold::{
     EntryStatus, Equivocation, Invite, InviteState, Member, MemberState, Post, Projection, Refusal,
@@ -63,7 +66,7 @@ pub use link::{
     Announced, Backoff, PairedRoutes, RoomLink, RoomOps, RoomRoute, RoomRoutes, RoomTransport,
     RouteAsk, SEND_WAIT, SendError, StoreOps, StoreRoutes, Switch,
 };
-pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal};
+pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal, operator_label};
 pub use object::{
     Actor, Budget, ChatBody, EntryHash, FeedKey, GenesisBody, Hash32, InviteBody, JoinBody,
     MAX_LABEL_BYTES, MemberDescriptor, ObjectError, RefusalReason, RefusedBody, RemoveBody, RoomId,
@@ -77,6 +80,8 @@ pub use profile::{
 };
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
+pub use switch::{RoomMembership, RoomsLayer, RoomsSwitch, SwitchAction, SwitchRefusal};
+pub use sync::{MAX_ROUNDS, RoomSync};
 pub use view::{
     CardBlock, CardInviter, CardMember, CardShares, DeclaredLabels, EntryKind, INVITE_LIFETIME_MS,
     InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PostView,

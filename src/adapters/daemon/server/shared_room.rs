@@ -27,12 +27,13 @@ use tokio::sync::{Mutex, watch};
 
 use super::{AttachMode, AttachServer, ConnRegistry, ConnectionTier};
 use crate::adapters::daemon::protocol::{
-    ClientFrame, CreateRoomOutcome, DaemonFrame, InviteOutcome, RoomOutcome,
+    ClientFrame, CreateRoomOutcome, DaemonFrame, InviteOutcome, RoomOutcome, SwitchOutcome,
 };
 use crate::adapters::peer_authority::{EffectivePeers, effective_peers, paired_with};
 use crate::adapters::shared_room::{
     Budget, InviteAction, InviteCard, InviteChoice, LeaseProbe, NewRoom, PairedPeer, PairedPeers,
-    Prepared, ReceivedState, RoomAction, RoomHost, RoomRefusal, ViewAudience,
+    Prepared, ReceivedState, RoomAction, RoomHost, RoomRefusal, SwitchAction, SwitchRefusal,
+    ViewAudience,
 };
 use crate::domain::models::conversation_delivery::WriterLease;
 use crate::domain::models::{Conversation, PeerId};
@@ -232,6 +233,9 @@ impl AttachServer {
             ClientFrame::RoomInvite { action } => DaemonFrame::RoomInviteResult {
                 outcome: self.room_invite(conn_id, mode, tier, action).await,
             },
+            ClientFrame::RoomsSwitch { action } => DaemonFrame::RoomsSwitchResult {
+                outcome: self.rooms_switch(conn_id, mode, tier, action).await,
+            },
             _ => return,
         };
         self.send_to(conn_id, answer).await;
@@ -330,6 +334,50 @@ impl AttachServer {
         }
     }
 
+    /// The rooms switch: read by any trusted-local connection, changed by the writer alone.
+    /// A change is judged at dispatch and again, inside the host, immediately before the
+    /// file is written.
+    pub(super) async fn rooms_switch(
+        &self,
+        conn_id: u64,
+        mode: AttachMode,
+        tier: ConnectionTier,
+        action: SwitchAction,
+    ) -> SwitchOutcome {
+        let refused = |reason| SwitchOutcome::Refused {
+            reason: SwitchRefusal::Gate { reason },
+        };
+        match action {
+            SwitchAction::Get => {
+                if tier != ConnectionTier::TrustedLocal {
+                    return refused(RoomRefusal::NotTrustedLocal);
+                }
+                let Some(host) = self.shared_rooms.get().cloned() else {
+                    return refused(RoomRefusal::Unavailable);
+                };
+                let writer = mode == AttachMode::ReadWrite && self.writer_lease_live(conn_id);
+                match tokio::task::spawn_blocking(move || host.rooms_switch(writer)).await {
+                    Ok(switch) => SwitchOutcome::Switch { switch },
+                    Err(_) => refused(RoomRefusal::Internal),
+                }
+            }
+            SwitchAction::Set { enable } => {
+                let (lease, host) = match self.room_writer(conn_id, mode, tier) {
+                    Ok(held) => held,
+                    Err(reason) => return refused(reason),
+                };
+                let session = self.conversation.lock().await.id.clone();
+                match tokio::task::spawn_blocking(move || host.set_switch(&lease, &session, enable))
+                    .await
+                {
+                    Ok(Ok(switch)) => SwitchOutcome::Switch { switch },
+                    Ok(Err(reason)) => SwitchOutcome::Refused { reason },
+                    Err(_) => refused(RoomRefusal::Internal),
+                }
+            }
+        }
+    }
+
     /// Read this session's room. A peer attachment is refused before the host is asked.
     pub(super) async fn get_room(
         &self,
@@ -378,6 +426,18 @@ async fn run_invite(
             Ok(InviteOutcome::Cards { cards })
         }
         InviteAction::Invite { peer } => invite(host, lease, session, peer).await,
+        InviteAction::Answer {
+            invite,
+            choice: InviteChoice::Withdraw,
+            ..
+        } => {
+            // Taking back an answer that still waits: the host judges the card, the switch
+            // and the lease itself, immediately before it acts.
+            let state = host.withdraw_invite(&lease, &invite).await?;
+            let host = Arc::clone(host);
+            let cards = on_worker(move || host.cards(&session)).await?;
+            Ok(InviteOutcome::Answered { state, cards })
+        }
         InviteAction::Answer {
             invite,
             choice,

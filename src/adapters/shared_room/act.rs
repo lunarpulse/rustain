@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 use super::binding::bound_room;
 use super::fold::EntryStatus;
 use super::local::{
-    RoomHost, RoomRefusal, check_terms_budget, check_topic, load_signer, route_is_priced,
+    RoomHost, RoomRefusal, check_terms_budget, check_topic, load_signer, operator_label,
+    route_is_priced,
 };
 use super::object::{
     Actor, Budget, ChatBody, EntryHash, RemoveBody, RoomId, TermsBody, VerifiedEntry,
@@ -100,6 +101,8 @@ pub enum InviteChoice {
     Decline,
     /// Leave the card as it is.
     Later,
+    /// Take back an accepted answer that still waits for the inviter's confirmation.
+    Withdraw,
 }
 
 /// The join half as this module calls it: the invites both directions hold, and the three
@@ -117,11 +120,24 @@ pub trait InviteDoor: Send + Sync {
         own_limit: Budget,
     ) -> Result<ReceivedState, RoomRefusal>;
     async fn decline(&self, invite: &EntryHash, reason: DeclineReason) -> Result<(), RoomRefusal>;
+    /// Take back an accepted answer that still waits for the inviter's confirmation.
+    async fn withdraw(&self, _invite: &EntryHash) -> Result<(), RoomRefusal> {
+        Err(RoomRefusal::NoPeerConnection)
+    }
 }
 
+/// The join half behind the writer's door. It holds the half weakly: the door lives in the
+/// host and the half holds the host, so a strong hold would keep the half, and the loop that
+/// serves it, alive after the daemon is gone.
 struct JoinDoor {
-    join: Arc<RoomJoin>,
+    join: Weak<RoomJoin>,
     book: Arc<InviteBook>,
+}
+
+impl JoinDoor {
+    fn join(&self) -> Result<Arc<RoomJoin>, RoomRefusal> {
+        self.join.upgrade().ok_or(RoomRefusal::NoPeerConnection)
+    }
 }
 
 #[async_trait]
@@ -135,7 +151,7 @@ impl InviteDoor for JoinDoor {
     }
 
     async fn offer(&self, room: &RoomId, to: &PeerId) -> Result<EntryHash, RoomRefusal> {
-        self.join.offer(room, to).await
+        self.join()?.offer(room, to).await
     }
 
     async fn accept(
@@ -144,11 +160,15 @@ impl InviteDoor for JoinDoor {
         session: &str,
         own_limit: Budget,
     ) -> Result<ReceivedState, RoomRefusal> {
-        self.join.accept(invite, session, own_limit).await
+        self.join()?.accept(invite, session, own_limit).await
     }
 
     async fn decline(&self, invite: &EntryHash, reason: DeclineReason) -> Result<(), RoomRefusal> {
-        self.join.decline(invite, reason).await
+        self.join()?.decline(invite, reason).await
+    }
+
+    async fn withdraw(&self, invite: &EntryHash) -> Result<(), RoomRefusal> {
+        self.join()?.withdraw(invite).await
     }
 }
 
@@ -372,6 +392,7 @@ impl RoomHost {
                 Ok(view) => {
                     if !matches!(action, RoomAction::Details { .. }) {
                         self.admission().invalidate();
+                        self.record_changed();
                     }
                     return Ok(view);
                 }
@@ -405,6 +426,7 @@ impl RoomHost {
                 store.set(),
                 &projection,
                 ViewAudience::Writer,
+                me,
             ));
         }
         if projection.current_member(me).is_none() {
@@ -439,7 +461,7 @@ impl RoomHost {
                 if target == projection.creator() {
                     return Err(RoomRefusal::CreatorCannotBeRemoved.into());
                 }
-                if projection.current_member(target).is_none() {
+                if !projection.holds_place(target) {
                     return Err(RoomRefusal::TargetNotMember.into());
                 }
                 (
@@ -472,6 +494,7 @@ impl RoomHost {
             store.set(),
             &projection,
             ViewAudience::Writer,
+            me,
         ))
     }
 
@@ -484,11 +507,12 @@ impl RoomHost {
         if !self.rooms_enabled() {
             return Err(RoomRefusal::RoomsOff);
         }
+        let me = load_signer(self.data_dir())?.identity().peer_id.clone();
         let view = {
             let mut stores = self.stores.lock();
             let room = self.room_of(&stores, session)?;
             let store = self.open_cached(&mut stores, &room)?;
-            RoomView::project(store.set(), &store.projection(), audience)
+            RoomView::project(store.set(), &store.projection(), audience, &me)
         };
         Ok(self.with_sent(view))
     }
@@ -496,7 +520,10 @@ impl RoomHost {
     /// Bind the join half, once, beside a peer transport. Without it every invite action is
     /// refused with [`RoomRefusal::NoPeerConnection`].
     pub fn bind_join(&self, join: Arc<RoomJoin>, book: Arc<InviteBook>) -> bool {
-        self.bind_door(Arc::new(JoinDoor { join, book }))
+        self.bind_door(Arc::new(JoinDoor {
+            join: Arc::downgrade(&join),
+            book,
+        }))
     }
 
     /// [`Self::bind_join`] for any door behind the seam.
@@ -638,10 +665,11 @@ impl RoomHost {
             return Err(RoomRefusal::RoomsOff);
         }
         let door = self.door()?;
+        let operator_label = operator_label(&config.rooms).ok_or(RoomRefusal::NoOperatorLabel)?;
         let shares = CardShares {
             agent_name: config.rooms.agent.clone(),
             domain: config.rooms.domain.clone(),
-            operator_label: config.rooms.operator.clone(),
+            operator_label,
             tokens_measurable: true,
             money_measurable: route_is_priced(&config),
         };
@@ -709,6 +737,9 @@ impl RoomHost {
         let priced = route_is_priced(&config);
         match choice {
             InviteChoice::Later => Ok(Prepared::Later),
+            // A withdrawal is carried out by `withdraw_invite`, which judges a waiting card;
+            // here the card is open, so there is nothing to take back.
+            InviteChoice::Withdraw => Err(RoomRefusal::InviteNotOpen),
             InviteChoice::Decline => Ok(Prepared::Decline {
                 door,
                 reason: if card.terms.budget.cost_micros.is_some() && !priced {
@@ -732,6 +763,40 @@ impl RoomHost {
                 Ok(Prepared::Accept { door, limit })
             }
         }
+    }
+
+    /// The writer takes back the answer it accepted to the card `invite`, while it still waits
+    /// for the inviter: the card ends as withdrawn and the session is free at once.
+    ///
+    /// # Errors
+    ///
+    /// The switch is off, the lease is lost, no peer connection is set up, the card is
+    /// unknown or is not a waiting answer, or the files cannot be written.
+    pub async fn withdraw_invite(
+        &self,
+        lease: &WriterLease,
+        invite: &EntryHash,
+    ) -> Result<ReceivedState, RoomRefusal> {
+        self.check_open(lease)?;
+        let door = Arc::clone(self.door()?);
+        let card = door
+            .received()
+            .into_iter()
+            .find(|held| held.hash == *invite)
+            .ok_or(RoomRefusal::UnknownInvite)?;
+        if card.state != ReceivedState::Waiting {
+            return Err(RoomRefusal::InviteNotOpen);
+        }
+        self.check_open(lease)?;
+        door.withdraw(invite).await?;
+        self.invites_changed();
+        Ok(ReceivedState::Withdrawn)
+    }
+
+    /// The rooms this host has opened and keeps: the ones whose record can have changed since
+    /// the process started.
+    pub(super) fn cached_rooms(&self) -> Vec<RoomId> {
+        self.stores.lock().keys().copied().collect()
     }
 
     /// Read `room` as this host holds it now, for the frame the caller is judging. Blocking.
@@ -768,6 +833,7 @@ impl RoomHost {
                 Ok(delta) => {
                     if delta.changed() {
                         self.admission().invalidate();
+                        self.record_changed();
                     }
                     return Ok(delta);
                 }

@@ -22,6 +22,7 @@ use thiserror::Error;
 use super::profile::{
     Kind, MAX_CHAT_TEXT_WIRE_BYTES, MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
 };
+use crate::adapters::cli::session::work_record::is_display_control;
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::PeerId;
 
@@ -304,18 +305,15 @@ impl MemberDescriptor {
     }
 }
 
-/// Characters that draw nothing or reorder what is drawn: zero-width and invisible
-/// formatting, line and paragraph separators, and the bidirectional controls.
+/// Characters that draw nothing or reorder what is drawn. The repository's own display rule
+/// (`is_display_control`: soft hyphen, bidirectional and zero-width controls, separators,
+/// invisible operators, interlinear marks, the byte order mark) plus the blank letters that
+/// pass for text: Hangul fillers and the Mongolian vowel separator.
 fn hidden(c: char) -> bool {
-    bidirectional(c)
+    is_display_control(c)
         || matches!(
             c,
-            '\u{180E}'
-                | '\u{200B}'..='\u{200D}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{FEFF}'
+            '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FFA0}'
         )
 }
 

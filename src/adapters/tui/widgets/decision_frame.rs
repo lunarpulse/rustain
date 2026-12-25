@@ -744,6 +744,12 @@ fn build_body(
         DecisionSubject::PeerMessage(_) => {
             wrap_lines(peer_message_lines(item, width, theme), width)
         }
+        DecisionSubject::RoomsOn(payload) => {
+            decision_queue::room::rooms_on_lines(payload, width, theme)
+        }
+        DecisionSubject::RoomInvite(payload) => {
+            decision_queue::room::invite_lines(payload, state.rooms.now_ms(), width, theme)
+        }
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
         }
@@ -1105,6 +1111,10 @@ pub(crate) fn ticket_focus_row(
 
 /// The breadcrumb's source: the item's own summary, else its source identity.
 fn crumb_source(item: &DecisionItem) -> &str {
+    // A room card's source is a hash: the title says what it is.
+    if matches!(item.kind, DecisionKind::RoomsOn | DecisionKind::RoomInvite) {
+        return "";
+    }
     if item.summary.is_empty() {
         &item.source
     } else {
@@ -1623,6 +1633,12 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         | DecisionSubject::Delete(_)
         | DecisionSubject::Pair(_)
         | DecisionSubject::PeerMessage(_) => item.detail.clone(),
+        DecisionSubject::RoomsOn(payload) => {
+            plain(&decision_queue::room::rooms_on_lines(payload, 200, theme))
+        }
+        DecisionSubject::RoomInvite(payload) => {
+            plain(&decision_queue::room::invite_lines(payload, 0, 200, theme))
+        }
     }
 }
 /// Stream raw recipient source to a counting sink first, then to the clipboard buffer.

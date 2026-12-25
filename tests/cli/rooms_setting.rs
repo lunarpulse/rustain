@@ -415,7 +415,6 @@ fn the_labels_default_to_the_account_agent_and_general() {
 
 #[test]
 fn each_trusted_layer_sets_the_labels_and_each_key_is_resolved_on_its_own() {
-    let account = account();
     let user = "[rooms]\noperator = \"Kira\"\nagent = \"scribe\"\ndomain = \"docs\"\n";
     let file = "[rooms]\ndomain = \"ops\"\n";
     let cases = [
@@ -449,11 +448,6 @@ fn each_trusted_layer_sets_the_labels_and_each_key_is_resolved_on_its_own() {
             "a layer without the key leaves the lower one",
             Setup::new().user(user).file("log_level = \"info\"\n"),
             labels("Kira", "scribe", "docs"),
-        ),
-        (
-            "a numeric label is the digits typed",
-            Setup::new().var("RUSTAIN_ROOMS__DOMAIN", "1234"),
-            labels(&account, "agent", "1234"),
         ),
     ];
     for (name, setup, expected) in cases {
@@ -549,7 +543,8 @@ fn an_invalid_label_is_a_configuration_error_naming_the_key_and_never_the_value(
         assert!(!shown.contains(&long), "{key} {what}: {shown}");
     }
     // The same through the environment and `-c`.
-    let unsafe_text = format!("{SENTINEL}\u{2028}");
+    // (an edge whitespace character would be trimmed by the environment reader: keep it inside)
+    let unsafe_text = format!("{SENTINEL}\u{2028}x");
     let output = Setup::new()
         .var("RUSTAIN_ROOMS__OPERATOR", &unsafe_text)
         .run();
@@ -561,6 +556,11 @@ fn an_invalid_label_is_a_configuration_error_naming_the_key_and_never_the_value(
     );
     let output = Setup::new().setting("rooms.agent=\"\"").run();
     assert!(!output.status.success(), "{}", text(&output));
+    // The environment types its values: a number is not a text label.
+    let output = Setup::new().var("RUSTAIN_ROOMS__DOMAIN", "1234").run();
+    let shown = text(&output);
+    assert!(!output.status.success(), "{shown}");
+    assert!(shown.contains("rooms.domain") && !shown.contains("1234"), "{shown}");
     // A malformed label in an ignored layer neither breaks startup nor appears.
     let ignored = format!("[rooms]\noperator = \"{SENTINEL}\\u2028\"\n");
     let output = Setup::new().workspace(&ignored).run();

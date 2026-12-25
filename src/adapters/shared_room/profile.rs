@@ -39,6 +39,9 @@ pub const ROOM_RESERVE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_PENDING_OBJECTS: usize = 256;
 /// Bytes waiting in the pending area.
 pub const MAX_PENDING_BYTES: u64 = 4 * 1024 * 1024;
+/// Pending objects one author key may hold that no authority entry waits on: the ordinary
+/// places (224) shared among the room's 16 members.
+pub const MAX_PENDING_PER_AUTHOR: usize = 14;
 /// Pending objects kept back for authority entries and their causal dependencies.
 pub const PENDING_RESERVE_OBJECTS: usize = 32;
 /// Pending bytes kept back for authority entries and their causal dependencies.

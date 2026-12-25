@@ -765,7 +765,6 @@ async fn every_operation_this_build_does_not_serve_gets_the_closed_refusal() {
     let ops = rig.ops();
     let held = rig.store().set().len();
     let invite = EntryHash::from_hash(super::super::object::Hash32::of(b"invite"));
-    let statement = ObjectBytes::statement(b"statement".to_vec()).expect("bytes");
     let unserved = [
         RoomOp::InviteVoid {
             invite,
@@ -783,7 +782,6 @@ async fn every_operation_this_build_does_not_serve_gets_the_closed_refusal() {
                 super::super::wire::JoinRefusal::Expired,
             ),
         },
-        RoomOp::Heads { statement },
     ];
     for op in unserved {
         let reply = ops
@@ -965,4 +963,207 @@ async fn a_pull_from_someone_who_is_no_longer_a_member_is_not_answered() {
         0,
         "the page goes only to a current member, judged when it is sent"
     );
+}
+
+// ── pages going out, and claims that a dropped future gives back ─────────────────────────────
+
+fn key_of(who: &AgentSigner) -> [u8; 32] {
+    who.identity()
+        .public_key
+        .clone()
+        .try_into()
+        .expect("an Ed25519 key")
+}
+
+#[test]
+fn a_route_is_made_only_for_the_key_that_is_the_peers_and_a_one_line_relay() {
+    let mina = signer(2);
+    assert!(RoomRoute::new(peer(&mina), key_of(&mina), RELAY.to_owned()).is_some());
+    assert!(
+        RoomRoute::new(peer(&mina), key_of(&signer(9)), RELAY.to_owned()).is_none(),
+        "another host's key"
+    );
+    for relay in ["", "https://relay.example\n/x"] {
+        assert!(RoomRoute::new(peer(&mina), key_of(&mina), relay.to_owned()).is_none());
+    }
+}
+
+fn page_of_entries(rig: &Rig, to: &AgentSigner, upto: usize) -> RoomRequest {
+    let held: Vec<&VerifiedEntry> = rig.feed[..upto].iter().collect();
+    rig.request(
+        to,
+        RoomOp::Entries {
+            entries: objects(&held),
+            more: false,
+        },
+    )
+}
+
+fn page_len(frame: &RoomRequest) -> usize {
+    match &frame.op {
+        RoomOp::Entries { entries, .. } => entries.len(),
+        other => panic!("not an entries frame: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_member_that_pulls_faster_than_it_reads_costs_one_page_waiting_not_a_queue() {
+    let rig = Rig::new();
+    let mina = peer(&rig.mina);
+    let gate = Arc::new(Notify::new());
+    rig.transport
+        .script(Step::Hold(Arc::clone(&gate), accepted()));
+    let route = rig
+        .link
+        .route(&page_of_entries(&rig, &rig.mina, 1))
+        .await
+        .expect("route");
+
+    let (first, second, third, ()) = tokio::join!(
+        rig.link.send(&route, page_of_entries(&rig, &rig.mina, 1)),
+        rig.link.send(&route, page_of_entries(&rig, &rig.mina, 2)),
+        rig.link.send(&route, page_of_entries(&rig, &rig.mina, 3)),
+        async {
+            rig.transport.entered.notified().await;
+            gate.notify_one();
+        },
+    );
+
+    assert_eq!(first.expect("the page in flight"), RoomReply::Accepted);
+    assert!(matches!(second, Err(SendError::Coalesced)), "{second:?}");
+    assert!(matches!(third, Err(SendError::Coalesced)), "{third:?}");
+    assert_eq!(rig.transport.count(), 2, "never one frame per pull");
+    assert_eq!(page_len(&rig.transport.request(0, &mina)), 1);
+    assert_eq!(
+        page_len(&rig.transport.request(1, &mina)),
+        3,
+        "the newest page replaced the one in between"
+    );
+    // The slot was given back: an honest member's next page goes straight out.
+    let next = rig
+        .link
+        .send(&route, page_of_entries(&rig, &rig.mina, 2))
+        .await;
+    assert_eq!(next.expect("sent"), RoomReply::Accepted);
+    assert_eq!(rig.transport.count(), 3);
+}
+
+#[tokio::test]
+async fn pages_to_one_member_in_turn_are_each_delivered() {
+    let rig = Rig::new();
+    let route = rig
+        .link
+        .route(&page_of_entries(&rig, &rig.mina, 1))
+        .await
+        .expect("route");
+    for upto in 1..=3 {
+        let sent = rig
+            .link
+            .send(&route, page_of_entries(&rig, &rig.mina, upto))
+            .await;
+        assert_eq!(sent.expect("sent"), RoomReply::Accepted);
+    }
+    let mina = peer(&rig.mina);
+    let lens: Vec<usize> = (0..3)
+        .map(|at| page_len(&rig.transport.request(at, &mina)))
+        .collect();
+    assert_eq!(lens, vec![1, 2, 3]);
+}
+
+#[tokio::test]
+async fn only_so_many_members_have_a_page_going_at_once() {
+    let mut rig = Rig::new();
+    let pearl = signer(4);
+    let (invite, join) = rig.scene.admit(&pearl, "Pearl");
+    {
+        let mut store = rig.store();
+        store.ingest(invite).expect("invite is stored");
+        store.ingest(join).expect("join is stored");
+    }
+    let capped = RoomLink::new(
+        signer(1),
+        rig.transport.clone(),
+        Arc::new(StoreRoutes::new(Arc::clone(&rig.host), rig.paired.clone())),
+        {
+            let live = Arc::clone(&rig.live);
+            Arc::new(move || live.load().rooms.enabled)
+        },
+        Arc::new(MockClock::at_wall_ms(1_000_000)),
+        WAIT,
+    )
+    .with_page_cap(1);
+    let gate = Arc::new(Notify::new());
+    rig.transport
+        .script(Step::Hold(Arc::clone(&gate), accepted()));
+    let to_mina = page_of_entries(&rig, &rig.mina, 1);
+    let to_pearl = page_of_entries(&rig, &pearl, 1);
+    let mina_route = capped.route(&to_mina).await.expect("route");
+    let pearl_route = capped.route(&to_pearl).await.expect("route");
+
+    let (held, refused, ()) = tokio::join!(
+        capped.send(&mina_route, to_mina),
+        capped.send(&pearl_route, to_pearl),
+        async {
+            rig.transport.entered.notified().await;
+            gate.notify_one();
+        },
+    );
+
+    assert_eq!(
+        held.expect("the page that held the slot"),
+        RoomReply::Accepted
+    );
+    assert!(matches!(refused, Err(SendError::Busy)), "{refused:?}");
+    assert_eq!(rig.transport.count(), 1, "the refused page was never sent");
+    let after = capped
+        .send(&pearl_route, page_of_entries(&rig, &pearl, 1))
+        .await;
+    assert_eq!(after.expect("the slot is free again"), RoomReply::Accepted);
+}
+
+#[tokio::test]
+async fn a_dropped_announcement_or_page_gives_its_claim_back() {
+    let rig = Rig::new();
+    let mina = peer(&rig.mina);
+    let statement = |text: &str| ObjectBytes::statement(text.as_bytes().to_vec()).expect("bytes");
+
+    // An announcement dropped while its frame is out.
+    rig.transport
+        .script(Step::Hold(Arc::new(Notify::new()), accepted()));
+    tokio::select! {
+        _ = rig.link.announce_heads(rig.room(), 1, &mina, statement("one")) => {
+            panic!("the held frame was answered")
+        }
+        () = rig.transport.entered.notified() => {}
+    }
+    let next = rig
+        .link
+        .announce_heads(rig.room(), 1, &mina, statement("two"))
+        .await;
+    assert!(
+        matches!(next, Ok(Announced::Sent(RoomReply::Accepted))),
+        "{next:?}: the dropped call left the member marked in flight"
+    );
+    // That frame announced itself too: take the notice so the next wait is for the page's.
+    rig.transport.entered.notified().await;
+
+    // A page dropped the same way.
+    let route = rig
+        .link
+        .route(&page_of_entries(&rig, &rig.mina, 1))
+        .await
+        .expect("route");
+    rig.transport
+        .script(Step::Hold(Arc::new(Notify::new()), accepted()));
+    tokio::select! {
+        _ = rig.link.send(&route, page_of_entries(&rig, &rig.mina, 1)) => {
+            panic!("the held frame was answered")
+        }
+        () = rig.transport.entered.notified() => {}
+    }
+    let after = rig
+        .link
+        .send(&route, page_of_entries(&rig, &rig.mina, 2))
+        .await;
+    assert!(matches!(after, Ok(RoomReply::Accepted)), "{after:?}");
 }

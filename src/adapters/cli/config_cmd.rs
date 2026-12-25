@@ -305,7 +305,7 @@ struct DaemonDisplay {
 #[derive(Debug, Serialize)]
 struct RoomsDisplay {
     enabled: bool,
-    operator: String,
+    operator: Option<String>,
     agent: String,
     domain: String,
 }
@@ -458,7 +458,7 @@ impl ConfigDisplay {
             },
             rooms: RoomsDisplay {
                 enabled: config.rooms.enabled,
-                operator: config.rooms.operator.clone(),
+                operator: crate::adapters::shared_room::operator_label(&config.rooms),
                 agent: config.rooms.agent.clone(),
                 domain: config.rooms.domain.clone(),
             },

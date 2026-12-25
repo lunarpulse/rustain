@@ -12,6 +12,9 @@
 //! writer's actions reach it. A host whose invite book cannot be read safely has no join half:
 //! the join frames are refused and the writer's invite actions say no peer connection is set up.
 //!
+//! The sync half (head statements and catch-up) is built with the handler and runs its own loop
+//! beside it, so a room keeps every member's copy whole whether or not its creator is away.
+//!
 //! The one switch is the host's: the link and the authority both read it live, so turning
 //! rooms off stops both with the next frame.
 
@@ -22,7 +25,8 @@ use crate::adapters::peer_authority::{Pairings, Standing, standing};
 use crate::adapters::rap::AgentSigner;
 use crate::adapters::shared_room::{
     InviteBook, PairedGrant, PairedKeys, PairedRoutes, RoomAuthority, RoomHost, RoomJoin, RoomLink,
-    RoomOps, RoomRoutes, RoomTransport, SEND_WAIT, StoreOps, StoreRoutes, Switch, SystemMonotonic,
+    RoomOps, RoomRoutes, RoomSync, RoomTransport, SEND_WAIT, StoreOps, StoreRoutes, Switch,
+    SystemMonotonic,
 };
 use crate::domain::clock::SystemClock;
 use crate::domain::models::PeerId;
@@ -70,7 +74,7 @@ pub(super) struct Composed {
 }
 
 /// Build the link, the authority and the handler, once, over `transport`.
-pub(super) fn compose(
+pub(super) async fn compose(
     deps: &RoomsDeps,
     workspace: &Path,
     transport: Arc<dyn RoomTransport>,
@@ -78,6 +82,13 @@ pub(super) fn compose(
 ) -> Composed {
     let local = signer.identity().peer_id.clone();
     let authority: Arc<dyn RoomAuthority> = deps.host.clone();
+    // The hint that admits an introduced member's first frame is built now, off the caller,
+    // not on that first frame: a cold daemon would refuse it and the sender would wait out a
+    // backoff. It is marked due again by every change of membership.
+    {
+        let authority = Arc::clone(&authority);
+        tokio::task::spawn_blocking(move || authority.refresh_members());
+    }
     let switch: Switch = {
         let authority = Arc::clone(&authority);
         Arc::new(move || authority.enabled())
@@ -86,10 +97,17 @@ pub(super) fn compose(
         workspace: workspace.to_path_buf(),
         routes: WorkspacePairedRoutes::new(workspace.to_path_buf()),
     });
-    let book = match InviteBook::open(deps.host.data_dir()) {
-        Ok(book) => Some(Arc::new(book)),
-        Err(error) => {
+    // The book is judged under the binding lock, which another owner can hold for seconds: it
+    // is opened where blocking is allowed, never on a runtime thread.
+    let data_dir = deps.host.data_dir().to_path_buf();
+    let book = match tokio::task::spawn_blocking(move || InviteBook::open(&data_dir)).await {
+        Ok(Ok(book)) => Some(Arc::new(book)),
+        Ok(Err(error)) => {
             tracing::warn!(%error, "shared rooms: the invite book is closed, so no invite is served");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "shared rooms: the invite book could not be opened");
             None
         }
     };
@@ -125,6 +143,10 @@ pub(super) fn compose(
         tokio::spawn(RoomJoin::run(Arc::downgrade(&join)));
         store_ops = store_ops.with_join(join);
     }
+    // Head statements, catch-up and what they serve: the loop holds the sync half weakly, wakes
+    // on a record change, an inbound member frame or the due time of what is owed (and on
+    // nothing else), and ends when the composition is dropped.
+    tokio::spawn(RoomSync::run(Arc::downgrade(store_ops.sync())));
     let ops: Arc<dyn RoomOps> = Arc::new(store_ops);
     Composed {
         local,
@@ -214,7 +236,8 @@ mod tests {
             workspace.path(),
             Arc::new(Unreached),
             signer.clone(),
-        );
+        )
+        .await;
         assert_eq!(composed.local, signer.identity().peer_id);
         assert!(composed.authority.enabled());
 
@@ -230,5 +253,40 @@ mod tests {
             RoomRefusal::RoomsOff,
             "the same switch refuses a creation"
         );
+    }
+
+    /// Another owner holds the binding lock: the book is read without it, so composing does
+    /// not wait and the runtime is never held up.
+    #[tokio::test]
+    async fn composing_does_not_wait_for_the_owner_of_the_binding_lock() {
+        use std::os::fd::AsRawFd as _;
+
+        let data = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let signer = IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .unwrap();
+        let live = rooms_config(true);
+        let host = host(data.path(), &live);
+        host.create(&WriterLease::authenticated(1), new_room())
+            .expect("a room makes the rooms directory");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data.path().join("shared-rooms").join(".bindings.lock"))
+            .expect("the binding lock file exists");
+        // SAFETY: `held` owns a valid descriptor for the whole call.
+        let locked = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked, 0, "premise: this test holds the binding lock");
+
+        let deps = RoomsDeps { host };
+        let composed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            compose(&deps, workspace.path(), Arc::new(Unreached), signer.clone()),
+        )
+        .await
+        .expect("composed while another owner holds the lock");
+        drop(held);
+        assert_eq!(composed.local, signer.identity().peer_id);
     }
 }

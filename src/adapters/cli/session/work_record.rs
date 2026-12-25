@@ -29,7 +29,7 @@ fn status_word(record: &wr::Record) -> &'static str {
 }
 
 /// Whether `c` is a format or bidirectional control that can reorder or hide text on a terminal.
-fn is_display_control(c: char) -> bool {
+pub(crate) fn is_display_control(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'

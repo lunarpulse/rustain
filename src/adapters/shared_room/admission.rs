@@ -28,10 +28,8 @@ use super::store::ROOMS_DIR;
 use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop};
 use crate::domain::models::PeerId;
 
-/// How long the member hint is answered from as it is, however often it is asked.
+/// How old the member hint may get before it is due for a rebuild.
 const REFRESH_MS: i64 = 1_000;
-/// The age at which even a hit is no longer trusted and the hint is rebuilt.
-const MAX_AGE_MS: i64 = 30_000;
 
 /// What one frame is admitted for. Made by [`RoomAuthority::authorize`]; used once.
 #[derive(Debug)]
@@ -55,10 +53,20 @@ pub trait RoomAuthority: Send + Sync {
     /// The live switch: whether rooms are on right now.
     fn enabled(&self) -> bool;
 
-    /// Whether an endpoint that is not paired may hold a room-scoped worker slot. Cheap: it is
-    /// answered from a hint that is rebuilt at most once per [`REFRESH_MS`], never from a disk
-    /// walk per call. A `true` admits no frame.
+    /// Whether an endpoint that is not paired is a current member of a room of this host, as the
+    /// member hint last saw it. Never touches a disk and never waits: a hint that is not built
+    /// yet answers `false`. A `true` admits no frame; it only lets the endpoint hold a
+    /// room-scoped slot and have its room frames judged by [`Self::authorize`].
     fn may_open(&self, endpoint: &PeerId) -> bool;
+
+    /// Whether the member hint is due for a rebuild. Cheap.
+    fn members_stale(&self) -> bool {
+        false
+    }
+
+    /// Rebuild the member hint if it is due. Blocking: reads rooms. The caller runs it off its
+    /// dispatch loop and does not wait for it.
+    fn refresh_members(&self) {}
 
     /// Whether `hop`'s signer may send `request`, judged on this host's state **now**.
     ///
@@ -82,46 +90,57 @@ pub struct AdmissionCache {
 struct Index {
     generation: u64,
     built_ms: Option<i64>,
+    refreshing: bool,
     peers: HashSet<PeerId>,
 }
 
-impl AdmissionCache {
-    /// Whether `peer` was a current member at the last rebuild, rebuilding first when the hint
-    /// is older than [`MAX_AGE_MS`], or older than [`REFRESH_MS`] and does not hold `peer`.
-    ///
-    /// The rebuild runs with no lock held: it reads rooms, and a writer that holds a room
-    /// calls [`Self::invalidate`]. A change that lands while it runs leaves the hint stale, so
-    /// the next question rebuilds it again.
-    pub(super) fn contains(
-        &self,
-        peer: &PeerId,
-        now_ms: i64,
-        rebuild: impl FnOnce() -> HashSet<PeerId>,
-    ) -> bool {
-        let generation = {
-            let index = self.index.lock();
-            // `None` when never built, invalidated, or the clock went backwards.
-            let age = index
+impl Index {
+    /// Due when never built, invalidated, older than [`REFRESH_MS`], or built on a clock that
+    /// is ahead of this one.
+    fn due(&self, now_ms: i64) -> bool {
+        !self.refreshing
+            && self
                 .built_ms
                 .and_then(|built| now_ms.checked_sub(built))
-                .filter(|age| *age >= 0);
-            match age {
-                Some(age) if age < REFRESH_MS => return index.peers.contains(peer),
-                Some(age) if age < MAX_AGE_MS && index.peers.contains(peer) => return true,
-                _ => {}
+                .is_none_or(|age| !(0..REFRESH_MS).contains(&age))
+    }
+}
+
+impl AdmissionCache {
+    /// Whether `peer` was a current member at the last rebuild. Never waits for one.
+    pub(super) fn knows(&self, peer: &PeerId) -> bool {
+        self.index.lock().peers.contains(peer)
+    }
+
+    /// Whether [`Self::refresh`] would rebuild now.
+    pub(super) fn stale(&self, now_ms: i64) -> bool {
+        self.index.lock().due(now_ms)
+    }
+
+    /// Rebuild the hint if it is due and nobody is rebuilding it; `true` when it did.
+    ///
+    /// The rebuild runs with no lock held: it reads rooms, and a writer that holds a room
+    /// calls [`Self::invalidate`]. A change that lands while it runs leaves the hint due, so
+    /// the next call rebuilds it again.
+    pub(super) fn refresh(&self, now_ms: i64, rebuild: impl FnOnce() -> HashSet<PeerId>) -> bool {
+        let generation = {
+            let mut index = self.index.lock();
+            if !index.due(now_ms) {
+                return false;
             }
+            index.refreshing = true;
             index.generation
         };
         let peers = rebuild();
-        let found = peers.contains(peer);
         let mut index = self.index.lock();
         index.peers = peers;
         index.built_ms = (index.generation == generation).then_some(now_ms);
-        found
+        index.refreshing = false;
+        true
     }
 
-    /// Forget how old the hint is: the next question rebuilds it. Called after a local change
-    /// of membership, so a member introduced a moment ago is not turned away for a second.
+    /// Mark the hint due: the next refresh rebuilds it. Called after a local change of
+    /// membership. The peers the hint holds stay until the rebuild replaces them.
     pub(super) fn invalidate(&self) {
         let mut index = self.index.lock();
         index.generation = index.generation.wrapping_add(1);
@@ -135,10 +154,18 @@ impl RoomAuthority for RoomHost {
     }
 
     fn may_open(&self, endpoint: &PeerId) -> bool {
-        self.rooms_enabled()
-            && self
-                .admission()
-                .contains(endpoint, self.now_ms(), || current_members(self))
+        self.rooms_enabled() && self.admission().knows(endpoint)
+    }
+
+    fn members_stale(&self) -> bool {
+        self.rooms_enabled() && self.admission().stale(self.now_ms())
+    }
+
+    fn refresh_members(&self) {
+        if self.rooms_enabled() {
+            self.admission()
+                .refresh(self.now_ms(), || current_members(self));
+        }
     }
 
     fn authorize(
@@ -278,11 +305,12 @@ fn member_scope(
             projection.current_member(&request.to).is_some(),
         )
     })?;
-    if version != request.version {
-        return Err(LinkRefusal::Malformed);
-    }
+    // Standing first: a sender that is not a member is told nothing about the room's version.
     if !sender_in || !host_in {
         return Err(LinkRefusal::NotMember);
+    }
+    if version != request.version {
+        return Err(LinkRefusal::Malformed);
     }
     Ok(PermitScope::Member)
 }
@@ -304,13 +332,21 @@ fn invite_scope(
     if signed.author != *sender || body.invitee != request.to {
         return Err(LinkRefusal::NotMember);
     }
-    let already_in = source
+    let (host_in, sender_in) = source
         .with_room(&request.room, |projection| {
-            projection.current_member(&request.to).is_some()
+            (
+                projection.current_member(&request.to).is_some(),
+                projection.current_member(sender).is_some(),
+            )
         })
-        .unwrap_or(false);
-    if already_in {
-        return Err(LinkRefusal::NotAuthorized);
+        .unwrap_or((false, false));
+    if host_in {
+        // Only a member of the room is told this host is in it.
+        return Err(if sender_in {
+            LinkRefusal::NotAuthorized
+        } else {
+            LinkRefusal::NotMember
+        });
     }
     Ok(PermitScope::Bootstrap(entry.hash()))
 }

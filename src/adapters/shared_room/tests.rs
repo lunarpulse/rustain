@@ -2510,6 +2510,23 @@ fn a_late_joiner_in_a_room_with_a_departed_member_can_still_post_and_leave() {
         .append_local(&newcomer, draft(Kind::Chat, text("hello")))
         .expect("the newcomer posts in a crowded room");
     let deps = &first.entry().deps;
+    // The head of the departed member's feed is what gives way, not a current member's.
+    let departed_head = all
+        .iter()
+        .rev()
+        .find(|entry| entry.feed_key() == chains[0].key().clone())
+        .expect("the departed member wrote")
+        .hash();
+    assert!(!deps.contains(&departed_head));
+    for chain in chains.iter().skip(1) {
+        let head = all
+            .iter()
+            .rev()
+            .find(|entry| entry.feed_key() == chain.key().clone())
+            .expect("a member wrote")
+            .hash();
+        assert!(deps.contains(&head), "a current member's head is kept");
+    }
     assert_eq!(deps.len(), super::profile::MAX_DEPS);
     assert!(deps.contains(&join.hash()), "the join is always named");
     assert!(
@@ -2785,4 +2802,219 @@ fn chat_text_keeps_newline_and_tab_and_refuses_the_other_controls_and_bidi() {
     ] {
         assert!(signs(&scene, Kind::Chat, text(bad)).is_err(), "{bad:?}");
     }
+}
+
+// ── second review ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_leave_on_a_fork_branch_holds_its_place_until_the_creator_removes_the_member() {
+    let mut scene = Scene::new();
+    let mut members: Vec<(VerifiedEntry, VerifiedEntry)> = Vec::new();
+    for seed in 0..(MAX_MEMBERS as u8 - 1) {
+        members.push(scene.admit(&signer(20 + seed), "Member"));
+    }
+    let leaver = signer(20);
+    let mut chain = Chain::member(signer(20), &members[0].1);
+    let one = chain.say(&[], "one");
+    let two = chain.say(&[], "two");
+    // A second entry at the next position, a `leave`, that no creator entry ever cites.
+    let main = chain.build(&[], Kind::Chat, text("three"));
+    let branch_leave = chain.build(&[], Kind::Leave, json!({}));
+    chain.adopt(&main);
+
+    let newcomer = signer(100);
+    let (invite, join) = scene.admit(&newcomer, "Newcomer");
+    let removal = scene
+        .kira
+        .push(&[], Kind::Remove, remove_body(&leaver.identity().peer_id));
+    let second = signer(101);
+    let (invite_two, join_two) = scene.admit(&second, "Second");
+
+    let mut base = set_of(&scene.genesis, &[]);
+    for (invite, join) in &members {
+        base.insert(invite.clone()).expect("same room");
+        base.insert(join.clone()).expect("same room");
+    }
+    for entry in [&one, &two, &main, &branch_leave] {
+        base.insert(entry.clone()).expect("same room");
+    }
+    let v1 = Profile::for_genesis(1).expect("v1");
+
+    // Before the removal: the member is shown as left and has lost admission, the place is
+    // held, and the room is full.
+    let mut held = base.clone();
+    for entry in [&invite, &join] {
+        held.insert(entry.clone()).expect("same room");
+    }
+    let projection = super::fold::fold(&held, v1);
+    let member = &projection.members()[1];
+    assert!(matches!(
+        member.state,
+        super::fold::MemberState::Left { .. }
+    ));
+    assert!(member.holds_place);
+    assert!(
+        projection
+            .current_member(&leaver.identity().peer_id)
+            .is_none()
+    );
+    assert!(projection.holds_place(&leaver.identity().peer_id));
+    assert_eq!(projection.places_held(), MAX_MEMBERS);
+    assert_eq!(
+        projection.status(&join.hash()),
+        Some(EntryStatus::Void(super::fold::Void {
+            reason: VoidReason::RoomFull,
+            by: None
+        }))
+    );
+
+    // The creator can remove it: the fold accepts the removal, and the place is free again.
+    let mut freed = base.clone();
+    for entry in [&invite, &join, &removal, &invite_two, &join_two] {
+        freed.insert(entry.clone()).expect("same room");
+    }
+    let projection = super::fold::fold(&freed, v1);
+    assert_eq!(projection.status(&removal.hash()), Some(EntryStatus::Valid));
+    assert!(!projection.holds_place(&leaver.identity().peer_id));
+    assert_eq!(
+        projection.status(&join_two.hash()),
+        Some(EntryStatus::Valid)
+    );
+    assert_eq!(projection.places_held(), MAX_MEMBERS);
+}
+
+#[test]
+fn a_leave_the_creator_has_seen_frees_the_place_and_one_rule_says_so_everywhere() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let leave = chain.push(&[], Kind::Leave, json!({}));
+    let unseen = set_of(&scene.genesis, &[&invite, &join, &leave]);
+    let v1 = Profile::for_genesis(1).expect("v1");
+    let projection = super::fold::fold(&unseen, v1);
+    assert!(projection.holds_place(&chain.peer()));
+    assert_eq!(projection.places_held(), 2);
+
+    let note = scene.kira.say(&[&leave], "noted");
+    let seen = set_of(&scene.genesis, &[&invite, &join, &leave, &note]);
+    let projection = super::fold::fold(&seen, v1);
+    assert!(!projection.holds_place(&chain.peer()));
+    assert_eq!(projection.places_held(), 1);
+    assert!(projection.members()[1].state != super::fold::MemberState::Current);
+}
+
+#[test]
+fn a_repeated_entry_keeps_the_cached_fold_and_a_new_one_drops_it() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let waiting = chain.say(&[], "one");
+    let next = chain.say(&[], "two");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&invite, &join, &waiting] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let _ = store.projected();
+    assert!(store.is_folded());
+    for repeat in [&invite, &waiting, &scene.genesis] {
+        assert_eq!(
+            store.ingest(repeat.clone()).expect("repeat").arrival,
+            Arrival::Repeat
+        );
+        assert!(store.is_folded(), "a repeat must not drop the fold");
+    }
+    // An entry that only waits changes nothing the fold sees either.
+    let gap = chain.say(&[], "three");
+    store.ingest(gap).expect("waits");
+    assert!(store.is_folded());
+    store.ingest(next).expect("stores");
+    assert!(!store.is_folded(), "a stored entry drops the fold");
+}
+
+#[test]
+fn the_label_rule_covers_the_repositorys_display_rule_and_the_blank_letters() {
+    use super::object::check_label;
+    for bad in [
+        "soft\u{AD}hyphen",
+        "\u{206A}",
+        "x\u{206F}",
+        "x\u{2065}",
+        "a\u{FFF9}b",
+        "a\u{FFFB}b",
+        "\u{3164}",
+        "name\u{115F}",
+        "\u{1160}x",
+        "x\u{FFA0}",
+        "x\u{180E}",
+    ] {
+        assert!(check_label(bad, 40).is_err(), "{bad:?}");
+    }
+    // Whatever the display rule strips, the label rule refuses: they cannot drift apart.
+    for code in 0..=0x10_FFFFu32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        if crate::adapters::cli::session::work_record::is_display_control(c) {
+            assert!(
+                check_label(&format!("a{c}b"), 40).is_err(),
+                "U+{code:04X} is stripped on screen and must not be signed"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_author_cannot_hold_more_than_its_share_of_the_pending_area() {
+    let mut scene = Scene::new();
+    let (ia, ja) = scene.admit(&signer(2), "Mina");
+    let (ib, jb) = scene.admit(&signer(3), "Joon");
+    let mut mina = Chain::member(signer(2), &ja);
+    let mut joon = Chain::member(signer(3), &jb);
+    let mina_posts: Vec<VerifiedEntry> = (0..6).map(|n| mina.say(&[], &format!("m{n}"))).collect();
+    let joon_posts: Vec<VerifiedEntry> = (0..4).map(|n| joon.say(&[], &format!("j{n}"))).collect();
+    let removal = scene
+        .kira
+        .push(&[&mina_posts[5]], Kind::Remove, remove_body(&mina.peer()));
+    let limits = Limits {
+        pending_per_author: 2,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    for entry in [&ia, &ja, &ib, &jb] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    // Mina's entries wait for a predecessor that never comes: two places, then no more.
+    for waiting in [&mina_posts[3], &mina_posts[4]] {
+        assert_eq!(
+            store.ingest(waiting.clone()).expect("waits").arrival,
+            Arrival::Pending
+        );
+    }
+    assert!(matches!(
+        store.ingest(mina_posts[2].clone()),
+        Err(StoreError::Quota("pending author"))
+    ));
+    // Another member still has its own share.
+    for waiting in [&joon_posts[2], &joon_posts[3]] {
+        assert_eq!(
+            store.ingest(waiting.clone()).expect("waits").arrival,
+            Arrival::Pending
+        );
+    }
+    // The creator's removal waits, and the post it waits on is let in beyond Mina's share.
+    assert_eq!(
+        store.ingest(removal).expect("kept").arrival,
+        Arrival::Pending
+    );
+    assert_eq!(
+        store
+            .ingest(mina_posts[5].clone())
+            .expect("a cause of the creator's entry is let in")
+            .arrival,
+        Arrival::Pending
+    );
+    // The share is storage policy: the projection never saw any of it.
+    assert!(store.projection().posts().is_empty());
 }

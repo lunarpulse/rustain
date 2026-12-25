@@ -92,6 +92,10 @@ pub enum DecisionKind {
     Pair,
     /// A message a paired peer sent that waits for the writer (Story 26.3).
     PeerMessage,
+    /// Turning shared rooms on waits for the operator's confirmation (Story 28.1).
+    RoomsOn,
+    /// A room invite waits for the operator (Story 28.1).
+    RoomInvite,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -127,6 +131,8 @@ impl DecisionKind {
             | Self::Pair
             | Self::PeerMessage
             | Self::Fork => Context::DecisionConfirm,
+            Self::RoomsOn => Context::RoomsOn,
+            Self::RoomInvite => Context::RoomInvite,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
             Self::ExportOverwrite => Context::ExportOverwrite,
@@ -177,6 +183,8 @@ impl DecisionKind {
             Self::ReplyArrived => "Reply arrived",
             Self::Pair => "Pair",
             Self::PeerMessage => "Peer message",
+            Self::RoomsOn => "Turn rooms on",
+            Self::RoomInvite => "Room invite",
         }
     }
 
@@ -217,6 +225,8 @@ impl DecisionKind {
             Self::ReplyArrived => "Decision: Reply arrived",
             Self::Pair => "Decision: Pair",
             Self::PeerMessage => "Decision: Peer message",
+            Self::RoomsOn => "Decision: Turn rooms on",
+            Self::RoomInvite => "Decision: Room invite",
         }
     }
 
@@ -526,6 +536,11 @@ impl DecisionKind {
             }
             Self::Pair => pair_rail(PairRail::Compare),
             Self::PeerMessage => peer_message_rail(),
+            Self::RoomsOn => super::room::rooms_on_rail(),
+            Self::RoomInvite => vec![(
+                keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
+                "Later",
+            )],
         }
     }
 }
@@ -636,6 +651,8 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             }
             DecisionSubject::Pair(payload) => pair_rail(payload.rail),
             DecisionSubject::PeerMessage(_) => peer_message_rail(),
+            DecisionSubject::RoomsOn(_) => super::room::rooms_on_rail(),
+            DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
                 .rail()
@@ -874,6 +891,10 @@ pub enum DecisionSubject {
     Pair(Box<PairPayload>),
     /// One held peer message: exactly which, at which generation; its text is the detail.
     PeerMessage(Box<super::peer_message::PeerMessagePayload>),
+    /// The confirmation that turns shared rooms on; its text is built from the payload.
+    RoomsOn(Box<super::room::RoomsOnPayload>),
+    /// One room invite card, bound to its invite hash and the writer's incarnation.
+    RoomInvite(Box<super::room::RoomInviteDecision>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

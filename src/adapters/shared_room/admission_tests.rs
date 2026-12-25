@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use super::super::tests::{Scene, genesis, invite_body, remove_body, signer};
+use super::super::tests::{Chain, Scene, genesis, invite_body, remove_body, signer};
 use super::super::wire::{
     Answer, DeclineReason, Invite, LinkRefusal, ObjectBytes, Pull, RoomOp, RoomRequest,
     Terms as LinkTerms, VoidReason,
@@ -142,6 +142,11 @@ fn a_frame_for_another_room_version_is_malformed() {
         judge(&host_over(data.path()), &peer(2), &frame),
         Err(LinkRefusal::Malformed)
     );
+    // A sender that is no member is told nothing about the room's version.
+    assert_eq!(
+        judge(&host_over(data.path()), &peer(9), &frame),
+        Err(LinkRefusal::NotMember)
+    );
 }
 
 fn invite_frame(scene: &Scene, invite: &VerifiedEntry, to: &PeerId) -> RoomRequest {
@@ -206,6 +211,24 @@ fn an_invite_to_a_host_already_in_the_room_is_refused() {
             &invite_frame(&scene, &again, &peer(2))
         ),
         Err(LinkRefusal::NotAuthorized)
+    );
+}
+
+#[test]
+fn an_invite_for_a_room_this_host_is_in_tells_a_non_member_nothing() {
+    let data = tempfile::tempdir().expect("dir");
+    let (scene, _store) = room_with_mina(data.path());
+    // A key that is no member of the room signs an invite to this host (Mina) for it.
+    let mut outsider = Chain::creator(signer(9), &scene.genesis);
+    let invite = outsider.push(&[], Kind::Invite, invite_body(&signer(2), &scene.terms));
+    assert_eq!(
+        judge(
+            &host_over(data.path()),
+            &peer(9),
+            &invite_frame(&scene, &invite, &peer(2))
+        ),
+        Err(LinkRefusal::NotMember),
+        "the same answer as for a room this host is not in"
     );
 }
 
@@ -288,36 +311,69 @@ fn the_member_hint_lists_current_members_of_every_room_and_none_of_a_removed_one
 }
 
 #[test]
-fn the_member_hint_is_rebuilt_at_most_once_a_second_for_strangers_and_never_per_hit() {
+fn the_member_hint_never_rebuilds_on_a_question_and_is_rebuilt_at_most_once_a_second() {
     let cache = AdmissionCache::default();
     let builds = Cell::new(0_u32);
     let members: HashSet<PeerId> = [peer(2)].into();
-    let ask = |who: &PeerId, now: i64| {
-        cache.contains(who, now, || {
+    let rebuild = |now: i64| {
+        cache.refresh(now, || {
             builds.set(builds.get() + 1);
             members.clone()
         })
     };
 
-    assert!(ask(&peer(2), 10_000), "first question builds the hint");
-    assert_eq!(builds.get(), 1);
-    // A flood of strangers inside the interval walks nothing.
+    // Not built: nobody is known, and asking walks nothing however often.
+    for _ in 0..1_000 {
+        assert!(!cache.knows(&peer(2)));
+    }
+    assert_eq!(builds.get(), 0);
+    assert!(cache.stale(10_000));
+    assert!(rebuild(10_000));
+    assert!(cache.knows(&peer(2)) && !cache.knows(&peer(9)));
+    // Inside the interval it is not due, and a flood of refresh calls rebuilds nothing.
     for at in 10_000..10_900 {
-        assert!(!ask(&peer(9), at));
+        assert!(!cache.stale(at));
+        assert!(!rebuild(at));
     }
     assert_eq!(builds.get(), 1);
-    // A member is answered from the hint however old it is, until it is too old to trust.
-    assert!(ask(&peer(2), 12_000));
-    assert_eq!(builds.get(), 1);
-    // After the interval a stranger costs one rebuild, not one per call.
-    assert!(!ask(&peer(9), 12_001));
-    assert!(!ask(&peer(9), 12_002));
+    // After the interval it is due once.
+    assert!(cache.stale(11_000));
+    assert!(rebuild(11_000));
+    assert!(!rebuild(11_001));
     assert_eq!(builds.get(), 2);
-    // Too old to trust even for a hit.
-    assert!(ask(&peer(2), 12_001 + 31_000));
-    assert_eq!(builds.get(), 3);
-    // A local change of membership forgets the age.
+    // A local change of membership makes it due at once; the old peers stay until replaced.
     cache.invalidate();
-    assert!(ask(&peer(2), 43_002));
-    assert_eq!(builds.get(), 4);
+    assert!(cache.knows(&peer(2)));
+    assert!(cache.stale(11_002));
+    assert!(rebuild(11_002));
+    assert_eq!(builds.get(), 3);
+}
+
+#[test]
+fn a_change_that_lands_during_a_rebuild_leaves_the_hint_due() {
+    let cache = AdmissionCache::default();
+    assert!(cache.refresh(10_000, || {
+        cache.invalidate();
+        HashSet::new()
+    }));
+    assert!(
+        cache.stale(10_001),
+        "the rebuild read state older than the change"
+    );
+}
+
+#[test]
+fn a_host_answers_from_the_hint_and_rebuilds_it_only_when_asked_to() {
+    use super::RoomAuthority as _;
+    let data = tempfile::tempdir().expect("dir");
+    let (_scene, _store) = room_with_mina(data.path());
+    let host = host_over(data.path());
+    assert!(
+        !host.may_open(&peer(2)),
+        "not built yet: refused, nothing read"
+    );
+    assert!(host.members_stale());
+    host.refresh_members();
+    assert!(host.may_open(&peer(2)));
+    assert!(!host.may_open(&peer(9)));
 }

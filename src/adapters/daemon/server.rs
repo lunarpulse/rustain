@@ -615,6 +615,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::CreateRoomResult { .. }
             | DaemonFrame::RoomResult { .. }
             | DaemonFrame::RoomInviteResult { .. }
+            | DaemonFrame::RoomsSwitchResult { .. }
             | DaemonFrame::RoomInvites { .. }
             | DaemonFrame::RoomInviteNotice { .. }
             | DaemonFrame::PairState { .. }
@@ -4552,7 +4553,8 @@ impl AttachServer {
             ClientFrame::CreateRoom { .. }
             | ClientFrame::RoomAct { .. }
             | ClientFrame::GetRoom
-            | ClientFrame::RoomInvite { .. } => {
+            | ClientFrame::RoomInvite { .. }
+            | ClientFrame::RoomsSwitch { .. } => {
                 self.room_frame(conn_id, mode, tier, frame).await;
             }
             ClientFrame::PeerOwner { request } => {

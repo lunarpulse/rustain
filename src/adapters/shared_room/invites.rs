@@ -146,6 +146,9 @@ pub enum ReceivedState {
     /// Accepted; the inviter has not confirmed yet. There is no record access in this state.
     Waiting,
     Declined,
+    /// The operator took an accepted answer back while it waited. The card ends and the
+    /// session is free; a join the inviter confirms later is answered with a signed `leave`.
+    Withdrawn,
     /// The inviter withdrew it: the terms changed.
     Voided(InviteVoid),
     /// The inviter's host refused the acceptance.
@@ -223,10 +226,11 @@ impl Deadline {
             .then(|| Duration::from_nanos(self.at_nanos.saturating_sub(now.nanos)))
     }
 
-    /// Reached, or no longer comparable: after a reboot the invite is expired.
+    /// Passed, or no longer comparable: after a reboot the invite is expired. An answer at
+    /// exactly the deadline is still inside it: it is accepted at 24 hours and refused after.
     #[must_use]
     pub fn expired(&self, now: &ClockReading) -> bool {
-        self.remaining(now).is_none_or(|left| left.is_zero())
+        now.boot != self.boot || now.nanos > self.at_nanos
     }
 }
 
@@ -309,8 +313,20 @@ pub(super) struct StoredReceived {
     /// The session the acceptance binds to the room.
     pub session: Option<String>,
     pub answer: Option<StoredAnswer>,
-    /// The inviter took the answer.
+    /// The inviter took the current answer.
     pub answered: bool,
+    /// When this host stops waiting on this card: 24 hours from the receipt while it is open,
+    /// from the acceptance while it waits, on the boot clock. `None` for a card written
+    /// before this field existed.
+    #[serde(default)]
+    pub expires: Option<Deadline>,
+    /// The signed `leave` this host owes the inviter for a join confirmed after the answer was
+    /// withdrawn or expired, base64url.
+    #[serde(default)]
+    pub leave: Option<String>,
+    /// The inviter took the `leave`.
+    #[serde(default)]
+    pub leave_sent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,7 +366,13 @@ impl BookFile {
     /// # Errors
     ///
     /// [`BookError::Full`]: the peer has its share open, or every kept invite still waits.
-    pub(super) fn add_received(&mut self, invite: StoredReceived) -> Result<(), BookError> {
+    pub(super) fn add_received(
+        &mut self,
+        invite: StoredReceived,
+        now: &ClockReading,
+    ) -> Result<(), BookError> {
+        // A card whose time has run out never takes the place of the next invite.
+        self.expire_received(now);
         let open_of_peer = self
             .received
             .iter()
@@ -379,6 +401,19 @@ impl BookFile {
         }
         self.sent.push(invite);
         Ok(())
+    }
+
+    /// End every received card that is still open and whose own time has run out: shown as
+    /// refused as expired, and a waiting one frees its session. `true` when one ended.
+    pub(super) fn expire_received(&mut self, now: &ClockReading) -> bool {
+        let mut ended = false;
+        for held in &mut self.received {
+            if held.state.is_open() && held.expires.is_some_and(|limit| limit.expired(now)) {
+                held.state = ReceivedState::Refused(InviteRefusal::Expired);
+                ended = true;
+            }
+        }
+        ended
     }
 
     pub(super) fn received_mut(&mut self, hash: &EntryHash) -> Option<&mut StoredReceived> {
@@ -487,8 +522,10 @@ pub struct InviteBook {
 }
 
 impl InviteBook {
-    /// The book of `data_dir`. A book that exists is read and judged first, under the binding
-    /// lock; a data directory that has none is left untouched until the first invite.
+    /// The book of `data_dir`. A book that exists is read and judged first; a data directory
+    /// that has none is left untouched until the first invite. The check takes no lock, so a
+    /// busy book cannot hold the caller up: every read judges the file it reads, and a change
+    /// that finds the lock taken is refused and tried again by its caller.
     ///
     /// # Errors
     ///
@@ -496,10 +533,7 @@ impl InviteBook {
     pub fn open(data_dir: &Path) -> Result<Self, BookError> {
         let book = Self::at(data_dir);
         let rooms = book.rooms_dir();
-        if check_dir_opt(&rooms)? {
-            let _binding = lock(&rooms.join(BINDING_LOCK))?;
-            read_book(&rooms)?;
-        }
+        read_book(&rooms)?;
         Ok(book)
     }
 
@@ -605,6 +639,38 @@ impl InviteBook {
                 Ok((true, true))
             }
             None => Ok((false, false)),
+        })
+    }
+
+    /// Change one sent invite, only if the row is still open when the change is written: a row
+    /// that settled meanwhile keeps its state. `true` when the change was made.
+    pub(super) fn change_sent_open(
+        &self,
+        hash: &EntryHash,
+        change: impl FnOnce(&mut StoredSent),
+    ) -> Result<bool, BookError> {
+        self.update(|book| match book.sent_mut(hash) {
+            Some(held) if held.state.is_open() => {
+                change(held);
+                Ok((true, true))
+            }
+            _ => Ok((false, false)),
+        })
+    }
+
+    /// Change one received invite, only if the card is still open when the change is written.
+    /// `true` when the change was made.
+    pub(super) fn change_received_open(
+        &self,
+        hash: &EntryHash,
+        change: impl FnOnce(&mut StoredReceived),
+    ) -> Result<bool, BookError> {
+        self.update(|book| match book.received_mut(hash) {
+            Some(held) if held.state.is_open() => {
+                change(held);
+                Ok((true, true))
+            }
+            _ => Ok((false, false)),
         })
     }
 

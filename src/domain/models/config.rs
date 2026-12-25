@@ -1070,10 +1070,10 @@ pub struct RoomsConfig {
     /// Off unless an operator-owned layer sets it.
     #[serde(default)]
     pub enabled: bool,
-    /// The operator label. `ConfigSnapshot::load` defaults it to the process's account name;
-    /// the built-in default below is only for configurations built without a load.
-    #[serde(default = "RoomsConfig::default_operator")]
-    pub operator: String,
+    /// The operator label. Unset (`None`) in the loaded configuration as in the default one:
+    /// the host resolves it to the process's account name when it builds a descriptor.
+    #[serde(default)]
+    pub operator: Option<String>,
     /// The agent's declared name.
     #[serde(default = "RoomsConfig::default_agent")]
     pub agent: String,
@@ -1083,13 +1083,8 @@ pub struct RoomsConfig {
 }
 
 impl RoomsConfig {
-    pub const DEFAULT_OPERATOR: &'static str = "operator";
     pub const DEFAULT_AGENT: &'static str = "agent";
     pub const DEFAULT_DOMAIN: &'static str = "general";
-
-    fn default_operator() -> String {
-        Self::DEFAULT_OPERATOR.to_owned()
-    }
 
     fn default_agent() -> String {
         Self::DEFAULT_AGENT.to_owned()
@@ -1104,7 +1099,7 @@ impl Default for RoomsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            operator: Self::default_operator(),
+            operator: None,
             agent: Self::default_agent(),
             domain: Self::default_domain(),
         }

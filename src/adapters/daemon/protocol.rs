@@ -89,7 +89,11 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// `RoomInvites` (the writer's cards) and `RoomInviteNotice` (an observer's count). A v21 peer
 /// on either side does not know them; the exact-match version makes the combination fail at
 /// the handshake. Local IPC only: no peer wire changes.
-pub const PROTOCOL_VERSION: u32 = 22;
+/// v23 (Story 28.1, slice 7): the writer's `RoomsSwitch` (read the rooms switch, turn it on or
+/// off), answered by `RoomsSwitchResult`. A v22 peer on either side does not know them; the
+/// exact-match version makes the combination fail at the handshake. Local IPC only: no peer
+/// wire changes.
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -869,6 +873,13 @@ pub enum ClientFrame {
     RoomInvite {
         action: crate::adapters::shared_room::InviteAction,
     },
+    /// The rooms switch (Story 28.1, AD-2812): any trusted-local connection reads it (the
+    /// configuration path is told to the writer only); turning it on or off is the current
+    /// read-write writer's alone, with the lease asked again immediately before the user
+    /// configuration file is written. Answered with [`DaemonFrame::RoomsSwitchResult`].
+    RoomsSwitch {
+        action: crate::adapters::shared_room::SwitchAction,
+    },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1346,6 +1357,19 @@ pub enum InviteOutcome {
     },
 }
 
+/// The answer to a [`ClientFrame::RoomsSwitch`]: the switch as it now stands, or the one
+/// reason it was not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchOutcome {
+    Switch {
+        switch: crate::adapters::shared_room::RoomsSwitch,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::SwitchRefusal,
+    },
+}
+
 /// The answer to a [`ClientFrame::HeldPeerMessages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1641,6 +1665,8 @@ pub enum DaemonFrame {
     RoomResult { outcome: RoomOutcome },
     /// The answer to a [`ClientFrame::RoomInvite`], to its connection alone.
     RoomInviteResult { outcome: InviteOutcome },
+    /// The answer to a [`ClientFrame::RoomsSwitch`], to its connection alone.
+    RoomsSwitchResult { outcome: SwitchOutcome },
     /// Pushed to the writer when an invite arrives, is voided, expires or is confirmed: the
     /// cards as they stand.
     RoomInvites {
