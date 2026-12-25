@@ -94,6 +94,12 @@ impl HostPaths {
         if let Ok(root) = crate::infrastructure::paths::conversation_root() {
             credential_files.push(root);
         }
+        // Story 27.1: the same-user session registry holds every session's signing seed.
+        // A tool child that could read one could speak as that session while it lives.
+        #[cfg(target_os = "linux")]
+        if let Ok(base) = crate::adapters::local_sessions::registry::base_path() {
+            credential_files.push(base);
+        }
         Self {
             home,
             temp_dirs,
@@ -578,15 +584,14 @@ pub enum SandboxResolveError {
     #[error(
         "a write-capable session here could write the per-user hook registration location \
          (its writable roots contain your configuration directory). Run from a project \
-         directory that does not contain it, narrow [sandbox].writable_roots, or use plan mode."
+         directory that does not contain it, or narrow [sandbox].writable_roots."
     )]
     HookRegistrationExposed,
     #[error(
         "a write-capable session here could write the paired conversation's private directory \
          (`conversation` under your data directory, which holds the sender record and the \
          session scopes). Run from a project directory that does not reach it, narrow \
-         [sandbox].writable_roots, move RUSTAIN_DATA_DIR out of the writable roots, or use \
-         plan mode."
+         [sandbox].writable_roots, or move RUSTAIN_DATA_DIR out of the writable roots."
     )]
     ConversationNamespaceExposed,
 }
@@ -1737,6 +1742,37 @@ mod tests {
         assert!(HostPaths::detect().credential_files.contains(&root));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_session_registry_is_in_the_tool_child_deny_set() {
+        let base = crate::adapters::local_sessions::registry::base_path().unwrap();
+        assert!(HostPaths::detect().credential_files.contains(&base));
+    }
+
+    /// A registry in the account's runtime directory is not tool-writable, so the opt-in
+    /// starts on an ordinary host; one under a root a tool command can write is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_directory_registry_is_not_tool_writable_and_one_under_the_workspace_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let host = HostPaths::default();
+        let config = crate::domain::models::SandboxConfig::default();
+        let runtime = crate::adapters::local_sessions::registry::base_from(
+            Some("/run/user/1000"),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(!tool_writable(&config, &workspace, &host, &runtime));
+        let under_workspace = crate::adapters::local_sessions::registry::base_from(
+            Some(workspace.join("run").to_str().unwrap()),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(tool_writable(&config, &workspace, &host, &under_workspace));
+    }
+
     #[test]
     fn tool_writable_judges_a_path_by_the_session_writable_set() {
         // A root inside the path: found by the physical walk, also through a link.
@@ -2683,6 +2719,21 @@ mod tests {
         }
         unsafe {
             std::env::remove_var("RUSTAIN_DATA_DIR");
+        }
+    }
+
+    /// Both refusals are given in every mode, plan mode included (the tests above), so
+    /// neither may advise plan mode as a way out.
+    #[test]
+    fn a_refusal_that_holds_in_every_mode_does_not_advise_plan_mode() {
+        for error in [
+            SandboxResolveError::HookRegistrationExposed,
+            SandboxResolveError::ConversationNamespaceExposed,
+        ] {
+            assert!(
+                !error.to_string().to_lowercase().contains("plan mode"),
+                "{error}"
+            );
         }
     }
 

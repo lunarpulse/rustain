@@ -495,11 +495,11 @@ async fn open_with(
 
 #[tokio::test]
 async fn a_failure_before_any_write_is_its_own_witness() {
-    // A port nothing listens on: the connection is refused, so no byte was written.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // A port that is taken but never listens: the connection is refused, so no byte was
+    // written. Holding it keeps the server of a test beside this one from getting it.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     let sink = RequestEvidence::new("conv.1", |_| {});
     let provider = adapter(&format!("http://127.0.0.1:{port}"));
     assert!(open_with(&provider, &sink, "carries conv.1").await.is_err());

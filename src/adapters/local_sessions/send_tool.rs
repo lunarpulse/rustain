@@ -12,25 +12,31 @@
 //! first eight characters of a selector, a thread and a message identifier appears in
 //! any text: no path, PID, scope or key.
 //!
-//! Nothing registers this type in this slice. Slice 3 composes it behind the
-//! operator's controls; until then only tests construct it.
+//! A daemon registers it, beside `list_sessions`, only when launched with the opt-in and
+//! once its sender exists ([`SendSlot`]); the model's call is then judged as an outward
+//! act like `converse_with_peer`, and the recipient's operator still decides whether
+//! this session may send to it at all.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::link::{LocalLink, LocalSend, LocalSubmitted};
+use super::link::{LocalLink, LocalSend, LocalSubmitted, RecentSend, receipt_words};
 use crate::domain::errors::ToolError;
 use crate::domain::models::conversation_delivery::{
-    AskAddressee, AskHandle, DeliveryIntent, DeliveryMode, LocalAuthor, MAX_BODY_BYTES,
-    NotSentReason, ThreadId,
+    AskAddressee, AskHandle, AttemptId, DeliveryIntent, DeliveryMode, DeliveryReceipt, LocalAuthor,
+    MAX_BODY_BYTES, NotSentReason, ThreadId,
 };
 use crate::domain::models::{ToolDefinition, ToolResult};
 use crate::domain::ports::conversation_delivery::SubmitError;
 
 /// The tool's name in the model's catalogue.
-pub const SEND_SESSION_MESSAGE_TOOL_NAME: &str = "send_session_message";
+pub use crate::domain::models::SEND_SESSION_MESSAGE_TOOL_NAME;
+
+/// The longest the tool waits, after the send, for the first verdict of that attempt. The
+/// exchange itself is bounded at one second; the wait never delays or repeats the send.
+const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Length of a selector: 32 lowercase hexadecimal characters.
 const SELECTOR_LEN: usize = 32;
@@ -44,6 +50,17 @@ pub trait SessionSend: Send + Sync {
 
     /// Open asks the session that `selector` currently names put to this one.
     fn open_asks_from(&self, selector: &str) -> Vec<(AskHandle, AskAddressee)>;
+
+    /// The first verdict of `attempt`, waiting at most `wait` for the change notification
+    /// that brings it; `None` when there is none yet.
+    async fn first_verdict(
+        &self,
+        attempt: &AttemptId,
+        wait: std::time::Duration,
+    ) -> Option<DeliveryReceipt>;
+
+    /// This session's own newest sends, newest first (a bounded, body-free view).
+    fn recent_sends(&self) -> Vec<RecentSend>;
 }
 
 #[async_trait]
@@ -55,10 +72,81 @@ impl SessionSend for LocalLink {
     fn open_asks_from(&self, selector: &str) -> Vec<(AskHandle, AskAddressee)> {
         LocalLink::open_asks_from(self, selector)
     }
+
+    async fn first_verdict(
+        &self,
+        attempt: &AttemptId,
+        wait: std::time::Duration,
+    ) -> Option<DeliveryReceipt> {
+        let observation = self.observe(attempt, 0, wait).await?;
+        observation
+            .events
+            .into_iter()
+            .find(|event| !event.late)
+            .map(|event| event.receipt)
+    }
+
+    fn recent_sends(&self) -> Vec<RecentSend> {
+        LocalLink::recent_sends(self)
+    }
+}
+
+/// Where the daemon's tool set finds this session's sender. The tool set is composed on
+/// first activity and the sender when the mesh starts, in either order, so the tool is
+/// offered exactly when the slot holds a sender: a daemon that never binds one (no
+/// opt-in, no receiver) never offers it, and nothing else fills it.
+#[derive(Clone, Default)]
+pub struct SendSlot(Arc<OnceLock<Arc<dyn SessionSend>>>);
+
+impl SendSlot {
+    /// Bind the sender: `true` once.
+    pub fn bind(&self, link: Arc<dyn SessionSend>) -> bool {
+        self.0.set(link).is_ok()
+    }
+
+    /// This session's own newest sends; empty while no sender is bound.
+    #[must_use]
+    pub fn recent_sends(&self) -> Vec<RecentSend> {
+        self.0
+            .get()
+            .map(|link| link.recent_sends())
+            .unwrap_or_default()
+    }
+
+    /// The tool, once a sender is bound.
+    #[must_use]
+    pub fn tool(&self) -> Option<SendSessionMessage> {
+        self.0
+            .get()
+            .map(|link| SendSessionMessage::new(Arc::clone(link)))
+    }
+}
+
+impl std::fmt::Debug for SendSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendSlot")
+            .field("bound", &self.0.get().is_some())
+            .finish()
+    }
 }
 
 pub struct SendSessionMessage {
     link: Arc<dyn SessionSend>,
+}
+
+/// The first verdict of an attempt in fixed words. Only what a receiver can say at once is
+/// a verdict; anything else, including a connection that ended, is "no answer yet".
+fn verdict_words(verdict: Option<&DeliveryReceipt>) -> String {
+    match verdict {
+        // What sent nothing is said in this tool's own words for the reason.
+        Some(DeliveryReceipt::NotSent(reason)) => format!("not sent: {}", not_sent_words(reason)),
+        Some(
+            receipt @ (DeliveryReceipt::Queued
+            | DeliveryReceipt::Held(_)
+            | DeliveryReceipt::Refused(_)),
+        ) => receipt_words(Some(receipt)),
+        _ => receipt_words(None),
+    }
 }
 
 fn invalid(reason: &str) -> ToolError {
@@ -245,17 +333,26 @@ impl SendSessionMessage {
             body,
         };
         Ok(match self.link.submit(request).await {
-            Ok(submitted) => result(
-                tool_use_id,
-                format!(
-                    "Handed over to session {display}: thread {} message {}. This is not \
-                     delivery; queued, held, admitted and answered arrive later as receipts, \
-                     and a reply is text that session wrote.",
-                    submitted.thread.as_str(),
-                    submitted.message.as_str()
-                ),
-                false,
-            ),
+            Ok(submitted) => {
+                // The send is done and its one write is on its own task: this only watches.
+                let verdict = self
+                    .link
+                    .first_verdict(&submitted.attempt, VERDICT_WAIT)
+                    .await;
+                let not_sent = matches!(verdict, Some(DeliveryReceipt::NotSent(_)));
+                result(
+                    tool_use_id,
+                    format!(
+                        "Handed over to session {display}: thread {} message {}. First verdict: \
+                         {}. This is not delivery; admitted and answered arrive later as \
+                         receipts, and a reply is text that session wrote.",
+                        submitted.thread.as_str(),
+                        submitted.message.as_str(),
+                        verdict_words(verdict.as_ref())
+                    ),
+                    not_sent,
+                )
+            }
             Err(SubmitError::NotSent(reason)) => result(
                 tool_use_id,
                 format!(
@@ -285,6 +382,10 @@ mod tests {
         sent: Mutex<Vec<LocalSend>>,
         asks: Vec<(String, AskHandle, AskAddressee)>,
         refuse: Option<NotSentReason>,
+        /// What the link reports as the first verdict; `None` is no answer yet.
+        verdict: Option<DeliveryReceipt>,
+        /// The waits the tool asked for, to show it waits at most a second.
+        waited: Mutex<Vec<std::time::Duration>>,
     }
 
     #[async_trait]
@@ -307,6 +408,19 @@ mod tests {
                 .filter(|(from, _, _)| from == selector)
                 .map(|(_, handle, addressee)| (handle.clone(), *addressee))
                 .collect()
+        }
+
+        async fn first_verdict(
+            &self,
+            _: &AttemptId,
+            wait: std::time::Duration,
+        ) -> Option<DeliveryReceipt> {
+            self.waited.lock().push(wait);
+            self.verdict.clone()
+        }
+
+        fn recent_sends(&self) -> Vec<RecentSend> {
+            Vec::new()
         }
     }
 
@@ -471,6 +585,74 @@ mod tests {
         assert!(text.contains("thread-1") && text.contains("message-1"));
         assert!(text.contains(&LocalLink::display_id(SELECTOR)));
         assert!(!text.contains(SELECTOR));
+    }
+
+    #[tokio::test]
+    async fn the_answer_carries_the_first_verdict_in_fixed_words_after_waiting_at_most_a_second() {
+        use crate::domain::models::conversation_delivery::{HeldReason, QuotaScope, RefusalReason};
+
+        let cases = [
+            (Some(DeliveryReceipt::Queued), "First verdict: queued."),
+            (
+                Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+                    scope: QuotaScope::Session,
+                    limit: 3,
+                    window_secs: 60,
+                })),
+                "First verdict: held: wake limit session 3 per 60 s.",
+            ),
+            (
+                Some(DeliveryReceipt::Held(HeldReason::UnsolicitedDefault)),
+                "First verdict: held: sent on its own, waits for the operator.",
+            ),
+            (
+                Some(DeliveryReceipt::Refused(RefusalReason::ConsentDeclined)),
+                "First verdict: refused: declined by the receiving operator.",
+            ),
+            (
+                Some(DeliveryReceipt::NotSent(NotSentReason::Preflight)),
+                "First verdict: not sent: the operator has not allowed this session",
+            ),
+            (None, "First verdict: no answer yet."),
+            (
+                Some(DeliveryReceipt::Unknown(
+                    crate::domain::models::conversation_delivery::LastConfirmed::Nothing,
+                )),
+                "First verdict: no answer yet.",
+            ),
+        ];
+        for (verdict, words) in cases {
+            let (tool, link) = tool(FakeLink {
+                verdict: verdict.clone(),
+                ..FakeLink::default()
+            });
+            let outcome = tool
+                .execute("id", call(serde_json::json!({ "text": "hello" })))
+                .await
+                .unwrap();
+            assert!(
+                outcome.content.contains(words),
+                "{verdict:?}: {}",
+                outcome.content
+            );
+            // Human words, never a Rust name.
+            assert!(
+                !outcome.content.contains("ConsentDeclined")
+                    && !outcome.content.contains("Preflight")
+                    && !outcome.content.contains("WakeLimit"),
+                "{}",
+                outcome.content
+            );
+            assert_eq!(
+                outcome.is_error,
+                matches!(verdict, Some(DeliveryReceipt::NotSent(_)))
+            );
+            // One send, one watch, and the watch is bounded.
+            assert_eq!(link.sent.lock().len(), 1);
+            let waited = link.waited.lock().clone();
+            assert_eq!(waited.len(), 1);
+            assert!(waited[0] <= std::time::Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]

@@ -53,6 +53,10 @@ pub fn opt_in_enabled() -> bool {
 pub struct SessionsBinding {
     pub base: std::path::PathBuf,
     pub selector: OwnSelector,
+    /// Where the sender appears once the mesh is serving; `send_session_message` is
+    /// offered only then.
+    #[cfg(target_os = "linux")]
+    pub send: send_tool::SendSlot,
 }
 
 /// The selector of this session's own row, shared between the daemon that republishes it

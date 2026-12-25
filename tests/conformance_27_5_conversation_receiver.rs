@@ -42,10 +42,7 @@ fn opted_in(stub: &Stub, xdg: &Path) -> Env {
 }
 
 fn xdg() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("s275-")
-        .tempdir_in("/tmp")
-        .unwrap()
+    crate::common::data_root_parent::registry_root("s275-")
 }
 
 /// What the daemon answers the current writer when it asks for the held messages.
@@ -122,11 +119,21 @@ async fn story27_5_local_sessions_alone_compose_one_receiver_and_no_peer_machine
         HeldPeerOutcome::Items { items } => assert!(items.is_empty(), "{items:?}"),
         other => panic!("a receiver answers the held list, got {other:?}"),
     }
-    // The first-start marker and the scope the registration names, and nothing of a
-    // sender: no attempt record, no peer identity, no paired listener configuration.
-    assert_eq!(
-        entries(&conversation_dir(&env)),
-        BTreeSet::from(["scopes".to_owned(), "started".to_owned()])
+    // The first-start marker, the scope the registration names and the one sender record
+    // directory that scope owns; no peer identity, no paired listener configuration.
+    let conversation = entries(&conversation_dir(&env));
+    let records: Vec<&String> = conversation
+        .iter()
+        .filter(|name| *name != "scopes" && *name != "started")
+        .collect();
+    assert_eq!(conversation.len(), 3, "{conversation:?}");
+    assert!(conversation.contains("scopes") && conversation.contains("started"));
+    let [record] = records.as_slice() else {
+        panic!("exactly one record directory: {conversation:?}");
+    };
+    assert!(
+        record.len() == 32 && record.bytes().all(|b| b.is_ascii_hexdigit()),
+        "named by the scope ID: {record}"
     );
     assert!(!env.data_dir.join("peer-identity.pkcs8.der").exists());
     assert!(!env.workspace.join(".rustain").join("p2p.json").exists());

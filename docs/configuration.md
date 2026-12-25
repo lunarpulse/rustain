@@ -74,6 +74,11 @@ route must name an enabled provider in it or the load is rejected.
 | Env (layer 2) | `snake_case` with `__` nesting | `RUSTAIN_LOG_LEVEL=debug`, `RUSTAIN_BUDGET__DAILY_LIMIT_USD=5.00` |
 | `-c` / `--set` (layer 0) | dot-path `snake_case` | `-c model=gpt-4o`, `-c router.threshold_tokens=100000` |
 
+`RUSTAIN_LOCAL_SESSIONS=1` is not a configuration key and no layer can set it: only the
+daemon's own launch environment turns on live local sessions and messaging between
+them ([`daemon.md`](daemon.md#live-local-sessions-story-271)). It is read as the exact
+value `1`; project config and peer traffic never enable it.
+
 ## Configuration reloading
 
 Reload config without restarting rustain:

@@ -57,6 +57,10 @@ pub(super) struct ConversationSession {
     #[cfg(any(target_os = "linux", feature = "p2p"))]
     publisher: OnceLock<Arc<ReceiptPublisher>>,
     replaced: OnceLock<SessionReplaced>,
+    /// The local sessions' sender, kept for as long as the session: the writer's reply
+    /// and the model's tool both send through it.
+    #[cfg(target_os = "linux")]
+    local_link: OnceLock<Arc<crate::adapters::local_sessions::link::LocalLink>>,
 }
 
 /// The answered hook of the writer's surface. A paired peer's record is told through the
@@ -102,6 +106,7 @@ impl AttachServer {
             let receiver = Arc::new(compose());
             let port = Arc::new(DaemonSessionTurns::new(Arc::downgrade(self)));
             let scheduler = Arc::new(ConversationScheduler::new(Arc::clone(&receiver), port));
+            scheduler.watch_deadlines();
             let answers = Arc::new(OnceLock::new());
             let local_answers = Arc::new(OnceLock::new());
             let lease_server = Arc::downgrade(self);
@@ -135,6 +140,8 @@ impl AttachServer {
                 #[cfg(any(target_os = "linux", feature = "p2p"))]
                 publisher: OnceLock::new(),
                 replaced: OnceLock::new(),
+                #[cfg(target_os = "linux")]
+                local_link: OnceLock::new(),
             }
         });
         (
@@ -234,6 +241,24 @@ impl AttachServer {
             *slot = Some(Arc::clone(&tracker));
             tracker
         }))
+    }
+
+    /// Keep the local sessions' sender for the life of the session: `true` once, and only
+    /// on a daemon that has a receiver.
+    #[cfg(target_os = "linux")]
+    pub fn bind_local_link(
+        &self,
+        link: Arc<crate::adapters::local_sessions::link::LocalLink>,
+    ) -> bool {
+        self.conversation_session
+            .get()
+            .is_some_and(|session| session.local_link.set(link).is_ok())
+    }
+
+    /// The local sessions' sender; `None` unless the daemon opted in and composed it.
+    #[cfg(target_os = "linux")]
+    pub fn local_link(&self) -> Option<Arc<crate::adapters::local_sessions::link::LocalLink>> {
+        self.conversation_session.get()?.local_link.get().cloned()
     }
 
     /// Bind the one listener told about each replaced session's successor: `true` once,

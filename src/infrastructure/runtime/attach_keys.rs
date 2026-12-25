@@ -3285,6 +3285,7 @@ pub(crate) mod tests {
                 "notifications",
                 "pair",
                 "talk",
+                "sessions",
                 "detach"
             ]
         );

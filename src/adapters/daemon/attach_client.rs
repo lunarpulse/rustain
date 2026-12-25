@@ -367,6 +367,18 @@ impl PlainApprovals {
                 },
             );
         }
+        if let Some(("sessions", args)) = parse_slash_command(&line) {
+            return Ok(
+                match super::attach_sessions::sessions_line(args, !self.writer) {
+                    super::attach_sessions::SessionsLine::Frame(frame) => Some(frame),
+                    super::attach_sessions::SessionsLine::Refused(text) => {
+                        writeln!(output, "{text}")?;
+                        output.flush()?;
+                        None
+                    }
+                },
+            );
+        }
         if let Some((name, _)) = parse_slash_command(&line)
             && builtin_commands::attached_unavailable(name)
         {
@@ -654,6 +666,9 @@ where
                     }
                     DaemonFrame::EffortResult { outcome, .. } => {
                         println!("{}", super::attach_effort::outcome_text(&outcome).1);
+                    }
+                    DaemonFrame::SessionsResult { outcome } => {
+                        println!("{}", super::attach_sessions::outcome_text(&outcome).1);
                     }
                     DaemonFrame::Detached => return Ok::<(), anyhow::Error>(()),
                     DaemonFrame::Error(e) => eprintln!("\n[daemon error] {e}"),

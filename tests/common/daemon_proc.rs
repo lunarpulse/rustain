@@ -795,7 +795,8 @@ impl Proc {
 
 /// How a foreground daemon's startup resolved.
 pub enum Settled {
-    /// The PID file (the readiness marker) carries the daemon's own PID.
+    /// The PID file (the readiness marker) carries the daemon's own PID and the socket it
+    /// names exists: the daemon binds the socket just after it writes the marker.
     Ready,
     /// The process exited first.
     Exited(ExitStatus),
@@ -807,13 +808,17 @@ pub struct DaemonProc {
 }
 
 impl DaemonProc {
-    fn pid_matches(&self, env: &Env) -> bool {
+    fn is_ready(&self, env: &Env) -> bool {
         let Ok(text) = std::fs::read_to_string(env.pid_path()) else {
             return false;
         };
-        text.lines()
-            .filter_map(|line| line.strip_prefix("pid = "))
-            .any(|pid| pid.trim().parse::<u32>().ok() == Some(self.proc.id()))
+        let Ok(marker) = text.parse::<toml::Value>() else {
+            return false;
+        };
+        marker["pid"].as_integer() == Some(i64::from(self.proc.id()))
+            && marker["socket_path"]
+                .as_str()
+                .is_some_and(|socket| std::path::Path::new(socket).exists())
     }
 
     /// Wait until the daemon is ready or has exited. Panics on timeout.
@@ -823,7 +828,7 @@ impl DaemonProc {
             if let Some(status) = self.proc.try_exit() {
                 return Settled::Exited(status);
             }
-            if self.pid_matches(env) {
+            if self.is_ready(env) {
                 return Settled::Ready;
             }
             assert!(

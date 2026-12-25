@@ -27,6 +27,8 @@ pub(crate) mod attach_client;
 #[cfg(unix)]
 pub(crate) mod attach_effort;
 #[cfg(unix)]
+pub(crate) mod attach_sessions;
+#[cfg(unix)]
 pub(crate) mod channel_approvals;
 #[cfg(unix)]
 pub(crate) mod consent;
@@ -965,10 +967,14 @@ async fn run_daemon_foreground(
     // Publish presence LAST among the listeners: the mesh listener can answer
     // before its registration becomes visible. A refused registry stops startup
     // before the PID readiness marker is written.
-    // No inbox and no sender yet: the listener answers `status` only.
+    // With a receiver the listener serves the inbox, and the session keeps the sender
+    // (`AttachServer::local_link`) that the model's `send_session_message` uses.
     #[cfg(target_os = "linux")]
     let local_sessions = match local_sessions_plan {
-        Some(plan) => Some(plan.start(server.clone(), None)?.0),
+        Some(plan) => {
+            let attempts = plan.attempts(&server)?;
+            Some(plan.start(server.clone(), attempts)?.0)
+        }
         None => None,
     };
 
