@@ -87,6 +87,10 @@ pub mod relay_admission;
 // be able to say why a build cannot serve), only this composition is.
 #[cfg(feature = "relay-server")]
 pub mod relay_server;
+// Story 26.7 — the decision port of a try-it run: reachable only from the launcher that
+// started the process.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub mod run_port;
 pub mod sandbox;
 #[cfg(feature = "cron")]
 pub mod scheduler;

@@ -312,6 +312,7 @@ pub async fn run() -> Result<()> {
         pair_local_run,
         pair_local_ca_fd,
         try_view,
+        try_mode,
     } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
@@ -422,8 +423,21 @@ pub async fn run() -> Result<()> {
         };
     }
 
-    // `try` prints an embedded page: no logging, config, provider or terminal. Like the
+    // `try` without `--room` plays the control-centre pack (or, with `--mode live`, prints
+    // its by-hand pages): no logging, config, provider or key of the operator's. Like the
     // relay arm it carries no string literal; the sentences live in `adapters::try_pack`.
+    if let Some(Command::Try {
+        room: false, scene, ..
+    }) = &cli.command
+    {
+        let mode = try_mode.unwrap_or(crate::adapters::try_pack::TryMode::Replay);
+        return match crate::adapters::try_pack::try_pack(*scene, mode).await {
+            0 => Ok(()),
+            code => Err(SubcommandExit(code).into()),
+        };
+    }
+
+    // `try --room` prints an embedded page: no logging, config, provider or terminal.
     if let Some(Command::Try {
         room,
         scene,
