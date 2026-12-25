@@ -425,6 +425,13 @@ impl CommandRegistry {
                 usage: &[],
             },
             SlashCommandDef {
+                name: "sessions".to_string(),
+                description: "Messaging between the sessions of one account (attached to a daemon started with RUSTAIN_LOCAL_SESSIONS=1): /sessions | /sessions policy accept|hold|refuse | /sessions allow-send <id> | /sessions withdraw-send <id>".to_string(),
+                source: CommandSource::BuiltIn,
+                content: None,
+                usage: &[],
+            },
+            SlashCommandDef {
                 name: "tour".to_string(),
                 description: "Take the two-minute tour".to_string(),
                 source: CommandSource::BuiltIn,

@@ -101,6 +101,9 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     // Story 26.3: one paired peer's conversation (S-THREAD), offered in both hosts; the
     // argument is the peer's alias. An observer is told why it cannot.
     cmd("talk", true, Offered, true),
+    // Story 27.1: messaging between the sessions of one account, attached only: the daemon
+    // holds the policy and the targets. A standalone session is told so.
+    cmd("sessions", false, Offered, true),
     // Story 21.14: the onboarding tour, local only (the attached host has no tour).
     cmd("tour", true, Unavailable, false),
     // Attached-only: cleanly detach (never cancels daemon work).
@@ -187,7 +190,7 @@ mod tests {
             .filter(|b| !b.local && b.attached == AttachedRoute::Offered)
             .map(|b| b.name)
             .collect();
-        assert_eq!(attached_only, ["detach"]);
+        assert_eq!(attached_only, ["sessions", "detach"]);
     }
 
     #[test]
@@ -205,6 +208,7 @@ mod tests {
                 "pair",
                 "rooms",
                 "talk",
+                "sessions",
                 "detach"
             ]
         );

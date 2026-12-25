@@ -1,6 +1,6 @@
 // ---- Story 26.3: the receiving session's conversation front door -----------------------
 
-use super::policy::ConversationPolicy;
+use super::policy::{Accept, ConversationPolicy};
 use super::scheduler::RunningTurn;
 use crate::adapters::rap::VerifiedPeerConsent;
 use crate::domain::models::PeerId;
@@ -12,8 +12,9 @@ use crate::domain::models::conversation_delivery::{
     WriterLease,
 };
 use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
+pub use crate::domain::services::conversation_mailbox::SessionError;
 use crate::domain::services::conversation_mailbox::{
-    Boundary, ConversationMailbox, IngestOutcome, Startup, StepToken,
+    Boundary, ConversationMailbox, IngestOutcome, IngestPolicy, Startup, StepToken,
 };
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
     ConversationInjection, ConversationRequestHook,
@@ -56,6 +57,49 @@ pub struct VerifiedArrival {
     /// When it arrived. The horizon is fixed from this instant, not from whenever the
     /// mailbox is reached.
     pub arrived: std::time::Instant,
+}
+
+/// How long a local session's item stays valid, however long its sender asked: the
+/// horizon of the item, of the ask it opens and of the sender's record (ADR-27-1-01).
+pub const LOCAL_ITEM_LIFETIME_MS: u64 = 3_600_000;
+
+/// What a local session's frame asks for. The reply names only the ask it answers;
+/// `admit_local` completes the parent handle, so a frame never says who asked or who
+/// was asked.
+#[derive(Clone, Debug)]
+pub enum LocalIntent {
+    Text,
+    Ask(AskAddressee),
+    Reply {
+        thread: ThreadId,
+        message: MessageId,
+        /// This session's incarnation when it asked.
+        asker_incarnation: SessionIncarnation,
+        /// The answering session's incarnation as the ask named it.
+        addressee_incarnation: SessionIncarnation,
+    },
+}
+
+/// What the local-session adapter verified about one arrival: the principal it proved
+/// for the sender (kernel credentials, pinned key, stable scope), never a frame field,
+/// and the signed fields. The display ID is the label the writer sees.
+#[derive(Clone, Debug)]
+pub struct LocalArrival {
+    pub source: LocalPrincipal,
+    pub display_id: String,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub mode: DeliveryMode,
+    pub source_incarnation: SessionIncarnation,
+    /// The receiving incarnation the sender addressed. It must be this session's.
+    pub destination_incarnation: SessionIncarnation,
+    pub body: String,
+    /// How long the sender asks the item to stay valid; capped at
+    /// [`LOCAL_ITEM_LIFETIME_MS`].
+    pub lifetime_ms: u64,
+    /// When it arrived. The horizon is fixed from this instant.
+    pub arrived: std::time::Instant,
+    pub intent: LocalIntent,
 }
 
 /// What became of one arrival at the front door.
@@ -101,8 +145,33 @@ pub struct TurnScope {
     pub wake_id: Option<u64>,
 }
 
+/// How many retired items wait for their publisher. Past it the oldest are dropped: that
+/// sender is not told, and meets the stale-incarnation refusal on its next frame.
+pub const MAX_RETIRED: usize = 1024;
+
+/// An item a session replacement retired, with what a publisher needs to tell its sender.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredItem {
+    pub key: ItemKey,
+    pub thread: ThreadId,
+    /// The sender's incarnation.
+    pub source_incarnation: SessionIncarnation,
+    /// The receiving incarnation that ended.
+    pub destination_incarnation: SessionIncarnation,
+    /// The grant the item was admitted under; a local session's has none.
+    pub grant: Option<GrantId>,
+    /// `Refused(StaleIncarnation)`, or `Unknown` for an item whose block was already
+    /// confirmed onto a request, which may have been sent.
+    pub receipt: DeliveryReceipt,
+}
+
 struct ReceiverState {
     mailbox: ConversationMailbox,
+    /// Takes whose block was confirmed onto a provider request. Only an unconfirmed take
+    /// can still be withdrawn (a refusal, a replacement).
+    confirmed: std::collections::HashSet<u64>,
+    /// Items the last replacements retired, until [`ConversationReceiver::take_retired`].
+    retired: std::collections::VecDeque<RetiredItem>,
     /// Highest revoked pair generation per peer.
     revoked: std::collections::HashMap<PeerId, u64>,
     step: Option<StepToken>,
@@ -122,6 +191,11 @@ struct ReceiverState {
     /// The qualified grant each held item was admitted under. An item whose grant is
     /// no longer the peer's current one is refused wherever it waits.
     grants: std::collections::HashMap<ItemKey, Bound>,
+    /// The writer's policy for unsolicited content from local sessions. Hold until set.
+    session_policy: Accept,
+    /// The sessions this one's agent may send to, each bound to the incarnation the
+    /// writer selected.
+    targets: std::collections::HashSet<(LocalPrincipal, SessionIncarnation)>,
 }
 
 /// The grant one item was admitted under, and which item that was: a later item that
@@ -222,18 +296,30 @@ pub struct ConversationReceiver {
     /// Woken after every change to the mailbox's state, so the receipt publisher follows
     /// the read stream without polling on a timer.
     changed: std::sync::Arc<tokio::sync::Notify>,
+    /// Woken on the same changes for the scheduler's deadline timer. A `Notify` hands one
+    /// waiter its wake-up, so the timer cannot share the follower's.
+    deadlines: std::sync::Arc<tokio::sync::Notify>,
     local: LocalPrincipal,
-    incarnation: SessionIncarnation,
+    /// This session's own principal for local-session traffic, bound once.
+    session: std::sync::OnceLock<LocalPrincipal>,
     now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// Wakes whoever follows the mailbox when the method that holds it returns, after every
-/// lock of that method has been released.
-struct Wake<'a>(&'a tokio::sync::Notify);
+/// Wakes whoever follows the mailbox (the receipt follower, the deadline timer) when the
+/// method that holds it returns, after every lock of that method has been released.
+struct Wake<'a>(&'a tokio::sync::Notify, &'a tokio::sync::Notify);
 
 impl Drop for Wake<'_> {
     fn drop(&mut self) {
         self.0.notify_one();
+        self.1.notify_one();
+    }
+}
+
+/// The session's end wakes the deadline timer, which then ends with it.
+impl Drop for ConversationReceiver {
+    fn drop(&mut self) {
+        self.deadlines.notify_one();
     }
 }
 
@@ -266,6 +352,8 @@ impl ConversationReceiver {
         Self {
             state: parking_lot::Mutex::new(ReceiverState {
                 mailbox,
+                confirmed: std::collections::HashSet::new(),
+                retired: std::collections::VecDeque::new(),
                 revoked: std::collections::HashMap::new(),
                 step: None,
                 step_generation: None,
@@ -275,14 +363,106 @@ impl ConversationReceiver {
                 staged: None,
                 cleanup_pending: None,
                 grants: std::collections::HashMap::new(),
+                session_policy: Accept::Hold,
+                targets: std::collections::HashSet::new(),
             }),
             policy,
             authority,
             changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            deadlines: std::sync::Arc::new(tokio::sync::Notify::new()),
             local,
-            incarnation,
+            session: std::sync::OnceLock::new(),
             now_ms,
         }
+    }
+
+    /// Whether a hook (or, with `None`, any caller) bound to `incarnation` may act on this
+    /// state: the session is open and it is the one the caller was started under.
+    fn serves(state: &ReceiverState, incarnation: Option<SessionIncarnation>) -> bool {
+        state.mailbox.is_open()
+            && incarnation.is_none_or(|bound| bound == state.mailbox.incarnation())
+    }
+
+    /// The incarnation, while ingress is open.
+    fn open_incarnation(&self) -> Option<SessionIncarnation> {
+        let state = self.state.lock();
+        state.mailbox.is_open().then(|| state.mailbox.incarnation())
+    }
+
+    /// End this session (ADR-27-1-02 §4). From this moment every admission, schedule,
+    /// claim, hook take, confirm and writer decision for the old incarnation is refused.
+    /// Every item is retired: pending, held and staged ones and takes not yet confirmed
+    /// as refused with the stale-incarnation reason; the items of a block already
+    /// confirmed onto a request as `Unknown`, because the request may have gone out. That
+    /// block may finish, but its take is gone and take numbers are never reused, so its
+    /// witness and settlement change nothing in the successor. Open asks in both
+    /// directions, watches, the session policy and the allowed targets are forgotten.
+    /// Both wake meters, their stamps, the newcomer table, the clock and a running
+    /// cold-start hold are kept, as are pairing revocations. Idempotent while closed.
+    pub fn close_session(&self) {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let mut state = self.state.lock();
+        if !state.mailbox.is_open() {
+            return;
+        }
+        let confirmed: std::collections::HashSet<ItemKey> = state
+            .confirmed
+            .iter()
+            .filter_map(|id| state.taken.get(id))
+            .flatten()
+            .cloned()
+            .collect();
+        let retired = state.mailbox.close(&|key| {
+            if confirmed.contains(key) {
+                DeliveryReceipt::Unknown(LastConfirmed::Queued)
+            } else {
+                DeliveryReceipt::Refused(RefusalReason::StaleIncarnation)
+            }
+        });
+        let destination_incarnation = state.mailbox.incarnation();
+        for entry in retired {
+            let grant = state
+                .grants
+                .get(&entry.key)
+                .filter(|bound| bound.serial == entry.serial)
+                .map(|bound| bound.grant.clone());
+            if state.retired.len() >= MAX_RETIRED {
+                state.retired.pop_front();
+            }
+            state.retired.push_back(RetiredItem {
+                thread: entry.item.thread().clone(),
+                source_incarnation: entry.item.source_incarnation(),
+                destination_incarnation,
+                key: entry.key,
+                grant,
+                receipt: entry.receipt,
+            });
+        }
+        state.grants.clear();
+        state.taken.clear();
+        state.confirmed.clear();
+        state.staged = None;
+        state.cleanup_pending = None;
+        state.step = None;
+        state.step_generation = None;
+        state.session_policy = Accept::Hold;
+        state.targets.clear();
+    }
+
+    /// Open ingress again under a fresh incarnation, after [`Self::close_session`].
+    ///
+    /// # Errors
+    /// [`SessionError::AlreadyOpen`] when the session is open;
+    /// [`SessionError::Reused`] when `incarnation` is the one that ended.
+    pub fn open_session(&self, incarnation: SessionIncarnation) -> Result<(), SessionError> {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        self.state.lock().mailbox.open(incarnation)
+    }
+
+    /// What the replacements since the last call retired, oldest first, for a publisher
+    /// to tell each sender. At most [`MAX_RETIRED`] wait.
+    pub fn take_retired(&self) -> Vec<RetiredItem> {
+        self.state.lock().retired.drain(..).collect()
     }
 
     /// This session's local principal.
@@ -291,10 +471,11 @@ impl ConversationReceiver {
         &self.local
     }
 
-    /// The incarnation this session issues to peers.
+    /// The incarnation this session issues to peers; while the session is closed, the one
+    /// that ended.
     #[must_use]
     pub fn incarnation(&self) -> SessionIncarnation {
-        self.incarnation
+        self.state.lock().mailbox.incarnation()
     }
 
     /// The operator's policy this receiver enforces.
@@ -320,6 +501,28 @@ impl ConversationReceiver {
         std::sync::Arc::clone(&self.changed)
     }
 
+    /// Notified after every change to the mailbox's state, for the one deadline timer.
+    #[must_use]
+    pub fn deadline_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.deadlines)
+    }
+
+    /// Retire the waiting items that ran out of validity, and only those: the senders are
+    /// told as for any retirement, whatever the session is doing (a staged wake included).
+    /// Returns how many.
+    pub fn retire_expired(&self) -> usize {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let now = (self.now_ms)();
+        self.state.lock().mailbox.expire(now).len()
+    }
+
+    /// The time, on this receiver's clock, at which the first item that waits (held or
+    /// queued) runs out of validity; `None` when nothing waits.
+    #[must_use]
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.state.lock().mailbox.next_expiry()
+    }
+
     /// The local alias of `peer` while its pairing stands (a fresh decision, never a cache).
     #[must_use]
     pub fn alias_of(&self, peer: &PeerId) -> Option<String> {
@@ -342,13 +545,17 @@ impl ConversationReceiver {
     /// release, so unsolicited content still holds unless the operator allows the
     /// peer. No prompt is ever answered from the text.
     pub async fn admit(&self, consent: &dyn SenderConsent, arrival: VerifiedArrival) -> Admission {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let Some(mut verdict) = self.policy.ingest_policy(&arrival.peer) else {
             return Admission::NotAccepted;
         };
         // The signed incarnation is checked first: stale content never opens a
-        // consent card, holds, wakes or cancels anything (ADR §2).
-        if arrival.destination_incarnation != self.incarnation {
+        // consent card, holds, wakes or cancels anything (ADR §2). A session that is
+        // closed has no incarnation to match.
+        let Some(incarnation) = self.open_incarnation() else {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation));
+        };
+        if arrival.destination_incarnation != incarnation {
             return Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation));
         }
         if self
@@ -390,7 +597,7 @@ impl ConversationReceiver {
             source_incarnation: arrival.source_incarnation,
             destination: DestinationBinding {
                 principal: Principal::Local(self.local.clone()),
-                incarnation: self.incarnation,
+                incarnation,
                 grant: None,
             },
             body: arrival.body,
@@ -451,6 +658,190 @@ impl ConversationReceiver {
         Admission::Decided(outcome)
     }
 
+    /// Bind this session's own principal for local-session traffic. Set once: the first
+    /// call wins and a later one changes nothing (it returns `false`). Until it is
+    /// bound, every local arrival is refused.
+    pub fn bind_session(&self, principal: LocalPrincipal) -> bool {
+        self.session.set(principal).is_ok()
+    }
+
+    /// The only way a local session's content enters: the adapter proved the source,
+    /// and this decides under one lock. No consent card and no pairing grant exist
+    /// here; the writer's session policy is the gate. The ask a reply answers is built
+    /// here from this session and the verified source, never from the frame.
+    pub fn admit_local(&self, arrival: LocalArrival) -> Admission {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let Some(session) = self.session.get() else {
+            return Admission::NotAccepted;
+        };
+        if !arrival.source.is_session() || arrival.source == *session {
+            return Admission::NotAccepted;
+        }
+        let mut state = self.state.lock();
+        // Both time samples are taken under the lock, so a wait for it neither shortens
+        // nor lengthens the item's horizon: it is the arrival's lifetime from the arrival.
+        let now = (self.now_ms)();
+        let allow_unsolicited = match state.session_policy {
+            Accept::Refuse => return Admission::NotAccepted,
+            Accept::Allow => true,
+            Accept::Hold => false,
+        };
+        let hold_expected = state.session_policy == Accept::Hold;
+        if !Self::serves(&state, Some(arrival.destination_incarnation)) {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleIncarnation));
+        }
+        let incarnation = state.mailbox.incarnation();
+        let valid_for = crate::adapters::rap::remaining_validity_ms(
+            arrival.lifetime_ms.min(LOCAL_ITEM_LIFETIME_MS),
+            arrival.arrived.elapsed(),
+        );
+        if valid_for == 0 {
+            return Admission::Decided(IngestOutcome::Refused(RefusalReason::Expired));
+        }
+        let source = Principal::Local(arrival.source.clone());
+        let intent = match arrival.intent {
+            LocalIntent::Text => DeliveryIntent::Text,
+            LocalIntent::Ask(addressee) => DeliveryIntent::Ask(addressee),
+            LocalIntent::Reply {
+                thread,
+                message,
+                asker_incarnation,
+                addressee_incarnation,
+            } => DeliveryIntent::Reply(AskHandle {
+                asker: Principal::Local(session.clone()),
+                asker_incarnation,
+                addressee: source.clone(),
+                addressee_incarnation,
+                thread,
+                message,
+            }),
+        };
+        let Ok(item) = ConversationItem::new(ItemParts {
+            intent,
+            thread: arrival.thread,
+            message: arrival.message,
+            mode: arrival.mode,
+            origin: Origin::peer(&arrival.display_id, source),
+            source_incarnation: arrival.source_incarnation,
+            destination: DestinationBinding {
+                principal: Principal::Local(session.clone()),
+                incarnation,
+                grant: None,
+            },
+            body: arrival.body,
+        }) else {
+            return Admission::Malformed;
+        };
+        let verified = VerifiedItem {
+            item,
+            valid_until_ms: now.saturating_add(valid_for),
+        };
+        let verdict = IngestPolicy {
+            allow_unsolicited,
+            deny: false,
+            can_interrupt: self
+                .policy
+                .can_interrupt(&PrincipalKey::Local(arrival.source)),
+            hold_expected,
+        };
+        Admission::Decided(state.mailbox.ingest(verified, &verdict, now))
+    }
+
+    /// The writer's policy for content from local sessions. Under hold an expected
+    /// reply is held too, its ask reserved until the writer releases it.
+    #[must_use]
+    pub fn session_policy(&self) -> Accept {
+        self.state.lock().session_policy
+    }
+
+    /// Change the session policy under the lock admission takes. Allowing never
+    /// releases what is held. Refusing retires every pending and held local-session
+    /// item with a definitive refusal, and withdraws every take that carries one and was
+    /// not yet confirmed onto a request (a staged wake, or a block taken and awaiting its
+    /// confirmation): it goes no further, also after a change back to allow. A take
+    /// already confirmed keeps its provider evidence. Paired items are untouched.
+    /// Returns what was retired.
+    pub fn set_session_policy(&self, accept: Accept) -> Vec<ItemKey> {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let mut state = self.state.lock();
+        state.session_policy = accept;
+        if accept != Accept::Refuse {
+            return Vec::new();
+        }
+        let is_session = |principal: &PrincipalKey| matches!(principal, PrincipalKey::Local(local) if local.is_session());
+        let mut retired = state
+            .mailbox
+            .refuse_principals(&is_session, RefusalReason::ConsentDeclined);
+        let withdrawn: Vec<u64> = state
+            .taken
+            .iter()
+            .filter(|(id, keys)| {
+                !state.confirmed.contains(*id) && keys.iter().any(|key| is_session(&key.principal))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in withdrawn {
+            if state
+                .staged
+                .as_ref()
+                .is_some_and(|staged| staged.injection.id == id)
+            {
+                state.staged = None;
+            }
+            if state.cleanup_pending == Some(id) {
+                state.cleanup_pending = None;
+            }
+            for key in state.taken.remove(&id).unwrap_or_default() {
+                let reason = if is_session(&key.principal) {
+                    RefusalReason::ConsentDeclined
+                } else {
+                    RefusalReason::NotDispatched
+                };
+                let _ = state.mailbox.settle(&key, DeliveryReceipt::Refused(reason));
+                retired.push(key);
+            }
+        }
+        retired
+    }
+
+    /// Let this session's agent send to `session` as it is now: bound to that
+    /// incarnation, so a later occupant needs a fresh selection.
+    pub fn allow_target(&self, session: LocalPrincipal, incarnation: SessionIncarnation) {
+        self.state.lock().targets.insert((session, incarnation));
+    }
+
+    /// Whether the writer selected exactly this session incarnation as a send target.
+    #[must_use]
+    pub fn target_allowed(
+        &self,
+        session: &LocalPrincipal,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        self.state
+            .lock()
+            .targets
+            .contains(&(session.clone(), incarnation))
+    }
+
+    /// The send targets the writer selected, as they stand.
+    #[must_use]
+    pub fn allowed_targets(&self) -> Vec<(LocalPrincipal, SessionIncarnation)> {
+        self.state.lock().targets.iter().cloned().collect()
+    }
+
+    /// Stop letting this session's agent send to `session` at `incarnation`. `true` when it
+    /// was allowed.
+    pub fn withdraw_target(
+        &self,
+        session: &LocalPrincipal,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        self.state
+            .lock()
+            .targets
+            .remove(&(session.clone(), incarnation))
+    }
+
     /// One fresh decision about `peer`'s pairing, on a blocking worker: the stable
     /// cross-process lock, the current files, decided before it unlocks.
     pub(crate) async fn current_grant(&self, peer: &PeerId) -> Option<QualifiedGrant> {
@@ -495,7 +886,7 @@ impl ConversationReceiver {
     /// arrived after the cover was taken, is untouched: the test is the exact grant and
     /// item each was bound to, never "whatever is there now".
     fn retire_covered(&self, cover: &Cover, current: Option<&GrantId>) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         if current.is_none() {
             // Nothing of the pairing survives: the asks it covered go with its work.
@@ -604,10 +995,14 @@ impl ConversationReceiver {
     /// pairing's current one (absent on both sides is a refusal), and still inside its
     /// signed validity as of the end of the decision. A stale one stops the whole block
     /// (nothing of a revoked peer rides, and nothing else is silently dropped from a
-    /// block it shared). Blocking.
-    pub fn confirm_taken(&self, id: u64) -> bool {
+    /// block it shared). Blocking. A block is confirmed only under the incarnation it was
+    /// taken for, and once confirmed it is no longer withdrawn by a refusal.
+    pub fn confirm_taken(&self, id: u64, incarnation: SessionIncarnation) -> bool {
         let (keys, covers) = {
             let state = self.state.lock();
+            if !Self::serves(&state, Some(incarnation)) {
+                return false;
+            }
             let Some(keys) = state.taken.get(&id).cloned() else {
                 // Already settled or never taken: nothing stands behind this block.
                 return false;
@@ -635,22 +1030,25 @@ impl ConversationReceiver {
         // The clock is read after the blocking decisions: content that ran out while
         // they were being made is not sent.
         let now = (self.now_ms)();
-        let (reasons, still_taken): (Vec<(ItemKey, Option<RefusalReason>)>, bool) = {
-            let state = self.state.lock();
-            let reasons = keys
+        let reasons: Vec<(ItemKey, Option<RefusalReason>)> = {
+            let mut state = self.state.lock();
+            let reasons: Vec<(ItemKey, Option<RefusalReason>)> = keys
                 .iter()
                 .map(|key| {
-                    let PrincipalKey::Peer(peer) = &key.principal else {
-                        return (key.clone(), None);
+                    // A local principal has no pairing to decide, only its validity.
+                    let positive = match &key.principal {
+                        PrincipalKey::Peer(peer) => {
+                            let current = currents
+                                .iter()
+                                .find(|(cover, _)| &cover.peer == peer)
+                                .and_then(|(_, current)| current.as_ref());
+                            matches!(
+                                (state.grants.get(key), current),
+                                (Some(bound), Some(current)) if &bound.grant == current
+                            )
+                        }
+                        PrincipalKey::Local(_) => true,
                     };
-                    let current = currents
-                        .iter()
-                        .find(|(cover, _)| &cover.peer == peer)
-                        .and_then(|(_, current)| current.as_ref());
-                    let positive = matches!(
-                        (state.grants.get(key), current),
-                        (Some(bound), Some(current)) if &bound.grant == current
-                    );
                     let live = state
                         .mailbox
                         .valid_until(key)
@@ -665,18 +1063,22 @@ impl ConversationReceiver {
                     (key.clone(), reason)
                 })
                 .collect();
-            (reasons, state.taken.contains_key(&id))
+            if state.taken.contains_key(&id)
+                && Self::serves(&state, Some(incarnation))
+                && reasons.iter().all(|(_, reason)| reason.is_none())
+            {
+                state.confirmed.insert(id);
+                return true;
+            }
+            reasons
         };
-        if still_taken && reasons.iter().all(|(_, reason)| reason.is_none()) {
-            return true;
-        }
         for (cover, current) in &currents {
             self.retire_covered(cover, current.as_ref());
         }
         // Items already `delivering` are not retired by the mailbox: the block is not
         // going out, so each is settled here, as the reason that stopped it for its own
         // item and as never dispatched when it merely shared the block.
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         for key in state.taken.remove(&id).unwrap_or_default() {
             let reason = reasons
@@ -720,10 +1122,10 @@ impl ConversationReceiver {
         running: Option<&RunningTurn>,
         fenced: Option<&Fenced>,
     ) -> Scheduled {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
-        if state.staged.is_some() {
+        if !state.mailbox.is_open() || state.staged.is_some() {
             return Scheduled::default();
         }
         // A turn-end nudge is about the turn that ended. If a turn is running when it is
@@ -843,7 +1245,7 @@ impl ConversationReceiver {
         pending: &PendingCancel,
         current: Option<Option<GrantId>>,
     ) -> bool {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         let intact = state
             .staged
@@ -933,6 +1335,13 @@ impl ConversationReceiver {
     /// free to start: who it is for and its exact injection id.
     #[must_use]
     pub fn staged_wake(&self) -> Option<(PrincipalKey, u64)> {
+        self.staged_wake_claim()
+            .map(|(principal, id, _)| (principal, id))
+    }
+
+    /// [`Self::staged_wake`] with the incarnation it was staged under, read together.
+    #[must_use]
+    pub fn staged_wake_claim(&self) -> Option<(PrincipalKey, u64, SessionIncarnation)> {
         let mut state = self.state.lock();
         self.drop_stale_staged(&mut state);
         Self::wake_principal(&state).map(|principal| {
@@ -940,7 +1349,7 @@ impl ConversationReceiver {
                 .staged
                 .as_ref()
                 .map_or(0, |staged| staged.injection.id);
-            (principal, id)
+            (principal, id, state.mailbox.incarnation())
         })
     }
 
@@ -962,18 +1371,24 @@ impl ConversationReceiver {
         self.staged_wake().is_some()
     }
 
-    /// Whether the wake staged now is exactly `(peer, id)`, checked by the turn that
-    /// would carry it *after* it holds the turn lock.
+    /// Whether the wake staged now is exactly `(peer, id)` under `incarnation`, checked by
+    /// the turn that would carry it *after* it holds the turn lock. A wake that waited for
+    /// the lock while the session was replaced is not this one.
     #[must_use]
-    pub fn staged_wake_for(&self, peer: &PrincipalKey, id: u64) -> bool {
-        self.staged_wake()
-            .is_some_and(|(p, staged)| &p == peer && staged == id)
+    pub fn staged_wake_for(
+        &self,
+        peer: &PrincipalKey,
+        id: u64,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        self.staged_wake_claim()
+            .is_some_and(|(p, staged, bound)| &p == peer && staged == id && bound == incarnation)
     }
 
     /// Turn generation `generation` ended. A steer staged for it that never rode a
     /// request starts a turn of its own; and no later sample of it can bind new work.
     pub fn turn_finished(&self, generation: u64) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         state.finished_generation = state.finished_generation.max(generation);
         if let Some(staged) = state.staged.as_mut()
@@ -989,7 +1404,7 @@ impl ConversationReceiver {
     /// the refusal change under one lock, so no nudge can start the replacement in
     /// between, and a different staged wake is never touched.
     pub fn cleanup_settled(&self, id: u64, proved: bool) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         if state.cleanup_pending == Some(id) {
             state.cleanup_pending = None;
@@ -1004,6 +1419,7 @@ impl ConversationReceiver {
     pub fn scoped(self: &std::sync::Arc<Self>, scope: TurnScope) -> std::sync::Arc<ScopedHook> {
         std::sync::Arc::new(ScopedHook {
             receiver: std::sync::Arc::clone(self),
+            incarnation: self.incarnation(),
             scope,
             expects_wake: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1012,7 +1428,7 @@ impl ConversationReceiver {
     /// The staged wake never rode a request (the turn could not start or never
     /// reached a request): refuse its items as never dispatched.
     pub fn unstage(&self) -> usize {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         Self::unstage_locked(&mut state)
     }
@@ -1060,7 +1476,7 @@ impl ConversationReceiver {
     /// The pairing with `peer` was revoked at `generation`: refuse its pending
     /// work now and everything of that generation or older later.
     pub fn revoke(&self, peer: &PeerId, generation: u64) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         let entry = state.revoked.entry(peer.clone()).or_insert(generation);
         *entry = (*entry).max(generation);
@@ -1132,7 +1548,7 @@ impl ConversationReceiver {
         lease: &WriterLease,
         lease_live: Option<&dyn Fn() -> bool>,
     ) -> Result<DecisionOutcome, DecisionError> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         if decision == HeldDecision::Release
             && let PrincipalKey::Peer(peer) = &key.principal
         {
@@ -1168,12 +1584,28 @@ impl ConversationReceiver {
     }
 
     /// The hook behind both the unscoped view (`ConversationRequestHook for
-    /// ConversationReceiver`, used by direct controls) and a [`ScopedHook`].
-    fn begin_step(&self, generation: Option<u64>) {
+    /// ConversationReceiver`, used by direct controls) and a [`ScopedHook`]. A hook of a
+    /// replaced session begins nothing.
+    fn begin_step(&self, generation: Option<u64>, incarnation: Option<SessionIncarnation>) {
         let mut state = self.state.lock();
+        if !Self::serves(&state, incarnation) {
+            return;
+        }
         let token = state.mailbox.begin_step();
         state.step = Some(token);
         state.step_generation = generation;
+    }
+
+    /// End the current step; a hook of a replaced session ends nothing of its successor.
+    fn end_step(&self, incarnation: Option<SessionIncarnation>) {
+        let mut state = self.state.lock();
+        if !Self::serves(&state, incarnation) {
+            return;
+        }
+        if let Some(token) = state.step.take() {
+            state.mailbox.end_step(token);
+        }
+        state.step_generation = None;
     }
 
     /// `expects_wake`: the caller's own first-request check said a wake staged for its
@@ -1183,12 +1615,16 @@ impl ConversationReceiver {
     fn take_for(
         &self,
         scope: Option<&TurnScope>,
+        incarnation: Option<SessionIncarnation>,
         can_prove_acceptance: bool,
         expects_wake: bool,
     ) -> Option<ConversationInjection> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
+        if !Self::serves(&state, incarnation) {
+            return None;
+        }
         self.drop_stale_staged(&mut state);
         if expects_wake && state.staged.is_none() {
             return None;
@@ -1256,6 +1692,9 @@ impl ConversationReceiver {
 /// generation and can claim only a wake staged for that turn.
 pub struct ScopedHook {
     receiver: std::sync::Arc<ConversationReceiver>,
+    /// The incarnation this turn was started under; a replaced session's hook serves
+    /// nothing.
+    incarnation: SessionIncarnation,
     scope: TurnScope,
     /// The last `staged()` answer was yes: the next `take` is that wake's, or nothing.
     expects_wake: std::sync::atomic::AtomicBool,
@@ -1263,11 +1702,12 @@ pub struct ScopedHook {
 
 impl ConversationRequestHook for ScopedHook {
     fn step_began(&self) {
-        self.receiver.begin_step(Some(self.scope.generation));
+        self.receiver
+            .begin_step(Some(self.scope.generation), Some(self.incarnation));
     }
 
     fn step_ended(&self) {
-        self.receiver.step_ended();
+        self.receiver.end_step(Some(self.incarnation));
     }
 
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
@@ -1276,12 +1716,16 @@ impl ConversationRequestHook for ScopedHook {
         let expects_wake = self
             .expects_wake
             .swap(false, std::sync::atomic::Ordering::AcqRel);
-        self.receiver
-            .take_for(Some(&self.scope), can_prove_acceptance, expects_wake)
+        self.receiver.take_for(
+            Some(&self.scope),
+            Some(self.incarnation),
+            can_prove_acceptance,
+            expects_wake,
+        )
     }
 
     fn confirm(&self, id: u64) -> bool {
-        self.receiver.confirm_taken(id)
+        self.receiver.confirm_taken(id, self.incarnation)
     }
 
     fn staged(&self) -> bool {
@@ -1289,7 +1733,8 @@ impl ConversationRequestHook for ScopedHook {
         // running turn waits for a step result, and another turn's wake is not ours.
         let mut state = self.receiver.state.lock();
         self.receiver.drop_stale_staged(&mut state);
-        let staged = self.scope.wake_for.is_some()
+        let staged = ConversationReceiver::serves(&state, Some(self.incarnation))
+            && self.scope.wake_for.is_some()
             && self.scope.wake_id == state.staged.as_ref().map(|staged| staged.injection.id)
             && self.scope.wake_for == ConversationReceiver::wake_principal(&state);
         self.expects_wake
@@ -1315,15 +1760,11 @@ impl ConversationRequestHook for ScopedHook {
 /// surface for the receiver's own tests.
 impl ConversationRequestHook for ConversationReceiver {
     fn step_began(&self) {
-        self.begin_step(None);
+        self.begin_step(None, None);
     }
 
     fn step_ended(&self) {
-        let mut state = self.state.lock();
-        if let Some(token) = state.step.take() {
-            state.mailbox.end_step(token);
-        }
-        state.step_generation = None;
+        self.end_step(None);
     }
 
     fn staged(&self) -> bool {
@@ -1331,16 +1772,17 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn take(&self, can_prove_acceptance: bool) -> Option<ConversationInjection> {
-        self.take_for(None, can_prove_acceptance, false)
+        self.take_for(None, None, can_prove_acceptance, false)
     }
 
     fn confirm(&self, id: u64) -> bool {
-        self.confirm_taken(id)
+        self.confirm_taken(id, self.incarnation())
     }
 
     fn unsent(&self, id: u64) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
+        state.confirmed.remove(&id);
         for key in state.taken.remove(&id).unwrap_or_default() {
             let _ = state
                 .mailbox
@@ -1349,7 +1791,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn witness(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,
@@ -1366,7 +1808,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn settled(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,
@@ -1375,6 +1817,7 @@ impl ConversationRequestHook for ConversationReceiver {
             Witness::Written | Witness::Unknown => DeliveryReceipt::Unknown(LastConfirmed::Queued),
         };
         let mut state = self.state.lock();
+        state.confirmed.remove(&id);
         for key in state.taken.remove(&id).unwrap_or_default() {
             // Already settled by an earlier witness: the mailbox refuses a second one.
             let _ = state.mailbox.settle(&key, receipt.clone());

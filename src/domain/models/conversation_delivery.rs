@@ -69,6 +69,18 @@ name_type!(/** A thread the conversation runs in. */ ThreadId);
 name_type!(/** One message; unique per sending principal. */ MessageId);
 name_type!(/** One sender-side dispatch attempt. */ AttemptId);
 name_type!(/** A same-user session or owned-child family (no pairing generation). */ LocalPrincipal);
+/// What an encoded session principal begins with: `session-<scope id>`. An owned child
+/// (27.2) is a local principal too, but never has this prefix.
+pub const SESSION_PRINCIPAL_PREFIX: &str = "session-";
+
+impl LocalPrincipal {
+    /// Whether this names another same-user session rather than an owned child.
+    #[must_use]
+    pub fn is_session(&self) -> bool {
+        self.0.starts_with(SESSION_PRINCIPAL_PREFIX)
+    }
+}
+
 name_type!(
     /** The receiver-issued identifier of the one qualified pairing grant a conversation
     is bound to (a digest of the exact authority tuple, never a generation looked up
@@ -88,6 +100,11 @@ impl SessionIncarnation {
     #[must_use]
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> [u8; 16] {
+        self.0
     }
 }
 
@@ -301,6 +318,12 @@ impl Origin {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
+            // The word and the space come from here: `sanitize_label` turns a space in a
+            // remote alias into `_`, so no remote alias can read as a local session.
+            Self::Peer {
+                alias,
+                principal: Principal::Local(_),
+            } => format!("local {alias} (peer, unverified)"),
             Self::Peer { alias, .. } => format!("{alias} (peer, unverified)"),
             Self::Local {
                 author: LocalAuthor::Writer,
@@ -547,7 +570,18 @@ impl AttemptRecord {
                     | DeliveryReceipt::NotSent(_)
             )
         );
-        unresolved && now_unix_ms < self.observe_until_unix_ms
+        unresolved && !self.observation_ended() && now_unix_ms < self.observe_until_unix_ms
+    }
+
+    /// Whether nothing later can be learned about this attempt: a text to a local session
+    /// that its receiver admitted. A text has no answer and the receiver reports nothing
+    /// after the provider took it, so the sender stops observing there instead of holding
+    /// the record's slot to the horizon. An ask keeps its horizon: its answer can follow.
+    #[must_use]
+    pub fn observation_ended(&self) -> bool {
+        self.intent == AttemptIntent::Text
+            && matches!(self.receipt, Some(DeliveryReceipt::Admitted))
+            && matches!(self.destination.principal.key(), PrincipalKey::Local(_))
     }
 
     /// Apply a monotone receipt. `Unknown` always carries the highest milestone

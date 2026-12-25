@@ -766,6 +766,7 @@ impl SandboxManager for LandlockSandbox {
         if let Some(reason) = crate::adapters::child_env::grant_guard_refusal() {
             return Err(SandboxError::RulesetBuildFailed(reason.to_owned()));
         }
+        crate::infrastructure::sandbox::admit_launch(policy)?;
         // Built in the parent: the child only restricts itself.
         let mut ruleset = Some(self.build_ruleset(policy)?);
         let inject = self.inject_not_enforced;

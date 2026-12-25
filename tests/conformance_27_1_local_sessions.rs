@@ -98,10 +98,7 @@ fn mode(path: &Path) -> u32 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn story27_1_an_ordinary_daemon_publishes_nothing_and_the_plural_list_is_empty() {
-    let xdg = tempfile::Builder::new()
-        .prefix("s271-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let xdg = crate::common::data_root_parent::registry_root("s271-");
     let stub = Stub::start().await;
     let env = bystander(&stub, xdg.path());
     let mut daemon = spawn_daemon_ready(&env, "coding", START).await;
@@ -133,10 +130,7 @@ async fn story27_1_an_ordinary_daemon_publishes_nothing_and_the_plural_list_is_e
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn story27_1_opted_in_daemons_are_discovered_live_and_withdraw_on_exit() {
-    let xdg = tempfile::Builder::new()
-        .prefix("s271-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let xdg = crate::common::data_root_parent::registry_root("s271-");
     let registry = xdg.path().join("rustain").join("sessions");
 
     let stub_a = Stub::start().await;

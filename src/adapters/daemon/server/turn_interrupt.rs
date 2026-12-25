@@ -39,7 +39,7 @@ use crate::adapters::conversation::scheduler::RunningTurn;
 use crate::adapters::daemon::protocol::{
     InterruptOutcome, InterruptRefusal, SteerOutcome, SteerRefusal, TurnGeneration,
 };
-use crate::domain::models::conversation_delivery::PrincipalKey;
+use crate::domain::models::conversation_delivery::{PrincipalKey, SessionIncarnation};
 use crate::domain::ports::local_trace::TraceRecorder;
 use crate::domain::services::conversation_mailbox::Boundary;
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
@@ -50,9 +50,10 @@ use crate::infrastructure::runtime::tui_turn_lifecycle::{
 /// paired-conversation scheduler staged (Story 26.3, slice 4).
 pub(super) enum TurnInput {
     User(String),
-    /// The wake the scheduler staged for this peer; the turn re-checks, under the turn
-    /// lock, that exactly that wake is still staged for it.
-    PeerWake(PrincipalKey, u64),
+    /// The wake the scheduler staged for this peer under this session incarnation; the
+    /// turn re-checks, under the turn lock, that exactly that wake is still staged for it,
+    /// in the same incarnation: a `/clear` that ran while it waited replaced the session.
+    PeerWake(PrincipalKey, u64, SessionIncarnation),
 }
 
 /// The origin of the turn that carries a staged wake: never the operator's. A paired
@@ -570,6 +571,11 @@ impl AttachServer {
         if text.trim() == "/clear" {
             let _turn_guard = self.turn_serial.lock().await;
             let _action_guard = self.peer_reply_serial.lock().await;
+            // ADR-27-1-02 §4: the session is replaced, not just emptied. Ingress stops and
+            // every item, ask and decision of this incarnation is retired before the
+            // conversation changes, and a fresh incarnation opens after it whether or not
+            // the clearing succeeded.
+            self.close_conversation_session();
             if let Some(handler) = self.peer_delivery.read().await.clone() {
                 handler.clear_all_taint().await;
             }
@@ -594,6 +600,7 @@ impl AttachServer {
                 }
                 self.broadcast_recipient_context().await;
             }
+            self.open_conversation_session();
             return;
         }
         let _ = self
@@ -653,12 +660,12 @@ impl AttachServer {
         let Some(session) = self.conversation_session.get() else {
             return false;
         };
-        let Some((principal, wake_id)) = session.receiver.staged_wake() else {
+        let Some((principal, wake_id, incarnation)) = session.receiver.staged_wake_claim() else {
             return false;
         };
         let origin = wake_origin(&principal);
         self.drive_turn_inner(
-            TurnInput::PeerWake(principal, wake_id),
+            TurnInput::PeerWake(principal, wake_id, incarnation),
             ChannelKind::Terminal,
             None,
             origin,
@@ -717,11 +724,11 @@ impl AttachServer {
         // The wake is claimed under the turn lock: another turn may already have
         // carried it while this one waited, and what is staged now must be the wake
         // this turn was started for, never whatever happens to be staged.
-        if let TurnInput::PeerWake(peer, id) = &input
+        if let TurnInput::PeerWake(peer, id, incarnation) = &input
             && !self
                 .conversation_session
                 .get()
-                .is_some_and(|session| session.receiver.staged_wake_for(peer, *id))
+                .is_some_and(|session| session.receiver.staged_wake_for(peer, *id, *incarnation))
         {
             return Ok(());
         }
@@ -907,11 +914,11 @@ impl AttachServer {
         let scope = TurnScope {
             generation: generation.0,
             wake_for: match &input {
-                TurnInput::PeerWake(peer, _) => Some(peer.clone()),
+                TurnInput::PeerWake(peer, ..) => Some(peer.clone()),
                 TurnInput::User(_) => None,
             },
             wake_id: match &input {
-                TurnInput::PeerWake(_, id) => Some(*id),
+                TurnInput::PeerWake(_, id, _) => Some(*id),
                 TurnInput::User(_) => None,
             },
         };

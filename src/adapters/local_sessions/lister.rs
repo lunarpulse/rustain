@@ -7,11 +7,10 @@
 //! refused, slow or truncated listing is never mistaken for an empty success.
 
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::Signature;
 use rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use tokio::net::UnixStream;
@@ -19,14 +18,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::fsx::{self, DirPolicy, Refusal};
-use super::registry::{self, Record, RootRefusal};
+use super::fsx::{self, Refusal};
+use super::registry::{self, RootRefusal};
 use super::wire::{self, Hello, OP_STATUS, SessionState, StatusReply, VERSION};
-use super::{MAX_CONCURRENT_PROBES, MAX_REGISTRATION_BYTES, PROBE_DEADLINE, TOTAL_DEADLINE};
-
-const SOCKET_FILE: &str = "mesh.sock";
-const TOKEN_FILE: &str = "token";
-const REGISTRATION_FILE: &str = "registration.json";
+use super::{MAX_CONCURRENT_PROBES, PROBE_DEADLINE, TOTAL_DEADLINE};
 
 /// One live session as discovery projects it: nothing but these fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,13 +175,6 @@ pub async fn list_until(
     Ok(listing)
 }
 
-/// The registration a probe pinned from the opened directory.
-struct Pinned {
-    selector: String,
-    key: VerifyingKey,
-    pid: u32,
-}
-
 /// A failed filesystem step: operational errors make the listing incomplete,
 /// everything else (missing, invalid, unsafe, wrong type) skips the candidate.
 fn judge(refusal: Refusal) -> Outcome {
@@ -197,24 +185,15 @@ fn judge(refusal: Refusal) -> Outcome {
     }
 }
 
-/// Open and verify one candidate: its directory, registration, token and socket.
-fn open_candidate(root: &File, name: &str) -> Result<(File, Pinned), Outcome> {
-    let dir = fsx::open_dir(&fsx::through(root, name)).map_err(judge)?;
-    fsx::check_dir(&dir, DirPolicy::Private).map_err(judge)?;
-    let pinned = read_registration(&dir, name).map_err(judge)?;
-    // The token must be a private regular file even though listing never reads it.
-    let token = fsx::open_regular(&fsx::through(&dir, TOKEN_FILE)).map_err(judge)?;
-    fsx::check_private_file(&token, MAX_REGISTRATION_BYTES).map_err(judge)?;
-    fsx::check_socket(&fsx::through(&dir, SOCKET_FILE)).map_err(judge)?;
-    Ok((dir, pinned))
-}
-
 async fn probe(root: &File, name: &str) -> Outcome {
-    let (dir, pinned) = match open_candidate(root, name) {
-        Ok(candidate) => candidate,
-        Err(outcome) => return outcome,
+    let Some(selector) = name.strip_prefix(registry::INCARNATION_PREFIX) else {
+        return Outcome::Skipped;
     };
-    let socket = fsx::through(&dir, SOCKET_FILE);
+    let pinned = match registry::open_entry(root, selector) {
+        Ok(entry) => entry,
+        Err(refusal) => return judge(refusal),
+    };
+    let socket = pinned.socket_path();
     // A dead daemon leaves a socket nobody listens on: missing or refused is stale.
     // Anything else (a full backlog, descriptor exhaustion) says nothing about the
     // daemon, so the listing cannot claim to be complete.
@@ -292,36 +271,6 @@ async fn probe(root: &File, name: &str) -> Outcome {
         selector: pinned.selector,
         state,
         is_self: false,
-    })
-}
-
-/// Read and validate `registration.json` from the opened incarnation directory.
-fn read_registration(dir: &File, name: &str) -> Result<Pinned, Refusal> {
-    let file = fsx::open_regular(&fsx::through(dir, REGISTRATION_FILE))?;
-    fsx::check_private_file(&file, MAX_REGISTRATION_BYTES)?;
-    let mut body = Vec::new();
-    file.take(MAX_REGISTRATION_BYTES + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| fsx::IO)?;
-    if body.len() as u64 > MAX_REGISTRATION_BYTES {
-        return Err(Refusal("a file larger than the allowed size"));
-    }
-    let record: Record =
-        serde_json::from_slice(&body).map_err(|_| Refusal("an unreadable registration"))?;
-    if record.v != VERSION
-        || record.pid == 0
-        || name != format!("s-{}", record.selector)
-        || wire::decode_hex::<16>(&record.selector).is_none()
-    {
-        return Err(Refusal("an unrecognized registration"));
-    }
-    let key = wire::decode_hex::<32>(&record.public_key)
-        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
-        .ok_or(Refusal("an unrecognized registration"))?;
-    Ok(Pinned {
-        selector: record.selector,
-        key,
-        pid: record.pid,
     })
 }
 

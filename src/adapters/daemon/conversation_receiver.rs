@@ -3,13 +3,19 @@
 //! sessions both reach the receiver through `AttachServer::conversation_session`, so there
 //! is one receiver, one pair of wake meters and one scheduler however many are on.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use anyhow::Context;
 
 use super::server::{AttachServer, WorkspaceGrantAuthority};
 use crate::adapters::conversation::policy::ConversationPolicy;
 use crate::adapters::conversation::receiver::{ConversationReceiver, monotonic_ms};
+#[cfg(target_os = "linux")]
+use crate::adapters::conversation::scope::sync_dir;
+use crate::adapters::conversation_attempt_store::FileAttemptStore;
 use crate::domain::models::conversation_delivery::{LocalPrincipal, SessionIncarnation};
+use crate::domain::ports::conversation_delivery::{AttemptStore, AttemptStoreError};
 use crate::domain::services::conversation_mailbox::Startup;
 
 /// A label for this host in `<host> agent` turns: the machine's own name, reduced to the
@@ -55,26 +61,85 @@ pub(super) fn startup(root: &Path) -> Startup {
     }
 }
 
-/// Make sure the first-start marker exists, without judging anything: a receiver that is
-/// already running keeps the freshness it started with. Used when a front door joins a
-/// receiver composed earlier, so that the next start does not look like a first one.
-pub(super) fn ensure_marker(root: &Path) {
-    let _ = startup(root);
+/// The conversation root every front door of this daemon uses: `supplied` (tests), or the
+/// user data directory's private conversation directory. The path is resolved without
+/// touching the filesystem, judged against what this session's tool commands could write,
+/// and only then created owner-only: a refusal leaves nothing behind.
+pub(super) fn conversation_root(
+    server: &AttachServer,
+    workspace: &Path,
+    supplied: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    let root = match supplied {
+        Some(root) => root,
+        None => crate::infrastructure::paths::conversation_root()
+            .context("its private directory is unavailable")?,
+    };
+    refuse_tool_writable(
+        server,
+        workspace,
+        &root,
+        "conversation directory",
+        "RUSTAIN_DATA_DIR",
+    )?;
+    // Judged on a descriptor opened without following a link, and the whole chain of names
+    // made durable: a link in place of the directory is refused, never given a mode.
+    crate::infrastructure::paths::create_private_chain(&root)
+        .context("its private directory cannot be created safely")?;
+    Ok(root)
+}
+
+/// Refuse `path` (named `what`) when a tool command of this session could write it, or a
+/// directory on the way to it, or put something inside it: one sentence, naming the variable
+/// that moves it (`remedy`) and the sandbox setting that narrows the writable roots.
+pub(super) fn refuse_tool_writable(
+    server: &AttachServer,
+    workspace: &Path,
+    path: &Path,
+    what: &str,
+    remedy: &str,
+) -> anyhow::Result<()> {
+    if crate::infrastructure::sandbox::tool_writable(
+        &server.app_config().sandbox,
+        workspace,
+        &crate::infrastructure::sandbox::HostPaths::detect(),
+        path,
+    ) {
+        anyhow::bail!(
+            "a tool command of this session could write the {what} {}. Point {remedy} at a \
+             directory outside the workspace and the sandbox's writable roots, or narrow \
+             [sandbox].writable_roots",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The workspace's sender record in `record_dir`, owned exclusively by this process.
+pub(super) fn open_store(record_dir: &Path) -> Result<Arc<dyn AttemptStore>, AttemptStoreError> {
+    FileAttemptStore::open(record_dir).map(|store| Arc::new(store) as Arc<dyn AttemptStore>)
+}
+
+/// A new incarnation from the system CSPRNG: the identity of one session until it is
+/// replaced.
+pub(super) fn fresh_incarnation() -> SessionIncarnation {
+    let mut incarnation = [0_u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut incarnation);
+    SessionIncarnation::from_bytes(incarnation)
 }
 
 /// The session's receiver: the operator's `policy` (its wake limits apply to every kind of
-/// principal), the workspace's fresh pairing authority for paired items, and a new CSPRNG
-/// incarnation.
+/// principal), the workspace's fresh pairing authority for paired items, and the first
+/// `incarnation`, chosen by the caller because the local mesh publishes the same value.
 pub(super) fn build(
     workspace: &Path,
     policy: ConversationPolicy,
     startup: Startup,
+    incarnation: SessionIncarnation,
 ) -> ConversationReceiver {
-    let mut incarnation = [0_u8; 16];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut incarnation);
     ConversationReceiver::new(
         host_label(),
-        SessionIncarnation::from_bytes(incarnation),
+        incarnation,
         policy,
         startup,
         monotonic_ms(),
@@ -84,35 +149,45 @@ pub(super) fn build(
 
 /// Compose the session's receiver for local sessions (`RUSTAIN_LOCAL_SESSIONS=1`) and
 /// nothing else: no peer transport, relay connection, attempt store, sender record,
-/// receipt publisher or conversation tool. The writer's held-message surface exists, and
-/// the profile's wake limits apply. An invalid policy table composes nothing, for any
-/// kind of principal. Returns whether a receiver is composed.
+/// receipt publisher or conversation tool. The writer's held-message surface exists, the
+/// profile's wake limits apply, and the session receives as `session`, its workspace's
+/// scope. An invalid policy table composes nothing, for any kind of principal. Returns
+/// whether a receiver is composed.
 ///
-/// The first-start marker is the paired one. When it or its directory is unavailable the
-/// receiver starts as a continuation (it holds automatic wakes for one window); no sender
-/// record is created.
+/// `root` is the conversation root, whose first-start marker is the paired one. The
+/// marker's name is made durable before the receiver exists, so a failure there leaves no
+/// receiver behind.
+///
+/// `incarnation` is the session's first, drawn by the caller, which publishes the same
+/// value as its mesh selector.
+///
+/// # Errors
+/// The marker cannot be made durable.
 #[cfg(target_os = "linux")]
 pub(super) fn compose_for_local_sessions(
     server: &Arc<AttachServer>,
     selection: &crate::domain::models::profile::ProfileSelection,
     workspace: &Path,
-    marker_dir: Option<std::path::PathBuf>,
-) -> bool {
+    root: &Path,
+    session: &LocalPrincipal,
+    incarnation: SessionIncarnation,
+) -> anyhow::Result<bool> {
     let loaded = ConversationPolicy::load_selection(selection, workspace);
     for notice in &loaded.notices {
         tracing::warn!("{notice}");
     }
     if !loaded.valid {
         tracing::warn!("conversation is off for every kind: the profile's policy is invalid");
-        return false;
+        return Ok(false);
     }
-    server.conversation_session(|| {
-        let startup = marker_dir
-            .map_or_else(crate::infrastructure::paths::conversation_attempts_dir, Ok)
-            .map_or(Startup::Continuation, |dir| startup(&dir));
-        build(workspace, loaded.policy, startup)
-    });
-    true
+    let first_start = startup(root);
+    sync_dir(root)
+        .context("the first-start marker of the conversation directory is not durable")?;
+    let (receiver, _) =
+        server.conversation_session(|| build(workspace, loaded.policy, first_start, incarnation));
+    // The first binding wins; a receiver composed earlier keeps its own.
+    receiver.bind_session(session.clone());
+    Ok(true)
 }
 
 #[cfg(test)]

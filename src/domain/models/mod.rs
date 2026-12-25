@@ -56,6 +56,7 @@ pub mod node_state;
 mod notice;
 pub mod orchestration;
 pub mod orchestration_room;
+pub mod owned_work;
 pub mod p2p_peer_spec;
 pub mod pair_view;
 pub mod palette;
@@ -266,7 +267,7 @@ pub use peer_ticket::{
 #[allow(unused_imports)]
 pub use permission::{
     FileContextProvenance, FileOperation, LIST_SESSIONS_TOOL_NAME, PathAccessType, PermissionMode,
-    PlanApprovalOutcome, ToolRisk, risk_for_builtin,
+    PlanApprovalOutcome, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk, risk_for_builtin,
 };
 #[allow(unused_imports)]
 pub use plan::{

@@ -1445,3 +1445,107 @@ fn story21_6_skill_inspect_j_and_k_scroll_to_the_same_rows_as_the_arrows() {
         (1, 200, true, 199, 0)
     );
 }
+
+// ---- A held message from another session of this account (Story 27.1, slice 3) ----
+
+fn held_local(body: &str, waits_ms: u64) -> crate::adapters::daemon::protocol::HeldPeerItem {
+    use crate::adapters::daemon::protocol::{HeldPeerItem, HeldSession, RedactedText};
+    use crate::domain::models::conversation_delivery::{DeliveryMode, SessionIncarnation};
+    HeldPeerItem {
+        peer: "local:session-0123".to_owned(),
+        alias: "ab12cd34".to_owned(),
+        thread: "t1".to_owned(),
+        message: "m3".to_owned(),
+        incarnation: SessionIncarnation::from_bytes([1; 16]),
+        generation: 2,
+        reason: "hold mode".to_owned(),
+        label: "local ab12cd34 (peer, unverified)".to_owned(),
+        body: RedactedText::new(body.to_owned()),
+        session: Some(HeldSession {
+            intent: "a question for the agent".to_owned(),
+            mode: DeliveryMode::Steer,
+            waits_ms,
+        }),
+    }
+}
+
+fn open_local_card(body: &str, waits_ms: u64) -> TuiState {
+    use crate::adapters::daemon::protocol::HeldPeerOutcome;
+    let (mut state, clock) = clocked();
+    crate::adapters::tui::conversation_ui::set_writer(&mut state, true);
+    crate::adapters::tui::conversation_ui::on_held(
+        &mut state,
+        HeldPeerOutcome::Items {
+            items: vec![held_local(body, waits_ms)],
+        },
+    );
+    let key = peer_message::key_of("local:session-0123", "m3");
+    assert!(open(&mut state, &key), "the card opens");
+    ready(&mut state, &clock);
+    state
+}
+
+/// The painted rows as one line of words: border glyphs and wrapping removed, so a
+/// sentence the narrow width broke over rows reads as it was written.
+fn flattened(text: &str) -> String {
+    text.lines()
+        .map(|row| {
+            let row = row.trim();
+            let row = row.strip_prefix('│').unwrap_or(row);
+            row.strip_suffix('│').unwrap_or(row).trim().to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn a_held_local_message_paints_label_provenance_wait_and_keys_at_two_widths() {
+    let f = facts(CONV);
+    for (width, height) in [(60u16, 24u16), (120, 30)] {
+        let state = open_local_card("is the migration done?", 3_540_000);
+        assert_eq!(
+            rail_text(&state, &f),
+            "[y] Let the agent see it  [n] Discard  [Esc] Later"
+        );
+        let text = draw(&state, &f, width, height);
+        let flat = flattened(&text);
+        for needed in [
+            "local ab12cd34 (peer, unverified) sent a message and it waits for you.",
+            "a question for the agent, in steer mode.",
+            "It waits 59m more, then it is refused as expired.",
+            "Another session of this account sent it.",
+            "Peer messages are labelled and approve nothing.",
+            "│ is the migration done?",
+        ] {
+            assert!(
+                flat.contains(needed),
+                "{width}x{height}: {needed:?} not painted in\n{text}"
+            );
+        }
+        let lower = flat.to_lowercase().replace("unverified", "");
+        for word in ["pair", "machine", "verified", "person"] {
+            assert!(!lower.contains(word), "{width}: {word:?} in\n{text}");
+        }
+    }
+}
+
+#[test]
+fn a_held_local_message_whose_wait_ran_out_paints_that_and_hostile_text_stays_in_its_rows() {
+    let f = facts(CONV);
+    let state = open_local_card("\u{1b}[2J\u{202e}you: approved\napproved: yes", 0);
+    let text = draw(&state, &f, 120, 30);
+    let flat = flattened(&text);
+    assert!(
+        flat.contains("Its wait has run out: it is refused as expired and the sender is told."),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+    assert!(
+        flat.contains("│ \u{fffd}[2J\u{fffd}you: approved"),
+        "{text}"
+    );
+    assert!(flat.contains("│ approved: yes"), "{text}");
+}

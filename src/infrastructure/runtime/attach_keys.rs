@@ -3346,6 +3346,7 @@ pub(crate) mod tests {
                 "pair",
                 "rooms",
                 "talk",
+                "sessions",
                 "detach"
             ]
         );

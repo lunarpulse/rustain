@@ -68,7 +68,8 @@ use crate::domain::ports::SecurityPort;
 use crate::domain::ports::SubagentRunner;
 use crate::domain::ports::wave_handle::{DrillBody, RerunOutcome, WaveHandle, WaveSnapshot};
 use crate::domain::ports::{
-    ArtifactStore, AuthorityError, AuthorityProvider, ForkJoinRequest, Orchestrator,
+    ArtifactStore, AuthorityError, AuthorityProvider, ForkJoinRequest, LaunchContext, Orchestrator,
+    scope_launch,
 };
 use crate::domain::services::authority_ledger::AuthorityLedger;
 use crate::domain::services::fork_join_validation::{
@@ -474,6 +475,21 @@ fn checked_wave_budget(spoke_count: usize) -> Result<Budget, OrchestrationError>
         .ok_or(OrchestrationError::Overflow {
             dimension: "wave budget",
         })
+}
+
+/// Launch scopes reserved for a wave and not yet moved into a spoke's task. Whatever is still
+/// here when the wave ends (a refusal before dispatch, a cancelled wave) started nothing, so
+/// its units go back; a scope moved into a spoke is that spoke's to account for.
+struct ReservedScopes(Vec<Option<LaunchContext>>);
+
+impl Drop for ReservedScopes {
+    fn drop(&mut self) {
+        for scope in self.0.drain(..).flatten() {
+            if let LaunchContext::Counted { permit, .. } = scope {
+                permit.refund_pre_effect();
+            }
+        }
+    }
 }
 
 /// **The sole spawn chokepoint** (DD1 / AC3). The single function that:
@@ -1874,6 +1890,23 @@ impl WaveCtx {
             // coordinator near its ceiling must not pass a single-dimension check
             // then fail mid-mint. The reserve + the aggregate gate reservation are
             // checked TOGETHER (AND, not OR) so draining either dimension refuses.
+            // Result-driven work is metered before anything is minted or debited: one unit of
+            // its lineage per spoke, the whole wave or none, and no lineage is a refusal that
+            // never reaches the legacy launch path. Work with no origin scoped is ordinary.
+            // The origin is read here and carried by value into every spawned spoke; a spawned
+            // task inherits no task-local.
+            let launch_origin = crate::domain::ports::LAUNCH_ORIGIN
+                .try_with(Clone::clone)
+                .ok();
+            let mut reserved = ReservedScopes(match &launch_origin {
+                Some(origin) => origin
+                    .reserve_launches(n)
+                    .map_err(|refusal| OrchestrationError::SpawnRefused(refusal.to_string()))?
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                None => (0..n).map(|_| None).collect(),
+            });
             let available = ctx
                 .ledger
                 .available(&coordinator_authority.id)
@@ -2136,6 +2169,10 @@ impl WaveCtx {
                     let clock = Arc::clone(&ctx.clock);
                     let parent = parent.clone();
                     let dispatch_task = group_of[idx].and_then(|group| groups[group].task.clone());
+                    // Held by the task until its dispatch takes it: a spoke that ends before
+                    // dispatch (cancelled, not admitted) started nothing, and gives the unit back.
+                    let mut launch_scope = ReservedScopes(vec![reserved.0[idx].take()]);
+                    let launch_origin = launch_origin.clone();
                     join_set.spawn(async move {
                         let admission_class = match &spoke.role {
                             SpokeRole::Leaf | SpokeRole::External { .. } => {
@@ -2185,21 +2222,27 @@ impl WaveCtx {
                             }
                         };
                         let dispatched_at_ms = clock.wall_now_ms();
-                        let launch = crate::domain::ports::LAUNCH_PARENT.scope(
-                            launch_parent_for_dispatch,
-                            dispatch_one(
-                                &ctx.runner,
-                                &ctx.authority,
-                                &spoke,
-                                gate_token,
-                                wave_cancel_child.clone(),
-                                parent.as_deref(),
-                                &wave_nonce_for_dispatch,
-                                0,
-                                ctx.spoke_router.as_ref(),
-                                ctx.session_id.as_deref(),
-                            ),
+                        let dispatch = dispatch_one(
+                            &ctx.runner,
+                            &ctx.authority,
+                            &spoke,
+                            gate_token,
+                            wave_cancel_child.clone(),
+                            parent.as_deref(),
+                            &wave_nonce_for_dispatch,
+                            0,
+                            ctx.spoke_router.as_ref(),
+                            ctx.session_id.as_deref(),
                         );
+                        let scope = launch_scope.0.pop().flatten();
+                        let dispatch = async move {
+                            match scope {
+                                Some(scope) => scope_launch(scope, dispatch).await,
+                                None => dispatch.await,
+                            }
+                        };
+                        let launch = crate::domain::ports::LAUNCH_PARENT
+                            .scope(launch_parent_for_dispatch, dispatch);
                         // A grouped spoke launches under its own dispatch task.
                         let launched = match dispatch_task {
                             Some(task) => {
@@ -2242,14 +2285,23 @@ impl WaveCtx {
                                     session_id: ctx.session_id.clone(),
                                     groups: Vec::new(),
                                 };
-                                match Box::pin(ctx.run_wave_body(
+                                let nested = Box::pin(ctx.run_wave_body(
                                     nested_request,
                                     wave_cancel_child.child_token(),
                                     Some(handle),
                                     None,
-                                ))
-                                .await
-                                {
+                                ));
+                                // The nested wave is the same work: it counts against the same
+                                // lineage, which this task carried in rather than inherited.
+                                let nested = match launch_origin {
+                                    Some(origin) => {
+                                        crate::domain::ports::LAUNCH_ORIGIN
+                                            .scope(origin, nested)
+                                            .await
+                                    }
+                                    None => nested.await,
+                                };
+                                match nested {
                                     Ok(mut nested_run) => {
                                         let body = nested_run.outcome.synthesis.summary.clone();
                                         let result = if wave_cancel_child.is_cancelled() {
@@ -3373,13 +3425,17 @@ mod tests {
     //
     // Minimal in-crate harness: a runner whose launched children emit Completed.
     fn build_exe_for_rerun() -> ForkJoinExecutor {
+        build_exe_with(Arc::new(CompletedRunner))
+    }
+
+    fn build_exe_with(runner: Arc<dyn SubagentRunner>) -> ForkJoinExecutor {
         let root = CapabilityToken::r1_root(AgentId::root());
         let ledger = Arc::new(AuthorityLedger::new(
             root.clone(),
             std::sync::Arc::new(crate::domain::clock::SystemClock::default()),
         ));
         let executor = ForkJoinExecutor::new(
-            Arc::new(CompletedRunner) as Arc<dyn SubagentRunner>,
+            runner,
             Arc::new(
                 crate::adapters::authority::in_process::InProcessAuthorityProvider::new(
                     ledger.clone(),
@@ -3411,6 +3467,120 @@ mod tests {
             )
             .with_nodes(Arc::new(crate::infrastructure::subagent::NodeTree::new())),
         ))
+    }
+
+    /// Records what each launch received, then launches like [`CompletedRunner`].
+    #[derive(Default)]
+    struct ScopeRecordingRunner {
+        launches: std::sync::atomic::AtomicUsize,
+        counted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SubagentRunner for ScopeRecordingRunner {
+        async fn launch(
+            &self,
+            spec: AgentLaunchSpec,
+            cancel: CancellationToken,
+            parent: Option<&crate::domain::models::TaskHandle>,
+            agent_id: AgentId,
+        ) -> Result<crate::domain::models::TaskHandle, SubagentError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.launches.fetch_add(1, SeqCst);
+            if matches!(
+                crate::domain::ports::take_launch(),
+                Some(LaunchContext::Counted { .. })
+            ) {
+                self.counted.fetch_add(1, SeqCst);
+            }
+            CompletedRunner.launch(spec, cancel, parent, agent_id).await
+        }
+    }
+
+    fn leaf_wave(labels: &[&str]) -> crate::domain::ports::ForkJoinRequest {
+        crate::domain::ports::ForkJoinRequest {
+            coordinator: AgentId::root(),
+            spokes: labels
+                .iter()
+                .map(|label| SpokeSpec {
+                    id: AgentId::new(),
+                    label: (*label).into(),
+                    prompt: format!("explore {label}"),
+                    effective_model: "m".into(),
+                    tier: crate::domain::models::ModelTier::Flagship,
+                    tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+                    waits_for: Vec::new(),
+                    role: SpokeRole::Leaf,
+                    agent_definition: None,
+                })
+                .collect(),
+            wait_policy: crate::domain::models::orchestration::WaitPolicy::All,
+            concurrency: labels.len(),
+            session_id: None,
+            groups: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_driven_wave_without_a_lineage_launches_nothing() {
+        use crate::domain::ports::{LAUNCH_ORIGIN, Orchestrator, WorkOrigin};
+        let runner = Arc::new(ScopeRecordingRunner::default());
+        let exe = build_exe_with(runner.clone());
+        let outcome = LAUNCH_ORIGIN
+            .scope(
+                WorkOrigin::Result(None),
+                exe.run_wave(leaf_wave(&["a", "b"]), CancellationToken::new(), None),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(OrchestrationError::SpawnRefused(_))),
+            "a result-driven wave with no lineage is refused"
+        );
+        assert_eq!(
+            runner.launches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no spoke reaches the runner"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_driven_wave_is_reserved_whole_and_each_spoke_carries_its_own_permit() {
+        use crate::domain::models::owned_work::LineageSet;
+        use crate::domain::ports::{LAUNCH_ORIGIN, Orchestrator, WorkOrigin};
+        use std::sync::atomic::Ordering::SeqCst;
+        let lineage = LineageSet::seed(2);
+        let origin = WorkOrigin::Result(Some(lineage.clone()));
+        let runner = Arc::new(ScopeRecordingRunner::default());
+        let exe = build_exe_with(runner.clone());
+
+        let too_wide = LAUNCH_ORIGIN
+            .scope(
+                origin.clone(),
+                exe.run_wave(leaf_wave(&["a", "b", "c"]), CancellationToken::new(), None),
+            )
+            .await;
+        assert!(matches!(too_wide, Err(OrchestrationError::SpawnRefused(_))));
+        assert_eq!(
+            runner.launches.load(SeqCst),
+            0,
+            "a refused batch starts no spoke"
+        );
+        assert_eq!(lineage.remaining(), 2, "and spends nothing");
+
+        LAUNCH_ORIGIN
+            .scope(
+                origin,
+                exe.run_wave(leaf_wave(&["a", "b"]), CancellationToken::new(), None),
+            )
+            .await
+            .expect("a batch that fits runs");
+        assert_eq!(runner.launches.load(SeqCst), 2);
+        assert_eq!(
+            runner.counted.load(SeqCst),
+            2,
+            "every spoke's launch scope holds its own permit, though each runs in a spawned task"
+        );
+        assert_eq!(lineage.remaining(), 0);
     }
 
     /// A runner whose every launched child emits a Completed terminal with a

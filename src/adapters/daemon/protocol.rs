@@ -77,23 +77,16 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// requests (Story 26.3: `Converse`, `Observe`, `Submitted`, `Events`), which no earlier build
 /// speaks: they ride with the first number that has them. Local IPC only: no peer wire
 /// changes.
-/// v20 (Story 28.1, slice 2): the writer's `CreateRoom` and its `CreateRoomResult`. A v19 peer
-/// on either side does not know the frame; the exact-match version makes the combination fail
-/// at the handshake, before any room is asked for. Local IPC only: no peer wire changes.
-/// v21 (Story 28.1, slice 3): the writer's `RoomAct` (post, terms, leave, remove, details) and
-/// `GetRoom`, answered by `RoomResult`. A v20 peer on either side does not know them; the
-/// exact-match version makes the combination fail at the handshake. Local IPC only: no peer
-/// wire changes.
-/// v22 (Story 28.1, slice 5): the writer's `RoomInvite` (list the invitable, invite, list the
-/// received cards, answer one), answered by `RoomInviteResult`, and the pushed
-/// `RoomInvites` (the writer's cards) and `RoomInviteNotice` (an observer's count). A v21 peer
-/// on either side does not know them; the exact-match version makes the combination fail at
-/// the handshake. Local IPC only: no peer wire changes.
-/// v23 (Story 28.1, slice 7): the writer's `RoomsSwitch` (read the rooms switch, turn it on or
-/// off), answered by `RoomsSwitchResult`. A v22 peer on either side does not know them; the
-/// exact-match version makes the combination fail at the handshake. Local IPC only: no peer
-/// wire changes.
-pub const PROTOCOL_VERSION: u32 = 23;
+/// v20 (Story 27.1, slice 3): `SessionsAct` and `SessionsResult`, the writer's controls
+/// over messaging between the sessions of one account (the policy for messages from other
+/// sessions, the targets this session's agent may write to) and the read of the live
+/// sessions. A v19 peer on either side fails at the handshake, before any of it.
+/// v21 (Story 28.1): the writer's shared-room frames: `CreateRoom`, `RoomAct`, `GetRoom`,
+/// `RoomInvite` and `RoomsSwitch` with their results, and the pushed `RoomInvites` (the
+/// writer's cards) and `RoomInviteNotice` (an observer's count). A v20 peer on either side
+/// does not know them; the exact-match version makes the combination fail at the handshake.
+/// Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -833,6 +826,13 @@ pub enum ClientFrame {
     /// at dispatch; an observer, a stale lease or another tier is refused and nothing is
     /// released. It never answers a tool permission or a consent card.
     HeldPeerMessages { action: HeldPeerAction },
+    /// The writer's controls over messaging between the sessions of one account (Story
+    /// 27.1): read the state, set the policy for messages from other sessions, allow or
+    /// withdraw one send target. A change needs TrustedLocal, read-write **and** the
+    /// connection that holds the writer lease, checked at dispatch and again at the
+    /// moment of the change; a read needs TrustedLocal. The daemon resolves every session
+    /// the frame names, never the client.
+    SessionsAct { action: SessionsAction },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
     /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
@@ -1271,6 +1271,23 @@ pub enum HeldPeerAction {
         generation: u64,
         release: bool,
     },
+    /// The writer's own reply to the newest ask the local session whose display ID is
+    /// `session` put to this one; its text is the writer's, sent through the local link.
+    Reply {
+        session: String,
+        /// The ask's ID when the session has several open; `None` names its only one.
+        message: Option<String>,
+        body: RedactedText,
+    },
+}
+
+/// What a local session's held message carries beside the paired fields; a paired peer's has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldSession {
+    pub intent: String,
+    pub mode: crate::domain::models::conversation_delivery::DeliveryMode,
+    pub waits_ms: u64,
 }
 
 /// One message waiting for the writer; its text is the peer's own, shown only inside a
@@ -1289,6 +1306,7 @@ pub struct HeldPeerItem {
     pub reason: String,
     pub label: String,
     pub body: RedactedText,
+    pub session: Option<HeldSession>,
 }
 
 impl std::fmt::Debug for HeldPeerItem {
@@ -1392,10 +1410,135 @@ pub enum HeldPeerOutcome {
     },
     Released,
     Discarded,
+    /// The reply was handed to the local link; nothing is claimed about delivery.
+    Replied,
     /// Nothing was decided; the sentence says why.
     Refused {
         reason: String,
     },
+}
+
+/// What a message from another session of this account does here. The default is hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionAccept {
+    /// Queue it without a manual release.
+    Allow,
+    /// Park it for the writer.
+    Hold,
+    /// Refuse it, and everything of that kind that is not yet confirmed.
+    Refuse,
+}
+
+/// What the writer asks of messaging between sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionsAction {
+    /// Read the state.
+    Status,
+    /// Set the policy for messages from other sessions.
+    Policy { accept: SessionAccept },
+    /// Let this session's agent write to one live session. `selector` is the full
+    /// selector or a unique prefix of one live now; the daemon resolves it.
+    AllowSend { selector: String },
+    /// Take that permission back.
+    WithdrawSend { selector: String },
+    /// Read what became of this session's own recent sends, for the writer's notices. Only
+    /// the current writer is answered.
+    Sends,
+}
+
+/// Where one message this session's agent sent has got to, from the last receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendState {
+    /// No verdict yet.
+    Pending,
+    Queued,
+    Admitted,
+    Held,
+    Refused,
+    /// Refused because its time ran out.
+    Expired,
+    NotSent,
+    Unknown,
+    Answered,
+}
+
+/// One message this session's agent sent to another session, body-free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNote {
+    /// The first characters of the target's ID, as its label shows them.
+    pub target: String,
+    pub message: String,
+    /// `a note`, `a question` or `a reply`.
+    pub kind: String,
+    pub state: SendState,
+    /// The last receipt in fixed words.
+    pub words: String,
+    /// When a wake limit parked it: the limit, its scope and its window in words.
+    pub limit: Option<String>,
+}
+
+/// How this session's recent sends stand, as numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendCounts {
+    pub total: u32,
+    pub held: u32,
+    pub refused: u32,
+    pub unknown: u32,
+    pub answered: u32,
+}
+
+/// One send target the writer allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowedTarget {
+    /// The incarnation that was allowed, as the live listing names it.
+    pub selector: String,
+    /// Whether that incarnation is live now. A replaced session is not: the permission
+    /// names one incarnation and its successor has none.
+    pub live: bool,
+}
+
+/// One live session of this account, as the listing shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRow {
+    pub selector: String,
+    /// `idle` or `busy`.
+    pub state: String,
+    /// This session's own row.
+    pub own: bool,
+    /// Whether this session's agent may write to it.
+    pub allowed: bool,
+}
+
+/// The answer to a [`ClientFrame::SessionsAct`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionsOutcome {
+    /// The state after the act (or as it stands, for a read).
+    State {
+        policy: SessionAccept,
+        targets: Vec<AllowedTarget>,
+        sessions: Vec<SessionRow>,
+        /// This session's own selector; `None` while it is not listed.
+        own: Option<String>,
+        /// A sentence when the list of sessions or of targets is not the whole truth.
+        incomplete: Option<String>,
+        /// This session's recent sends with their last receipt: the current writer's alone.
+        sends: Vec<SendNote>,
+        /// The same, as counts: all a read-only trusted-local attachment gets.
+        send_counts: SendCounts,
+    },
+    /// The answer to [`SessionsAction::Sends`]. `live` is false when there is nothing to
+    /// follow (messaging is off, or the asker is not the writer): the asker stops asking.
+    Sends { live: bool, sends: Vec<SendNote> },
+    /// Nothing changed; the sentence says why.
+    Refused { reason: String },
 }
 
 /// What a conversation message is, as the operator typed it. A reply names its
@@ -1675,6 +1818,8 @@ pub enum DaemonFrame {
     /// Pushed to a read-only mirror: how many invites wait for the writer's decision, nothing
     /// else. A peer attachment is sent neither.
     RoomInviteNotice { waiting: usize },
+    /// The answer to a [`ClientFrame::SessionsAct`], to its connection alone.
+    SessionsResult { outcome: SessionsOutcome },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
     /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
     PairState {

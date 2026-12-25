@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        19,
-        "this build declares 19 in its Attach (26.2 route revision: journal-owned pairing authority)"
+        20,
+        "this build declares 20 in its Attach (27.1 slice 3: session controls and the held local-message card)"
     );
 }
 

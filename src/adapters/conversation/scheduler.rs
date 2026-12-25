@@ -92,6 +92,20 @@ impl ConversationScheduler {
         self
     }
 
+    /// Start the session's one deadline timer. A held or queued item that nobody touches
+    /// would only be noticed as expired at the next arrival, release or turn end, so an
+    /// idle receiver would tell its sender far too late. The timer sleeps until the earliest
+    /// validity among the items that wait and then retires what has run out, which tells
+    /// the sender, and runs an idle decision after it. It sleeps on the receiver's
+    /// changes when nothing waits (no polling, no wake-up for an empty mailbox) and ends
+    /// with the session.
+    pub fn watch_deadlines(self: &Arc<Self>) {
+        tokio::spawn(deadline_timer(
+            Arc::downgrade(self),
+            self.receiver.deadline_notifier(),
+        ));
+    }
+
     /// Act at `boundary`. Call it when an item arrives (`Idle` if the session is
     /// idle, otherwise `StepResult`), when a held item is released, and when a turn
     /// ends (`TurnEnd`).
@@ -177,6 +191,47 @@ impl ConversationScheduler {
     }
 }
 
+async fn deadline_timer(
+    scheduler: std::sync::Weak<ConversationScheduler>,
+    changed: Arc<tokio::sync::Notify>,
+) {
+    // The deadline an idle decision was last run for. If it did not retire that item (one
+    // already handed to a request is beyond expiry), waiting on the same time again would
+    // spin: the next change is what ends this.
+    let mut acted_on = None;
+    loop {
+        let woken = changed.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let Some(this) = scheduler.upgrade() else {
+            return;
+        };
+        let next = this.receiver.next_deadline_ms();
+        let due_in = next
+            .filter(|at| acted_on != Some(*at))
+            .map(|at| Duration::from_millis(at.saturating_sub(this.receiver.now_ms())));
+        drop(this);
+        match due_in {
+            None => woken.await,
+            Some(wait) => {
+                if tokio::time::timeout(wait, woken).await.is_err() {
+                    let Some(this) = scheduler.upgrade() else {
+                        return;
+                    };
+                    acted_on = next;
+                    // What ran out is retired first, whatever the session is doing: a
+                    // staged wake would stop a whole decision before it got there. The
+                    // ordinary decision follows only when something was retired, as the
+                    // room it leaves may let other work start.
+                    if this.receiver.retire_expired() > 0 {
+                        this.run(Boundary::Idle).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Settles the receiver's cleanup gate exactly once, as unproved if the run that
 /// opened it never got to judge.
 struct CleanupJudge<'a> {
@@ -198,5 +253,247 @@ impl Drop for CleanupJudge<'_> {
         if !self.judged {
             self.receiver.cleanup_settled(self.replacement, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use super::*;
+    use crate::adapters::conversation::policy::ConversationPolicy;
+    use crate::adapters::conversation::receiver::{Admission, LocalArrival, LocalIntent};
+    use crate::domain::models::PeerId;
+    use crate::domain::models::conversation_delivery::{
+        DeliveryMode, DeliveryReceipt, ItemKey, LocalPrincipal, MessageId, PrincipalKey,
+        RefusalReason, SessionIncarnation, ThreadId,
+    };
+    use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
+    use crate::domain::services::conversation_mailbox::Startup;
+    use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook as _;
+
+    const START_MS: u64 = 1_000;
+
+    struct NoPairing;
+
+    impl GrantAuthority for NoPairing {
+        fn qualified(&self, _: &PeerId) -> Option<QualifiedGrant> {
+            None
+        }
+    }
+
+    /// An idle session that only counts how often the scheduler looked at it.
+    #[derive(Default)]
+    struct CountingPort {
+        runs: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ConversationTurnPort for CountingPort {
+        fn idle(&self) -> bool {
+            true
+        }
+        async fn running_turn(&self) -> Option<RunningTurn> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        async fn turn_ended(&self, _: u64) -> bool {
+            true
+        }
+        async fn start_turn(&self) -> bool {
+            false
+        }
+    }
+
+    struct Rig {
+        receiver: Arc<ConversationReceiver>,
+        clock: Arc<AtomicU64>,
+        port: Arc<CountingPort>,
+        _scheduler: Arc<ConversationScheduler>,
+    }
+
+    impl Rig {
+        /// A receiver on an injected clock, held by default, with the deadline timer
+        /// watching it.
+        fn start() -> Self {
+            let clock = Arc::new(AtomicU64::new(START_MS));
+            let ticking = Arc::clone(&clock);
+            let receiver = Arc::new(ConversationReceiver::new(
+                LocalPrincipal::parse("hq").unwrap(),
+                SessionIncarnation::from_bytes([1; 16]),
+                ConversationPolicy::disabled(),
+                Startup::ProvenFresh,
+                Arc::new(move || ticking.load(Ordering::SeqCst)),
+                Arc::new(NoPairing),
+            ));
+            assert!(receiver.bind_session(LocalPrincipal::parse("session-aaaa").unwrap()));
+            let port = Arc::new(CountingPort::default());
+            let scheduler = Arc::new(ConversationScheduler::new(
+                Arc::clone(&receiver),
+                port.clone(),
+            ));
+            scheduler.watch_deadlines();
+            Self {
+                receiver,
+                clock,
+                port,
+                _scheduler: scheduler,
+            }
+        }
+
+        /// A text from `session-bbbb` valid for `lifetime_ms` from now; held (the default).
+        fn send(&self, id: &str, lifetime_ms: u64) -> ItemKey {
+            let admission = self.receiver.admit_local(LocalArrival {
+                source: LocalPrincipal::parse("session-bbbb").unwrap(),
+                display_id: "b1b2c3d4".to_owned(),
+                thread: ThreadId::parse("t").unwrap(),
+                message: MessageId::parse(id).unwrap(),
+                mode: DeliveryMode::Steer,
+                source_incarnation: SessionIncarnation::from_bytes([2; 16]),
+                destination_incarnation: self.receiver.incarnation(),
+                body: "hello".to_owned(),
+                lifetime_ms,
+                arrived: Instant::now(),
+                intent: LocalIntent::Text,
+            });
+            assert!(matches!(admission, Admission::Decided(_)), "{admission:?}");
+            ItemKey {
+                principal: PrincipalKey::Local(LocalPrincipal::parse("session-bbbb").unwrap()),
+                message: MessageId::parse(id).unwrap(),
+            }
+        }
+
+        fn receipt(&self, key: &ItemKey) -> Option<DeliveryReceipt> {
+            self.receiver
+                .with_mailbox(|mailbox| mailbox.receipt_of(key))
+        }
+
+        /// Move the receiver's clock to `at` and the runtime's by the same distance.
+        async fn pass_to(&self, at: u64) {
+            let from = self.clock.swap(at, Ordering::SeqCst);
+            tokio::time::advance(Duration::from_millis(at - from)).await;
+            self.let_the_timer_run().await;
+        }
+
+        fn deadline(&self) -> u64 {
+            self.receiver.next_deadline_ms().expect("an item waits")
+        }
+
+        async fn let_the_timer_run(&self) {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Wait (in real time: the decision fences on a blocking worker) until `done`.
+        async fn until(&self, done: impl Fn() -> bool) {
+            for _ in 0..5_000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+            panic!("the condition never held");
+        }
+
+        fn runs(&self) -> usize {
+            self.port.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_receiver_retires_a_held_item_at_its_deadline_and_not_before() {
+        let rig = Rig::start();
+        let key = rig.send("m1", 60_000);
+        assert!(matches!(rig.receipt(&key), Some(DeliveryReceipt::Held(_))));
+        let deadline = rig.deadline();
+        rig.let_the_timer_run().await;
+
+        rig.pass_to(deadline - 1).await;
+        assert_eq!(
+            rig.runs(),
+            0,
+            "nothing looked at the session before the deadline"
+        );
+        assert!(matches!(rig.receipt(&key), Some(DeliveryReceipt::Held(_))));
+
+        rig.pass_to(deadline).await;
+        rig.until(|| rig.receipt(&key) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
+        assert_eq!(rig.runs(), 1, "one decision, made at the deadline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_waiting_means_no_wake_up_however_long_the_session_idles() {
+        let rig = Rig::start();
+        rig.let_the_timer_run().await;
+        rig.pass_to(START_MS + 10 * 3_600_000).await;
+        assert_eq!(rig.runs(), 0);
+
+        // An item that arrives later is waited for, and once retired the timer rests again.
+        let key = rig.send("m1", 1_000);
+        let deadline = rig.deadline();
+        rig.let_the_timer_run().await;
+        rig.pass_to(deadline).await;
+        rig.until(|| rig.receipt(&key) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
+        let after_expiry = rig.runs();
+        assert_eq!(after_expiry, 1);
+        rig.pass_to(deadline + 10 * 3_600_000).await;
+        assert_eq!(rig.runs(), after_expiry);
+    }
+
+    /// A steer is staged for the running turn when another held item runs out: the staged
+    /// wake stops a whole scheduling decision before it expires anything, but the sender of
+    /// the held item is still told at its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_item_expires_on_time_while_a_wake_is_staged() {
+        use crate::adapters::conversation::policy::Accept;
+        use crate::domain::services::conversation_mailbox::Boundary;
+
+        let rig = Rig::start();
+        let held = rig.send("held", 5_000);
+        let deadline = rig.deadline();
+        rig.receiver.set_session_policy(Accept::Allow);
+        rig.receiver.step_began();
+        rig.send("steer", 60_000);
+        let turn = RunningTurn {
+            generation: 1,
+            token: None,
+        };
+        let scheduled = rig.receiver.schedule(Boundary::StepResult, Some(&turn));
+        assert!(scheduled.staged, "{scheduled:?}");
+        assert!(matches!(rig.receipt(&held), Some(DeliveryReceipt::Held(_))));
+        rig.let_the_timer_run().await;
+
+        rig.pass_to(deadline).await;
+        rig.until(|| rig.receipt(&held) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_nearer_deadline_that_arrives_later_is_the_one_waited_for() {
+        let rig = Rig::start();
+        let far = rig.send("far", 60_000);
+        let far_deadline = rig.deadline();
+        rig.let_the_timer_run().await;
+        let near = rig.send("near", 5_000);
+        let near_deadline = rig.deadline();
+        assert!(near_deadline < far_deadline);
+        rig.let_the_timer_run().await;
+
+        rig.pass_to(near_deadline).await;
+        rig.until(|| rig.receipt(&near) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
+        assert!(
+            matches!(rig.receipt(&far), Some(DeliveryReceipt::Held(_))),
+            "the later item is still waiting"
+        );
+
+        rig.pass_to(far_deadline).await;
+        rig.until(|| rig.receipt(&far) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
     }
 }

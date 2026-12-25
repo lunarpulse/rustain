@@ -334,11 +334,12 @@ pub(crate) fn fanout_command(
                         let threshold = config.fanout_spawn_gate_threshold;
                         match gate_decision(requested, threshold) {
                             GateDecision::Allow => {
-                                super::event_loop::launch_wave_request(
+                                super::wave_launch::launch_wave_request(
                                     state,
                                     app_state,
                                     conversation_id.to_owned(),
                                     request,
+                                    crate::domain::ports::WorkOrigin::operator(),
                                 );
                             }
                             GateDecision::Refuse => {

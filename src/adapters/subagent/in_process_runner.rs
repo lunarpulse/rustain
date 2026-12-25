@@ -7,12 +7,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::clock::Clock;
 use crate::domain::models::launch_spec::DelegationProfile;
+use crate::domain::models::owned_work::{OwnedRefusal, WorkPermit};
 use crate::domain::models::{
     AgentId, AgentLaunchSpec, CapabilityFlag, CapabilityToken, NodeState, Op, OwnershipKind,
     SubagentError, TaskHandle,
 };
-use crate::domain::ports::{AuthorityProvider, IsolationProvider, SubagentRunner, ToolSetPort};
+use crate::domain::ports::{
+    AuthorityProvider, IsolationProvider, LaunchContext, OwnedCall, SubagentRunner, ToolSetPort,
+    WorkOrigin, take_launch,
+};
 use crate::domain::services::sandbox_narrowing::validate_narrowing;
+use crate::infrastructure::subagent::owned_funding::{OwnedFunding, OwnedLaunch};
 use crate::infrastructure::subagent::{NodeTree, SpoolMeta, SubagentSpool};
 
 #[cfg(feature = "session-visit")]
@@ -285,6 +290,98 @@ impl InProcessSubagentRunner {
     pub fn registry(&self) -> Arc<NodeTree> {
         self.registry.clone()
     }
+
+    /// Story 27.2: admit an owned background launch, or refuse it with nothing
+    /// registered, no provider operation and no charge. `prior` is the funding of
+    /// the logical child when this is a later attempt: it is reused, never topped up.
+    ///
+    /// The parent's acceptance evidence comes from `call.parent_route`, which the
+    /// host sampled from the parent's own dispatch, never from the child's route.
+    pub fn preflight_owned(
+        &self,
+        call: &OwnedCall,
+        spec: &AgentLaunchSpec,
+        prior: Option<&OwnedFunding>,
+    ) -> Result<OwnedFunding, OwnedRefusal> {
+        let parent = &call.parent_route;
+        if !parent.acceptance || parent.provider_id.is_empty() || parent.model.is_empty() {
+            return Err(OwnedRefusal::Route);
+        }
+        if call.session_cancel.is_cancelled() {
+            return Err(OwnedRefusal::Stale);
+        }
+        if self.ledger.is_none() || !matches!(spec.delegation, DelegationProfile::Child) {
+            return Err(OwnedRefusal::Host);
+        }
+        // Every configured dimension binds, so a zero in any of them admits nothing.
+        let policy = self.child_budget.as_ref().ok_or(OwnedRefusal::Allowance)?;
+        if policy.tokens() == Some(0)
+            || policy.cost_micros() == Some(0)
+            || self.child_time_limit == Some(std::time::Duration::ZERO)
+        {
+            return Err(OwnedRefusal::Allowance);
+        }
+        // The allowance is reserved on the route that serves each request, so a
+        // child without a pinned route, or one whose selectable route has no price
+        // under a cost cap, cannot be enforced.
+        let targets = match spec.model_route.as_ref() {
+            Some(route) if !route.targets.is_empty() => &route.targets,
+            _ => return Err(OwnedRefusal::Route),
+        };
+        if policy.cost_micros().is_some()
+            && targets
+                .iter()
+                .any(|target| !policy.prices(&target.provider, &target.model))
+        {
+            return Err(OwnedRefusal::Route);
+        }
+        let now = tokio::time::Instant::now();
+        let lineage = match (prior, &call.origin) {
+            (Some(prior), _) => prior.lineage.clone(),
+            (None, WorkOrigin::Operator(cell)) => {
+                cell.get().cloned().ok_or(OwnedRefusal::Lineage)?
+            }
+            (None, WorkOrigin::Result(Some(lineage))) => lineage.clone(),
+            (None, WorkOrigin::Result(None)) => return Err(OwnedRefusal::Lineage),
+        };
+        match prior {
+            Some(prior) => {
+                if prior.deadline.is_some_and(|deadline| deadline <= now) {
+                    return Err(OwnedRefusal::Stale);
+                }
+                let (tokens, cost) = prior.spend.remaining();
+                if tokens == Some(0) || cost == Some(0) {
+                    return Err(OwnedRefusal::Allowance);
+                }
+                Ok(prior.clone())
+            }
+            None => Ok(OwnedFunding {
+                spend: crate::infrastructure::subagent::ChildSpend::new(policy, None),
+                deadline: self.child_time_limit.map(|limit| now + limit),
+                lineage,
+            }),
+        }
+    }
+}
+
+/// The work unit of a counted launch. Any exit before the child is spawned is a
+/// proved pre-effect refusal and returns the unit; [`LaunchUnit::spent`] keeps it.
+struct LaunchUnit(Option<WorkPermit>);
+
+impl LaunchUnit {
+    fn spent(&mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.commit();
+        }
+    }
+}
+
+impl Drop for LaunchUnit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.0.take() {
+            permit.refund_pre_effect();
+        }
+    }
 }
 
 #[async_trait]
@@ -296,6 +393,37 @@ impl SubagentRunner for InProcessSubagentRunner {
         parent: Option<&TaskHandle>,
         agent_id: AgentId,
     ) -> Result<TaskHandle, SubagentError> {
+        // Story 27.2: the launch context is single-use and taken before any side
+        // effect. A counted launch holds its work unit until the child is spawned;
+        // an attachment of another type is refused rather than run unfunded.
+        let (mut launch_unit, owned) = match take_launch() {
+            None | Some(LaunchContext::Ordinary) => (LaunchUnit(None), None),
+            Some(LaunchContext::Counted {
+                permit,
+                attachment,
+                lineage: _,
+            }) => {
+                let unit = LaunchUnit(Some(permit));
+                match attachment {
+                    None => (unit, None),
+                    Some(attachment) => match attachment.downcast::<OwnedLaunch>() {
+                        Ok(launch) => {
+                            if !matches!(spec.delegation, DelegationProfile::Child) {
+                                return Err(SubagentError::Internal(
+                                    "an owned launch funds a leaf child only".into(),
+                                ));
+                            }
+                            (unit, Some(*launch))
+                        }
+                        Err(_) => {
+                            return Err(SubagentError::Internal(
+                                "launch context attachment is not an owned launch".into(),
+                            ));
+                        }
+                    },
+                }
+            }
+        };
         if parent.is_some_and(|handle| handle.isolated) && !spec.isolated {
             return Err(SubagentError::NonIsolatedNestedLaunchRefused);
         }
@@ -333,21 +461,30 @@ impl SubagentRunner for InProcessSubagentRunner {
         // Story 23.7 (AC5): the child's absolute monotonic deadline: its own
         // allowance, capped by what its immediate parent has left.
         let admitted_at = tokio::time::Instant::now();
-        let parent_deadline = match parent {
-            Some(handle) => self
-                .child_deadlines
-                .lock()
-                .await
-                .get(&handle.agent_id)
-                .copied(),
-            None => None,
-        };
-        let remaining = match (
-            self.child_time_limit,
-            parent_deadline.map(|deadline| deadline.saturating_duration_since(admitted_at)),
-        ) {
-            (Some(own), Some(inherited)) => Some(own.min(inherited)),
-            (own, inherited) => own.or(inherited),
+        // An owned child keeps the deadline it was first admitted under; a later
+        // attempt never gets a fresh allowance of time.
+        let remaining = if let Some(owned) = &owned {
+            owned
+                .funding
+                .deadline
+                .map(|deadline| deadline.saturating_duration_since(admitted_at))
+        } else {
+            let parent_deadline = match parent {
+                Some(handle) => self
+                    .child_deadlines
+                    .lock()
+                    .await
+                    .get(&handle.agent_id)
+                    .copied(),
+                None => None,
+            };
+            match (
+                self.child_time_limit,
+                parent_deadline.map(|deadline| deadline.saturating_duration_since(admitted_at)),
+            ) {
+                (Some(own), Some(inherited)) => Some(own.min(inherited)),
+                (own, inherited) => own.or(inherited),
+            }
         };
         if remaining == Some(std::time::Duration::ZERO) {
             return Err(SubagentError::Internal(format!(
@@ -359,6 +496,11 @@ impl SubagentRunner for InProcessSubagentRunner {
         // A coordinator spends nothing itself (it never calls a provider), so it
         // holds no allowance for its children to share: each leaf has its own.
         let child_spend = match &self.child_budget {
+            // An owned child spends from the allowance it was funded with.
+            _ if owned.is_some() => owned.as_ref().map(|owned| {
+                owned.funding.spend.note_attempt(agent_id.as_str());
+                owned.funding.spend.clone()
+            }),
             Some(policy) if matches!(spec.delegation, DelegationProfile::Child) => {
                 let spends = self.child_spends.lock().await;
                 let parent_spend = parent.and_then(|handle| spends.get(&handle.agent_id));
@@ -424,7 +566,10 @@ impl SubagentRunner for InProcessSubagentRunner {
         let subagent_type = String::from("in-process"); // overridden by caller via TaskHandle
 
         // 4. Generate the task id; the node identity is caller-chosen.
-        let task_id = nanoid::nanoid!(12);
+        let task_id = match &owned {
+            Some(owned) => owned.namespace.spool_id().to_owned(),
+            None => nanoid::nanoid!(12),
+        };
         let started_at_ms = self.clock.wall_now_ms();
         let delegation_request = match &spec.delegation {
             DelegationProfile::Child => Ok(CapabilityToken::r1_child_request(agent_id.clone())),
@@ -689,6 +834,8 @@ impl SubagentRunner for InProcessSubagentRunner {
         let external_authority = self.authority.clone();
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         let external_limits = self.external_limits;
+        // From here the child exists: its work unit stays debited.
+        launch_unit.spent();
         let _handle = tokio::spawn(async move {
             // Declared first, dropped last: the live-child slot spans the
             // child's whole life through workspace teardown.
@@ -1063,6 +1210,23 @@ impl SubagentRunner for InProcessSubagentRunner {
             authority_token: Some(child_token),
             patch_provenance,
         })
+    }
+
+    fn preflight_owned(
+        &self,
+        call: &OwnedCall,
+        spec: &AgentLaunchSpec,
+        prior: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> Result<Box<dyn std::any::Any + Send>, OwnedRefusal> {
+        let prior = prior
+            .map(|prior| {
+                prior
+                    .downcast_ref::<OwnedFunding>()
+                    .ok_or(OwnedRefusal::Stale)
+            })
+            .transpose()?;
+        Self::preflight_owned(self, call, spec, prior)
+            .map(|funding| Box::new(funding) as Box<dyn std::any::Any + Send>)
     }
 
     async fn close_scope(&self, coordinator: &AgentId) {
@@ -2758,6 +2922,9 @@ async fn run_child(
                     };
                     match opened {
                         Ok((stream, attempt)) => Ok((stream, Some(attempt))),
+                        // A child cancelled while its request was still being opened was
+                        // cancelled, not failed, whichever side of the open noticed first.
+                        Err(_) if cancel.is_cancelled() => Err(OpenFail::Cancelled),
                         // A request that carried an operator instruction never spools
                         // remote text: a gateway may quote the rejected request.
                         Err(_) if addressed_request => Err(OpenFail::Failed(
@@ -4414,6 +4581,366 @@ mod tests {
         )
     }
 
+    // ---- Story 27.2 slice 1 (1C): owned funding, preflight and the launch entry ----
+
+    struct NullLedger;
+
+    #[async_trait::async_trait]
+    impl crate::domain::ports::UsageLedgerPort for NullLedger {
+        async fn append(
+            &self,
+            _entry: crate::domain::models::UsageLedgerEntry,
+        ) -> Result<(), crate::domain::errors::StorageError> {
+            Ok(())
+        }
+        async fn read_session(
+            &self,
+            _: &str,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+        async fn read_since(
+            &self,
+            _: i64,
+            _: crate::domain::ports::LedgerReadMode,
+        ) -> Result<Vec<crate::domain::models::UsageLedgerEntry>, crate::domain::errors::StorageError>
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    fn token_policy(tokens: Option<u64>) -> crate::infrastructure::subagent::ChildBudgetPolicy {
+        crate::infrastructure::subagent::ChildBudgetPolicy::new(
+            tokens,
+            None,
+            std::collections::HashMap::new(),
+        )
+        .expect("a dimension is configured")
+    }
+
+    fn cost_policy(cost: u64, priced: bool) -> crate::infrastructure::subagent::ChildBudgetPolicy {
+        let table = if priced {
+            std::collections::HashMap::from([(
+                "a/m".to_string(),
+                crate::domain::models::PricingConfig {
+                    input_per_million: 1.0,
+                    output_per_million: 2.0,
+                    cache_creation_per_million: None,
+                    cache_read_per_million: None,
+                    reasoning_per_million: None,
+                },
+            )])
+        } else {
+            std::collections::HashMap::new()
+        };
+        crate::infrastructure::subagent::ChildBudgetPolicy::new(None, Some(cost), table)
+            .expect("a dimension is configured")
+    }
+
+    fn routed_spec() -> AgentLaunchSpec {
+        let mut spec = isolated_launch_spec("work");
+        spec.isolated = false;
+        spec.model_route = Some(crate::domain::models::failover::ChildRoute {
+            role: "search".into(),
+            session_id: "sess".into(),
+            targets: vec![crate::domain::models::ModelTarget::new("a", "m")],
+        });
+        spec
+    }
+
+    fn owned_call(origin: WorkOrigin, acceptance: bool) -> OwnedCall {
+        use crate::domain::models::conversation_delivery::SessionIncarnation;
+        use crate::domain::ports::{OwnerKey, ParentRoute};
+        OwnedCall {
+            owner: OwnerKey {
+                tab: 1,
+                conversation: "conversation".into(),
+                incarnation: SessionIncarnation::from_bytes([1; 16]),
+            },
+            grant: CapabilityToken::r1_root(AgentId::root()),
+            restrictions: crate::domain::models::DelegationRestrictions::default(),
+            session_cancel: CancellationToken::new(),
+            parent_route: ParentRoute {
+                provider_id: "anthropic".into(),
+                model: "claude".into(),
+                acceptance,
+            },
+            origin,
+        }
+    }
+
+    fn operator_origin(limit: u32) -> (WorkOrigin, crate::domain::models::owned_work::LineageSet) {
+        let lineage = crate::domain::models::owned_work::LineageSet::seed(limit);
+        let cell = Arc::new(std::sync::OnceLock::new());
+        cell.set(lineage.clone()).expect("fresh cell");
+        (WorkOrigin::Operator(cell), lineage)
+    }
+
+    /// A runner an owned launch can be admitted on.
+    async fn funded_runner() -> (InProcessSubagentRunner, tempfile::TempDir) {
+        let (runner, tmp) = make_runner().await;
+        let runner = runner
+            .with_ledger(Arc::new(NullLedger))
+            .with_child_budget(token_policy(Some(1000)))
+            .with_child_time_limit(std::time::Duration::from_secs(60));
+        (runner, tmp)
+    }
+
+    async fn refused(
+        runner: &InProcessSubagentRunner,
+        call: &OwnedCall,
+        spec: &AgentLaunchSpec,
+        prior: Option<&OwnedFunding>,
+        expected: OwnedRefusal,
+    ) {
+        assert_eq!(
+            runner.preflight_owned(call, spec, prior).err(),
+            Some(expected)
+        );
+        assert!(
+            runner.registry().snapshot().await.is_empty(),
+            "a refused preflight registers nothing"
+        );
+        assert!(runner.child_spends.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_every_unfundable_launch_before_any_registration() {
+        let (origin, _lineage) = operator_origin(4);
+        let call = owned_call(origin.clone(), true);
+        let spec = routed_spec();
+
+        // Positive control: the same call and spec on a funded runner is accepted.
+        let (funded, _tmp) = funded_runner().await;
+        let admitted = funded
+            .preflight_owned(&call, &spec, None)
+            .expect("the control is admitted");
+        assert!(admitted.deadline.is_some(), "the time allowance is bound");
+        assert!(
+            funded.registry().snapshot().await.is_empty(),
+            "admission by itself registers nothing"
+        );
+
+        // The parent's own route must prove acceptance.
+        let unaccepted = owned_call(origin.clone(), false);
+        refused(&funded, &unaccepted, &spec, None, OwnedRefusal::Route).await;
+        // A cancelled session is gone.
+        let cancelled = owned_call(origin.clone(), true);
+        cancelled.session_cancel.cancel();
+        refused(&funded, &cancelled, &spec, None, OwnedRefusal::Stale).await;
+        // No ledger to attribute spend to.
+        let (no_ledger, _tmp) = make_runner().await;
+        let no_ledger = no_ledger
+            .with_child_budget(token_policy(Some(1000)))
+            .with_child_time_limit(std::time::Duration::from_secs(60));
+        refused(&no_ledger, &call, &spec, None, OwnedRefusal::Host).await;
+        // No token or cost allowance at all (time alone is not one).
+        let (time_only, _tmp) = make_runner().await;
+        let time_only = time_only
+            .with_ledger(Arc::new(NullLedger))
+            .with_child_time_limit(std::time::Duration::from_secs(60));
+        refused(&time_only, &call, &spec, None, OwnedRefusal::Allowance).await;
+        // A configured dimension that is zero admits nothing, even beside a positive one.
+        let zero_cost = crate::infrastructure::subagent::ChildBudgetPolicy::new(
+            Some(10),
+            Some(0),
+            std::collections::HashMap::new(),
+        )
+        .expect("configured");
+        for (policy, seconds) in [
+            (token_policy(Some(0)), 60),
+            (zero_cost, 60),
+            (token_policy(Some(1000)), 0),
+        ] {
+            let (zero, _tmp) = make_runner().await;
+            let zero = zero
+                .with_ledger(Arc::new(NullLedger))
+                .with_child_budget(policy)
+                .with_child_time_limit(std::time::Duration::from_secs(seconds));
+            refused(&zero, &call, &spec, None, OwnedRefusal::Allowance).await;
+        }
+        // An allowance that cannot be reserved against a serving route is unenforceable.
+        let mut unrouted = routed_spec();
+        unrouted.model_route = None;
+        refused(&funded, &call, &unrouted, None, OwnedRefusal::Route).await;
+        // A cost cap needs a price on every selectable route; the priced control passes.
+        let (priced, _tmp) = make_runner().await;
+        let priced = priced
+            .with_ledger(Arc::new(NullLedger))
+            .with_child_budget(cost_policy(500, true));
+        priced
+            .preflight_owned(&call, &spec, None)
+            .expect("a priced route under a cost cap is admitted");
+        let (unpriced, _tmp) = make_runner().await;
+        let unpriced = unpriced
+            .with_ledger(Arc::new(NullLedger))
+            .with_child_budget(cost_policy(500, false));
+        refused(&unpriced, &call, &spec, None, OwnedRefusal::Route).await;
+        // A result with no lineage, or an operator turn never seeded, cannot start work.
+        let orphan = owned_call(WorkOrigin::Result(None), true);
+        refused(&funded, &orphan, &spec, None, OwnedRefusal::Lineage).await;
+        let unseeded = owned_call(
+            WorkOrigin::Operator(Arc::new(std::sync::OnceLock::new())),
+            true,
+        );
+        refused(&funded, &unseeded, &spec, None, OwnedRefusal::Lineage).await;
+        // A coordinator never calls a provider, so it cannot be funded.
+        let mut coordinator = routed_spec();
+        coordinator.delegation = DelegationProfile::Coordinator {
+            grandchild_count: 1,
+        };
+        refused(&funded, &call, &coordinator, None, OwnedRefusal::Host).await;
+    }
+
+    #[tokio::test]
+    async fn a_later_attempt_reuses_the_funding_and_is_refused_once_it_is_spent_or_late() {
+        let (origin, _lineage) = operator_origin(4);
+        let call = owned_call(origin, true);
+        let spec = routed_spec();
+        let (runner, _tmp) = funded_runner().await;
+        let first = runner
+            .preflight_owned(&call, &spec, None)
+            .expect("admitted");
+
+        let second = runner
+            .preflight_owned(&call, &spec, Some(&first))
+            .expect("a successor is admitted while allowance remains");
+        assert!(
+            Arc::ptr_eq(&first.spend, &second.spend),
+            "the successor continues the same account"
+        );
+        assert_eq!(second.deadline, first.deadline, "and the original deadline");
+
+        // Spend all of it: the next attempt is refused, whoever asks.
+        first
+            .spend
+            .reserve("a", "m", 1000, 0)
+            .expect("the whole allowance fits")
+            .settle(Some(&crate::domain::models::TokenUsage {
+                tokens_in: 1000,
+                tokens_out: 0,
+                parent_ctx: 0,
+                cache_creation_tokens: None,
+                cache_read_tokens: None,
+                reasoning_tokens: None,
+            }));
+        refused(
+            &runner,
+            &call,
+            &spec,
+            Some(&second),
+            OwnedRefusal::Allowance,
+        )
+        .await;
+
+        // An expired original deadline is never renewed.
+        let late = OwnedFunding {
+            spend: crate::infrastructure::subagent::ChildSpend::new(&token_policy(Some(10)), None),
+            deadline: Some(tokio::time::Instant::now()),
+            lineage: crate::domain::models::owned_work::LineageSet::seed(1),
+        };
+        refused(&runner, &call, &spec, Some(&late), OwnedRefusal::Stale).await;
+    }
+
+    #[tokio::test]
+    async fn an_owned_launch_spends_from_its_funding_and_its_protected_spool_id() {
+        use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
+        let (runner, _tmp) = funded_runner().await;
+        let (origin, lineage) = operator_origin(2);
+        let funding = runner
+            .preflight_owned(&owned_call(origin, true), &routed_spec(), None)
+            .expect("admitted");
+        let namespace = ProtectedNamespace::fresh();
+        let permit = lineage.reserve(1).expect("one unit").pop().expect("permit");
+        let attempt = AgentId::new();
+        let cancel = CancellationToken::new();
+        let handle = crate::domain::ports::scope_launch(
+            LaunchContext::Counted {
+                lineage: lineage.clone(),
+                permit,
+                attachment: Some(Box::new(OwnedLaunch {
+                    funding: funding.clone(),
+                    namespace: namespace.clone(),
+                })),
+            },
+            runner.launch(routed_spec(), cancel.clone(), None, attempt.clone()),
+        )
+        .await
+        .expect("an owned launch is admitted");
+
+        assert_eq!(handle.task_id, namespace.spool_id());
+        assert_eq!(handle.agent_id, attempt);
+        let spends = runner.child_spends.lock().await;
+        assert!(
+            Arc::ptr_eq(spends.get(&attempt).expect("registered"), &funding.spend),
+            "the child spends from the given account, not a fresh one"
+        );
+        drop(spends);
+        assert_eq!(
+            funding.summary(&attempt).child,
+            attempt.as_str(),
+            "the first attempt names the logical child"
+        );
+        assert_eq!(lineage.remaining(), 1, "the launch kept its unit");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_counted_launch_refused_before_its_effect_returns_its_unit() {
+        let (runner, _tmp) = funded_runner().await;
+        let lineage = crate::domain::models::owned_work::LineageSet::seed(1);
+        let permit = lineage.reserve(1).expect("one unit").pop().expect("permit");
+        let refused = crate::domain::ports::scope_launch(
+            LaunchContext::Counted {
+                lineage: lineage.clone(),
+                permit,
+                attachment: Some(Box::new(7_u8)),
+            },
+            runner.launch(
+                routed_spec(),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            ),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "an attachment of another type is not a funding"
+        );
+        assert_eq!(lineage.remaining(), 1, "no effect, so the unit came back");
+        assert!(runner.registry().snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_launch_creates_its_accounting_as_before() {
+        use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
+        let (runner, _tmp) = funded_runner().await;
+        let attempt = AgentId::new();
+        let cancel = CancellationToken::new();
+        let handle = crate::domain::ports::scope_launch(
+            LaunchContext::Ordinary,
+            runner.launch(routed_spec(), cancel.clone(), None, attempt.clone()),
+        )
+        .await
+        .expect("an ordinary launch is admitted");
+
+        assert!(
+            !ProtectedNamespace::is_reserved(&handle.task_id),
+            "an ordinary child keeps an ordinary spool id"
+        );
+        let spend = runner
+            .child_spends
+            .lock()
+            .await
+            .get(&attempt)
+            .cloned()
+            .expect("a fresh account is registered for the attempt");
+        assert_eq!(spend.snapshot().first_attempt, None, "not an owned account");
+        assert_eq!(spend.remaining().0, Some(1000), "a fresh allowance");
+        cancel.cancel();
+    }
     #[cfg(feature = "session-visit")]
     struct PublicVisitProvider;
 
@@ -10211,7 +10738,7 @@ mod tests {
 
     /// UNIT-LEVEL component test (Story 17.3d-RC-B): drives the executor via
     /// `run_fork_join_run` directly — it is NOT an RC-1 front-door keystone. The
-    /// front-door path (via `event_loop::spawn_wave_run` + `WaveRunReady`) is
+    /// front-door path (via `wave_launch::spawn_wave_run` + `WaveRunReady`) is
     /// `rc1_front_door_nested_wave_drives_real_depth_two_chain`.
     /// Story 17.3c AC1 [K]: a real non-root sub-wave reaches the unified launch
     /// seam. The grandchild reads an edit that exists only in the immediate
@@ -10430,7 +10957,7 @@ mod tests {
     }
 
     /// Story 17.3d-RC-B / RC-1 — the ONE front-door keystone. It enters the REAL
-    /// production entry `event_loop::spawn_wave_run` (the spawn-and-publish core
+    /// production entry `wave_launch::spawn_wave_run` (the spawn-and-publish core
     /// of `launch_wave_request`, NOT `run_fork_join_run`), observes
     /// `AppEvent::WaveRunReady` on the real `EventBus`, and asserts the exact
     /// depth-two contract end-to-end.
@@ -10525,7 +11052,7 @@ mod tests {
         // Enter the REAL front door — the spawn-and-publish core of
         // `launch_wave_request`. NOT `run_fork_join_run`.
         let wave_cancel = CancellationToken::new();
-        crate::infrastructure::runtime::event_loop::spawn_wave_run(
+        crate::infrastructure::runtime::wave_launch::spawn_wave_run(
             executor.clone() as Arc<dyn crate::domain::ports::Orchestrator>,
             event_bus.clone(),
             "rc1-front-door".to_string(),
@@ -10818,7 +11345,7 @@ mod tests {
         let request_b = request_a.clone();
         let spoke_id = request_a.spokes[0].id.clone();
 
-        crate::infrastructure::runtime::event_loop::spawn_wave_run(
+        crate::infrastructure::runtime::wave_launch::spawn_wave_run(
             executor_a.clone() as Arc<dyn crate::domain::ports::Orchestrator>,
             event_bus.clone(),
             "model-b-a".to_string(),
@@ -10826,7 +11353,7 @@ mod tests {
             CancellationToken::new(),
             1,
         );
-        crate::infrastructure::runtime::event_loop::spawn_wave_run(
+        crate::infrastructure::runtime::wave_launch::spawn_wave_run(
             executor_b.clone() as Arc<dyn crate::domain::ports::Orchestrator>,
             event_bus,
             "model-b-b".to_string(),
@@ -10988,7 +11515,7 @@ mod tests {
             .expect("bounded leaf-only nested request");
 
         let wave_cancel = CancellationToken::new();
-        crate::infrastructure::runtime::event_loop::spawn_wave_run(
+        crate::infrastructure::runtime::wave_launch::spawn_wave_run(
             executor.clone() as Arc<dyn crate::domain::ports::Orchestrator>,
             event_bus.clone(),
             "rc1-cancel".to_string(),
@@ -11199,7 +11726,7 @@ mod tests {
                 .expect("nested front-door DSL");
                 let request = crate::adapters::tui::fanout_spec::to_request(&spec, "m")
                     .expect("bounded leaf-only nested request");
-                crate::infrastructure::runtime::event_loop::spawn_wave_run(
+                crate::infrastructure::runtime::wave_launch::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
                     event_bus,
                     "rc7-front-door".to_string(),
@@ -11612,7 +12139,7 @@ mod tests {
                     session_id: None,
                     groups: Vec::new(),
                 };
-                crate::infrastructure::runtime::event_loop::spawn_wave_run(
+                crate::infrastructure::runtime::wave_launch::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
                     event_bus,
                     "rc8-resume".to_string(),
@@ -12015,7 +12542,7 @@ mod tests {
                     session_id: None,
                     groups: Vec::new(),
                 };
-                crate::infrastructure::runtime::event_loop::spawn_wave_run(
+                crate::infrastructure::runtime::wave_launch::spawn_wave_run(
                     executor as Arc<dyn crate::domain::ports::Orchestrator>,
                     event_bus,
                     "rc8-foreign".to_string(),

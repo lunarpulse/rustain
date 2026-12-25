@@ -42,6 +42,23 @@ impl ChildBudgetPolicy {
             pricing: Arc::new(pricing),
         })
     }
+
+    /// The configured token allowance, when there is one.
+    pub fn tokens(&self) -> Option<u64> {
+        self.tokens
+    }
+
+    /// The configured cost allowance in micro-dollars, when there is one.
+    pub fn cost_micros(&self) -> Option<u64> {
+        self.cost_micros
+    }
+
+    /// Whether `provider_id`/`model` has a usable price: the condition under
+    /// which a cost allowance can be reserved against that route.
+    pub fn prices(&self, provider_id: &str, model: &str) -> bool {
+        lookup(&self.pricing, provider_id, model)
+            .is_some_and(|rate| worst_case_micros(rate, 0, 0).is_some())
+    }
 }
 
 /// Which allowance refused an operation, and its configured value.
@@ -59,6 +76,27 @@ struct Account {
     used_cost: u64,
     reserved_tokens: u64,
     reserved_cost: u64,
+    /// Operations charged their whole reservation because usage was not established.
+    unmeasured_operations: u32,
+    /// The first attempt that used this allowance: the logical child's name.
+    first_attempt: Option<String>,
+}
+
+/// A point-in-time reading of one allowance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendSnapshot {
+    pub token_limit: Option<u64>,
+    pub cost_limit: Option<u64>,
+    /// Settled tokens and micro-dollars.
+    pub used_tokens: u64,
+    pub used_cost: u64,
+    /// Held for operations still in flight.
+    pub reserved_tokens: u64,
+    pub reserved_cost: u64,
+    /// Settled operations whose usage was not established and were charged in full.
+    pub unmeasured_operations: u32,
+    /// The first attempt that used this allowance.
+    pub first_attempt: Option<String>,
 }
 
 impl Account {
@@ -153,12 +191,15 @@ impl ChildSpend {
     }
 
     /// Replace a reservation on THIS allowance with what was charged.
-    fn settle_here(&self, reserved: (u64, u64), charged: (u64, u64)) {
+    fn settle_here(&self, reserved: (u64, u64), charged: (u64, u64), measured: bool) {
         let mut account = self.account.lock();
         account.reserved_tokens = account.reserved_tokens.saturating_sub(reserved.0);
         account.reserved_cost = account.reserved_cost.saturating_sub(reserved.1);
         account.used_tokens = account.used_tokens.saturating_add(charged.0);
         account.used_cost = account.used_cost.saturating_add(charged.1);
+        if !measured {
+            account.unmeasured_operations = account.unmeasured_operations.saturating_add(1);
+        }
     }
 
     /// Reserve the worst case of ONE operation on the serving route
@@ -192,7 +233,7 @@ impl ChildSpend {
                 Ok(()) => held.push(node),
                 Err(stop) => {
                     for done in held {
-                        done.settle_here((tokens, cost), (0, 0));
+                        done.settle_here((tokens, cost), (0, 0), true);
                     }
                     return Err(stop);
                 }
@@ -210,6 +251,30 @@ impl ChildSpend {
     pub fn remaining(&self) -> (Option<u64>, Option<u64>) {
         let account = self.account.lock();
         (account.tokens_left(), account.cost_left())
+    }
+
+    /// Name the attempt that is about to use this allowance. Only the first
+    /// attempt is kept: it names the logical child across later attempts.
+    pub fn note_attempt(&self, attempt: &str) {
+        self.account
+            .lock()
+            .first_attempt
+            .get_or_insert_with(|| attempt.to_owned());
+    }
+
+    /// The allowance as it stands now.
+    pub fn snapshot(&self) -> SpendSnapshot {
+        let account = self.account.lock();
+        SpendSnapshot {
+            token_limit: account.token_limit,
+            cost_limit: account.cost_limit,
+            used_tokens: account.used_tokens,
+            used_cost: account.used_cost,
+            reserved_tokens: account.reserved_tokens,
+            reserved_cost: account.reserved_cost,
+            unmeasured_operations: account.unmeasured_operations,
+            first_attempt: account.first_attempt.clone(),
+        }
     }
 }
 
@@ -263,6 +328,7 @@ impl Reservation {
         if self.chain.is_empty() {
             return;
         }
+        let established = measured.is_some();
         let (tokens, cost) = match measured {
             Some(usage) => {
                 let tokens = [
@@ -288,7 +354,7 @@ impl Reservation {
             None => (self.tokens, self.cost),
         };
         for node in std::mem::take(&mut self.chain) {
-            node.settle_here((self.tokens, self.cost), (tokens, cost));
+            node.settle_here((self.tokens, self.cost), (tokens, cost), established);
         }
     }
 }
