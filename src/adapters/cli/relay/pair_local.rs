@@ -413,8 +413,16 @@ impl LocalRun {
     /// clients still connected, and the next cut or restore waits for it to end.
     pub async fn cut_relay(&mut self) -> Result<(), LocalRefusal> {
         if let Some(relay) = self.relay.take() {
+            // The server disconnects the clients of the moment and only then ends the
+            // handshakes still under way: a client that registers in between would keep
+            // its session. A second sweep, when no handshake is left, ends it.
+            let service = relay.relay_service().cloned();
             self.stopping = Some(tokio::spawn(async move {
-                relay.shutdown().await.map_err(|error| error.to_string())
+                let stopped = relay.shutdown().await;
+                if let Some(service) = service {
+                    service.shutdown().await;
+                }
+                stopped.map_err(|error| error.to_string())
             }));
         }
         self.finish_stop().await

@@ -14,7 +14,7 @@ use super::super::admission::{PermitScope, RoomAuthority, RoomPermit};
 use super::super::evidence::{RecordOutcome, covering, record_outcome};
 use super::super::fold::MAX_STATEMENTS_PER_ATTESTER;
 use super::super::link::{
-    Announced, PairedRoutes, RoomOps, RoomRoute, RoomTransport, StoreOps, StoreRoutes,
+    Announced, PairedRoutes, RoomOps, RoomRoute, RoomTransport, SendError, StoreOps, StoreRoutes,
 };
 use super::super::live::NamedSink;
 use super::super::object::{
@@ -23,6 +23,7 @@ use super::super::object::{
 use super::super::profile::{Kind, MAX_ENTRY_BYTES};
 use super::super::store::{Draft, RoomStore};
 use super::super::tests::{Chain, Scene, genesis, permutations, remove_body, set_of, signer, text};
+use super::super::view::{RoomView, ViewAudience, VoidWhy};
 use super::super::wire::{VerifiedHop, decode_link};
 use super::*;
 use crate::adapters::rap::AgentSigner;
@@ -429,18 +430,33 @@ async fn a_pull_by_a_removed_member_is_refused_and_a_page_owed_to_one_is_not_sen
     let rig = trio();
     let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
     kira.post(&room, "before");
-    kira.write(&room, Kind::Remove, remove_body(&joon.peer));
+    let removal = kira.write(&room, Kind::Remove, remove_body(&joon.peer));
     settle(&[kira, mina]).await;
-    kira.post(&room, "after");
+    let after = kira.post(&room, "after");
     settle(&[kira, mina]).await;
     assert_eq!(
-        rig.net.count(&joon.peer, "entries") + rig.net.count(&joon.peer, "push"),
+        rig.net.count(&joon.peer, "entries"),
         0,
-        "no entry was sent to the removed member"
+        "no page was sent to the removed member"
     );
-    assert!(joon.chats(&room).is_empty());
+    let pushed: Vec<EntryHash> = rig
+        .net
+        .sent(&joon.peer, "push")
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(pushed.contains(&removal.hash()), "it is handed the removal");
+    assert!(
+        !pushed.contains(&after.hash()),
+        "and no entry later than its removal"
+    );
+    assert_eq!(
+        joon.chats(&room),
+        ["before"],
+        "what led to the removal, and no more"
+    );
 
-    // Joon, which has not heard of it, asks Kira for history: the next frame is refused.
+    // Joon knows it is out: it sends nothing, and asks for nothing.
     let request = RoomRequest {
         version: 1,
         room,
@@ -452,11 +468,10 @@ async fn a_pull_by_a_removed_member_is_refused_and_a_page_owed_to_one_is_not_sen
             max_bytes: 4_096,
         }),
     };
-    let route = joon.link.route(&request).await.expect("Joon still routes");
-    assert_eq!(
-        joon.link.send(&route, request).await.expect("answered"),
-        RoomReply::Refused(LinkRefusal::NotMember)
-    );
+    assert!(matches!(
+        joon.link.route(&request).await,
+        Err(SendError::NotMember)
+    ));
 
     // A pull that was authorized an instant before the removal is answered with nothing: the
     // page is judged again when it is sent.
@@ -1461,11 +1476,11 @@ async fn forked_feed(nx: usize, ny: usize, order: [usize; 4]) {
             max_bytes: 4_096,
         }),
     };
-    let route = m.link.route(&request).await.expect("M still routes");
-    assert_eq!(
-        m.link.send(&route, request).await.expect("answered"),
-        RoomReply::Refused(LinkRefusal::NotMember)
-    );
+    // Kira's host handed M the removal: M knows it is out and sends nothing.
+    assert!(matches!(
+        m.link.route(&request).await,
+        Err(SendError::NotMember)
+    ));
 
     // The traffic ends: hours pass and nobody asks anybody anything.
     let pulls = rig.net.total("pull");
@@ -1588,6 +1603,180 @@ async fn a_removal_reaches_every_member_but_the_removed_one_need_not_know() {
     }
     assert!(!is_current(mina, &room, &joon.peer));
     assert!(!is_current(kira, &room, &joon.peer));
+}
+
+fn view_of(node: &Node, room: &RoomId, audience: ViewAudience) -> RoomView {
+    let view = node
+        .host
+        .read_room(room, |store| {
+            RoomView::project(store.set(), &store.projection(), audience, &node.peer)
+        })
+        .expect("the room is held");
+    node.host.with_refused(view)
+}
+
+#[tokio::test]
+async fn a_removal_is_handed_to_the_removed_member_and_nothing_after_it() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (rig.kira, rig.mina, rig.joon, rig.room);
+    settle(&[&kira, &mina, &joon]).await;
+    net.take_down(&mina.peer);
+
+    let removal = kira.write(&room, Kind::Remove, remove_body(&mina.peer));
+    let later = kira.post(&room, "after the removal");
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert!(is_current(&mina, &room, &mina.peer), "Mina was away");
+
+    // The debt is found again in the record after Kira's host restarts.
+    let kira = kira.restart(&net);
+    kira.sync().start().await;
+    kira.sync().settled().await;
+    net.bring_up(&mina.peer);
+    kira.clock.advance(Duration::from_secs(61));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+
+    assert!(
+        !is_current(&mina, &room, &mina.peer),
+        "Mina folded herself out"
+    );
+    let held = |entry: &VerifiedEntry| {
+        mina.host
+            .read_room(&room, |store| store.set().get(&entry.hash()).is_some())
+            .expect("held")
+    };
+    assert!(held(&removal));
+    assert!(
+        !held(&later),
+        "a removed member receives nothing after its removal"
+    );
+    // Mina owes nothing more and wants nothing, and Kira's debt is paid.
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert_eq!(mina.sync().next_delay(), None);
+    kira.clock.advance(Duration::from_secs(600));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert_eq!(kira.sync().next_delay(), None);
+    assert!(!held(&later));
+}
+
+#[tokio::test]
+async fn a_post_of_a_removed_member_that_crossed_the_removal_is_refused_and_told_not_stored() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+
+    // Kira removes Mina; Mina, who does not know yet, posts and announces it.
+    kira.write(&room, Kind::Remove, remove_body(&mina.peer));
+    let crossed = mina.post(&room, "from the removed member");
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+
+    // The door refused the statement, so the entry was never stored, and the creator's screen
+    // says a post was refused: not a member.
+    assert!(
+        !kira
+            .host
+            .read_room(&room, |store| store.set().get(&crossed.hash()).is_some())
+            .expect("held")
+    );
+    let creator = view_of(kira, &room, ViewAudience::Writer);
+    assert_eq!(creator.voids.len(), 1);
+    assert_eq!(creator.voids[0].author, mina.peer);
+    assert_eq!(creator.voids[0].why, VoidWhy::NotAMember);
+    assert!(
+        creator.voids[0].agent_name.is_some(),
+        "named by what Mina declared"
+    );
+    // A member that is not the creator is not told, and nothing says a stranger was refused.
+    assert!(view_of(joon, &room, ViewAudience::Writer).voids.is_empty());
+
+    // Kira's host hands Mina the removal; Mina's own copy then names her post as refused.
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert!(!is_current(mina, &room, &mina.peer));
+    let own = view_of(mina, &room, ViewAudience::Writer);
+    let refused = own
+        .voids
+        .iter()
+        .find(|void| void.entry == crossed.hash())
+        .expect("Mina's post is named as refused");
+    assert_eq!(refused.why, VoidWhy::Removed);
+    assert!(own.posts.iter().all(|post| post.entry != crossed.hash()));
+}
+
+#[tokio::test]
+async fn a_removal_is_handed_over_with_what_it_rests_on_from_other_members() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&mina.peer);
+
+    // Joon posts while Mina is away; Kira reads it and removes Mina with it in the entry's past.
+    joon.post(&room, "while Mina was away");
+    settle(&[joon, kira]).await;
+    let removal = kira.write(&room, Kind::Remove, remove_body(&mina.peer));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+
+    net.bring_up(&mina.peer);
+    kira.clock.advance(Duration::from_secs(61));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+
+    // The removal is folded, not parked, and Mina holds what it rests on.
+    assert!(!is_current(mina, &room, &mina.peer));
+    assert!(
+        mina.host
+            .read_room(&room, |store| store.set().get(&removal.hash()).is_some())
+            .expect("held")
+    );
+    assert_eq!(mina.chats(&room), ["while Mina was away"]);
+    assert_eq!(
+        mina.host
+            .read_room(&room, |store| store.pending_len())
+            .expect("held"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_leave_is_handed_over_with_what_it_rests_on_to_a_member_that_lacks_it() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&kira.peer);
+
+    // Joon posts and Mina reads it before she leaves: her leave rests on a post Kira lacks.
+    joon.post(&room, "unknown to Kira");
+    settle(&[joon, mina]).await;
+    let leave = mina.write(&room, Kind::Leave, serde_json::json!({}));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+
+    net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(61));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+
+    assert!(!is_current(kira, &room, &mina.peer));
+    assert!(
+        kira.host
+            .read_room(&room, |store| store.set().get(&leave.hash()).is_some())
+            .expect("held")
+    );
+    assert_eq!(kira.chats(&room), ["unknown to Kira"]);
+    assert_eq!(
+        kira.host
+            .read_room(&room, |store| store.pending_len())
+            .expect("held"),
+        0
+    );
 }
 
 // ── the live gate: what the exchange says of who this host is up to date with ────────────────

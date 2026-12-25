@@ -19,10 +19,11 @@ use std::collections::HashSet;
 
 use parking_lot::Mutex;
 
+use super::evidence::verify_heads;
 use super::fold::{MemberState, Projection};
 use super::invites::{InviteBook, ReceivedState};
 use super::local::{RoomHost, RoomRefusal};
-use super::object::{EntryHash, InviteBody, RoomId, verify_entry};
+use super::object::{EntryHash, FeedKey, InviteBody, RoomId, verify_entry};
 use super::profile::Kind;
 use super::store::ROOMS_DIR;
 use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop};
@@ -176,12 +177,68 @@ impl RoomAuthority for RoomHost {
         if !self.rooms_enabled() {
             return Err(LinkRefusal::RoomsOff);
         }
-        let scope = judge(self, hop.signer(), request)?;
+        let scope = match judge(self, hop.signer(), request) {
+            Ok(scope) => scope,
+            Err(LinkRefusal::NotMember) => {
+                self.note_refused(hop.signer(), request);
+                return Err(LinkRefusal::NotMember);
+            }
+            Err(other) => return Err(other),
+        };
         Ok(RoomPermit {
             room: request.room,
             peer: hop.signer().clone(),
             scope,
         })
+    }
+}
+
+impl RoomHost {
+    /// A statement of a member this room's record shows removed, refused at the door: if it
+    /// names a head of the member's own feed beyond what this copy holds of it, the member holds
+    /// posts signed after or beside its removal, and the creator's screen says so. The entry is
+    /// not stored and the answer is the one any stranger gets; only the removed members of this
+    /// very room are looked at, one row each. Blocking.
+    fn note_refused(&self, sender: &PeerId, request: &RoomRequest) {
+        let RoomOp::Heads { statement } = &request.op else {
+            return;
+        };
+        let Ok(heads) = verify_heads(statement.as_bytes()) else {
+            return;
+        };
+        if heads.room() != &request.room || heads.attester() != sender {
+            return;
+        }
+        let named = self
+            .read_room(&request.room, |store| {
+                let projection = store.projected();
+                let member = projection
+                    .members()
+                    .iter()
+                    .rev()
+                    .find(|member| member.peer == *sender)
+                    .filter(|member| matches!(member.state, MemberState::Removed { .. }))?;
+                let head = heads
+                    .refs()
+                    .iter()
+                    .find(|head| head.author == *sender && head.membership == member.membership)?;
+                let key = FeedKey {
+                    author: sender.clone(),
+                    membership: member.membership,
+                };
+                let held = store.feed(&key).last().map(|entry| entry.entry().seq);
+                held.is_none_or(|seq| head.seq > seq)
+                    .then_some((head.entry, head.seq))
+            })
+            .ok()
+            .flatten();
+        if let Some((entry, seq)) = named {
+            let mut refused = self.refused_posts.lock();
+            let room = refused.entry(request.room).or_default();
+            if room.get(sender).is_none_or(|(_, held)| seq > *held) {
+                room.insert(sender.clone(), (entry, seq));
+            }
+        }
     }
 }
 

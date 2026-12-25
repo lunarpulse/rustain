@@ -80,6 +80,7 @@ class RoomScenario(Scenario):
         self.layer_env = env or {}
         self.layer_flags = flags or {}
         self.third = third
+        self.configured = set()
 
     def __enter__(self):
         super().__enter__()
@@ -95,8 +96,9 @@ class RoomScenario(Scenario):
 
     def _daemon(self, world):
         text = self.configs.get(world.name)
-        if text is not None:
+        if text is not None and world.name not in self.configured:  # a restart keeps its file
             self.user_config(world.name).write_text(text)
+            self.configured.add(world.name)
         env = {**world.env, **self.layer_env.get(world.name, {})}
         flags = self.layer_flags.get(world.name, [])
         log = self.stack.enter_context((self.evidence / (world.name + ".daemon.log")).open("w"))

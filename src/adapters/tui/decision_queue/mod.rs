@@ -58,7 +58,7 @@ pub use delegation::{
 };
 pub use handle::ReplyHandle;
 pub use keys::{PaneKey, PaneOutcome, defer_focused, handle_domain_event, handle_key, settle_sent};
-pub(crate) use keys::{clear_feedback, paste};
+pub(crate) use keys::{clear_feedback, context_of, paste};
 pub use kinds::rail_of;
 pub use kinds::{
     APPROVAL_NO_LONGER_PENDING, DecisionEffect, DecisionKind, DecisionSubject, EscPolicy,

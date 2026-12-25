@@ -5,6 +5,8 @@
 pub mod attempts;
 #[cfg(test)]
 mod local_tests;
+#[cfg(test)]
+mod owned_tests;
 pub mod policy;
 pub mod receiver;
 #[cfg(unix)]

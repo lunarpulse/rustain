@@ -1,0 +1,170 @@
+{
+  "creator": "kira",
+  "invites": [
+    {
+      "invitee": "mina",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "joon",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "ravi",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "sam",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "pearl",
+      "inviter": "kira",
+      "state": "void"
+    }
+  ],
+  "members": [
+    {
+      "creator": true,
+      "invited_by": null,
+      "operator_label": "creator",
+      "role": "kira",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "mina",
+      "role": "mina",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "joon",
+      "role": "joon",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "ravi",
+      "role": "ravi",
+      "state": "left"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "sam",
+      "role": "sam",
+      "state": "removed"
+    }
+  ],
+  "posts": [
+    {
+      "author": "mina",
+      "status": "valid",
+      "text": "the outline is in"
+    },
+    {
+      "author": "sam",
+      "status": "valid",
+      "text": "one more pass before I go"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "reading it now"
+    },
+    {
+      "author": "ravi",
+      "status": "valid",
+      "text": "last note from me"
+    }
+  ],
+  "statuses": [
+    {
+      "entry": "genesis",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "join.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "join.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.ravi",
+      "status": "valid"
+    },
+    {
+      "entry": "join.ravi",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "join.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.pearl",
+      "status": "valid"
+    },
+    {
+      "entry": "refused.pearl",
+      "status": "valid"
+    },
+    {
+      "entry": "terms",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.ravi",
+      "status": "valid"
+    },
+    {
+      "entry": "leave.ravi",
+      "status": "valid"
+    },
+    {
+      "entry": "remove.sam",
+      "status": "valid"
+    }
+  ],
+  "terms": {
+    "cost_micros": null,
+    "name": "Docs room",
+    "tokens": 120000,
+    "topic": "ship the docs, take two"
+  },
+  "version": 1
+}

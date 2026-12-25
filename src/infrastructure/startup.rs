@@ -312,6 +312,7 @@ pub async fn run() -> Result<()> {
         pair_local_run,
         pair_local_ca_fd,
         try_view,
+        try_mode,
     } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
@@ -422,8 +423,21 @@ pub async fn run() -> Result<()> {
         };
     }
 
-    // `try` prints an embedded page: no logging, config, provider or terminal. Like the
+    // `try` without `--room` plays the control-centre pack (or, with `--mode live`, prints
+    // its by-hand pages): no logging, config, provider or key of the operator's. Like the
     // relay arm it carries no string literal; the sentences live in `adapters::try_pack`.
+    if let Some(Command::Try {
+        room: false, scene, ..
+    }) = &cli.command
+    {
+        let mode = try_mode.unwrap_or(crate::adapters::try_pack::TryMode::Replay);
+        return match crate::adapters::try_pack::try_pack(*scene, mode).await {
+            0 => Ok(()),
+            code => Err(SubcommandExit(code).into()),
+        };
+    }
+
+    // `try --room` prints an embedded page: no logging, config, provider or terminal.
     if let Some(Command::Try {
         room,
         scene,
@@ -3159,6 +3173,29 @@ pub async fn run() -> Result<()> {
             };
             #[cfg(feature = "session-visit")]
             let subagent_provider = subagent_provider.with_session_history(session_history);
+            // Story 27.2: background tasks exist only where the operator's user profile opted
+            // in. This is the one interactive composition (`ask`, ACP and the daemon compose
+            // elsewhere and never reach here), so nothing else can switch them on.
+            let owned_selection = profile_resolver_arc
+                .resolve_active()
+                .map(|profile| profile.selection)
+                .unwrap_or_default();
+            let owned_policy = crate::adapters::subagent::owned_tasks::OwnedTaskPolicy::load(
+                &owned_selection,
+                &workspace_path,
+            );
+            for message in owned_policy.notices {
+                tracing::warn!("{message}");
+                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
+                    conversation_id: None,
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            }
+            let subagent_provider = match owned_policy.policy {
+                Some(policy) => subagent_provider.with_owned_policy(policy),
+                None => subagent_provider,
+            };
             let subagent_provider = Arc::new(subagent_provider);
             subagent_provider
                 .set_authority(authority_provider.clone(), root_authority.clone())

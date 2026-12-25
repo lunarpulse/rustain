@@ -278,6 +278,10 @@ pub struct RoomHost {
     pub(super) live: super::live::LiveGate,
     /// Told of every entry that names this host's agent and was stored live.
     pub(super) named_sink: OnceLock<Arc<dyn super::live::NamedSink>>,
+    /// Per room, the removed members whose refused statement said they hold entries of their own
+    /// feed this copy does not: the newest head each named. Memory only, at most one row per
+    /// member; what the creator reads as a refused post (`RoomHost::note_refused`).
+    pub(super) refused_posts: Mutex<HashMap<RoomId, HashMap<PeerId, (EntryHash, u64)>>>,
 }
 
 impl RoomHost {
@@ -305,6 +309,7 @@ impl RoomHost {
             shared: Mutex::new(HashMap::new()),
             live: super::live::LiveGate::default(),
             named_sink: OnceLock::new(),
+            refused_posts: Mutex::new(HashMap::new()),
         }
     }
 

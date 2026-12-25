@@ -69,6 +69,9 @@ fn source_prefix(source: &ApprovalSource) -> String {
             format!("[background: {subagent_type}] ")
         }
         ApprovalSource::RemotePeer { peer_id, .. } => format!("[remote peer] {peer_id} "),
+        ApprovalSource::LocalSession { principal, .. } if principal.is_owned() => {
+            "[background task results] ".to_owned()
+        }
         ApprovalSource::LocalSession { principal, .. } => {
             format!("[local session] {} ", principal.as_str())
         }

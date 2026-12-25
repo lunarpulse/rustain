@@ -17,8 +17,10 @@ use tokio::io::AsyncWriteExt;
 use crate::domain::models::{AgentId, NodeState, SubagentError};
 use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
 
-/// Directory, below the spool, that holds only protected output.
-const PROTECTED_DIR: &str = "protected";
+/// Directory that holds only protected output, beside the spool and not inside it: the
+/// sandbox denies it to tool commands, and a denied path carves out every directory on the way
+/// to it, so it must not lie in the ordinary spool, which grows with every task ever run.
+pub const PROTECTED_DIR: &str = "owned-spool";
 
 const RING_CAP: usize = 8192;
 
@@ -67,7 +69,7 @@ impl SubagentSpool {
     pub async fn new(spool_dir: PathBuf) -> Result<Self, std::io::Error> {
         fs::create_dir_all(&spool_dir).await?;
         Ok(Self {
-            protected_dir: spool_dir.join(PROTECTED_DIR),
+            protected_dir: spool_dir.with_file_name(PROTECTED_DIR),
             spool_dir,
             tails: tokio::sync::RwLock::new(HashMap::new()),
         })
@@ -192,6 +194,31 @@ impl SubagentSpool {
         Ok(String::from_utf8_lossy(&data).into_owned())
     }
 
+    /// The last `max_bytes` of the spool file read directly from disk (never from the
+    /// in-memory ring, which a restart empties), as UTF-8 text, with the file's total
+    /// size. A cut that lands inside a character drops that character's remaining
+    /// bytes, so the text starts on a boundary.
+    pub async fn read_file_tail(
+        &self,
+        task_id: &str,
+        max_bytes: usize,
+    ) -> Result<(String, u64), std::io::Error> {
+        let path = self.dir_for(task_id).join(format!("{}.out", task_id));
+        let total = fs::metadata(&path).await?.len();
+        let start = total.saturating_sub(max_bytes as u64);
+        let bytes = self.pread(task_id, start, max_bytes).await?;
+        let skip = if start == 0 {
+            0
+        } else {
+            bytes
+                .iter()
+                .take(3)
+                .take_while(|byte| *byte & 0xC0 == 0x80)
+                .count()
+        };
+        Ok((String::from_utf8_lossy(&bytes[skip..]).into_owned(), total))
+    }
+
     pub async fn read_full(&self, task_id: &str) -> Result<String, std::io::Error> {
         let path = self.dir_for(task_id).join(format!("{}.out", task_id));
         match fs::metadata(&path).await {
@@ -298,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn protected_output_is_kept_in_its_own_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        let spool = SubagentSpool::new(dir.path().join("spool")).await.unwrap();
         let namespace = ProtectedNamespace::fresh();
         let id = namespace.spool_id();
         spool.append(id, b"secret").await.unwrap();
@@ -310,17 +337,41 @@ mod tests {
                 .join(format!("{id}.out"))
                 .exists()
         );
-        assert!(!dir.path().join(format!("{id}.out")).exists());
-        assert!(dir.path().join("plain.out").exists());
+        assert!(!dir.path().join(format!("spool/{id}.out")).exists());
+        assert!(dir.path().join("spool/plain.out").exists());
         assert_eq!(spool.read_full(id).await.unwrap(), "secret");
         assert_eq!(spool.pread(id, 1, 3).await.unwrap(), b"ecr");
         assert_eq!(spool.read_tail(id, 3).await.unwrap(), "ret");
     }
 
     #[tokio::test]
-    async fn a_protected_sidecar_is_never_found_by_the_ordinary_recovery_scan() {
+    async fn the_file_tail_is_bounded_read_from_disk_and_starts_on_a_character() {
         let dir = tempfile::tempdir().unwrap();
         let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        // 30000 bytes of a 3-byte character: the 8192-byte cut falls one byte into one.
+        spool
+            .append("long", "€".repeat(10_000).as_bytes())
+            .await
+            .unwrap();
+        spool.append("short", b"hello").await.unwrap();
+
+        let (text, total) = spool.read_file_tail("long", 8192).await.unwrap();
+        assert_eq!((total, text), (30_000, "€".repeat(2_730)));
+        let (text, total) = spool.read_file_tail("short", 8192).await.unwrap();
+        assert_eq!((total, text.as_str()), (5, "hello"));
+        // A fresh spool over the same directory (a restart) reads the same bytes.
+        let reopened = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        assert_eq!(reopened.read_file_tail("short", 3).await.unwrap().0, "llo");
+        let missing = spool.read_file_tail("none", 8192).await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_protected_sidecar_is_never_found_by_the_ordinary_recovery_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        // The protected sidecar is a sibling of the spool directory, so the spool lives one
+        // level down: a temp directory's own root would put the sidecar in its parent.
+        let spool = SubagentSpool::new(dir.path().join("spool")).await.unwrap();
         let namespace = ProtectedNamespace::fresh();
         let (owned, ordinary) = (AgentId::new(), AgentId::new());
         spool

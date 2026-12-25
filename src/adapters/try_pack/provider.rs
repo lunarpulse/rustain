@@ -6,6 +6,10 @@
 //! made it. The number of actors is the number of scripts: two for the control-centre pack,
 //! three or four for a room, with no assumption about pairs.
 //!
+//! Each actor has its own random key for the run ([`Responder::key`]), its `ANTHROPIC_API_KEY`:
+//! a request without it is answered 401 and neither counted nor able to stop the run, so
+//! another local process can neither take a turn nor end the run.
+//!
 //! A request is answered from the actor's own cursor over its scripted turns. The turn is
 //! served only when the scripted `expect` is in the last user text of the request. Anything
 //! else the script does not expect (no turn left, an `expect` that is not there, a fact or
@@ -31,7 +35,7 @@
 //! ([`Bindings::bind_alias`]). A `reply` carries no `reply_to` in the scene; the responder
 //! fills `THREAD/MESSAGE` from the one open ask in the request, and none or several is a stop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -39,6 +43,7 @@ use std::sync::Arc;
 use parking_lot::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use rand_core::{OsRng, RngCore};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -54,6 +59,13 @@ pub const CONVERSATION_TOOL: &str = "converse_with_peer";
 const TITLE_SYSTEM_PREFIX: &str = "Generate a concise title";
 const TITLE_TEXT: &str = "Scene capture";
 const PEER_OPEN: &str = "[peer message from ";
+/// The most requests one run records. A run that asks for more is not the script, and stops.
+const MAX_LEDGER: usize = 2048;
+/// Longest method and path a stop may name; anything else is named by its length.
+const MAX_SHOWN: usize = 64;
+/// Longest thread or message id, and sender label, of a peer block.
+const MAX_ID: usize = 64;
+const MAX_LABEL: usize = 80;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// How long one connection may take to deliver its request.
@@ -145,6 +157,12 @@ impl Bindings {
             .insert((speaker.to_owned(), peer.to_owned()), alias.to_owned());
     }
 
+    /// A scene ended: its facts go, the aliases of the pairings stay. A fact is local to its
+    /// scene, so a later scene that waits for one of the same name waits for its own.
+    pub fn end_scene(&self) {
+        locked(&self.0).facts.clear();
+    }
+
     fn fact(&self, name: &str) -> Option<String> {
         locked(&self.0).facts.get(name).cloned()
     }
@@ -182,6 +200,10 @@ pub enum StopCause {
     Undelivered,
     #[error("the listener failed: {0:?}")]
     Listener(io::ErrorKind),
+    #[error("the run made more than {MAX_LEDGER} requests")]
+    LedgerFull,
+    #[error("the runner ended the run: {reason}")]
+    Ended { reason: String },
 }
 
 /// The run stopped, and where: the first request the script did not expect.
@@ -233,6 +255,43 @@ pub struct Seen {
     pub tool_results: usize,
     /// The peer messages the request held, once each, in order of appearance.
     pub peer_blocks: Vec<PeerBlockRef>,
+    /// The `THREAD/MESSAGE` handles the last user message's tool results said an ask was
+    /// handed over as (`Handed over to <alias>: thread T message M.`). Ids only.
+    pub handed_over: Vec<String>,
+}
+
+/// A peer block as parsed from a request: the public ids and intent, and the sender label the
+/// product printed, which is only ever compared with an alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Block {
+    thread: String,
+    message: String,
+    intent: String,
+    sender: String,
+}
+
+impl Block {
+    fn public(&self) -> PeerBlockRef {
+        PeerBlockRef {
+            thread: self.thread.clone(),
+            message: self.message.clone(),
+            intent: self.intent.clone(),
+        }
+    }
+
+    fn handle(&self) -> String {
+        format!("{}/{}", self.thread, self.message)
+    }
+
+    /// Whether the product printed `alias` as the sender: the label is the alias, then, as
+    /// the product renders it, its trust note.
+    fn is_from(&self, alias: &str) -> bool {
+        self.sender == alias
+            || self
+                .sender
+                .strip_prefix(alias)
+                .is_some_and(|rest| rest.starts_with(' '))
+    }
 }
 
 struct Script {
@@ -245,16 +304,46 @@ struct Shared {
     scripts: BTreeMap<String, Script>,
     bindings: Bindings,
     stop: watch::Sender<Option<Stop>>,
-    ledger: Mutex<Vec<Seen>>,
+    /// Held from "has the run stopped?" to the end of a claim, so no answer follows a stop.
+    gate: Mutex<()>,
+    keys: BTreeMap<String, String>,
+    ledger: Mutex<Ledger>,
+    /// The peer blocks each actor has been shown, in the order it was shown them.
+    shown: Mutex<BTreeMap<String, Vec<Block>>>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    entries: Vec<Seen>,
+    counts: BTreeMap<String, usize>,
 }
 
 impl Shared {
+    /// Remember the blocks of a request and return every block the actor has been shown.
+    fn remember(&self, actor: &str, blocks: &[Block]) -> Vec<Block> {
+        let mut shown = locked(&self.shown);
+        let known = shown.entry(actor.to_owned()).or_default();
+        for block in blocks {
+            if !known.contains(block) {
+                known.push(block.clone());
+            }
+        }
+        known.clone()
+    }
+
     fn stopped(&self) -> Option<Stop> {
         self.stop.borrow().clone()
     }
 
-    /// The first stop wins; later ones are only requests answered with it.
+    /// Stop the run, as one step with respect to every claim. The first stop wins.
     fn stop_run(&self, actor: &str, turn: usize, cause: StopCause) {
+        let _gate = locked(&self.gate);
+        self.set_stop(actor, turn, cause);
+    }
+
+    /// The first stop wins; later ones are only requests answered with it. The caller holds
+    /// the gate.
+    fn set_stop(&self, actor: &str, turn: usize, cause: StopCause) {
         self.stop.send_if_modified(|current| {
             if current.is_some() {
                 return false;
@@ -268,10 +357,24 @@ impl Shared {
         });
     }
 
+    /// Record one request. The ledger is bounded: the request that would overflow it stops the
+    /// run instead.
     fn record(&self, mut seen: Seen) {
-        let mut ledger = locked(&self.ledger);
-        seen.n = ledger.iter().filter(|s| s.actor == seen.actor).count() + 1;
-        ledger.push(seen);
+        let full = {
+            let mut ledger = locked(&self.ledger);
+            if ledger.entries.len() >= MAX_LEDGER {
+                true
+            } else {
+                let count = ledger.counts.entry(seen.actor.clone()).or_default();
+                *count += 1;
+                seen.n = *count;
+                ledger.entries.push(seen);
+                false
+            }
+        };
+        if full {
+            self.stop_run("run", 0, StopCause::LedgerFull);
+        }
     }
 }
 
@@ -311,12 +414,19 @@ impl Responder {
             );
         }
         let (stop, stopped) = watch::channel(None);
+        let keys = table
+            .keys()
+            .map(|actor| (actor.clone(), run_key()))
+            .collect();
         let shared = Arc::new(Shared {
             scene: scene.to_owned(),
             scripts: table,
             bindings: Bindings::default(),
             stop,
-            ledger: Mutex::new(Vec::new()),
+            gate: Mutex::new(()),
+            keys,
+            ledger: Mutex::new(Ledger::default()),
+            shown: Mutex::new(BTreeMap::new()),
         });
         let mut addrs = BTreeMap::new();
         let mut tasks = JoinSet::new();
@@ -350,10 +460,24 @@ impl Responder {
         self.shared.bindings.clone()
     }
 
+    /// The key `actor` must present: its `ANTHROPIC_API_KEY`. Random for each run and actor.
+    /// The port says which actor is asking; the key says only that the asker is of this run,
+    /// so another local process cannot take a turn or stop the run.
+    #[must_use]
+    pub fn key(&self, actor: &str) -> Option<&str> {
+        self.shared.keys.get(actor).map(String::as_str)
+    }
+
     /// Why the run stopped, if it did.
     #[must_use]
-    pub fn stop(&self) -> Option<Stop> {
+    pub fn stopped(&self) -> Option<Stop> {
         self.shared.stopped()
+    }
+
+    /// End the run from outside, as a request the script did not expect would: nothing is
+    /// served afterwards. The first stop is the one kept.
+    pub fn stop(&self, cause: StopCause) {
+        self.shared.stop_run("run", 0, cause);
     }
 
     /// A signal that changes to `Some` when the run stops, for the runner to wait on.
@@ -365,7 +489,7 @@ impl Responder {
     /// Every request so far, in the order they were answered.
     #[must_use]
     pub fn seen(&self) -> Vec<Seen> {
-        locked(&self.shared.ledger).clone()
+        locked(&self.shared.ledger).entries.clone()
     }
 
     /// How many turns `actor` was served.
@@ -393,6 +517,22 @@ impl Responder {
     }
 }
 
+/// A random key for one actor of one run.
+fn run_key() -> String {
+    let mut bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut bytes);
+    format!("try-{}", hex::encode(bytes))
+}
+
+/// Equal strings, compared without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, actor: String) {
     let mut connections = JoinSet::new();
     loop {
@@ -414,6 +554,8 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, actor: String) 
 struct Request {
     method: String,
     target: String,
+    /// The credential the client presented, as `x-api-key` or a bearer token.
+    key: Option<String>,
     body: Vec<u8>,
 }
 
@@ -453,6 +595,7 @@ const fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         _ => "Not Found",
     }
 }
@@ -463,12 +606,22 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
         .unwrap_or(Read::Closed);
     let (reply, delivered_turn) = match read {
         Read::Closed => return,
-        Read::Malformed => {
-            shared.stop_run(&actor, 0, StopCause::UnreadableBody);
-            shared.record(unexpected(&actor));
-            (Reply::json(400, r#"{"error":"unparseable body"}"#), 0)
+        // Framing the Anthropic wire never uses, before any credential could be read: refused,
+        // not counted and not a stop. Only a client of this run can stop it.
+        Read::Malformed => (Reply::json(400, r#"{"error":"unparseable request"}"#), 0),
+        Read::Request(request) => {
+            let authorized = request.key.as_deref().is_some_and(|presented| {
+                shared
+                    .keys
+                    .get(&actor)
+                    .is_some_and(|expected| same(presented, expected))
+            });
+            if authorized {
+                answer(&shared, &actor, &request)
+            } else {
+                (Reply::json(401, r#"{"error":"unauthorized"}"#), 0)
+            }
         }
-        Read::Request(request) => answer(&shared, &actor, &request),
     };
     let head = format!(
         "HTTP/1.0 {} {}\r\ncontent-type: {}\r\n\r\n",
@@ -518,12 +671,22 @@ async fn read_request(stream: &mut TcpStream) -> Read {
         return Read::Malformed;
     };
     let mut length = 0usize;
+    let mut key = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             return Read::Malformed;
         };
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Read::Malformed;
+        }
+        if name.eq_ignore_ascii_case("x-api-key") {
+            key = Some(value.trim().to_owned());
+        } else if name.eq_ignore_ascii_case("authorization") && key.is_none() {
+            let value = value.trim();
+            key = value
+                .get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("bearer "))
+                .map(|_| value[7..].trim().to_owned());
         }
         if name.eq_ignore_ascii_case("content-length") {
             match value.trim().parse::<usize>() {
@@ -545,6 +708,7 @@ async fn read_request(stream: &mut TcpStream) -> Read {
     Read::Request(Request {
         method,
         target,
+        key,
         body,
     })
 }
@@ -558,6 +722,7 @@ fn unexpected(actor: &str) -> Seen {
         matched: false,
         tool_results: 0,
         peer_blocks: Vec::new(),
+        handed_over: Vec::new(),
     }
 }
 
@@ -587,13 +752,23 @@ fn answer(shared: &Shared, actor: &str, request: &Request) -> (Reply, usize) {
                 actor,
                 0,
                 StopCause::UnknownPath {
-                    method: method.to_owned(),
-                    path: path.to_owned(),
+                    method: shown(method, 16),
+                    path: shown(path, MAX_SHOWN),
                 },
             );
             shared.record(unexpected(actor));
             (Reply::json(404, r#"{"error":"unknown path"}"#), 0)
         }
+    }
+}
+
+/// Text of a request that may name a stop: only when it is short and printable ASCII, else
+/// by its length. A request is never echoed into a place a terminal reads.
+fn shown(text: &str, max: usize) -> String {
+    if text.len() <= max && text.bytes().all(|b| b.is_ascii_graphic()) {
+        text.to_owned()
+    } else {
+        format!("({} bytes)", text.len())
     }
 }
 
@@ -651,20 +826,38 @@ fn serve_turn(shared: &Shared, actor: &str, body: &Value) -> (Reply, usize) {
     let (haystack, tool_results) = last_user(body);
     let history = history_text(body);
     let blocks = peer_blocks(&history);
+    let replied = replied_handles(body);
+    // The product shows a peer message to the model once, in the request it wakes it with;
+    // the later requests of that turn hold only a placeholder for it. An ask stays open for
+    // the run until a reply names it, so the blocks an actor has been shown are remembered.
+    let open_blocks = shared.remember(actor, &blocks);
     let mut seen = Seen {
         tool_results,
-        peer_blocks: blocks.clone(),
+        peer_blocks: blocks.iter().map(Block::public).collect(),
+        handed_over: handed_over(&haystack),
         ..unexpected(actor)
     };
     seen.kind = RequestKind::Turn;
 
-    // A run that has stopped serves nothing more: no turn is consumed and none is made up.
+    // "Has the run stopped?" and the claim are one step, and so is a stop: no answer follows one.
+    let gate = locked(&shared.gate);
     if let Some(stop) = shared.stopped() {
+        drop(gate);
         shared.record(seen);
         let message = format!("the run has stopped: {stop}");
         return (Reply::sse(desync_sse(&message)), 0);
     }
-    match take_turn(shared, actor, &haystack, &blocks) {
+    let asked = Asked {
+        haystack: &haystack,
+        blocks: &open_blocks,
+        replied: &replied,
+    };
+    let claimed = take_turn(shared, actor, &asked);
+    if let Err((number, cause)) = &claimed {
+        shared.set_stop(actor, *number, cause.clone());
+    }
+    drop(gate);
+    match claimed {
         Ok((number, sse)) => {
             seen.turn = number;
             seen.matched = true;
@@ -673,7 +866,6 @@ fn serve_turn(shared: &Shared, actor: &str, body: &Value) -> (Reply, usize) {
         }
         Err((number, cause)) => {
             let message = format!("turn {number}: {cause}");
-            shared.stop_run(actor, number, cause);
             seen.turn = number;
             shared.record(seen);
             (Reply::sse(desync_sse(&message)), 0)
@@ -681,12 +873,21 @@ fn serve_turn(shared: &Shared, actor: &str, body: &Value) -> (Reply, usize) {
     }
 }
 
+/// What a request holds that a turn may need.
+struct Asked<'a> {
+    /// The last user text.
+    haystack: &'a str,
+    /// The peer blocks the actor has been shown, in this request or an earlier one.
+    blocks: &'a [Block],
+    /// The `thread/message` of every ask the model already answered in this request.
+    replied: &'a BTreeSet<String>,
+}
+
 /// Claim the actor's next turn. The cursor moves only when the turn is served.
 fn take_turn(
     shared: &Shared,
     actor: &str,
-    haystack: &str,
-    blocks: &[PeerBlockRef],
+    asked: &Asked<'_>,
 ) -> Result<(usize, Vec<u8>), (usize, StopCause)> {
     let Some(script) = shared.scripts.get(actor) else {
         return Err((0, StopCause::NoMoreTurns { scripted: 0 }));
@@ -723,10 +924,10 @@ fn take_turn(
             Some(value) => value,
         },
     };
-    if !haystack.contains(&expected) {
+    if !asked.haystack.contains(&expected) {
         return Err((number, StopCause::ExpectMissing { expected }));
     }
-    let content = bind_content(&turn.content, actor, &shared.bindings, blocks)
+    let content = bind_content(&turn.content, actor, &shared.bindings, asked)
         .map_err(|cause| (number, cause))?;
     let sse = turn_sse(
         &shared.scene,
@@ -745,7 +946,7 @@ fn bind_content(
     content: &[ContentBlock],
     actor: &str,
     bindings: &Bindings,
-    blocks: &[PeerBlockRef],
+    asked: &Asked<'_>,
 ) -> Result<Vec<ContentBlock>, StopCause> {
     content
         .iter()
@@ -753,7 +954,7 @@ fn bind_content(
             ContentBlock::ToolUse { name, input } if name == CONVERSATION_TOOL => {
                 Ok(ContentBlock::ToolUse {
                     name: name.clone(),
-                    input: bind_conversation_input(input, actor, bindings, blocks)?,
+                    input: bind_conversation_input(input, actor, bindings, asked)?,
                 })
             }
             other => Ok(other.clone()),
@@ -765,30 +966,34 @@ fn bind_conversation_input(
     input: &Value,
     actor: &str,
     bindings: &Bindings,
-    blocks: &[PeerBlockRef],
+    asked: &Asked<'_>,
 ) -> Result<Value, StopCause> {
     let Value::Object(map) = input else {
         return Ok(input.clone());
     };
     let mut map = map.clone();
+    let mut alias = None;
     if let Some(Value::String(peer)) = map.get("peer") {
-        let alias = bindings
+        let bound = bindings
             .alias(actor, peer)
             .ok_or_else(|| StopCause::AliasUnknown { peer: peer.clone() })?;
-        map.insert("peer".to_owned(), Value::String(alias));
+        map.insert("peer".to_owned(), Value::String(bound.clone()));
+        alias = Some(bound);
     }
     if map.get("intent").and_then(Value::as_str) == Some("reply") {
-        let asks: Vec<&PeerBlockRef> = blocks
+        // An ask is open until a reply of this request names it, and the peer who may be
+        // answered is the one the call names: the block's sender is that peer's alias.
+        let open: Vec<&Block> = asked
+            .blocks
             .iter()
             .filter(|block| block.intent.starts_with("ask to "))
+            .filter(|block| !asked.replied.contains(&block.handle()))
+            .filter(|block| alias.as_deref().is_some_and(|alias| block.is_from(alias)))
             .collect();
-        let [ask] = asks.as_slice() else {
-            return Err(StopCause::ReplyHandle { open: asks.len() });
+        let [ask] = open.as_slice() else {
+            return Err(StopCause::ReplyHandle { open: open.len() });
         };
-        map.insert(
-            "reply_to".to_owned(),
-            Value::String(format!("{}/{}", ask.thread, ask.message)),
-        );
+        map.insert("reply_to".to_owned(), Value::String(ask.handle()));
     }
     Ok(Value::Object(map))
 }
@@ -853,10 +1058,75 @@ fn history_text(body: &Value) -> String {
     strings.join("\n")
 }
 
+/// `reply_to` handles of the replies the model already made in this request.
+fn replied_handles(body: &Value) -> BTreeSet<String> {
+    fn walk(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(handle)) = map.get("reply_to") {
+                    out.insert(handle.clone());
+                }
+                map.values().for_each(|item| walk(item, out));
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    if let Some(messages) = body.get("messages") {
+        walk(messages, &mut out);
+    }
+    out
+}
+
+/// A thread or message id in the product's own shape.
+fn is_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_ID
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// An intent field in the product's own words (`DeliveryItem::model_block`).
+fn is_intent(text: &str) -> bool {
+    matches!(text, "text" | "ask to the agent" | "ask to the operator")
+        || text.strip_prefix("reply to ").is_some_and(is_id)
+}
+
+/// The handles a conversation tool result named: `thread T message M` pairs, each id in the
+/// product's own shape, once each, in order.
+fn handed_over(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("Handed over to ") {
+        rest = &rest[at + "Handed over to ".len()..];
+        let Some(thread_at) = rest.find(": thread ") else {
+            break;
+        };
+        let after = &rest[thread_at + ": thread ".len()..];
+        let mut words = after.split_whitespace();
+        let (Some(thread), Some("message"), Some(message)) =
+            (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        let message = message.trim_end_matches('.');
+        if is_id(thread) && is_id(message) {
+            let handle = format!("{thread}/{message}");
+            if !found.contains(&handle) {
+                found.push(handle);
+            }
+        }
+    }
+    found
+}
+
 /// The peer message blocks of `text`, once each. A block is a header the product renders
-/// (`DeliveryItem::model_block`) and its own footer; ids and intent are read, text is not kept.
-fn peer_blocks(text: &str) -> Vec<PeerBlockRef> {
-    let mut found: Vec<PeerBlockRef> = Vec::new();
+/// (`DeliveryItem::model_block`) and its own footer. A header whose ids, intent or sender label
+/// are not in the product's own shapes is not a block. Text is not kept.
+fn peer_blocks(text: &str) -> Vec<Block> {
+    let mut found: Vec<Block> = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find(PEER_OPEN) {
         rest = &rest[at + PEER_OPEN.len()..];
@@ -864,7 +1134,7 @@ fn peer_blocks(text: &str) -> Vec<PeerBlockRef> {
             break;
         };
         let parts: Vec<&str> = rest[..close].split(" | ").collect();
-        let [_label, thread, message, intent, _mode] = parts.as_slice() else {
+        let [label, thread, message, intent, _mode] = parts.as_slice() else {
             continue;
         };
         let (Some(thread), Some(message)) = (
@@ -873,14 +1143,25 @@ fn peer_blocks(text: &str) -> Vec<PeerBlockRef> {
         ) else {
             continue;
         };
+        let printable = |c: char| c.is_ascii_graphic() || c == ' ';
+        if !is_id(thread)
+            || !is_id(message)
+            || !is_intent(intent)
+            || label.is_empty()
+            || label.len() > MAX_LABEL
+            || !label.chars().all(printable)
+        {
+            continue;
+        }
         let footer = format!("[end of peer message {message}]");
         if !rest[close..].contains(&footer) {
             continue;
         }
-        let block = PeerBlockRef {
+        let block = Block {
             thread: thread.to_owned(),
             message: message.to_owned(),
             intent: (*intent).to_owned(),
+            sender: (*label).to_owned(),
         };
         if !found.contains(&block) {
             found.push(block);
@@ -1041,4 +1322,23 @@ fn title_sse() -> Vec<u8> {
     );
     event(&mut out, "message_stop", r#"{"type":"message_stop"}"#);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handed_over;
+
+    #[test]
+    fn a_handed_over_tool_result_names_the_ask_by_its_ids_and_nothing_else_does() {
+        let text = "Handed over to agent-1a2b3c4d: thread th-1 message m_7. This is not \
+                    delivery; queued, held, admitted and answered arrive later as receipts.";
+        assert_eq!(handed_over(text), ["th-1/m_7"]);
+        // The same ask twice in one request is one handle; two asks are two, in order.
+        let two = format!("{text}\n{text}\nHanded over to agent-1a2b3c4d: thread th-2 message m8.");
+        assert_eq!(handed_over(&two), ["th-1/m_7", "th-2/m8"]);
+        // A peer's own words that imitate it are not a handle: ids are in the product's shape.
+        assert!(handed_over("Handed over to x: thread a/b message c.").is_empty());
+        assert!(handed_over("thread th-1 message m_7").is_empty());
+        assert!(handed_over("Handed over to x: thread only").is_empty());
+    }
 }

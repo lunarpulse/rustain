@@ -177,11 +177,15 @@ fn a_refused_post_is_shown_to_the_creator_with_the_authors_declared_names() {
     assert_eq!(void.operator_label.as_deref(), Some("Mina"));
     assert!(creator.posts.is_empty(), "and it is no post");
 
-    for (you, audience, who) in [
-        (&room.kira, ViewAudience::Observer, "the creator's observer"),
-        (&room.mina, ViewAudience::Writer, "another member"),
-    ] {
-        let view = project_of(&held, &room.scene, you, audience);
-        assert!(view.voids.is_empty(), "{who} is not told of the refusal");
-    }
+    let observer = project_of(&held, &room.scene, &room.kira, ViewAudience::Observer);
+    assert!(
+        observer.voids.is_empty(),
+        "the creator's observer is not told of the refusal"
+    );
+    // The author is told which of its own posts the room refused, and nothing of others.
+    let author = project_of(&held, &room.scene, &room.mina, ViewAudience::Writer);
+    let [own] = author.voids.as_slice() else {
+        panic!("its own post: {:?}", author.voids);
+    };
+    assert_eq!(own.entry, late.hash());
 }

@@ -500,6 +500,14 @@ pub fn proposals_for_me(view: &RoomView) -> Vec<&PostView> {
 }
 
 /// Why the host gave a post no effect, in the creator's words.
+fn own_void_words(why: VoidWhy) -> &'static str {
+    match why {
+        VoidWhy::Removed => "your agent was removed",
+        VoidWhy::Left => "your agent had left",
+        other => void_words(other),
+    }
+}
+
 fn void_words(why: VoidWhy) -> &'static str {
     match why {
         VoidWhy::NotAMember | VoidWhy::NoMembership => "not a member",
@@ -779,6 +787,19 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usiz
             rows.push(format!(
                 "  A post from {name} ({operator}) was refused: {}.",
                 void_words(void.why)
+            ));
+        }
+    }
+    // A member reads which of its own posts the room refused, once it knows why.
+    if !creator {
+        for void in view
+            .voids
+            .iter()
+            .filter(|void| void.kind == EntryKind::Chat && void.author == view.you)
+        {
+            rows.push(format!(
+                "  Your post was refused: {}.",
+                own_void_words(void.why)
             ));
         }
     }

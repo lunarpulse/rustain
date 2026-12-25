@@ -146,6 +146,8 @@ pub const PAIR_LOCAL_CA_FD: &str = "pair-local-ca-fd";
 pub const TRY_PANE: &str = "pane";
 pub const TRY_HQ: &str = "hq";
 pub const TRY_SRV: &str = "srv";
+/// `try --mode replay|live`: how the control-centre pack is played (story 26.7, slice 4d).
+pub const TRY_MODE: &str = "mode";
 
 /// Fixed usage for any `export` argument error; never echoes arguments.
 pub const EXPORT_USAGE: &str = "usage: rustain export --session-id ID (--file PATH | --otlp-endpoint HTTPS_ORIGIN)\nrun `rustain export --help` for details";
@@ -195,12 +197,24 @@ pub fn cli_command() -> clap::Command {
     )
     .mut_subcommand("try", |command| {
         let others = |own: &'static str| {
-            ["room", "scene", "playbook", TRY_PANE, TRY_HQ, TRY_SRV]
+            ["room", "scene", "playbook", TRY_PANE, TRY_HQ, TRY_SRV, TRY_MODE]
                 .into_iter()
                 .filter(move |id| *id != own)
                 .collect::<Vec<_>>()
         };
         command
+            .arg(
+                clap::Arg::new(TRY_MODE)
+                    .long(TRY_MODE)
+                    .value_name("MODE")
+                    .value_parser(["replay", "live"])
+                    .conflicts_with_all(["room", "playbook", TRY_PANE, TRY_HQ, TRY_SRV])
+                    .help(
+                        "replay (default): play the scenes on this machine with recorded model \
+                         replies; live: print the pages to follow by hand and measure an \
+                         observer's record read from standard input",
+                    ),
+            )
             .arg(
                 clap::Arg::new(TRY_PANE)
                     .long(TRY_PANE)
@@ -235,6 +249,8 @@ pub struct ParsedCli {
     pub pair_local_ca_fd: Option<i32>,
     /// The pane `try --hq`, `--srv` or `--pane NAME` asked to watch.
     pub try_view: Option<String>,
+    /// `try --mode`, when given.
+    pub try_mode: Option<crate::adapters::try_pack::TryMode>,
 }
 
 /// Why parsing did not yield a command line.
@@ -285,6 +301,10 @@ where
                 matches.get_one::<String>(TRY_PANE).cloned()
             }
         }),
+        try_mode: matches
+            .subcommand_matches("try")
+            .and_then(|matches| matches.get_one::<String>(TRY_MODE))
+            .and_then(|mode| crate::adapters::try_pack::TryMode::parse(mode)),
     })
 }
 
@@ -603,18 +623,25 @@ pub enum Command {
         #[arg(long)]
         id: bool,
     },
-    /// Try the shared-room scenes without a provider key.
+    /// Try the control-centre scenes, or print the shared-room scenes' page.
+    ///
+    /// `try` plays the control-centre scenes on this machine: two isolated rustains and a
+    /// closed relay, with recorded model replies, no provider key, no account and none of
+    /// your own configuration. Open the windows it names (`try --hq`, `try --srv`) and it
+    /// plays; every scene ends with one line saying what it proved, and the exit code is
+    /// non-zero if one did not hold. `--scene N` plays that scene and the scenes it needs
+    /// first. `try --mode live` prints the pages to follow by hand with your own provider
+    /// and measures an observer's record read from standard input.
     ///
     /// `try --room --playbook` prints what each room scene asks you to do, what you
     /// should see and what it proves, then exits. It starts nothing and needs no key,
-    /// network or terminal multiplexer. `--scene N` limits the page to that scene and the
-    /// scenes it needs first. Live and replay runs are not part of this build.
+    /// network or terminal multiplexer. Room runs are not part of this build.
     Try {
         /// Use the room scenes
         #[arg(long)]
         room: bool,
-        /// Show only this scene and the scenes it needs first
-        #[arg(long, value_name = "N", requires = "room")]
+        /// Play only this scene and the scenes it needs first
+        #[arg(long, value_name = "N")]
         scene: Option<u8>,
         /// Print the playbook page and exit
         #[arg(long, requires = "room")]

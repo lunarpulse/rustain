@@ -397,7 +397,13 @@ fn the_lock_is_held_from_the_read_until_the_file_is_replaced() {
     );
     release.send(()).expect("release");
     assert_eq!(worker.join().expect("worker"), Ok(RoomsSettingSource::User));
-    assert!(flock(&other, libc::LOCK_EX | libc::LOCK_NB));
+    // A child that another test forked in this process may hold the lock's
+    // descriptor until it execs.
+    let free = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !flock(&other, libc::LOCK_EX | libc::LOCK_NB) {
+        assert!(std::time::Instant::now() < free, "the lock is released");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]

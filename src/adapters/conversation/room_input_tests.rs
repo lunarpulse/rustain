@@ -331,8 +331,14 @@ fn room_wire_capture_the_named_block_keeps_its_bytes() {
         },
         MARKER,
     );
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/room_wire/2/named_block.txt");
+    let dir = std::env::var_os("RUSTAIN_WRITE_ROOM_WIRE").map_or_else(
+        || {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/room_wire/talk-v2")
+        },
+        std::path::PathBuf::from,
+    );
+    let path = dir.join("named_block.txt");
     if std::env::var_os("RUSTAIN_WRITE_ROOM_WIRE").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, block.rendered()).unwrap();

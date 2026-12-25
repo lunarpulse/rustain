@@ -3,7 +3,7 @@
 //! Version 1's bytes are pinned by the vectors of `tests.rs`. Here a room of version 2 is
 //! built from fixed keys (signing is deterministic), and the canonical bytes of a chat that
 //! names a member, the agent's answer, a mediator change, a summary, a close proposal and a
-//! wake entry are compared with `tests/fixtures/room_wire/2/`. A fixture that is missing or
+//! wake entry are compared with `tests/fixtures/room_wire/talk-v2/`. A fixture that is missing or
 //! differs fails the test; `scripts/capture-room-wire.sh` rewrites them from this build.
 
 use std::path::PathBuf;
@@ -13,8 +13,12 @@ use super::object::{Actor, VerifiedEntry, WakeClass};
 use super::profile::Kind;
 use super::talk_tests::{Trio, mediator_body, proposal_body, summary_body};
 
+/// The directory the capture script names, or the fixtures themselves.
 fn dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/room_wire/2")
+    std::env::var_os("RUSTAIN_WRITE_ROOM_WIRE").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/room_wire/talk-v2"),
+        PathBuf::from,
+    )
 }
 
 /// Compare `entry`'s bytes with the fixture `name`, or write the fixture when the capture
