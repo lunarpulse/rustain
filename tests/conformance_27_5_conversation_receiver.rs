@@ -42,10 +42,7 @@ fn opted_in(stub: &Stub, xdg: &Path) -> Env {
 }
 
 fn xdg() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("s275-")
-        .tempdir_in("/tmp")
-        .unwrap()
+    crate::common::data_root_parent::registry_root("s275-")
 }
 
 /// What the daemon answers the current writer when it asks for the held messages.

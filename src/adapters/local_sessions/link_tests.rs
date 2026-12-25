@@ -749,3 +749,74 @@ async fn a_send_whose_session_was_replaced_before_the_write_is_not_sent() {
         "no content byte was sent"
     );
 }
+
+/// A session's own newest sends: newest first, at most eight, the display ID of the target
+/// and the last receipt, never a body; a wake limit names its scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recent_sends_are_the_newest_eight_with_display_ids_and_receipts() {
+    use super::link::{MAX_RECENT_SENDS, RecentSend, SendKind};
+    use crate::domain::models::conversation_delivery::{HeldReason, QuotaScope};
+
+    let (_tmp, base) = base();
+    let a = Node::start(&base, 1, plain()).await;
+    let b = Node::start(&base, 2, plain()).await;
+    assert!(a.link.recent_sends().is_empty());
+
+    let mut sent = Vec::new();
+    for n in 0..MAX_RECENT_SENDS + 1 {
+        let one = a
+            .link
+            .submit(send(
+                &b,
+                LocalAuthor::Writer,
+                DeliveryIntent::Text,
+                &format!("SECRET-BODY-{n}"),
+            ))
+            .await
+            .unwrap();
+        events(&a, &one, 1).await;
+        sent.push(one);
+    }
+    let recent = a.link.recent_sends();
+    assert_eq!(recent.len(), MAX_RECENT_SENDS);
+    assert_eq!(
+        recent[0].message, sent[MAX_RECENT_SENDS].message,
+        "newest first"
+    );
+    assert_eq!(recent[MAX_RECENT_SENDS - 1].message, sent[1].message);
+    assert!(
+        recent
+            .iter()
+            .all(|send| send.target == LocalLink::display_id(&b.selector()))
+    );
+    assert!(recent.iter().all(|send| send.kind == SendKind::Text));
+    assert!(matches!(recent[0].receipt, Some(DeliveryReceipt::Held(_))));
+    assert!(
+        !format!("{recent:?}").contains("SECRET-BODY"),
+        "no body in the view"
+    );
+    assert!(
+        b.link.recent_sends().is_empty(),
+        "only this session's own sends"
+    );
+
+    let parked = RecentSend {
+        receipt: Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+            scope: QuotaScope::Session,
+            limit: 3,
+            window_secs: 60,
+        })),
+        ..recent[0].clone()
+    };
+    assert_eq!(parked.limiting_scope(), Some(QuotaScope::Session));
+    assert_eq!(parked.words(), "held: wake limit session 3 per 60 s");
+    assert_eq!(recent[0].limiting_scope(), None);
+    assert_eq!(
+        RecentSend {
+            receipt: None,
+            ..recent[0].clone()
+        }
+        .words(),
+        "no answer yet"
+    );
+}

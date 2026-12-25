@@ -1311,7 +1311,7 @@ fn the_retired_items_waiting_to_be_published_are_bounded_and_the_newest_are_kept
 }
 
 #[test]
-fn a_send_target_is_allowed_for_the_exact_incarnation_until_forgotten() {
+fn a_send_target_is_allowed_for_the_exact_incarnation_until_withdrawn() {
     let h = Harness::new();
     let target = principal(B);
     assert!(
@@ -1325,6 +1325,6 @@ fn a_send_target_is_allowed_for_the_exact_incarnation_until_forgotten() {
         "a later occupant needs a fresh selection"
     );
     assert!(!h.receiver.target_allowed(&principal(C), incarnation(2)));
-    h.receiver.forget_targets();
+    assert!(h.receiver.withdraw_target(&target, incarnation(2)));
     assert!(!h.receiver.target_allowed(&target, incarnation(2)));
 }

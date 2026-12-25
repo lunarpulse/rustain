@@ -17,9 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, ConversationEvent, ConversationItem, Cursor, DeliveryIntent,
-    DeliveryMode, DeliveryReceipt, EventKind, HeldReason, ItemKey, LastConfirmed, LocalAuthor,
-    MessageId, NotSentReason, Origin, PrincipalKey, QuotaScope, RefusalReason, Snapshot, ThreadId,
-    WatchRefusal, WatchResult,
+    DeliveryMode, DeliveryReceipt, EventKind, ItemKey, LocalAuthor, MessageId, Origin,
+    PrincipalKey, Snapshot, ThreadId, WatchRefusal, WatchResult,
 };
 
 /// Peer-supplied rows kept per thread view; older ones are counted, never silently lost.
@@ -435,83 +434,10 @@ impl ThreadModel {
 
 // ---- words ---------------------------------------------------------------------------------
 
-/// The one place a receipt becomes words (CC-6; AC7's wording). It states only what the
-/// receipt proves: `unknown` names the last confirmed milestone and offers no resend.
-#[must_use]
-pub fn receipt_words(receipt: &DeliveryReceipt) -> String {
-    match receipt {
-        DeliveryReceipt::Queued => "queued".to_owned(),
-        DeliveryReceipt::Held(reason) => format!("held: {}", held_words(reason)),
-        DeliveryReceipt::Admitted => "admitted".to_owned(),
-        DeliveryReceipt::Answered(_) => "answered".to_owned(),
-        DeliveryReceipt::Refused(reason) => format!("refused: {}", refusal_words(*reason)),
-        DeliveryReceipt::NotSent(reason) => format!("not sent: {}", not_sent_words(*reason)),
-        DeliveryReceipt::Unknown(last) => format!("unknown({})", milestone_word(*last)),
-    }
-}
+pub use crate::adapters::conversation::words::receipt_words;
 
 /// The sentence under an `unknown` turn: no resend, ever.
 pub const UNKNOWN_SENTENCE: &str = "unknown: may have reached srv. Do not resend blindly.";
-
-fn milestone_word(last: LastConfirmed) -> &'static str {
-    match last {
-        LastConfirmed::Nothing => "nothing confirmed",
-        LastConfirmed::Queued => "queued",
-        LastConfirmed::Held => "held",
-        LastConfirmed::Admitted => "admitted",
-    }
-}
-
-fn held_words(reason: &HeldReason) -> String {
-    match reason {
-        HeldReason::UnsolicitedDefault => "sent on its own, waits for the operator".to_owned(),
-        HeldReason::ExplicitHold => "hold mode, waits for the operator".to_owned(),
-        HeldReason::WakeLimit {
-            scope,
-            limit,
-            window_secs,
-        } => {
-            let who = match scope {
-                QuotaScope::Peer => "",
-                QuotaScope::Session => "session ",
-            };
-            format!("wake limit {who}{limit} per {window_secs} s")
-        }
-        HeldReason::ColdStart => "starting up, waits for the operator".to_owned(),
-    }
-}
-
-fn refusal_words(reason: RefusalReason) -> &'static str {
-    match reason {
-        RefusalReason::ConsentDeclined => "declined by the receiving operator",
-        RefusalReason::StaleIncarnation => "that session no longer exists",
-        RefusalReason::Expired => "expired before it was taken",
-        RefusalReason::ConflictingReuse => "message id reused with other content",
-        RefusalReason::InterruptNotPermitted => "interrupt is not permitted for this peer",
-        RefusalReason::StaleStep => "the step it named was gone",
-        RefusalReason::UnknownParent => "no such ask",
-        RefusalReason::ForeignParent => "not an ask of this peer",
-        RefusalReason::ParentReserved => "another reply to that ask is waiting",
-        RefusalReason::ParentConsumed => "that ask was already answered",
-        RefusalReason::MailboxFull => "mailbox full",
-        RefusalReason::Dropped => "dropped, mailbox full",
-        RefusalReason::WriterDiscarded => "discarded by the receiving operator",
-        RefusalReason::Revoked => "pairing revoked",
-        RefusalReason::ProviderRefused => "the provider refused the request",
-        RefusalReason::NotDispatched => "never reached a model",
-        RefusalReason::NotAdmitted => "not admitted",
-        RefusalReason::GroupRetired => "its group was retired before admission",
-    }
-}
-
-fn not_sent_words(reason: NotSentReason) -> &'static str {
-    match reason {
-        NotSentReason::StoreUnavailable => "the send record cannot be written",
-        NotSentReason::StoreFull => "the send record is full",
-        NotSentReason::NotAuthorized => "no permission to send to this peer",
-        NotSentReason::Preflight => "nothing could be written",
-    }
-}
 
 /// `3s`, `14m`, `2h`: age words for the Stage line and the thread.
 #[must_use]

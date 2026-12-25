@@ -75,24 +75,44 @@ pub(super) fn conversation_root(
         None => crate::infrastructure::paths::conversation_root()
             .context("its private directory is unavailable")?,
     };
-    if crate::infrastructure::sandbox::tool_writable(
-        &server.app_config().sandbox,
+    refuse_tool_writable(
+        server,
         workspace,
-        &crate::infrastructure::sandbox::HostPaths::detect(),
         &root,
-    ) {
-        anyhow::bail!(
-            "a tool command of this session could write the conversation directory {} under \
-             RUSTAIN_DATA_DIR. Point RUSTAIN_DATA_DIR at a directory outside the workspace and \
-             the sandbox's writable roots, or narrow [sandbox].writable_roots",
-            root.display()
-        );
-    }
+        "conversation directory",
+        "RUSTAIN_DATA_DIR",
+    )?;
     // Judged on a descriptor opened without following a link, and the whole chain of names
     // made durable: a link in place of the directory is refused, never given a mode.
     crate::infrastructure::paths::create_private_chain(&root)
         .context("its private directory cannot be created safely")?;
     Ok(root)
+}
+
+/// Refuse `path` (named `what`) when a tool command of this session could write it, or a
+/// directory on the way to it, or put something inside it: one sentence, naming the variable
+/// that moves it (`remedy`) and the sandbox setting that narrows the writable roots.
+pub(super) fn refuse_tool_writable(
+    server: &AttachServer,
+    workspace: &Path,
+    path: &Path,
+    what: &str,
+    remedy: &str,
+) -> anyhow::Result<()> {
+    if crate::infrastructure::sandbox::tool_writable(
+        &server.app_config().sandbox,
+        workspace,
+        &crate::infrastructure::sandbox::HostPaths::detect(),
+        path,
+    ) {
+        anyhow::bail!(
+            "a tool command of this session could write the {what} {}. Point {remedy} at a \
+             directory outside the workspace and the sandbox's writable roots, or narrow \
+             [sandbox].writable_roots",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// The workspace's sender record in `record_dir`, owned exclusively by this process.

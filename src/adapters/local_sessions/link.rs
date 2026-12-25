@@ -29,10 +29,10 @@ use crate::adapters::conversation::receiver::{
 };
 use crate::adapters::conversation::scheduler::ConversationScheduler;
 use crate::domain::models::conversation_delivery::{
-    AskAddressee, AskHandle, AttemptId, ConversationItem, DeliveryIntent, DeliveryMode,
-    DeliveryReceipt, DestinationBinding, ItemParts, LastConfirmed, LocalAuthor, LocalPrincipal,
-    MessageId, NotSentReason, Origin, Principal, PrincipalKey, RefusalReason, SessionIncarnation,
-    ThreadId,
+    AskAddressee, AskHandle, AttemptId, AttemptIntent, ConversationItem, DeliveryIntent,
+    DeliveryMode, DeliveryReceipt, DestinationBinding, HeldReason, ItemParts, LastConfirmed,
+    LocalAuthor, LocalPrincipal, MessageId, NotSentReason, Origin, Principal, PrincipalKey,
+    QuotaScope, RefusalReason, SessionIncarnation, ThreadId,
 };
 use crate::domain::ports::conversation_delivery::SubmitError;
 use crate::domain::services::conversation_mailbox::{Boundary, IngestOutcome};
@@ -41,6 +41,58 @@ use crate::domain::services::conversation_mailbox::{Boundary, IngestOutcome};
 /// receiver's `refused: expired`, which can only follow the item's end, still reaches the
 /// record. The item and its ask stay at [`LOCAL_ITEM_LIFETIME_MS`].
 pub const OBSERVE_GRACE_MS: u64 = 120_000;
+
+/// How many of its own newest sends a session shows.
+pub const MAX_RECENT_SENDS: usize = 8;
+
+/// What kind of message a send was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendKind {
+    Text,
+    Ask,
+    Reply,
+}
+
+/// One of this session's own recent sends, body-free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentSend {
+    /// The display ID of the target: the first characters of its selector, nothing else.
+    pub target: String,
+    pub thread: ThreadId,
+    pub message: MessageId,
+    pub kind: SendKind,
+    /// The latest receipt of the record; `None` while no verdict is known.
+    pub receipt: Option<DeliveryReceipt>,
+    /// Evidence that arrived after the attempt turned `unknown`.
+    pub late: Option<DeliveryReceipt>,
+}
+
+impl RecentSend {
+    /// The quota that parked the message, where the receiver said so.
+    #[must_use]
+    pub fn limiting_scope(&self) -> Option<QuotaScope> {
+        match self.receipt {
+            Some(DeliveryReceipt::Held(HeldReason::WakeLimit { scope, .. })) => Some(scope),
+            _ => None,
+        }
+    }
+
+    /// The last receipt in fixed words.
+    #[must_use]
+    pub fn words(&self) -> String {
+        receipt_words(self.receipt.as_ref())
+    }
+}
+
+/// A receipt in words, naming no path, PID, scope or key: the repository's one table
+/// (`conversation::words`), and "no answer yet" while there is no receipt.
+#[must_use]
+pub fn receipt_words(receipt: Option<&DeliveryReceipt>) -> String {
+    receipt.map_or_else(
+        || "no answer yet".to_owned(),
+        crate::adapters::conversation::words::receipt_words,
+    )
+}
 
 /// How many characters of a selector the writer sees as a session's display ID.
 const DISPLAY_ID_CHARS: usize = 8;
@@ -337,6 +389,29 @@ impl LocalLink {
         wait: Duration,
     ) -> Option<Observation> {
         self.attempts.observe(attempt, after, wait).await
+    }
+
+    /// This session's own newest sends to local sessions, newest first, at most
+    /// [`MAX_RECENT_SENDS`]: who (display ID only), which thread and message, and the last
+    /// receipt. No body and nothing more than the display ID of a target.
+    #[must_use]
+    pub fn recent_sends(&self) -> Vec<RecentSend> {
+        self.attempts
+            .recent_local(MAX_RECENT_SENDS)
+            .into_iter()
+            .map(|record| RecentSend {
+                target: Self::display_id(&selector_of(record.destination.incarnation)),
+                thread: record.thread,
+                message: record.message,
+                kind: match record.intent {
+                    AttemptIntent::Text => SendKind::Text,
+                    AttemptIntent::Ask => SendKind::Ask,
+                    AttemptIntent::Reply { .. } => SendKind::Reply,
+                },
+                receipt: record.receipt,
+                late: record.late,
+            })
+            .collect()
     }
 
     /// The asks of the session `selector` currently names that still wait for this

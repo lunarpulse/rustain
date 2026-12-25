@@ -55,6 +55,7 @@
     "test_story_23_9_attached_steering_native.py": "native_nightly",
     "test_story_26_2_pairing.py": "native_nightly",
     "test_story_26_3_conversation.py": "native_nightly",
+    "test_story_27_1_sessions.py": "native_nightly",
     "test_story_23_3_offload_tui.py": "core",
     "test_story_23_6_provider_failover_tui.py": "core",
     "test_story_23_7_fanout_worktree_tui.py": "core",

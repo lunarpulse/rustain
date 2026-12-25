@@ -5,8 +5,9 @@ use crate::adapters::tui::widgets::conversation_thread::{
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::DestinationBinding;
 use crate::domain::models::conversation_delivery::{
-    AttemptId, AttemptMilestone, ConversationEvent, ItemParts, LocalPrincipal, Principal,
-    ReadScope, SessionIncarnation, SnapshotItem,
+    AttemptId, AttemptMilestone, ConversationEvent, HeldReason, ItemParts, LastConfirmed,
+    LocalPrincipal, NotSentReason, Principal, ReadScope, RefusalReason, SessionIncarnation,
+    SnapshotItem,
 };
 
 const HQ: u8 = 1;

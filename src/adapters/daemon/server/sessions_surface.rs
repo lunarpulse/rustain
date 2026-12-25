@@ -19,7 +19,8 @@ use super::{AttachMode, AttachServer, ConnectionTier};
 use crate::adapters::conversation::policy::Accept;
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::daemon::protocol::{
-    AllowedTarget, SessionAccept, SessionRow, SessionsAction, SessionsOutcome,
+    AllowedTarget, SendCounts, SendNote, SendState, SessionAccept, SessionRow, SessionsAction,
+    SessionsOutcome,
 };
 use crate::domain::models::conversation_delivery::{LocalPrincipal, SessionIncarnation};
 
@@ -211,6 +212,18 @@ impl AttachServer {
         if tier != ConnectionTier::TrustedLocal {
             return refused(PEER_TIER);
         }
+        let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
+        let writer = mode == AttachMode::ReadWrite && current_writer;
+        if matches!(action, SessionsAction::Sends) {
+            // The writer's notices follow this; nothing to follow means "stop asking".
+            let live = writer
+                && self.sessions_directory.get().is_some()
+                && self.conversation_receiver().is_some();
+            return SessionsOutcome::Sends {
+                live,
+                sends: if live { self.send_notes() } else { Vec::new() },
+            };
+        }
         let Some(directory) = self.sessions_directory.get() else {
             return refused(OFF);
         };
@@ -218,30 +231,38 @@ impl AttachServer {
             return refused(NO_CONVERSATION);
         };
         let directory = directory.as_ref();
+        // What the sender sees of its own sends: the writer reads each, an observer only
+        // counts.
+        let notes = self.send_notes();
+        let counts = counts_of(&notes);
+        let sends = SendsView {
+            notes: if writer { notes } else { Vec::new() },
+            counts,
+        };
         if matches!(action, SessionsAction::Status) {
-            return state(&receiver, directory).await;
+            return state(&receiver, directory, None, sends).await;
         }
-        let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
-        if mode != AttachMode::ReadWrite || !current_writer {
+        if !writer {
             return refused(READ_ONLY);
         }
         // Asked again right before the receiver changes: nothing awaits in between.
         let lease = || self.writer_lease_live(conn_id);
+        // The listing a change resolved an ID from is the one its answer shows.
         let changed = match action {
-            SessionsAction::Status => Ok(()),
+            SessionsAction::Status | SessionsAction::Sends => Ok(None),
             SessionsAction::Policy { accept } => {
                 if lease() {
                     receiver.set_session_policy(policy_of(accept));
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(READ_ONLY)
                 }
             }
             SessionsAction::AllowSend { selector } => {
                 match resolve_live(directory, &selector).await {
-                    Ok((scope, incarnation)) if lease() => {
+                    Ok((scope, incarnation, listed)) if lease() => {
                         receiver.allow_target(scope, incarnation);
-                        Ok(())
+                        Ok(Some(listed))
                     }
                     Ok(_) => Err(READ_ONLY),
                     Err(reason) => Err(reason),
@@ -251,7 +272,7 @@ impl AttachServer {
                 match resolve_target(&receiver, &selector) {
                     Ok((scope, incarnation)) if lease() => {
                         receiver.withdraw_target(&scope, incarnation);
-                        Ok(())
+                        Ok(None)
                     }
                     Ok(_) => Err(READ_ONLY),
                     Err(reason) => Err(reason),
@@ -259,17 +280,112 @@ impl AttachServer {
             }
         };
         match changed {
-            Ok(()) => state(&receiver, directory).await,
+            Ok(listed) => state(&receiver, directory, listed, sends).await,
             Err(reason) => refused(reason),
         }
     }
 }
 
-/// The live session `typed` names, with its scope and incarnation.
+/// What the answer shows of this session's own sends.
+struct SendsView {
+    notes: Vec<SendNote>,
+    counts: SendCounts,
+}
+
+fn counts_of(notes: &[SendNote]) -> SendCounts {
+    let count = |states: &[SendState]| {
+        u32::try_from(notes.iter().filter(|n| states.contains(&n.state)).count())
+            .unwrap_or(u32::MAX)
+    };
+    SendCounts {
+        total: u32::try_from(notes.len()).unwrap_or(u32::MAX),
+        held: count(&[SendState::Held]),
+        refused: count(&[SendState::Refused, SendState::Expired, SendState::NotSent]),
+        unknown: count(&[SendState::Unknown]),
+        answered: count(&[SendState::Answered]),
+    }
+}
+
+/// One recent send as the writer reads it: its state from the last receipt (evidence that
+/// came after `unknown` counts), in fixed words, and a wake limit named with its scope and
+/// window.
+#[cfg(target_os = "linux")]
+pub(super) fn note_of(send: &crate::adapters::local_sessions::link::RecentSend) -> SendNote {
+    use crate::adapters::local_sessions::link::{SendKind, receipt_words};
+    use crate::domain::models::conversation_delivery::{
+        DeliveryReceipt, HeldReason, QuotaScope, RefusalReason,
+    };
+    let effective = match (&send.receipt, &send.late) {
+        (Some(DeliveryReceipt::Unknown(_)), Some(late)) => Some(late),
+        (receipt, _) => receipt.as_ref(),
+    };
+    let state = match effective {
+        None => SendState::Pending,
+        Some(DeliveryReceipt::Queued) => SendState::Queued,
+        Some(DeliveryReceipt::Admitted) => SendState::Admitted,
+        Some(DeliveryReceipt::Held(_)) => SendState::Held,
+        Some(DeliveryReceipt::Refused(RefusalReason::Expired)) => SendState::Expired,
+        Some(DeliveryReceipt::Refused(_)) => SendState::Refused,
+        Some(DeliveryReceipt::NotSent(_)) => SendState::NotSent,
+        Some(DeliveryReceipt::Unknown(_)) => SendState::Unknown,
+        Some(DeliveryReceipt::Answered(_)) => SendState::Answered,
+    };
+    let words = if state == SendState::Expired {
+        "refused (it waited as long as it could and expired)".to_owned()
+    } else {
+        receipt_words(effective)
+    };
+    let limit = match effective {
+        Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+            scope,
+            limit,
+            window_secs,
+        })) => Some(format!(
+            "the wake limit for {} ({limit} per {window_secs} s)",
+            match scope {
+                QuotaScope::Peer => "messages from this session",
+                QuotaScope::Session => "messages from all sessions",
+            }
+        )),
+        _ => None,
+    };
+    SendNote {
+        target: send.target.clone(),
+        message: send.message.as_str().to_owned(),
+        kind: match send.kind {
+            SendKind::Text => "a note",
+            SendKind::Ask => "a question",
+            SendKind::Reply => "a reply",
+        }
+        .to_owned(),
+        state,
+        words,
+        limit,
+    }
+}
+
+impl AttachServer {
+    /// This session's newest sends to other sessions, body-free; none without a local link.
+    fn send_notes(&self) -> Vec<SendNote> {
+        #[cfg(target_os = "linux")]
+        {
+            self.local_link()
+                .map(|link| link.recent_sends().iter().map(note_of).collect())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+/// The live session `typed` names, with its scope and incarnation, and the listing it was
+/// found in.
 async fn resolve_live(
     directory: &dyn SessionsDirectory,
     typed: &str,
-) -> Result<(LocalPrincipal, SessionIncarnation), &'static str> {
+) -> Result<(LocalPrincipal, SessionIncarnation, Listed), &'static str> {
     let prefix = prefix_of(typed)?;
     let listed = directory.list().await;
     if listed.incomplete && prefix.len() < SELECTOR_CHARS {
@@ -284,7 +400,7 @@ async fn resolve_live(
     }
     let incarnation = incarnation_of(selector).ok_or(GONE)?;
     let scope = directory.scope_of(selector).ok_or(GONE)?;
-    Ok((scope, incarnation))
+    Ok((scope, incarnation, listed))
 }
 
 /// The allowed target `typed` names. A target that ended is found too: the permission
@@ -312,12 +428,17 @@ fn resolve_target(
         .ok_or(NOT_A_TARGET)
 }
 
-/// The state as it stands now.
+/// The state as it stands now, from `listed` when the caller already has the listing.
 async fn state(
     receiver: &ConversationReceiver,
     directory: &dyn SessionsDirectory,
+    listed: Option<Listed>,
+    sends: SendsView,
 ) -> SessionsOutcome {
-    let listed = directory.list().await;
+    let listed = match listed {
+        Some(listed) => listed,
+        None => directory.list().await,
+    };
     let own = directory.own();
     let policy = accept_of(receiver.session_policy());
     let mut allowed: Vec<String> = receiver
@@ -362,6 +483,8 @@ async fn state(
         sessions,
         own,
         incomplete: (!notes.is_empty()).then(|| notes.join(" ")),
+        sends: sends.notes,
+        send_counts: sends.counts,
     }
 }
 
