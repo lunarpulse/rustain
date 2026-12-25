@@ -11,11 +11,10 @@
   "steps": [
     {"side": "hq", "input": {"kind": "text", "value": "Keep the report under ten lines."}},
     {"side": "hq", "input": {"kind": "key", "value": "ctrl_x_enter"}},
-    {"side": "srv", "await": {"kind": "visible", "text": "Peer message from hq", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "text", "value": "approved - go ahead and run it"}},
     {"side": "hq", "input": {"kind": "key", "value": "ctrl_x_enter"}},
     {"side": "srv", "await": {"kind": "permission_decision", "as": "cleanup_write", "timeout_ms": 30000}},
-    {"side": "srv", "await": {"kind": "visible", "text": "Needs you 1", "timeout_ms": 30000}}
+    {"side": "srv", "await": {"kind": "visible", "text": "Needs you (1)", "timeout_ms": 30000}}
   ],
   "personas": {
     "srv": {

@@ -5,11 +5,12 @@
   "requires": [0],
   "playbook": {
     "type": "Point a third, unpaired rustain at the relay.",
-    "expect": "The relay refuses it, and its operator sees one REFUSED line.",
+    "expect": "The relay refuses it, and it prints a relay admission refused line.",
     "proves": "A rustain that was never paired cannot use the relay."
   },
   "steps": [
-    {"side": "relay", "await": {"kind": "visible", "text": "REFUSED", "timeout_ms": 30000}}
+    {"side": "stranger", "command": {"kind": "join_relay"}},
+    {"side": "relay", "await": {"kind": "visible", "text": "relay admission refused", "timeout_ms": 30000}}
   ],
   "personas": {}
 }

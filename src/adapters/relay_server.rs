@@ -160,28 +160,94 @@ pub fn build_server_config(plan: &ServePlan) -> Result<RelayServerServerConfig, 
     Ok(config)
 }
 
-/// A run-scoped relay for `relay pair-local` (Story 26.2, ADR-26-2-01
-/// Amendment 1): every listener on loopback with an OS-chosen port, TLS from the
-/// run's in-memory certificate, and the one admission root of this run. It is the
-/// same admission hook as `relay serve --admission-workspace`, and the root is
-/// validated by the same descriptor walk before a socket is bound.
+/// Where a run-scoped relay listens and who hears what it refuses. The default is what
+/// `relay pair-local` has always used: loopback, an OS-chosen port for each of the three
+/// listeners, refusals on the operator's stderr. A run that must bring its relay back
+/// on the addresses it published fixes them with [`ScopedRelay::listening_on`].
 #[cfg(all(feature = "p2p", target_os = "linux"))]
-pub async fn spawn_scoped_relay(
+#[derive(Debug, Clone)]
+pub struct ScopedRelay {
+    /// The plain HTTP listener (the captive-portal service).
+    pub http: std::net::SocketAddr,
+    /// The TLS listener the relay URL names.
+    pub https: std::net::SocketAddr,
+    /// The UDP address-discovery listener.
+    pub quic: std::net::SocketAddr,
+    /// Where admission refusals are reported.
+    pub reporter: std::sync::Arc<RefusalReporter>,
+}
+
+#[cfg(all(feature = "p2p", target_os = "linux"))]
+impl Default for ScopedRelay {
+    fn default() -> Self {
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        Self {
+            http: loopback,
+            https: loopback,
+            quic: loopback,
+            reporter: RefusalReporter::stderr(),
+        }
+    }
+}
+
+#[cfg(all(feature = "p2p", target_os = "linux"))]
+impl ScopedRelay {
+    /// The addresses `server` actually bound, with `reporter`: what a restart must bind
+    /// again. `None` when the server lacks one of the three listeners.
+    #[must_use]
+    pub fn listening_on(
+        server: &Server,
+        reporter: std::sync::Arc<RefusalReporter>,
+    ) -> Option<Self> {
+        Some(Self {
+            http: server.http_addr()?,
+            https: server.https_addr()?,
+            quic: server.quic_addr()?,
+            reporter,
+        })
+    }
+
+    /// Whether `server` listens on exactly these addresses.
+    #[must_use]
+    pub fn is_bound_by(&self, server: &Server) -> bool {
+        server.http_addr() == Some(self.http)
+            && server.https_addr() == Some(self.https)
+            && server.quic_addr() == Some(self.quic)
+    }
+}
+
+/// A run-scoped relay for `relay pair-local` (Story 26.2, ADR-26-2-01
+/// Amendment 1) on the addresses and with the refusal reporter of `plan`: TLS from the
+/// run's in-memory certificate and the one admission root of this run. It is the same
+/// admission hook as `relay serve --admission-workspace`, and the root is validated by
+/// the same descriptor walk before a socket is bound. "Scoped" means loopback: an
+/// address of `plan` that is not a loopback address is refused before anything is
+/// bound, so a plan can never put the run's certificate on a wider listener.
+#[cfg(all(feature = "p2p", target_os = "linux"))]
+pub async fn spawn_scoped_relay_at(
     root: &std::path::Path,
     tls: rustls::ServerConfig,
+    plan: &ScopedRelay,
 ) -> Result<Server, RelayServerError> {
+    if ![plan.http, plan.https, plan.quic]
+        .iter()
+        .all(|addr| addr.ip().is_loopback())
+    {
+        return Err(RelayServerError::Spawn(
+            "a run's relay listens on loopback only".to_owned(),
+        ));
+    }
     crate::adapters::relay_admission::validate_root(root).map_err(RelayServerError::Admission)?;
-    let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
     let mut config = RelayServerServerConfig::default();
-    let mut relay = RelayServerConfig::new(loopback);
+    let mut relay = RelayServerConfig::new(plan.http);
     relay.tls = Some(RelayServerTlsConfig::new(
-        loopback,
+        plan.https,
         CertConfig::Manual { server_config: tls },
     ));
-    config.quic = Some(RelayServerQuicConfig::new(loopback));
+    config.quic = Some(RelayServerQuicConfig::new(plan.quic));
     relay.access = std::sync::Arc::new(WorkspaceAdmission::new(
         root.to_path_buf(),
-        RefusalReporter::stderr(),
+        std::sync::Arc::clone(&plan.reporter),
     ));
     config.relay = Some(relay);
     Server::spawn(config)

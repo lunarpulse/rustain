@@ -139,6 +139,14 @@ pub const RECORD_LOCAL_TRACES: &str = "record-local-traces";
 pub const PAIR_LOCAL_RUN: &str = "pair-local-run";
 pub const PAIR_LOCAL_CA_FD: &str = "pair-local-ca-fd";
 
+/// Names of the three flags of `try` that watch a pane of a live run (story 26.7, slice
+/// 4b). Like the flags above they are read from the parse matches and never stored in
+/// `Cli`; each excludes the room flags and the others, so `try --room --playbook` parses
+/// and refuses exactly as before.
+pub const TRY_PANE: &str = "pane";
+pub const TRY_HQ: &str = "hq";
+pub const TRY_SRV: &str = "srv";
+
 /// Fixed usage for any `export` argument error; never echoes arguments.
 pub const EXPORT_USAGE: &str = "usage: rustain export --session-id ID (--file PATH | --otlp-endpoint HTTPS_ORIGIN)\nrun `rustain export --help` for details";
 
@@ -185,6 +193,36 @@ pub fn cli_command() -> clap::Command {
                  `daemon start` and the plain TUI; refused elsewhere.",
             ),
     )
+    .mut_subcommand("try", |command| {
+        let others = |own: &'static str| {
+            ["room", "scene", "playbook", TRY_PANE, TRY_HQ, TRY_SRV]
+                .into_iter()
+                .filter(move |id| *id != own)
+                .collect::<Vec<_>>()
+        };
+        command
+            .arg(
+                clap::Arg::new(TRY_PANE)
+                    .long(TRY_PANE)
+                    .value_name("NAME")
+                    .conflicts_with_all(others(TRY_PANE))
+                    .help("Watch this actor's terminal of the live run, read-only"),
+            )
+            .arg(
+                clap::Arg::new(TRY_HQ)
+                    .long(TRY_HQ)
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with_all(others(TRY_HQ))
+                    .help("Watch the hq terminal of the live run, read-only"),
+            )
+            .arg(
+                clap::Arg::new(TRY_SRV)
+                    .long(TRY_SRV)
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with_all(others(TRY_SRV))
+                    .help("Watch the srv terminal of the live run, read-only"),
+            )
+    })
 }
 
 /// A parsed command line plus this invocation's consent.
@@ -195,6 +233,8 @@ pub struct ParsedCli {
     pub pair_local_run: Option<PathBuf>,
     /// `--pair-local-ca-fd`, when given (always with `pair_local_run`).
     pub pair_local_ca_fd: Option<i32>,
+    /// The pane `try --hq`, `--srv` or `--pane NAME` asked to watch.
+    pub try_view: Option<String>,
 }
 
 /// Why parsing did not yield a command line.
@@ -236,6 +276,15 @@ where
         record_local_traces,
         pair_local_run: matches.get_one::<PathBuf>(PAIR_LOCAL_RUN).cloned(),
         pair_local_ca_fd: matches.get_one::<i32>(PAIR_LOCAL_CA_FD).copied(),
+        try_view: matches.subcommand_matches("try").and_then(|matches| {
+            if matches.get_flag(TRY_HQ) {
+                Some("hq".to_owned())
+            } else if matches.get_flag(TRY_SRV) {
+                Some("srv".to_owned())
+            } else {
+                matches.get_one::<String>(TRY_PANE).cloned()
+            }
+        }),
     })
 }
 

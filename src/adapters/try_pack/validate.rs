@@ -15,8 +15,10 @@ use serde_json::Value;
 use super::model::{
     ALLOWED_KEYS, Actor, Await, Choice, ContentBlock, Input, MAX_SCENE_ID, MAX_TIMEOUT_MS, Operand,
     Operation, Persona, Playbook, ROOM_ACTORS, ROOM_KEYS, RoomActor, RoomAwait, RoomChoice,
-    RoomInput, RoomOperation, RoomScene, RoomSide, RoomTransfer, Scene, Side, StopReason, Transfer,
+    RoomInput, RoomOperation, RoomScene, RoomSide, RoomTransfer, Scene, SceneCommand, Side,
+    StopReason, Transfer,
 };
+use super::provider::CONVERSATION_TOOL;
 
 const MAX_STEPS: usize = 64;
 const MAX_TURNS: usize = 32;
@@ -25,6 +27,15 @@ const MAX_PLAYBOOK_BYTES: usize = 600;
 const MAX_IDENT_LEN: usize = 32;
 const MAX_TOOL_NAME_LEN: usize = 64;
 const TEMPLATE_MARKERS: [&str; 3] = ["{{", "{%", "${"];
+/// The two instances of the control-centre pack, which may talk to one another.
+const CONTROL_CENTRE_ACTORS: [&str; 2] = ["hq", "srv"];
+
+/// Who a persona speaks as and who it may name in a conversation tool call (RR-267-2).
+#[derive(Clone, Copy)]
+struct Speaker<'a> {
+    actor: &'a str,
+    actors: &'a [&'a str],
+}
 
 /// One thing wrong with a scene: where, and what.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +58,7 @@ impl Issue {
 enum BindingKind {
     PairDecision,
     PermissionDecision,
+    ConsentDecision,
     PairLink,
     ViewLink,
     ControlLink,
@@ -61,6 +73,7 @@ impl BindingKind {
         match self {
             Self::PairDecision => "pair_decision",
             Self::PermissionDecision => "permission_decision",
+            Self::ConsentDecision => "consent_decision",
             Self::PairLink => "pair_link",
             Self::ViewLink => "view_link",
             Self::ControlLink => "control_link",
@@ -78,7 +91,11 @@ impl BindingKind {
     const fn is_decision(self) -> bool {
         matches!(
             self,
-            Self::PairDecision | Self::PermissionDecision | Self::RoomInvite | Self::RoomsSwitch
+            Self::PairDecision
+                | Self::PermissionDecision
+                | Self::ConsentDecision
+                | Self::RoomInvite
+                | Self::RoomsSwitch
         )
     }
 }
@@ -112,7 +129,11 @@ pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
 
     for (actor, persona) in scene.personas.present() {
         let base = format!("personas.{}", actor.side().as_str());
-        check_persona(&mut issues, &base, persona, &bindings);
+        let speaker = Speaker {
+            actor: actor.side().as_str(),
+            actors: &CONTROL_CENTRE_ACTORS,
+        };
+        check_persona(&mut issues, &base, persona, &bindings, Some(speaker));
     }
     issues
 }
@@ -272,6 +293,48 @@ fn check_step<'a>(
         Operation::Await(await_) => check_await(issues, at, side, await_, bindings),
         Operation::Input(input) => check_input(issues, at, side, input, bindings),
         Operation::Transfer(transfer) => check_transfer(issues, at, side, transfer, bindings),
+        Operation::Command(command) => check_command(issues, at, side, command),
+    }
+}
+
+/// A command is run for one side and names, at most, the other actor.
+fn check_command(issues: &mut Vec<Issue>, at: &str, side: Side, command: &SceneCommand) {
+    let at = format!("{at}.command");
+    match command {
+        SceneCommand::Pair {} => {
+            if side != Side::Srv {
+                issues.push(Issue::new(
+                    &at,
+                    format!(
+                        "`pair` is run on srv; side `{}` cannot run it",
+                        side.as_str()
+                    ),
+                ));
+            }
+        }
+        SceneCommand::JoinRelay {} => {
+            if side != Side::Stranger {
+                issues.push(Issue::new(
+                    &at,
+                    format!(
+                        "`join_relay` is run by the stranger; side `{}` cannot run it",
+                        side.as_str()
+                    ),
+                ));
+            }
+        }
+        SceneCommand::PeerRevoke { peer } | SceneCommand::PeerPing { peer } => {
+            let what = format!("`{}`", command.kind());
+            let Some(actor) = typed_actor(issues, &at, side, &what) else {
+                return;
+            };
+            if *peer == actor {
+                issues.push(Issue::new(
+                    format!("{at}.peer"),
+                    format!("{what} names the other actor, not {}", side.as_str()),
+                ));
+            }
+        }
     }
 }
 
@@ -314,6 +377,7 @@ fn check_await<'a>(
         }
         Await::PairDecision { binding, .. } => (binding, BindingKind::PairDecision),
         Await::PermissionDecision { binding, .. } => (binding, BindingKind::PermissionDecision),
+        Await::ConsentDecision { binding, .. } => (binding, BindingKind::ConsentDecision),
         Await::PairLink { binding, .. } => (binding, BindingKind::PairLink),
         Await::ViewLink { binding, .. } => (binding, BindingKind::ViewLink),
         Await::ControlLink { binding, .. } => (binding, BindingKind::ControlLink),
@@ -417,6 +481,9 @@ fn check_input<'a>(
             }
             let fits = match found.kind {
                 BindingKind::PairDecision => matches!(choice, Choice::Confirm | Choice::Deny),
+                BindingKind::ConsentDecision => {
+                    matches!(choice, Choice::AlwaysAllow | Choice::Deny)
+                }
                 _ => matches!(choice, Choice::AllowOnce | Choice::Deny),
             };
             if !fits {
@@ -512,6 +579,7 @@ fn check_persona<A>(
     base: &str,
     persona: &Persona,
     bindings: &HashMap<&str, Binding<A>>,
+    speaker: Option<Speaker<'_>>,
 ) {
     if persona.turns.is_empty() {
         issues.push(Issue::new(
@@ -547,7 +615,7 @@ fn check_persona<A>(
                 Some(_) => {}
             },
         }
-        check_content(issues, &at, turn.stop_reason, &turn.content);
+        check_content(issues, &at, turn.stop_reason, &turn.content, speaker);
     }
 }
 
@@ -556,6 +624,7 @@ fn check_content(
     at: &str,
     stop_reason: StopReason,
     content: &[ContentBlock],
+    speaker: Option<Speaker<'_>>,
 ) {
     if content.is_empty() {
         issues.push(Issue::new(format!("{at}.content"), "a turn needs content"));
@@ -582,6 +651,11 @@ fn check_content(
                     ));
                 }
                 check_json_literal(issues, &format!("{at}.input"), input);
+                if let Some(speaker) = speaker
+                    && name == CONVERSATION_TOOL
+                {
+                    check_conversation_input(issues, &format!("{at}.input"), input, speaker);
+                }
             }
         }
     }
@@ -599,6 +673,43 @@ fn check_content(
                 "a tool_use block needs stop_reason tool_use, not {}",
                 stop_reason.as_str()
             ),
+        ));
+    }
+}
+
+/// A `converse_with_peer` call in a scene (RR-267-2, RR-267-3). `peer` names an actor other
+/// than the speaker, never an alias: the responder swaps in the alias the pairing gave. A
+/// reply never carries its handle: the responder reads it from the one open ask.
+fn check_conversation_input(
+    issues: &mut Vec<Issue>,
+    at: &str,
+    input: &Value,
+    speaker: Speaker<'_>,
+) {
+    let Some(map) = input.as_object() else {
+        return;
+    };
+    match map.get("peer").and_then(Value::as_str) {
+        Some(peer) if peer != speaker.actor && speaker.actors.contains(&peer) => {}
+        _ => issues.push(Issue::new(
+            format!("{at}.peer"),
+            format!(
+                "`peer` names an actor other than {}: one of {}",
+                speaker.actor,
+                speaker.actors.join(", ")
+            ),
+        )),
+    }
+    if map.contains_key("reply_to") {
+        issues.push(Issue::new(
+            format!("{at}.reply_to"),
+            "`reply_to` is filled in by the replay from the one open ask; a scene never writes it",
+        ));
+    }
+    if map.get("intent").and_then(Value::as_str) == Some("reply") && map.contains_key("thread") {
+        issues.push(Issue::new(
+            format!("{at}.thread"),
+            "a reply stays in its ask's thread; omit `thread`",
         ));
     }
 }
@@ -669,7 +780,7 @@ pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
 
     for (actor, persona) in scene.personas.present() {
         let base = format!("personas.{}", actor.as_str());
-        check_persona(&mut issues, &base, persona, &bindings);
+        check_persona(&mut issues, &base, persona, &bindings, None);
     }
     issues
 }
