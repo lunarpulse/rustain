@@ -9,14 +9,15 @@
     "proves": "Two rustains pair in one exchange through the closed relay."
   },
   "steps": [
+    {"side": "srv", "command": {"kind": "pair"}},
     {"side": "srv", "await": {"kind": "pair_link", "as": "link", "timeout_ms": 30000}},
     {"side": "srv", "transfer": {"ref": "link", "to": "hq"}},
     {"side": "hq", "await": {"kind": "pair_decision", "as": "hq_vote", "timeout_ms": 30000}},
     {"side": "srv", "await": {"kind": "pair_decision", "as": "srv_vote", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "decide", "ref": "hq_vote", "choice": "confirm"}},
     {"side": "srv", "input": {"kind": "decide", "ref": "srv_vote", "choice": "confirm"}},
-    {"side": "hq", "await": {"kind": "visible", "text": "reachable", "timeout_ms": 30000}},
-    {"side": "srv", "await": {"kind": "visible", "text": "reachable", "timeout_ms": 30000}}
+    {"side": "hq", "await": {"kind": "visible", "text": "round trip", "timeout_ms": 30000}},
+    {"side": "srv", "await": {"kind": "visible", "text": "round trip", "timeout_ms": 30000}}
   ],
   "personas": {}
 }

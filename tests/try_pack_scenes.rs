@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 
 use rustain::adapters::cli::commands::{CliParseFailure, Command, parse_cli_from};
 use rustain::adapters::try_pack::{
-    ALLOWED_KEYS, AWAIT_KINDS, Catalog, EMBEDDED_ROOM_SCENES, EMBEDDED_SCENES, INPUT_KINDS,
-    MAX_SCENE_ID, MAX_TIMEOUT_MS, ROOM_ACTORS, ROOM_AWAIT_KINDS, ROOM_INPUT_KINDS, ROOM_KEYS,
-    ROOM_SCENE_EXAMPLE_V2, ROOM_SCENE_SCHEMA_V2, ROOM_SCENE_VERSION, ROOM_SIDES, RoomCatalog,
-    RoomPlan, RoomTryError, SCENE_EXAMPLE_V1, SCENE_SCHEMA_V1, SIDES, SceneSource, Selection,
-    UnknownScene, try_room,
+    ALLOWED_KEYS, AWAIT_KINDS, COMMAND_KINDS, Catalog, EMBEDDED_ROOM_SCENES, EMBEDDED_SCENES,
+    INPUT_KINDS, MAX_SCENE_ID, MAX_TIMEOUT_MS, ROOM_ACTORS, ROOM_AWAIT_KINDS, ROOM_INPUT_KINDS,
+    ROOM_KEYS, ROOM_SCENE_EXAMPLE_V2, ROOM_SCENE_SCHEMA_V2, ROOM_SCENE_VERSION, ROOM_SIDES,
+    RoomCatalog, RoomPlan, RoomTryError, SCENE_EXAMPLE_V1, SCENE_SCHEMA_V1, SIDES, SceneSource,
+    Selection, UnknownScene, try_room,
 };
 use serde_json::{Value, json};
 
@@ -137,12 +137,12 @@ fn every_variant_of_the_example_is_rejected() {
                 s["steps"][0]["input"] = json!({"kind": "key", "value": "enter"});
                 s["steps"][0]["transfer"] = json!({"ref": "x", "to": "hq"});
             },
-            "exactly one of input, await, transfer; found more than one",
+            "exactly one of input, await, transfer, command; found more than one",
         ),
         (
             "second operation on a step",
             |s| s["steps"][0]["input"] = json!({"kind": "key", "value": "enter"}),
-            "exactly one of input, await, transfer; found more than one",
+            "exactly one of input, await, transfer, command; found more than one",
         ),
         (
             "unrecognised operand",
@@ -1346,7 +1346,7 @@ fn a_step_with_no_operation_and_a_same_scene_forward_reference_are_rejected() {
     assert_rejects(
         &file,
         &text,
-        "exactly one of input, await, transfer; found none",
+        "exactly one of input, await, transfer, command; found none",
     );
 
     // The binding exists, but only after the step that uses it.
@@ -2483,4 +2483,373 @@ fn version_1_page_text_is_unchanged() {
          \n\
          Recorded model replies\n  None: this scene needs no model reply.\n"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ADR-26-7-01, Amendment 3: the `command` operation, the consent decision and the
+// conversation-tool bindings (RR-267-1, -2, -3). Version 1 only.
+// ---------------------------------------------------------------------------
+
+fn command_scene(side: &str, command: Value) -> Result<Catalog, String> {
+    let steps = json!([{"side": side, "command": command}]);
+    let (file, text) = scene(9, "cmd", json!([]), steps, json!({}));
+    load_alone(&file, &text)
+}
+
+#[test]
+fn a_command_is_run_for_its_own_side_and_names_only_the_other_actor() {
+    for (side, command) in [
+        ("srv", json!({"kind": "pair"})),
+        ("stranger", json!({"kind": "join_relay"})),
+        ("hq", json!({"kind": "peer_revoke", "peer": "srv"})),
+        ("srv", json!({"kind": "peer_revoke", "peer": "hq"})),
+        ("srv", json!({"kind": "peer_ping", "peer": "hq"})),
+    ] {
+        command_scene(side, command.clone())
+            .unwrap_or_else(|e| panic!("{side} {command} must be accepted: {e}"));
+    }
+    let cases: [(&str, Value, &str); 12] = [
+        (
+            "hq",
+            json!({"kind": "pair"}),
+            "`pair` is run on srv; side `hq`",
+        ),
+        (
+            "srv",
+            json!({"kind": "join_relay"}),
+            "`join_relay` is run by the stranger; side `srv`",
+        ),
+        (
+            "stranger",
+            json!({"kind": "peer_revoke", "peer": "srv"}),
+            "`peer_revoke` is state of hq or srv; side `stranger` has none",
+        ),
+        (
+            "relay",
+            json!({"kind": "peer_ping", "peer": "hq"}),
+            "side `relay` has none",
+        ),
+        (
+            "hq",
+            json!({"kind": "peer_revoke", "peer": "hq"}),
+            "`peer_revoke` names the other actor, not hq",
+        ),
+        (
+            "srv",
+            json!({"kind": "peer_ping", "peer": "srv"}),
+            "`peer_ping` names the other actor, not srv",
+        ),
+        (
+            "srv",
+            json!({"kind": "shell", "line": "rm -rf /"}),
+            "unknown variant `shell`",
+        ),
+        (
+            "srv",
+            json!({"kind": "pair", "peer": "hq"}),
+            "unknown field `peer`",
+        ),
+        ("srv", json!({"kind": "peer_ping"}), "missing field `peer`"),
+        (
+            "srv",
+            json!({"kind": "peer_ping", "peer": "stranger"}),
+            "unknown variant `stranger`",
+        ),
+        ("srv", Value::Null, "found null"),
+        ("srv", json!("pair"), "must be a JSON object"),
+    ];
+    for (side, command, needle) in cases {
+        let error = command_scene(side, command.clone())
+            .expect_err(&format!("{side} {command} must be rejected"));
+        assert!(error.contains(needle), "{side} {command}: {error}");
+    }
+}
+
+#[test]
+fn a_step_carrying_a_command_and_another_operation_is_rejected() {
+    let steps = json!([{
+        "side": "srv",
+        "command": {"kind": "pair"},
+        "input": {"kind": "key", "value": "enter"}
+    }]);
+    let (file, text) = scene(9, "two", json!([]), steps, json!({}));
+    assert_rejects(
+        &file,
+        &text,
+        "exactly one of input, await, transfer, command; found more than one",
+    );
+}
+
+#[test]
+fn the_schema_and_the_loader_agree_about_commands_and_consent() {
+    let schema: Value = serde_json::from_str(SCENE_SCHEMA_V1).unwrap();
+    let kinds: BTreeSet<String> = schema["$defs"]["command"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|variant| variant["properties"]["kind"]["enum"].as_array().unwrap())
+        .map(|kind| kind.as_str().unwrap().to_owned())
+        .collect();
+    let expected: BTreeSet<String> = COMMAND_KINDS.iter().map(|k| (*k).to_owned()).collect();
+    assert_eq!(kinds, expected);
+
+    let valid = scene(
+        9,
+        "amended",
+        json!([]),
+        json!([
+            {"side": "srv", "command": {"kind": "pair"}},
+            {"side": "hq", "command": {"kind": "peer_revoke", "peer": "srv"}},
+            {"side": "stranger", "command": {"kind": "join_relay"}},
+            {"side": "srv", "await": {"kind": "consent_decision", "as": "consent", "timeout_ms": 1000}},
+            {"side": "srv", "input": {"kind": "decide", "ref": "consent", "choice": "always_allow"}}
+        ]),
+        json!({}),
+    );
+    let value: Value = serde_json::from_str(&valid.1).unwrap();
+    assert_eq!(published_schema_errors(&value), Vec::<String>::new());
+    load_alone(&valid.0, &valid.1).expect("the amended vocabulary validates");
+
+    type Edit = fn(&mut Value);
+    let refused: [(&str, Edit); 5] = [
+        ("an unknown verb", |s| {
+            s["steps"][0]["command"]["kind"] = json!("shell");
+        }),
+        ("an operand on a verb with none", |s| {
+            s["steps"][0]["command"]["peer"] = json!("hq");
+        }),
+        ("a peer that is not an actor", |s| {
+            s["steps"][1]["command"]["peer"] = json!("stranger");
+        }),
+        ("a second operation beside the command", |s| {
+            s["steps"][0]["input"] = json!({"kind": "key", "value": "enter"});
+        }),
+        ("a choice of no decision", |s| {
+            s["steps"][4]["input"]["choice"] = json!("approve");
+        }),
+    ];
+    for (name, edit) in refused {
+        let mut scene: Value = serde_json::from_str(&valid.1).unwrap();
+        edit(&mut scene);
+        assert!(
+            !published_schema_errors(&scene).is_empty(),
+            "the schema must refuse: {name}"
+        );
+        assert!(
+            load_alone(&valid.0, &scene.to_string()).is_err(),
+            "the loader must refuse: {name}"
+        );
+    }
+}
+
+#[test]
+fn a_consent_decision_answers_always_allow_or_deny_for_its_own_actor() {
+    let chain = |side: &str, decider: &str, choice: &str| {
+        let steps = json!([
+            {"side": side, "await": {"kind": "consent_decision", "as": "consent", "timeout_ms": 1000}},
+            {"side": decider, "input": {"kind": "decide", "ref": "consent", "choice": choice}}
+        ]);
+        let (file, text) = scene(9, "consent", json!([]), steps, json!({}));
+        load_alone(&file, &text)
+    };
+    chain("srv", "srv", "always_allow").expect("always_allow answers a consent");
+    chain("srv", "srv", "deny").expect("deny answers a consent");
+    for choice in ["allow_once", "confirm"] {
+        let error = chain("srv", "srv", choice).unwrap_err();
+        assert!(
+            error.contains(&format!("`{choice}` does not answer a consent_decision")),
+            "{error}"
+        );
+    }
+    let error = chain("srv", "hq", "always_allow").unwrap_err();
+    assert!(error.contains("cannot decide it"), "{error}");
+    // `always_allow` is no answer to a tool permission or a pairing.
+    for kind in ["permission_decision", "pair_decision"] {
+        let steps = json!([
+            {"side": "srv", "await": {"kind": kind, "as": "d", "timeout_ms": 1000}},
+            {"side": "srv", "input": {"kind": "decide", "ref": "d", "choice": "always_allow"}}
+        ]);
+        let (file, text) = scene(9, "wrong", json!([]), steps, json!({}));
+        let error = load_alone(&file, &text).unwrap_err();
+        assert!(
+            error.contains(&format!("`always_allow` does not answer a {kind}")),
+            "{error}"
+        );
+    }
+}
+
+fn conversation_persona(actor: &str, input: Value) -> Result<Catalog, String> {
+    let steps = json!([visible(actor, "ready")]);
+    let persona = json!({"turns": [{
+        "expect": "go",
+        "content": [{"type": "tool_use", "name": "converse_with_peer", "input": input}],
+        "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
+    }]});
+    let mut personas = serde_json::Map::new();
+    personas.insert(actor.to_owned(), persona);
+    let (file, text) = scene(9, "talk", json!([]), steps, Value::Object(personas));
+    load_alone(&file, &text)
+}
+
+#[test]
+fn a_conversation_call_names_the_other_actor_and_never_writes_its_reply_handle() {
+    for (actor, input) in [
+        (
+            "hq",
+            json!({"intent": "ask_agent", "peer": "srv", "text": "Hi"}),
+        ),
+        (
+            "srv",
+            json!({"intent": "reply", "peer": "hq", "text": "Hi"}),
+        ),
+        ("srv", json!({"peer": "hq", "text": "Hi"})),
+    ] {
+        conversation_persona(actor, input.clone())
+            .unwrap_or_else(|e| panic!("{actor} {input} must be accepted: {e}"));
+    }
+    let cases: [(&str, Value, &str); 6] = [
+        (
+            "hq",
+            json!({"peer": "agent-1a2b3c4d", "text": "Hi"}),
+            "`peer` names an actor other than hq: one of hq, srv",
+        ),
+        (
+            "hq",
+            json!({"peer": "hq", "text": "Hi"}),
+            "`peer` names an actor other than hq",
+        ),
+        (
+            "srv",
+            json!({"text": "Hi"}),
+            "`peer` names an actor other than srv",
+        ),
+        (
+            "srv",
+            json!({"intent": "reply", "peer": "hq", "reply_to": "t-1/m-1", "text": "Hi"}),
+            "`reply_to` is filled in by the replay",
+        ),
+        (
+            "srv",
+            json!({"intent": "reply", "peer": "hq", "thread": "t-1", "text": "Hi"}),
+            "a reply stays in its ask's thread",
+        ),
+        (
+            "srv",
+            json!({"intent": "ask_agent", "peer": "hq", "reply_to": "t-1/m-1", "text": "Hi"}),
+            "`reply_to` is filled in by the replay",
+        ),
+    ];
+    for (actor, input, needle) in cases {
+        let error = conversation_persona(actor, input.clone())
+            .expect_err(&format!("{actor} {input} must be rejected"));
+        assert!(error.contains(needle), "{actor} {input}: {error}");
+    }
+}
+
+#[test]
+fn shipped_conversation_calls_name_actors_and_write_their_keys_sorted() {
+    // The responder writes object keys sorted, as the Python fixture does for a scene written
+    // this way: the served bytes agree with the fixture's only when the file's order does too.
+    let key = regex::Regex::new(r#""([a-z_]+)":"#).unwrap();
+    let mut calls = 0;
+    for file in EMBEDDED_SCENES {
+        let value: Value = serde_json::from_str(file.json).unwrap();
+        for (actor, persona) in value["personas"].as_object().unwrap() {
+            for turn in persona["turns"].as_array().unwrap() {
+                for block in turn["content"].as_array().unwrap() {
+                    if block["name"] != "converse_with_peer" {
+                        continue;
+                    }
+                    let input = block["input"].as_object().unwrap();
+                    let peer = input["peer"].as_str().unwrap();
+                    assert!(
+                        ["hq", "srv"].contains(&peer) && peer != actor,
+                        "{}",
+                        file.file
+                    );
+                    assert!(!input.contains_key("reply_to"), "{}", file.file);
+                }
+            }
+        }
+        for (at, _) in file.json.match_indices("\"converse_with_peer\"") {
+            calls += 1;
+            let line = file.json[at..].lines().next().unwrap();
+            let (_, input) = line.split_once("\"input\": {").unwrap();
+            let written: Vec<&str> = key
+                .captures_iter(input)
+                .map(|c| c.get(1).unwrap().as_str())
+                .collect();
+            let mut sorted = written.clone();
+            sorted.sort_unstable();
+            assert_eq!(
+                written, sorted,
+                "{}: write the input keys sorted",
+                file.file
+            );
+        }
+    }
+    assert_eq!(calls, 2, "scene 2 has one ask and one reply");
+}
+
+#[test]
+fn srvs_fact_file_is_quoted_by_srvs_reply_and_expected_by_hq() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/try-it/control-centre/fixtures/srv/facts/disk-free.txt"
+    );
+    let text = std::fs::read_to_string(fixture).unwrap();
+    assert_eq!(text.lines().count(), 1, "one line: {text:?}");
+    let line = text.trim_end_matches('\n');
+    assert!(!line.is_empty());
+
+    let ask: Value = serde_json::from_str(EMBEDDED_SCENES[2].json).unwrap();
+    assert_eq!(ask["scene"], "ask");
+    // The Read target is the fixture's path inside srv's workspace.
+    let srv = &ask["personas"]["srv"]["turns"];
+    assert_eq!(
+        srv[0]["content"][0]["input"]["file_path"],
+        "facts/disk-free.txt"
+    );
+    let reply = srv[1]["content"][0]["input"]["text"].as_str().unwrap();
+    assert!(
+        reply.contains(line),
+        "srv's reply must quote the file: {reply}"
+    );
+    let hq_expect = ask["personas"]["hq"]["turns"][2]["expect"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reply.contains(hq_expect) && hq_expect.contains(line),
+        "hq must expect what srv's reply carries: {hq_expect}"
+    );
+}
+
+#[test]
+fn pages_print_the_by_hand_command_of_each_verb_and_other_pages_do_not() {
+    let catalog = Catalog::embedded().unwrap();
+    let pair = catalog.render_page(1).unwrap();
+    assert!(
+        pair.contains("\nBy hand\n  srv: run `rustain pair`.\n"),
+        "{pair}"
+    );
+    let end = catalog.render_page(8).unwrap();
+    assert!(
+        end.contains(
+            "\nBy hand\n  hq: run `rustain peer revoke <name of srv>`; `rustain peer list` shows the name.\n  srv: run `rustain peer probe <name of hq>`; `rustain peer list` shows the name.\n"
+        ),
+        "{end}"
+    );
+    let stranger = catalog.render_page(7).unwrap();
+    assert!(
+        stranger.contains("\nBy hand\n  stranger: start a third rustain"),
+        "{stranger}"
+    );
+    for id in [0, 2, 3] {
+        let page = catalog.render_page(id).unwrap();
+        assert!(
+            !page.contains("By hand"),
+            "scene {id} has no command step:\n{page}"
+        );
+    }
+    assert!(!pair.contains("{{") && !pair.contains("sh -c"), "{pair}");
 }

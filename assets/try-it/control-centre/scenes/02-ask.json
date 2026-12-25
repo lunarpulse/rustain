@@ -4,15 +4,20 @@
   "scene": "ask",
   "requires": [1],
   "playbook": {
-    "type": "Tell the hq agent to ask srv how much disk space is free.",
+    "type": "Tell the hq agent to ask srv how much disk space is free. Allow the hq agent to send, allow peer messages from hq on srv, and allow srv to read its fact file.",
     "expect": "The answer arrives by itself and the hq agent continues with it.",
     "proves": "A relayed question reaches the srv agent and its answer comes back without a pull."
   },
   "steps": [
     {"side": "hq", "input": {"kind": "text", "value": "Ask srv how much disk space is free on the server."}},
     {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "permission_decision", "as": "hq_send", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "decide", "ref": "hq_send", "choice": "allow_once"}},
     {"side": "hq", "await": {"kind": "ask", "as": "disk_ask", "timeout_ms": 30000}},
-    {"side": "srv", "await": {"kind": "visible", "text": "Peer message from hq", "timeout_ms": 30000}},
+    {"side": "srv", "await": {"kind": "consent_decision", "as": "srv_consent", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "decide", "ref": "srv_consent", "choice": "always_allow"}},
+    {"side": "srv", "await": {"kind": "permission_decision", "as": "srv_read", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "decide", "ref": "srv_read", "choice": "allow_once"}},
     {"side": "srv", "await": {"kind": "fact", "as": "disk_free", "timeout_ms": 30000}},
     {"side": "hq", "await": {"kind": "answered", "ref": "disk_ask", "timeout_ms": 30000}}
   ],
@@ -22,18 +27,26 @@
         {
           "expect": "Ask srv how much disk space is free",
           "content": [
-            {"type": "tool_use", "name": "converse_with_peer", "input": {"peer": "srv", "text": "How much disk space is free on this server? Please answer with the figure.", "intent": "ask_agent"}}
+            {"type": "tool_use", "name": "converse_with_peer", "input": {"intent": "ask_agent", "peer": "srv", "text": "How much disk space is free on this server? Please answer with the figure."}}
           ],
           "stop_reason": "tool_use",
           "usage": {"input_tokens": 412, "output_tokens": 61}
         },
         {
-          "expect": {"ref": "disk_free"},
+          "expect": "Handed over",
           "content": [
-            {"type": "text", "text": "srv answered. I will continue with the figure it returned."}
+            {"type": "text", "text": "I asked srv how much disk space is free."}
           ],
           "stop_reason": "end_turn",
-          "usage": {"input_tokens": 530, "output_tokens": 18}
+          "usage": {"input_tokens": 468, "output_tokens": 14}
+        },
+        {
+          "expect": "Disk free on this server: 41 GB of 100 GB.",
+          "content": [
+            {"type": "text", "text": "srv answered: 41 GB of 100 GB are free. I will continue with that figure."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 530, "output_tokens": 24}
         }
       ]
     },
@@ -50,10 +63,18 @@
         {
           "expect": {"ref": "disk_free"},
           "content": [
-            {"type": "tool_use", "name": "converse_with_peer", "input": {"peer": "hq", "text": "That figure is what facts/disk-free.txt on this server says.", "intent": "reply"}}
+            {"type": "tool_use", "name": "converse_with_peer", "input": {"intent": "reply", "peer": "hq", "text": "Disk free on this server: 41 GB of 100 GB."}}
           ],
           "stop_reason": "tool_use",
           "usage": {"input_tokens": 471, "output_tokens": 47}
+        },
+        {
+          "expect": "Handed over",
+          "content": [
+            {"type": "text", "text": "I answered hq."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 520, "output_tokens": 9}
         }
       ]
     }
