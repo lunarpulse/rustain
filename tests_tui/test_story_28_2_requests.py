@@ -181,7 +181,7 @@ def test_room_turn_sink_asks(monkeypatch, short_root):
         ensure_door(kira)
         named_say(kira, run.alias(MINA), "please run the probe")
         _wait(lambda: model_rows(run, "hq"), "Mina's model asked", 90)
-        card = seen(mina, "Bash", "the permission card on Mina's screen", 60)
-        assert "Decision" in card or "Permission" in card or "allow" in flat(card).lower(), card
+        card = seen(mina, "[room] ", "the permission card of the room turn on Mina's screen", 60)
+        assert "Bash" in flat(card), card
         time.sleep(3)
         assert not marker.exists(), "the tool ran before anyone answered"

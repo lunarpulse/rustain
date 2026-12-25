@@ -2261,6 +2261,10 @@ fn a_deleted_name_is_not_kept_alive_by_a_longer_one() {
     assert!(mentions("ask @test now", "test"));
     assert!(mentions("ask @test", "test"));
     assert!(mentions("@test\nnow", "test"));
+    assert!(mentions("ask @test, is it green?", "test"));
+    assert!(mentions("(@test)", "test"));
+    assert!(!mentions("ask @test_2", "test"));
+    assert!(!mentions("ask @test-b", "test"));
     assert!(!mentions("ask @test2 now", "test"));
     assert!(!mentions("ask @test2", "test"));
     assert!(mentions("@test2 and @test", "test"));

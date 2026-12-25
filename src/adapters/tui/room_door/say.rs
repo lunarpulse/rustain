@@ -292,7 +292,7 @@ impl RoomDoor {
                 .draft
                 .chars()
                 .last()
-                .is_none_or(char::is_whitespace)
+                .is_none_or(|next| !(next.is_alphanumeric() || next == '-' || next == '_'))
         {
             self.say.popup = Some(Popup {
                 at: self.say.draft.len(),
@@ -549,14 +549,15 @@ impl RoomDoor {
     }
 }
 
-/// Whether `text` still holds `@label` as a whole word: followed by white space or the end, so
-/// that `@test2` does not keep `@test` named.
+/// Whether `text` still holds `@label` as a whole word: what follows it is the end or a character
+/// that is not a letter, a digit, `-` or `_`, so `@test2` does not keep `@test` named and
+/// `@test,` does.
 pub(super) fn mentions(text: &str, label: &str) -> bool {
     let mention = format!("@{label}");
     text.match_indices(&mention).any(|(at, _)| {
         text[at + mention.len()..]
             .chars()
             .next()
-            .is_none_or(char::is_whitespace)
+            .is_none_or(|next| !(next.is_alphanumeric() || next == '-' || next == '_'))
     })
 }

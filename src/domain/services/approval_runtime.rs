@@ -714,6 +714,13 @@ impl ApprovalRuntime {
                 }
             }
 
+            // A restricted card cannot grant for good, so the work record and the caller see
+            // what happened: this one call.
+            let outcome = if record.restricted {
+                session_outcome
+            } else {
+                outcome
+            };
             let _ = record.responder.send(ResolvedApproval {
                 channel,
                 resolution: resolver,
@@ -1766,7 +1773,8 @@ mod tests {
                 rx.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             ));
-            // An `Always*` on that card is a `Once`: nothing new is granted.
+            // An `Always*` on that card is a `Once`, for the caller and the record too: nothing
+            // new is granted.
             rt.resolve(
                 &id,
                 ApprovalOutcome::AlwaysAndSave {
@@ -1775,12 +1783,7 @@ mod tests {
                 PermissionResolution::Operator,
             )
             .await;
-            assert_eq!(
-                rx.await.unwrap().outcome,
-                ApprovalOutcome::AlwaysAndSave {
-                    scope: ApprovalScope::Tool("Edit".into()),
-                }
-            );
+            assert_eq!(rx.await.unwrap().outcome, ApprovalOutcome::Once);
             assert!(
                 !rt.snapshot_session().await.always_tools.contains("Edit"),
                 "{source:?}: a grant given on another party's card is kept"
@@ -1801,6 +1804,37 @@ mod tests {
                 "the operator's own grant still answers their turn"
             );
         }
+    }
+
+    /// The subagent `Allow` policy answers a subagent of the operator's own turn, and asks when
+    /// the subagent is tainted or belongs to another party.
+    #[tokio::test]
+    async fn the_subagent_allow_policy_does_not_answer_a_tainted_subagent() {
+        let rt = ApprovalRuntime::new_with_subagent_policy(
+            1024,
+            Arc::new(NoOpPersistence),
+            AutoApprovePolicy::Allow,
+        );
+        let child = ApprovalSource::ForegroundSubagent {
+            conversation_id: "child".into(),
+            parent_tool_call_id: "t".into(),
+            subagent_type: "acp".into(),
+        };
+        let call = |tainted| {
+            rt.request_tainted(
+                child.clone(),
+                "Write".into(),
+                serde_json::json!({"path": "a"}),
+                ToolRisk::Elevated,
+                None,
+                None,
+                tainted,
+            )
+        };
+        let (own, _rx) = call(false).await;
+        assert!(own.is_none(), "an untainted subagent rides the policy");
+        let (tainted, _rx) = call(true).await;
+        assert!(tainted.is_some(), "a tainted subagent asks");
     }
 
     /// A pending call of another party is not swept by a grant given afterwards.

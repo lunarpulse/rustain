@@ -182,6 +182,8 @@ pub struct BrokerDeps {
     pub workspace: PathBuf,
     pub scheduler: Arc<ToolScheduler>,
     pub approval: Arc<ApprovalRuntime>,
+    /// The tree that holds the attempt's node: its taint is the provenance of every call.
+    pub tree: Arc<crate::infrastructure::subagent::node_tree::NodeTree>,
     pub security: Arc<dyn SecurityPort>,
     pub authority: Arc<dyn AuthorityProvider>,
     pub token: CapabilityToken,
@@ -274,6 +276,23 @@ impl LocalBroker {
         Ok(path.to_string_lossy().into_owned())
     }
 
+    /// The owning node's real provenance, read at the time of the call: an operator's own turn
+    /// keeps its auto approval, a tainted owner (another party's text reached it) asks.
+    async fn tainted(&self) -> bool {
+        self.deps
+            .tree
+            .is_tainted(&self.deps.identity.agent_id)
+            .await
+    }
+
+    fn provenance(tainted: bool) -> ProvenanceTag {
+        if tainted {
+            ProvenanceTag::SelfOriginated
+        } else {
+            ProvenanceTag::UserOriginated
+        }
+    }
+
     /// Run one tool call through the spoke's scheduler (approval, hooks, confined worker).
     async fn run_tool(&self, tool: &str, input: serde_json::Value) -> Result<String, acp::Error> {
         let request = ToolCallRequest {
@@ -281,6 +300,7 @@ impl LocalBroker {
             tool_name: tool.to_owned(),
             input,
         };
+        let provenance = Self::provenance(self.tainted().await);
         let calls = self
             .deps
             .scheduler
@@ -291,7 +311,7 @@ impl LocalBroker {
                 self.deps.cancel.child_token(),
                 None,
                 Some(&self.restriction),
-                ProvenanceTag::SelfOriginated,
+                provenance,
                 Some(crate::domain::models::turn::TurnRoute::Subagent),
             )
             .await;
@@ -409,16 +429,18 @@ impl Broker for LocalBroker {
         ) else {
             return respond(selected(reject));
         };
+        let tainted = self.tainted().await;
         let (_id, decision) = self
             .deps
             .approval
-            .request(
+            .request_tainted(
                 self.source.clone(),
                 presented.tool.to_owned(),
                 presented.input,
                 presented.risk,
                 None,
                 presented.path_hint.as_deref(),
+                tainted,
             )
             .await;
         let resolved = tokio::select! {
@@ -584,6 +606,7 @@ impl Broker for LocalBroker {
         let run_done = done.clone();
         let run_stop = stop.clone();
         let events = crate::domain::ports::work_events();
+        let provenance = Self::provenance(self.tainted().await);
         let terminal_run = async move {
             let calls = scheduler
                 .schedule_with_provenance_and_restriction(
@@ -592,7 +615,7 @@ impl Broker for LocalBroker {
                     run_stop.clone(),
                     None,
                     Some(&restriction),
-                    ProvenanceTag::SelfOriginated,
+                    provenance,
                     Some(crate::domain::models::turn::TurnRoute::Subagent),
                 )
                 .await;
