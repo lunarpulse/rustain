@@ -116,10 +116,7 @@ fn background_for(
     let Some((scope, route)) = scope.zip(route) else {
         return BackgroundHost::Refused(refusal);
     };
-    if context_tainted && matches!(scope.origin, WorkOrigin::Operator(_)) {
-        return BackgroundHost::Refused(TAINTED_TURN);
-    }
-    BackgroundHost::Owned(OwnedCall {
+    let call = OwnedCall {
         owner: scope.owner.clone(),
         grant: scope.grant.clone(),
         restrictions: crate::domain::models::DelegationRestrictions::new(
@@ -129,7 +126,15 @@ fn background_for(
         session_cancel: scope.session_cancel.clone(),
         parent_route: route.clone(),
         origin: scope.origin.clone(),
-    })
+    };
+    if context_tainted && matches!(scope.origin, WorkOrigin::Operator(_)) {
+        // The owner can still read what its own tasks wrote: that launches and spends nothing.
+        return BackgroundHost::ReadOnly {
+            call,
+            reason: TAINTED_TURN,
+        };
+    }
+    BackgroundHost::Owned(call)
 }
 
 /// Why an operator's turn with foreign material in its context starts no background work.
@@ -170,11 +175,15 @@ mod background_for_tests {
             host(WorkOrigin::operator(), false),
             BackgroundHost::Owned(_)
         ));
-        // `Refused` is the answer under which the tool set runs a blocking call exactly as
-        // without owner facts; an owned call with no lineage would refuse that call too.
+        // `ReadOnly` is the answer under which the tool set runs a blocking call exactly as
+        // without owner facts (an owned call with no lineage would refuse that call too) and
+        // still lets the owner read its own tasks' output.
         assert!(matches!(
             host(WorkOrigin::operator(), true),
-            BackgroundHost::Refused(TAINTED_TURN)
+            BackgroundHost::ReadOnly {
+                reason: TAINTED_TURN,
+                ..
+            }
         ));
     }
 
@@ -1468,6 +1477,16 @@ async fn run_turn_body(
                     })
                 {
                     carried = taken.onto_request(tail);
+                }
+                // A wake's block is the input of the whole turn: the working history keeps it
+                // on the wake's own row, so every later request of this turn (after a tool
+                // call) carries it again. It is the turn's copy only; the stored transcript
+                // shows it as its own labelled row and later turns carry the handle.
+                if carried.is_some()
+                    && staged_wake
+                    && let (Some(sent), Some(row)) = (call_messages.last(), messages.last_mut())
+                {
+                    row.content.clone_from(&sent.content);
                 }
                 // Not applied (cancelled before dispatch): dropped here, reported unsent.
                 drop(injection.take());

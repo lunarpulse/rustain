@@ -78,6 +78,8 @@
     "test_story_agents_thread_smoke.py": "native_nightly",
     "test_story_visit_candidate_landing_smoke.py": "native_nightly",
     "test_terminal_screen.py": "core",
+    "test_story_27_2_owned_delivery.py": "native_nightly",
+    "test_story_27_2_owned_tasks.py": "native_nightly",
     "test_terminal_status_27_3.py": "core"
   },
   "tests": {
@@ -117,7 +119,6 @@
   },
   "manual": {
     "test_story_19_16g_log_reminder.py::test_standalone_reminder_discovers_clears_and_survives_restart": "retained: completed streamed turn preserves the reminder; tui-7 decides move-down/witness/keep; manual because 31/64 failed under concurrent load",
-    "test_story_20_1d4a_tool_turn_reload.py": "manual: MCP stdio image_content to Gemini inlineData has no executed twin; owner tui-6",
-    "test_story_27_2_owned_delivery.py": "manual: authored in 27.2 slice 2 (2D) and not runnable before slice 3B activation exists; moves to native_nightly then; owner tui-7"
+    "test_story_20_1d4a_tool_turn_reload.py": "manual: MCP stdio image_content to Gemini inlineData has no executed twin; owner tui-6"
   }
 }

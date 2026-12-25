@@ -59,6 +59,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+mod held;
+
 use super::tui_turn_lifecycle::{ConversationRequestHook, TuiTurnLifecycle};
 use super::turn_driver::{
     LocalTurnDriver, OwnedSessions, TurnViewState, UserSubmission, WakeStart,
@@ -71,12 +73,13 @@ use crate::adapters::conversation::scheduler::{
     ConversationScheduler, ConversationTurnPort, RunningTurn, StartOutcome,
 };
 use crate::adapters::subagent::owned_tasks::{
-    LineageLookup, OwnedDelivery, OwnedTabHost as TabHost,
+    Consumed, GroupNames, LineageLookup, OwnedDelivery, OwnedTabHost as TabHost,
 };
 use crate::adapters::tui::state::TuiState;
 use crate::domain::events::AppEvent;
 use crate::domain::models::conversation_delivery::{
-    DestinationBinding, LocalPrincipal, Principal, PrincipalKey, SendHandle, SessionIncarnation,
+    DeliveryReceipt, DestinationBinding, ItemKey, LocalPrincipal, Principal, PrincipalKey,
+    SendHandle, SessionIncarnation,
 };
 use crate::domain::models::conversation_delivery::{GroupSubmission, OwnedGroup};
 use crate::domain::models::owned_work::LineageSet;
@@ -133,6 +136,7 @@ pub struct StartOwnedWake {
 pub struct ComposeRequest {
     pub owner: OwnerKey,
     pub lineage: LineageLookup,
+    pub names: GroupNames,
     pub reply: oneshot::Sender<Option<Arc<TabDelivery>>>,
 }
 
@@ -155,12 +159,14 @@ impl OwnedTabs {
         &self,
         owner: &OwnerKey,
         lineage: LineageLookup,
+        names: GroupNames,
     ) -> Option<Arc<TabDelivery>> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(OwnedTabMessage::Compose(ComposeRequest {
                 owner: owner.clone(),
                 lineage,
+                names,
                 reply,
             }))
             .await
@@ -175,8 +181,9 @@ impl TabHost for OwnedTabs {
         &self,
         owner: &OwnerKey,
         lineage: LineageLookup,
+        names: GroupNames,
     ) -> Option<Arc<dyn OwnedDelivery>> {
-        let delivery = self.compose(owner, lineage).await?;
+        let delivery = self.compose(owner, lineage, names).await?;
         Some(delivery as Arc<dyn OwnedDelivery>)
     }
 }
@@ -243,6 +250,9 @@ pub struct TabDelivery {
     scheduler: Arc<ConversationScheduler>,
     events: Arc<EventBus>,
     lineage: LineageLookup,
+    names: GroupNames,
+    /// Groups handed over whose producer waits to hear that they left the queue.
+    watched: parking_lot::Mutex<Vec<(Vec<ItemKey>, Consumed)>>,
 }
 
 impl OwnedDelivery for TabDelivery {
@@ -264,6 +274,24 @@ impl OwnedDelivery for TabDelivery {
         let submission = self.receiver.submit_owned(&handle, group)?;
         self.nudge();
         Ok(submission)
+    }
+
+    /// Remember `consumed` until every item of `group` has left the queue (see
+    /// [`TabDelivery::poll_consumed`]); a group that is already gone, or never entered, tells
+    /// its producer now.
+    fn on_consumed(&self, group: &OwnedGroup, consumed: Consumed) {
+        let keys: Vec<ItemKey> = group
+            .items()
+            .map(|verified| ItemKey {
+                principal: PrincipalKey::Local(group.principal.clone()),
+                message: verified.item.message().clone(),
+            })
+            .collect();
+        if self.left_queue(&keys) {
+            consumed();
+        } else {
+            self.watched.lock().push((keys, consumed));
+        }
     }
 
     /// A named notice for the operator on the owning conversation.
@@ -291,8 +319,44 @@ impl TabDelivery {
         });
     }
 
+    /// Whether every item has left the queue: taken into a request, refused, expired or
+    /// discarded, or never known to it. A queued or held item is still in it.
+    fn left_queue(&self, keys: &[ItemKey]) -> bool {
+        self.receiver.with_mailbox(|mailbox| {
+            keys.iter().all(|key| {
+                mailbox.receipt_of(key).is_none_or(|receipt| {
+                    !matches!(receipt, DeliveryReceipt::Queued | DeliveryReceipt::Held(_))
+                })
+            })
+        })
+    }
+
+    /// Tell each producer, once, whose group has left the queue since the last look. Run once
+    /// per loop iteration; does nothing when nothing is watched.
+    fn poll_consumed(&self) {
+        let ready: Vec<Consumed> = {
+            let mut watched = self.watched.lock();
+            if watched.is_empty() {
+                return;
+            }
+            let (gone, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut *watched)
+                .into_iter()
+                .partition(|(keys, _)| self.left_queue(keys));
+            *watched = waiting;
+            gone.into_iter().map(|(_, consumed)| consumed).collect()
+        };
+        for consumed in ready {
+            consumed();
+        }
+    }
+
     fn lineage_of(&self, lineage_ref: &str) -> Option<LineageSet> {
         (self.lineage)(lineage_ref)
+    }
+
+    /// The operator's words for the children of `group`, from the supervisor that knows them.
+    fn words_for(&self, group: &str) -> Option<String> {
+        (self.names)(group)
     }
 }
 
@@ -306,6 +370,65 @@ struct TabEntry {
     delivery: Option<Arc<TabDelivery>>,
     /// Whether a turn was live at the last [`OwnedTabHost::sync`], to see its end.
     was_live: bool,
+    /// The wake this tab's live turn was started for. One claim, one start: a second ask for
+    /// the same claim is answered `Started`, never `Busy`, so it cannot take the wake back
+    /// from the turn that owns it. When that turn ends it is withdrawn if it never took the
+    /// wake, once.
+    started: Option<WakeClaim>,
+}
+
+impl TabEntry {
+    /// The route no longer proves acceptance, so the wake `claim` starts no turn and the
+    /// scheduler refuses it: name the children, say why, and say the output stays readable.
+    /// Said only while the claim is still staged, so a repeated ask tells nothing twice.
+    fn tell_route_changed(&self, claim: &WakeClaim) {
+        let (Some(staged), Some(delivery)) = (
+            self.receiver
+                .staged_owned(&claim.principal, claim.wake_id, claim.incarnation),
+            &self.delivery,
+        ) else {
+            return;
+        };
+        let who = delivery
+            .words_for(staged.group.as_str())
+            .unwrap_or_else(|| format!("background task {}", staged.children.join(", ")));
+        delivery.notify(format!(
+            "{who} finished, but the model route changed to one that cannot confirm a request was accepted, so its result was not sent. It stays readable through its handle."
+        ));
+    }
+
+    /// The turn started for a wake has ended. If it never took the wake (its route was
+    /// refused, its hook was refused, the operator stopped it before the first request) the
+    /// claim is still staged: withdraw it once, refuse its items as never dispatched and tell
+    /// the operator which children finished and that their results stay readable. It is never
+    /// started again, so a turn that cannot carry a result cannot loop.
+    fn withdraw_unstarted(&mut self) {
+        let Some(claim) = self.started.take() else {
+            return;
+        };
+        let Some(staged) =
+            self.receiver
+                .staged_owned(&claim.principal, claim.wake_id, claim.incarnation)
+        else {
+            return;
+        };
+        if self
+            .receiver
+            .unstage_claim(&claim.principal, claim.wake_id, claim.incarnation)
+            == 0
+        {
+            return;
+        }
+        let Some(delivery) = &self.delivery else {
+            return;
+        };
+        let who = delivery
+            .words_for(staged.group.as_str())
+            .unwrap_or_else(|| format!("background task {}", staged.children.join(", ")));
+        delivery.notify(format!(
+            "{who} finished, but the turn meant to carry its result ended before it was sent, so the result did not reach the model. It stays readable through its handle."
+        ));
+    }
 }
 
 /// The active tab as the loop holds it: its proxies are authoritative, the tab list's copy
@@ -313,9 +436,44 @@ struct TabEntry {
 #[derive(Clone, Copy)]
 pub(super) struct ActiveView<'a> {
     pub id: TabId,
-    pub conversation: &'a str,
+    pub conversation: &'a Conversation,
     pub streaming: &'a StreamingState,
     pub queue: &'a TurnQueue,
+}
+
+/// What a plan-driven or deferred submit of the conversation still has to do before any other
+/// turn may start in it: a finished local plan task waiting for its classification, an agent
+/// hand-off waiting to be sent, or a plan task waiting to be dispatched. A wake that started
+/// now would become that task's outcome, so the tab is busy until they are settled.
+fn awaiting_settlement(
+    conversation: &Conversation,
+    lifecycle: &TuiTurnLifecycle,
+    plans: &crate::domain::services::plan_runtime::PlanRuntime,
+    state: &TuiState,
+) -> bool {
+    conversation.plans.values().any(|plan| {
+        plan.status == crate::domain::models::plan::PlanStatus::Executing
+            && plans
+                .finished_local_task(&plan.id, lifecycle.producer_identity(&conversation.id))
+                .is_some()
+    }) || state
+        .pending_agent_then_submit
+        .as_ref()
+        .is_some_and(|pending| pending.origin == conversation.id)
+        || state
+            .pending_plan_dispatches
+            .iter()
+            .any(|(conversation_id, _, _)| *conversation_id == conversation.id)
+}
+
+/// The loop's state a wake start reads without changing.
+pub(super) struct LoopView<'a> {
+    pub tabs: &'a TabManager,
+    pub active: ActiveView<'a>,
+    pub lifecycle: &'a TuiTurnLifecycle,
+    pub sessions: &'a OwnedSessions,
+    pub plans: &'a crate::domain::services::plan_runtime::PlanRuntime,
+    pub state: &'a TuiState,
 }
 
 /// Everything the loop lends to start one wake turn (see [`OwnedTabHost::start_staged_for`]).
@@ -333,6 +491,7 @@ pub(super) struct StartCtx<'a> {
     pub agents: &'a crate::adapters::agent_activation::AgentActivator,
     pub session_root: &'a CancellationToken,
     pub sessions: &'a mut OwnedSessions,
+    pub plans: &'a crate::domain::services::plan_runtime::PlanRuntime,
 }
 
 /// The operator's conversation policy as of now, `None` when it is invalid (then no
@@ -369,6 +528,8 @@ pub(super) struct OwnedTabHost {
     /// The principal a tab's receiver receives as; `None` composes nothing.
     local: Option<LocalPrincipal>,
     generations: AtomicU64,
+    /// What the operator sees and decides about results that could not start a turn.
+    surface: held::Surface,
 }
 
 /// Why a claim was not started; every one is a plain `false` to the scheduler.
@@ -379,6 +540,8 @@ enum Declined {
     Replaced,
     ReadOnly,
     Busy,
+    /// This very claim already has its turn.
+    Started,
 }
 
 /// The checked facts of a wake about to start.
@@ -406,6 +569,7 @@ impl OwnedTabHost {
                 events,
                 local,
                 generations: AtomicU64::new(0),
+                surface: held::Surface::default(),
             },
             Arc::new(OwnedTabs { tx }),
             rx,
@@ -425,7 +589,7 @@ impl OwnedTabHost {
             OwnedTabMessage::Compose(request) => {
                 let active = ActiveView {
                     id: ctx.tabs.active_tab_id(),
-                    conversation: &ctx.conversation.id,
+                    conversation: ctx.conversation,
                     streaming: ctx.streaming,
                     queue: ctx.turn_queue,
                 };
@@ -433,8 +597,13 @@ impl OwnedTabHost {
                     .sessions
                     .owner_of_tab(request.owner.tab)
                     .map(|current| current.incarnation);
-                let delivery =
-                    self.compose(&request.owner, ctx.tabs, active, live, request.lineage);
+                let delivery = self.compose(
+                    &request.owner,
+                    ctx.tabs,
+                    active,
+                    live,
+                    (request.lineage, request.names),
+                );
                 let _ = request.reply.send(delivery);
             }
             OwnedTabMessage::StartWake(start) => {
@@ -460,14 +629,14 @@ impl OwnedTabHost {
         tabs: &TabManager,
         active: ActiveView<'_>,
         live: Option<SessionIncarnation>,
-        lineage: LineageLookup,
+        (lineage, names): (LineageLookup, GroupNames),
     ) -> Option<Arc<TabDelivery>> {
         if live != Some(owner.incarnation) {
             return None;
         }
         let tab = tabs.tabs().iter().find(|tab| tab.id == owner.tab)?;
         let conversation = if tab.id == active.id {
-            active.conversation
+            active.conversation.id.as_str()
         } else {
             tab.conversation.id.as_str()
         };
@@ -510,6 +679,7 @@ impl OwnedTabHost {
                     conversation: conversation.to_owned(),
                     delivery: None,
                     was_live: false,
+                    started: None,
                 })
             }
         };
@@ -534,6 +704,8 @@ impl OwnedTabHost {
             scheduler: Arc::clone(&entry.scheduler),
             events: Arc::clone(&self.events),
             lineage,
+            names,
+            watched: parking_lot::Mutex::new(Vec::new()),
         });
         entry.conversation = conversation.to_owned();
         entry.delivery = Some(Arc::clone(&delivery));
@@ -549,7 +721,12 @@ impl OwnedTabHost {
         active: ActiveView<'_>,
         lifecycle: &TuiTurnLifecycle,
         sessions: &mut OwnedSessions,
+        settle: (
+            &crate::domain::services::plan_runtime::PlanRuntime,
+            &TuiState,
+        ),
     ) {
+        let (plans, state) = settle;
         self.tabs.retain(|id, entry| {
             let open = tabs.tabs().iter().any(|tab| tab.id == *id);
             if !open {
@@ -562,11 +739,12 @@ impl OwnedTabHost {
                 continue;
             };
             let is_active = tab.id == active.id;
-            let conversation = if is_active {
+            let row = if is_active {
                 active.conversation
             } else {
-                tab.conversation.id.as_str()
+                &tab.conversation
             };
+            let conversation = row.id.as_str();
             if conversation != entry.conversation && entry.delivery.take().is_some() {
                 // The conversation of this tab was replaced: its session ends, the receiver
                 // and its meters stay for the next session of the tab.
@@ -583,11 +761,16 @@ impl OwnedTabHost {
             } else {
                 tab.turn_queue.is_empty()
             });
+            if let Some(delivery) = &entry.delivery {
+                delivery.poll_consumed();
+            }
+            let settling = awaiting_settlement(row, lifecycle, plans, state);
             entry
                 .busy
-                .store(live || streaming || queued, Ordering::Release);
+                .store(live || streaming || queued || settling, Ordering::Release);
             if entry.was_live && !live {
                 sessions.turn_ended(conversation);
+                entry.withdraw_unstarted();
                 if entry.delivery.is_some() {
                     let scheduler = Arc::clone(&entry.scheduler);
                     tokio::spawn(async move {
@@ -610,28 +793,28 @@ impl OwnedTabHost {
     /// The checks of a wake start that change nothing, in the order they are decided.
     fn admit_wake(
         &self,
-        tabs: &TabManager,
-        active: ActiveView<'_>,
-        lifecycle: &TuiTurnLifecycle,
-        sessions: &OwnedSessions,
+        view: &LoopView<'_>,
         tab: TabId,
         claim: &WakeClaim,
     ) -> Result<WakePlan, Declined> {
         let entry = self.tabs.get(&tab).ok_or(Declined::NoTab)?;
-        let state = tabs
+        let state = view
+            .tabs
             .tabs()
             .iter()
             .find(|candidate| candidate.id == tab)
             .ok_or(Declined::NoTab)?;
-        let is_active = tab == active.id;
-        let conversation = if is_active {
-            active.conversation
+        let is_active = tab == view.active.id;
+        let row = if is_active {
+            view.active.conversation
         } else {
-            state.conversation.id.as_str()
+            &state.conversation
         };
+        let conversation = row.id.as_str();
         let delivery = entry.delivery.clone().ok_or(Declined::Replaced)?;
         if conversation != entry.conversation
-            || sessions
+            || view
+                .sessions
                 .owner_of_tab(tab)
                 .is_none_or(|owner| owner.incarnation != claim.incarnation)
         {
@@ -643,20 +826,31 @@ impl OwnedTabHost {
         {
             return Err(Declined::Stale);
         }
+        if entry
+            .started
+            .as_ref()
+            .is_some_and(|started| started == claim)
+        {
+            return Err(Declined::Started);
+        }
         if state.read_only {
             return Err(Declined::ReadOnly);
         }
         let streaming = if is_active {
-            active.streaming.is_streaming
+            view.active.streaming.is_streaming
         } else {
             state.streaming.is_streaming
         };
         let queued = !(if is_active {
-            active.queue.is_empty()
+            view.active.queue.is_empty()
         } else {
             state.turn_queue.is_empty()
         });
-        if lifecycle.is_live(conversation) || streaming || queued {
+        if view.lifecycle.is_live(conversation)
+            || streaming
+            || queued
+            || awaiting_settlement(row, view.lifecycle, view.plans, view.state)
+        {
             return Err(Declined::Busy);
         }
         Ok(WakePlan {
@@ -691,22 +885,46 @@ impl OwnedTabHost {
             agents,
             session_root,
             sessions,
+            plans,
         } = ctx;
-        let active_view = ActiveView {
-            id: tabs.active_tab_id(),
-            conversation: &conversation.id,
-            streaming,
-            queue: turn_queue,
-        };
-        let plan = match self.admit_wake(tabs, active_view, lifecycle, sessions, tab, &claim) {
+        // A parent route that cannot prove acceptance of the exact request starts no turn: it
+        // would run without the result it was started for.
+        if !driver.proves_acceptance() {
+            if let Some(entry) = self.tabs.get(&tab) {
+                entry.tell_route_changed(&claim);
+            }
+            return StartOutcome::Gone;
+        }
+        let admitted = self.admit_wake(
+            &LoopView {
+                tabs,
+                active: ActiveView {
+                    id: tabs.active_tab_id(),
+                    conversation,
+                    streaming,
+                    queue: turn_queue,
+                },
+                lifecycle,
+                sessions,
+                plans,
+                state,
+            },
+            tab,
+            &claim,
+        );
+        let plan = match admitted {
             Ok(plan) => plan,
+            Err(Declined::Started) => return StartOutcome::Started,
             Err(Declined::Busy) => return StartOutcome::Busy,
             Err(_) => return StartOutcome::Gone,
         };
-        let lineage = plan
-            .receiver
-            .staged_owned_lineage(&claim.principal, claim.wake_id, claim.incarnation)
-            .and_then(|lineage_ref| plan.delivery.lineage_of(&lineage_ref));
+        let Some(staged) =
+            plan.receiver
+                .staged_owned(&claim.principal, claim.wake_id, claim.incarnation)
+        else {
+            return StartOutcome::Gone;
+        };
+        let lineage = plan.delivery.lineage_of(&staged.lineage_ref);
         let Some(owned) = sessions.wake_scope(tab, &plan.conversation, lineage) else {
             return StartOutcome::Gone;
         };
@@ -725,9 +943,10 @@ impl OwnedTabHost {
         };
         let activation_set = skills.snapshot_for_turn(&plan.conversation).await;
         let agent_snapshot = agents.snapshot(&plan.conversation).await;
+        // A new producer starts only after the last turn's save and settlement joined, in
+        // whichever tab it starts.
+        super::tui_turn_lifecycle::fence_final_save(pending_save).await;
         if plan.active {
-            // A new producer starts only after the last turn's save and settlement joined.
-            super::tui_turn_lifecycle::fence_final_save(pending_save).await;
             let turn_cancel = tabs.reset_and_clone_turn_cancel();
             driver
                 .submit_wake(
@@ -743,6 +962,7 @@ impl OwnedTabHost {
                     wake,
                 )
                 .await;
+            conversation.messages.push(result_row(staged.block));
         } else {
             let Some(target) = tabs
                 .tabs_mut()
@@ -776,13 +996,38 @@ impl OwnedTabHost {
                     wake,
                 )
                 .await;
+            target.conversation.messages.push(result_row(staged.block));
             state.turn_effort.extend(scratch.turn_effort);
         }
-        if lifecycle.is_live(&plan.conversation) {
-            StartOutcome::Started
-        } else {
-            StartOutcome::Gone
+        if !lifecycle.is_live(&plan.conversation) {
+            return StartOutcome::Gone;
         }
+        // The turn exists for this claim and no other turn may take it back, and a model
+        // fallback never resubmits it as something else: a wake is the host's turn or none.
+        lifecycle.disable_fallback(&plan.conversation);
+        if let Some(entry) = self.tabs.get_mut(&tab) {
+            entry.busy.store(true, Ordering::Release);
+            entry.started = Some(claim);
+        }
+        StartOutcome::Started
+    }
+}
+
+/// The row that shows the operator what the children wrote: the marked block exactly as it
+/// rides the request, labelled by its own header, kept in the transcript and across a reload,
+/// and never sent to the model as a message of its own (it is a peer-display row, so the turn
+/// carries the text in its requests and later turns carry the handle). It is neither the
+/// operator's text nor the host's.
+fn result_row(block: String) -> crate::domain::models::ChatMessage {
+    crate::domain::models::ChatMessage {
+        id: crate::domain::models::generate_message_id(),
+        role: crate::domain::models::MessageRole::System,
+        content: block,
+        created_at: crate::domain::models::session_meta::now_unix(),
+        synthetic: true,
+        authorship: crate::domain::models::Authorship::Unknown,
+        history_source: crate::domain::models::HistorySource::PeerDisplay,
+        ..Default::default()
     }
 }
 
@@ -804,7 +1049,10 @@ fn wake_submission(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::conversation::test_support::{OWNED_PRINCIPAL, owned_group, owned_member};
+    use crate::domain::models::conversation_delivery::{DeliveryReceipt, ItemKey, MessageId};
     use crate::domain::models::{AgentId, CapabilityToken};
+    use crate::domain::services::plan_runtime::PlanRuntime;
 
     fn incarnation(n: u8) -> SessionIncarnation {
         SessionIncarnation::from_bytes([n; 16])
@@ -818,6 +1066,29 @@ mod tests {
         Arc::new(|_| None)
     }
 
+    fn names() -> GroupNames {
+        Arc::new(|group| Some(format!("background task t-{group} (handle h-{group})")))
+    }
+
+    struct Rig {
+        host: OwnedTabHost,
+        _tabs: Arc<OwnedTabs>,
+        _rx: mpsc::Receiver<OwnedTabMessage>,
+        notices: tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    }
+
+    fn rig(policy: PolicySource) -> Rig {
+        let (events, notices) = EventBus::new(16);
+        let (host, tabs, rx) =
+            OwnedTabHost::new(policy, Arc::new(events), LocalPrincipal::parse("host").ok());
+        Rig {
+            host,
+            _tabs: tabs,
+            _rx: rx,
+            notices,
+        }
+    }
+
     fn host(
         policy: PolicySource,
     ) -> (
@@ -825,9 +1096,14 @@ mod tests {
         Arc<OwnedTabs>,
         mpsc::Receiver<OwnedTabMessage>,
     ) {
-        let (events, _rx) = EventBus::new(16);
-        std::mem::forget(_rx);
-        OwnedTabHost::new(policy, Arc::new(events), LocalPrincipal::parse("host").ok())
+        let Rig {
+            host,
+            _tabs,
+            _rx,
+            notices,
+        } = rig(policy);
+        std::mem::forget(notices);
+        (host, _tabs, _rx)
     }
 
     fn owner(tabs: &TabManager, n: u8) -> OwnerKey {
@@ -845,10 +1121,30 @@ mod tests {
     ) -> ActiveView<'a> {
         ActiveView {
             id: tabs.active_tab_id(),
-            conversation: &tabs.active_tab().conversation.id,
+            conversation: &tabs.active_tab().conversation,
             streaming,
             queue,
         }
+    }
+
+    fn compose_as(
+        host: &mut OwnedTabHost,
+        tabs: &TabManager,
+        n: u8,
+        live: Option<SessionIncarnation>,
+    ) -> Option<Arc<TabDelivery>> {
+        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
+        host.compose(
+            &owner(tabs, n),
+            tabs,
+            view(tabs, &streaming, &queue),
+            live,
+            (lookup(), names()),
+        )
+    }
+
+    fn operator_grant() -> Option<CapabilityToken> {
+        Some(CapabilityToken::r1_root(AgentId::root()))
     }
 
     #[test]
@@ -861,26 +1157,8 @@ mod tests {
     async fn a_tab_composes_once_and_a_second_owner_of_the_same_session_shares_it() {
         let (mut host, _tabs, _rx) = host(policy());
         let tabs = TabManager::new(CancellationToken::new());
-        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
-        let owner = owner(&tabs, 1);
-        let first = host
-            .compose(
-                &owner,
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(owner.incarnation),
-                lookup(),
-            )
-            .expect("composed");
-        let second = host
-            .compose(
-                &owner,
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(owner.incarnation),
-                lookup(),
-            )
-            .expect("composed");
+        let first = compose_as(&mut host, &tabs, 1, Some(incarnation(1))).expect("composed");
+        let second = compose_as(&mut host, &tabs, 1, Some(incarnation(1))).expect("composed");
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(host.composed(), 1);
         assert_eq!(
@@ -893,24 +1171,8 @@ mod tests {
     async fn a_replaced_session_keeps_its_receiver_and_closes_the_old_incarnation() {
         let (mut host, _tabs, _rx) = host(policy());
         let tabs = TabManager::new(CancellationToken::new());
-        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
-        let first = host
-            .compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(1)),
-                lookup(),
-            )
-            .expect("composed");
-        let second = host
-            .compose(
-                &owner(&tabs, 2),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(2)),
-                lookup(),
-            )
+        let first = compose_as(&mut host, &tabs, 1, Some(incarnation(1))).expect("composed");
+        let second = compose_as(&mut host, &tabs, 2, Some(incarnation(2)))
             .expect("the replacement composes");
         assert!(
             Arc::ptr_eq(first.receiver(), second.receiver()),
@@ -921,25 +1183,11 @@ mod tests {
             incarnation(2)
         );
         assert!(
-            host.compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(2)),
-                lookup()
-            )
-            .is_none(),
+            compose_as(&mut host, &tabs, 1, Some(incarnation(2))).is_none(),
             "a late launch of the replaced session is refused while its successor holds the tab"
         );
         assert!(
-            host.compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                None,
-                lookup()
-            )
-            .is_none(),
+            compose_as(&mut host, &tabs, 1, None).is_none(),
             "and so is one for a tab the host holds no session for"
         );
         assert_eq!(
@@ -952,18 +1200,8 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_policy_a_read_only_tab_or_a_foreign_conversation_compose_nothing() {
         let tabs = TabManager::new(CancellationToken::new());
-        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
         let (mut off, _t, _r) = host(Arc::new(|| None));
-        assert!(
-            off.compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(1)),
-                lookup()
-            )
-            .is_none()
-        );
+        assert!(compose_as(&mut off, &tabs, 1, Some(incarnation(1))).is_none());
         assert_eq!(
             off.composed(),
             0,
@@ -971,6 +1209,7 @@ mod tests {
         );
 
         let (mut on, _t, _r) = host(policy());
+        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
         let mut foreign = owner(&tabs, 1);
         foreign.conversation = "another".to_owned();
         assert!(
@@ -978,29 +1217,19 @@ mod tests {
                 &foreign,
                 &tabs,
                 view(&tabs, &streaming, &queue),
-                Some(foreign.incarnation),
-                lookup()
+                Some(incarnation(1)),
+                (lookup(), names())
             )
             .is_none()
         );
         let mut read_only = TabManager::new(CancellationToken::new());
         read_only.active_tab_mut().read_only = true;
-        assert!(
-            on.compose(
-                &owner(&read_only, 1),
-                &read_only,
-                view(&read_only, &streaming, &queue),
-                Some(incarnation(1)),
-                lookup()
-            )
-            .is_none()
-        );
+        assert!(compose_as(&mut on, &read_only, 1, Some(incarnation(1))).is_none());
         assert_eq!(on.composed(), 0);
     }
 
     #[tokio::test]
     async fn only_a_new_conversation_in_a_new_tab_is_proven_fresh() {
-        // A stored conversation's tab is not fresh; the flag is what composition reads.
         let fresh = TabManager::new(CancellationToken::new());
         assert!(fresh.active_tab().fresh_conversation);
         let stored = TabManager::with_conversation(
@@ -1010,36 +1239,320 @@ mod tests {
         assert!(!stored.active_tab().fresh_conversation);
     }
 
+    /// A composed tab with one group staged for its wake, and everything a wake start reads.
+    struct Staged {
+        host: OwnedTabHost,
+        tabs: TabManager,
+        id: TabId,
+        delivery: Arc<TabDelivery>,
+        claim: WakeClaim,
+        group: OwnedGroup,
+        sessions: OwnedSessions,
+        lifecycle: TuiTurnLifecycle,
+        plans: Arc<PlanRuntime>,
+        state: TuiState,
+        notices: tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+        _tx: Arc<OwnedTabs>,
+        _rx: mpsc::Receiver<OwnedTabMessage>,
+    }
+
+    fn staged() -> Staged {
+        let Rig {
+            mut host,
+            _tabs,
+            _rx,
+            notices,
+        } = rig(policy());
+        let tabs = TabManager::new(CancellationToken::new());
+        let id = tabs.active_tab_id();
+        let mut sessions = OwnedSessions::new(operator_grant());
+        let _ = sessions.scope_for(
+            id,
+            &tabs.active_tab().conversation.id,
+            true,
+            true,
+            &CancellationToken::new(),
+        );
+        let session = sessions.owner_of_tab(id).expect("a session").clone();
+        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
+        let delivery = host
+            .compose(
+                &session,
+                &tabs,
+                view(&tabs, &streaming, &queue),
+                Some(session.incarnation),
+                (lookup(), names()),
+            )
+            .expect("composed");
+        let receiver = Arc::clone(delivery.receiver());
+        let local = receiver.local().as_str().to_owned();
+        let group = owned_group(
+            &receiver,
+            &local,
+            "g1",
+            vec![owned_member(&receiver, &local, "a", 600_000)],
+        );
+        let submitted = delivery.submit_for_test(group.clone());
+        assert!(submitted.is_ok());
+        assert!(
+            receiver.schedule(Boundary::Idle, None).staged,
+            "the group is staged as a wake"
+        );
+        let (principal, wake_id, incarnation) =
+            receiver.staged_wake_claim().expect("a staged claim");
+        Staged {
+            host,
+            tabs,
+            id,
+            delivery,
+            claim: WakeClaim {
+                principal,
+                wake_id,
+                incarnation,
+            },
+            group,
+            sessions,
+            lifecycle: TuiTurnLifecycle::default(),
+            plans: PlanRuntime::new(),
+            state: TuiState::new(80, 24),
+            notices,
+            _tx: _tabs,
+            _rx,
+        }
+    }
+
+    impl Staged {
+        fn admit(
+            &self,
+            streaming: &StreamingState,
+            queue: &TurnQueue,
+        ) -> Result<WakePlan, Declined> {
+            self.host.admit_wake(
+                &LoopView {
+                    tabs: &self.tabs,
+                    active: view(&self.tabs, streaming, queue),
+                    lifecycle: &self.lifecycle,
+                    sessions: &self.sessions,
+                    plans: &self.plans,
+                    state: &self.state,
+                },
+                self.id,
+                &self.claim,
+            )
+        }
+    }
+
+    impl TabDelivery {
+        fn submit_for_test(&self, group: OwnedGroup) -> Result<GroupSubmission, SubmitError> {
+            let handle = SendHandle::authorize(self.destination.clone());
+            self.receiver.submit_owned(&handle, group)
+        }
+    }
+
     #[tokio::test]
-    async fn a_tab_is_busy_while_a_turn_runs_or_a_typed_message_waits_and_its_turn_end_is_seen_once()
-     {
+    async fn an_idle_tab_admits_its_staged_wake_and_a_typed_message_makes_it_busy_not_gone() {
+        let s = staged();
+        let (streaming, mut queue) = (StreamingState::default(), TurnQueue::default());
+        assert!(s.admit(&streaming, &queue).is_ok());
+        queue
+            .enqueue(crate::domain::models::UserMessage {
+                content: "typed".to_owned(),
+                images: Vec::new(),
+            })
+            .expect("room in the queue");
+        assert_eq!(
+            s.admit(&streaming, &queue).err(),
+            Some(Declined::Busy),
+            "typed input wins and the group waits, it is not refused"
+        );
+    }
+
+    /// The producer hears that a group left the queue once, and only then: not while the tab
+    /// is busy and the group waits, whatever the time.
+    #[tokio::test]
+    async fn a_producer_is_told_once_and_only_when_its_group_has_left_the_queue() {
+        let s = staged();
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&told);
+        s.delivery.on_consumed(
+            &s.group,
+            Box::new(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        for _ in 0..3 {
+            s.delivery.poll_consumed();
+        }
+        assert_eq!(
+            told.load(Ordering::SeqCst),
+            0,
+            "the group still waits for its turn"
+        );
+
+        // The group is refused out of the queue (its wake cannot start).
+        let receiver = s.delivery.receiver();
+        assert!(
+            receiver.unstage_claim(&s.claim.principal, s.claim.wake_id, s.claim.incarnation) > 0
+        );
+        s.delivery.poll_consumed();
+        s.delivery.poll_consumed();
+        assert_eq!(told.load(Ordering::SeqCst), 1, "told once, when it left");
+
+        // A group already gone when its producer asks is told at once.
+        let again = Arc::clone(&told);
+        s.delivery.on_consumed(
+            &s.group,
+            Box::new(move || {
+                again.fetch_add(10, Ordering::SeqCst);
+            }),
+        );
+        assert_eq!(told.load(Ordering::SeqCst), 11);
+    }
+
+    /// R-272b-2: one claim, one start. A second ask for the claim whose turn is live is
+    /// answered `Started`, not `Busy`, so the scheduler cannot take the wake back from it.
+    #[tokio::test]
+    async fn a_second_run_for_a_claim_that_already_has_its_turn_never_takes_it_back() {
+        let mut s = staged();
+        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
+        s.host.tabs.get_mut(&s.id).expect("entry").started = Some(s.claim.clone());
+        // The tab is busy now, exactly as it is while that turn runs.
+        let mut busy = TurnQueue::default();
+        busy.enqueue(crate::domain::models::UserMessage {
+            content: "typed".to_owned(),
+            images: Vec::new(),
+        })
+        .expect("room");
+        assert_eq!(s.admit(&streaming, &queue).err(), Some(Declined::Started));
+        assert_eq!(
+            s.admit(&streaming, &busy).err(),
+            Some(Declined::Started),
+            "busy or not, the claim's own turn is not asked again"
+        );
+        let mut other = s.claim.clone();
+        other.wake_id += 1;
+        s.claim = other;
+        assert_eq!(
+            s.admit(&streaming, &busy).err(),
+            Some(Declined::Stale),
+            "another claim is judged on its own"
+        );
+    }
+
+    /// R-272b-4: no wake between a plan task's turn and its classification, nor while a
+    /// deferred agent hand-off or a plan dispatch waits for the conversation.
+    #[tokio::test]
+    async fn a_wake_waits_while_the_conversation_has_a_plan_dispatch_or_hand_off_pending() {
+        let mut s = staged();
+        let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
+        let conversation = s.tabs.active_tab().conversation.id.clone();
+        assert!(s.admit(&streaming, &queue).is_ok());
+        s.state.pending_plan_dispatches.push((
+            conversation,
+            "text".to_owned(),
+            crate::domain::events::PlanDispatch {
+                plan_id: "plan".to_owned(),
+                dispatch_id: 1,
+            },
+        ));
+        assert_eq!(
+            s.admit(&streaming, &queue).err(),
+            Some(Declined::Busy),
+            "a pending plan dispatch of this conversation holds the wake"
+        );
+        s.state.pending_plan_dispatches.clear();
+        s.state.pending_plan_dispatches.push((
+            "another-conversation".to_owned(),
+            "text".to_owned(),
+            crate::domain::events::PlanDispatch {
+                plan_id: "plan".to_owned(),
+                dispatch_id: 1,
+            },
+        ));
+        assert!(
+            s.admit(&streaming, &queue).is_ok(),
+            "another conversation's dispatch does not"
+        );
+    }
+
+    /// R-272b-1: the turn started for a wake ended before it took the wake. The claim is
+    /// withdrawn once, with one notice that names the child and its handle, and nothing
+    /// starts it again.
+    #[tokio::test]
+    async fn a_wake_turn_that_ends_before_its_first_request_is_withdrawn_once_with_a_named_notice()
+    {
+        let mut s = staged();
+        let receiver = Arc::clone(s.delivery.receiver());
+        let entry = s.host.tabs.get_mut(&s.id).expect("entry");
+        entry.started = Some(s.claim.clone());
+
+        entry.withdraw_unstarted();
+        assert!(
+            receiver.staged_wake_claim().is_none(),
+            "the withdrawn claim is not staged again"
+        );
+        let key = ItemKey {
+            principal: s.claim.principal.clone(),
+            message: MessageId::parse("a").expect("an id"),
+        };
+        assert!(matches!(
+            receiver.with_mailbox(|mailbox| mailbox.receipt_of(&key)),
+            Some(DeliveryReceipt::Refused(_))
+        ));
+        let notice = match s.notices.try_recv() {
+            Ok(AppEvent::SystemNotice { message, .. }) => message,
+            other => panic!("one named notice, got {other:?}"),
+        };
+        assert!(
+            notice.contains("background task t-g1 (handle h-g1)"),
+            "the notice names the child and its handle: {notice}"
+        );
+        assert!(s.notices.try_recv().is_err(), "exactly one notice");
+
+        entry.withdraw_unstarted();
+        assert!(
+            s.notices.try_recv().is_err(),
+            "a second end says nothing more"
+        );
+        assert!(entry.started.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_wake_turn_that_took_its_wake_leaves_nothing_to_withdraw() {
+        let mut s = staged();
+        let entry = s.host.tabs.get_mut(&s.id).expect("entry");
+        // A claim the receiver no longer stages: the turn took (or lost) it.
+        let mut taken = s.claim.clone();
+        taken.wake_id += 100;
+        entry.started = Some(taken);
+        entry.withdraw_unstarted();
+        assert!(s.notices.try_recv().is_err());
+        assert!(
+            s.delivery.receiver().staged_wake_claim().is_some(),
+            "the claim staged now is another and stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tab_is_busy_while_a_turn_runs_or_a_typed_message_waits() {
         let (mut host, _tabs, _rx) = host(policy());
         let tabs = TabManager::new(CancellationToken::new());
         let (streaming, mut queue) = (StreamingState::default(), TurnQueue::default());
-        let delivery = host
-            .compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(1)),
-                lookup(),
-            )
-            .expect("composed");
-        let entry_busy = || Arc::clone(&host.tabs.get(&tabs.active_tab_id()).expect("entry").busy);
-        let busy = entry_busy();
+        let delivery = compose_as(&mut host, &tabs, 1, Some(incarnation(1))).expect("composed");
+        let busy = Arc::clone(&host.tabs.get(&tabs.active_tab_id()).expect("entry").busy);
         let lifecycle = TuiTurnLifecycle::default();
-        let mut sessions = OwnedSessions::new(Some(CapabilityToken::r1_root(AgentId::root())));
+        let mut sessions = OwnedSessions::new(operator_grant());
+        let plans = PlanRuntime::new();
+        let state = TuiState::new(80, 24);
 
         host.sync(
             &tabs,
             view(&tabs, &streaming, &queue),
             &lifecycle,
             &mut sessions,
+            (&plans, &state),
         );
-        assert!(
-            !busy.load(Ordering::Acquire),
-            "an idle tab with nothing queued is idle"
-        );
+        assert!(!busy.load(Ordering::Acquire), "an idle tab is idle");
 
         queue
             .enqueue(crate::domain::models::UserMessage {
@@ -1052,6 +1565,7 @@ mod tests {
             view(&tabs, &streaming, &queue),
             &lifecycle,
             &mut sessions,
+            (&plans, &state),
         );
         assert!(
             busy.load(Ordering::Acquire),
@@ -1061,98 +1575,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_closed_tab_or_an_ended_session_answers_every_claim_false() {
-        let (mut host, _tabs, _rx) = host(policy());
-        let mut tabs = TabManager::new(CancellationToken::new());
+    async fn a_closed_tab_answers_every_claim_gone() {
+        let mut s = staged();
         let (streaming, queue) = (StreamingState::default(), TurnQueue::default());
-        let id = tabs.active_tab_id();
-        let delivery = host
-            .compose(
-                &owner(&tabs, 1),
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                Some(incarnation(1)),
-                lookup(),
-            )
-            .expect("composed");
-        let claim = |incarnation| WakeClaim {
-            principal: PrincipalKey::Local(LocalPrincipal::parse("owned-x").expect("a name")),
-            wake_id: 1,
-            incarnation,
-        };
-        let lifecycle = TuiTurnLifecycle::default();
-        let sessions = OwnedSessions::new(None);
-        assert_eq!(
-            host.admit_wake(
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                &lifecycle,
-                &sessions,
-                id,
-                &claim(incarnation(1))
-            )
-            .err(),
-            Some(Declined::Replaced),
-            "no session of the host's own owns this tab"
+        s.tabs.create_tab();
+        let _ = s.tabs.close_tab(s.id);
+        s.host.sync(
+            &s.tabs,
+            view(&s.tabs, &streaming, &queue),
+            &s.lifecycle,
+            &mut s.sessions,
+            (&s.plans, &s.state),
         );
-        let mut sessions = OwnedSessions::new(Some(CapabilityToken::r1_root(AgentId::root())));
-        let _ = sessions.scope_for(
-            id,
-            &tabs.active_tab().conversation.id,
-            true,
-            true,
-            &CancellationToken::new(),
-        );
-        let session = sessions
-            .owner_of_tab(id)
-            .expect("the turn opened a session")
-            .incarnation;
-        assert_eq!(
-            host.admit_wake(
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                &lifecycle,
-                &sessions,
-                id,
-                &claim(session)
-            )
-            .err(),
-            Some(Declined::Stale),
-            "nothing is staged under this claim"
-        );
-        let claim = claim(session);
-
-        tabs.create_tab();
-        let _ = tabs.close_tab(id);
-        host.sync(
-            &tabs,
-            view(&tabs, &streaming, &queue),
-            &lifecycle,
-            &mut sessions,
-        );
-        assert_eq!(host.composed(), 0, "a closed tab drops its entry");
-        assert_eq!(
-            host.admit_wake(
-                &tabs,
-                view(&tabs, &streaming, &queue),
-                &lifecycle,
-                &sessions,
-                id,
-                &claim
-            )
-            .err(),
-            Some(Declined::NoTab)
-        );
-        assert!(delivery.receiver().staged_wake_claim().is_none());
+        assert_eq!(s.host.composed(), 0, "a closed tab drops its entry");
+        assert_eq!(s.admit(&streaming, &queue).err(), Some(Declined::NoTab));
+        assert!(OWNED_PRINCIPAL.starts_with("owned-"));
     }
 
     #[tokio::test]
-    async fn the_port_acks_what_the_loop_decides_and_false_when_the_loop_is_gone() {
-        let receiver_policy = ConversationPolicy::disabled();
+    async fn the_port_acks_what_the_loop_decides_and_gone_when_the_loop_is_gone() {
         let receiver = Arc::new(ConversationReceiver::new(
             LocalPrincipal::parse("host").expect("a name"),
             incarnation(1),
-            receiver_policy,
+            ConversationPolicy::disabled(),
             Startup::ProvenFresh,
             monotonic_ms(),
             Arc::new(NoPairing),
@@ -1182,3 +1627,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "owned_tab_wake_tests.rs"]
+mod wake_tests;

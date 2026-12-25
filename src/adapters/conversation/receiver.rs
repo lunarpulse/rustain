@@ -2,8 +2,8 @@
 //
 // Story 27.2 (owned groups): a wake is claimed by the triple
 // `(principal, wake_id, incarnation)`. Read it with `ConversationReceiver::staged_wake_claim`,
-// re-check it under a turn lock with `staged_wake_for`, learn the lineage of an owned group
-// staged under exactly that claim with `staged_owned_lineage`, and withdraw exactly that
+// re-check it under a turn lock with `staged_wake_for`, read the owned group staged under
+// exactly that claim with `staged_owned`, and withdraw exactly that
 // claim with `unstage_claim`. `submit_owned` is the one door an owned group enters by.
 
 use super::policy::{Accept, ConversationPolicy};
@@ -12,10 +12,10 @@ use crate::adapters::rap::VerifiedPeerConsent;
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, ConversationItem, Cursor, DecisionError, DecisionOutcome,
-    DeliveryIntent, DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, HeldDecision,
-    ItemKey, ItemParts, LastConfirmed, LocalPrincipal, MessageId, NotSentReason, Origin,
-    OwnedGroup, Principal, PrincipalKey, ReadHandle, RefusalReason, SendHandle, SessionIncarnation,
-    ThreadId, VerifiedItem, WatchResult, WriterLease,
+    DeliveryIntent, DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, GroupId,
+    HeldDecision, ItemKey, ItemParts, LastConfirmed, LocalAuthor, LocalPrincipal, MessageId,
+    NotSentReason, Origin, OwnedGroup, Principal, PrincipalKey, ReadHandle, RefusalReason,
+    SendHandle, SessionIncarnation, ThreadId, VerifiedItem, WatchResult, WriterLease,
 };
 use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant, SubmitError};
 pub use crate::domain::services::conversation_mailbox::SessionError;
@@ -138,8 +138,20 @@ enum WakeBinding {
 struct Staged {
     injection: ConversationInjection,
     binding: WakeBinding,
-    /// The lineage of the owned group this wake carries; `None` for any other wake.
-    lineage: Option<String>,
+    /// The owned group this wake carries; `None` for any other wake.
+    owned: Option<StagedOwned>,
+}
+
+/// What an owned group's staged wake is, read under the lock of the claim that names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedOwned {
+    pub group: GroupId,
+    /// Names the delegation lineage the group belongs to.
+    pub lineage_ref: String,
+    /// The marked block exactly as it will ride the request.
+    pub block: String,
+    /// The owned children's names, in declared order.
+    pub children: Vec<String>,
 }
 
 /// What one turn is, as the hook serving it sees it: the daemon's turn generation and,
@@ -1217,7 +1229,22 @@ impl ConversationReceiver {
             }
         }
         let injection = Self::injection_for(&mut state, &wake);
-        let lineage = wake.group.as_ref().map(|group| group.lineage_ref.clone());
+        let owned = wake.group.as_ref().map(|group| StagedOwned {
+            group: group.id.clone(),
+            lineage_ref: group.lineage_ref.clone(),
+            block: injection.block.clone(),
+            children: wake
+                .items
+                .iter()
+                .filter_map(|item| match item.origin() {
+                    Origin::Local {
+                        author: LocalAuthor::OwnedChild(name),
+                        ..
+                    } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+        });
         if gated {
             // Bound to this exact replacement from the instant the cancel fired (or, for a
             // fenced schedule, was selected).
@@ -1230,7 +1257,7 @@ impl ConversationReceiver {
         state.staged = Some(Staged {
             injection,
             binding,
-            lineage,
+            owned,
         });
         out.staged = true;
         out
@@ -1378,23 +1405,23 @@ impl ConversationReceiver {
             .map(|key| key.principal.clone())
     }
 
-    /// The lineage of the owned group staged under exactly this claim, read under the same
-    /// lock as the claim itself. `None` when the claim is stale (another wake, another
-    /// incarnation, a replacement not yet cleaned up) or the wake is not an owned group.
+    /// The owned group staged under exactly this claim, read under the same lock as the
+    /// claim itself. `None` when the claim is stale (another wake, another incarnation, a
+    /// replacement not yet cleaned up) or the wake is not an owned group.
     #[must_use]
-    pub fn staged_owned_lineage(
+    pub fn staged_owned(
         &self,
         principal: &PrincipalKey,
         wake_id: u64,
         incarnation: SessionIncarnation,
-    ) -> Option<String> {
+    ) -> Option<StagedOwned> {
         let mut state = self.state.lock();
         self.drop_stale_staged(&mut state);
         let staged = state.staged.as_ref()?;
         (staged.injection.id == wake_id
             && state.mailbox.incarnation() == incarnation
             && Self::wake_principal(&state).as_ref() == Some(principal))
-        .then(|| staged.lineage.clone())
+        .then(|| staged.owned.clone())
         .flatten()
     }
 
@@ -1442,7 +1469,7 @@ impl ConversationReceiver {
         let keys = match state.staged.as_ref() {
             Some(staged)
                 if staged.injection.id == wake_id
-                    && staged.lineage.is_some()
+                    && staged.owned.is_some()
                     && state.mailbox.incarnation() == incarnation
                     && !state.confirmed.contains(&wake_id) =>
             {

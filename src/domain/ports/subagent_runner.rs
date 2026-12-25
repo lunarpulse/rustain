@@ -98,6 +98,14 @@ pub enum BackgroundHost {
     /// This host starts no background work; the reason is what the model is told when it
     /// asks for any (for example `ask` is one-shot, and ACP turns start only from a client prompt).
     Refused(&'static str),
+    /// The turn's context holds material its operator did not write, so it starts no
+    /// background work and a blocking `task` runs as in any turn without owner facts. The
+    /// owner may still read what its own tasks wrote: reading launches and spends nothing, and
+    /// the text read joins a context that is already tainted.
+    ReadOnly {
+        call: OwnedCall,
+        reason: &'static str,
+    },
     /// A child of counted work. It starts no background work, and every plain launch it makes
     /// spends one unit of the lineage its origin carries (or is refused), so work that began
     /// from a result cannot grow beyond its allowance through the child's own delegation.

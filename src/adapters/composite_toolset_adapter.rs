@@ -98,6 +98,42 @@ pub struct CompositeToolsetAdapter {
     conversation_tool: std::sync::OnceLock<Arc<crate::adapters::rap::ConversationTool>>,
 }
 
+/// What a turn's host lets one `tool` call do about background work (Story 27.2): the owner
+/// facts the provider needs, or the origin a blocking child of counted work carries, or an
+/// error when the call asks for what the host does not allow. A turn whose context holds
+/// foreign material starts no background work, runs a blocking `task` as in any turn without
+/// owner facts, and still lets its owner read the output of its own tasks.
+fn call_scope<'a>(
+    host: Option<&'a crate::domain::ports::BackgroundHost>,
+    tool: &str,
+    wants_background: bool,
+) -> Result<
+    (
+        Option<&'a crate::domain::ports::OwnedCall>,
+        Option<&'a crate::domain::ports::WorkOrigin>,
+    ),
+    ToolError,
+> {
+    use crate::domain::ports::BackgroundHost;
+    let unavailable = |reason: &str| {
+        ToolError::ExecutionFailed(format!("background tasks are not available here: {reason}"))
+    };
+    match host {
+        Some(BackgroundHost::Owned(call)) => Ok((Some(call), None)),
+        Some(BackgroundHost::Counted(origin)) if !wants_background => Ok((None, Some(origin))),
+        Some(BackgroundHost::Counted(_)) => Err(unavailable("a child of owned work starts none")),
+        Some(BackgroundHost::ReadOnly { reason, .. }) if wants_background => {
+            Err(unavailable(reason))
+        }
+        Some(BackgroundHost::ReadOnly { call, .. }) if tool == "read_task_output" => {
+            Ok((Some(call), None))
+        }
+        Some(BackgroundHost::ReadOnly { .. }) => Ok((None, None)),
+        Some(BackgroundHost::Refused(reason)) if wants_background => Err(unavailable(reason)),
+        Some(BackgroundHost::Refused(_)) | None => Ok((None, None)),
+    }
+}
+
 /// The trusted, per-call context `invoke_subagent` forwards (Story Q-6 AC3).
 /// Borrowed from the call's own [`ToolInvocation`](crate::domain::models::ToolInvocation);
 /// [`Self::NONE`] is a call that has none — it never falls back to another call's.
@@ -247,24 +283,7 @@ impl CompositeToolsetAdapter {
         let visit_root: Option<&str> = None;
         let wants_background =
             input.get("background").and_then(serde_json::Value::as_bool) == Some(true);
-        let (call, counted) = match ctx.background {
-            Some(crate::domain::ports::BackgroundHost::Owned(call)) => (Some(call), None),
-            Some(crate::domain::ports::BackgroundHost::Counted(origin)) if !wants_background => {
-                (None, Some(origin))
-            }
-            Some(crate::domain::ports::BackgroundHost::Counted(_)) => {
-                return Err(ToolError::ExecutionFailed(
-                    "background tasks are not available here: a child of owned work starts none"
-                        .into(),
-                ));
-            }
-            Some(crate::domain::ports::BackgroundHost::Refused(reason)) if wants_background => {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "background tasks are not available here: {reason}"
-                )));
-            }
-            Some(crate::domain::ports::BackgroundHost::Refused(_)) | None => (None, None),
-        };
+        let (call, counted) = call_scope(ctx.background, &capability_id.tool, wants_background)?;
         let invocation = provider.invoke_scoped(capability_id, input, cancel, call, visit_root);
         // The counted origin is carried into this one future, never inherited by a task.
         let result = match counted {
@@ -1299,5 +1318,67 @@ impl ToolSetPort for CompositeToolsetAdapter {
         self.builtin
             .set_execution_context(conversation_id, checkpoint, activation_depth)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod call_scope_tests {
+    use super::*;
+    use crate::domain::models::conversation_delivery::SessionIncarnation;
+    use crate::domain::ports::{BackgroundHost, OwnedCall, OwnerKey, ParentRoute, WorkOrigin};
+
+    fn call() -> OwnedCall {
+        OwnedCall {
+            owner: OwnerKey {
+                tab: 0,
+                conversation: "c".to_owned(),
+                incarnation: SessionIncarnation::from_bytes([1; 16]),
+            },
+            grant: crate::domain::models::CapabilityToken::r1_root(
+                crate::domain::models::AgentId::root(),
+            ),
+            restrictions: crate::domain::models::DelegationRestrictions::default(),
+            session_cancel: CancellationToken::new(),
+            parent_route: ParentRoute {
+                provider_id: "anthropic".to_owned(),
+                model: "m".to_owned(),
+                acceptance: true,
+            },
+            origin: WorkOrigin::operator(),
+        }
+    }
+
+    #[test]
+    fn a_turn_with_foreign_material_reads_its_tasks_but_starts_none() {
+        let host = BackgroundHost::ReadOnly {
+            call: call(),
+            reason: "foreign material",
+        };
+        // The owner's read of its own tasks' output carries its owner facts.
+        let (owned, origin) = call_scope(Some(&host), "read_task_output", false).unwrap();
+        assert!(owned.is_some() && origin.is_none());
+        // A blocking `task` runs as in any turn without owner facts.
+        let (owned, origin) = call_scope(Some(&host), "task", false).unwrap();
+        assert!(owned.is_none() && origin.is_none());
+        // A background launch is refused with the reason.
+        let Err(ToolError::ExecutionFailed(why)) = call_scope(Some(&host), "task", true) else {
+            panic!("a background launch is refused");
+        };
+        assert!(why.contains("foreign material"), "{why}");
+    }
+
+    #[test]
+    fn an_ordinary_turn_keeps_every_other_answer() {
+        let owned = BackgroundHost::Owned(call());
+        assert!(call_scope(Some(&owned), "task", true).unwrap().0.is_some());
+        let refused = BackgroundHost::Refused("no host");
+        assert!(
+            call_scope(Some(&refused), "task", false)
+                .unwrap()
+                .0
+                .is_none()
+        );
+        assert!(call_scope(Some(&refused), "task", true).is_err());
+        assert!(call_scope(None, "task", true).unwrap().0.is_none());
     }
 }

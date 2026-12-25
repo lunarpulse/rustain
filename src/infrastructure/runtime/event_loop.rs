@@ -1180,13 +1180,15 @@ pub async fn run(
             &tab_manager,
             super::owned_tab::ActiveView {
                 id: tab_manager.active_tab_id(),
-                conversation: &conversation.id,
+                conversation: &conversation,
                 streaming: &streaming,
                 queue: &turn_queue,
             },
             &turn_lifecycle,
             &mut owned_sessions,
+            (&*plan_runtime, &state),
         );
+        owned_tabs.surface_held(&mut state);
         #[cfg(feature = "a2a")]
         synchronize_surface(&mut state, &app_state, &tab_manager, &conversation).await;
         // A finished Visit read applies only when no admitted input is waiting (an already-ready
@@ -1228,6 +1230,7 @@ pub async fn run(
                     pending_save: &mut _pending_save, driver: &turn_driver,
                     skills: &skill_activator, agents: &agent_activator,
                     session_root: &app_state.session_cancel, sessions: &mut owned_sessions,
+                    plans: &plan_runtime,
                 }).await;
                 state.needs_redraw = true;
             }

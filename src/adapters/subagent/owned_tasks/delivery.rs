@@ -14,14 +14,16 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use parking_lot::Mutex; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: every critical section is a table step that never awaits. Story 27.2.
 
-use super::{MemberEnd, MemberOutcome, WakeMode};
+use super::{KEEP_MINUTES, MemberEnd, MemberOutcome, WakeMode};
+use crate::domain::clock::Clock;
 use crate::domain::models::conversation_delivery::{
-    ConversationItem, DeliveryIntent, DeliveryMode, DestinationBinding, GroupId, GroupMember,
-    GroupOutcome, GroupSubmission, ItemParts, LocalAuthor, LocalPrincipal, MessageId,
+    ConversationItem, DeliveryIntent, DeliveryMode, DestinationBinding, GroupError, GroupId,
+    GroupMember, GroupOutcome, GroupSubmission, ItemParts, LocalAuthor, LocalPrincipal, MessageId,
     NotSentReason, Origin, OwnedGroup, RefusalReason, SupervisorFact, ThreadId, VerifiedItem,
 };
 use crate::domain::models::owned_work::{LineageSet, OwnedRefusal};
@@ -49,22 +51,40 @@ pub trait OwnedDelivery: Send + Sync {
     /// group as a whole.
     fn submit(&self, group: OwnedGroup) -> Result<GroupSubmission, SubmitError>;
 
+    /// Run `consumed`, once, when `group` leaves the tab's queue: taken into a request,
+    /// refused, expired or discarded. A handle's keep-time counts from there, so a result that
+    /// waited behind a busy tab is still followed up for as long as one that came at once.
+    /// Asked after `submit`, also when `submit` failed. A sink that cannot tell runs it now.
+    fn on_consumed(&self, _group: &OwnedGroup, consumed: Consumed) {
+        consumed();
+    }
+
     /// Tell the operator one thing in the owning tab (a named, non-fatal notice).
     fn notify(&self, notice: String);
 }
 
+/// What a sink runs when a group has left the tab's queue.
+pub type Consumed = Box<dyn FnOnce() + Send>;
+
 /// Finds the lineage a group's `lineage_ref` names, for the owner the lookup was made for.
 pub type LineageLookup = Arc<dyn Fn(&str) -> Option<LineageSet> + Send + Sync>;
 
+/// The operator's words for a group, by its id: "Background task <description> (<handle>)
+/// finished, but" (the plural for a group of several), without a reason. `None` for an
+/// unknown group.
+pub type GroupNames = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// The host's door to a tab's delivery path. Asked lazily, at the first admitted launch of an
 /// owner; `None` means the host cannot deliver for that owner and the launch is refused. The
-/// lookup resolves a group's `lineage_ref` when its wake starts.
+/// lookup resolves a group's `lineage_ref` when its wake starts; the names say which children
+/// a group carried when its wake did not start.
 #[async_trait]
 pub trait OwnedTabHost: Send + Sync {
     async fn delivery(
         &self,
         owner: &OwnerKey,
         lineage: LineageLookup,
+        names: GroupNames,
     ) -> Option<Arc<dyn OwnedDelivery>>;
 }
 
@@ -157,20 +177,69 @@ struct Ready {
     orphaned: Vec<String>,
 }
 
+/// What one owner may keep for the groups it was sent, newest last: bounded, so a long
+/// session does not grow without end. Only the oldest are let go.
+pub(super) const RETAINED_PER_OWNER: usize = 64;
+
+struct Retained<T> {
+    owner: OwnerKey,
+    seq: u64,
+    value: T,
+}
+
 #[derive(Default)]
 struct State {
     batches: HashMap<String, Batch>,
     sinks: HashMap<OwnerKey, Arc<dyn OwnedDelivery>>,
     /// One principal per tab, kept across replacements of its session and every alias.
     principals: HashMap<TabId, LocalPrincipal>,
-    lineages: HashMap<String, (OwnerKey, LineageSet)>,
+    lineages: HashMap<String, Retained<LineageSet>>,
+    group_names: HashMap<String, Retained<String>>,
+    next_seq: u64,
+}
+
+impl State {
+    /// Keep `value` under `key` for `owner`, dropping that owner's oldest entry beyond the bound.
+    fn retain<T>(
+        map: &mut HashMap<String, Retained<T>>,
+        seq: &mut u64,
+        owner: &OwnerKey,
+        key: String,
+        value: T,
+    ) {
+        *seq += 1;
+        let entry = Retained {
+            owner: owner.clone(),
+            seq: *seq,
+            value,
+        };
+        map.insert(key, entry);
+        let mine = map.values().filter(|kept| kept.owner == *owner).count();
+        if mine > RETAINED_PER_OWNER {
+            let oldest = map
+                .iter()
+                .filter(|(_, kept)| kept.owner == *owner)
+                .min_by_key(|(_, kept)| kept.seq)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                map.remove(&oldest);
+            }
+        }
+    }
 }
 
 pub(super) struct Deliveries {
     spool: Arc<SubagentSpool>,
     host: OnceLock<Arc<dyn OwnedTabHost>>,
+    clock: Arc<dyn Clock>,
+    /// By handle: the owner, and when the group that carried the child's result left the
+    /// tab's queue (`None` while that group is still in it). Shared with the sink's
+    /// callbacks, so it is its own table.
+    released: Arc<Mutex<Released>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the import above.
     state: Mutex<State>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the import above.
 }
+
+type Released = HashMap<String, (OwnerKey, Option<Instant>)>;
 
 fn nonce() -> String {
     format!(
@@ -223,10 +292,12 @@ fn not_sent_text(reason: NotSentReason) -> &'static str {
 }
 
 impl Deliveries {
-    pub(super) fn new(spool: Arc<SubagentSpool>) -> Self {
+    pub(super) fn new(spool: Arc<SubagentSpool>, clock: Arc<dyn Clock>) -> Self {
         Self {
             spool,
             host: OnceLock::new(),
+            clock,
+            released: Arc::new(Mutex::new(Released::new())), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the import above.
             state: Mutex::new(State::default()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the import above.
         }
     }
@@ -248,11 +319,13 @@ impl Deliveries {
         if self.state.lock().sinks.contains_key(owner) {
             return Ok(());
         }
-        let (deliveries, holder) = (Arc::clone(self), owner.clone());
+        let (for_lineage, holder) = (Arc::clone(self), owner.clone());
         let lineage: LineageLookup =
-            Arc::new(move |reference| deliveries.lineage_for(&holder, reference));
+            Arc::new(move |reference| for_lineage.lineage_for(&holder, reference));
+        let (for_names, holder) = (Arc::clone(self), owner.clone());
+        let names: GroupNames = Arc::new(move |group| for_names.names_for(&holder, group));
         let sink = host
-            .delivery(owner, lineage)
+            .delivery(owner, lineage, names)
             .await
             .ok_or(OwnedRefusal::Host)?;
         self.state.lock().sinks.entry(owner.clone()).or_insert(sink);
@@ -301,9 +374,14 @@ impl Deliveries {
             })
             .collect();
         let lineage_ref = format!("l-{batch}");
-        state
-            .lineages
-            .insert(lineage_ref.clone(), (owner.clone(), lineage));
+        let state = &mut *state;
+        State::retain(
+            &mut state.lineages,
+            &mut state.next_seq,
+            owner,
+            lineage_ref.clone(),
+            lineage,
+        );
         state.batches.insert(
             batch,
             Batch {
@@ -337,15 +415,75 @@ impl Deliveries {
 
     pub(super) fn lineage_for(&self, owner: &OwnerKey, lineage_ref: &str) -> Option<LineageSet> {
         let state = self.state.lock();
-        let (holder, lineage) = state.lineages.get(lineage_ref)?;
-        (holder == owner).then(|| lineage.clone())
+        let kept = state.lineages.get(lineage_ref)?;
+        (kept.owner == *owner).then(|| kept.value.clone())
+    }
+
+    /// The operator's words for the group `group` of `owner`, if it was one of its own.
+    pub(super) fn names_for(&self, owner: &OwnerKey, group: &str) -> Option<String> {
+        let state = self.state.lock();
+        let kept = state.group_names.get(group)?;
+        (kept.owner == *owner).then(|| kept.value.clone())
+    }
+
+    /// The message id of a declared member, as the request id of a follow-up.
+    pub(super) fn message_of(&self, key: &MemberKey) -> Option<MessageId> {
+        let state = self.state.lock();
+        let batch = state.batches.get(&key.batch)?;
+        Some(batch.members.get(key.index)?.message.clone())
+    }
+
+    /// How many lineages and group names are kept, for the bound's test.
+    #[cfg(test)]
+    pub(super) fn retained(&self) -> (usize, usize) {
+        let state = self.state.lock();
+        (state.lineages.len(), state.group_names.len())
+    }
+
+    /// Whether the result of the child `handle` is held back (ended, its group not yet
+    /// released) and when a group carrying it was last handed to the tab.
+    pub(super) fn hold_state(&self, handle: &str) -> (bool, Option<Instant>) {
+        let state = self.state.lock();
+        let held = state.batches.values().any(|batch| {
+            batch.members.iter().any(|member| {
+                member.result.is_some()
+                    && !member.sent
+                    && member
+                        .bound
+                        .as_ref()
+                        .is_some_and(|bound| bound.handle == handle)
+            })
+        });
+        let released = self.released.lock();
+        match released.get(handle) {
+            // Its group is still in the tab's queue: the result is not yet delivered.
+            Some((_, None)) => (true, None),
+            Some((_, Some(at))) => (held, Some(*at)),
+            None => (held, None),
+        }
+    }
+
+    /// Forget when a child's group was released: its handle is gone.
+    pub(super) fn forget_release(&self, handle: &str) {
+        self.released.lock().remove(handle);
+    }
+
+    /// Forget a batch registered for work that did not happen.
+    pub(super) fn discard(&self, key: &MemberKey) {
+        let mut state = self.state.lock();
+        state.batches.remove(&key.batch);
+        state.lineages.remove(&format!("l-{}", key.batch));
     }
 
     /// Forget everything of an owner whose session ended; nothing is delivered for it.
     pub(super) fn end_owner(&self, owner: &OwnerKey) {
         let mut state = self.state.lock();
         state.batches.retain(|_, batch| batch.owner != *owner);
-        state.lineages.retain(|_, (holder, _)| *holder != *owner);
+        state.lineages.retain(|_, kept| kept.owner != *owner);
+        state.group_names.retain(|_, kept| kept.owner != *owner);
+        self.released
+            .lock()
+            .retain(|_, (holder, _)| holder != owner);
         state.sinks.remove(owner);
     }
 
@@ -353,6 +491,8 @@ impl Deliveries {
         let mut state = self.state.lock();
         state.batches.clear();
         state.lineages.clear();
+        state.group_names.clear();
+        self.released.lock().clear();
         state.sinks.clear();
     }
 
@@ -525,19 +665,29 @@ impl Deliveries {
         let mut sent = Vec::new();
         for outgoing in groups {
             let mut members = Vec::new();
-            let mut handles = Vec::new();
+            let mut carried: Vec<(String, String)> = Vec::new();
             for snapshot in &outgoing.members {
+                let handle = snapshot
+                    .bound
+                    .as_ref()
+                    .map_or("(unregistered)", |bound| bound.handle.as_str());
                 match &snapshot.result {
                     ExecutionOutcome::Finished(outcome) => {
-                        let Some(item) = self
-                            .result_item(&context, sink.as_ref(), snapshot, outcome)
-                            .await
+                        let (statement, text) = self.result_parts(snapshot, outcome).await;
+                        let Some(item) = Self::result_item(&context, sink.as_ref(), snapshot, text)
                         else {
+                            sink.notify(format!(
+                                "A background task finished but its result could not be queued \
+                                 as a message. Read it with read_task_output ({handle})."
+                            ));
                             continue;
                         };
-                        if let Some(bound) = &snapshot.bound {
-                            handles.push(bound.handle.clone());
-                        }
+                        carried.push((snapshot.description.clone(), handle.to_owned()));
+                        // The host's statement stands outside the child's block, in its slot.
+                        members.push(GroupMember::Fact(SupervisorFact::ChildResult {
+                            member: snapshot.message.clone(),
+                            text: statement,
+                        }));
                         members.push(GroupMember::Item(item));
                     }
                     ExecutionOutcome::Refused(reason) => {
@@ -554,6 +704,7 @@ impl Deliveries {
                     }
                 }
             }
+            let handles: Vec<&str> = carried.iter().map(|(_, handle)| handle.as_str()).collect();
             let Ok(id) = GroupId::parse(outgoing.id.clone()) else {
                 continue;
             };
@@ -567,10 +718,22 @@ impl Deliveries {
                 Ok(group) => group,
                 Err(error) => {
                     tracing::warn!(%error, "An owned result group was not well formed");
+                    // A group with no item left was already told, item by item.
+                    if !matches!(error, GroupError::NoItems) {
+                        sink.notify(format!(
+                            "Background task results could not be queued as a group. Read them \
+                             with read_task_output ({}).",
+                            handles.join(", ")
+                        ));
+                    }
                     continue;
                 }
             };
-            let reason = match sink.submit(group.clone()) {
+            self.remember_names(&owner, &outgoing.id, &carried);
+            let consumed = self.remember_release(&owner, &outgoing.members);
+            let submitted = sink.submit(group.clone());
+            sink.on_consumed(&group, consumed);
+            let reason = match submitted {
                 Ok(GroupSubmission {
                     outcome: GroupOutcome::Refused(reason),
                     ..
@@ -590,16 +753,69 @@ impl Deliveries {
         sent
     }
 
-    /// The item of one finished child: its outcome, the last 8 KiB of its output read
-    /// directly from the spool, and the scoped handle for the rest.
-    async fn result_item(
-        &self,
+    /// A group that carried these children's results was handed to the tab: until it leaves
+    /// the tab's queue the handles are kept, and `consumed` (run by the sink then) starts
+    /// their keep-time.
+    fn remember_release(&self, owner: &OwnerKey, members: &[Snapshot]) -> Consumed {
+        let handles: Vec<String> = members
+            .iter()
+            .filter_map(|member| member.bound.as_ref())
+            .map(|bound| bound.handle.clone())
+            .collect();
+        {
+            let mut released = self.released.lock();
+            for handle in &handles {
+                released.insert(handle.clone(), (owner.clone(), None));
+            }
+        }
+        let (released, clock, owner) = (
+            Arc::clone(&self.released),
+            Arc::clone(&self.clock),
+            owner.clone(),
+        );
+        Box::new(move || {
+            let now = clock.now();
+            let mut released = released.lock();
+            for handle in handles {
+                // Only a handle still waiting for it: one forgotten meanwhile stays forgotten.
+                if let Some(entry) = released.get_mut(&handle)
+                    && entry.0 == owner
+                {
+                    entry.1 = Some(now);
+                }
+            }
+        })
+    }
+
+    /// Keep the operator's words for a group, for a wake that does not start.
+    fn remember_names(&self, owner: &OwnerKey, group: &str, carried: &[(String, String)]) {
+        let named: Vec<String> = carried
+            .iter()
+            .map(|(description, handle)| format!("{description} ({handle})"))
+            .collect();
+        let text = match named.len() {
+            0 => return,
+            1 => format!("Background task {} finished, but", named[0]),
+            _ => format!("Background tasks {} finished, but", named.join(", ")),
+        };
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        State::retain(
+            &mut state.group_names,
+            &mut state.next_seq,
+            owner,
+            group.to_owned(),
+            text,
+        );
+    }
+
+    /// The item of one finished child. Its body is what the child wrote and nothing else.
+    fn result_item(
         context: &ItemContext<'_>,
         sink: &dyn OwnedDelivery,
         snapshot: &Snapshot,
-        outcome: &MemberOutcome,
+        body: String,
     ) -> Option<VerifiedItem> {
-        let body = self.result_body(snapshot, outcome).await;
         let item = ConversationItem::new(ItemParts {
             intent: DeliveryIntent::Text,
             thread: context.thread.clone(),
@@ -621,7 +837,10 @@ impl Deliveries {
         })
     }
 
-    async fn result_body(&self, snapshot: &Snapshot, outcome: &MemberOutcome) -> String {
+    /// What a finished child leaves: the host's statement (handle, outcome, spend and how
+    /// much of the output follows) and the child's own text, the last 8 KiB of its output read
+    /// directly from the spool.
+    async fn result_parts(&self, snapshot: &Snapshot, outcome: &MemberOutcome) -> (String, String) {
         let handle = snapshot
             .bound
             .as_ref()
@@ -633,43 +852,54 @@ impl Deliveries {
             MemberEnd::Cancelled => "was cancelled",
             MemberEnd::Abandoned => "ended without a final status",
         };
-        let mut body = format!(
-            "Background task {handle} (\"{}\") {verb}.\nSpend: {}.\n",
+        let mut statement = format!(
+            "Background task {handle} (\"{}\") {verb}. Spend: {}.",
             snapshot.description, outcome.spend
         );
+        if outcome.end == MemberEnd::Completed {
+            statement.push_str(&format!(
+                " Follow up within {KEEP_MINUTES} minutes (task with task_id \"{handle}\" and a \
+                 prompt); after that it expires."
+            ));
+        }
         if outcome.is_error && outcome.end == MemberEnd::Completed {
             if let Some(problem) = outcome.content.lines().next() {
-                body.push_str(problem);
-                body.push('\n');
+                statement.push(' ');
+                statement.push_str(problem);
             }
         }
         let read = match &snapshot.bound {
             Some(bound) => self.spool.read_file_tail(&bound.spool_id, TAIL_BYTES).await,
             None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
         };
-        match read {
-            Ok((text, total)) if text.is_empty() && total == 0 => {
-                body.push_str("It produced no output.");
+        let none = "(no output)".to_owned();
+        let text = match read {
+            Ok((text, total)) if text.trim().is_empty() && total == 0 => {
+                statement.push_str(" It produced no output.");
+                none
             }
             Ok((text, total)) => {
                 if total as usize > text.len() {
-                    body.push_str(&format!(
-                        "Output (the last {} of {total} bytes; read the rest with \
-                         read_task_output task_id \"{handle}\"):\n",
+                    statement.push_str(&format!(
+                        " The output below is the last {} of {total} bytes; read the rest with \
+                         read_task_output task_id \"{handle}\".",
                         text.len()
                     ));
-                } else {
-                    body.push_str(&format!("Output ({total} bytes):\n"));
                 }
-                body.push_str(&text);
+                if text.trim().is_empty() { none } else { text }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                body.push_str("It produced no output.");
+                statement.push_str(" It produced no output.");
+                none
             }
-            Err(_) => body.push_str(&format!(
-                "Its output could not be read back now; try read_task_output task_id \"{handle}\"."
-            )),
-        }
-        body
+            Err(_) => {
+                statement.push_str(&format!(
+                    " Its output could not be read back now; try read_task_output task_id \
+                     \"{handle}\"."
+                ));
+                none
+            }
+        };
+        (statement, text)
     }
 }

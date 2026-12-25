@@ -42,6 +42,10 @@ impl HostPaths {
             data_dir.join("auth.json"),
             data_dir.join("auth.json.tmp"),
             data_dir.join("session-stores"),
+            // Story 27.2: the output of owned background tasks stays with its owner's tools.
+            data_dir
+                .join("spool")
+                .join(crate::infrastructure::subagent::spool::PROTECTED_DIR),
         ]
     }
 
@@ -1901,6 +1905,17 @@ mod tests {
             !exposed.denies_session_store_reads(namespace),
             "a path a command can still read that contains the store defeats the denial"
         );
+    }
+
+    #[test]
+    fn the_default_deny_set_names_the_protected_task_spool() {
+        let paths = HostPaths::credential_paths(Path::new("/data"));
+        assert!(
+            paths.contains(&PathBuf::from("/data/spool/protected")),
+            "{paths:?}"
+        );
+        // The ordinary spool of foreground tasks is not part of it.
+        assert!(!paths.contains(&PathBuf::from("/data/spool")), "{paths:?}");
     }
 
     #[test]

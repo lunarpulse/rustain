@@ -3,10 +3,11 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::owned_tasks::{
-    BackgroundBatch, ExecutionOutcome, MemberKey, OwnedTabHost, OwnedTaskPolicy, OwnerTasks,
+    BackgroundBatch, CompletedTarget, EXPIRED_TEXT, ExecutionOutcome, FollowUpError, KEEP_MINUTES,
+    MemberKey, MemberSlot, OwnedTabHost, OwnedTaskPolicy, OwnerTasks, RequestId, Target,
     TaskRequest, WakeMode, cancel_and_drain,
 };
-use crate::domain::models::owned_work::{LineageSet, OwnedRefusal};
+use crate::domain::models::owned_work::{LineageSet, OwnedRefusal, WorkPermit};
 use crate::domain::models::{
     AgentId, AgentLaunchSpec, Capability, CapabilityError, CapabilityFlag, CapabilityId,
     CapabilityToken, ModelTier, NodeState, ProviderCapabilities, SubagentError, ToolResult,
@@ -18,6 +19,7 @@ use crate::domain::ports::{
 };
 use crate::domain::services::launch_spec_builder::LaunchSpecBuilder;
 use crate::infrastructure::subagent::owned_funding::{OwnedFunding, OwnedLaunch};
+use crate::infrastructure::subagent::park_slot::ParkSlot;
 use crate::infrastructure::subagent::protected_ids::{ProtectedNamespace, names_a_path};
 
 /// The one answer to every attempt to reach protected output without being its
@@ -37,6 +39,256 @@ fn refused(content: impl Into<String>) -> ToolResult {
 
 fn launch_refused(reason: impl std::fmt::Display) -> ToolResult {
     refused(format!("Subagent launch refused: {reason}"))
+}
+
+type Authority = Arc<tokio::sync::RwLock<Option<(Arc<dyn AuthorityProvider>, CapabilityToken)>>>;
+
+/// Validate `want` against the grant an owned call carries, scoped to the agent the grant
+/// belongs to. Fails closed when no authority is bound.
+async fn grant_valid(
+    authority: &Authority,
+    grant: &CapabilityToken,
+    want: CapabilityFlag,
+) -> Result<(), crate::domain::ports::AuthorityError> {
+    let bound = authority.read().await.clone();
+    match bound {
+        Some((authority, _)) => authority.validate(grant, &want, &grant.scope).await,
+        None => Err(crate::domain::ports::AuthorityError::Denied { flag: want }),
+    }
+}
+
+/// Launch one child counted under the launching session, with `ctx` (when there is one)
+/// available to the runner's entry.
+async fn start_child(
+    runner: &Arc<dyn crate::domain::ports::SubagentRunner>,
+    spec: AgentLaunchSpec,
+    cancel: CancellationToken,
+    attempt: AgentId,
+    conversation_id: &str,
+    ctx: Option<LaunchContext>,
+) -> Result<crate::domain::models::TaskHandle, SubagentError> {
+    let launch = runner.launch(spec, cancel, None, attempt);
+    let launch = async {
+        match ctx {
+            Some(ctx) => scope_launch(ctx, launch).await,
+            None => launch.await,
+        }
+    };
+    if conversation_id.is_empty() {
+        launch.await
+    } else {
+        crate::domain::ports::LAUNCH_PARENT
+            .scope(format!("session:{conversation_id}"), launch)
+            .await
+    }
+}
+
+/// A successor attempt of a finished child, ready to start.
+struct SuccessorJob {
+    owner: OwnerKey,
+    spec: AgentLaunchSpec,
+    funding: OwnedFunding,
+    permit: WorkPermit,
+    lineage: LineageSet,
+    namespace: ProtectedNamespace,
+    attempt: AgentId,
+    park: Arc<ParkSlot>,
+    note: LedgerNote,
+    key: MemberKey,
+    alias: String,
+    previous: AgentId,
+    cancel: CancellationToken,
+    conversation_id: String,
+}
+
+/// Start a successor attempt under the child's own handle and account, link it to the
+/// attempt before it, and take it into supervision before anything is acknowledged. Whatever
+/// fails before that leaves the child as it was: it may be followed up again.
+async fn start_successor(
+    runner: Arc<dyn crate::domain::ports::SubagentRunner>,
+    registry: Arc<crate::infrastructure::subagent::NodeTree>,
+    owned: Arc<OwnerTasks>,
+    job: SuccessorJob,
+) -> Result<RequestId, FollowUpError> {
+    let SuccessorJob {
+        owner,
+        spec,
+        funding,
+        permit,
+        lineage,
+        namespace,
+        attempt,
+        park,
+        note,
+        key,
+        alias,
+        previous,
+        cancel,
+        conversation_id,
+    } = job;
+    let handle_key = namespace.handle().as_str().to_owned();
+    let undo = |owned: &OwnerTasks| {
+        owned.abort_follow_up(&handle_key);
+        owned.discard_batch(&key);
+    };
+    let ctx = LaunchContext::Counted {
+        lineage,
+        permit,
+        attachment: Some(Box::new(
+            OwnedLaunch::new(funding.clone(), namespace.clone()).parkable(Arc::clone(&park)),
+        )),
+    };
+    let launched = start_child(&runner, spec, cancel, attempt, &conversation_id, Some(ctx)).await;
+    let task = match launched {
+        Ok(task) => task,
+        Err(_) => {
+            undo(&owned);
+            return Err(FollowUpError::Refused(OwnedRefusal::Host));
+        }
+    };
+    if registry.status_rx(&task.agent_id).await.is_some()
+        && registry
+            .link_successor(&previous, &task.agent_id, alias)
+            .await
+            .is_err()
+    {
+        cancel_and_drain(task).await;
+        undo(&owned);
+        return Err(FollowUpError::Refused(OwnedRefusal::Host));
+    }
+    let adopted = owned.adopt_successor(&owner, &namespace, task, funding, note, key.clone(), park);
+    if let Err(failure) = adopted {
+        cancel_and_drain(failure.handle).await;
+        owned.discard_batch(&key);
+        return Err(FollowUpError::Refused(failure.refusal));
+    }
+    owned.seal_batch(&key).await;
+    owned.request_id(&key).ok_or(FollowUpError::Uncertain)
+}
+
+/// One member of a background batch, ready to start.
+struct LaunchItem {
+    description: String,
+    spec: AgentLaunchSpec,
+    funding: OwnedFunding,
+    slot: MemberSlot,
+    permit: WorkPermit,
+}
+
+/// What a launch phase did.
+struct LaunchReport {
+    /// Handle and description of every child that started.
+    started: Vec<(String, String)>,
+    /// Why the batch stopped early, if it did.
+    stopped: Option<String>,
+    /// Members after the one that stopped it.
+    unstarted: usize,
+}
+
+/// The launch phase of a background batch: everything after the whole batch was validated,
+/// funded and registered. It owns what it needs, so it can run as a task of its own.
+struct LaunchRun {
+    runner: Arc<dyn crate::domain::ports::SubagentRunner>,
+    owned: Arc<OwnerTasks>,
+    authority: Authority,
+    call: OwnedCall,
+    cancel: CancellationToken,
+    lineage: LineageSet,
+    conversation_id: String,
+    keys: Vec<MemberKey>,
+    work: std::collections::VecDeque<LaunchItem>,
+}
+
+impl LaunchRun {
+    async fn run(mut self) -> LaunchReport {
+        let mut started = Vec::new();
+        let mut stopped: Option<String> = None;
+        let mut refused_here: Option<MemberKey> = None;
+        while let Some(item) = self.work.pop_front() {
+            let LaunchItem {
+                description,
+                spec,
+                funding,
+                slot,
+                permit,
+            } = item;
+            let this = slot.member.clone();
+            // Cancellation and the grant are rechecked for every slot.
+            let recheck = if self.cancel.is_cancelled() || self.call.session_cancel.is_cancelled() {
+                Some("cancelled before it started".to_owned())
+            } else {
+                grant_valid(&self.authority, &self.call.grant, CapabilityFlag::Spawn)
+                    .await
+                    .err()
+                    .map(|err| format!("rejected by authority: {err}"))
+            };
+            if let Some(reason) = recheck {
+                permit.refund_pre_effect();
+                self.owned.release_slots([&slot]);
+                stopped = Some(reason);
+                refused_here = this;
+                break;
+            }
+            let ctx = LaunchContext::Counted {
+                lineage: self.lineage.clone(),
+                permit,
+                attachment: Some(Box::new(
+                    OwnedLaunch::new(funding.clone(), slot.namespace.clone())
+                        .parkable(Arc::clone(&slot.park)),
+                )),
+            };
+            let launched = start_child(
+                &self.runner,
+                spec,
+                self.call.session_cancel.child_token(),
+                slot.attempt.clone(),
+                &self.conversation_id,
+                Some(ctx),
+            )
+            .await;
+            let handle = match launched {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.owned.release_slots([&slot]);
+                    stopped = Some(map_subagent_error(error).content);
+                    refused_here = this;
+                    break;
+                }
+            };
+            match self.owned.adopt(slot, handle, funding) {
+                Ok(id) => started.push((id.as_str().to_owned(), description)),
+                Err(failure) => {
+                    cancel_and_drain(failure.handle).await;
+                    stopped = Some(failure.refusal.to_string());
+                    refused_here = this;
+                    break;
+                }
+            }
+        }
+        // A definite refusal before a member's effect gives its unit back. Every member that
+        // did not start is told to the owner as a host fact in its declared slot.
+        let unstarted = self.work.len();
+        let mut unlaunched: Vec<MemberKey> = refused_here.into_iter().collect();
+        for item in self.work.drain(..) {
+            item.permit.refund_pre_effect();
+            self.owned.release_slots([&item.slot]);
+            unlaunched.extend(item.slot.member);
+        }
+        let why = stopped.as_deref().unwrap_or("it was not started");
+        for key in unlaunched {
+            self.owned
+                .finish_member(&key, ExecutionOutcome::Refused(why.to_owned()))
+                .await;
+        }
+        if let Some(first) = self.keys.first() {
+            self.owned.seal_batch(first).await;
+        }
+        LaunchReport {
+            started,
+            stopped,
+            unstarted,
+        }
+    }
 }
 
 #[cfg(feature = "session-visit")]
@@ -569,8 +821,20 @@ impl SubagentProvider {
     }
 
     /// Story 27.2: allow owned background tasks under an explicit policy.
-    pub(crate) fn with_owned_policy(mut self, policy: OwnedTaskPolicy) -> Self {
-        self.owned = Some(Arc::new(OwnerTasks::new(policy, self.settlement())));
+    pub(crate) fn with_owned_policy(self, policy: OwnedTaskPolicy) -> Self {
+        self.with_owned_policy_on(
+            policy,
+            Arc::new(crate::domain::clock::SystemClock::default()),
+        )
+    }
+
+    /// [`Self::with_owned_policy`] with the clock that times how long a settled child is kept.
+    pub(crate) fn with_owned_policy_on(
+        mut self,
+        policy: OwnedTaskPolicy,
+        clock: Arc<dyn crate::domain::clock::Clock>,
+    ) -> Self {
+        self.owned = Some(Arc::new(OwnerTasks::new(policy, self.settlement(), clock)));
         self
     }
 
@@ -665,18 +929,27 @@ impl CapabilityProvider for SubagentProvider {
                     tool: "task".into(),
                 },
                 name: "task".into(),
-                description: "Dispatch an isolated subagent task and return the final result text (bounded 8 KB tail).".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "description": { "type": "string", "description": "Short description of the task" },
-                        "prompt": { "type": "string", "description": "Full prompt to send to the subagent" },
-                        "subagent_type": { "type": "string", "description": "Agent definition name (from .claude/agents/); omit for default worker" },
-                        "task_id": { "type": "string", "description": "Optional session id for resuming a prior task" },
-                        "tier_hint": { "type": "string", "description": "Optional model tier hint (e.g. 'cheap', 'flagship')" }
-                    },
-                    "required": ["description", "prompt"]
-                }),
+                // Only a session whose operator opted in to background tasks is told of them.
+                description: if self.owned.is_some() {
+                    super::owned_profile::task_description()
+                } else {
+                    "Dispatch an isolated subagent task and return the final result text (bounded 8 KB tail).".into()
+                },
+                input_schema: if self.owned.is_some() {
+                    super::owned_profile::task_schema()
+                } else {
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "description": { "type": "string", "description": "Short description of the task" },
+                            "prompt": { "type": "string", "description": "Full prompt to send to the subagent" },
+                            "subagent_type": { "type": "string", "description": "Agent definition name (from .claude/agents/); omit for default worker" },
+                            "task_id": { "type": "string", "description": "Optional session id for resuming a prior task" },
+                            "tier_hint": { "type": "string", "description": "Optional model tier hint (e.g. 'cheap', 'flagship')" }
+                        },
+                        "required": ["description", "prompt"]
+                    })
+                },
                 parallel_safe: true,
             },
             Capability {
@@ -775,7 +1048,9 @@ impl SubagentProvider {
             TaskRequest::Background(batch) => {
                 self.invoke_background(batch, input, cancel, call).await
             }
-            TaskRequest::FollowUp(handle) => Ok(self.refuse_follow_up(&handle, call)),
+            TaskRequest::FollowUp { handle, prompt } => Ok(self
+                .invoke_follow_up(&handle, prompt, input, cancel, call)
+                .await),
         }
     }
 
@@ -809,21 +1084,226 @@ impl SubagentProvider {
         self.invoke_task(input, cancel, call).await
     }
 
-    /// A reserved task id names an owned child. Following one up is not offered
-    /// in this slice; only its owner is told so, everybody else gets the one
-    /// uniform denial.
-    fn refuse_follow_up(&self, handle: &str, call: Option<&OwnedCall>) -> ToolResult {
-        let owns = match (self.owned.as_ref(), call) {
-            (Some(owned), Some(call)) => owned
-                .authorize(&call.owner, &call.grant.id, handle)
-                .is_some(),
-            _ => false,
-        };
-        if owns {
-            refused("Following up a background task is not available yet.")
-        } else {
-            refused(PROTECTED_DENIAL)
+    /// The delegation lineage a call spends from: the operator turn's own (seeded by its first
+    /// counted launch) or the one a result-driven turn carries; with none, nothing starts.
+    fn call_lineage(owned: &OwnerTasks, call: &OwnedCall) -> Result<LineageSet, ToolResult> {
+        match &call.origin {
+            WorkOrigin::Operator(cell) => Ok(cell
+                .get_or_init(|| LineageSet::seed(owned.policy().lineage_work_limit))
+                .clone()),
+            WorkOrigin::Result(Some(lineage)) => Ok(lineage.clone()),
+            WorkOrigin::Result(None) => Err(launch_refused(OwnedRefusal::Lineage)),
         }
+    }
+
+    /// `task(task_id: <handle>, prompt)`: give an owned child a new request. A reserved task id
+    /// names an owned child; everything a stranger could learn from is behind the owner check,
+    /// which answers with the one uniform denial.
+    async fn invoke_follow_up(
+        &self,
+        handle: &str,
+        prompt: Option<String>,
+        mut input: serde_json::Value,
+        cancel: CancellationToken,
+        call: Option<&OwnedCall>,
+    ) -> ToolResult {
+        let (Some(owned), Some(call)) = (self.owned.as_ref(), call) else {
+            return refused(PROTECTED_DENIAL);
+        };
+        if owned
+            .authorize(&call.owner, &call.grant.id, handle)
+            .is_none()
+        {
+            if owned.was_expired(&call.owner, &call.grant.id, handle) {
+                return refused(EXPIRED_TEXT);
+            }
+            return refused(PROTECTED_DENIAL);
+        }
+        let Some(prompt) = prompt else {
+            return refused("Missing 'prompt'");
+        };
+        if cancel.is_cancelled() || call.session_cancel.is_cancelled() {
+            return refused("Follow-up cancelled.");
+        }
+        if let Err(err) = self
+            .validate_grant(&call.grant, CapabilityFlag::Spawn)
+            .await
+        {
+            return refused(format!("Subagent launch rejected by authority: {err}"));
+        }
+        let mut inputs = match Self::take_call_inputs(&mut input, None) {
+            Ok(inputs) => inputs,
+            Err(refusal) => return refusal,
+        };
+        // A follow-up runs under the restrictions of the call that makes it.
+        inputs.parent = call.restrictions.clone();
+        let lineage = match Self::call_lineage(owned, call) {
+            Ok(lineage) => lineage,
+            Err(refusal) => return refusal,
+        };
+        if let Err(refusal) = owned.ensure_delivery(&call.owner).await {
+            return launch_refused(refusal);
+        }
+        let target = match owned.begin_follow_up(call, handle) {
+            Ok(target) => target,
+            Err(error) => return refused(Self::follow_up_refusal(handle, error)),
+        };
+        let result = match target {
+            Target::Parked(parked) => {
+                let Some(permit) = lineage.reserve(1).ok().and_then(|mut p| p.pop()) else {
+                    return launch_refused(OwnedRefusal::Lineage);
+                };
+                // The claim runs as a task of its own: a turn cancelled while it is awaited
+                // cannot leave the handoff half done.
+                let (owned, owner) = (Arc::clone(owned), call.owner.clone());
+                tokio::spawn(async move {
+                    owned
+                        .claim_parked(&owner, parked, prompt, permit, lineage)
+                        .await
+                })
+                .await
+                .unwrap_or(Err(FollowUpError::Uncertain))
+            }
+            Target::Completed(done) => {
+                let job = self
+                    .prepare_successor(call, owned, &done, &prompt, &inputs, lineage)
+                    .await;
+                match job {
+                    Ok(job) => {
+                        let runner = Arc::clone(&self.runner);
+                        let registry = Arc::clone(&self.registry);
+                        let owned = Arc::clone(owned);
+                        tokio::spawn(start_successor(runner, registry, owned, job))
+                            .await
+                            .unwrap_or(Err(FollowUpError::Uncertain))
+                    }
+                    Err(refusal) => {
+                        owned.abort_follow_up(handle);
+                        return refusal;
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(request) => ToolResult {
+                tool_use_id: String::new(),
+                content: format!(
+                    "Follow-up accepted for {handle}; request {}. Its answer arrives as a new \
+                     result for this task.",
+                    request.as_str()
+                ),
+                is_error: false,
+                images: Vec::new(),
+            },
+            Err(error) => refused(Self::follow_up_refusal(handle, error)),
+        }
+    }
+
+    /// What the owner is told when a follow-up of `handle` was refused. A task that did not
+    /// complete is named by its read, which stays open until it expires.
+    fn follow_up_refusal(handle: &str, error: FollowUpError) -> String {
+        match error {
+            FollowUpError::Ended(_) => format!(
+                "Follow-up of {handle} refused: {error}. Read it with read_task_output task_id \
+                 \"{handle}\"."
+            ),
+            _ => format!("Follow-up refused: {error}"),
+        }
+    }
+
+    /// Everything a successor attempt needs before anything starts: its spec (the earlier
+    /// output as marked context), its funding from the same account, one unit of work and its
+    /// declared member. Nothing here has an effect that is not undone on a refusal.
+    async fn prepare_successor(
+        &self,
+        call: &OwnedCall,
+        owned: &Arc<OwnerTasks>,
+        done: &CompletedTarget,
+        prompt: &str,
+        inputs: &CallInputs,
+        lineage: LineageSet,
+    ) -> Result<SuccessorJob, ToolResult> {
+        let (subagent_type, tier_hint, description) = match &done.input {
+            Some(input) => (
+                input.subagent_type.clone(),
+                input.tier_hint.clone(),
+                input.description.clone(),
+            ),
+            None => (None, None, "task".to_owned()),
+        };
+        let resolved = self
+            .resolve_launch(
+                subagent_type.as_deref(),
+                tier_hint.as_deref(),
+                &inputs.conversation_id,
+                inputs.parent_ctx_tokens,
+            )
+            .await?;
+        // The earlier attempt's output rides as marked context, bounded however long it was.
+        let earlier = match self.spool.read_file_tail(&done.spool_id, 256 * 1024).await {
+            Ok((text, total)) if total as usize > text.len() => {
+                format!("[earlier output omitted]\n{text}")
+            }
+            Ok((text, _)) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Err(refused("Cannot inherit the earlier attempt's output.")),
+        };
+        let framed = if earlier.is_empty() {
+            prompt.to_owned()
+        } else {
+            format!(
+                "<predecessor-transcript>\n{earlier}\n</predecessor-transcript>\n\n\
+                 Follow-up request:\n{prompt}"
+            )
+        };
+        let built = self.build_launch(resolved, &framed, inputs)?;
+        let prior: &(dyn std::any::Any + Send + Sync) = &done.funding;
+        let funding = match self.runner.preflight_owned(call, &built.spec, Some(prior)) {
+            Ok(funding) => match funding.downcast::<OwnedFunding>() {
+                Ok(funding) => *funding,
+                Err(_) => return Err(launch_refused(OwnedRefusal::Host)),
+            },
+            Err(refusal) => return Err(launch_refused(refusal)),
+        };
+        let permit = lineage
+            .reserve(1)
+            .ok()
+            .and_then(|mut permits| permits.pop())
+            .ok_or_else(|| launch_refused(OwnedRefusal::Lineage))?;
+        let key = match owned.open_follow_up(
+            &call.owner,
+            &format!("follow-up: {description}"),
+            lineage.clone(),
+        ) {
+            Ok(key) => key,
+            Err(refusal) => {
+                permit.refund_pre_effect();
+                return Err(launch_refused(refusal));
+            }
+        };
+        Ok(SuccessorJob {
+            owner: call.owner.clone(),
+            spec: built.spec,
+            funding,
+            permit,
+            lineage,
+            namespace: done.namespace.renewed(),
+            attempt: AgentId::new(),
+            park: ParkSlot::new(),
+            note: LedgerNote {
+                conversation_id: inputs.conversation_id.clone(),
+                routed: built.routed,
+                prompt_len: prompt.len(),
+                model: built.effective_model,
+                tier: built.tier,
+                parent_ctx_tokens: inputs.parent_ctx_tokens,
+            },
+            key,
+            alias: done.alias.clone(),
+            previous: done.attempt.clone(),
+            cancel: call.session_cancel.child_token(),
+            conversation_id: inputs.conversation_id.clone(),
+        })
     }
 
     /// Q-6 AC3: the per-call context in the input JSON is written only by
@@ -1007,20 +1487,7 @@ impl SubagentProvider {
         conversation_id: &str,
         ctx: Option<LaunchContext>,
     ) -> Result<crate::domain::models::TaskHandle, SubagentError> {
-        let launch = self.runner.launch(spec, cancel, None, attempt);
-        let launch = async {
-            match ctx {
-                Some(ctx) => scope_launch(ctx, launch).await,
-                None => launch.await,
-            }
-        };
-        if conversation_id.is_empty() {
-            launch.await
-        } else {
-            crate::domain::ports::LAUNCH_PARENT
-                .scope(format!("session:{conversation_id}"), launch)
-                .await
-        }
+        start_child(&self.runner, spec, cancel, attempt, conversation_id, ctx).await
     }
 
     /// The launch scope of a blocking task. Operator work is ordinary; work
@@ -1077,12 +1544,9 @@ impl SubagentProvider {
             Err(refusal) => return Ok(refusal),
         };
         inputs.parent = call.restrictions.clone();
-        let lineage = match &call.origin {
-            WorkOrigin::Operator(cell) => cell
-                .get_or_init(|| LineageSet::seed(owned.policy().lineage_work_limit))
-                .clone(),
-            WorkOrigin::Result(Some(lineage)) => lineage.clone(),
-            WorkOrigin::Result(None) => return Ok(launch_refused(OwnedRefusal::Lineage)),
+        let lineage = match Self::call_lineage(owned, call) {
+            Ok(lineage) => lineage,
+            Err(refusal) => return Ok(refusal),
         };
         // The owner's results need a way back before anything starts.
         if let Err(refusal) = owned.ensure_delivery(&call.owner).await {
@@ -1155,90 +1619,43 @@ impl SubagentProvider {
                 return Ok(launch_refused(refusal));
             }
         };
-        for (slot, key) in slots.iter_mut().zip(&keys) {
+        for ((slot, key), member) in slots.iter_mut().zip(&keys).zip(&batch.members) {
             slot.member = Some(key.clone());
+            slot.input = Some(member.clone());
         }
 
-        let mut work: std::collections::VecDeque<_> = prepared
-            .into_iter()
-            .zip(slots.into_iter().zip(permits))
-            .collect();
-        let mut started: Vec<(String, &str)> = Vec::new();
-        let mut stopped: Option<String> = None;
-        let mut refused_here: Option<MemberKey> = None;
-        while let Some(((member, spec, funding), (slot, permit))) = work.pop_front() {
-            let this = slot.member.clone();
-            // Cancellation and the grant are rechecked for every slot.
-            let recheck = if cancel.is_cancelled() || call.session_cancel.is_cancelled() {
-                Some("cancelled before it started".to_owned())
-            } else {
-                self.validate_grant(&call.grant, CapabilityFlag::Spawn)
-                    .await
-                    .err()
-                    .map(|err| format!("rejected by authority: {err}"))
-            };
-            if let Some(reason) = recheck {
-                permit.refund_pre_effect();
-                owned.release_slots([&slot]);
-                stopped = Some(reason);
-                refused_here = this;
-                break;
-            }
-            let ctx = LaunchContext::Counted {
-                lineage: lineage.clone(),
-                permit,
-                attachment: Some(Box::new(OwnedLaunch {
-                    funding: funding.clone(),
-                    namespace: slot.namespace.clone(),
-                })),
-            };
-            let launched = self
-                .launch_child(
+        // From here the batch runs as a task of its own: a turn cancelled while this call is
+        // awaited cannot leave a reserved slot, an unadopted child or an unsealed batch behind.
+        let run = LaunchRun {
+            runner: Arc::clone(&self.runner),
+            owned: Arc::clone(owned),
+            authority: Arc::clone(&self.authority),
+            call: call.clone(),
+            cancel: cancel.clone(),
+            lineage,
+            conversation_id: inputs.conversation_id.clone(),
+            keys,
+            work: prepared
+                .into_iter()
+                .zip(slots.into_iter().zip(permits))
+                .map(|((member, spec, funding), (slot, permit))| LaunchItem {
+                    description: member.description.clone(),
                     spec,
-                    call.session_cancel.child_token(),
-                    slot.attempt.clone(),
-                    &inputs.conversation_id,
-                    Some(ctx),
-                )
-                .await;
-            let handle = match launched {
-                Ok(handle) => handle,
-                Err(error) => {
-                    owned.release_slots([&slot]);
-                    stopped = Some(map_subagent_error(error).content);
-                    refused_here = this;
-                    break;
-                }
-            };
-            match owned.adopt(slot, handle, funding) {
-                Ok(id) => started.push((id.as_str().to_owned(), member.description.as_str())),
-                Err(failure) => {
-                    cancel_and_drain(failure.handle).await;
-                    stopped = Some(failure.refusal.to_string());
-                    refused_here = this;
-                    break;
-                }
-            }
-        }
-        // A definite refusal before a member's effect gives its unit back. Every member that
-        // did not start is told to the owner as a host fact in its declared slot.
-        let unstarted = work.len();
-        let mut unlaunched: Vec<MemberKey> = refused_here.into_iter().collect();
-        for (_, (slot, permit)) in work {
-            permit.refund_pre_effect();
-            owned.release_slots([&slot]);
-            unlaunched.extend(slot.member);
-        }
-        let why = stopped.as_deref().unwrap_or("it was not started");
-        for key in unlaunched {
-            owned
-                .finish_member(&key, ExecutionOutcome::Refused(why.to_owned()))
-                .await;
-        }
-        if let Some(first) = keys.first() {
-            owned.seal_batch(first).await;
-        }
-
+                    funding,
+                    slot,
+                    permit,
+                })
+                .collect(),
+        };
+        let report = match tokio::spawn(run.run()).await {
+            Ok(report) => report,
+            Err(_) => return Ok(launch_refused("the launch did not finish")),
+        };
+        let LaunchReport {
+            started,
+            stopped,
+            unstarted,
+        } = report;
         if started.is_empty() {
             return Ok(launch_refused(
                 stopped.unwrap_or_else(|| "nothing was started".into()),
@@ -1255,6 +1672,11 @@ impl SubagentProvider {
         for (handle, description) in &started {
             content.push_str(&format!("\n- {handle}: {description}"));
         }
+        content.push_str(&format!(
+            "\nA task that completes keeps its handle for {KEEP_MINUTES} minutes after its result \
+             is delivered: follow up within {KEEP_MINUTES} minutes (task with task_id and \
+             prompt), or its slot is freed."
+        ));
         if let Some(reason) = stopped {
             content.push_str(&format!(
                 "\nNot started ({} task(s)): {reason}",
@@ -1657,6 +2079,9 @@ impl SubagentProvider {
             return Ok(refused(PROTECTED_DENIAL));
         }
         let Some(spool_id) = owned.authorize(&call.owner, &call.grant.id, task_id) else {
+            if owned.was_expired(&call.owner, &call.grant.id, task_id) {
+                return Ok(refused(EXPIRED_TEXT));
+            }
             return Ok(refused(PROTECTED_DENIAL));
         };
         self.read_spool(&spool_id, task_id, range, cancel).await
@@ -1721,11 +2146,7 @@ impl SubagentProvider {
         grant: &CapabilityToken,
         want: CapabilityFlag,
     ) -> Result<(), crate::domain::ports::AuthorityError> {
-        let authority = self.authority.read().await.clone();
-        match authority {
-            Some((authority, _)) => authority.validate(grant, &want, &grant.scope).await,
-            None => Err(crate::domain::ports::AuthorityError::Denied { flag: want }),
-        }
+        grant_valid(&self.authority, grant, want).await
     }
 
     async fn validate_authority(

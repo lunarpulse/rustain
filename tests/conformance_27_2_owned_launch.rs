@@ -707,10 +707,10 @@ impl Rig {
         let ctx = LaunchContext::Counted {
             lineage: lineage.clone(),
             permit,
-            attachment: Some(Box::new(OwnedLaunch {
-                funding: funding.clone(),
-                namespace: namespace.clone(),
-            })),
+            attachment: Some(Box::new(OwnedLaunch::new(
+                funding.clone(),
+                namespace.clone(),
+            ))),
         };
         scope_launch(ctx, self.runner.launch(spec, cancel, None, AgentId::new())).await
     }

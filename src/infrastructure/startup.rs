@@ -3145,6 +3145,29 @@ pub async fn run() -> Result<()> {
             };
             #[cfg(feature = "session-visit")]
             let subagent_provider = subagent_provider.with_session_history(session_history);
+            // Story 27.2: background tasks exist only where the operator's user profile opted
+            // in. This is the one interactive composition (`ask`, ACP and the daemon compose
+            // elsewhere and never reach here), so nothing else can switch them on.
+            let owned_selection = profile_resolver_arc
+                .resolve_active()
+                .map(|profile| profile.selection)
+                .unwrap_or_default();
+            let owned_policy = crate::adapters::subagent::owned_tasks::OwnedTaskPolicy::load(
+                &owned_selection,
+                &workspace_path,
+            );
+            for message in owned_policy.notices {
+                tracing::warn!("{message}");
+                let _ = event_bus.emit_domain(AppEvent::SystemNotice {
+                    conversation_id: None,
+                    level: NoticeLevel::Warning,
+                    message,
+                });
+            }
+            let subagent_provider = match owned_policy.policy {
+                Some(policy) => subagent_provider.with_owned_policy(policy),
+                None => subagent_provider,
+            };
             let subagent_provider = Arc::new(subagent_provider);
             subagent_provider
                 .set_authority(authority_provider.clone(), root_authority.clone())

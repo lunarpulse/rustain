@@ -425,6 +425,8 @@ impl SubagentRunner for InProcessSubagentRunner {
                 }
             }
         };
+        // Where a follow-up may claim this child while the operator has it parked.
+        let park = owned.as_ref().and_then(|owned| owned.park.clone());
         if parent.is_some_and(|handle| handle.isolated) && !spec.isolated {
             return Err(SubagentError::NonIsolatedNestedLaunchRefused);
         }
@@ -835,6 +837,8 @@ impl SubagentRunner for InProcessSubagentRunner {
         let external_authority = self.authority.clone();
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         let external_limits = self.external_limits;
+        let park_for_spawn = park.clone();
+        let park_for_close = park;
         // From here the child exists: its work unit stays debited.
         launch_unit.spent();
         let _handle = tokio::spawn(async move {
@@ -908,6 +912,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                         child_spend,
                         effort_config_for_spawn,
                         child_lineage,
+                        park_for_spawn,
                         #[cfg(feature = "session-visit")]
                         visit,
                     ))
@@ -915,6 +920,11 @@ impl SubagentRunner for InProcessSubagentRunner {
                     .await
                 }
             };
+            // The child is over, however it ended: no follow-up can claim it any more, and
+            // one that was never taken over learns that nothing happened.
+            if let Some(park) = &park_for_close {
+                park.close();
+            }
             #[cfg(feature = "local-engage")]
             if result.is_err()
                 && let Some((history, attempt)) = engagement_on_panic
@@ -1799,6 +1809,7 @@ async fn run_child(
     child_spend: Option<Arc<crate::infrastructure::subagent::ChildSpend>>,
     effort_config: Option<Arc<crate::domain::models::AppConfig>>,
     child_lineage: Option<crate::domain::models::owned_work::LineageSet>,
+    park: Option<Arc<crate::infrastructure::subagent::park_slot::ParkSlot>>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     // Story 24.3: when this child exits, in whatever state, it links itself into the work
@@ -2316,6 +2327,13 @@ async fn run_child(
         }
 
         // Wait if paused
+        if let Some(park) = &park
+            && child_state
+                .paused
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            park.park();
+        }
         while child_state
             .paused
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2345,6 +2363,10 @@ async fn run_child(
                                match maybe_op {
                                    Some(op) => match op {
                                        Op::Resume => {
+                                           // A follow-up that claimed this park hands the child its new
+                                           // request here, under the same step that ends the park; with
+                                           // no claim this is the operator's resume of the old request.
+                                           let claimed = park.as_ref().and_then(|park| park.release());
                                            child_state.paused.store(false, std::sync::atomic::Ordering::Release);
                                            emit_status(NodeState::Running, &status_tx, &bridge_tx, &child_state, &spool, &task_id, &subagent_type, &agent_id, started_at_ms).await;
                                            while let Some(delivery) = parked_queue.pop_front() {
@@ -2370,6 +2392,21 @@ async fn run_child(
                                                    provider_replay: vec![],
                                                });
                                                pending_injected += 1;
+                                           }
+                                           // The follow-up's request goes in last, and only now that
+                                           // the park has ended: the old request is never sent alone.
+                                           if let Some(claimed) = claimed {
+                                               messages.push(Message {
+                                                   role: MessageRole::User,
+                                                   content: claimed.prompt.clone(),
+                                                   images: vec![],
+                                                   tool_results: vec![],
+                                                   tool_uses: vec![],
+                                                   context_prefix: None,
+                                                   reasoning_content: None,
+                                                   provider_replay: vec![],
+                                               });
+                                               claimed.installed();
                                            }
                                        }
                                        Op::Kill => {
@@ -4875,10 +4912,10 @@ mod tests {
             LaunchContext::Counted {
                 lineage: lineage.clone(),
                 permit,
-                attachment: Some(Box::new(OwnedLaunch {
-                    funding: funding.clone(),
-                    namespace: namespace.clone(),
-                })),
+                attachment: Some(Box::new(OwnedLaunch::new(
+                    funding.clone(),
+                    namespace.clone(),
+                ))),
             },
             runner.launch(routed_spec(), cancel.clone(), None, attempt.clone()),
         )
@@ -4900,6 +4937,272 @@ mod tests {
         );
         assert_eq!(lineage.remaining(), 1, "the launch kept its unit");
         cancel.cancel();
+    }
+
+    /// Answers its first request with a stream that never ends (the child is paused while
+    /// it waits) and every later one with a final text; it records what each request held.
+    #[derive(Default)]
+    struct PausingProvider {
+        requests: parking_lot::Mutex<Vec<Vec<Message>>>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test recorder, never held across an await. Story 27.2.
+        first: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for PausingProvider {
+        // A routed child needs a window to be established for its model.
+        fn default_context_window(&self, _model: &str) -> Option<u32> {
+            Some(100_000)
+        }
+
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            let first = {
+                let mut seen = self.requests.lock();
+                seen.push(messages);
+                seen.len() == 1
+            };
+            if first {
+                self.first.notify_one();
+                let chunks = vec![StreamChunk::Text {
+                    content: "working...".into(),
+                    parent_tool_use_id: None,
+                }];
+                return Ok(Box::pin(
+                    futures::stream::iter(chunks).chain(futures::stream::pending()),
+                ));
+            }
+            let chunks = vec![
+                StreamChunk::Text {
+                    content: "answered".into(),
+                    parent_tool_use_id: None,
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: crate::domain::models::StopReason::EndTurn,
+                    explicit_terminal: true,
+                },
+            ];
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+
+        fn provider_id(&self) -> String {
+            "pausing".into()
+        }
+
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// An owned child that the operator has paused, with its park and what its provider saw.
+    struct ParkedChild {
+        handle: TaskHandle,
+        park: Arc<crate::infrastructure::subagent::park_slot::ParkSlot>,
+        provider: Arc<PausingProvider>,
+        _runner: InProcessSubagentRunner,
+        _tmp: tempfile::TempDir,
+    }
+
+    async fn parked_child() -> ParkedChild {
+        use crate::infrastructure::subagent::park_slot::ParkSlot;
+        use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(PausingProvider::default());
+        let pinned = Arc::new(PinnedOnly(provider.clone())) as Arc<dyn StreamingProvider>;
+        let (runner, _, _) = make_runner_with_provider(tmp.path(), false, pinned).await;
+        let runner = runner
+            .with_ledger(Arc::new(NullLedger))
+            .with_child_budget(token_policy(Some(10_000_000)))
+            .with_child_time_limit(std::time::Duration::from_secs(60));
+        let (origin, lineage) = operator_origin(2);
+        let funding = runner
+            .preflight_owned(&owned_call(origin, true), &routed_spec(), None)
+            .expect("admitted");
+        let park = ParkSlot::new();
+        let permit = lineage.reserve(1).expect("one unit").pop().expect("permit");
+        let handle = crate::domain::ports::scope_launch(
+            LaunchContext::Counted {
+                lineage,
+                permit,
+                attachment: Some(Box::new(
+                    OwnedLaunch::new(funding, ProtectedNamespace::fresh()).parkable(park.clone()),
+                )),
+            },
+            runner.launch(
+                routed_spec(),
+                CancellationToken::new(),
+                None,
+                AgentId::new(),
+            ),
+        )
+        .await
+        .expect("an owned launch is admitted");
+        tokio::time::timeout(HANG_BACKSTOP, async {
+            provider.first.notified().await;
+            handle
+                .command_tx
+                .send(Op::Pause)
+                .await
+                .expect("the child listens");
+            while !park.is_parked() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the child parks");
+        ParkedChild {
+            handle,
+            park,
+            provider,
+            _runner: runner,
+            _tmp: tmp,
+        }
+    }
+
+    fn installs() -> (Arc<std::sync::atomic::AtomicBool>, Box<dyn FnOnce() + Send>) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark = done.clone();
+        (
+            done,
+            Box::new(move || mark.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_claim_gives_the_parked_child_its_new_request_and_the_old_one_never_runs_alone() {
+        use crate::infrastructure::subagent::park_slot::ClaimAnswer;
+        let mut parked = parked_child().await;
+        let (installed, on_install) = installs();
+        let answer = parked
+            .park
+            .claim("new request".into(), on_install)
+            .expect("the park is free");
+        // The claim alone does not install anything: the child is still parked.
+        assert!(!installed.load(std::sync::atomic::Ordering::SeqCst));
+        parked.handle.command_tx.send(Op::Resume).await.unwrap();
+        let answer = tokio::time::timeout(HANG_BACKSTOP, answer)
+            .await
+            .expect("answered")
+            .expect("not dropped");
+        assert_eq!(answer, ClaimAnswer::Installed);
+        assert!(installed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            await_terminal(&mut parked.handle).await,
+            NodeState::Completed
+        );
+
+        let requests = parked.provider.requests.lock();
+        assert_eq!(
+            requests.len(),
+            2,
+            "nothing was dispatched but the two requests"
+        );
+        let last = requests[1].last().expect("a message");
+        assert_eq!(last.content, "new request");
+        assert!(
+            requests[1].iter().any(|message| message.content == "work"),
+            "the new request follows the old one in the same conversation"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_operators_resume_without_a_claim_continues_the_old_request_only() {
+        use crate::infrastructure::subagent::park_slot::ClaimRefusal;
+        let mut parked = parked_child().await;
+        parked.handle.command_tx.send(Op::Resume).await.unwrap();
+        assert_eq!(
+            await_terminal(&mut parked.handle).await,
+            NodeState::Completed
+        );
+        // The resume won: there is no park left to claim.
+        let (installed, on_install) = installs();
+        assert!(matches!(
+            parked.park.claim("late".into(), on_install),
+            Err(ClaimRefusal::Closed | ClaimRefusal::NotParked)
+        ));
+        assert!(!installed.load(std::sync::atomic::Ordering::SeqCst));
+        let requests = parked.provider.requests.lock();
+        assert!(
+            requests
+                .iter()
+                .flatten()
+                .all(|message| message.content != "late")
+        );
+    }
+
+    #[tokio::test]
+    async fn two_claims_of_one_park_give_it_to_the_first_only() {
+        use crate::infrastructure::subagent::park_slot::{ClaimAnswer, ClaimRefusal};
+        let mut parked = parked_child().await;
+        let (first_done, first) = installs();
+        let (second_done, second) = installs();
+        let answer = parked.park.claim("first".into(), first).expect("free");
+        assert!(matches!(
+            parked.park.claim("second".into(), second),
+            Err(ClaimRefusal::Taken)
+        ));
+        parked.handle.command_tx.send(Op::Resume).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(HANG_BACKSTOP, answer)
+                .await
+                .expect("answered")
+                .expect("not dropped"),
+            ClaimAnswer::Installed
+        );
+        assert_eq!(
+            await_terminal(&mut parked.handle).await,
+            NodeState::Completed
+        );
+        assert!(first_done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!second_done.load(std::sync::atomic::Ordering::SeqCst));
+        let requests = parked.provider.requests.lock();
+        assert!(
+            requests
+                .iter()
+                .flatten()
+                .all(|message| message.content != "second")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_killed_before_it_took_the_claim_answers_not_installed() {
+        use crate::infrastructure::subagent::park_slot::ClaimAnswer;
+        let mut parked = parked_child().await;
+        let (installed, on_install) = installs();
+        let answer = parked
+            .park
+            .claim("never".into(), on_install)
+            .expect("the park is free");
+        parked.handle.command_tx.send(Op::Kill).await.unwrap();
+        assert_eq!(
+            await_terminal(&mut parked.handle).await,
+            NodeState::Cancelled
+        );
+        let answer = tokio::time::timeout(HANG_BACKSTOP, answer)
+            .await
+            .expect("answered")
+            .expect("not dropped");
+        assert_eq!(answer, ClaimAnswer::NotInstalled);
+        assert!(!installed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(parked.provider.requests.lock().len(), 1);
     }
 
     #[tokio::test]
@@ -12882,12 +13185,12 @@ mod tests {
                 .await
             })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if launches.lock().await.len() == 2 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await

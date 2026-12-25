@@ -18,7 +18,7 @@ use crate::domain::models::{AgentId, NodeState, SubagentError};
 use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
 
 /// Directory, below the spool, that holds only protected output.
-const PROTECTED_DIR: &str = "protected";
+pub const PROTECTED_DIR: &str = "protected";
 
 const RING_CAP: usize = 8192;
 

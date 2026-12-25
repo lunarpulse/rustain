@@ -1092,7 +1092,10 @@ async fn a_group_that_loses_the_start_to_typed_input_keeps_its_place_and_its_one
     rig.tab.typed.store(true, Ordering::SeqCst);
 
     let ran = rig.run(Boundary::Idle).await;
-    assert!(!ran.started, "the port said no: {ran:?}");
+    assert!(
+        !ran.started && ran.requeued,
+        "the port said busy, the group went back: {ran:?}"
+    );
     assert_eq!(rig.tab.starts.load(Ordering::SeqCst), 0);
     assert_eq!(rig.rx.staged_wake_claim(), None, "its claim is withdrawn");
     assert!(
@@ -1215,26 +1218,32 @@ async fn a_group_that_does_not_fit_is_refused_whole_and_no_waiting_group_is_evic
 // ---- claims ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_claim_for_another_wake_or_incarnation_withdraws_nothing_and_the_lineage_needs_the_exact_claim()
+async fn a_claim_for_another_wake_or_incarnation_withdraws_nothing_and_the_group_is_read_only_under_the_exact_claim()
  {
     let rig = Rig::new("", &[]);
     let first = [m_at("child-a", "cl1"), m_at("child-b", "cl2")];
     rig.submit(group(&rig, "g1", &first));
     let _ = rig.rx.schedule(Boundary::Idle, None);
     let (principal, wake, incarnation) = rig.rx.staged_wake_claim().expect("a staged wake");
+    let owned = rig
+        .rx
+        .staged_owned(&principal, wake, incarnation)
+        .expect("the group is read under exactly its claim");
+    assert_eq!(owned.group, GroupId::parse("g1").expect("group id"));
+    assert_eq!(owned.lineage_ref, "lineage-1");
     assert_eq!(
-        rig.rx
-            .staged_owned_lineage(&principal, wake, incarnation)
-            .as_deref(),
-        Some("lineage-1"),
-        "the group's lineage is read under exactly its claim"
+        owned.children,
+        ["child-a", "child-b"],
+        "the children in declared order"
     );
-    assert_eq!(
-        rig.rx
-            .staged_owned_lineage(&principal, wake + 1, incarnation),
-        None
+    assert!(
+        owned.block.contains("child-a (owned child)")
+            && owned.block.contains("child-b (owned child)"),
+        "the marked block as it will ride the request:\n{}",
+        owned.block
     );
-    assert_eq!(rig.rx.staged_owned_lineage(&principal, wake, inc(9)), None);
+    assert_eq!(rig.rx.staged_owned(&principal, wake + 1, incarnation), None);
+    assert_eq!(rig.rx.staged_owned(&principal, wake, inc(9)), None);
 
     // A claim for another wake id or another incarnation withdraws nothing.
     assert_eq!(rig.rx.unstage_claim(&principal, wake + 1, incarnation), 0);

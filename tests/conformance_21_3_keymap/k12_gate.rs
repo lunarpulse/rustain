@@ -506,6 +506,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",
     "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
     "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
+    "src/infrastructure/runtime/owned_tab_wake_tests.rs",
     "src/infrastructure/runtime/state_extraction_tests.rs",
 ];
 

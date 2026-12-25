@@ -274,12 +274,14 @@ impl OwnedSessions {
             return;
         }
         let provider = provider();
+        let mut ended = Vec::with_capacity(stale.len());
         for tab in stale {
             if let Some(session) = self.sessions.remove(&tab) {
                 self.origins.remove(&session.owner.conversation);
-                end_session(session, provider.as_deref()).await;
+                ended.push(session);
             }
         }
+        end_sessions(ended, provider.as_deref()).await;
     }
 
     /// End every session (the application is leaving).
@@ -292,20 +294,29 @@ impl OwnedSessions {
         }
         let provider = provider();
         self.origins.clear();
-        for (_, session) in self.sessions.drain() {
-            end_session(session, provider.as_deref()).await;
-        }
+        let ended: Vec<OwnedSession> = self.sessions.drain().map(|(_, session)| session).collect();
+        end_sessions(ended, provider.as_deref()).await;
     }
 }
 
-async fn end_session(
-    session: OwnedSession,
+/// The longest the loop waits, in all, for the children of every session it is ending.
+const END_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// End `sessions` together: every token is cancelled first, then every owner's children are
+/// drained at once under one bound, so closing or quitting with many live children waits for
+/// the slowest of them (at most [`END_BOUND`]), never for each in turn.
+async fn end_sessions(
+    sessions: Vec<OwnedSession>,
     provider: Option<&crate::adapters::subagent::SubagentProvider>,
 ) {
-    session.cancel.cancel();
-    if let Some(provider) = provider {
-        provider.shutdown(&session.owner).await;
+    for session in &sessions {
+        session.cancel.cancel();
     }
+    let Some(provider) = provider else { return };
+    let drains = sessions
+        .iter()
+        .map(|session| provider.shutdown(&session.owner));
+    let _ = tokio::time::timeout(END_BOUND, futures::future::join_all(drains)).await;
 }
 
 /// The turn-origination seam (Story 12.2b — Rule-of-Three extraction).
@@ -479,6 +490,13 @@ impl LocalTurnDriver {
     ) {
         self.submit_inner(sub, view, recording, track_child_cleanup, owned, None)
             .await;
+    }
+
+    /// Whether the provider this driver dispatches to now can prove that it accepted an exact
+    /// request (a router answers for its active delegate): the condition for a wake turn to
+    /// carry its result at all.
+    pub(super) fn proves_acceptance(&self) -> bool {
+        crate::adapters::provider::request_evidence::supports(&self.provider)
     }
 
     /// Originate the turn that carries a staged wake (Story 27.2): the host's own, never the

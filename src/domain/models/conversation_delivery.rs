@@ -187,6 +187,12 @@ impl PrincipalKey {
         }
     }
 
+    /// Whether this is the principal of a session's owned children.
+    #[must_use]
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Local(local) if local.is_owned())
+    }
+
     /// A word for the kind, for messages.
     #[must_use]
     pub fn kind_name(&self) -> &'static str {
@@ -1116,11 +1122,15 @@ pub enum SupervisorFact {
     /// The declared member was parked and a follow-up claimed it, so it will not finish
     /// as a result of this group.
     SupersededWhileParked { member: MessageId, reason: String },
+    /// How the declared member's child ended (its handle, outcome and spend), written by the
+    /// host. It stands in the member's slot just before the child's own block, so the block
+    /// holds nothing but what the child wrote.
+    ChildResult { member: MessageId, text: String },
 }
 
-fn host_text(raw: &str) -> String {
+fn host_text(raw: &str, limit: usize) -> String {
     raw.chars()
-        .take(200)
+        .take(limit)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
@@ -1130,9 +1140,9 @@ impl SupervisorFact {
     #[must_use]
     pub fn member(&self) -> &MessageId {
         match self {
-            Self::LaunchRefused { member, .. } | Self::SupersededWhileParked { member, .. } => {
-                member
-            }
+            Self::LaunchRefused { member, .. }
+            | Self::SupersededWhileParked { member, .. }
+            | Self::ChildResult { member, .. } => member,
         }
     }
 
@@ -1140,15 +1150,16 @@ impl SupervisorFact {
     /// the reason is stripped of controls and bounded, so it cannot pose as anything else.
     #[must_use]
     pub fn host_line(&self) -> String {
-        let (what, reason) = match self {
-            Self::LaunchRefused { reason, .. } => ("launch refused", reason),
-            Self::SupersededWhileParked { reason, .. } => ("superseded while parked", reason),
+        let (what, reason, limit) = match self {
+            Self::LaunchRefused { reason, .. } => ("launch refused", reason, 200),
+            Self::SupersededWhileParked { reason, .. } => ("superseded while parked", reason, 200),
+            Self::ChildResult { text, .. } => ("task result", text, 600),
         };
         format!(
             "[parent supervisor | member {} | {} | written by the host, not by a child]\n{}",
             self.member().as_str(),
             what,
-            host_text(reason)
+            host_text(reason, limit)
         )
     }
 

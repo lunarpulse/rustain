@@ -1797,6 +1797,14 @@ impl ConversationMailbox {
             .collect()
     }
 
+    /// The owned group the entry holding `key` belongs to; `None` for a single item or an
+    /// item the mailbox no longer holds.
+    #[must_use]
+    pub fn group_of(&self, key: &ItemKey) -> Option<GroupId> {
+        self.position(key)
+            .and_then(|at| self.entries[at].group.clone())
+    }
+
     /// The serial of the entry now holding `key`.
     #[must_use]
     pub fn serial_of(&self, key: &ItemKey) -> Option<u64> {

@@ -200,12 +200,20 @@ fn the_lineage_is_readable_only_under_the_exact_claim() {
         rig.receiver.staged_wake_claim().expect("a staged wake");
     assert_eq!(principal, rig.owned());
     let lineage = |principal: &PrincipalKey, id: u64, inc: SessionIncarnation| {
-        rig.receiver.staged_owned_lineage(principal, id, inc)
+        rig.receiver
+            .staged_owned(principal, id, inc)
+            .map(|owned| owned.lineage_ref)
     };
     assert_eq!(
         lineage(&principal, wake_id, incarnation).as_deref(),
         Some("lineage-1")
     );
+    let owned = rig
+        .receiver
+        .staged_owned(&principal, wake_id, incarnation)
+        .expect("the claim");
+    assert_eq!(owned.children, ["child-a", "child-a"]);
+    assert!(owned.block.contains("[conversation delivery conv."));
     assert_eq!(lineage(&principal, wake_id + 1, incarnation), None);
     assert_eq!(
         lineage(&principal, wake_id, SessionIncarnation::from_bytes([9; 16])),
@@ -313,7 +321,8 @@ fn a_group_whose_turn_lost_goes_back_queued_and_starts_again_at_the_next_boundar
     assert_ne!(next_id, wake_id, "a new claim, never the withdrawn one");
     assert_eq!(
         rig.receiver
-            .staged_owned_lineage(&principal, next_id, incarnation)
+            .staged_owned(&principal, next_id, incarnation)
+            .map(|owned| owned.lineage_ref)
             .as_deref(),
         Some("lineage-1")
     );
