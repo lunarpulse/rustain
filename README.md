@@ -199,8 +199,12 @@ rustain session delete --all-workspaces --force --dry-run
 
 `rustain sessions list [--json]` (plural) is different: it lists the **running**
 daemons of your account that were started with `RUSTAIN_LOCAL_SESSIONS=1`, as an
-opaque selector and `busy` or `idle`. Off by default, Linux only; see
-[`docs/daemon.md`](docs/daemon.md#live-local-sessions-story-271).
+opaque selector and `busy` or `idle`. Off by default, Linux only. With the same opt-in
+the sessions can message each other, under the receiving writer's control: `/sessions`,
+`/sessions allow-send <id>`, `/sessions policy accept|hold|refuse` and `/talk local
+<id> <text>` in an attached terminal. See
+[`docs/daemon.md`](docs/daemon.md#live-local-sessions-story-271) and
+[messaging between local sessions](docs/daemon.md#messaging-between-local-sessions-story-271).
 
 `session delete` is the first destructive CLI operation: it removes sessions
 permanently with no trash/undo. It deletes by stable `id` only; the positional

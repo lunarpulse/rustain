@@ -625,7 +625,10 @@ fn test_import_site_count_pinned() {
     // local message bus behind the real verified-peer front door for the production-composition
     // witnesses (`NodeTree::new()` in the `#[cfg(test)]` module only). No new tree instance in
     // production and no domain/executor or TUI concrete-tree coupling.
-    const EXPECTED: usize = 37;
+    // 37 -> 38 (Story 27.2): `adapters/subagent/owned_tasks.rs` builds a real provider over
+    // `NodeTree::new()` in its `#[cfg(test)]` module only, to drive the owned-task supervisor
+    // through the production entry. No new tree instance in production.
+    const EXPECTED: usize = 38;
 
     let src_files = collect_rs_files("src");
     assert!(!src_files.is_empty());

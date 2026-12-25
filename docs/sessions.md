@@ -210,6 +210,12 @@ Legacy sessions without explicit notice metadata are unchanged: rustain does
 not guess whether warning-like prose was model output. Edited notice offsets
 that are invalid replay the full response text once, then notices in stored order.
 
+> `rustain session list` (singular) reads saved conversations. `rustain sessions list`
+> (plural) lists the daemons of your account that are running now, and only with
+> `RUSTAIN_LOCAL_SESSIONS=1`; see [`daemon.md`](daemon.md#live-local-sessions-story-271).
+> Messaging between those daemons is in
+> [`daemon.md`](daemon.md#messaging-between-local-sessions-story-271).
+
 ## `rustain session list`
 
 List the saved sessions in the current workspace:

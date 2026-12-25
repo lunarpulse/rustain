@@ -22,6 +22,7 @@ use super::registry::{self, Incarnation, Publication};
 use super::server::{MeshConfig, MeshListener, StatusSource};
 use super::wire::{self, Hello, OP_STATUS, SessionState, StatusReply, VERSION};
 use super::{MAX_CANDIDATES, MAX_FRAME_BYTES, MAX_MESH_HANDLERS, fsx};
+use crate::domain::models::conversation_delivery::LocalPrincipal;
 
 struct TurnFlag(AtomicBool);
 
@@ -59,9 +60,13 @@ impl Live {
             config,
             incarnation.clone(),
             turn.clone(),
+            None,
+            Arc::new(publication.registry_root().expect("root")),
             Arc::new(Semaphore::new(MAX_MESH_HANDLERS)),
         );
-        publication.publish(&incarnation, pid).expect("publish");
+        publication
+            .publish(&incarnation, pid, &test_scope())
+            .expect("publish");
         let dir = base.join(format!("s-{}", incarnation.selector()));
         Self {
             incarnation,
@@ -89,6 +94,11 @@ impl Live {
         self.publication.withdraw();
         self.mesh.shutdown().await;
     }
+}
+
+/// The stable scope every registration here carries.
+fn test_scope() -> LocalPrincipal {
+    LocalPrincipal::parse(format!("session-{}", "ab".repeat(16))).unwrap()
 }
 
 fn base() -> (tempfile::TempDir, PathBuf) {
@@ -292,7 +302,8 @@ async fn the_tool_marks_only_the_asking_sessions_own_row() {
         Arc::new(crate::adapters::noop::NoOpToolSet),
         super::SessionsBinding {
             base: base.clone(),
-            selector: a.selector(),
+            selector: super::OwnSelector::new(a.selector()),
+            send: super::send_tool::SendSlot::default(),
         },
     );
     assert!(
@@ -332,6 +343,56 @@ async fn the_tool_marks_only_the_asking_sessions_own_row() {
     );
     a.exit().await;
     b.exit().await;
+}
+
+/// A message to another session is an outward act: it is classed like the paired peer
+/// send, prompts the writer in the daemon's permanent normal mode (also for a turn whose
+/// context is the model's own, which the taint rule asks about again), and is refused in
+/// plan mode. Listing stays free.
+#[tokio::test]
+async fn sending_a_session_message_is_an_elevated_act_like_a_peer_send() {
+    use crate::adapters::security_adapter::HeadlessSecurityAdapter;
+    use crate::domain::models::taint::ProvenanceTag;
+    use crate::domain::models::{
+        PermissionMode, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk, risk_for_builtin,
+    };
+    use crate::domain::services::permission_chain::{
+        PermissionDecision, check_with_source_and_provenance, mode_risk_outcome,
+    };
+
+    assert_eq!(
+        risk_for_builtin(SEND_SESSION_MESSAGE_TOOL_NAME),
+        risk_for_builtin(crate::adapters::rap::CONVERSATION_TOOL_NAME)
+    );
+    assert_eq!(
+        risk_for_builtin(SEND_SESSION_MESSAGE_TOOL_NAME),
+        ToolRisk::Elevated
+    );
+    assert_eq!(
+        mode_risk_outcome(PermissionMode::Plan, ToolRisk::Elevated),
+        Some(false),
+        "plan mode refuses it"
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let security = HeadlessSecurityAdapter::new(workspace.path().to_path_buf());
+    let input = serde_json::json!({ "session": "0".repeat(32), "text": "hello" });
+    for provenance in [ProvenanceTag::UserOriginated, ProvenanceTag::SelfOriginated] {
+        let decision = check_with_source_and_provenance(
+            &security,
+            SEND_SESSION_MESSAGE_TOOL_NAME,
+            &input,
+            None,
+            None,
+            &crate::adapters::noop::NoOpToolSet,
+            None,
+            provenance,
+        )
+        .await;
+        assert!(
+            matches!(decision, PermissionDecision::Prompt { .. }),
+            "{provenance:?}: {decision:?}"
+        );
+    }
 }
 
 // ── AC2: same account only; permissions; unsafe roots ───────────────────────
@@ -507,7 +568,12 @@ async fn hostile_or_mismatched_registrations_are_skipped_without_echo() {
     let hostile = [
         "x".repeat(5000),
         "not json at all".to_owned(),
-        genuine.replace("\"v\":1", "\"v\":1,\"extra\":true"),
+        genuine.replace("\"v\":2", "\"v\":2,\"extra\":true"),
+        // Format 1 carried no scope: skipped as unrecognized, whatever else it holds.
+        genuine.replace("\"v\":2", "\"v\":1"),
+        genuine.replace("session-", "session-X"),
+        genuine.replace("session-", "other-"),
+        genuine.replace(&"ab".repeat(16), &"AB".repeat(16)),
         genuine.replace(&a.selector(), &"0".repeat(32)),
         genuine.replace("\"pid\":", "\"pid\":0,\"was\":"),
     ];
@@ -593,9 +659,13 @@ async fn the_right_process_answering_with_the_wrong_key_is_refused() {
         MeshConfig::default(),
         Arc::new(genuine.impostor_of()),
         Arc::new(TurnFlag(AtomicBool::new(false))),
+        None,
+        Arc::new(publication.registry_root().expect("root")),
         Arc::new(Semaphore::new(MAX_MESH_HANDLERS)),
     );
-    publication.publish(&genuine, std::process::id()).unwrap();
+    publication
+        .publish(&genuine, std::process::id(), &test_scope())
+        .unwrap();
     let healthy = Live::start(&base).await;
 
     let listing = list(&base).await;
@@ -611,7 +681,7 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
     let incarnation = Arc::new(Incarnation::new());
     let (publication, listener) = Publication::create(&base, &incarnation).unwrap();
     publication
-        .publish(&incarnation, std::process::id())
+        .publish(&incarnation, std::process::id(), &test_scope())
         .unwrap();
     let selector = incarnation.selector();
     let signer = incarnation.clone();
@@ -665,7 +735,7 @@ async fn a_forged_idle_reply_and_a_replayed_reply_are_never_rows() {
     let forged = Arc::new(Incarnation::new());
     let (forged_publication, forged_listener) = Publication::create(&base, &forged).unwrap();
     forged_publication
-        .publish(&forged, std::process::id())
+        .publish(&forged, std::process::id(), &test_scope())
         .unwrap();
     let forged_selector = forged.selector();
     let task = tokio::spawn(async move {
@@ -852,7 +922,9 @@ async fn an_unresponsive_candidate_times_out_alone_and_marks_the_listing_incompl
     let (_tmp, base) = base();
     let silent = Arc::new(Incarnation::new());
     let (publication, listener) = Publication::create(&base, &silent).unwrap();
-    publication.publish(&silent, std::process::id()).unwrap();
+    publication
+        .publish(&silent, std::process::id(), &test_scope())
+        .unwrap();
     let hold = tokio::spawn(async move {
         let mut open = Vec::new();
         while let Ok((stream, _)) = listener.accept().await {
@@ -973,9 +1045,13 @@ async fn discovery_evidence_is_captured_and_decodes_with_the_production_decoder(
         MeshConfig::default(),
         Arc::new(genuine.impostor_of()),
         Arc::new(TurnFlag(AtomicBool::new(false))),
+        None,
+        Arc::new(publication.registry_root().expect("root")),
         Arc::new(Semaphore::new(MAX_MESH_HANDLERS)),
     );
-    publication.publish(&genuine, std::process::id()).unwrap();
+    publication
+        .publish(&genuine, std::process::id(), &test_scope())
+        .unwrap();
     assert_eq!(selectors(&list(&base).await), vec![a.selector()]);
     scenarios.push(receipt(
         "changed endpoint (wrong pinned key)",
@@ -1085,7 +1161,7 @@ async fn a_full_backlog_is_an_incomplete_listing_not_a_complete_empty_one() {
     let incarnation = Arc::new(Incarnation::new());
     let (publication, listener) = Publication::create(&base, &incarnation).unwrap();
     publication
-        .publish(&incarnation, std::process::id())
+        .publish(&incarnation, std::process::id(), &test_scope())
         .unwrap();
     // Never accepted: fill the listen backlog until connect reports it is full.
     let mut filler = Vec::new();
@@ -1262,7 +1338,8 @@ async fn a_refusal_names_the_supplied_component_and_never_a_registry_entry() {
         Arc::new(crate::adapters::noop::NoOpToolSet),
         super::SessionsBinding {
             base: base.clone(),
-            selector: Incarnation::new().selector(),
+            selector: super::OwnSelector::new(Incarnation::new().selector()),
+            send: super::send_tool::SendSlot::default(),
         },
     );
     let result = tools

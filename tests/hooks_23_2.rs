@@ -139,10 +139,20 @@ impl Ask {
     }
 
     async fn run(&self, args: &[&str]) -> Output {
-        tokio::time::timeout(Duration::from_secs(60), self.command(args).output())
-            .await
-            .expect("ask did not exit")
-            .expect("launch ask")
+        // A test that copied its own binary can meet a sibling test's fork that still holds
+        // the copy open for writing (`ETXTBSY`); that window ends when the child execs.
+        for _ in 0..100 {
+            match tokio::time::timeout(Duration::from_secs(60), self.command(args).output())
+                .await
+                .expect("ask did not exit")
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                launched => return launched.expect("launch ask"),
+            }
+        }
+        panic!("launch ask: the binary stayed busy")
     }
 
     async fn posts(&self) -> usize {

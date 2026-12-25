@@ -34,6 +34,10 @@ pub enum ToolRisk {
 /// with `RUSTAIN_LOCAL_SESSIONS=1` (Story 27.1).
 pub const LIST_SESSIONS_TOOL_NAME: &str = "list_sessions";
 
+/// The tool that sends a message to another live session of this account. A daemon
+/// registers it only when launched with `RUSTAIN_LOCAL_SESSIONS=1` (Story 27.1).
+pub const SEND_SESSION_MESSAGE_TOOL_NAME: &str = "send_session_message";
+
 /// Map a built-in tool name to its risk category (AC1).
 /// Unknown tools (including MCP/skill tools sharing names with builtins in different case)
 /// default to `Elevated` (fail-safe) — matching is exact on the canonical capitalized builtin IDs.
@@ -49,6 +53,11 @@ pub fn risk_for_builtin(tool_name: &str) -> ToolRisk {
         // Reads only the account's own live-session directory (opaque selector and
         // busy/idle); it sends, wakes and discloses nothing else.
         LIST_SESSIONS_TOOL_NAME => ToolRisk::Safe,
+        // A message to another session is an outward act and can spend that session's
+        // turn: the class of `converse_with_peer`, named here so that no later default
+        // can move it. A standing grant is by tool name, so one for another tool never
+        // covers it, and a turn holding peer text meets the same taint rule.
+        SEND_SESSION_MESSAGE_TOOL_NAME => ToolRisk::Elevated,
         "Write" | "Edit" | "edit" | "apply_patch" => ToolRisk::Standard,
         "Bash" | "WebFetch" => ToolRisk::Elevated,
         _ => ToolRisk::Elevated,

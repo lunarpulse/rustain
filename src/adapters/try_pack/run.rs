@@ -1316,7 +1316,6 @@ mod live {
             }
             let key = endpoint_bytes(&home.data_dir)
                 .map_err(|cause| failed(StartStep::Identity(name.to_owned()), cause))?;
-            self.ids.push((name.to_owned(), hex::encode(key)));
             let provider = self.provider.iter().find(|entry| entry.actor == name);
             let actor = spawn_daemon(&self.binary, &self.join_dir, &self.ca_path, home, provider)
                 .map_err(|error| failed(StartStep::Start(name.to_owned()), error))?;
@@ -1333,6 +1332,7 @@ mod live {
                     left: None,
                 });
             }
+            self.ids.push((name.to_owned(), hex::encode(key)));
             Ok(())
         }
 

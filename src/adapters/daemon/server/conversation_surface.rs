@@ -10,12 +10,13 @@ use std::sync::atomic::Ordering;
 use super::{AttachMode, AttachServer, ConnectionTier};
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::daemon::protocol::{
-    HeldPeerAction, HeldPeerItem, HeldPeerOutcome, RedactedText,
+    HeldPeerAction, HeldPeerItem, HeldPeerOutcome, HeldSession, RedactedText,
 };
 use crate::domain::models::conversation_delivery::{
-    ConversationConsumer, Cursor, DecisionOutcome, DeliveryReceipt, EventKind, HeldDecision,
-    HeldReason, ItemKey, MessageId, Origin, Principal, PrincipalKey, QuotaScope, ReadHandle,
-    ReadScope, ThreadId, UnservedKind, WatchResult, WriterLease,
+    AskAddressee, AskHandle, ConversationConsumer, Cursor, DecisionOutcome, DeliveryIntent,
+    DeliveryReceipt, EventKind, HeldDecision, HeldReason, ItemKey, MessageId, Origin, Principal,
+    PrincipalKey, QuotaScope, ReadHandle, ReadScope, ThreadId, UnservedKind, WatchResult,
+    WriterLease,
 };
 
 /// Called when a released reply consumed its ask: `(principal, thread, ask, reply)`, so
@@ -77,6 +78,16 @@ fn reason_words(reason: &HeldReason) -> String {
     }
 }
 
+/// What a message is, in the writer's words (the card shows it beside the label).
+fn intent_words(intent: &DeliveryIntent) -> &'static str {
+    match intent {
+        DeliveryIntent::Ask(AskAddressee::Agent) => "a question for the agent",
+        DeliveryIntent::Ask(AskAddressee::Operator) => "a question for you",
+        DeliveryIntent::Reply(_) => "a reply",
+        DeliveryIntent::Text => "a note",
+    }
+}
+
 impl AttachServer {
     /// Whether connection `conn_id` holds the writer lease *now*: it is the most recently
     /// granted writer and has not left. Asked again at the moment a decision commits, so a
@@ -111,6 +122,9 @@ impl AttachServer {
                 if let Some(refusal) = self.thread_view_refusal(&action).await {
                     return refusal;
                 }
+                if let Some(answer) = self.reply_through_link(surface, &action).await {
+                    return answer;
+                }
                 surface.handle(conn_id, action).await
             }
             None => HeldPeerOutcome::Refused {
@@ -121,6 +135,40 @@ impl AttachServer {
 }
 
 impl AttachServer {
+    /// The writer's reply to a local session's ask goes out through the local link the
+    /// daemon bound in this session. `None` when the act is not a reply or the daemon has
+    /// no link (then the surface refuses it).
+    #[cfg(target_os = "linux")]
+    async fn reply_through_link(
+        &self,
+        surface: &ConversationSurface,
+        action: &HeldPeerAction,
+    ) -> Option<HeldPeerOutcome> {
+        let HeldPeerAction::Reply {
+            session,
+            message,
+            body,
+        } = action
+        else {
+            return None;
+        };
+        let link = self.local_link()?;
+        Some(
+            surface
+                .reply(&link, session, message.as_deref(), body.clone())
+                .await,
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn reply_through_link(
+        &self,
+        _: &ConversationSurface,
+        _: &HeldPeerAction,
+    ) -> Option<HeldPeerOutcome> {
+        None
+    }
+
     /// A thread is read by a paired peer's alias. An alias that parses as a local
     /// principal's key and that no peer here carries names no such thread: refused by the
     /// thread view, never answered with an empty one. A peer named exactly so is a paired
@@ -178,6 +226,7 @@ impl ConversationSurface {
                 };
             }
         };
+        let now = self.receiver.now_ms();
         let items = snapshot
             .items
             .into_iter()
@@ -194,6 +243,22 @@ impl ConversationSurface {
                         PrincipalKey::Local(principal.clone()),
                     ),
                 };
+                // What only a local session's message has: its intent and mode, and how
+                // long it still waits before it is refused as expired.
+                let session = matches!(principal, PrincipalKey::Local(_)).then(|| {
+                    let key = ItemKey {
+                        principal: principal.clone(),
+                        message: held.item.message().clone(),
+                    };
+                    let until = self
+                        .receiver
+                        .with_mailbox(|mailbox| mailbox.valid_until(&key));
+                    HeldSession {
+                        intent: intent_words(held.item.intent()).to_owned(),
+                        mode: held.item.mode(),
+                        waits_ms: until.map_or(0, |until| until.saturating_sub(now)),
+                    }
+                });
                 Some(HeldPeerItem {
                     peer: principal.encode(),
                     alias,
@@ -204,10 +269,99 @@ impl ConversationSurface {
                     reason: reason_words(reason),
                     label: held.item.origin().label(),
                     body: RedactedText::new(held.item.body().to_owned()),
+                    session,
                 })
             })
             .collect();
         HeldPeerOutcome::Items { items }
+    }
+
+    /// The writer's own reply to an ask a local session put to this one, sent as the
+    /// writer's act through `link` (never the agent's). `session` is the display ID of the
+    /// label, or a longer start of the selector; `message` names the ask when that session
+    /// has several open.
+    #[cfg(target_os = "linux")]
+    pub async fn reply(
+        &self,
+        link: &crate::adapters::local_sessions::link::LocalLink,
+        session: &str,
+        message: Option<&str>,
+        body: RedactedText,
+    ) -> HeldPeerOutcome {
+        use crate::adapters::local_sessions::link::LocalSend;
+        use crate::domain::models::conversation_delivery::{DeliveryMode, LocalAuthor};
+
+        let refuse = |reason: String| HeldPeerOutcome::Refused { reason };
+        let prefix = session.to_ascii_lowercase();
+        let wanted = super::sessions_surface::MIN_PREFIX_CHARS;
+        if !(wanted..=32).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return refuse(format!(
+                "Name the session by at least {wanted} characters of the ID in its label. Nothing was sent."
+            ));
+        }
+        let text = body.into_inner();
+        if text.trim().is_empty() {
+            return refuse("A reply needs words. Nothing was sent.".to_owned());
+        }
+        let own = self.receiver.incarnation();
+        let selector_of = |handle: &AskHandle| hex::encode(handle.asker_incarnation.as_bytes());
+        let mut open: Vec<AskHandle> = self
+            .receiver
+            .with_mailbox(|mailbox| mailbox.reply_wanted())
+            .into_iter()
+            .map(|(handle, _)| handle)
+            .filter(|handle| {
+                matches!(handle.asker, Principal::Local(_))
+                    && handle.addressee_incarnation == own
+                    && selector_of(handle).starts_with(&prefix)
+                    && message.is_none_or(|wanted| handle.message.as_str() == wanted)
+            })
+            .collect();
+        open.sort_by(|a, b| a.message.cmp(&b.message));
+        let handle = match open.as_slice() {
+            [] => {
+                return refuse(
+                    "No question from that session waits for your answer. Nothing was sent."
+                        .to_owned(),
+                );
+            }
+            [only] => only.clone(),
+            [first, rest @ ..] => {
+                if rest
+                    .iter()
+                    .any(|other| other.asker_incarnation != first.asker_incarnation)
+                {
+                    return refuse(
+                        "More than one session starts with that ID. Give more of it. Nothing was sent."
+                            .to_owned(),
+                    );
+                }
+                let ids: Vec<&str> = open.iter().map(|ask| ask.message.as_str()).collect();
+                return refuse(format!(
+                    "That session has {} open questions ({}). Name one after the ID, as <id>/<question>. Nothing was sent.",
+                    open.len(),
+                    ids.join(", ")
+                ));
+            }
+        };
+        let sent = link
+            .submit(LocalSend {
+                target: selector_of(&handle),
+                author: LocalAuthor::Writer,
+                thread: Some(handle.thread.clone()),
+                intent: DeliveryIntent::Reply(handle),
+                mode: DeliveryMode::Queue,
+                body: text,
+            })
+            .await;
+        match sent {
+            Ok(_) => HeldPeerOutcome::Replied,
+            Err(_) => refuse(
+                "That session is not listed now, so the reply was not sent. Nothing was sent."
+                    .to_owned(),
+            ),
+        }
     }
 
     /// One peer's conversation from `cursor` (the beginning of what is retained when there is
@@ -289,6 +443,11 @@ impl ConversationSurface {
     pub async fn handle(&self, epoch: u64, action: HeldPeerAction) -> HeldPeerOutcome {
         match action {
             HeldPeerAction::List => self.list(),
+            // A reply travels through the daemon's local link; a daemon without one has
+            // no local session to answer.
+            HeldPeerAction::Reply { .. } => HeldPeerOutcome::Refused {
+                reason: "This daemon has no local sessions to answer.".to_owned(),
+            },
             HeldPeerAction::Thread { alias, cursor } => self.thread(&alias, cursor),
             HeldPeerAction::Decide {
                 peer,
@@ -365,6 +524,9 @@ impl ConversationSurface {
         }
     }
 }
+
+#[cfg(test)]
+mod local_tests;
 
 #[cfg(test)]
 mod tests {

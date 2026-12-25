@@ -27,6 +27,8 @@ pub(crate) mod attach_client;
 #[cfg(unix)]
 pub(crate) mod attach_effort;
 #[cfg(unix)]
+pub(crate) mod attach_sessions;
+#[cfg(unix)]
 pub(crate) mod channel_approvals;
 #[cfg(unix)]
 pub(crate) mod consent;
@@ -56,6 +58,8 @@ mod policy_startup;
 mod procargs;
 #[cfg(unix)]
 pub mod protocol;
+#[cfg(all(unix, any(target_os = "linux", feature = "p2p")))]
+mod receipt_publisher;
 #[cfg(unix)]
 pub mod recipient_context;
 #[cfg(unix)]
@@ -808,10 +812,12 @@ async fn run_daemon_foreground(
     // Story 27.5 — with local sessions on, the session's one conversation receiver is
     // composed here, before any listener or channel can wake it. Paired conversation, when
     // it is on as well, joins this receiver rather than composing its own.
+    // The workspace's scope is opened here too: one that cannot be opened stops the start.
     #[cfg(target_os = "linux")]
-    if local_sessions_plan.is_some() {
-        conversation_receiver::compose_for_local_sessions(&server, &selection, &workspace, None);
-    }
+    let local_sessions_plan = match local_sessions_plan {
+        Some(plan) => Some(plan.bind(&server, &selection, &workspace, None)?),
+        None => None,
+    };
     // 23-8: the one process-lifetime capability exists only under the explicit
     // launch bit. `for_run()` does no I/O; grants are issued per direct operator
     // turn by the server, never read from config, env, profile or the wire.
@@ -961,9 +967,14 @@ async fn run_daemon_foreground(
     // Publish presence LAST among the listeners: the mesh listener can answer
     // before its registration becomes visible. A refused registry stops startup
     // before the PID readiness marker is written.
+    // With a receiver the listener serves the inbox, and the session keeps the sender
+    // (`AttachServer::local_link`) that the model's `send_session_message` uses.
     #[cfg(target_os = "linux")]
     let local_sessions = match local_sessions_plan {
-        Some(plan) => Some(plan.start(server.clone())?),
+        Some(plan) => {
+            let attempts = plan.attempts(&server)?;
+            Some(plan.start(server.clone(), attempts)?.0)
+        }
         None => None,
     };
 

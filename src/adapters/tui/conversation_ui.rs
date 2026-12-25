@@ -27,11 +27,12 @@ use std::time::{Duration, Instant};
 
 use crate::adapters::daemon::protocol::{
     ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem, HeldPeerOutcome,
-    PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
+    PeerOwnerOutcome, PeerOwnerRequest, RedactedText, SendNote, SendState, SessionsAction,
+    SessionsOutcome,
 };
 use crate::adapters::tui::conversation_thread::{
-    Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, Speaker, ThreadModel,
-    receipt_words, stage_line,
+    Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, Speaker, ThreadModel, age_words,
+    mode_word, receipt_words, stage_line,
 };
 use crate::adapters::tui::decision_queue::peer_message::{self, PeerMessagePayload};
 use crate::adapters::tui::keymap::Key;
@@ -56,6 +57,11 @@ const NO_CONVERSATION: &str = "This daemon holds no peer conversation.";
 /// What a peer message is, in the story's own words. It sits above the body: a narrow card
 /// clips from the bottom, and this is what the writer must not lose to a long body.
 const LABELLED: &str = "Peer messages are labelled and approve nothing.";
+/// What a message from another session of this account is. The card's first lines name no
+/// pairing, key or host: nothing of that kind stands behind it, and nothing says the sender
+/// is verified or a person.
+const LOCAL_ORIGIN: &str =
+    "Another session of this account sent it. Nobody has checked who or what wrote it.";
 /// The sentence for a held card's consequence.
 const CONSEQUENCE: &str = "If you let the agent see it, it reads this as a peer message.";
 /// The Stage line stays this long after its message reached a final state.
@@ -71,7 +77,15 @@ enum Request {
         release: bool,
     },
     Converse(SendPlan),
+    /// The writer's own reply to a local session's ask: `(session, ask, text)`.
+    Reply {
+        session: String,
+        message: Option<String>,
+        body: String,
+    },
     Observe(usize),
+    /// What became of the messages this session's agent sent to other sessions.
+    Sends,
 }
 
 /// What a request in flight will be answered as.
@@ -111,6 +125,22 @@ pub struct ConversationUi {
     sends: BTreeMap<u64, SendPlan>,
     deciding: BTreeSet<(String, String)>,
     held: Vec<HeldPeerItem>,
+    /// Where each held local message's wait ends, as the last list said: `(peer, message)`
+    /// to the label and the instant. A card that vanishes after its instant ran out was
+    /// refused as expired, and the writer is told so.
+    expiries: BTreeMap<(String, String), (String, Instant)>,
+    /// The state each recent send was last announced in, by message ID. A send is announced
+    /// once per state.
+    sent: BTreeMap<String, SendState>,
+    /// Whether the first read of the sends has been taken as the baseline: what ended
+    /// before this client looked is for `/sessions`, not a burst of notices.
+    sent_seen: bool,
+    /// The wake limit already announced, until no send is held by one.
+    limit_episode: Option<String>,
+    /// The daemon said there is nothing to follow (messaging is off): stop asking.
+    sends_off: bool,
+    /// A held-list read was answered since the sends were last asked for.
+    sends_due: bool,
     last_thread_poll: Option<Instant>,
     last_held_poll: Option<Instant>,
     /// `^X` was pressed in the field: the next `Enter` sends.
@@ -141,6 +171,12 @@ impl Default for ConversationUi {
             sends: BTreeMap::new(),
             deciding: BTreeSet::new(),
             held: Vec::new(),
+            expiries: BTreeMap::new(),
+            sent: BTreeMap::new(),
+            sent_seen: false,
+            limit_episode: None,
+            sends_off: false,
+            sends_due: false,
             last_thread_poll: None,
             last_held_poll: None,
             chord: false,
@@ -186,6 +222,8 @@ pub fn set_writer(state: &mut TuiState, writer: bool) {
         }
     } else {
         state.conversation.unavailable = None;
+        // A writer again: the sends are worth asking for once more.
+        state.conversation.sends_off = false;
     }
     state.needs_redraw = true;
 }
@@ -226,6 +264,10 @@ pub fn command(state: &mut TuiState, args: Option<&str>) {
         return;
     }
     let named = args.map(str::trim).filter(|alias| !alias.is_empty());
+    if let Some(rest) = named.and_then(|named| named.strip_prefix("local ")) {
+        reply_local(state, rest, standalone);
+        return;
+    }
     let alias = match (named, state.conversation.models.keys().next_back()) {
         (Some(alias), _) => alias.to_owned(),
         (None, Some(last)) => state
@@ -245,6 +287,38 @@ pub fn command(state: &mut TuiState, args: Option<&str>) {
         set_writer(state, true);
     }
     open(state, &alias);
+}
+
+/// `/talk local <id>[/<question>] <text>`: the writer's own reply to a question a local
+/// session put to this one. `<id>` is the one in the session's label; `<question>` is
+/// needed only when that session has several open.
+fn reply_local(state: &mut TuiState, rest: &str, standalone: bool) {
+    let mut parts = rest.trim().splitn(2, char::is_whitespace);
+    let (Some(target), Some(text)) = (
+        parts.next().filter(|target| !target.is_empty()),
+        parts.next().map(str::trim).filter(|text| !text.is_empty()),
+    ) else {
+        notifications::info(
+            state,
+            NoticeSource::Peer,
+            "Answer a session's question with /talk local <id> <your reply>.",
+        );
+        return;
+    };
+    let (session, message) = match target.split_once('/') {
+        Some((session, message)) => (session, Some(message.to_owned())),
+        None => (target, None),
+    };
+    let request = Request::Reply {
+        session: session.to_owned(),
+        message,
+        body: text.to_owned(),
+    };
+    if standalone {
+        set_writer(state, true);
+    }
+    state.conversation.pending.push_back(request);
+    state.needs_redraw = true;
 }
 
 /// The standalone front holds no daemon connection (and so no writer lease) that it has no
@@ -422,6 +496,20 @@ fn frame_for(
                 release: *release,
             },
         },
+        Request::Reply {
+            session,
+            message,
+            body,
+        } => ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::Reply {
+                session: session.clone(),
+                message: message.clone(),
+                body: RedactedText::new(body.clone()),
+            },
+        },
+        Request::Sends => ClientFrame::SessionsAct {
+            action: SessionsAction::Sends,
+        },
         Request::Converse(plan) => ClientFrame::PeerOwner {
             request: PeerOwnerRequest::Converse {
                 alias: plan.peer.clone(),
@@ -457,7 +545,13 @@ pub fn tick(state: &mut TuiState) {
         && now.saturating_duration_since(flight.since) > REQUEST_LIFETIME
     {
         let lost = ui.in_flight.take().map(|flight| flight.request);
-        if let Some(Request::Converse(plan)) = lost {
+        if matches!(lost, Some(Request::Reply { .. })) {
+            notifications::warning(
+                state,
+                NoticeSource::Peer,
+                "The daemon did not answer. If it sent your reply, the session may have it: do not send it again blindly.",
+            );
+        } else if let Some(Request::Converse(plan)) = lost {
             // Whether the daemon sent it is not known: the text comes back, the receipt line
             // says nothing was confirmed, and the operator is told not to resend blindly.
             ui.compose.finish_send(plan.token, &SendResult::Refused);
@@ -503,6 +597,19 @@ pub fn tick(state: &mut TuiState) {
         ui.last_held_poll = Some(now);
         ui.pending.push_back(Request::HeldList);
     }
+    // Once a held-list read has been answered (so the daemon holds a conversation), the same
+    // poll also asks what became of this session's own sends: no timer of its own, and
+    // nothing asked of a daemon that has said it holds no conversation.
+    if ui.sends_due && !ui.sends_off && !ui.local_front {
+        ui.sends_due = false;
+        if !ui
+            .pending
+            .iter()
+            .any(|request| matches!(request, Request::Sends))
+        {
+            ui.pending.push_back(Request::Sends);
+        }
+    }
     tick_pump(state, now);
 }
 
@@ -519,9 +626,12 @@ fn tick_pump(state: &mut TuiState, now: Instant) {
                 .is_none_or(|at| now.saturating_duration_since(at) >= THREAD_POLL)
     });
     let request = if let Some(index) = due.filter(|_| {
-        !ui.pending
-            .iter()
-            .any(|request| matches!(request, Request::Converse(_) | Request::Decide { .. }))
+        !ui.pending.iter().any(|request| {
+            matches!(
+                request,
+                Request::Converse(_) | Request::Decide { .. } | Request::Reply { .. }
+            )
+        })
     }) {
         ui.tracked[index].last_poll = Some(now);
         Request::Observe(index)
@@ -531,7 +641,12 @@ fn tick_pump(state: &mut TuiState, now: Instant) {
         let at = ui
             .pending
             .iter()
-            .position(|request| matches!(request, Request::Converse(_) | Request::Decide { .. }))
+            .position(|request| {
+                matches!(
+                    request,
+                    Request::Converse(_) | Request::Decide { .. } | Request::Reply { .. }
+                )
+            })
             .unwrap_or(0);
         ui.pending.remove(at)
     } {
@@ -616,6 +731,23 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
             }
             state.needs_redraw = true;
         }
+        HeldPeerOutcome::Replied => {
+            if let Some(InFlight {
+                request: Request::Reply { session, .. },
+                ..
+            }) = flight
+            {
+                notifications::info(
+                    state,
+                    NoticeSource::Peer,
+                    format!(
+                        "Handed your reply to local {} to the daemon.",
+                        visible(&session)
+                    ),
+                );
+            }
+            state.conversation.held_wanted = true;
+        }
         HeldPeerOutcome::Released | HeldPeerOutcome::Discarded => {
             let released = matches!(outcome, HeldPeerOutcome::Released);
             if let Some(InFlight {
@@ -681,7 +813,92 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
     }
 }
 
+/// The daemon's answer to a sends read. `true` when the answer was this client's own read
+/// (whatever it said); any other sessions answer is the operator's `/sessions`, shown as text.
+pub fn on_sessions(state: &mut TuiState, outcome: &SessionsOutcome) -> bool {
+    let SessionsOutcome::Sends { live, sends } = outcome else {
+        return false;
+    };
+    if matches!(
+        state.conversation.in_flight,
+        Some(InFlight {
+            request: Request::Sends,
+            ..
+        })
+    ) {
+        state.conversation.in_flight = None;
+    }
+    if !live {
+        state.conversation.sends_off = true;
+        return true;
+    }
+    follow_sends(state, sends);
+    true
+}
+
+/// One notice per send that reached a state the writer should know of, none for a state
+/// already announced, and one warning per episode of a wake limit. Nothing here takes focus
+/// or touches a draft.
+fn follow_sends(state: &mut TuiState, sends: &[SendNote]) {
+    let ui = &mut state.conversation;
+    ui.sent
+        .retain(|message, _| sends.iter().any(|send| &send.message == message));
+    let first = !ui.sent_seen;
+    ui.sent_seen = true;
+    let mut notices: Vec<(bool, String)> = Vec::new();
+    let mut limit_now: Option<String> = None;
+    for send in sends {
+        if let Some(limit) = &send.limit {
+            limit_now.get_or_insert_with(|| limit.clone());
+        }
+        let before = ui.sent.insert(send.message.clone(), send.state);
+        if first || before == Some(send.state) || send.limit.is_some() {
+            continue;
+        }
+        let warn = match send.state {
+            SendState::Refused | SendState::Expired | SendState::NotSent | SendState::Unknown => {
+                true
+            }
+            SendState::Held | SendState::Answered => false,
+            SendState::Pending | SendState::Queued | SendState::Admitted => continue,
+        };
+        notices.push((
+            warn,
+            format!(
+                "Your message ({}) to local {}: {}.",
+                visible(&send.kind),
+                visible(&send.target),
+                visible(&send.words)
+            ),
+        ));
+    }
+    match &limit_now {
+        Some(limit) if ui.limit_episode.as_ref() != Some(limit) => {
+            if !first {
+                notices.push((
+                    true,
+                    format!(
+                        "Messages this session sent are held by {}. They wait until the other session's writer lets them through.",
+                        visible(limit)
+                    ),
+                ));
+            }
+            ui.limit_episode = limit_now;
+        }
+        Some(_) => {}
+        None => ui.limit_episode = None,
+    }
+    for (warn, text) in notices {
+        if warn {
+            notifications::warning(state, NoticeSource::Session, text);
+        } else {
+            notifications::info(state, NoticeSource::Session, text);
+        }
+    }
+}
+
 fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
+    state.conversation.sends_due = true;
     // Cards for what waits, none for what no longer does.
     let waiting: BTreeSet<(String, String)> = items
         .iter()
@@ -695,12 +912,54 @@ fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
             peer_message::remove(state, &key);
         }
     }
+    // A local message whose wait ran out and that the list no longer holds was refused as
+    // expired by the daemon: the card goes, and the writer is told why.
+    let now = state.notifications.now();
+    let ui = &mut state.conversation;
+    let lapsed: Vec<String> = ui
+        .expiries
+        .iter()
+        .filter(|(key, (_, ends))| !waiting.contains(*key) && now >= *ends)
+        .map(|(_, (label, _))| label.clone())
+        .collect();
+    ui.expiries.retain(|key, _| waiting.contains(key));
+    for label in lapsed {
+        notifications::warning(
+            state,
+            NoticeSource::Peer,
+            format!(
+                "The message from {label} waited as long as it could and was refused as expired."
+            ),
+        );
+    }
     for item in &items {
         let body = visible(item.body.clone().into_inner().as_str());
         let mut detail = format!(
             "{} sent a message and it waits for you.\n{}.\n",
             item.label, item.reason
         );
+        if let Some(session) = &item.session {
+            let waits = if session.waits_ms == 0 {
+                "Its wait has run out: it is refused as expired and the sender is told.".to_owned()
+            } else {
+                format!(
+                    "It waits {} more, then it is refused as expired.",
+                    age_words(session.waits_ms)
+                )
+            };
+            detail.push_str(&format!(
+                "It is {}, in {} mode. {waits}\n{LOCAL_ORIGIN}\n",
+                visible(&session.intent),
+                mode_word(session.mode)
+            ));
+            state.conversation.expiries.insert(
+                (item.peer.clone(), item.message.clone()),
+                (
+                    visible(&item.label),
+                    now + Duration::from_millis(session.waits_ms),
+                ),
+            );
+        }
         detail.push_str(LABELLED);
         detail.push('\n');
         for row in body.lines().take(40) {
@@ -714,7 +973,12 @@ fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
             detail,
             PeerMessagePayload {
                 peer: item.peer.clone(),
-                alias: item.alias.clone(),
+                // The summary and the notices name a local session as the label does.
+                alias: if item.session.is_some() {
+                    format!("local {}", visible(&item.alias))
+                } else {
+                    item.alias.clone()
+                },
                 message: item.message.clone(),
                 incarnation: item.incarnation,
                 generation: item.generation,

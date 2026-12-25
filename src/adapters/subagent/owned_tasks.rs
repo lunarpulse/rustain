@@ -227,7 +227,7 @@ struct Inner {
 pub struct OwnerTasks {
     policy: OwnedTaskPolicy,
     settle: Settlement,
-    inner: parking_lot::Mutex<Inner>,
+    inner: parking_lot::Mutex<Inner>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: every critical section is a table step that never awaits; adopt and fence must be one step. Story 27.2.
 }
 
 fn is_terminal(state: NodeState) -> bool {
@@ -242,7 +242,7 @@ impl OwnerTasks {
         Self {
             policy,
             settle,
-            inner: parking_lot::Mutex::new(Inner::default()),
+            inner: parking_lot::Mutex::new(Inner::default()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the field above.
         }
     }
 
@@ -541,7 +541,7 @@ async fn supervise(
 
 #[cfg(test)]
 mod provider_tests {
-    use parking_lot::Mutex;
+    use parking_lot::Mutex; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: test recorders, never held across an await. Story 27.2.
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
