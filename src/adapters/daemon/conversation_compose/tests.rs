@@ -1246,3 +1246,129 @@ async fn a_conversation_root_a_tool_could_write_is_refused_before_it_is_created(
     assert_eq!(created, root);
     assert!(root.is_dir());
 }
+
+/// The production start order: local sessions bind first, the paired composition then joins
+/// the session, and local sessions start last. The paired door takes nothing the local
+/// republish needs, so a real `/clear` still lists the successor under a new selector,
+/// marks it as the session's own row, and leaves the old selector reaching nobody. The one
+/// receipt publisher serves both doors.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_conversation_composed_before_local_sessions_start_still_republishes_on_clear() {
+    use crate::adapters::daemon::local_sessions::Plan;
+    use crate::adapters::local_sessions::lister;
+
+    tokio::time::timeout(BOUND, async {
+        let workspace = Arc::new(tempfile::tempdir().expect("workspace"));
+        let root = tempfile::tempdir().expect("conversation root");
+        let registry = tempfile::tempdir().expect("registry");
+        let base = registry.path().join("rustain").join("sessions");
+        let (server, _bus) = server(workspace.path());
+        let profile = selection(Some(&peer(9)));
+
+        // 1. Local sessions bind (the receiver and the scope exist).
+        let plan = Plan::new(base.clone());
+        let binding = plan.binding();
+        let bound = plan
+            .bind(
+                &server,
+                &profile,
+                workspace.path(),
+                Some(root.path().to_path_buf()),
+            )
+            .expect("binds");
+        // 2. The paired composition, over the production listener, joins that session.
+        let deps = ConversationDeps {
+            server: server.clone(),
+            selection: profile.clone(),
+            attempts_dir: Some(root.path().to_path_buf()),
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let listener = super::super::compose_p2p_listener(
+            workspace.path(),
+            front_door(),
+            key(1).to_bytes(),
+            shutdown.child_token(),
+            Some(&deps),
+        )
+        .await
+        .expect("the production listener composes");
+        assert!(listener.conversation.is_some(), "paired conversation is on");
+        // 3. Local sessions start, joining the tracker the paired door opened.
+        let tracker = server
+            .shared_attempt_tracker(Arc::new(wall_ms), || -> Result<_, &str> {
+                Err("the record is already open")
+            })
+            .expect("a session exists")
+            .expect("the paired door opened the record");
+        let (sessions, _link) = bound
+            .start(server.clone(), Some(tracker))
+            .expect("the slot for replacement is free: the paired door took none");
+        assert!(server.started_receipt_publisher().is_some());
+
+        let old = binding.selector.get().expect("listed");
+        let (receiver, _) = server.conversation_receiver().expect("composed");
+        assert_eq!(hex::encode(receiver.incarnation().as_bytes()), old);
+
+        server.clear_conversation_for_test().await;
+        sessions.retirements_settled().await;
+
+        let new = binding.selector.get().expect("listed again");
+        assert_ne!(new, old, "the selector changed");
+        assert_eq!(hex::encode(receiver.incarnation().as_bytes()), new);
+        let listing = lister::list(
+            &base,
+            binding.selector.get().as_deref(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("lists");
+        let rows: Vec<_> = listing
+            .rows
+            .iter()
+            .map(|row| (row.selector.clone(), row.is_self))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(new, true)],
+            "one row, the new one, marked as own"
+        );
+        shutdown.cancel();
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A link where the conversation directory should be is refused, and the directory it points
+/// to is not given a mode: the root is judged on a descriptor opened without following links.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_in_place_of_the_conversation_root_is_refused_and_its_target_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let elsewhere = tempfile::tempdir().expect("target");
+    let data = tempfile::tempdir().expect("data");
+    let root = data.path().join("conversation");
+    std::os::unix::fs::symlink(elsewhere.path(), &root).expect("link");
+    std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("mode");
+    let (server, _bus) = server(workspace.path());
+
+    let refused = super::super::conversation_receiver::conversation_root(
+        &server,
+        workspace.path(),
+        Some(root.clone()),
+    );
+    assert!(refused.is_err(), "a link is not a private directory");
+    let mode = std::fs::metadata(elsewhere.path())
+        .expect("target")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the target was not given a mode");
+    assert_eq!(
+        std::fs::read_dir(elsewhere.path()).expect("target").count(),
+        0,
+        "nothing was created through the link"
+    );
+}

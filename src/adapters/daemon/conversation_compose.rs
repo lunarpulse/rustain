@@ -30,16 +30,15 @@ use std::sync::Arc;
 use super::conversation_receiver::{
     build, conversation_root, fresh_incarnation, open_store, startup,
 };
+use super::receipt_publisher::{ReceiptNote, ReceiptSender, Recipient};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
 use crate::adapters::conversation::scope::{SessionScope, sync_dir};
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,
-    WorkspacePeerDirectory,
+    ReceiptBody, WIRE_VERSION, WorkspacePeerDirectory,
 };
 use crate::domain::ports::PeerTransport;
-
-pub(in crate::adapters::daemon) mod publisher;
 
 #[cfg(test)]
 mod tests;
@@ -61,6 +60,27 @@ pub(super) struct Composed {
     pub wire: Arc<ConversationWire>,
     /// Bound on the transport owner (`peer send`, the tool).
     pub link: Arc<ConversationLink>,
+}
+
+/// The paired route of the receipt publisher: the signed conversation wire, body-free.
+#[async_trait::async_trait]
+impl ReceiptSender for ConversationLink {
+    async fn send(&self, to: &Recipient, note: ReceiptNote) -> bool {
+        let Recipient::Paired { peer, grant } = to else {
+            return false;
+        };
+        let body = ReceiptBody {
+            v: WIRE_VERSION,
+            to: peer.as_str().to_owned(),
+            thread: note.thread,
+            message: note.message,
+            from_incarnation: note.from_incarnation,
+            to_incarnation: note.to_incarnation,
+            grant: grant.clone(),
+            receipt: note.receipt,
+        };
+        self.send_receipt(peer, body).await
+    }
 }
 
 fn wall_ms() -> i64 {
@@ -197,16 +217,11 @@ pub(super) fn compose(
                 );
             }
         }));
+    // The retired items of a replacement are told by the session itself, or by the local
+    // sessions' listener when they are on (it tells both kinds before it withdraws).
     if let Some(publisher) = deps.server.receipt_publisher() {
-        publisher.serve_paired(&link);
-        // With local sessions on, the listener of a replacement is theirs and tells these
-        // senders too; on a daemon with paired conversation only, it is this one.
-        let retired = Arc::downgrade(&publisher);
-        deps.server.bind_session_replaced(Arc::new(move |_| {
-            if let Some(publisher) = retired.upgrade() {
-                tokio::spawn(async move { publisher.tell_retired().await });
-            }
-        }));
+        let sender: Arc<dyn ReceiptSender> = link.clone();
+        publisher.serve_paired(&sender);
     }
     tracing::info!("paired conversation is on for this daemon (operator policy)");
     Some(Composed { wire, link })

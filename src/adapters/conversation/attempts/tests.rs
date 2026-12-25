@@ -282,6 +282,41 @@ async fn a_full_table_evicts_only_resolved_or_expired_attempts() {
 }
 
 #[tokio::test]
+async fn local_attempts_hold_at_most_half_of_the_table_and_a_paired_send_finds_the_rest() {
+    let rig = rig(4);
+    rig.start(&id("l1"), &local_item("session-a", "m1"), HORIZON);
+    rig.start(&id("l2"), &local_item("session-a", "m2"), HORIZON);
+    let third = local_item("session-a", "m3");
+    assert_eq!(
+        rig.tracker.begin(&id("l3"), &third, HORIZON, || Ok(())),
+        Err(NotSentReason::StoreFull),
+        "a third local attempt would take the paired half"
+    );
+    assert!(
+        rig.store.get(&id("l3")).is_none(),
+        "a refused attempt leaves no record"
+    );
+    rig.start(
+        &id("p1"),
+        &paired_item(7, "m4", DeliveryIntent::Text),
+        HORIZON,
+    );
+    rig.start(
+        &id("p2"),
+        &paired_item(7, "m5", DeliveryIntent::Text),
+        HORIZON,
+    );
+    // A local attempt that resolved frees its share.
+    rig.tracker.finish(
+        &id("l1"),
+        DeliveryReceipt::Refused(RefusalReason::ConsentDeclined),
+    );
+    rig.tracker
+        .begin(&id("l4"), &third, HORIZON, || Ok(()))
+        .expect("a resolved local attempt made room");
+}
+
+#[tokio::test]
 async fn a_receipt_that_does_not_match_changes_nothing() {
     let rig = rig(8);
     let to_a = paired_item(7, "m1", DeliveryIntent::Text);

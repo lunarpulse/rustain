@@ -22,6 +22,9 @@ use crate::domain::models::conversation_delivery::{
 };
 use crate::domain::ports::conversation_delivery::{AttemptStore, AttemptUpdate};
 
+/// How many attempts a daemon's tracker keeps observable at once.
+pub const MAX_TRACKED_ATTEMPTS: usize = 256;
+
 #[cfg(test)]
 mod tests;
 
@@ -209,6 +212,25 @@ impl AttemptTracker {
         );
         {
             let mut attempts = self.attempts.lock();
+            // A local session's attempt lives an hour, a paired one minutes: local sends may
+            // hold at most half of the table, so that a paired send always finds the other
+            // half. Past it a local send is refused as a full record is.
+            if matches!(item.destination().principal.key(), PrincipalKey::Local(_)) {
+                let live_local = attempts
+                    .by_id
+                    .iter()
+                    .filter(|(id, tracked)| {
+                        matches!(tracked.principal, PrincipalKey::Local(_))
+                            && self
+                                .store
+                                .get(id)
+                                .is_some_and(|record| record.is_live_uncertainty(now_unix))
+                    })
+                    .count();
+                if live_local >= self.max_tracked / 2 {
+                    return Err(NotSentReason::StoreFull);
+                }
+            }
             while attempts.by_id.len() >= self.max_tracked {
                 // Tracking follows the durable horizon: an attempt is dropped once it
                 // is resolved or its observation window has closed, never while it is

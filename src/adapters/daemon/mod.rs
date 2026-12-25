@@ -56,6 +56,8 @@ mod policy_startup;
 mod procargs;
 #[cfg(unix)]
 pub mod protocol;
+#[cfg(all(unix, any(target_os = "linux", feature = "p2p")))]
+mod receipt_publisher;
 #[cfg(unix)]
 pub mod recipient_context;
 #[cfg(unix)]

@@ -15,8 +15,8 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use super::conversation_compose::publisher::{LocalReceipt, LocalReceiptSender};
 use super::conversation_receiver::{compose_for_local_sessions, conversation_root};
+use super::receipt_publisher::{ReceiptNote, ReceiptSender, Recipient};
 use super::server::AttachServer;
 use crate::adapters::conversation::attempts::AttemptTracker;
 use crate::adapters::conversation::scope::SessionScope;
@@ -178,11 +178,19 @@ impl Bound {
         *shared.live.lock() = Some(Live { publication, mesh });
         if self.conversation {
             let replaced = Arc::downgrade(&shared);
-            server.bind_session_replaced(Arc::new(move |session| {
+            let bound = server.bind_session_replaced(Arc::new(move |session| {
                 if let Some(shared) = replaced.upgrade() {
                     shared.republish(session);
                 }
             }));
+            if !bound {
+                // Nobody else may hold the slot: without it a `/clear` would leave the
+                // registration under the incarnation that ended.
+                shared.stop();
+                anyhow::bail!(
+                    "RUSTAIN_LOCAL_SESSIONS=1: another listener already serves session replacement"
+                );
+            }
         }
         tracing::info!("local session discovery is on for this daemon");
         Ok((LocalSessions { shared }, link))
@@ -193,7 +201,7 @@ impl Bound {
 /// senders their receipts, and a released reply settles the asker's own record.
 fn bind_routes(server: &AttachServer, link: &Arc<LocalLink>, attempts: &Arc<AttemptTracker>) {
     if let Some(publisher) = server.receipt_publisher() {
-        let sender: Arc<dyn LocalReceiptSender> = link.clone();
+        let sender: Arc<dyn ReceiptSender> = link.clone();
         publisher.serve_local(&sender);
     }
     let attempts = Arc::clone(attempts);
@@ -203,16 +211,29 @@ fn bind_routes(server: &AttachServer, link: &Arc<LocalLink>, attempts: &Arc<Atte
 }
 
 #[async_trait]
-impl LocalReceiptSender for LocalLink {
-    async fn send(&self, receipt: LocalReceipt) -> bool {
-        self.tell(&ReceiptFrame {
-            thread: receipt.thread,
-            message: receipt.message,
-            from_incarnation: receipt.from_incarnation,
-            to_incarnation: receipt.to_incarnation,
-            receipt: receipt.receipt,
-        })
-        .await
+impl ReceiptSender for LocalLink {
+    async fn send(&self, to: &Recipient, note: ReceiptNote) -> bool {
+        match to {
+            Recipient::Session => {
+                self.tell(&ReceiptFrame {
+                    thread: note.thread,
+                    message: note.message,
+                    from_incarnation: note.from_incarnation,
+                    to_incarnation: note.to_incarnation,
+                    receipt: note.receipt,
+                })
+                .await
+            }
+            // The publisher routes by kind, so this is a wiring fault, never a send.
+            Recipient::Paired { peer, grant } => {
+                tracing::error!(
+                    peer = peer.as_str(),
+                    grant = grant.as_str(),
+                    "the local sender was handed a paired recipient; nothing was sent"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -239,6 +260,15 @@ struct Shared {
 }
 
 impl Shared {
+    /// Withdraw the presence and stop serving without waiting: a start that failed after it
+    /// published leaves nothing listed.
+    fn stop(&self) {
+        if let Some(mut live) = self.live.lock().take() {
+            live.publication.withdraw();
+            live.mesh.stop();
+        }
+    }
+
     fn serve(
         &self,
         listener: tokio::net::UnixListener,

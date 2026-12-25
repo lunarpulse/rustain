@@ -62,7 +62,7 @@ pub const FRAME_TTL_MS: i64 = 60_000;
 pub const OBSERVE_HORIZON_MS: u64 = 300_000;
 /// Attempts this process keeps observable; a live uncertainty is never evicted
 /// before its observation horizon.
-const MAX_TRACKED: usize = 256;
+const MAX_TRACKED: usize = crate::adapters::conversation::attempts::MAX_TRACKED_ATTEMPTS;
 /// Content frames of one peer being decided at once (an open consent card included).
 /// Past this the frame is refused as unavailable before any card or mailbox effect.
 const MAX_CONTENT_IN_FLIGHT_PER_PEER: usize = 4;
@@ -382,9 +382,6 @@ fn random_id(prefix: &str) -> String {
 }
 
 impl ConversationLink {
-    /// How many attempts a tracker keeps observable.
-    pub const MAX_TRACKED: usize = MAX_TRACKED;
-
     pub fn new(
         transport: Arc<dyn PeerTransport>,
         signer: AgentSigner,

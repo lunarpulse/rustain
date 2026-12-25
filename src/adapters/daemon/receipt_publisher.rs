@@ -13,54 +13,88 @@
 //! anything about a revoked pairing.
 //!
 //! After a replacement of the session the publisher also tells the senders of the retired
-//! items, with the incarnation that ended ([`ReceiptPublisher::tell_retired`]). Receipts of
-//! different senders go out at once, each sender's in order, and one that cannot be reached
-//! costs a bounded wait and holds up nobody else.
+//! items, with the incarnation that ended ([`ReceiptPublisher::tell_retired`]).
+//!
+//! Delivery never holds the follower up. Each sender address has one ordered, bounded queue
+//! and one worker; the time bound is per send, so a sender that cannot be reached costs only
+//! its own queue, and a slow one still gets every later receipt. At most [`Bounds::lanes`]
+//! workers run, each with at most [`Bounds::queue`] receipts waiting. A receipt that finds its
+//! queue (or no free lane) full is dropped and logged: its sender stays at its last milestone
+//! and ends the attempt by its own horizon. A worker ends when its queue has been idle for
+//! [`Bounds::idle`], and all end with the session.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::adapters::conversation::receiver::{ConversationReceiver, RetiredItem};
-use crate::adapters::rap::{ConversationLink, ReceiptBody, WIRE_VERSION};
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     ConversationConsumer, DeliveryReceipt, EventKind, GrantId, ItemKey, MessageId, PrincipalKey,
     ReadHandle, ReadScope, RefusalReason, SessionIncarnation, ThreadId, UnservedKind, WatchResult,
 };
 
-/// Longest the receipts of one sender may take; a sender that cannot be reached simply stays
-/// at its last milestone.
-const SEND_BOUND: Duration = Duration::from_secs(10);
+/// What bounds delivery.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::adapters::daemon) struct Bounds {
+    /// Longest one receipt may take; a sender that cannot be reached simply stays at its
+    /// last milestone.
+    pub send: Duration,
+    /// Sender addresses served at once (one worker each).
+    pub lanes: usize,
+    /// Receipts waiting for one address.
+    pub queue: usize,
+    /// How long an idle worker stays.
+    pub idle: Duration,
+    /// Longest [`ReceiptPublisher::tell_retired`] waits for the retired senders to be told,
+    /// before the caller withdraws the registration that signs those receipts.
+    pub retired: Duration,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self {
+            send: Duration::from_secs(10),
+            lanes: 64,
+            queue: 32,
+            idle: Duration::from_secs(30),
+            retired: Duration::from_secs(10),
+        }
+    }
+}
 /// Items whose milestones are followed at once.
 const MAX_FOLLOWED: usize = 512;
 /// Longest the follower waits with nothing to wake it.
 const IDLE_POLL: Duration = Duration::from_secs(30);
 
-/// What a local session is told about one of its messages.
+/// What a sender is told about one of its messages. Body-free.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::adapters::daemon) struct LocalReceipt {
+pub(in crate::adapters::daemon) struct ReceiptNote {
     pub thread: ThreadId,
     pub message: MessageId,
     /// The receiving incarnation speaking.
     pub from_incarnation: SessionIncarnation,
-    /// The sending session's incarnation, which is also its selector.
+    /// The sending session's incarnation (for a local session, also its selector).
     pub to_incarnation: SessionIncarnation,
     pub receipt: DeliveryReceipt,
 }
 
-/// How a receipt reaches a local session. One attempt, no retry; `true` when it was accepted.
-#[async_trait::async_trait]
-pub(in crate::adapters::daemon) trait LocalReceiptSender:
-    Send + Sync
-{
-    async fn send(&self, receipt: LocalReceipt) -> bool;
+/// Who a receipt goes to, as the item's own admission recorded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::adapters::daemon) enum Recipient {
+    /// A paired peer, told with the grant the item was admitted under.
+    Paired { peer: PeerId, grant: GrantId },
+    /// A local session, at the selector of the incarnation the note names.
+    Session,
 }
 
-#[derive(Clone)]
-enum Recipient {
-    Paired { peer: PeerId, grant: GrantId },
-    Session,
+/// How a receipt reaches a sender of one kind. One attempt, no retry; `true` when it was
+/// accepted. A sender answers `false` for a recipient of another kind.
+#[async_trait::async_trait]
+pub(in crate::adapters::daemon) trait ReceiptSender:
+    Send + Sync
+{
+    async fn send(&self, to: &Recipient, note: ReceiptNote) -> bool;
 }
 
 #[derive(Clone)]
@@ -74,9 +108,12 @@ struct Followed {
 
 /// One receipt to send, with the item it is about.
 #[derive(Debug)]
-enum Told {
-    Paired(ItemKey, PeerId, ReceiptBody),
-    Local(ItemKey, LocalReceipt),
+struct Told {
+    key: ItemKey,
+    to: Recipient,
+    note: ReceiptNote,
+    /// Fired when this receipt has been sent, timed out or dropped.
+    done: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Who a receipt goes to: the unit that keeps one sender's receipts in order.
@@ -87,23 +124,10 @@ enum Address {
 }
 
 impl Told {
-    fn key(&self) -> &ItemKey {
-        match self {
-            Self::Paired(key, ..) | Self::Local(key, _) => key,
-        }
-    }
-
-    fn receipt(&self) -> &DeliveryReceipt {
-        match self {
-            Self::Paired(_, _, body) => &body.receipt,
-            Self::Local(_, local) => &local.receipt,
-        }
-    }
-
     fn address(&self) -> Address {
-        match self {
-            Self::Paired(_, peer, _) => Address::Peer(peer.clone()),
-            Self::Local(_, local) => Address::Session(local.to_incarnation),
+        match &self.to {
+            Recipient::Paired { peer, .. } => Address::Peer(peer.clone()),
+            Recipient::Session => Address::Session(self.note.to_incarnation),
         }
     }
 }
@@ -123,17 +147,32 @@ fn worth_telling(receipt: &DeliveryReceipt) -> bool {
 /// each kind of sender is served from the moment its route is bound.
 pub(in crate::adapters::daemon) struct ReceiptPublisher {
     receiver: Weak<ConversationReceiver>,
-    paired: OnceLock<Weak<ConversationLink>>,
-    local: OnceLock<Weak<dyn LocalReceiptSender>>,
+    paired: OnceLock<Weak<dyn ReceiptSender>>,
+    local: OnceLock<Weak<dyn ReceiptSender>>,
+    bounds: Bounds,
+    me: Weak<Self>,
+    /// One queue per sender address; its worker takes from the other end.
+    lanes: parking_lot::Mutex<HashMap<Address, tokio::sync::mpsc::Sender<Told>>>,
 }
 
 impl ReceiptPublisher {
     /// Start following `receiver`'s stream.
     pub(in crate::adapters::daemon) fn spawn(receiver: &Arc<ConversationReceiver>) -> Arc<Self> {
-        let publisher = Arc::new(Self {
+        Self::spawn_with(receiver, Bounds::default())
+    }
+
+    /// [`Self::spawn`] with explicit bounds.
+    pub(in crate::adapters::daemon) fn spawn_with(
+        receiver: &Arc<ConversationReceiver>,
+        bounds: Bounds,
+    ) -> Arc<Self> {
+        let publisher = Arc::new_cyclic(|me| Self {
             receiver: Arc::downgrade(receiver),
             paired: OnceLock::new(),
             local: OnceLock::new(),
+            bounds,
+            me: me.clone(),
+            lanes: parking_lot::Mutex::new(HashMap::new()),
         });
         tokio::spawn(follow(
             receiver.change_notifier(),
@@ -142,66 +181,161 @@ impl ReceiptPublisher {
         publisher
     }
 
-    /// Serve the paired peers through `link`: `true` once.
-    pub(in crate::adapters::daemon) fn serve_paired(&self, link: &Arc<ConversationLink>) -> bool {
-        self.paired.set(Arc::downgrade(link)).is_ok()
+    /// Serve the paired peers through `sender`: `true` once.
+    #[cfg(feature = "p2p")]
+    pub(in crate::adapters::daemon) fn serve_paired(
+        &self,
+        sender: &Arc<dyn ReceiptSender>,
+    ) -> bool {
+        self.paired.set(Arc::downgrade(sender)).is_ok()
     }
 
     /// Serve the local sessions through `sender`: `true` once.
     #[cfg(target_os = "linux")]
-    pub(in crate::adapters::daemon) fn serve_local(
-        &self,
-        sender: &Arc<dyn LocalReceiptSender>,
-    ) -> bool {
+    pub(in crate::adapters::daemon) fn serve_local(&self, sender: &Arc<dyn ReceiptSender>) -> bool {
         self.local.set(Arc::downgrade(sender)).is_ok()
     }
 
     /// Tell the senders of every item the replacements since the last call retired, with
-    /// the incarnation that ended. Each is told once; the wait is bounded.
+    /// the incarnation that ended, and wait (at most [`Bounds::retired`]) until each has been
+    /// sent, timed out or dropped: the caller withdraws the registration that signs these
+    /// receipts only afterwards. Each is told once.
     pub(in crate::adapters::daemon) async fn tell_retired(&self) {
         let Some(receiver) = self.receiver.upgrade() else {
             return;
         };
-        let told = receiver
+        let mut waits = Vec::new();
+        let told: Vec<Told> = receiver
             .take_retired()
             .into_iter()
             .filter(|item| worth_telling(&item.receipt))
             .filter_map(retired_told)
-            .collect();
-        self.deliver(told).await;
-    }
-
-    /// Send every receipt: the senders at once, each sender's in order, and the whole of one
-    /// sender's within [`SEND_BOUND`].
-    async fn deliver(&self, told: Vec<Told>) {
-        let mut lanes: HashMap<Address, Vec<Told>> = HashMap::new();
-        for entry in told {
-            lanes.entry(entry.address()).or_default().push(entry);
-        }
-        futures::future::join_all(lanes.into_values().map(|lane| async move {
-            let _ = tokio::time::timeout(SEND_BOUND, async {
-                for entry in lane {
-                    self.send(entry).await;
-                }
+            .map(|mut told| {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                told.done = Some(done);
+                waits.push(wait);
+                told
             })
-            .await;
-        }))
-        .await;
+            .collect();
+        drop(receiver);
+        self.enqueue(told);
+        // A dropped sender (a full queue, a worker that ended) is as final as a sent one.
+        let _ = tokio::time::timeout(self.bounds.retired, futures::future::join_all(waits)).await;
     }
 
-    async fn send(&self, told: Told) {
-        match told {
-            Told::Paired(_, peer, body) => {
-                if let Some(link) = self.paired.get().and_then(Weak::upgrade) {
-                    link.send_receipt(&peer, body).await;
+    /// Queue every receipt on its sender's lane, in order, and return at once. Returns how
+    /// many were dropped because their lane's queue was full, or because every lane was taken.
+    fn enqueue(&self, told: Vec<Told>) -> usize {
+        let mut dropped = 0;
+        let mut lanes = self.lanes.lock();
+        for entry in told {
+            let address = entry.address();
+            let queued = match lanes.get(&address) {
+                Some(lane) => lane.try_send(entry),
+                None if lanes.len() >= self.bounds.lanes => {
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(entry))
                 }
-            }
-            Told::Local(_, receipt) => {
-                if let Some(sender) = self.local.get().and_then(Weak::upgrade) {
-                    sender.send(receipt).await;
+                None => {
+                    let (lane, queue) = tokio::sync::mpsc::channel(self.bounds.queue.max(1));
+                    tokio::spawn(work(self.me.clone(), address.clone(), queue));
+                    let queued = lane.try_send(entry);
+                    lanes.insert(address.clone(), lane);
+                    queued
                 }
+            };
+            // A dropped receipt fires its `done` as it goes.
+            if queued.is_err() {
+                dropped += 1;
+                tracing::warn!(
+                    "a conversation receipt was dropped: its sender's queue is full or unavailable"
+                );
             }
         }
+        dropped
+    }
+
+    /// Sender addresses with a worker now.
+    #[cfg(test)]
+    fn lane_count(&self) -> usize {
+        self.lanes.lock().len()
+    }
+
+    /// Send one receipt on its route, within [`Bounds::send`].
+    async fn send(&self, told: Told) {
+        let route = match told.to {
+            Recipient::Paired { .. } => &self.paired,
+            Recipient::Session => &self.local,
+        };
+        if let Some(sender) = route.get().and_then(Weak::upgrade) {
+            let _ = tokio::time::timeout(self.bounds.send, sender.send(&told.to, told.note)).await;
+        }
+        if let Some(done) = told.done {
+            let _ = done.send(());
+        }
+    }
+}
+
+/// The worker of one address: takes its receipts in order, one bounded send each. Ends when
+/// the publisher (the session) is gone, or when the queue has been idle.
+async fn work(
+    publisher: Weak<ReceiptPublisher>,
+    address: Address,
+    mut queue: tokio::sync::mpsc::Receiver<Told>,
+) {
+    loop {
+        let Some(idle) = publisher.upgrade().map(|p| p.bounds.idle) else {
+            return;
+        };
+        let next = match tokio::time::timeout(idle, queue.recv()).await {
+            Ok(Some(told)) => told,
+            // The publisher dropped its end: the session is over.
+            Ok(None) => return,
+            Err(_) => {
+                let Some(owner) = publisher.upgrade() else {
+                    return;
+                };
+                // Leave under the lock enqueueing takes, so nothing is queued to a worker
+                // that is gone.
+                let mut lanes = owner.lanes.lock();
+                match queue.try_recv() {
+                    Ok(told) => {
+                        drop(lanes);
+                        told
+                    }
+                    Err(_) => {
+                        lanes.remove(&address);
+                        return;
+                    }
+                }
+            }
+        };
+        let Some(owner) = publisher.upgrade() else {
+            return;
+        };
+        owner.send(next).await;
+    }
+}
+
+fn told_item(
+    key: ItemKey,
+    to: Recipient,
+    thread: ThreadId,
+    from_incarnation: SessionIncarnation,
+    to_incarnation: SessionIncarnation,
+    receipt: DeliveryReceipt,
+) -> Told {
+    let message = key.message.clone();
+    Told {
+        key,
+        to,
+        done: None,
+        note: ReceiptNote {
+            thread,
+            message,
+            from_incarnation,
+            to_incarnation,
+            receipt,
+        },
     }
 }
 
@@ -217,28 +351,27 @@ fn retired_told(item: RetiredItem) -> Option<Told> {
     } = item;
     match &key.principal {
         PrincipalKey::Peer(peer) => {
-            let body = ReceiptBody {
-                v: WIRE_VERSION,
-                to: peer.as_str().to_owned(),
-                thread,
-                message: key.message.clone(),
-                from_incarnation: destination_incarnation,
-                to_incarnation: source_incarnation,
+            let to = Recipient::Paired {
+                peer: peer.clone(),
                 grant: grant?,
-                receipt,
             };
-            Some(Told::Paired(key.clone(), peer.clone(), body))
-        }
-        PrincipalKey::Local(local) if local.is_session() => {
-            let receipt = LocalReceipt {
+            Some(told_item(
+                key,
+                to,
                 thread,
-                message: key.message.clone(),
-                from_incarnation: destination_incarnation,
-                to_incarnation: source_incarnation,
+                destination_incarnation,
+                source_incarnation,
                 receipt,
-            };
-            Some(Told::Local(key, receipt))
+            ))
         }
+        PrincipalKey::Local(local) if local.is_session() => Some(told_item(
+            key,
+            Recipient::Session,
+            thread,
+            destination_incarnation,
+            source_incarnation,
+            receipt,
+        )),
         PrincipalKey::Local(_) => None,
     }
 }
@@ -280,13 +413,13 @@ async fn follow(notify: Arc<tokio::sync::Notify>, publisher: Weak<ReceiptPublish
         let told = plan(&receiver, &mut followed, &mut reported, kinds);
         for entry in &told {
             if matches!(
-                entry.receipt(),
+                entry.note.receipt,
                 DeliveryReceipt::Refused(_) | DeliveryReceipt::Admitted
             ) {
-                followed.remove(entry.key());
+                followed.remove(&entry.key);
             }
         }
-        publisher.deliver(told).await;
+        publisher.enqueue(told);
         drop((publisher, receiver));
         let _ = tokio::time::timeout(IDLE_POLL, woken).await;
     }
@@ -327,32 +460,14 @@ fn plan(
                 if !worth_telling(&receipt) || entry.told.as_ref() == Some(&receipt) {
                     continue;
                 }
-                let next = match &entry.to {
-                    Recipient::Paired { peer, grant } => Told::Paired(
-                        key.clone(),
-                        peer.clone(),
-                        ReceiptBody {
-                            v: WIRE_VERSION,
-                            to: peer.as_str().to_owned(),
-                            thread: entry.thread.clone(),
-                            message: key.message.clone(),
-                            from_incarnation: receiver.incarnation(),
-                            to_incarnation: entry.sender_session,
-                            grant: grant.clone(),
-                            receipt: receipt.clone(),
-                        },
-                    ),
-                    Recipient::Session => Told::Local(
-                        key.clone(),
-                        LocalReceipt {
-                            thread: entry.thread.clone(),
-                            message: key.message.clone(),
-                            from_incarnation: receiver.incarnation(),
-                            to_incarnation: entry.sender_session,
-                            receipt: receipt.clone(),
-                        },
-                    ),
-                };
+                let next = told_item(
+                    key,
+                    entry.to.clone(),
+                    entry.thread.clone(),
+                    receiver.incarnation(),
+                    entry.sender_session,
+                    receipt.clone(),
+                );
                 entry.told = Some(receipt);
                 told.push(next);
             }
@@ -550,13 +665,12 @@ mod tests {
                 milestones.clone(),
             );
             assert_eq!(told.len(), 1, "one milestone, one recipient: {told:?}");
-            let Told::Paired(key, to, body) = &told[0] else {
+            let Recipient::Paired { peer: to, .. } = &told[0].to else {
                 panic!("a paired milestone is told to a paired peer: {told:?}");
             };
             assert_eq!(*to, peer(1));
-            assert_eq!(key.principal, PrincipalKey::Peer(peer(1)));
-            assert_eq!(body.to, peer(1).as_str());
-            assert_eq!(body.receipt, DeliveryReceipt::Admitted);
+            assert_eq!(told[0].key.principal, PrincipalKey::Peer(peer(1)));
+            assert_eq!(told[0].note.receipt, DeliveryReceipt::Admitted);
         }
     }
 
@@ -618,11 +732,11 @@ mod tests {
         let (milestones, _) = events_since(&receiver, seen);
         let told = plan(&receiver, &mut followed, &mut reported, milestones);
         assert_eq!(told.len(), 1, "{told:?}");
-        let Told::Paired(_, to, body) = &told[0] else {
+        let Recipient::Paired { peer: to, .. } = &told[0].to else {
             panic!("a paired milestone is told to a paired peer: {told:?}");
         };
         assert_eq!(*to, peer(1));
-        assert_eq!(body.receipt, DeliveryReceipt::Admitted);
+        assert_eq!(told[0].note.receipt, DeliveryReceipt::Admitted);
         assert_eq!(reported.len(), 1);
     }
     /// A local session's item is told its milestones at the selector of its own incarnation,
@@ -658,7 +772,15 @@ mod tests {
         receiver.witness(injection.id, Witness::Accepted);
         let (milestones, _) = events_since(&receiver, seen);
         let told = plan(&receiver, &mut followed, &mut HashSet::new(), milestones);
-        let [Told::Local(key, receipt)] = told.as_slice() else {
+        let [
+            Told {
+                key,
+                to: Recipient::Session,
+                note: receipt,
+                done: _,
+            },
+        ] = told.as_slice()
+        else {
             panic!("one local receipt expected: {told:?}");
         };
         assert_eq!(
@@ -695,7 +817,12 @@ mod tests {
             receipt: DeliveryReceipt::Refused(RefusalReason::StaleIncarnation),
         };
         let session = PrincipalKey::parse(&format!("local:session-{}", "cd".repeat(16))).unwrap();
-        let Some(Told::Local(_, receipt)) = retired_told(retired(session, None)) else {
+        let Some(Told {
+            to: Recipient::Session,
+            note: receipt,
+            ..
+        }) = retired_told(retired(session, None))
+        else {
             panic!("a session is told");
         };
         assert_eq!(
@@ -712,14 +839,18 @@ mod tests {
         );
 
         let paired = PrincipalKey::Peer(peer(1));
-        let Some(Told::Paired(_, to, body)) =
-            retired_told(retired(paired.clone(), Some(GrantId::parse("g1").unwrap())))
+        let Some(Told {
+            to: Recipient::Paired { peer: to, grant },
+            note,
+            ..
+        }) = retired_told(retired(paired.clone(), Some(GrantId::parse("g1").unwrap())))
         else {
             panic!("a paired peer with a grant is told");
         };
         assert_eq!(to, peer(1));
+        assert_eq!(grant, GrantId::parse("g1").unwrap());
         assert_eq!(
-            body.from_incarnation,
+            note.from_incarnation,
             SessionIncarnation::from_bytes([1; 16])
         );
         assert!(
@@ -728,5 +859,189 @@ mod tests {
         );
         let child = PrincipalKey::parse("local:laptop-a").unwrap();
         assert!(retired_told(retired(child, None)).is_none());
+    }
+    /// The delivery machinery, driven with a stand-in sender and the clock paused: receipts go
+    /// to `Recipient::Session` lanes, whose address is the incarnation the note names.
+    #[cfg(target_os = "linux")]
+    mod lanes {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        const LIVE: u8 = 1;
+        const DEAD: u8 = 2;
+        const SLOW_ONCE: u8 = 3;
+
+        /// A sender that never answers for `DEAD`, never answers a first receipt for
+        /// `SLOW_ONCE`, and reports every other receipt it is given.
+        struct Stand {
+            seen: mpsc::UnboundedSender<(u8, MessageId, SessionIncarnation)>,
+            slow_first: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ReceiptSender for Stand {
+            async fn send(&self, _: &Recipient, note: ReceiptNote) -> bool {
+                let to = note.to_incarnation.as_bytes()[0];
+                if to == DEAD
+                    || (to == SLOW_ONCE && self.slow_first.fetch_add(1, Ordering::SeqCst) == 0)
+                {
+                    std::future::pending::<()>().await;
+                }
+                let _ = self.seen.send((to, note.message, note.from_incarnation));
+                true
+            }
+        }
+
+        struct Rig {
+            receiver: Arc<ConversationReceiver>,
+            publisher: Arc<ReceiptPublisher>,
+            seen: mpsc::UnboundedReceiver<(u8, MessageId, SessionIncarnation)>,
+            _sender: Arc<dyn ReceiptSender>,
+        }
+
+        fn rig(bounds: Bounds) -> Rig {
+            let receiver = Arc::new(ConversationReceiver::new(
+                LocalPrincipal::parse("hq").unwrap(),
+                SessionIncarnation::from_bytes([1; 16]),
+                ConversationPolicy::disabled(),
+                Startup::ProvenFresh,
+                monotonic_ms(),
+                Arc::new(Standing),
+            ));
+            let publisher = ReceiptPublisher::spawn_with(&receiver, bounds);
+            let (seen_tx, seen) = mpsc::unbounded_channel();
+            let sender: Arc<dyn ReceiptSender> = Arc::new(Stand {
+                seen: seen_tx,
+                slow_first: AtomicUsize::new(0),
+            });
+            assert!(publisher.serve_local(&sender));
+            Rig {
+                receiver,
+                publisher,
+                seen,
+                _sender: sender,
+            }
+        }
+
+        fn told(to: u8, message: &str) -> Told {
+            let session = format!("session-{}", "ab".repeat(16));
+            told_item(
+                ItemKey {
+                    principal: PrincipalKey::parse(&format!("local:{session}")).unwrap(),
+                    message: MessageId::parse(message).unwrap(),
+                },
+                Recipient::Session,
+                ThreadId::parse("t").unwrap(),
+                SessionIncarnation::from_bytes([1; 16]),
+                SessionIncarnation::from_bytes([to; 16]),
+                DeliveryReceipt::Queued,
+            )
+        }
+
+        /// A sender that cannot be reached delays no other sender, however many receipts
+        /// wait for it.
+        #[tokio::test(start_paused = true)]
+        async fn a_dead_sender_delays_nobody_else() {
+            let mut rig = rig(Bounds::default());
+            let start = tokio::time::Instant::now();
+            let dropped =
+                rig.publisher
+                    .enqueue(vec![told(DEAD, "d1"), told(DEAD, "d2"), told(LIVE, "l1")]);
+            assert_eq!(dropped, 0);
+            let (to, message, _) = rig.seen.recv().await.expect("delivered");
+            assert_eq!((to, message.as_str()), (LIVE, "l1"));
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "no one waited for the dead lane"
+            );
+        }
+
+        /// The bound is per send: a receipt that times out costs its own bound and the next
+        /// receipt of the same sender is still sent.
+        #[tokio::test(start_paused = true)]
+        async fn a_slow_send_times_out_alone_and_the_next_receipt_is_still_sent() {
+            let mut rig = rig(Bounds::default());
+            let start = tokio::time::Instant::now();
+            rig.publisher
+                .enqueue(vec![told(SLOW_ONCE, "s1"), told(SLOW_ONCE, "s2")]);
+            let (_, message, _) = rig.seen.recv().await.expect("delivered");
+            assert_eq!(message.as_str(), "s2", "the first was cut, the second sent");
+            let waited = start.elapsed();
+            assert!(waited >= Bounds::default().send, "{waited:?}");
+            assert!(waited < Bounds::default().send * 2, "{waited:?}");
+        }
+
+        /// A full queue drops the newest receipt, says so, and fires its completion; a full
+        /// set of lanes does the same for a new address. Nothing waits and nothing grows.
+        #[tokio::test(start_paused = true)]
+        async fn a_full_queue_or_no_free_lane_drops_the_receipt() {
+            let rig = rig(Bounds {
+                queue: 2,
+                lanes: 1,
+                ..Bounds::default()
+            });
+            // The worker has not run: two fit, three do not.
+            let dropped = rig
+                .publisher
+                .enqueue((0..5).map(|n| told(DEAD, &format!("d{n}"))).collect());
+            assert_eq!(dropped, 3);
+            assert_eq!(rig.publisher.lane_count(), 1);
+            // The only lane is taken: another address finds none.
+            assert_eq!(rig.publisher.enqueue(vec![told(LIVE, "l1")]), 1);
+            assert_eq!(rig.publisher.lane_count(), 1);
+        }
+
+        /// An idle worker leaves, and its address gets a new one when it is needed again.
+        #[tokio::test(start_paused = true)]
+        async fn an_idle_worker_ends_and_the_address_gets_a_new_one_later() {
+            let mut rig = rig(Bounds::default());
+            rig.publisher.enqueue(vec![told(LIVE, "l1")]);
+            assert_eq!(rig.seen.recv().await.expect("delivered").1.as_str(), "l1");
+            assert_eq!(rig.publisher.lane_count(), 1);
+            tokio::time::advance(Bounds::default().idle + Duration::from_secs(1)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while rig.publisher.lane_count() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the idle worker left");
+            rig.publisher.enqueue(vec![told(LIVE, "l2")]);
+            assert_eq!(rig.seen.recv().await.expect("delivered").1.as_str(), "l2");
+        }
+
+        /// The retired senders are told with the incarnation that ended, and the caller
+        /// waits for that, but never longer than the bound when a sender cannot be reached.
+        #[tokio::test(start_paused = true)]
+        async fn the_retired_are_told_with_the_old_incarnation_and_the_wait_is_bounded() {
+            use crate::adapters::conversation::test_support::inject_local;
+
+            let mut rig = rig(Bounds::default());
+            // `inject_local` items carry the sender incarnation `77` and a local principal.
+            let session = format!("session-{}", "ab".repeat(16));
+            inject_local(&rig.receiver, "abababab", &session, "r1", "text", true);
+            let old = rig.receiver.incarnation();
+            rig.receiver.close_session();
+            let start = tokio::time::Instant::now();
+            // The stand-in answers for the incarnation byte of the sender: 77 is neither
+            // dead nor slow, so it hears at once, from the incarnation that ended.
+            rig.publisher.tell_retired().await;
+            let (_, message, from) = rig.seen.recv().await.expect("told");
+            assert_eq!(message.as_str(), "r1");
+            assert_eq!(from, old);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(rig.receiver.take_retired().is_empty(), "each is told once");
+
+            // A receipt whose sender never answers completes at the per-send bound, which is
+            // what `tell_retired` waits for.
+            let start = tokio::time::Instant::now();
+            let (done, wait) = tokio::sync::oneshot::channel::<()>();
+            let mut dead = told(DEAD, "r2");
+            dead.done = Some(done);
+            rig.publisher.enqueue(vec![dead]);
+            wait.await.expect("completed at the bound");
+            assert!(start.elapsed() >= Bounds::default().send);
+        }
     }
 }

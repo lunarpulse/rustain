@@ -37,6 +37,11 @@ use crate::domain::models::conversation_delivery::{
 use crate::domain::ports::conversation_delivery::SubmitError;
 use crate::domain::services::conversation_mailbox::{Boundary, IngestOutcome};
 
+/// How long past the item's own lifetime the sender keeps observing an attempt, so that the
+/// receiver's `refused: expired`, which can only follow the item's end, still reaches the
+/// record. The item and its ask stay at [`LOCAL_ITEM_LIFETIME_MS`].
+pub const OBSERVE_GRACE_MS: u64 = 120_000;
+
 /// How many characters of a selector the writer sees as a session's display ID.
 const DISPLAY_ID_CHARS: usize = 8;
 
@@ -258,20 +263,25 @@ impl LocalLink {
         // The durable, body-free record goes down first, and the ask (if it is one) is
         // registered for as long as the record observes it.
         self.attempts
-            .begin(&attempt, &item, LOCAL_ITEM_LIFETIME_MS, || {
-                item.ask_handle().map_or(Ok(()), |ask| {
-                    let now = self.receiver.now_ms();
-                    self.receiver
-                        .with_mailbox(|mailbox| {
-                            mailbox.register_outbound_ask(
-                                ask,
-                                now.saturating_add(LOCAL_ITEM_LIFETIME_MS),
-                                now,
-                            )
-                        })
-                        .map_err(|_| NotSentReason::Preflight)
-                })
-            })
+            .begin(
+                &attempt,
+                &item,
+                LOCAL_ITEM_LIFETIME_MS + OBSERVE_GRACE_MS,
+                || {
+                    item.ask_handle().map_or(Ok(()), |ask| {
+                        let now = self.receiver.now_ms();
+                        self.receiver
+                            .with_mailbox(|mailbox| {
+                                mailbox.register_outbound_ask(
+                                    ask,
+                                    now.saturating_add(LOCAL_ITEM_LIFETIME_MS),
+                                    now,
+                                )
+                            })
+                            .map_err(|_| NotSentReason::Preflight)
+                    })
+                },
+            )
             .map_err(not_sent)?;
         let link = self.me.upgrade().ok_or(preflight)?;
         let id = attempt.clone();
@@ -294,6 +304,13 @@ impl LocalLink {
         target: String,
         frame: ContentFrame,
     ) {
+        // The session may have been replaced since `submit`: nothing has left this host,
+        // and the ended incarnation must not send.
+        if self.identity.current().map(|now| now.session()) != Some(own.session()) {
+            self.attempts
+                .finish(&attempt, DeliveryReceipt::NotSent(NotSentReason::Preflight));
+            return;
+        }
         let receipt = match exchange::send_content(&self.registry, &own, &target, &frame).await {
             Outcome::NotWritten(NotWritten::Credentials) => {
                 DeliveryReceipt::NotSent(NotSentReason::NotAuthorized)

@@ -1191,6 +1191,21 @@ fn a_replacement_keeps_what_the_session_spent_and_a_running_cold_start_hold() {
         HeldReason::WakeLimit { .. }
     ));
 
+    // The same for a session past its first window, which only its own meter limits.
+    let own = Harness::new();
+    own.admit(own.text(B, "first"));
+    own.advance(WINDOW_MS + 1_000);
+    own.receiver.set_session_policy(Accept::Allow);
+    for n in 1..=5 {
+        own.admit(own.text(B, &format!("w{n}")));
+        assert!(own.wake().staged, "w{n}");
+    }
+    own.receiver.close_session();
+    own.receiver.open_session(incarnation(5)).expect("fresh");
+    own.receiver.set_session_policy(Accept::Allow);
+    own.admit(own.text(B, "w6"));
+    assert!(!own.wake().staged, "its own meter outlives the session too");
+
     let cold = Harness::started(true, Startup::Continuation);
     cold.receiver.set_session_policy(Accept::Allow);
     cold.admit(cold.text(B, "m1"));

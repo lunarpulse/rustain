@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::MAX_MESH_HANDLERS;
-use super::link::{LocalInbox, LocalLink, LocalSend, LocalSubmitted, SessionIdentity};
+use super::link::{
+    LocalInbox, LocalLink, LocalSend, LocalSubmitted, OBSERVE_GRACE_MS, SessionIdentity,
+};
 use super::registry::{Incarnation, Publication};
 use super::server::{MeshConfig, MeshInbox, MeshListener, StatusSource, VerifiedSession};
 use super::wire::{ContentAnswer, ContentFrame, ReceiptFrame, SessionState};
@@ -93,6 +95,7 @@ struct Node {
     incarnation: Arc<Incarnation>,
     receiver: Arc<ConversationReceiver>,
     link: Arc<LocalLink>,
+    identity: Arc<SessionIdentity>,
     store: Arc<dyn AttemptStore>,
     clock: Arc<AtomicI64>,
     publication: Publication,
@@ -153,10 +156,11 @@ impl Node {
         publication
             .publish(&incarnation, std::process::id(), &scope)
             .expect("publish");
+        let identity = Arc::new(SessionIdentity::new(Arc::clone(&incarnation)));
         let link = LocalLink::new(
             Arc::clone(&receiver),
             registry,
-            Arc::new(SessionIdentity::new(Arc::clone(&incarnation))),
+            Arc::clone(&identity),
             scope.clone(),
             attempts,
         );
@@ -165,6 +169,7 @@ impl Node {
             incarnation,
             receiver,
             link,
+            identity,
             store,
             clock,
             publication,
@@ -634,13 +639,113 @@ async fn a_receipt_from_another_session_or_for_another_incarnation_changes_nothi
         events(&a, &sent, 2).await[1].receipt,
         DeliveryReceipt::Admitted
     );
-    // The clock is the sender record's own: advancing it past the horizon ends the
-    // observation, and nothing later is taken for it.
-    a.clock.fetch_add(3_600_001, Ordering::SeqCst);
+    // The clock is the sender record's own: advancing it past the horizon (the item's hour
+    // and the grace) ends the observation, and nothing later is taken for it.
+    a.clock.fetch_add(
+        i64::try_from(3_600_000 + OBSERVE_GRACE_MS).unwrap() + 1,
+        Ordering::SeqCst,
+    );
     let ended = a
         .link
         .observe(&sent.attempt, 2, Duration::from_millis(1))
         .await
         .unwrap();
     assert!(ended.terminal);
+}
+
+/// The item lives an hour at the receiver, and the sender's record outlives it by a grace,
+/// so that the receiver's `refused: expired`, which can only follow the item's end, still
+/// reaches the record; past the grace the record has ended the observation as unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_messages_expiry_reaches_the_senders_record_within_the_grace_only() {
+    let (_tmp, base) = base();
+    let a = Node::start(&base, 1, plain()).await;
+    let b = Node::start(&base, 2, plain()).await;
+    let sent = a
+        .link
+        .submit(send(&b, LocalAuthor::Writer, DeliveryIntent::Text, "held"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        first(&events(&a, &sent, 1).await),
+        DeliveryReceipt::Held(_)
+    ));
+    let expired = ReceiptFrame {
+        thread: sent.thread.clone(),
+        message: sent.message.clone(),
+        from_incarnation: b.session(),
+        to_incarnation: a.session(),
+        receipt: DeliveryReceipt::Refused(RefusalReason::Expired),
+    };
+    // One hour and a second: the item has ended, the record has not.
+    a.clock.fetch_add(3_601_000, Ordering::SeqCst);
+    assert!(
+        b.link.tell(&expired).await,
+        "the record still takes evidence"
+    );
+    assert_eq!(
+        events(&a, &sent, 2).await[1].receipt,
+        DeliveryReceipt::Refused(RefusalReason::Expired)
+    );
+
+    // Another message, told only after the grace: the record already ended it.
+    let late = a
+        .link
+        .submit(send(&b, LocalAuthor::Writer, DeliveryIntent::Text, "later"))
+        .await
+        .unwrap();
+    events(&a, &late, 1).await;
+    a.clock.fetch_add(
+        i64::try_from(3_600_000 + OBSERVE_GRACE_MS).unwrap() + 1,
+        Ordering::SeqCst,
+    );
+    let too_late = ReceiptFrame {
+        thread: late.thread.clone(),
+        message: late.message.clone(),
+        ..expired
+    };
+    assert!(!b.link.tell(&too_late).await);
+}
+
+/// A send whose session was replaced between `submit` and the write never leaves: the
+/// attempt ends as `not sent` and no content frame reaches the target. A single-threaded
+/// runtime keeps the write task from running before the replacement.
+#[tokio::test(flavor = "current_thread")]
+async fn a_send_whose_session_was_replaced_before_the_write_is_not_sent() {
+    let (_tmp, base) = base();
+    let a = Node::start(&base, 1, plain()).await;
+    let reached = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reached);
+    let b = Node::start(
+        &base,
+        2,
+        Box::new(move |inbox| {
+            Arc::new(Counted {
+                inner: inbox,
+                reached: counted,
+            })
+        }),
+    )
+    .await;
+    let sent = a
+        .link
+        .submit(send(
+            &b,
+            LocalAuthor::Writer,
+            DeliveryIntent::Text,
+            "too late",
+        ))
+        .await
+        .unwrap();
+    // The session is replaced before the write task has had a turn.
+    a.identity.replace(Some(Arc::new(Incarnation::new())));
+    assert_eq!(
+        first(&events(&a, &sent, 1).await),
+        &DeliveryReceipt::NotSent(NotSentReason::Preflight)
+    );
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "no content byte was sent"
+    );
 }

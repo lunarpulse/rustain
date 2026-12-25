@@ -13,11 +13,11 @@ use std::sync::{Arc, OnceLock};
 use super::AttachServer;
 use super::conversation_surface::{AnsweredHook, ConversationSurface};
 use super::rap_inbound::DaemonSessionTurns;
-use crate::adapters::conversation::attempts::AttemptTracker;
+use crate::adapters::conversation::attempts::{AttemptTracker, MAX_TRACKED_ATTEMPTS};
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::conversation::scheduler::ConversationScheduler;
-use crate::adapters::daemon::conversation_compose::publisher::ReceiptPublisher;
-use crate::adapters::rap::ConversationLink;
+#[cfg(any(target_os = "linux", feature = "p2p"))]
+use crate::adapters::daemon::receipt_publisher::ReceiptPublisher;
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     ConversationConsumer, LocalPrincipal, MessageId, PrincipalKey, SessionIncarnation, ThreadId,
@@ -54,6 +54,7 @@ pub(super) struct ConversationSession {
     /// local link: the sender record has one owner, so it has one tracker.
     attempts: parking_lot::Mutex<Option<Arc<AttemptTracker>>>,
     /// The one receipt publisher, spawned by the first front door that sends receipts.
+    #[cfg(any(target_os = "linux", feature = "p2p"))]
     publisher: OnceLock<Arc<ReceiptPublisher>>,
     replaced: OnceLock<SessionReplaced>,
 }
@@ -131,6 +132,7 @@ impl AttachServer {
                 answers,
                 local_answers,
                 attempts: parking_lot::Mutex::new(None),
+                #[cfg(any(target_os = "linux", feature = "p2p"))]
                 publisher: OnceLock::new(),
                 replaced: OnceLock::new(),
             }
@@ -155,6 +157,7 @@ impl AttachServer {
 
     /// The session's one receipt publisher, started by the first caller. `None` on a
     /// daemon without a receiver.
+    #[cfg(any(target_os = "linux", feature = "p2p"))]
     pub(in crate::adapters::daemon) fn receipt_publisher(&self) -> Option<Arc<ReceiptPublisher>> {
         let session = self.conversation_session.get()?;
         Some(Arc::clone(
@@ -197,6 +200,7 @@ impl AttachServer {
 
     /// Whether a front door already built the session's attempt tracker, so that the sender
     /// record is open and must not be opened again.
+    #[cfg(feature = "p2p")]
     pub fn has_attempt_tracker(&self) -> bool {
         self.conversation_session
             .get()
@@ -225,7 +229,7 @@ impl AttachServer {
                 Arc::new(move |ask| {
                     receiver.with_mailbox(|mailbox| mailbox.clear_reply_wanted(ask));
                 }),
-                ConversationLink::MAX_TRACKED,
+                MAX_TRACKED_ATTEMPTS,
             ));
             *slot = Some(Arc::clone(&tracker));
             tracker
@@ -261,6 +265,22 @@ impl AttachServer {
         }
         if let Some(listener) = session.replaced.get() {
             listener(incarnation);
+        } else {
+            // No local sessions to republish: the senders of the retired items are told
+            // here, if anything can tell them.
+            #[cfg(any(target_os = "linux", feature = "p2p"))]
+            if let Some(publisher) = session.publisher.get().cloned() {
+                tokio::spawn(async move { publisher.tell_retired().await });
+            }
         }
+    }
+}
+
+#[cfg(test)]
+impl AttachServer {
+    /// The daemon's own `/clear`, for the composition tests outside this module.
+    pub(in crate::adapters::daemon) async fn clear_conversation_for_test(&self) {
+        self.drive_user_turn_from("/clear".to_owned(), None, None)
+            .await;
     }
 }

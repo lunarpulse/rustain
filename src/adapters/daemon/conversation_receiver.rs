@@ -88,13 +88,10 @@ pub(super) fn conversation_root(
             root.display()
         );
     }
-    std::fs::create_dir_all(&root).context("its private directory cannot be created")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .context("its private directory cannot be made owner-only")?;
-    }
+    // Judged on a descriptor opened without following a link, and the whole chain of names
+    // made durable: a link in place of the directory is refused, never given a mode.
+    crate::infrastructure::paths::create_private_chain(&root)
+        .context("its private directory cannot be created safely")?;
     Ok(root)
 }
 
