@@ -38,6 +38,8 @@ pub enum LeaderCmd {
     NextAttention,
     /// `Ctrl+X f`: cycle the conversation's effort through the model's supported levels.
     Effort,
+    /// `Ctrl+X o`: open the room, or the door to turn rooms on and create one.
+    Rooms,
     Send,
     /// `Ctrl+Q` while the menu is open: ask to quit without closing it.
     QuitRequest,
@@ -209,7 +211,7 @@ fn palette_command_target(name: &str, args: Option<&str>) -> PaletteTarget {
             "new" | "clear" | "export" | "deactivate" | "mode" | "plan" | "compact" | "config"
             | "persona" | "memory" | "session" | "tools" | "channels" | "scheduler" | "context"
             | "fanout" | "team" | "peer" | "artifact" | "ml" | "quit" | "notifications" | "pair"
-            | "talk" | "detach" | "resume-all-tasks" | "reorder-task",
+            | "rooms" | "talk" | "detach" | "resume-all-tasks" | "reorder-task",
             None,
         ) => NoLegacySurface,
         ("mode", Some("plan" | "normal" | "autoedit" | "yolo"))
@@ -351,6 +353,7 @@ const LEADER: &[Binding] = &[
     l(&[Key::Char('q')], LeaderCmd::Decisions, "Decisions").help(C, "Ctrl+X, Q", "Decisions: open the Needs-you queue (status cue: Needs you)").witness("No decisions waiting"),
     l(&[Key::Char('j')], LeaderCmd::NextAttention, "Jump").avail(attached_mission).help(C, "Ctrl+X, J", "Jump to the next agent that needs you (opens its window)").witness("Nothing needs you"),
     l(&[Key::Char('f')], LeaderCmd::Effort, "Effort").slash("/effort").avail(attached_effort).help(C, "Ctrl+X, F", "Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel)"),
+    super::table_room::leader_row(),
     l(&[Key::Enter], LeaderCmd::Send, "Send").help(C, "Ctrl+X, Enter", "Send the composer from any terminal (multi-line safe send)"),
     l(&[Key::Esc], LeaderCmd::Cancel, "Cancel").does("Close the menu without doing anything"),
     l(&[Key::Ctrl('c')], LeaderCmd::Cancel, "").does("Close the menu without doing anything"),
@@ -376,6 +379,7 @@ pub fn all_rows() -> Vec<Binding> {
         super::table_viewer::ROWS,
         super::table_tool::ROWS,
         super::table_tour::ROWS,
+        super::table_room::ROWS,
         super::table_thread::ROWS,
         super::table_block::ROWS,
     ]

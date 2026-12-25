@@ -18,6 +18,7 @@ use super::table_nav::{BookmarkCmd, SearchCmd};
 use super::table_overlay::OverlayCmd;
 use super::table_panels::PanelCmd;
 use super::table_permission::PermissionCmd;
+pub use super::table_room::RoomCmd;
 use super::table_thread::ThreadCmd;
 use super::table_tool::ToolCmd;
 use super::table_tour::TourCmd;
@@ -462,6 +463,14 @@ pub enum Context {
     Ticket,
     /// A peer's reply was observed (Accumulate).
     ReplyArrived,
+    /// The room door (Story 28.1): not in a room, rooms off, or the room; it owns every key.
+    RoomDoor,
+    /// The door's new-room form: printable keys are text; it owns every key.
+    RoomForm,
+    /// The confirmation of a rooms change (turn on or off, leave, remove), a decision frame.
+    RoomsOn,
+    /// An invite to a room, a decision frame.
+    RoomInvite,
 }
 
 /// Contexts compiled only with a default-off Cargo feature.
@@ -469,7 +478,7 @@ const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
 const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
 
 impl Context {
-    pub const ALL: [Context; 63 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
+    pub const ALL: [Context; 67 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -537,6 +546,10 @@ impl Context {
         Context::RecipientDraft,
         Context::Ticket,
         Context::ReplyArrived,
+        Context::RoomDoor,
+        Context::RoomForm,
+        Context::RoomsOn,
+        Context::RoomInvite,
     ];
 
     /// Name painted in the "No binding for Ctrl+X <key> in <context>" toast and docs.
@@ -609,6 +622,10 @@ impl Context {
             Context::RecipientDraft => "Recipient draft",
             Context::Ticket => "Ticket",
             Context::ReplyArrived => "Reply arrived",
+            Context::RoomDoor => "Room",
+            Context::RoomForm => "Room form",
+            Context::RoomsOn => "Room confirmation",
+            Context::RoomInvite => "Room invite",
         }
     }
 
@@ -633,7 +650,11 @@ impl Context {
             | Context::QuitConfirm
             | Context::Decision
             | Context::Login
-            | Context::Tour => &[],
+            | Context::Tour
+            // The door and its form own every key: no Global, leader or window row reaches
+            // them except the ones their tables declare.
+            | Context::RoomDoor
+            | Context::RoomForm => &[],
             // The decision frames: the parent owns Esc (defer), Ctrl+C (back), Ctrl+Q
             // (quit), `c` (copy) and PgUp/PgDn (scroll).
             Context::Permission
@@ -649,7 +670,9 @@ impl Context {
             | Context::DecisionConfirm
             | Context::Forget
             | Context::Rewind
-            | Context::ExportOverwrite => &[Context::Decision],
+            | Context::ExportOverwrite
+            | Context::RoomsOn
+            | Context::RoomInvite => &[Context::Decision],
             Context::MarkdownBody => &[Context::InspectorBody],
             Context::BlockViewer => &[Context::MarkdownBody],
             Context::ToolInspector | Context::ThreadInspector => &[Context::MarkdownBody],
@@ -829,6 +852,7 @@ pub enum CommandId {
     Block(BlockCmd),
     Body(BodyCmd),
     Tour(TourCmd),
+    Room(RoomCmd),
 }
 
 macro_rules! command_from {
@@ -860,6 +884,7 @@ command_from!(
     Block(BlockCmd),
     Body(BodyCmd),
     Tour(TourCmd),
+    Room(RoomCmd),
 );
 
 // ── rows ──────────────────────────────────────────────────────────────────

@@ -47,7 +47,7 @@ fn decision_contexts_have_the_declared_parents_and_both_host_routes() {
     use rustain::adapters::tui::keymap::{Host, Resolved, resolve};
     let visit = usize::from(cfg!(feature = "session-visit"));
     let engage = usize::from(cfg!(feature = "local-engage"));
-    assert_eq!(Context::ALL.len(), 63 + visit + engage);
+    assert_eq!(Context::ALL.len(), 67 + visit + engage);
     assert_eq!(Context::Permission.parents(), &[Context::Decision]);
     assert_eq!(Context::Consent.parents(), &[Context::Decision]);
     assert_eq!(Context::DecisionCompose.parents(), &[Context::CaretField]);
@@ -71,6 +71,9 @@ fn decision_contexts_have_the_declared_parents_and_both_host_routes() {
         Context::RecipientDraft,
         Context::Ticket,
         Context::ReplyArrived,
+        // 28.1: the rooms switch confirmation and an invite are decision frames too.
+        Context::RoomsOn,
+        Context::RoomInvite,
     ] {
         assert_eq!(context.parents(), &[Context::Decision], "{context:?}");
         for key in [

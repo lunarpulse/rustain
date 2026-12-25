@@ -294,6 +294,7 @@ async fn host_on(
         key(seed).to_bytes(),
         shutdown.child_token(),
         Some(&deps),
+        None,
     )
     .await
     .expect("the production listener composes");
@@ -1290,6 +1291,7 @@ async fn paired_conversation_composed_before_local_sessions_start_still_republis
             key(1).to_bytes(),
             shutdown.child_token(),
             Some(&deps),
+            None,
         )
         .await
         .expect("the production listener composes");

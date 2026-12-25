@@ -911,6 +911,15 @@ pub(crate) fn handle_leader_key(
         LeaderCmd::QuitRequest => InputAction::Quit,
         // Attached-only: the local registry has no such row.
         LeaderCmd::Detach | LeaderCmd::Cancel => InputAction::Consumed,
+        // Rooms live in the daemon: a standalone session answers with the one sentence.
+        LeaderCmd::Rooms => {
+            notifications::info(
+                state,
+                NoticeSource::Chord,
+                crate::adapters::tui::keymap::table_room::STANDALONE,
+            );
+            InputAction::Consumed
+        }
     }
 }
 
@@ -1252,7 +1261,8 @@ fn execute(
         | CommandId::Thread(_)
         | CommandId::Mission(_)
         | CommandId::Conversation(_)
-        | CommandId::Tour(_) => InputAction::Consumed,
+        | CommandId::Tour(_)
+        | CommandId::Room(_) => InputAction::Consumed,
     })
 }
 

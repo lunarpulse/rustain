@@ -53,6 +53,7 @@ mod conformance_p2p_relay_admission;
 ))]
 #[path = "../common/data_root_parent.rs"]
 mod data_root_parent;
+mod room_boundary;
 
 #[cfg(all(
     target_os = "linux",

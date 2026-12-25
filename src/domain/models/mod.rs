@@ -181,6 +181,7 @@ pub use config::{
     SandboxConfig, SearchConfig, SubTaskFailurePolicy, SubagentIsolation, SubagentsConfig,
     ToolProgressConfig,
 };
+pub use config::{RoomsConfig, RoomsSettingSource};
 #[allow(unused_imports)]
 pub use content::{
     ContentBlockType, MAX_TIMELINE_SEGMENTS, ResponseSpan, ResponseSpanBuilder, SpanSegment,

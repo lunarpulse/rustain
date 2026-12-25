@@ -21,6 +21,7 @@
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Q", "pty_hex": "1871", "witness": "No decisions waiting"},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, J", "pty_hex": "186a", "witness": "Nothing needs you"},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, F", "pty_hex": "1866", "witness": ""},
+    {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, O", "pty_hex": "186f", "witness": "Rooms live in the daemon"},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Enter", "pty_hex": "180d", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Esc", "pty_hex": "181b", "witness": ""},
     {"context": "Leader", "host": "local, attached", "key": "Ctrl+X, Ctrl+C", "pty_hex": "1803", "witness": ""},

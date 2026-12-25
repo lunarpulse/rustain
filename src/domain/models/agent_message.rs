@@ -49,6 +49,15 @@ pub enum MessageKind {
     /// and refuses the frame (no `#[serde(other)]`), which is the intended
     /// fail-closed direction: a legacy peer cannot take part in a conversation.
     Conversation,
+    /// A shared-room link frame (Story 28.1, AD-2811): one signed operation of the closed set
+    /// in `adapters::shared_room::wire`, with the room ID and the signed destination in its body.
+    ///
+    /// ⛔ **Never a `PeerMessage`, a conversation frame or a topic frame.** It goes to the room
+    /// dispatcher or is refused: `translate_verified_peer_envelope` refuses every kind but
+    /// `PeerMessage`, the verified-peer front door never branches a room frame into the topic
+    /// or conversation paths, and nothing materializes a peer node for it. An older build cannot
+    /// decode the kind (no `#[serde(other)]`) and refuses the frame, the intended direction.
+    Room,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +301,23 @@ mod tests {
             relationship_disposition(OwnershipKind::Peer),
             DeliveryDisposition::MayRefuse
         );
+    }
+
+    /// Adding `Room` must not move any existing kind's bytes: kinds are signed in the header.
+    #[test]
+    fn every_kind_encodes_as_its_bare_name() {
+        for (kind, encoded) in [
+            (MessageKind::PeerMessage, "\"PeerMessage\""),
+            (MessageKind::OwnerReport, "\"OwnerReport\""),
+            (MessageKind::Refusal, "\"Refusal\""),
+            (MessageKind::TopicGossip, "\"TopicGossip\""),
+            (MessageKind::Conversation, "\"Conversation\""),
+            (MessageKind::Room, "\"Room\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), encoded);
+            assert_eq!(serde_json::from_str::<MessageKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<MessageKind>("\"room\"").is_err());
     }
 
     #[test]

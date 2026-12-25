@@ -58,7 +58,7 @@ sender's record keeps the attempts). A read-only attachment and a stale writer a
 there is nothing to follow; a Peer-tier attachment is refused. Peer text is attributed,
 untrusted content, not approval or permission.
 
-When enabled, protocol 21 has trusted-local current-writer frames to list
+When enabled, the attach protocol (version 21) has trusted-local current-writer frames to list
 held messages and release or discard one. Decisions are tied to the listed
 generation, and release rechecks pairing authority; stale, expired, revoked,
 or otherwise invalid releases are refused. Read-only, non-writer and peer-tier

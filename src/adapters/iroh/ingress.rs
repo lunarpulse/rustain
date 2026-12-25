@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,10 @@ use crate::adapters::rap::{
     ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
     VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
 };
+use crate::adapters::shared_room::wire::{
+    LinkError, LinkRefusal, RoomReply, VerifiedHop, decode_link, newer_invite,
+};
+use crate::adapters::shared_room::{PermitScope, RoomAuthority, RoomOps};
 use crate::domain::models::{
     CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, MessageKind, PeerId,
 };
@@ -32,7 +37,22 @@ const PEER_QUEUE_DEPTH: usize = 8;
 /// Concurrently serviced peers. One stalled recipient must not stop the others
 /// (that is the point of the per-peer split), but an unadmitted peer must not be
 /// able to mint workers without bound either.
-const MAX_PEER_WORKERS: usize = 64;
+pub const MAX_PEER_WORKERS: usize = 64;
+
+/// Worker slots kept free for paired peers. A room-scoped slot (an endpoint that is not paired
+/// but is a current member of a room of this host) opens only while fewer than
+/// `MAX_PEER_WORKERS - PAIRED_SLOT_RESERVE` workers exist, so no number of introduced members
+/// can take the last slots from the operator's own peers.
+pub const PAIRED_SLOT_RESERVE: usize = 16;
+
+/// Frames a room-scoped slot takes per second. The rest are dropped before any state is read.
+pub const ROOM_FRAMES_PER_SECOND: u32 = 20;
+
+/// Frames one room-scoped endpoint may have waiting behind its in-flight frame.
+const ROOM_QUEUE_DEPTH: usize = 2;
+
+/// A room-scoped slot with no frame for this long is given back.
+const ROOM_SLOT_IDLE_MS: i64 = 60_000;
 
 /// How often the suppressed-refusal counter is summarized to the log.
 ///
@@ -64,6 +84,87 @@ pub struct IrohPeerIngress {
     /// nothing bound a conversation frame is refused before any effect, exactly
     /// like a build that has never heard of the kind.
     conversation: std::sync::OnceLock<Arc<ConversationWire>>,
+    /// The shared-room front door (Story 28.1). Empty by default: with nothing bound a room
+    /// frame is refused exactly like a kind this build has never heard of.
+    rooms: std::sync::OnceLock<RoomFrontDoor>,
+    /// Set while a rebuild of the room authority's member hint runs on a blocking thread.
+    hint_refreshing: std::sync::atomic::AtomicBool,
+}
+
+/// What ingress needs to dispatch a room frame (AD-2803): this host's own identity for the
+/// signed destination, the authority that judges the sender, and the room operations.
+struct RoomFrontDoor {
+    local: PeerId,
+    authority: Arc<dyn RoomAuthority>,
+    ops: Arc<dyn RoomOps>,
+}
+
+/// One peer's worker and how it was admitted.
+struct Slot {
+    sender: mpsc::Sender<InboundFrame>,
+    scope: SlotScope,
+    window: RateWindow,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotScope {
+    /// The peer is paired: its slot stays for the life of the ingress, as before.
+    Paired,
+    /// The peer is not paired and is a member of a room of this host: bounded, rate-limited,
+    /// and given back when idle.
+    Room,
+}
+
+/// What a slot's window made of one frame.
+#[derive(PartialEq, Eq)]
+enum Take {
+    /// Inside the current one-second window.
+    Within,
+    /// The first frame of a new window: the slot's standing is judged again.
+    Rolled,
+    /// A room slot over its rate: the frame is dropped before any state is read.
+    Over,
+}
+
+/// Frames taken in the current one-second window, on the ingress clock.
+struct RateWindow {
+    started_ms: i64,
+    taken: u32,
+    /// The last frame this slot took. A dropped frame does not move it.
+    last_ms: i64,
+}
+
+impl RateWindow {
+    fn new(now_ms: i64) -> Self {
+        Self {
+            started_ms: now_ms,
+            taken: 0,
+            last_ms: now_ms,
+        }
+    }
+
+    fn take(&mut self, now_ms: i64, limited: bool) -> Take {
+        // A clock that went backwards opens a new window rather than freezing the old one.
+        let rolled = now_ms < self.started_ms || now_ms - self.started_ms >= 1_000;
+        if rolled {
+            self.started_ms = now_ms;
+            self.taken = 0;
+        }
+        if limited && self.taken >= ROOM_FRAMES_PER_SECOND {
+            return Take::Over;
+        }
+        self.taken = self.taken.saturating_add(1);
+        self.last_ms = now_ms;
+        if rolled { Take::Rolled } else { Take::Within }
+    }
+}
+
+impl Slot {
+    fn is_free(&self, now_ms: i64) -> bool {
+        self.sender.is_closed()
+            || (self.scope == SlotScope::Room
+                && now_ms.saturating_sub(self.window.last_ms) >= ROOM_SLOT_IDLE_MS)
+    }
 }
 
 /// One admitted frame: its committed feed sequence and the receiver's
@@ -130,7 +231,28 @@ impl IrohPeerIngress {
             workspace,
             now: Arc::new(now),
             conversation: std::sync::OnceLock::new(),
+            rooms: std::sync::OnceLock::new(),
+            hint_refreshing: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Bind the shared-room front door. `local` is this host's own `PeerId`: a room frame's
+    /// signed destination must be it. Single-shot: a second binding is refused, never swapped
+    /// in. Nothing in the default composition calls this, and with rooms unbound a room frame
+    /// is refused like any other kind this ingress does not carry.
+    pub fn bind_rooms(
+        &self,
+        local: PeerId,
+        authority: Arc<dyn RoomAuthority>,
+        ops: Arc<dyn RoomOps>,
+    ) -> bool {
+        self.rooms
+            .set(RoomFrontDoor {
+                local,
+                authority,
+                ops,
+            })
+            .is_ok()
     }
 
     /// Bind the paired-conversation front door. Single-shot: a second binding is
@@ -190,7 +312,7 @@ impl IrohPeerIngress {
 
     /// Dispatch accepted frames to per-peer workers until shutdown or close.
     pub async fn run(self: Arc<Self>, shutdown: CancellationToken) -> Result<(), PeerIngressError> {
-        let mut workers: HashMap<PeerId, mpsc::Sender<InboundFrame>> = HashMap::new();
+        let mut workers: HashMap<PeerId, Slot> = HashMap::new();
         let mut tasks = JoinSet::new();
         let mut summary = tokio::time::interval(REFUSAL_SUMMARY_INTERVAL);
         summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -211,46 +333,61 @@ impl IrohPeerIngress {
             };
 
             // A worker exits when its peer's sender is dropped; reap those slots
-            // before deciding whether the cap has been reached.
-            workers.retain(|_, sender| !sender.is_closed());
+            // before deciding whether the cap has been reached. A room-scoped slot
+            // that has been idle for a minute is given back the same way.
+            let now = (self.now)();
+            workers.retain(|_, slot| !slot.is_free(now));
+            // The workers that ended are finished tasks: take their cells out of the set.
+            while tasks.try_join_next().is_some() {}
 
-            let sender = match workers.get(&frame.peer_id) {
-                Some(sender) => sender.clone(),
-                None => {
-                    if workers.len() >= MAX_PEER_WORKERS {
-                        tracing::warn!(
-                            peer = %frame.peer_id,
-                            "peer frame refused: too many peers are already being serviced"
-                        );
-                        continue;
+            let total = workers.len();
+            let peer = frame.peer_id.clone();
+            let slot = match workers.entry(peer.clone()) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(vacant) => {
+                    match self.open_slot(total, &frame, now, &mut tasks).await {
+                        Some(slot) => vacant.insert(slot),
+                        None => continue,
                     }
-                    // ⚑ DF-18-4d-PREADMISSION-WORKER-SLOTS, closed here. A
-                    // worker used to be minted **before** `admit_frame` read the
-                    // allowlist, so sixty-four unadmitted stranger keys could
-                    // pin every slot and lock out every peer the operator
-                    // actually pinned — a denial of service that needs no
-                    // signature and no admission. The allowlist is consulted
-                    // before a slot is *created*, ⛔ never instead of the
-                    // per-frame check in `admit_frame`: that one stays, because
-                    // a revocation must take effect on an already-open
-                    // connection (AC5, 18.4b), and a slot that exists is not a
-                    // frame that was admitted.
-                    if !self.dialable(&frame.peer_id).await {
-                        tracing::warn!(
-                            peer = %frame.peer_id,
-                            "peer frame refused before a worker slot was created: not admitted"
-                        );
-                        continue;
-                    }
-                    let (sender, receiver) = mpsc::channel(PEER_QUEUE_DEPTH);
-                    tasks.spawn(peer_worker(Arc::clone(&self), receiver));
-                    workers.insert(frame.peer_id.clone(), sender.clone());
-                    sender
                 }
             };
 
-            if let Err(error) = sender.try_send(frame) {
+            let take = slot.window.take(now, slot.scope == SlotScope::Room);
+            if take == Take::Over {
+                tracing::warn!(
+                    peer = %peer,
+                    "peer frame dropped: this room endpoint is over its frame rate"
+                );
+                continue;
+            }
+            // With a room door bound and rooms on, a slot's standing is decided when it is
+            // opened and again once per window: a peer that was revoked or removed does not keep
+            // an unlimited or unbounded slot, and one that has become paired gets a paired slot
+            // with its next frame. Without that — no door, or rooms off — a slot lives as it
+            // always did, and every frame of a revoked peer meets the allowlist refusal and its
+            // quota-bounded row (AC5, 18.4b).
+            let mut doomed = false;
+            let rooms_on = self
+                .rooms
+                .get()
+                .is_some_and(|door| door.authority.enabled());
+            if take == Take::Rolled && rooms_on {
+                let is_room_frame = frame.envelope.header.kind == MessageKind::Room;
+                if self.dialable(&peer).await {
+                    slot.scope = SlotScope::Paired;
+                } else if is_room_frame && self.room_member(&peer) {
+                    slot.scope = SlotScope::Room;
+                } else {
+                    // No standing left. This frame still reaches the worker, which refuses it
+                    // as any frame from a peer that is not admitted; the slot ends with it.
+                    doomed = true;
+                }
+            }
+            if let Err(error) = slot.sender.try_send(frame) {
                 tracing::warn!(error = %error, "peer frame refused: peer queue is full");
+            }
+            if doomed {
+                workers.remove(&peer);
             }
         }
 
@@ -260,6 +397,105 @@ impl IrohPeerIngress {
         while tasks.join_next().await.is_some() {}
         self.log_refusal_summary().await;
         Ok(())
+    }
+
+    /// Mint the worker for a peer that has none, or refuse the frame that asked for one.
+    ///
+    /// ⚑ DF-18-4d-PREADMISSION-WORKER-SLOTS, closed here. A worker used to be minted **before**
+    /// `admit_frame` read the allowlist, so sixty-four unadmitted stranger keys could pin every
+    /// slot and lock out every peer the operator actually pinned — a denial of service that
+    /// needs no signature and no admission. The allowlist is consulted before a slot is
+    /// *created*, ⛔ never instead of the per-frame check in `admit_frame`: that one stays,
+    /// because a revocation must take effect on an already-open connection (AC5, 18.4b), and a
+    /// slot that exists is not a frame that was admitted.
+    ///
+    /// An endpoint that is not paired may hold a **room-scoped** slot, only for a frame of kind
+    /// `Room`, only with a room host bound, only while it is a current member of a room of this
+    /// host (the cheap hint of [`RoomAuthority::may_open`]) and only while the last
+    /// [`PAIRED_SLOT_RESERVE`] slots stay free. An endpoint has one slot, whatever it is.
+    async fn open_slot(
+        self: &Arc<Self>,
+        total: usize,
+        frame: &InboundFrame,
+        now: i64,
+        tasks: &mut JoinSet<()>,
+    ) -> Option<Slot> {
+        if total >= MAX_PEER_WORKERS {
+            tracing::warn!(
+                peer = %frame.peer_id,
+                "peer frame refused: too many peers are already being serviced"
+            );
+            return None;
+        }
+        let scope = if self.dialable(&frame.peer_id).await {
+            SlotScope::Paired
+        } else {
+            let door = self
+                .rooms
+                .get()
+                .filter(|_| frame.envelope.header.kind == MessageKind::Room);
+            let Some(door) = door else {
+                tracing::warn!(
+                    peer = %frame.peer_id,
+                    "peer frame refused before a worker slot was created: not admitted"
+                );
+                return None;
+            };
+            if total >= MAX_PEER_WORKERS - PAIRED_SLOT_RESERVE {
+                tracing::warn!(
+                    peer = %frame.peer_id,
+                    "room frame refused: the slots kept free for paired peers are all that is left"
+                );
+                return None;
+            }
+            // Answered from the hint as it is; a stale one is rebuilt on a blocking thread this
+            // loop does not wait for. Until the hint knows the peer the frame is refused.
+            self.refresh_member_hint(door);
+            if !door.authority.may_open(&frame.peer_id) {
+                tracing::warn!(
+                    peer = %frame.peer_id,
+                    "room frame refused before a worker slot was created: not a room member"
+                );
+                return None;
+            }
+            SlotScope::Room
+        };
+        let depth = match scope {
+            SlotScope::Paired => PEER_QUEUE_DEPTH,
+            SlotScope::Room => ROOM_QUEUE_DEPTH,
+        };
+        let (sender, receiver) = mpsc::channel(depth);
+        tasks.spawn(peer_worker(Arc::clone(self), receiver));
+        Some(Slot {
+            sender,
+            scope,
+            window: RateWindow::new(now),
+        })
+    }
+
+    /// Whether the room authority takes `peer` for a current member of a room of this host,
+    /// asking for a rebuild of its hint first when it is due. Never waits for the rebuild.
+    fn room_member(self: &Arc<Self>, peer: &PeerId) -> bool {
+        let Some(door) = self.rooms.get() else {
+            return false;
+        };
+        self.refresh_member_hint(door);
+        door.authority.may_open(peer)
+    }
+
+    /// Rebuild the authority's member hint on a blocking thread, if it is due and no rebuild
+    /// is running. The dispatch loop never reads a room and never waits for this.
+    fn refresh_member_hint(self: &Arc<Self>, door: &RoomFrontDoor) {
+        use std::sync::atomic::Ordering;
+        if !door.authority.members_stale() || self.hint_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let authority = Arc::clone(&door.authority);
+        let ingress = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            authority.refresh_members();
+            ingress.hint_refreshing.store(false, Ordering::Release);
+        });
     }
 
     /// Report suppressed refusal volume to the log. ⛔ Never to the journal.
@@ -312,6 +548,12 @@ impl IrohPeerIngress {
         let peer_id = frame.peer_id.clone();
         let correlation = frame.envelope.header.correlation_id.clone();
         let outcome = self.admit_frame(frame).await;
+
+        // A sender this host owes no word to hears nothing: the responder is dropped unanswered.
+        if matches!(outcome, Err(PeerIngressError::Silent)) {
+            drop(responder);
+            return outcome.map(|admitted| admitted.sequence);
+        }
 
         if let Err(error) = &outcome {
             if let Some(detail) = admission_refusal_detail(error) {
@@ -395,6 +637,25 @@ impl IrohPeerIngress {
             tokio::task::spawn_blocking(move || peer_authority::admission(&workspace, &presented))
                 .await
                 .map_err(|error| PeerTransportError::Shutdown(error.to_string()))?;
+
+        // A room frame goes to the room dispatcher before the generic translator, and it is
+        // judged by its own rules: pairing is one input, not the gate (AD-2803). With no room
+        // host bound it falls through, and is refused as any other kind this ingress does not
+        // carry.
+        //
+        // Pairing is not the only standing: a sender that is not paired is a room sender only
+        // while rooms are on and it is a current member of a room of this host. Anyone else —
+        // rooms off, a revoked or unknown key — meets the allowlist refusal below, with its
+        // answer, its durable row and its replay window exactly as for any other kind.
+        if frame.envelope.header.kind == MessageKind::Room
+            && let Some(door) = self.rooms.get()
+        {
+            let paired = matches!(verdict, PeerDialVerdict::Admit);
+            if paired || door.authority.may_open(&frame.peer_id) {
+                return self.admit_room(door, frame, paired).await;
+            }
+        }
+
         match verdict {
             PeerDialVerdict::Admit => {}
             PeerDialVerdict::Refuse(reason) => return Err(refusal_error(reason).into()),
@@ -460,6 +721,103 @@ impl IrohPeerIngress {
                 Err(PeerIngressError::Delivery(error))
             }
         }
+    }
+
+    /// Admit one frame of `MessageKind::Room` (AD-2803), in this order and no other: the
+    /// envelope signature and that its signer is the connection's endpoint, the replay window,
+    /// the strict decode with the signed destination, the live switch, then the authority's
+    /// judgment on fresh state. The permit goes to the room operations once.
+    ///
+    /// Once the envelope is verified its feed position is spent whatever the room says: the
+    /// sender hears the room's answer (an accepted frame or a refusal class) as the frame's
+    /// answer, and chains its next frame after this one. A paired sender is told when rooms are
+    /// off; a sender that is not paired is told nothing, so it cannot learn this host's
+    /// switch or its rooms.
+    async fn admit_room(
+        &self,
+        door: &RoomFrontDoor,
+        frame: InboundFrame,
+        paired: bool,
+    ) -> Result<Admitted, PeerIngressError> {
+        if frame.envelope.signer.peer_id != frame.peer_id {
+            return Err(PeerTransportError::SignatureInvalid(
+                "envelope signer does not match the transport endpoint".to_owned(),
+            )
+            .into());
+        }
+        let reservation = {
+            let mut replay = self.replay.lock().await;
+            verify_envelope_reserved(&frame.envelope, (self.now)(), &mut replay)
+                .map_err(verification_error)?
+        };
+        let sequence = frame.envelope.header.sequence;
+        let hop = VerifiedHop::new(frame.envelope);
+        let reply = self.room_reply(door, hop, paired).await;
+        let committed = self.replay.lock().await.commit(reservation);
+        debug_assert!(committed, "owned replay reservation must still be pending");
+        match reply {
+            Some(reply) => Ok(Admitted {
+                sequence,
+                answer: Some(reply.to_answer()),
+            }),
+            None => Err(PeerIngressError::Silent),
+        }
+    }
+
+    /// The room's answer to one verified frame, or `None` when the sender is owed none.
+    async fn room_reply(
+        &self,
+        door: &RoomFrontDoor,
+        hop: VerifiedHop,
+        paired: bool,
+    ) -> Option<RoomReply> {
+        let decoded = decode_link(&hop, &door.local);
+        let enabled = door.authority.enabled();
+        let request = match decoded {
+            Ok(request) => request,
+            Err(error) => {
+                // An invite from a paired peer to a room this build cannot serve is refused
+                // here, and the operator is told it exists: nothing of it is decoded.
+                if enabled
+                    && paired
+                    && error == LinkError::UnsupportedVersion
+                    && let Some(newer) = newer_invite(&hop, &door.local)
+                {
+                    door.ops
+                        .newer_invite(hop.signer().clone(), newer.room, newer.version)
+                        .await;
+                }
+                return (enabled || paired).then(|| RoomReply::Refused(error.refusal()));
+            }
+        };
+        if !enabled {
+            return paired.then_some(RoomReply::Refused(LinkRefusal::RoomsOff));
+        }
+        let authority = Arc::clone(&door.authority);
+        let judged = tokio::task::spawn_blocking(move || {
+            let verdict = authority.authorize(&hop, &request);
+            (verdict, request)
+        })
+        .await;
+        let (verdict, request) = match judged {
+            Ok(judged) => judged,
+            Err(error) => {
+                tracing::error!(%error, "shared room: the admission check did not finish");
+                return Some(RoomReply::Refused(LinkRefusal::NotAuthorized));
+            }
+        };
+        let permit = match verdict {
+            Ok(permit) => permit,
+            // The switch went off after it was read above: only a paired sender is told.
+            Err(LinkRefusal::RoomsOff) if !paired => return None,
+            Err(refusal) => return Some(RoomReply::Refused(refusal)),
+        };
+        // Pairing alone gives no room access; it is the one thing a bootstrap needs besides
+        // the invite it names. A key that is only introduced never holds one.
+        if matches!(permit.scope, PermitScope::Bootstrap(_)) && !paired {
+            return Some(RoomReply::Refused(LinkRefusal::NotMember));
+        }
+        Some(door.ops.handle(permit, request).await)
     }
 
     /// Resolve a parked reservation from the delivery worker's real outcome.
@@ -547,6 +905,8 @@ fn refusal_class(error: &PeerIngressError) -> FrameRefusal {
             FrameOutcome::Refused(class) => class,
             _ => FrameRefusal::Unavailable,
         },
+        // Never answered: `process_frame` drops the responder before a verdict is made.
+        PeerIngressError::Silent => FrameRefusal::Unavailable,
         PeerIngressError::Transport(error) => match error {
             PeerTransportError::AllowlistAbsent
             | PeerTransportError::AllowlistEmpty
@@ -695,6 +1055,9 @@ pub enum PeerIngressError {
     /// and, for a typed decline, the receiver's proof) is what the sender hears.
     #[error("the conversation front door did not take the frame")]
     Conversation(FrameReply),
+    /// A room frame from a sender this host owes no answer.
+    #[error("a room frame from a sender that is owed no answer")]
+    Silent,
 }
 
 #[cfg(test)]
