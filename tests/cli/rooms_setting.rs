@@ -8,6 +8,8 @@ use tempfile::TempDir;
 
 const SENTINEL: &str = "ROOMS-MALFORMED-SENTINEL";
 const EXPOSED: &str = "use a path outside it";
+/// Set as the process's `USER` and `LOGNAME`: the operator label must not come from them.
+const ENV_USER: &str = "env-user-not-the-account";
 const ON: &str = "[rooms]\nenabled = true\n";
 const OFF: &str = "[rooms]\nenabled = false\n";
 const ON_JSON: &str = r#"{"rooms":{"enabled":true}}"#;
@@ -26,6 +28,8 @@ struct Setup<'a> {
     env: Option<&'a str>,
     flag: Option<&'a str>,
     file: Option<&'a str>,
+    vars: Vec<(&'a str, &'a str)>,
+    flags: Vec<String>,
 }
 
 impl<'a> Setup<'a> {
@@ -75,6 +79,18 @@ impl<'a> Setup<'a> {
         self
     }
 
+    /// Any other environment variable, such as `RUSTAIN_ROOMS__OPERATOR`.
+    fn var(mut self, name: &'a str, value: &'a str) -> Self {
+        self.vars.push((name, value));
+        self
+    }
+
+    /// `-c <setting>`, such as `rooms.agent=writer`.
+    fn setting(mut self, setting: &str) -> Self {
+        self.flags.push(setting.to_owned());
+        self
+    }
+
     fn run(&self) -> Output {
         let config = tempfile::tempdir_in(env!("HOME")).unwrap();
         let data = tempfile::tempdir_in(env!("HOME")).unwrap();
@@ -100,6 +116,9 @@ impl<'a> Setup<'a> {
         if let Some(value) = self.flag {
             command.args(["-c", &format!("rooms.enabled={value}")]);
         }
+        for setting in &self.flags {
+            command.args(["-c", setting]);
+        }
         if let Some(content) = self.file {
             write(&operator, "explicit.toml", content);
             command
@@ -111,21 +130,45 @@ impl<'a> Setup<'a> {
             .env("RUSTAIN_CONFIG_DIR", config.path())
             .env("RUSTAIN_DATA_DIR", data.path())
             .env_remove("RUSTAIN_PROFILE")
-            .env_remove("RUSTAIN_ROOMS__ENABLED");
+            .env_remove("RUSTAIN_ROOMS__ENABLED")
+            .env_remove("RUSTAIN_ROOMS__OPERATOR")
+            .env_remove("RUSTAIN_ROOMS__AGENT")
+            .env_remove("RUSTAIN_ROOMS__DOMAIN")
+            // The default operator label is the account's, never the environment's.
+            .env("USER", ENV_USER)
+            .env("LOGNAME", ENV_USER);
+        for (name, value) in &self.vars {
+            command.env(name, value);
+        }
         if let Some(value) = self.env {
             command.env("RUSTAIN_ROOMS__ENABLED", value);
         }
         command.args(["config", "show", "--json"]).output().unwrap()
     }
 
-    /// The `rooms.enabled` value `config show` prints; the run must succeed.
-    fn enabled(&self) -> bool {
+    /// The `rooms` table `config show` prints; the run must succeed. Only the switch and the
+    /// three labels are displayed.
+    fn rooms(&self) -> serde_json::Map<String, serde_json::Value> {
         let output = self.run();
         assert!(output.status.success(), "{}", text(&output));
         let shown: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let rooms = shown["rooms"].as_object().expect("a rooms table");
-        assert_eq!(rooms.len(), 1, "only the switch is displayed");
-        rooms["enabled"].as_bool().expect("a boolean")
+        let rooms = shown["rooms"].as_object().expect("a rooms table").clone();
+        let mut keys: Vec<_> = rooms.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["agent", "domain", "enabled", "operator"]);
+        rooms
+    }
+
+    /// The `rooms.enabled` value `config show` prints; the run must succeed.
+    fn enabled(&self) -> bool {
+        self.rooms()["enabled"].as_bool().expect("a boolean")
+    }
+
+    /// The three labels `config show` prints, as (operator, agent, domain).
+    fn labels(&self) -> (String, String, String) {
+        let rooms = self.rooms();
+        let label = |key: &str| rooms[key].as_str().expect("a string").to_owned();
+        (label("operator"), label("agent"), label("domain"))
     }
 }
 
@@ -344,4 +387,183 @@ fn a_malformed_winning_trusted_value_fails_safely_without_echoing_it() {
         assert!(!output.status.success(), "{name}: {}", text(&output));
         assert!(!text(&output).contains(SENTINEL), "{name}");
     }
+}
+
+/// What the system reports as the account of the effective user (the process runs as it).
+fn account() -> String {
+    match Command::new("id").arg("-un").output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        _ => "operator".to_owned(),
+    }
+}
+
+fn labels(operator: &str, agent: &str, domain: &str) -> (String, String, String) {
+    (operator.to_owned(), agent.to_owned(), domain.to_owned())
+}
+
+#[test]
+fn the_labels_default_to_the_account_agent_and_general() {
+    let account = account();
+    assert_ne!(
+        account, ENV_USER,
+        "the fixture would not tell the sources apart"
+    );
+    assert_eq!(Setup::new().labels(), labels(&account, "agent", "general"));
+}
+
+#[test]
+fn each_trusted_layer_sets_the_labels_and_each_key_is_resolved_on_its_own() {
+    let account = account();
+    let user = "[rooms]\noperator = \"Kira\"\nagent = \"scribe\"\ndomain = \"docs\"\n";
+    let file = "[rooms]\ndomain = \"ops\"\n";
+    let cases = [
+        (
+            "user",
+            Setup::new().user(user),
+            labels("Kira", "scribe", "docs"),
+        ),
+        (
+            "environment over user, one key",
+            Setup::new()
+                .user(user)
+                .var("RUSTAIN_ROOMS__OPERATOR", "Mina"),
+            labels("Mina", "scribe", "docs"),
+        ),
+        (
+            "explicit file over user, one key",
+            Setup::new().user(user).file(file),
+            labels("Kira", "scribe", "ops"),
+        ),
+        (
+            "-c over environment and file",
+            Setup::new()
+                .user(user)
+                .file(file)
+                .var("RUSTAIN_ROOMS__AGENT", "env-agent")
+                .setting("rooms.agent=writer"),
+            labels("Kira", "writer", "ops"),
+        ),
+        (
+            "a layer without the key leaves the lower one",
+            Setup::new().user(user).file("log_level = \"info\"\n"),
+            labels("Kira", "scribe", "docs"),
+        ),
+        (
+            "a numeric label is the digits typed",
+            Setup::new().var("RUSTAIN_ROOMS__DOMAIN", "1234"),
+            labels(&account, "agent", "1234"),
+        ),
+    ];
+    for (name, setup, expected) in cases {
+        assert_eq!(setup.labels(), expected, "{name}");
+    }
+}
+
+#[test]
+fn untrusted_layers_cannot_set_the_labels() {
+    let workspace = "[rooms]\noperator = \"ws\"\nagent = \"ws\"\ndomain = \"ws\"\n";
+    let local = r#"{"rooms":{"operator":"local","agent":"local","domain":"local"}}"#;
+    let profile = "[overrides.rooms]\noperator = \"profile\"\nagent = \"profile\"\n";
+    let user = "[rooms]\noperator = \"Kira\"\n";
+    let account = account();
+    for (name, setup, operator) in [
+        (
+            "workspace",
+            Setup::new().workspace(workspace),
+            account.as_str(),
+        ),
+        (
+            "local override",
+            Setup::new().local(local),
+            account.as_str(),
+        ),
+        ("profile", Setup::new().profile(profile), account.as_str()),
+        (
+            "workspace over user",
+            Setup::new().user(user).workspace(workspace),
+            "Kira",
+        ),
+        (
+            "local over user",
+            Setup::new().user(user).local(local),
+            "Kira",
+        ),
+        (
+            "profile over user",
+            Setup::new().user(user).profile(profile),
+            "Kira",
+        ),
+    ] {
+        assert_eq!(
+            setup.labels(),
+            labels(operator, "agent", "general"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_invalid_label_is_a_configuration_error_naming_the_key_and_never_the_value() {
+    let long = "x".repeat(41);
+    let bad_toml = |key: &str, value: &str| format!("[rooms]\n{key} = {value}\n");
+    let cases = [
+        (
+            "operator",
+            "line separator",
+            bad_toml("operator", &format!("\"{SENTINEL}\\u2028\"")),
+        ),
+        (
+            "agent",
+            "direction override",
+            bad_toml("agent", &format!("\"{SENTINEL}\\u202e\"")),
+        ),
+        (
+            "domain",
+            "zero-width only",
+            bad_toml("domain", "\"\\u200b\""),
+        ),
+        ("operator", "empty", bad_toml("operator", "\"\"")),
+        (
+            "agent",
+            "over 40 bytes",
+            bad_toml("agent", &format!("\"{long}{SENTINEL}\"")),
+        ),
+        ("domain", "a boolean", bad_toml("domain", "true")),
+        (
+            "operator",
+            "a table",
+            "[rooms.operator]\nx = 1\n".to_owned(),
+        ),
+    ];
+    for (key, what, user) in &cases {
+        let output = Setup::new().user(user).run();
+        let shown = text(&output);
+        assert!(!output.status.success(), "{key} {what}: {shown}");
+        assert!(
+            shown.contains(&format!("rooms.{key}")),
+            "{key} {what}: {shown}"
+        );
+        assert!(!shown.contains(SENTINEL), "{key} {what}: {shown}");
+        assert!(!shown.contains(&long), "{key} {what}: {shown}");
+    }
+    // The same through the environment and `-c`.
+    let unsafe_text = format!("{SENTINEL}\u{2028}");
+    let output = Setup::new()
+        .var("RUSTAIN_ROOMS__OPERATOR", &unsafe_text)
+        .run();
+    let shown = text(&output);
+    assert!(!output.status.success(), "{shown}");
+    assert!(
+        shown.contains("rooms.operator") && !shown.contains(SENTINEL),
+        "{shown}"
+    );
+    let output = Setup::new().setting("rooms.agent=\"\"").run();
+    assert!(!output.status.success(), "{}", text(&output));
+    // A malformed label in an ignored layer neither breaks startup nor appears.
+    let ignored = format!("[rooms]\noperator = \"{SENTINEL}\\u2028\"\n");
+    let output = Setup::new().workspace(&ignored).run();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!text(&output).contains(SENTINEL));
 }

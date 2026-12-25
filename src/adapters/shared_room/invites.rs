@@ -1,0 +1,625 @@
+//! The invites this host holds, of both directions (AD-2804; Story 28.1, slice 5).
+//!
+//! One file per data directory, `<data_dir>/shared-rooms/invites.json`, beside the binding lock
+//! that serialises every change to it. An invite a host received lives here and nowhere else
+//! until the join is confirmed: there is no room directory, no feed and no record access for it.
+//! An invite a host sent has its room entry in the record; the book holds what the record cannot:
+//! the clock the invite is judged on and how far the conversation with the invitee has got.
+//!
+//! The book is bounded before anything is allocated for it: a file above [`MAX_BOOK_BYTES`] is
+//! refused unread, a host keeps at most [`MAX_RECEIVED`] received invites (at most
+//! [`MAX_RECEIVED_PER_PEER`] open ones from one peer) and [`MAX_SENT`] sent ones. A full book
+//! refuses the next invite; it only ever forgets an invite that is already settled, oldest first,
+//! and never one that still waits for an answer.
+//!
+//! Every change is read, judged and written back under the binding lock and replaced atomically,
+//! so a crash leaves the file as it was or as it will be, never half. A file that cannot be read
+//! safely closes the book: nothing is listed, accepted or sent from it.
+//!
+//! The deadline of a sent invite is a reading of the suspend-inclusive monotonic clock together
+//! with the boot it belongs to. A reading of another boot cannot be compared with it, so after a
+//! reboot the invite is expired; the wall clock never extends it.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use super::binding::{BINDING_LOCK, lock};
+use super::object::{Budget, EntryHash, MemberDescriptor, RoomId};
+use super::store::{
+    ROOMS_DIR, StoreError, check_dir_opt, create_private_dir, read_private, sync_dir,
+};
+use super::wire::{DeclineReason, JoinRefusal, RosterLine, Terms, VoidReason};
+use crate::adapters::peer_authority::write_atomically;
+use crate::domain::models::PeerId;
+use crate::domain::services::pairing::{ClockReading, Hex};
+
+pub(super) const INVITES_FILE: &str = "invites.json";
+/// The book file, judged before it is read.
+pub const MAX_BOOK_BYTES: u64 = 8 * 1024 * 1024;
+/// Received invites kept in all.
+pub const MAX_RECEIVED: usize = 12;
+/// Received invites one peer may have open at once.
+pub const MAX_RECEIVED_PER_PEER: usize = 3;
+/// Sent invites kept in all.
+pub const MAX_SENT: usize = 64;
+const BOOK_VERSION: u16 = 1;
+
+/// Why an invite was voided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InviteVoid {
+    TermsChanged,
+    Archived,
+}
+
+/// Why the inviter's host refused an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InviteRefusal {
+    Expired,
+    TermsChanged,
+    Archived,
+    Ended,
+    NotAuthority,
+    RoomFull,
+}
+
+/// How an invitee said no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InviteDecline {
+    Declined,
+    Unpriced,
+}
+
+impl From<VoidReason> for InviteVoid {
+    fn from(reason: VoidReason) -> Self {
+        match reason {
+            VoidReason::TermsChanged => Self::TermsChanged,
+            VoidReason::Archived => Self::Archived,
+        }
+    }
+}
+
+impl From<InviteVoid> for VoidReason {
+    fn from(reason: InviteVoid) -> Self {
+        match reason {
+            InviteVoid::TermsChanged => Self::TermsChanged,
+            InviteVoid::Archived => Self::Archived,
+        }
+    }
+}
+
+impl From<JoinRefusal> for InviteRefusal {
+    fn from(reason: JoinRefusal) -> Self {
+        match reason {
+            JoinRefusal::Expired => Self::Expired,
+            JoinRefusal::TermsChanged => Self::TermsChanged,
+            JoinRefusal::Archived => Self::Archived,
+            JoinRefusal::Ended => Self::Ended,
+            JoinRefusal::NotAuthority => Self::NotAuthority,
+            JoinRefusal::RoomFull => Self::RoomFull,
+        }
+    }
+}
+
+impl From<InviteRefusal> for JoinRefusal {
+    fn from(reason: InviteRefusal) -> Self {
+        match reason {
+            InviteRefusal::Expired => Self::Expired,
+            InviteRefusal::TermsChanged => Self::TermsChanged,
+            InviteRefusal::Archived => Self::Archived,
+            InviteRefusal::Ended => Self::Ended,
+            InviteRefusal::NotAuthority => Self::NotAuthority,
+            InviteRefusal::RoomFull => Self::RoomFull,
+        }
+    }
+}
+
+impl From<DeclineReason> for InviteDecline {
+    fn from(reason: DeclineReason) -> Self {
+        match reason {
+            DeclineReason::Declined => Self::Declined,
+            DeclineReason::Unpriced => Self::Unpriced,
+        }
+    }
+}
+
+impl From<InviteDecline> for DeclineReason {
+    fn from(reason: InviteDecline) -> Self {
+        match reason {
+            InviteDecline::Declined => Self::Declined,
+            InviteDecline::Unpriced => Self::Unpriced,
+        }
+    }
+}
+
+/// Where a received invite stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReceivedState {
+    /// Shown, not answered.
+    Open,
+    /// Accepted; the inviter has not confirmed yet. There is no record access in this state.
+    Waiting,
+    Declined,
+    /// The inviter withdrew it: the terms changed.
+    Voided(InviteVoid),
+    /// The inviter's host refused the acceptance.
+    Refused(InviteRefusal),
+    /// The join is confirmed and verified; the room is held here.
+    Joined,
+}
+
+impl ReceivedState {
+    /// Still waiting for something: an answer or a confirmation.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        matches!(self, Self::Open | Self::Waiting)
+    }
+}
+
+/// Where a sent invite stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SentState {
+    /// Written to the record, not delivered yet; delivery retries on the backoff.
+    Sending,
+    /// Delivered; no answer yet.
+    Offered,
+    /// The invitee's host has rooms off.
+    RoomsOff,
+    Declined(InviteDecline),
+    /// The join entry is in the record.
+    Joined {
+        join: EntryHash,
+    },
+    Refused(InviteRefusal),
+    Voided(InviteVoid),
+    /// The deadline passed, or its clock continuity was lost.
+    Expired,
+}
+
+impl SentState {
+    /// Still waiting for delivery or for an answer.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        matches!(self, Self::Sending | Self::Offered)
+    }
+}
+
+/// The 24 hours an invite lives, as a reading of this host's monotonic clock with its boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deadline {
+    boot: Hex<16>,
+    at_nanos: u64,
+}
+
+impl Deadline {
+    /// An invite lives 24 hours.
+    pub const LIFE: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// The deadline of an invite issued at `now`. `None` when this host has no monotonic clock
+    /// (its reading carries no boot): nothing is issued that could not be judged.
+    #[must_use]
+    pub fn after(now: &ClockReading) -> Option<Self> {
+        let at_nanos = now
+            .nanos
+            .checked_add(u64::try_from(Self::LIFE.as_nanos()).ok()?)?;
+        (now.boot != Hex([0; 16])).then_some(Self {
+            boot: now.boot,
+            at_nanos,
+        })
+    }
+
+    /// Time left at `now`; `None` when `now` is another boot's reading, which cannot be
+    /// compared with this deadline.
+    #[must_use]
+    pub fn remaining(&self, now: &ClockReading) -> Option<Duration> {
+        (now.boot == self.boot)
+            .then(|| Duration::from_nanos(self.at_nanos.saturating_sub(now.nanos)))
+    }
+
+    /// Reached, or no longer comparable: after a reboot the invite is expired.
+    #[must_use]
+    pub fn expired(&self, now: &ClockReading) -> bool {
+        self.remaining(now).is_none_or(|left| left.is_zero())
+    }
+}
+
+/// An invite this host received, as the card shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceivedInvite {
+    /// The invite entry's hash: what an answer is bound to.
+    pub hash: EntryHash,
+    pub from: PeerId,
+    pub room: RoomId,
+    pub terms: Terms,
+    /// The inviter's own declaration of itself, from the genesis. Unverified text.
+    pub inviter: MemberDescriptor,
+    pub roster: Vec<RosterLine>,
+    pub received_at_ms: u64,
+    pub state: ReceivedState,
+}
+
+/// An invite this host sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentInvite {
+    pub hash: EntryHash,
+    pub to: PeerId,
+    pub deadline: Deadline,
+    pub state: SentState,
+}
+
+/// Why the book could not be read or changed.
+#[derive(Debug, Error)]
+pub enum BookError {
+    #[error("the invite book is full")]
+    Full,
+    #[error("the invite book could not be read safely and is closed")]
+    Corrupt,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredTerms {
+    pub name: String,
+    pub topic: String,
+    pub budget: Budget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredRoster {
+    pub peer: PeerId,
+    pub operator: String,
+    pub agent: String,
+}
+
+/// What the invitee answered, kept before it is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum StoredAnswer {
+    /// The signed acceptance statement, base64url.
+    Accept(String),
+    Decline(InviteDecline),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredReceived {
+    pub hash: EntryHash,
+    pub from: PeerId,
+    pub room: RoomId,
+    pub version: u16,
+    /// The genesis entry, base64url: the room is made from it once the join is verified.
+    pub genesis: String,
+    /// The invite entry, base64url.
+    pub invite: String,
+    pub terms: StoredTerms,
+    pub inviter: MemberDescriptor,
+    pub roster: Vec<StoredRoster>,
+    pub received_at_ms: u64,
+    pub state: ReceivedState,
+    /// The session the acceptance binds to the room.
+    pub session: Option<String>,
+    pub answer: Option<StoredAnswer>,
+    /// The inviter took the answer.
+    pub answered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredSent {
+    pub hash: EntryHash,
+    pub to: PeerId,
+    pub room: RoomId,
+    pub version: u16,
+    pub deadline: Deadline,
+    pub state: SentState,
+    /// The invitee has been told of a void.
+    pub notified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BookFile {
+    v: u16,
+    pub received: Vec<StoredReceived>,
+    pub sent: Vec<StoredSent>,
+}
+
+impl Default for BookFile {
+    fn default() -> Self {
+        Self {
+            v: BOOK_VERSION,
+            received: Vec::new(),
+            sent: Vec::new(),
+        }
+    }
+}
+
+impl BookFile {
+    /// Add a received invite, forgetting the oldest settled one if the book is full.
+    ///
+    /// # Errors
+    ///
+    /// [`BookError::Full`]: the peer has its share open, or every kept invite still waits.
+    pub(super) fn add_received(&mut self, invite: StoredReceived) -> Result<(), BookError> {
+        let open_of_peer = self
+            .received
+            .iter()
+            .filter(|held| held.from == invite.from && held.state.is_open())
+            .count();
+        if open_of_peer >= MAX_RECEIVED_PER_PEER {
+            return Err(BookError::Full);
+        }
+        if self.received.len() >= MAX_RECEIVED {
+            let settled = self.received.iter().position(|held| !held.state.is_open());
+            self.received.remove(settled.ok_or(BookError::Full)?);
+        }
+        self.received.push(invite);
+        Ok(())
+    }
+
+    /// Add a sent invite, forgetting the oldest settled one if the book is full.
+    ///
+    /// # Errors
+    ///
+    /// [`BookError::Full`]: every kept invite still waits.
+    pub(super) fn add_sent(&mut self, invite: StoredSent) -> Result<(), BookError> {
+        if self.sent.len() >= MAX_SENT {
+            let settled = self.sent.iter().position(|held| !held.state.is_open());
+            self.sent.remove(settled.ok_or(BookError::Full)?);
+        }
+        self.sent.push(invite);
+        Ok(())
+    }
+
+    pub(super) fn received_mut(&mut self, hash: &EntryHash) -> Option<&mut StoredReceived> {
+        self.received.iter_mut().find(|held| held.hash == *hash)
+    }
+
+    pub(super) fn sent_mut(&mut self, hash: &EntryHash) -> Option<&mut StoredSent> {
+        self.sent.iter_mut().find(|held| held.hash == *hash)
+    }
+}
+
+impl StoredReceived {
+    pub(super) fn card(&self) -> ReceivedInvite {
+        ReceivedInvite {
+            hash: self.hash,
+            from: self.from.clone(),
+            room: self.room,
+            terms: Terms {
+                name: self.terms.name.clone(),
+                topic: self.terms.topic.clone(),
+                budget: self.terms.budget,
+            },
+            inviter: self.inviter.clone(),
+            roster: self
+                .roster
+                .iter()
+                .map(|line| RosterLine {
+                    peer: line.peer.clone(),
+                    operator_label: line.operator.clone(),
+                    agent_name: line.agent.clone(),
+                })
+                .collect(),
+            received_at_ms: self.received_at_ms,
+            state: self.state,
+        }
+    }
+}
+
+impl StoredSent {
+    pub(super) fn row(&self) -> SentInvite {
+        SentInvite {
+            hash: self.hash,
+            to: self.to.clone(),
+            deadline: self.deadline,
+            state: self.state,
+        }
+    }
+}
+
+/// Read the book file under `rooms`, if there is one. No lock: the file is replaced whole, so
+/// a read sees one state or the next.
+fn read_book(rooms: &Path) -> Result<BookFile, BookError> {
+    if !check_dir_opt(rooms)? {
+        return Ok(BookFile::default());
+    }
+    let path = rooms.join(INVITES_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BookFile::default());
+        }
+        Err(source) => {
+            return Err(StoreError::Io {
+                op: "reading the invite book",
+                source,
+            }
+            .into());
+        }
+    }
+    let bytes = read_private(&path, MAX_BOOK_BYTES)?;
+    let book: BookFile = serde_json::from_slice(&bytes).map_err(|_| BookError::Corrupt)?;
+    if book.v != BOOK_VERSION || book.received.len() > MAX_RECEIVED || book.sent.len() > MAX_SENT {
+        return Err(BookError::Corrupt);
+    }
+    Ok(book)
+}
+
+/// The sessions that accepted invites are waiting on, with the invite each waits on. Read while
+/// the caller holds the binding lock: a session so reserved is bound as surely as one a room
+/// names.
+///
+/// # Errors
+///
+/// The book cannot be read safely, so no session can be shown to be free.
+pub(super) fn reserved_sessions(rooms: &Path) -> Result<Vec<(String, EntryHash)>, StoreError> {
+    let book = read_book(rooms).map_err(|error| match error {
+        BookError::Store(store) => store,
+        _ => StoreError::Corrupt {
+            file: INVITES_FILE.to_owned(),
+            line: 0,
+            reason: "not an invite book".to_owned(),
+        },
+    })?;
+    Ok(book
+        .received
+        .into_iter()
+        .filter(|held| held.state == ReceivedState::Waiting)
+        .filter_map(|held| held.session.map(|session| (session, held.hash)))
+        .collect())
+}
+
+/// Invites of both directions that this host holds. Durable; one file per data directory.
+#[derive(Debug)]
+pub struct InviteBook {
+    data_dir: PathBuf,
+}
+
+impl InviteBook {
+    /// The book of `data_dir`. A book that exists is read and judged first, under the binding
+    /// lock; a data directory that has none is left untouched until the first invite.
+    ///
+    /// # Errors
+    ///
+    /// The existing book cannot be read safely.
+    pub fn open(data_dir: &Path) -> Result<Self, BookError> {
+        let book = Self::at(data_dir);
+        let rooms = book.rooms_dir();
+        if check_dir_opt(&rooms)? {
+            let _binding = lock(&rooms.join(BINDING_LOCK))?;
+            read_book(&rooms)?;
+        }
+        Ok(book)
+    }
+
+    /// The book of `data_dir`, unjudged: for a read that needs no lock and no validation of
+    /// its own, since every read judges the file it reads.
+    pub(super) fn at(data_dir: &Path) -> Self {
+        Self {
+            data_dir: data_dir.to_owned(),
+        }
+    }
+
+    /// The directory the book and the rooms live in.
+    pub(super) fn rooms_dir(&self) -> PathBuf {
+        self.data_dir.join(ROOMS_DIR)
+    }
+
+    /// Every received invite, oldest first. An unreadable book lists none.
+    #[must_use]
+    pub fn received(&self) -> Vec<ReceivedInvite> {
+        self.read()
+            .map(|book| book.received.iter().map(StoredReceived::card).collect())
+            .unwrap_or_default()
+    }
+
+    /// The invites this host sent for `room`, oldest first. An unreadable book lists none.
+    #[must_use]
+    pub fn sent(&self, room: &RoomId) -> Vec<SentInvite> {
+        self.read()
+            .map(|book| {
+                book.sent
+                    .iter()
+                    .filter(|held| held.room == *room)
+                    .map(StoredSent::row)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn read(&self) -> Result<BookFile, BookError> {
+        read_book(&self.rooms_dir()).inspect_err(|error| {
+            tracing::warn!(%error, "shared room: the invite book is closed");
+        })
+    }
+
+    /// Change the book: `change` sees the whole file and says whether it altered it. The lock is
+    /// held for file work only; `change` must not wait on anything else.
+    ///
+    /// # Errors
+    ///
+    /// The book cannot be read safely or written, or `change` refuses.
+    pub(super) fn update<R>(
+        &self,
+        change: impl FnOnce(&mut BookFile) -> Result<(R, bool), BookError>,
+    ) -> Result<R, BookError> {
+        let rooms = self.rooms_dir();
+        if !check_dir_opt(&rooms)? {
+            create_private_dir(&rooms)?;
+            sync_dir(&self.data_dir)?;
+        }
+        let _binding = lock(&rooms.join(BINDING_LOCK))?;
+        let mut book = read_book(&rooms)?;
+        let (result, changed) = change(&mut book)?;
+        if changed {
+            let text = serde_json::to_string(&book).map_err(|_| BookError::Corrupt)?;
+            if text.len() as u64 > MAX_BOOK_BYTES {
+                return Err(BookError::Full);
+            }
+            write_atomically(&rooms.join(INVITES_FILE), "invites", &text)
+                .map_err(StoreError::Write)?;
+            sync_dir(&rooms)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn received_one(
+        &self,
+        hash: &EntryHash,
+    ) -> Result<Option<StoredReceived>, BookError> {
+        Ok(self
+            .read()?
+            .received
+            .into_iter()
+            .find(|held| held.hash == *hash))
+    }
+
+    pub(super) fn sent_one(&self, hash: &EntryHash) -> Result<Option<StoredSent>, BookError> {
+        Ok(self
+            .read()?
+            .sent
+            .into_iter()
+            .find(|held| held.hash == *hash))
+    }
+
+    /// Change one received invite. `false` when the book holds none by that hash.
+    pub(super) fn change_received(
+        &self,
+        hash: &EntryHash,
+        change: impl FnOnce(&mut StoredReceived),
+    ) -> Result<bool, BookError> {
+        self.update(|book| match book.received_mut(hash) {
+            Some(held) => {
+                change(held);
+                Ok((true, true))
+            }
+            None => Ok((false, false)),
+        })
+    }
+
+    /// Change one sent invite. `false` when the book holds none by that hash.
+    pub(super) fn change_sent(
+        &self,
+        hash: &EntryHash,
+        change: impl FnOnce(&mut StoredSent),
+    ) -> Result<bool, BookError> {
+        self.update(|book| match book.sent_mut(hash) {
+            Some(held) => {
+                change(held);
+                Ok((true, true))
+            }
+            None => Ok((false, false)),
+        })
+    }
+}

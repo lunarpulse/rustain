@@ -5,7 +5,10 @@ mod route_probe_cases;
 #[cfg(test)]
 mod route_publication_cases;
 
-pub use ingress::{IrohPeerIngress, PeerIngressError, WorkspaceProbeGate};
+pub use ingress::{
+    IrohPeerIngress, MAX_PEER_WORKERS, PAIRED_SLOT_RESERVE, PeerIngressError,
+    ROOM_FRAMES_PER_SECOND, WorkspaceProbeGate,
+};
 pub use probe::{PROBE_TIMEOUT, ProbeAdmission, ProbeFailure, ProbeGate, ProbeOutcome};
 
 /// The decision a probe makes after its stream is open and before it writes the
@@ -35,6 +38,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::adapters::shared_room::RoomRoute;
 use crate::domain::models::{
     AgentEnvelope, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, FrameVerdict,
     PathObservation, PeerId, RelayMode, RelaySet,
@@ -43,6 +47,9 @@ use crate::domain::ports::{
     FrameResponder, InboundFrame, PeerAddress, PeerTransport, PeerTransportError,
 };
 use crate::domain::services::pairing::{AuthorityTuple, ClockReading, Deadline};
+
+/// How long a room frame's own dial may take before the send gives up.
+const ROOM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often a lease watcher re-reads the suspend-inclusive clock. The runtime's own
 /// timers do not count suspended time, so a watcher that slept the whole remainder in one
@@ -2017,6 +2024,89 @@ impl IrohPeerTransport {
     #[must_use]
     pub fn relay_bytes_sent(&self) -> u64 {
         self.endpoint.metrics().socket.send_relay.get()
+    }
+}
+
+impl IrohPeerTransport {
+    /// Send one room link frame over a route that exists for this call alone (AD-2803).
+    ///
+    /// An introduced member has no pairing, so no route of its own is staged anywhere. The
+    /// caller names the member's key and home relay in a [`RoomRoute`]; this dials a
+    /// relay-only address for exactly that, checks the far end is the key it named, writes the
+    /// frame on one bidirectional stream, reads the receiver's verdict as [`Self::send_to`]
+    /// does, and closes. ⛔ It writes nothing back: not `peer_addresses`, not the connection
+    /// cache, not a staged relay, not the pin list. The relay must be one this host may already
+    /// use for that peer (an operator relay or the peer's own staged route); a relay named only
+    /// by a room descriptor is not.
+    ///
+    /// # Errors
+    ///
+    /// The transport is closed, the route's key does not belong to its peer, its relay is not
+    /// allowed, the frame is above the frame cap, or the dial, the identity check or the write
+    /// failed. A verdict that cannot be read is not an error: it is an unanswered frame.
+    pub async fn send_room_frame(
+        &self,
+        route: &RoomRoute,
+        envelope: AgentEnvelope<Value>,
+    ) -> Result<FrameVerdict, PeerTransportError> {
+        if self.endpoint.is_closed() {
+            return Err(PeerTransportError::Closed);
+        }
+        let peer = route.peer();
+        if !peer.matches_public_key(route.public_key()) {
+            return Err(PeerTransportError::Address(
+                "the room route's key does not belong to its peer".to_owned(),
+            ));
+        }
+        if !self.relays.allows(peer, route.relay()) {
+            return Err(PeerTransportError::Address(
+                "the relay of this room route is not one this host may use for the peer".to_owned(),
+            ));
+        }
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(PeerTransportError::Send(format!(
+                "frame exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        let address = decode_address(&relay_only_address(route.public_key(), route.relay())?)?;
+        let connection =
+            tokio::time::timeout(ROOM_DIAL_TIMEOUT, self.endpoint.connect(address, PEER_ALPN))
+                .await
+                .map_err(|_| {
+                    PeerTransportError::Dial("the room route did not answer in time".to_owned())
+                })?
+                .map_err(|error| PeerTransportError::Dial(error.to_string()))?;
+        let remote = derive_peer_endpoint_identity(connection.remote_id().as_bytes())?;
+        if remote.peer_id != *peer {
+            connection.close(0u32.into(), b"peer identity mismatch");
+            return Err(PeerTransportError::SignatureInvalid(
+                "transport endpoint identifier does not match PeerId".to_owned(),
+            ));
+        }
+        if !self.path_permitted(peer, &connection) {
+            connection.close(0u32.into(), b"route not permitted");
+            return Err(PeerTransportError::Unreachable(peer.clone()));
+        }
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        send.write_all(&bytes)
+            .await
+            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        send.finish()
+            .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        let path = observe_path(&connection);
+        // Past the write a failure is an unknown outcome, never a send failure.
+        let reply =
+            tokio::time::timeout(VERDICT_TIMEOUT, recv.read_to_end(MAX_VERDICT_BYTES)).await;
+        connection.close(0u32.into(), b"room frame sent");
+        Ok(match reply {
+            Ok(Ok(reply)) => decode_verdict(&reply, path).unwrap_or_else(FrameVerdict::unanswered),
+            Ok(Err(_)) | Err(_) => FrameVerdict::unanswered(),
+        })
     }
 }
 

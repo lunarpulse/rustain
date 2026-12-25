@@ -1060,14 +1060,55 @@ impl Default for WorkRecordConfig {
     }
 }
 
-/// `[rooms]`: the trusted switch for shared rooms (Story 28.1). Nothing listens, sends or
-/// signs for a room while it is off.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `[rooms]`: the trusted switch for shared rooms and the labels this host declares in a room
+/// (Story 28.1). Nothing listens, sends or signs for a room while it is off. Every key is read
+/// from operator-owned layers only: the labels are this host's own claim, signed into rooms it
+/// creates and joins, so a workspace file, a local override or a profile must not set them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomsConfig {
     /// Off unless an operator-owned layer sets it.
     #[serde(default)]
     pub enabled: bool,
+    /// The operator label. `ConfigSnapshot::load` defaults it to the process's account name;
+    /// the built-in default below is only for configurations built without a load.
+    #[serde(default = "RoomsConfig::default_operator")]
+    pub operator: String,
+    /// The agent's declared name.
+    #[serde(default = "RoomsConfig::default_agent")]
+    pub agent: String,
+    /// The agent's declared domain.
+    #[serde(default = "RoomsConfig::default_domain")]
+    pub domain: String,
+}
+
+impl RoomsConfig {
+    pub const DEFAULT_OPERATOR: &'static str = "operator";
+    pub const DEFAULT_AGENT: &'static str = "agent";
+    pub const DEFAULT_DOMAIN: &'static str = "general";
+
+    fn default_operator() -> String {
+        Self::DEFAULT_OPERATOR.to_owned()
+    }
+
+    fn default_agent() -> String {
+        Self::DEFAULT_AGENT.to_owned()
+    }
+
+    fn default_domain() -> String {
+        Self::DEFAULT_DOMAIN.to_owned()
+    }
+}
+
+impl Default for RoomsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            operator: Self::default_operator(),
+            agent: Self::default_agent(),
+            domain: Self::default_domain(),
+        }
+    }
 }
 
 /// The operator-owned layer whose `rooms.enabled` is in force.

@@ -44,3 +44,5 @@ mod conformance_p2p_transport;
 
 #[path = "../conformance_p2p_relay_admission.rs"]
 mod conformance_p2p_relay_admission;
+
+mod room_boundary;

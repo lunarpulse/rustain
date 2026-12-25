@@ -470,6 +470,24 @@ fn tariff<'a>(
         .ok_or("no price is available for recorded usage")
 }
 
+/// Whether every target a turn that starts on `primary` can be served by has an unambiguous,
+/// usable tariff: the primary and the alternatives of its failover route, each judged with the
+/// strict rule of [`tariff`]. This is the question a money limit must ask before it is accepted
+/// (no price means no limit, never a free call).
+pub(crate) fn route_has_tariff(
+    config: &AppConfig,
+    primary: &crate::domain::models::failover::ModelTarget,
+) -> bool {
+    let serving = serving_entries(config);
+    config.failover.chain_for(primary).iter().all(|target| {
+        tariff(&config.pricing, &serving, &target.provider, &target.model).is_ok_and(|price| {
+            [price.input_per_million, price.output_per_million]
+                .iter()
+                .all(|per_million| per_million.is_finite() && *per_million >= 0.0)
+        })
+    })
+}
+
 fn current_budget_day() -> Result<BudgetDay, &'static str> {
     budget_day(&Local, Utc::now().timestamp_millis())
         .ok_or("could not establish the local budget day window")

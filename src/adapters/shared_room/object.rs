@@ -34,7 +34,7 @@ pub const ACCEPT_DOMAIN: &[u8] = b"rustain.room.accept.";
 const TERMS_DOMAIN: &[u8] = b"rustain.room.terms.";
 
 /// Bytes of one descriptor text field (agent name, domain, operator label).
-const MAX_LABEL_BYTES: usize = 64;
+pub const MAX_LABEL_BYTES: usize = 40;
 /// Bytes of a home relay URL.
 const MAX_RELAY_BYTES: usize = 256;
 /// Versions one descriptor may list.
@@ -282,11 +282,11 @@ pub struct MemberDescriptor {
 
 impl MemberDescriptor {
     fn check(&self, field: &'static str, version: u16) -> Result<(), ObjectError> {
-        one_line(field, &self.agent_name, MAX_LABEL_BYTES, false)?;
-        one_line(field, &self.domain, MAX_LABEL_BYTES, false)?;
-        one_line(field, &self.operator_label, MAX_LABEL_BYTES, false)?;
+        label(field, &self.agent_name, MAX_LABEL_BYTES, false)?;
+        label(field, &self.domain, MAX_LABEL_BYTES, false)?;
+        label(field, &self.operator_label, MAX_LABEL_BYTES, false)?;
         if let Some(relay) = &self.home_relay {
-            one_line(field, relay, MAX_RELAY_BYTES, false)?;
+            label(field, relay, MAX_RELAY_BYTES, false)?;
         }
         self.own_limit.check(field)?;
         let versions = &self.supported_versions;
@@ -304,20 +304,80 @@ impl MemberDescriptor {
     }
 }
 
-fn one_line(
+/// Characters that draw nothing or reorder what is drawn: zero-width and invisible
+/// formatting, line and paragraph separators, and the bidirectional controls.
+fn hidden(c: char) -> bool {
+    bidirectional(c)
+        || matches!(
+            c,
+            '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        )
+}
+
+fn bidirectional(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn label_reason(text: &str, max_bytes: usize) -> Result<(), &'static str> {
+    if text.len() > max_bytes {
+        return Err("text is too long");
+    }
+    if text.chars().any(|c| c.is_control() || hidden(c)) {
+        return Err("text has a control, invisible or bidirectional character");
+    }
+    if !text.chars().any(|c| !c.is_whitespace()) {
+        return Err("text has no visible character");
+    }
+    Ok(())
+}
+
+/// The one rule for every signed one-line label (room name, topic, agent name, domain,
+/// operator label, relay): at most `max_bytes`, no control, zero-width, bidirectional, line or
+/// paragraph separator character, and at least one visible character.
+///
+/// # Errors
+///
+/// The text breaks the rule.
+pub fn check_label(text: &str, max_bytes: usize) -> Result<(), ObjectError> {
+    label_reason(text, max_bytes).map_err(|reason| invalid("label", reason))
+}
+
+/// [`check_label`] naming `field`; an empty text is allowed when `allow_empty`.
+fn label(
     field: &'static str,
     text: &str,
     max: usize,
     allow_empty: bool,
 ) -> Result<(), ObjectError> {
-    if text.len() > max {
-        return Err(invalid(field, "text is too long"));
+    if allow_empty && text.is_empty() {
+        return Ok(());
     }
-    if !allow_empty && text.is_empty() {
-        return Err(invalid(field, "text is empty"));
+    label_reason(text, max).map_err(|reason| invalid(field, reason))
+}
+
+/// Chat text keeps its newline and tab; every other control and the bidirectional characters
+/// are refused.
+fn check_chat_text(text: &str) -> Result<(), ObjectError> {
+    if text.is_empty() || text.len() > MAX_CHAT_TEXT_WIRE_BYTES {
+        return Err(invalid("text", "empty or above the wire bound"));
     }
-    if text.chars().any(char::is_control) {
-        return Err(invalid(field, "text has a control character"));
+    if text
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || bidirectional(c))
+    {
+        return Err(invalid("text", "a control or bidirectional character"));
     }
     Ok(())
 }
@@ -388,8 +448,8 @@ impl GenesisBody {
     /// The body is not exactly a genesis body, or breaks a bound.
     pub fn from_value(body: &Value, version: u16) -> Result<Self, ObjectError> {
         let parsed: Self = parse_body(body, "not a genesis body")?;
-        one_line("name", &parsed.name, MAX_NAME_BYTES, false)?;
-        one_line("topic", &parsed.topic, MAX_TOPIC_BYTES, true)?;
+        label("name", &parsed.name, MAX_NAME_BYTES, false)?;
+        label("topic", &parsed.topic, MAX_TOPIC_BYTES, true)?;
         parsed.budget.check("budget")?;
         parsed.creator.check("creator", version)?;
         Ok(parsed)
@@ -442,7 +502,7 @@ impl InviteBody {
             return Err(invalid("invitee_key", "does not belong to the invitee"));
         }
         if let Some(relay) = &parsed.invitee_relay {
-            one_line("invitee_relay", relay, MAX_RELAY_BYTES, false)?;
+            label("invitee_relay", relay, MAX_RELAY_BYTES, false)?;
         }
         Ok(parsed)
     }
@@ -551,9 +611,19 @@ impl JoinBody {
     ///
     /// The body is not exactly a wrapped acceptance, or the acceptance does not verify.
     pub fn from_value(body: &Value, version: u16) -> Result<Self, ObjectError> {
-        let parsed: Self = parse_body(body, "not a join body")?;
+        let parsed = Self::from_verified(body)?;
         parsed.acceptance.verify(version)?;
         Ok(parsed)
+    }
+
+    /// Read the shape of a body that [`Self::from_value`] already accepted, without checking
+    /// the signature again: for an entry that came through `verify_entry`.
+    ///
+    /// # Errors
+    ///
+    /// The body is not exactly a wrapped acceptance.
+    pub fn from_verified(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a join body")
     }
 
     /// # Errors
@@ -616,7 +686,7 @@ impl TermsBody {
     /// The body is not exactly `{topic, budget}` or breaks a bound of the genesis terms.
     pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
         let parsed: Self = parse_body(body, "not a terms body")?;
-        one_line("topic", &parsed.topic, MAX_TOPIC_BYTES, true)?;
+        label("topic", &parsed.topic, MAX_TOPIC_BYTES, true)?;
         parsed.budget.check("budget")?;
         Ok(parsed)
     }
@@ -667,9 +737,7 @@ impl ChatBody {
     /// The body is not exactly `{text}`, or the text is empty or above the wire bound.
     pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
         let parsed: Self = parse_body(body, "not a chat body")?;
-        if parsed.text.is_empty() || parsed.text.len() > MAX_CHAT_TEXT_WIRE_BYTES {
-            return Err(invalid("text", "empty or above the wire bound"));
-        }
+        check_chat_text(&parsed.text)?;
         Ok(parsed)
     }
 

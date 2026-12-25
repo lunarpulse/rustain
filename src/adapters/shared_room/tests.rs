@@ -22,6 +22,7 @@ use super::object::{
     InviteBody, JoinBody, RefusalReason, RefusedBody, RemoveBody, SignedAcceptance, Terms,
     TermsBody, UnsignedAcceptance, sign_acceptance,
 };
+use super::profile::{MAX_MEMBERS, Profile};
 use super::store::{Arrival, Draft};
 use super::*;
 use crate::adapters::rap::AgentSigner;
@@ -1700,6 +1701,13 @@ fn a_full_pending_area_keeps_its_reserve_for_authority() {
         store.ingest(posts[2].clone()),
         Err(StoreError::Quota("pending area"))
     ));
+
+    // Every one of those four was acknowledged, so the room reopens with all of them, whatever
+    // order the files are read in: reopening checks the hard bounds, not the admission policy.
+    drop(store);
+    let reopened = RoomStore::open_with(dir.path(), &scene.room(), limits)
+        .expect("a room that used its reserve reopens");
+    assert_eq!(reopened.pending_len(), 4);
 }
 
 // ── crash recovery ───────────────────────────────────────────────────────────────────────────
@@ -2071,4 +2079,710 @@ fn head_statements_are_kept_per_attester_durably_and_only_for_known_members() {
         mina.identity().peer_id.clone(),
     );
     assert_eq!(outcome, super::evidence::RecordOutcome::Stored);
+}
+
+// ── pinned bytes ─────────────────────────────────────────────────────────────────────────────
+
+/// One signed object of the pinned set: its canonical signed bytes, the SHA-256 of what the
+/// signature covers, and the SHA-256 of the signed bytes. They were computed outside this
+/// crate, from fixed keys (`[1; 32]` and `[2; 32]`) with an independent RFC 8032 Ed25519 and a
+/// plain sorted-key compact JSON writer. A change of map order, number or string format, domain
+/// prefix or framing changes one of the three and fails `the_signed_bytes_are_pinned`.
+struct Vector {
+    name: &'static str,
+    signed: &'static str,
+    preimage_digest: &'static str,
+    hash: &'static str,
+}
+
+const VECTORS: &[Vector] = &[
+    Vector {
+        name: "genesis",
+        signed: r#"{"actor":"operator","at_ms":10,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"budget":{"cost_micros":null,"tokens":100000},"creator":{"agent_name":"kira-agent","domain":"docs","home_relay":"https://relay.example","operator_label":"Kira","own_limit":{"cost_micros":null,"tokens":10000},"supported_versions":[1]},"name":"Docs room","topic":"ship the docs"},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"genesis","membership":null,"prev":null,"room":null,"seq":0,"sig":"NVWIUVyw6Uh-lJgdIyw_3TGICfaUhjN1hbC0007Ta4vyXPh3vEKov1XFbqdvEsxrfABIrBf9TOyZSPqTJD_zBw","v":1}"#,
+        preimage_digest: "d242f66484b5714667cbac1995826ccb02b4004eb9a65b800fdfd56ff0719687",
+        hash: "f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205",
+    },
+    Vector {
+        name: "invite",
+        signed: r#"{"actor":"operator","at_ms":3,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"invitee":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","invitee_key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","invitee_relay":"https://relay.example","issued_ms":5,"terms_digest":"b46ef0fe2ad5abf6a70377b5e7da62a788f2151cf295932510517f62830f431d"},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"invite","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","prev":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":1,"sig":"JjKK98e1yS07No1RuXMbO3d-UMw1tAYt9HyQ75Ao9HAhoU4dIR0FLedfPQ21_zihtYxquxEYujH690R1b4sYDg","v":1}"#,
+        preimage_digest: "ce2425c0d7068a283ca371757e80563089d1be2cea1581b5b844fafa09297bd5",
+        hash: "cc77022533cbf12f20321f90093fead83a0a6607afebff7bf9520742b252a265",
+    },
+    Vector {
+        name: "join",
+        signed: r#"{"actor":"operator","at_ms":4,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"acceptance":{"descriptor":{"agent_name":"Mina-agent","domain":"docs","home_relay":null,"operator_label":"Mina","own_limit":{"cost_micros":null,"tokens":5000},"supported_versions":[1]},"invite":"cc77022533cbf12f20321f90093fead83a0a6607afebff7bf9520742b252a265","joiner":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","sig":"L2h8E9zDGZR9PBpqPu5GBMOG6TWjzUUCXin7rh1exLyfCpGDZGGMO37YEfifbeVe10n06JQJbol10-zs9UXYDA","terms_digest":"b46ef0fe2ad5abf6a70377b5e7da62a788f2151cf295932510517f62830f431d"}},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"join","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","prev":"cc77022533cbf12f20321f90093fead83a0a6607afebff7bf9520742b252a265","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":2,"sig":"-j4JucKIpqTYMHtZ7JZGqk2oBpR1YajTZYHffsrWdqMe96OZwNDIAq2YZHnoGfggtWL1ueaEuH5hOtntGsfGAQ","v":1}"#,
+        preimage_digest: "01a4f90bb7a8f35bcac42d683e1f0e7c59eb94d4c5ee477ccced55607f4376f8",
+        hash: "eee18ffd2a49f2aa875d10625e6423e4603785f5d24fbdc37cf2623992cbce00",
+    },
+    Vector {
+        name: "chat",
+        signed: r#"{"actor":"operator","at_ms":2,"author":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","body":{"text":"hello"},"deps":["eee18ffd2a49f2aa875d10625e6423e4603785f5d24fbdc37cf2623992cbce00"],"key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","kind":"chat","membership":"eee18ffd2a49f2aa875d10625e6423e4603785f5d24fbdc37cf2623992cbce00","prev":null,"room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":0,"sig":"bT3d4iLZpFkmcStk9tLpujW_xUHimHcQls7GHgtEc06OO6IE5pdZZPTC8bzwZfFrHIe9gNRPEfpxrzm1sedtBQ","v":1}"#,
+        preimage_digest: "51eb1a30ee733b9a86821dfb8960b529529ccaedba8a1eb081d0637aa57204b5",
+        hash: "292be1cf762c0cff19f065e53b07008d499faf08e56ec4718fe4eecbe1d8b923",
+    },
+    Vector {
+        name: "leave",
+        signed: r#"{"actor":"operator","at_ms":3,"author":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","body":{},"deps":[],"key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","kind":"leave","membership":"eee18ffd2a49f2aa875d10625e6423e4603785f5d24fbdc37cf2623992cbce00","prev":"292be1cf762c0cff19f065e53b07008d499faf08e56ec4718fe4eecbe1d8b923","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":1,"sig":"RfK_Fev_Xgv6taSgoNndE0BAI1u5i2XeudjYOpZ60_Mb7rED-4w4bsseP0sh4tW0ejLpIToDVBbLasyo7UNuCQ","v":1}"#,
+        preimage_digest: "9a76264491efada632529ab583c5fd8f658add5129e0ac64ed3bdf86ae92ebe2",
+        hash: "4c1bd477917e976143aa3e72725e01796151e121d9ca0cbe84ba39df3cd21fb9",
+    },
+    Vector {
+        name: "terms",
+        signed: r#"{"actor":"operator","at_ms":5,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"budget":{"cost_micros":null,"tokens":9},"topic":"later"},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"terms","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","prev":"eee18ffd2a49f2aa875d10625e6423e4603785f5d24fbdc37cf2623992cbce00","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":3,"sig":"fwUfbYFE8OhWurLZycoAIQcFxIk4fFN76y84x0Do5z3NuJQy6v3rqKXvLWOOseKKORbmOWFdz53xhyogtTiMDw","v":1}"#,
+        preimage_digest: "92d3b3c08bfe441e116fabc92c2a2291511c5f60ec2b0ec5ad4f6efbb34e99b6",
+        hash: "f81349e2500ca6f9ca3403ec7d178d6588df002adbbc247493172514076e4a92",
+    },
+    Vector {
+        name: "remove",
+        signed: r#"{"actor":"operator","at_ms":6,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"target":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827"},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"remove","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","prev":"f81349e2500ca6f9ca3403ec7d178d6588df002adbbc247493172514076e4a92","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":4,"sig":"ibCAQWahyGJ0CzcOSLyiSPXLlIosz2Qq4UykbhZqH2ypOk84HnfykmVBT2eo5r4HL1kGvOVGl4V3y8dCvwbABg","v":1}"#,
+        preimage_digest: "67d0e48a52e49f4026c41b72c9b7c5fd315e001c844758af907e05c6adda5f8a",
+        hash: "61be2117d7df431bb8e6f5fcfc7169545392b6fddf25e8677b569ec6686d0d8e",
+    },
+    Vector {
+        name: "refused",
+        signed: r#"{"actor":"operator","at_ms":7,"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","body":{"reason":"removed","target":"292be1cf762c0cff19f065e53b07008d499faf08e56ec4718fe4eecbe1d8b923"},"deps":[],"key":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w","kind":"refused","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","prev":"61be2117d7df431bb8e6f5fcfc7169545392b6fddf25e8677b569ec6686d0d8e","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":5,"sig":"CmfX9vZWc_SOQVCNigFmTn1arnd0A1qNLEbbYuRRq35X3TSFVIUZVX93NQVMyEYLfeNBix2jHJQPzeRKux-cDQ","v":1}"#,
+        preimage_digest: "6fdc460c04d13dcbc8354887375d7256ba6660cdcaa4c32c5b4676ce5b8d1df1",
+        hash: "68e2113ccd8ce4ab40b7e52649ffea57947cc7d8a2d5c186c84a484495e04b53",
+    },
+    Vector {
+        name: "acceptance",
+        signed: r#"{"descriptor":{"agent_name":"Mina-agent","domain":"docs","home_relay":null,"operator_label":"Mina","own_limit":{"cost_micros":null,"tokens":5000},"supported_versions":[1]},"invite":"cc77022533cbf12f20321f90093fead83a0a6607afebff7bf9520742b252a265","joiner":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","sig":"L2h8E9zDGZR9PBpqPu5GBMOG6TWjzUUCXin7rh1exLyfCpGDZGGMO37YEfifbeVe10n06JQJbol10-zs9UXYDA","terms_digest":"b46ef0fe2ad5abf6a70377b5e7da62a788f2151cf295932510517f62830f431d"}"#,
+        preimage_digest: "c020443c3cb0d32082c0302d9f679abfdd87953631bf4f05dd8d609338b9b59b",
+        hash: "6c93a9fa9a41e27b264e96b06be8a791b429f6fb5d1326ee5105dfba9c449f5e",
+    },
+    Vector {
+        name: "heads",
+        signed: r#"{"at_ms":7,"attester":"12206a3803d5f059902a1c6dafbc9ba4729212f7caac08634cc3ae76b27529f03827","heads":[{"author":"122034750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e","entry":"68e2113ccd8ce4ab40b7e52649ffea57947cc7d8a2d5c186c84a484495e04b53","membership":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","seq":5}],"key":"gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q","room":"f019fa11b684d91af886a1e7a7557d4e5da710c5719279a22dc7c8872ba18205","sig":"ie75-4VN3N2aMj5B8IFiCO40_IA0WtUDxdVFMksFjaEHPNo-jfw1cVDjcff0f5avuKJIoxVwfVMqKhyYhh4ADw"}"#,
+        preimage_digest: "6b3fa9398cfc4ec3253d111b2fe40a744e9ec895ac78439dd7eb215b3247b4f6",
+        hash: "b9453a71d48755ada7dace706b9d0cc372906e59c140817328f7264d1d0b39a8",
+    },
+];
+
+/// The signed text with its own `sig` replaced by `null`: what the signature covers. The
+/// outer signature is the last one in the text (keys are sorted, and a join carries a nested
+/// acceptance with a signature of its own before it).
+fn unsigned_of(signed: &str) -> String {
+    let marker = "\"sig\":\"";
+    let at = signed.rfind(marker).expect("a signature");
+    let from = at + marker.len();
+    let to = from + signed[from..].find('"').expect("the signature ends");
+    format!("{}\"sig\":null{}", &signed[..at], &signed[to + 1..])
+}
+
+#[test]
+fn the_signed_bytes_are_pinned() {
+    let mut scene = Scene::new();
+    let mina = signer(2);
+    let (invite, join, accepted) = {
+        let invite = scene
+            .kira
+            .push(&[], Kind::Invite, invite_body(&mina, &scene.terms));
+        let accepted = acceptance(&mina, &invite, scene.terms.digest(), "Mina");
+        let join = scene.kira.push(&[], Kind::Join, join_body(&accepted));
+        (invite, join, accepted)
+    };
+    let mut chain = Chain::member(signer(2), &join);
+    let chat = chain.say(&[], "hello");
+    let leave = chain.push(&[], Kind::Leave, json!({}));
+    let terms = scene.change_terms("later", tokens(9));
+    let removal = scene
+        .kira
+        .push(&[], Kind::Remove, remove_body(&mina.identity().peer_id));
+    let refused = scene.kira.push(
+        &[],
+        Kind::Refused,
+        refused_body(&chat, RefusalReason::Removed),
+    );
+    let head = HeadRef {
+        author: scene.kira.peer(),
+        membership: *scene.room().as_hash(),
+        seq: refused.entry().seq,
+        entry: refused.hash(),
+    };
+    let heads = sign_heads(&mina, scene.room(), vec![head], 7).expect("statement signs");
+
+    let entries = [
+        &scene.genesis,
+        &invite,
+        &join,
+        &chat,
+        &leave,
+        &terms,
+        &removal,
+        &refused,
+    ];
+    let acceptance_text =
+        serde_json::to_string(&serde_json::to_value(&accepted).expect("value")).expect("encodes");
+    let mut rebuilt: Vec<String> = entries
+        .iter()
+        .map(|entry| String::from_utf8(entry.bytes().to_vec()).expect("UTF-8"))
+        .collect();
+    rebuilt.push(acceptance_text);
+    rebuilt.push(String::from_utf8(heads.as_bytes().to_vec()).expect("UTF-8"));
+    assert_eq!(rebuilt.len(), VECTORS.len());
+
+    for (vector, made) in VECTORS.iter().zip(&rebuilt) {
+        assert_eq!(vector.signed, made, "{}: the bytes changed", vector.name);
+        assert_eq!(
+            Hash32::of(vector.signed.as_bytes()).to_hex(),
+            vector.hash,
+            "{}: the hash changed",
+            vector.name
+        );
+        let domain = match vector.name {
+            "acceptance" => super::object::ACCEPT_DOMAIN,
+            "heads" => super::evidence::HEADS_DOMAIN,
+            _ => super::object::ENTRY_DOMAIN,
+        };
+        let covered = unsigned_of(vector.signed);
+        let mut framed = domain.to_vec();
+        framed.push(0x01);
+        framed.extend_from_slice(&(covered.len() as u64).to_be_bytes());
+        framed.extend_from_slice(covered.as_bytes());
+        assert_eq!(
+            Hash32::of(&framed).to_hex(),
+            vector.preimage_digest,
+            "{}: what the signature covers changed",
+            vector.name
+        );
+    }
+
+    // The literals themselves verify, so the pinned set is a valid record.
+    for vector in &VECTORS[..8] {
+        let entry = verify_entry(vector.signed.as_bytes()).expect("a pinned entry verifies");
+        assert_eq!(entry.hash().to_hex(), vector.hash);
+    }
+    let pinned: SignedAcceptance =
+        serde_json::from_str(VECTORS[8].signed).expect("the acceptance parses");
+    pinned.verify(1).expect("the pinned acceptance verifies");
+    verify_heads(VECTORS[9].signed.as_bytes()).expect("the pinned statement verifies");
+    assert_eq!(VECTORS[0].hash, scene.room().to_hex());
+}
+
+// ── hostile traces from the record review ────────────────────────────────────────────────────
+
+/// A member's entry built by hand, for traces the honest builders cannot make.
+fn entry_by(
+    who: &AgentSigner,
+    scene: &Scene,
+    membership: Hash32,
+    seq: u64,
+    prev: Option<EntryHash>,
+    deps: Vec<EntryHash>,
+    kind: Kind,
+    body: Value,
+) -> VerifiedEntry {
+    let mut deps = deps;
+    deps.sort();
+    let signed = sign_entry(
+        who,
+        UnsignedEntry {
+            v: 1,
+            room: Some(scene.room()),
+            author: who.identity().peer_id.clone(),
+            membership: Some(membership),
+            seq,
+            prev,
+            deps,
+            actor: Actor::Operator,
+            at_ms: 9,
+            kind,
+            body,
+        },
+    )
+    .expect("entry signs");
+    verify_entry(signed.as_bytes()).expect("entry verifies")
+}
+
+#[test]
+fn a_feed_must_start_at_a_join_of_the_creator_that_names_its_author() {
+    let mut scene = Scene::new();
+    let (mina, joon) = (signer(2), signer(3));
+    let (ia, ja) = scene.admit(&mina, "Mina");
+    let (ib, jb) = scene.admit(&joon, "Joon");
+    let note = scene.kira.say(&[], "a held entry that is no join");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&ia, &ja, &ib, &jb, &note] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let feeds = store.feed_keys().count();
+
+    // Membership names an entry that is held but is no join.
+    let junk = entry_by(
+        &mina,
+        &scene,
+        *note.hash().as_hash(),
+        0,
+        None,
+        vec![note.hash()],
+        Kind::Chat,
+        text("junk feed"),
+    );
+    assert!(matches!(store.ingest(junk), Err(StoreError::BadChain(_))));
+    // Membership names a real join, but another member's.
+    let theft = entry_by(
+        &mina,
+        &scene,
+        *jb.hash().as_hash(),
+        0,
+        None,
+        vec![jb.hash()],
+        Kind::Chat,
+        text("under Joon's join"),
+    );
+    assert!(matches!(store.ingest(theft), Err(StoreError::BadChain(_))));
+    assert_eq!(store.feed_keys().count(), feeds);
+
+    // Membership names a join that is not held yet: it waits like any missing cause and
+    // opens no feed.
+    let unknown = EntryHash::from_hash(Hash32::of(b"a join that never came"));
+    let waiting = entry_by(
+        &mina,
+        &scene,
+        *unknown.as_hash(),
+        0,
+        None,
+        vec![unknown],
+        Kind::Chat,
+        text("waits"),
+    );
+    assert_eq!(
+        store.ingest(waiting).expect("waits").arrival,
+        Arrival::Pending
+    );
+    assert_eq!(store.feed_keys().count(), feeds);
+    assert!(store.projection().posts().len() == 1);
+}
+
+#[test]
+fn a_member_cannot_use_up_the_room_of_a_removal() {
+    let mut scene = Scene::new();
+    let (ia, ja) = scene.admit(&signer(2), "Mina");
+    let (ib, jb) = scene.admit(&signer(3), "Joon");
+    let mut mina = Chain::member(signer(2), &ja);
+    let mut joon = Chain::member(signer(3), &jb);
+    let p0 = mina.say(&[], "p0");
+    let q0 = joon.say(&[], "q0");
+    let terms_by_member = mina.build(&[], Kind::Terms, terms_body("mine", tokens(1)));
+    let first_leave = mina.build(&[], Kind::Leave, json!({}));
+    let mut after = Chain::member(signer(2), &ja);
+    after.adopt(&first_leave);
+    let second_leave = after.build(&[], Kind::Leave, json!({}));
+    let removal = scene
+        .kira
+        .push(&[], Kind::Remove, remove_body(&joon.peer()));
+    let limits = Limits {
+        room_entries: 10,
+        room_reserve_entries: 3,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    for entry in [&ia, &ja, &ib, &jb, &p0, &q0] {
+        store.ingest(entry.clone()).expect("fits");
+    }
+    // The room holds seven entries: full for posts, and an authority kind from a member does
+    // not change that.
+    assert!(matches!(
+        store.ingest(terms_by_member),
+        Err(StoreError::Quota("room"))
+    ));
+    // A member's first leave may use the reserve; a second one may not.
+    store.ingest(first_leave).expect("the first leave fits");
+    assert!(matches!(
+        store.ingest(second_leave),
+        Err(StoreError::Quota("room"))
+    ));
+    // The removal still fits.
+    store.ingest(removal).expect("the creator's entry fits");
+    assert!(store.projection().current_member(&joon.peer()).is_none());
+}
+
+#[test]
+fn only_creator_entries_leaves_of_backed_feeds_and_their_causes_use_the_pending_reserve() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let mut mina = Chain::member(signer(2), &join);
+    let posts: Vec<VerifiedEntry> = (0..4).map(|n| mina.say(&[], &format!("p{n}"))).collect();
+    let removal = scene
+        .kira
+        .push(&[&posts[3]], Kind::Remove, remove_body(&mina.peer()));
+    let limits = Limits {
+        pending_objects: 4,
+        pending_reserve_objects: 2,
+        ..Limits::DEFAULT
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_small(dir.path(), &scene, limits);
+    store.ingest(invite).expect("ingests");
+    store.ingest(join).expect("ingests");
+    for waiting in [&posts[2], &posts[3]] {
+        assert_eq!(
+            store.ingest(waiting.clone()).expect("waits").arrival,
+            Arrival::Pending
+        );
+    }
+    // A `leave` of a feed whose join is not held claims nothing; the ordinary places are gone.
+    let stranger_join = EntryHash::from_hash(Hash32::of(b"no join"));
+    let leave = entry_by(
+        &signer(9),
+        &scene,
+        *stranger_join.as_hash(),
+        3,
+        Some(EntryHash::from_hash(Hash32::of(b"no prev"))),
+        Vec::new(),
+        Kind::Leave,
+        json!({}),
+    );
+    assert!(matches!(
+        store.ingest(leave),
+        Err(StoreError::Quota("pending area"))
+    ));
+    // The creator's removal does.
+    assert_eq!(
+        store.ingest(removal).expect("kept").arrival,
+        Arrival::Pending
+    );
+}
+
+#[test]
+fn a_strangers_join_in_a_member_feed_gives_no_right_to_attest() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let stranger = signer(9);
+    let bait = scene
+        .kira
+        .push(&[], Kind::Invite, invite_body(&stranger, &scene.terms));
+    let mut mina = Chain::member(signer(2), &join);
+    let accepted = acceptance(&stranger, &bait, scene.terms.digest(), "Stranger");
+    let fake_join = mina.push(&[&bait], Kind::Join, join_body(&accepted));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&invite, &join, &bait, &fake_join] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let statement = verify_heads(
+        sign_heads(&stranger, scene.room(), Vec::new(), 5)
+            .expect("signs")
+            .as_bytes(),
+    )
+    .expect("verifies");
+    assert!(matches!(
+        store.record_heads(statement),
+        Err(StoreError::NotMember)
+    ));
+}
+
+#[test]
+fn a_late_joiner_in_a_room_with_a_departed_member_can_still_post_and_leave() {
+    let mut scene = Scene::new();
+    let mut all: Vec<VerifiedEntry> = Vec::new();
+    let mut chains: Vec<Chain> = Vec::new();
+    for seed in 0..15u8 {
+        let who = signer(20 + seed);
+        let (invite, join) = scene.admit(&who, "Member");
+        chains.push(Chain::member(signer(20 + seed), &join));
+        all.push(invite);
+        all.push(join);
+    }
+    // The first member leaves; Kira sees it; a newcomer takes the place.
+    let leave = chains[0].push(&[], Kind::Leave, json!({}));
+    let note = scene.kira.say(&[&leave], "noted");
+    let newcomer = signer(100);
+    let (invite, join) = scene.admit(&newcomer, "Newcomer");
+    all.extend([leave, note, invite, join.clone()]);
+    // After the join, everyone else writes once, and so does the departed member's host.
+    let mut late: Vec<VerifiedEntry> = Vec::new();
+    for chain in chains.iter_mut().skip(1) {
+        late.push(chain.say(&[], "after the join"));
+    }
+    late.push(chains[0].say(&[], "after leaving"));
+    late.push(scene.kira.say(&[], "creator after the join"));
+    all.extend(late);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in &all {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let first = store
+        .append_local(&newcomer, draft(Kind::Chat, text("hello")))
+        .expect("the newcomer posts in a crowded room");
+    let deps = &first.entry().deps;
+    assert_eq!(deps.len(), super::profile::MAX_DEPS);
+    assert!(deps.contains(&join.hash()), "the join is always named");
+    assert!(
+        deps.windows(2).all(|pair| pair[0] < pair[1]),
+        "ascending and distinct"
+    );
+    let creator_head = store
+        .feed(scene.kira.key())
+        .last()
+        .expect("the creator wrote")
+        .hash();
+    assert!(
+        deps.contains(&creator_head),
+        "the creator's head comes first"
+    );
+    store
+        .append_local(&newcomer, draft(Kind::Leave, json!({})))
+        .expect("the newcomer can leave");
+    assert!(
+        store
+            .projection()
+            .current_member(&newcomer.identity().peer_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_departed_member_does_not_come_back_by_equivocating() {
+    let mut scene = Scene::new();
+    let mut members: Vec<(VerifiedEntry, VerifiedEntry)> = Vec::new();
+    for seed in 0..(MAX_MEMBERS as u8 - 1) {
+        members.push(scene.admit(&signer(20 + seed), "Member"));
+    }
+    let mut leaver = Chain::member(signer(20), &members[0].1);
+    let first = leaver.build(&[], Kind::Chat, text("first"));
+    let other = leaver.build(&[], Kind::Chat, text("other"));
+    leaver.adopt(&first);
+    let leave = leaver.push(&[], Kind::Leave, json!({}));
+    let note = scene.kira.say(&[&leave], "noted");
+    let newcomer = signer(100);
+    let (invite, join) = scene.admit(&newcomer, "Newcomer");
+    let post = Chain::member(signer(100), &join).say(&[], "hello");
+
+    let mut base = set_of(&scene.genesis, &[]);
+    for (invite, join) in &members {
+        base.insert(invite.clone()).expect("same room");
+        base.insert(join.clone()).expect("same room");
+    }
+    // Every arrival order of the fork, the leave and the places it frees gives one room.
+    let mut seen: Option<super::fold::Projection> = None;
+    for order in permutations(&[&first, &other, &leave, &note, &invite, &join]) {
+        let mut set = base.clone();
+        for entry in order {
+            set.insert(entry.clone()).expect("same room");
+        }
+        set.insert(post.clone()).expect("same room");
+        let projection = super::fold::fold(&set, Profile::for_genesis(1).expect("v1"));
+        match &seen {
+            None => seen = Some(projection),
+            Some(known) => assert_eq!(*known, projection),
+        }
+    }
+    let projection = seen.expect("an order ran");
+    let left = &projection.members()[1];
+    assert_eq!(
+        left.state,
+        super::fold::MemberState::Left {
+            entry: leave.hash()
+        }
+    );
+    assert_eq!(left.equivocated, Some(0));
+    assert!(projection.current_member(&leaver.peer()).is_none());
+    assert_eq!(projection.status(&join.hash()), Some(EntryStatus::Valid));
+    assert_eq!(projection.status(&post.hash()), Some(EntryStatus::Valid));
+}
+
+#[test]
+fn a_join_spends_the_joiners_other_open_invites() {
+    let mut scene = Scene::new();
+    let mina = signer(2);
+    let spare = scene
+        .kira
+        .push(&[], Kind::Invite, invite_body(&mina, &scene.terms));
+    let spare_acceptance = acceptance(&mina, &spare, scene.terms.digest(), "Mina");
+    let (invite, join) = scene.admit(&mina, "Mina");
+    let mut chain = Chain::member(signer(2), &join);
+    let leave = chain.push(&[], Kind::Leave, json!({}));
+    let note = scene.kira.say(&[&leave], "noted");
+    // A creator that appends the join of the unused acceptance anyway gets nothing.
+    let again = scene
+        .kira
+        .push(&[], Kind::Join, join_body(&spare_acceptance));
+    let set = set_of(
+        &scene.genesis,
+        &[&spare, &invite, &join, &leave, &note, &again],
+    );
+    let projection = super::fold::fold(&set, Profile::for_genesis(1).expect("v1"));
+    assert!(matches!(
+        projection.invites()[0].state,
+        super::fold::InviteState::Void(super::fold::Void {
+            reason: VoidReason::AlreadyMember,
+            ..
+        })
+    ));
+    assert!(matches!(
+        projection.status(&again.hash()),
+        Some(EntryStatus::Void(_))
+    ));
+    assert!(
+        projection
+            .current_member(&mina.identity().peer_id)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_below_fork_outcome_is_the_same_on_either_branch() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let (invite_j, join_j) = scene.admit(&signer(3), "Joon");
+    let mut mina = Chain::member(signer(2), &join);
+    let before = mina.say(&[], "before");
+    let left = mina.build(&[], Kind::Chat, text("left"));
+    let right = mina.build(&[], Kind::Chat, text("right"));
+    mina.adopt(&left);
+    let beyond = mina.say(&[], "beyond");
+    let all = [
+        &invite, &join, &invite_j, &join_j, &before, &left, &right, &beyond,
+    ];
+    for tip in [&beyond, &right] {
+        let mut set = set_of(&scene.genesis, &all);
+        let head = HeadRef {
+            author: mina.peer(),
+            membership: mina.key().membership,
+            seq: tip.entry().seq,
+            entry: tip.hash(),
+        };
+        let statement = verify_heads(
+            sign_heads(&signer(3), scene.room(), vec![head], 5)
+                .expect("signs")
+                .as_bytes(),
+        )
+        .expect("verifies");
+        set.insert_heads(statement).expect("same room");
+        let projection = super::fold::fold(&set, Profile::for_genesis(1).expect("v1"));
+        let joon = signer(3).identity().peer_id.clone();
+        let outcome = |entry: &VerifiedEntry| {
+            super::evidence::record_outcome(&projection, entry.hash(), joon.clone())
+        };
+        let stored = super::evidence::RecordOutcome::Stored;
+        let pending = super::evidence::RecordOutcome::Pending;
+        assert_eq!(outcome(&before), stored);
+        assert_eq!(outcome(tip), stored);
+        let other = if std::ptr::eq(tip, &beyond) {
+            &right
+        } else {
+            &left
+        };
+        assert_eq!(outcome(other), pending);
+    }
+}
+
+#[test]
+fn a_replaced_head_file_of_the_same_size_is_noticed() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&invite, &join] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let statement = verify_heads(
+        sign_heads(&signer(2), scene.room(), Vec::new(), 5)
+            .expect("signs")
+            .as_bytes(),
+    )
+    .expect("verifies");
+    store.record_heads(statement).expect("kept");
+    assert!(store.is_current().expect("lists"));
+    let path = dir
+        .path()
+        .join("shared-rooms")
+        .join(scene.room().to_hex())
+        .join("heads.jsonl");
+    let file = OpenOptions::new().write(true).open(&path).expect("opens");
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+        .expect("sets the time");
+    drop(file);
+    assert!(!store.is_current().expect("lists"));
+    assert!(matches!(
+        store.ingest(scene.kira.say(&[], "late")),
+        Err(StoreError::Stale)
+    ));
+}
+
+// ── labels and chat text ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn one_label_rule_covers_every_signed_one_line_text() {
+    use super::object::check_label;
+    assert!(check_label("Docs room", 40).is_ok());
+    assert!(check_label("日本語の部屋", 40).is_ok());
+    for bad in [
+        "",
+        "   ",
+        "\u{00A0}",
+        "tab\there",
+        "two\nlines",
+        "bell\u{7}",
+        "line\u{2028}separator",
+        "paragraph\u{2029}separator",
+        "zero\u{200B}width",
+        "joiner\u{200D}",
+        "word\u{2060}joiner",
+        "bom\u{FEFF}",
+        "right\u{202E}to left",
+        "isolate\u{2066}x\u{2069}",
+        "mark\u{200F}",
+        "letter\u{061C}mark",
+    ] {
+        assert!(check_label(bad, 40).is_err(), "{bad:?}");
+    }
+    assert!(check_label(&"x".repeat(41), 40).is_err());
+
+    // Every signed label goes through it: room name, topic, and the descriptor's three.
+    let scene = Scene::new();
+    let spoilers: [fn(&mut GenesisBody); 7] = [
+        |b: &mut GenesisBody| b.name = "Docs\u{202E}room".to_owned(),
+        |b: &mut GenesisBody| b.topic = "   ".to_owned(),
+        |b: &mut GenesisBody| b.topic = "a\u{200B}b".to_owned(),
+        |b: &mut GenesisBody| b.creator.agent_name = "kira\u{2066}".to_owned(),
+        |b: &mut GenesisBody| b.creator.domain = "do\u{200D}cs".to_owned(),
+        |b: &mut GenesisBody| b.creator.operator_label = " ".to_owned(),
+        |b: &mut GenesisBody| b.creator.operator_label = "o".repeat(41),
+    ];
+    for spoil in spoilers {
+        let mut body = genesis_body();
+        spoil(&mut body);
+        let mut unsigned = genesis_unsigned(&signer(1), 10);
+        unsigned.body = body.to_value().expect("encodes");
+        assert!(sign_entry(&signer(1), unsigned).is_err());
+    }
+    // An empty topic is allowed; so is a changed topic that is plain text.
+    let mut body = genesis_body();
+    body.topic = String::new();
+    let mut unsigned = genesis_unsigned(&signer(1), 10);
+    unsigned.body = body.to_value().expect("encodes");
+    sign_entry(&signer(1), unsigned).expect("an empty topic signs");
+    assert!(signs(&scene, Kind::Terms, terms_body("a\u{202E}b", tokens(1))).is_err());
+    assert!(signs(&scene, Kind::Terms, terms_body("  ", tokens(1))).is_err());
+}
+
+#[test]
+fn chat_text_keeps_newline_and_tab_and_refuses_the_other_controls_and_bidi() {
+    let scene = Scene::new();
+    for good in [
+        "one line",
+        "two\nlines",
+        "a\ttab",
+        "zero\u{200B}width is plain text",
+    ] {
+        signs(&scene, Kind::Chat, text(good)).expect(good);
+    }
+    for bad in [
+        "bell\u{7}",
+        "carriage\rreturn",
+        "esc\u{1b}[31m",
+        "nul\u{0}",
+        "right\u{202E}to left",
+        "isolate\u{2067}x",
+        "mark\u{200F}",
+        "",
+    ] {
+        assert!(signs(&scene, Kind::Chat, text(bad)).is_err(), "{bad:?}");
+    }
 }

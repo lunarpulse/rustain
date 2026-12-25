@@ -39,7 +39,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use super::object::{Budget, EntryHash, FeedKey, Hash32, RoomId};
+use super::object::{Budget, EntryHash, FeedKey, Hash32, MAX_LABEL_BYTES, RoomId, check_label};
 use super::profile::{
     MAX_DEPS, MAX_ENTRY_BYTES, MAX_FEED_ENTRIES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
 };
@@ -70,8 +70,6 @@ pub const LINK_SENDER_SUFFIX: &str = "room-link";
 /// Last segment of the recipient id of every link frame, rooted at the sender's own `PeerId`.
 pub const LINK_RECIPIENT_SUFFIX: &str = "room-link-peer";
 
-/// Bytes of one roster label (agent name or operator label).
-const MAX_LABEL_BYTES: usize = 64;
 /// Fields one frame object may hold before it is refused unread.
 const MAX_FIELDS: usize = 16;
 /// Worst-case bytes of one text byte inside a JSON string (`\u00XX`).
@@ -248,8 +246,10 @@ pub struct VerifiedHop {
 
 impl VerifiedHop {
     /// Wrap an envelope whose verification has succeeded; the signer is the verified identity.
+    /// Crate-private: only the ingress that verified the envelope (and its replay position)
+    /// may vouch for one.
     #[must_use]
-    pub fn new(envelope: AgentEnvelope<Value>) -> Self {
+    pub(crate) fn new(envelope: AgentEnvelope<Value>) -> Self {
         Self {
             signer: envelope.signer.peer_id.clone(),
             envelope,
@@ -590,11 +590,17 @@ fn text_field(raw: &RawValue, max: usize, allow_empty: bool) -> Result<String, L
     Ok(text)
 }
 
+/// One line of plain text within `max` bytes: the rule the signed entries use (`check_label`),
+/// so a frame cannot carry what an entry could not.
 fn check_text(text: &str, max: usize, allow_empty: bool) -> Result<(), LinkError> {
-    if text.len() > max || (!allow_empty && text.is_empty()) || text.chars().any(char::is_control) {
-        return Err(LinkError::Malformed);
+    if text.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(LinkError::Malformed)
+        };
     }
-    Ok(())
+    check_label(text, max).map_err(|_| LinkError::Malformed)
 }
 
 /// Bytes of a base64url string without padding that decodes to `n` bytes.
@@ -902,16 +908,18 @@ fn decode_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
         return Err(LinkError::Oversized);
     }
     let mut fields = parse_fields(text)?;
+    // The destination is part of every link frame whatever its version (AD-2811): a frame for
+    // another host is that, and never "needs a newer rustain".
+    let to: PeerId = leaf(fields.take("to")?)?;
+    if to != *local {
+        return Err(LinkError::WrongDestination);
+    }
     let version: u64 = leaf(fields.take("v")?)?;
     let version = u16::try_from(version)
         .ok()
         .filter(|version| Profile::for_genesis(*version).is_ok())
         .ok_or(LinkError::UnsupportedVersion)?;
     let room: RoomId = leaf(fields.take("room")?)?;
-    let to: PeerId = leaf(fields.take("to")?)?;
-    if to != *local {
-        return Err(LinkError::WrongDestination);
-    }
     let op = fields.take("op")?;
     fields.finish()?;
     Ok(RoomRequest {

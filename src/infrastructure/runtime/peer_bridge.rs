@@ -1041,6 +1041,63 @@ struct OwnerCore {
     holds: HoldTable,
 }
 
+/// The room link's way onto the daemon's transport (Story 28.1, AD-2803): one signed frame to
+/// one room route, dialed for that frame alone.
+///
+/// This is the whole of what rooms add to the transport's surface. The route reaches
+/// `send_room_frame` as an argument and is never stored: the pin list, the pairing journal,
+/// the saved routes and the transport's own address table do not learn it. Only the room
+/// module can make a [`crate::adapters::shared_room::RoomRoute`], so no other caller can use
+/// that method.
+#[cfg(all(unix, feature = "p2p"))]
+pub(crate) struct IrohRoomTransport(pub std::sync::Arc<crate::adapters::iroh::IrohPeerTransport>);
+
+#[cfg(all(unix, feature = "p2p"))]
+#[async_trait::async_trait]
+impl crate::adapters::shared_room::RoomTransport for IrohRoomTransport {
+    async fn send_room(
+        &self,
+        route: &crate::adapters::shared_room::RoomRoute,
+        envelope: crate::domain::models::AgentEnvelope<serde_json::Value>,
+    ) -> Result<crate::domain::models::FrameVerdict, crate::domain::ports::PeerTransportError> {
+        self.0.send_room_frame(route, envelope).await
+    }
+}
+
+/// The relay a promoted pairing agreed with a peer, read from the files on each call.
+#[cfg(all(unix, feature = "p2p"))]
+pub(crate) struct WorkspacePairedRoutes {
+    workspace: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "p2p"))]
+impl WorkspacePairedRoutes {
+    pub(crate) fn new(workspace: std::path::PathBuf) -> Self {
+        Self { workspace }
+    }
+}
+
+#[cfg(all(unix, feature = "p2p"))]
+impl crate::adapters::shared_room::PairedRoutes for WorkspacePairedRoutes {
+    fn paired_relay(&self, peer: &PeerId) -> Option<String> {
+        // Exactly the pairing the union decision names, and the route that pairing agreed:
+        // an operator pin or an unpromoted ceremony names no relay for a room.
+        peer_authority::paired_with(&self.workspace, peer)?;
+        let relay = crate::adapters::relay_config::load_workspace_relay_config(
+            &crate::infrastructure::paths::workspace_relay_config_path(&self.workspace),
+        )
+        .mode();
+        let relay_set = crate::adapters::relay_config::relay_url_set(&relay);
+        let dial_map = peer_authority::dial_map(&self.workspace, &relay_set);
+        if !dial_map.is_pairing_route(peer) {
+            return None;
+        }
+        crate::domain::services::peer_reach_filter::relay_urls_of(dial_map.get(peer)?)
+            .into_iter()
+            .next()
+    }
+}
+
 /// A grant's lease staged for one probe: what the probe needs of it.
 #[cfg(all(unix, feature = "p2p"))]
 struct StagedLease {

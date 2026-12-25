@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::fold::{SetError, VerifiedSet};
 use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
 use super::profile::{
-    FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
+    FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_DEPS, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
     MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_ROOM_BYTES, MAX_ROOM_ENTRIES,
     PENDING_RESERVE_BYTES, PENDING_RESERVE_OBJECTS, ROOM_RESERVE_BYTES, ROOM_RESERVE_ENTRIES,
 };
@@ -97,6 +97,7 @@ pub(super) struct Feeds {
     limits: Limits,
     room: RoomId,
     version: u16,
+    creator: FeedKey,
     set: VerifiedSet,
     main: BTreeMap<FeedKey, Vec<EntryHash>>,
     off_chain: BTreeSet<EntryHash>,
@@ -104,7 +105,7 @@ pub(super) struct Feeds {
     pending_bytes: u64,
     per_feed: BTreeMap<FeedKey, Count>,
     total: Count,
-    /// The creator and every key a held join names: who may attest heads.
+    /// The creator and every key a join on the creator's feed names: who may attest heads.
     peers: BTreeSet<PeerId>,
 }
 
@@ -130,6 +131,7 @@ impl Feeds {
             limits,
             room: genesis.room_id(),
             version: genesis.entry().v,
+            creator: genesis.feed_key(),
             set,
             main,
             off_chain: BTreeSet::new(),
@@ -238,6 +240,19 @@ impl Feeds {
                 None => waiting = true,
             }
         }
+        if head.seq == 0 && head.kind != Kind::Genesis {
+            // A feed starts at a join of the creator's feed that names its author. While that
+            // join is not held the entry waits like for any missing cause.
+            match self.backed(&key) {
+                None => waiting = true,
+                Some(false) => {
+                    return Err(StoreError::BadChain(
+                        "a feed starts at a join of the creator's feed that names its author",
+                    ));
+                }
+                Some(true) => {}
+            }
+        }
         if waiting {
             return Ok(Verdict::Wait);
         }
@@ -251,6 +266,18 @@ impl Feeds {
                 Place::Fork
             },
         ))
+    }
+
+    /// Whether the feed `key` stands on a join: `None` while the join its membership names is
+    /// not held, `Some(true)` for a `join` of the creator's feed that names the feed's author.
+    fn backed(&self, key: &FeedKey) -> Option<bool> {
+        let join = self.set.get(&EntryHash::from_hash(key.membership))?;
+        Some(
+            join.entry().kind == Kind::Join
+                && join.feed_key() == self.creator
+                && JoinBody::from_verified(&join.entry().body)
+                    .is_ok_and(|body| body.acceptance.joiner == key.author),
+        )
     }
 
     /// Whether `entry` fits in the feed and the room: up to the bound less the reserve for an
@@ -291,15 +318,15 @@ impl Feeds {
         Ok(())
     }
 
-    /// The entries some pending authority entry waits on, and what those wait on in turn: the
-    /// causal dependencies that share the authority reserve.
+    /// The entries some pending entry of the creator's feed waits on, and what those wait on in
+    /// turn: the causal dependencies that share the authority reserve.
     fn needed(&self) -> BTreeSet<EntryHash> {
         let mut needed = BTreeSet::new();
         let mut grew = true;
         while grew {
             grew = false;
             for (hash, entry) in &self.pending {
-                if entry.entry().kind.is_authority() || needed.contains(hash) {
+                if entry.feed_key() == self.creator || needed.contains(hash) {
                     let head = entry.entry();
                     for cause in head.prev.iter().chain(head.deps.iter()) {
                         grew |= needed.insert(*cause);
@@ -310,9 +337,34 @@ impl Feeds {
         needed
     }
 
-    /// Whether `entry` may use the reserve: it is authority, or an authority entry waits on it.
+    /// Whether `entry` is the first `leave` of its feed, stored or waiting.
+    fn first_leave(&self, entry: &VerifiedEntry) -> bool {
+        let key = entry.feed_key();
+        let leaves = |other: &VerifiedEntry| {
+            other.entry().kind == Kind::Leave
+                && other.hash() != entry.hash()
+                && other.feed_key() == key
+        };
+        !self.chain(&key).any(|other| leaves(other))
+            && !self.off_chain().any(|other| leaves(other))
+            && !self.pending.values().any(|other| leaves(other))
+    }
+
+    /// Whether `entry` may use the reserve: it is on the creator's feed, it is the first
+    /// `leave` of a feed that stands on a join, or a pending creator entry waits on it. No
+    /// member can use up the room of a removal.
     fn claims_reserve(&self, entry: &VerifiedEntry) -> bool {
-        entry.entry().kind.is_authority() || self.needed().contains(&entry.hash())
+        let key = entry.feed_key();
+        if key == self.creator {
+            return true;
+        }
+        if entry.entry().kind == Kind::Leave
+            && self.backed(&key) == Some(true)
+            && self.first_leave(entry)
+        {
+            return true;
+        }
+        self.needed().contains(&entry.hash())
     }
 
     /// Check the storage bounds for putting `entry` in a feed file.
@@ -355,10 +407,18 @@ impl Feeds {
         Err(StoreError::Quota("pending area"))
     }
 
+    /// Whether the pending area is above its hard bounds: what a reopened store must not exceed.
+    /// The admission policy (reserve) is not asked again: it depended on arrival order.
+    pub(super) fn pending_over_bounds(&self) -> bool {
+        self.pending.len() > self.limits.pending_objects
+            || self.pending_bytes > self.limits.pending_bytes
+    }
+
     /// Record a stored entry. The caller has written it; nothing is checked here.
     pub(super) fn commit(&mut self, entry: VerifiedEntry, place: Place) -> Result<(), StoreError> {
         self.check(&entry)?;
         let key = entry.feed_key();
+        let on_creator_feed = key == self.creator;
         let hash = entry.hash();
         let size = line_size(&entry);
         let count = self.per_feed.entry(key.clone()).or_default();
@@ -372,8 +432,9 @@ impl Feeds {
                 self.off_chain.insert(hash);
             }
         }
-        if entry.entry().kind == Kind::Join
-            && let Ok(join) = JoinBody::from_value(&entry.entry().body, self.version)
+        if on_creator_feed
+            && entry.entry().kind == Kind::Join
+            && let Ok(join) = JoinBody::from_verified(&entry.entry().body)
         {
             self.peers.insert(join.acceptance.joiner);
         }
@@ -428,23 +489,36 @@ impl Feeds {
     }
 
     /// The `deps` of the next entry of `key`: the head of every other feed that changed in the
-    /// author's copy since its previous entry, plus `join` when the entry is a member's first.
+    /// author's copy since its previous entry, and `join` when the entry is a member's first.
+    ///
+    /// It never fails. A member's first entry measures change from the join's causal past, not
+    /// from nothing. If more than [`MAX_DEPS`] heads remain the join comes first, then the
+    /// creator's head, then the lowest hashes.
     pub(super) fn deps_for(&self, key: &FeedKey, join: Option<EntryHash>) -> Vec<EntryHash> {
         let tip = self.main.get(key).and_then(|hashes| hashes.last()).copied();
-        let seen = tip.map(|tip| self.past_counts(&tip)).unwrap_or_default();
-        let mut deps = Vec::new();
+        let seen = tip
+            .or(join)
+            .map(|basis| self.past_counts(&basis))
+            .unwrap_or_default();
+        let mut creator_head = None;
+        let mut others = Vec::new();
         for (other, chain) in &self.main {
-            if other == key {
+            let known = seen.get(other).copied().unwrap_or(0);
+            if other == key || chain.len() as u64 <= known {
                 continue;
             }
-            let known = seen.get(other).copied().unwrap_or(0);
-            if chain.len() as u64 > known
-                && let Some(head) = chain.last()
-            {
-                deps.push(*head);
+            if let Some(head) = chain.last() {
+                if *other == self.creator {
+                    creator_head = Some(*head);
+                } else {
+                    others.push(*head);
+                }
             }
         }
-        deps.extend(join);
+        others.sort();
+        let mut deps: Vec<EntryHash> = join.into_iter().chain(creator_head).collect();
+        let room = MAX_DEPS.saturating_sub(deps.len());
+        deps.extend(others.into_iter().take(room));
         deps.sort();
         deps.dedup();
         deps

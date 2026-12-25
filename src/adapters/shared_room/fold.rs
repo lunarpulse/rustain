@@ -418,12 +418,12 @@ enum Body {
 }
 
 impl Body {
-    fn parse(entry: &VerifiedEntry, version: u16) -> Option<Self> {
+    fn parse(entry: &VerifiedEntry) -> Option<Self> {
         let body = &entry.entry().body;
         match entry.entry().kind {
             Kind::Genesis => Some(Self::Genesis),
             Kind::Invite => InviteBody::from_value(body).ok().map(Self::Invite),
-            Kind::Join => JoinBody::from_value(body, version).ok().map(Self::Join),
+            Kind::Join => JoinBody::from_verified(body).ok().map(Self::Join),
             Kind::Leave => Some(Self::Leave),
             Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
             Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
@@ -462,8 +462,10 @@ struct Graph<'a> {
     order: Vec<usize>,
     /// Position of each node in `order`; `None` for one that is not projected.
     pos: Vec<Option<usize>>,
-    /// `clocks[pos * feeds.len() + feed]`: entries of `feed` in the causal past, inclusive.
-    clocks: Vec<u32>,
+    /// The lowest `seq` of a creator entry that has the node in its causal past, if any. Every
+    /// causal question the fold asks is about a creator entry, so this one integer per entry
+    /// answers all of them.
+    reach: Vec<Option<u64>>,
     /// The lowest `seq` at which each feed forked, and the two entries that prove it.
     fork: Vec<Option<(u64, [EntryHash; 2])>>,
     /// The earliest `leave` of each member feed before its fork.
@@ -483,10 +485,7 @@ impl<'a> Graph<'a> {
             let head = entry.entry();
             let known = head.kind == Kind::Genesis
                 || (head.v == profile.version() && profile.kinds().contains(&head.kind));
-            let Some(body) = known
-                .then(|| Body::parse(entry, profile.version()))
-                .flatten()
-            else {
+            let Some(body) = known.then(|| Body::parse(entry)).flatten() else {
                 excluded.push(entry.hash());
                 continue;
             };
@@ -573,27 +572,21 @@ impl<'a> Graph<'a> {
         }
         excluded.sort();
 
-        // Vector clocks, in room order so every cause is done before its effect.
-        let width = feeds.len();
-        let mut clocks: Vec<u32> = Vec::with_capacity(order.len() * width);
-        let mut row = vec![0u32; width];
-        for &index in &order {
-            row.fill(0);
-            for &cause in prev[index].iter().chain(deps[index].iter()) {
-                if let Some(at) = pos[cause] {
-                    let seen = &clocks[at * width..(at + 1) * width];
-                    for (cell, value) in row.iter_mut().zip(seen) {
-                        *cell = (*cell).max(*value);
-                    }
+        // The first creator entry that sees each entry, found by walking room order backwards:
+        // every effect is done before its causes.
+        let mut reach: Vec<Option<u64>> = vec![None; count];
+        for &index in order.iter().rev() {
+            if nodes[index].feed == CREATOR_FEED {
+                let own = nodes[index].seq;
+                reach[index] = Some(reach[index].map_or(own, |known| known.min(own)));
+            }
+            if let Some(seen) = reach[index] {
+                for &cause in prev[index].iter().chain(deps[index].iter()) {
+                    reach[cause] = Some(reach[cause].map_or(seen, |known| known.min(seen)));
                 }
             }
-            let own = u32::try_from(nodes[index].seq)
-                .unwrap_or(u32::MAX)
-                .saturating_add(1);
-            let cell = &mut row[nodes[index].feed];
-            *cell = (*cell).max(own);
-            clocks.extend_from_slice(&row);
         }
+        let width = feeds.len();
 
         // Forks: two projected entries in one slot. The lowest slot of a feed is where it
         // forked; the two lowest hashes there are the proof.
@@ -610,15 +603,17 @@ impl<'a> Graph<'a> {
             }
         }
 
+        // A projected `leave` ends the membership on whichever branch of a fork it stands: the
+        // earliest by `seq`, then by hash. A member never comes back by equivocating.
         let mut first_leave: Vec<Option<(u64, usize)>> = vec![None; width];
         for &index in &order {
             let node = &nodes[index];
-            if matches!(node.body, Body::Leave)
-                && node.feed != CREATOR_FEED
-                && first_leave[node.feed].is_none()
-                && fork[node.feed].is_none_or(|(at, _)| node.seq < at)
-            {
-                first_leave[node.feed] = Some((node.seq, index));
+            if matches!(node.body, Body::Leave) && node.feed != CREATOR_FEED {
+                let better = first_leave[node.feed]
+                    .is_none_or(|(seq, held)| (node.seq, node.hash) < (seq, nodes[held].hash));
+                if better {
+                    first_leave[node.feed] = Some((node.seq, index));
+                }
             }
         }
 
@@ -629,17 +624,16 @@ impl<'a> Graph<'a> {
             by_hash,
             order,
             pos,
-            clocks,
+            reach,
             fork,
             first_leave,
             excluded,
         }
     }
 
-    /// Entries of `feed` in the causal past of `node`, the node itself included. `E` of
-    /// `(feed, seq)` is in the past of `node` exactly when this is above `seq`.
-    fn past(&self, node: usize, feed: usize) -> u64 {
-        self.pos[node].map_or(0, |at| u64::from(self.clocks[at * self.feeds.len() + feed]))
+    /// Whether `node` is in the causal past of the creator's entry of `creator_seq`.
+    fn seen_by(&self, node: usize, creator_seq: u64) -> bool {
+        self.reach[node].is_some_and(|first| first <= creator_seq)
     }
 
     /// The other entry of the fork that voids `node`, when its feed forked at or before it.
@@ -693,8 +687,8 @@ impl MemberRec {
         }
         let left = self
             .feed
-            .and_then(|feed| graph.first_leave[feed].map(|(seq, _)| (feed, seq)))
-            .is_some_and(|(feed, seq)| graph.past(at, feed) > seq);
+            .and_then(|feed| graph.first_leave[feed])
+            .is_some_and(|(_, leave)| graph.seen_by(leave, graph.nodes[at].seq));
         !left
     }
 }
@@ -862,6 +856,19 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
                 Ok(slot) => {
                     creator.invites[slot].slot = InviteSlot::Joined(node);
                     let acceptance = &join.acceptance;
+                    // A join spends the consent: the joiner's other open invites are void.
+                    for (other, record) in creator.invites.iter_mut().enumerate() {
+                        let theirs = matches!(
+                            &graph.nodes[record.node].body,
+                            Body::Invite(body) if body.invitee == acceptance.joiner
+                        );
+                        if other != slot && theirs && matches!(record.slot, InviteSlot::Open) {
+                            record.slot = InviteSlot::Void(Void {
+                                reason: VoidReason::AlreadyMember,
+                                by: Some(hash),
+                            });
+                        }
+                    }
                     let feed = graph
                         .feed_ids
                         .get(&FeedKey::member(acceptance.joiner.clone(), &hash))
@@ -913,7 +920,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
             continue;
         }
         if let Some(removal) = creator.members[member].removed {
-            if graph.past(removal, this.feed) <= this.seq {
+            if !graph.seen_by(node, graph.nodes[removal].seq) {
                 verdict[node] = void(VoidReason::Removed, Some(graph.hash(removal)));
                 continue;
             }
@@ -934,9 +941,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
                 MemberState::Removed {
                     entry: graph.hash(removal),
                 }
-            } else if let Some((_, leave)) = record.feed.and_then(|feed| graph.first_leave[feed])
-                && verdict[leave] == EntryStatus::Valid
-            {
+            } else if let Some((_, leave)) = record.feed.and_then(|feed| graph.first_leave[feed]) {
                 MemberState::Left {
                     entry: graph.hash(leave),
                 }
@@ -1127,5 +1132,10 @@ fn evidence_of(
             attested.insert(statement.attester().clone(), tips);
         }
     }
-    Evidence::new(links, attested, refused)
+    let forks = graph
+        .fork
+        .iter()
+        .map(|found| found.map(|(at, _)| at))
+        .collect();
+    Evidence::new(links, attested, refused, forks)
 }

@@ -32,6 +32,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -42,11 +43,12 @@ use super::binding::{
 use super::evidence::{VerifiedHeads, verify_heads};
 use super::feeds::{Feeds, Limits, Place, Verdict};
 use super::fold::{EntryStatus, Projection, VerifiedSet, VoidReason, fold};
+use super::invites::reserved_sessions;
 use super::object::{
     Actor, EntryHash, FeedKey, ObjectError, RoomId, UnsignedEntry, VerifiedEntry, sign_entry,
     verify_entry,
 };
-use super::profile::{Kind, MAX_DEPS, MAX_ENTRY_BYTES, Profile};
+use super::profile::{Kind, MAX_ENTRY_BYTES, Profile};
 use crate::adapters::peer_authority::write_atomically;
 use crate::adapters::rap::AgentSigner;
 
@@ -76,10 +78,14 @@ pub enum StoreError {
     AlreadyBound(RoomId),
     #[error("room {0} already exists in this data directory")]
     RoomExists(RoomId),
+    #[error("this session has accepted an invite and waits for its confirmation")]
+    SessionReserved,
     #[error("room {0} is not in this data directory")]
     NotFound(RoomId),
     #[error("only a genesis entry creates a room")]
     NotGenesis,
+    #[error("the caller withdrew the new room while the binding was locked")]
+    Withdrawn,
     #[error("a session identifier is a short, nonempty line")]
     BadSession,
     #[error("{} stayed locked by another owner", .0.display())]
@@ -104,8 +110,6 @@ pub enum StoreError {
     Stale,
     #[error("this host's agent is not a current member of the room")]
     NotMember,
-    #[error("the entry would need more dependencies than an entry may carry")]
-    TooManyDeps,
     #[error("the room's own record refuses the entry: {0:?}")]
     Refused(VoidReason),
 }
@@ -172,7 +176,7 @@ fn check_dir(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Make the directory `0700`, or accept one that already is.
-fn create_private_dir(path: &Path) -> Result<(), StoreError> {
+pub(super) fn create_private_dir(path: &Path) -> Result<(), StoreError> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -219,7 +223,7 @@ pub(super) fn read_private(path: &Path, max: u64) -> Result<Vec<u8>, StoreError>
     Ok(bytes)
 }
 
-fn sync_dir(path: &Path) -> Result<(), StoreError> {
+pub(super) fn sync_dir(path: &Path) -> Result<(), StoreError> {
     File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(io("syncing a directory"))
@@ -264,10 +268,10 @@ pub struct Draft {
     pub body: Value,
 }
 
-/// The sizes of the files the store keeps, as it last saw them. A different answer means
-/// another owner wrote since, and this store's memory is out of date.
+/// The names, sizes and modification times of the files the store keeps, as it last saw them.
+/// A different answer means another owner wrote since, and this store's memory is out of date.
 #[derive(Debug, PartialEq, Eq)]
-struct Fingerprint(Vec<(String, u64)>);
+struct Fingerprint(Vec<(String, u64, u128)>);
 
 /// The length of a regular file, or `None` when there is no such file.
 fn len_opt(path: &Path) -> Result<Option<u64>, StoreError> {
@@ -278,21 +282,33 @@ fn len_opt(path: &Path) -> Result<Option<u64>, StoreError> {
     }
 }
 
+fn stamp(meta: &Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos())
+}
+
 fn fingerprint(room_dir: &Path) -> Result<Fingerprint, StoreError> {
     let mut files = Vec::new();
     for dir in [FEEDS_DIR, PENDING_DIR] {
-        for item in std::fs::read_dir(room_dir.join(dir)).map_err(io("listing a room directory"))? {
+        let listing =
+            std::fs::read_dir(room_dir.join(dir)).map_err(io("listing a room directory"))?;
+        for item in listing {
             let item = item.map_err(io("listing a room directory"))?;
             let meta = item.metadata().map_err(io("reading file metadata"))?;
             files.push((
                 format!("{dir}/{}", item.file_name().to_string_lossy()),
                 meta.len(),
+                stamp(&meta),
             ));
         }
     }
     for name in [FORKS_FILE, HEADS_FILE] {
-        if let Some(len) = len_opt(&room_dir.join(name))? {
-            files.push((name.to_owned(), len));
+        match std::fs::symlink_metadata(room_dir.join(name)) {
+            Ok(meta) => files.push((name.to_owned(), meta.len(), stamp(&meta))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("reading file metadata")(error)),
         }
     }
     files.sort();
@@ -309,6 +325,9 @@ pub struct RoomStore {
     genesis: VerifiedEntry,
     feeds: Feeds,
     fingerprint: Fingerprint,
+    /// The fold of `feeds`, computed on first use and dropped by every change of the stored
+    /// set, so a read that follows no write folds nothing.
+    projected: OnceLock<Projection>,
 }
 
 impl RoomStore {
@@ -324,6 +343,49 @@ impl RoomStore {
         session: &str,
         genesis: &VerifiedEntry,
     ) -> Result<RoomId, StoreError> {
+        Self::create_while(data_dir, session, genesis, || true)
+    }
+
+    /// [`Self::create`], asking `still_wanted` once the binding lock is held and the session is
+    /// known to be unbound: the last moment before anything is written. When it answers
+    /// `false` nothing is written and the error is [`StoreError::Withdrawn`]. The lock can
+    /// make a caller wait, so a fact that may have changed during the wait is asked here.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create`], and `Withdrawn`.
+    pub fn create_while(
+        data_dir: &Path,
+        session: &str,
+        genesis: &VerifiedEntry,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<RoomId, StoreError> {
+        Self::create_inner(data_dir, session, genesis, None, still_wanted)
+    }
+
+    /// Create the room of a confirmed join: `session` accepted `invite`, so the reservation
+    /// that invite holds on the session is the one thing allowed to stand in the way.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create`]; another invite's reservation of the session is
+    /// [`StoreError::SessionReserved`].
+    pub(super) fn create_joined(
+        data_dir: &Path,
+        session: &str,
+        genesis: &VerifiedEntry,
+        invite: &EntryHash,
+    ) -> Result<RoomId, StoreError> {
+        Self::create_inner(data_dir, session, genesis, Some(invite), || true)
+    }
+
+    fn create_inner(
+        data_dir: &Path,
+        session: &str,
+        genesis: &VerifiedEntry,
+        accepted: Option<&EntryHash>,
+        still_wanted: impl FnOnce() -> bool,
+    ) -> Result<RoomId, StoreError> {
         check_session(session)?;
         if genesis.entry().kind != Kind::Genesis {
             return Err(StoreError::NotGenesis);
@@ -337,10 +399,19 @@ impl RoomStore {
         if let Some(room) = scan(&rooms, session)? {
             return Err(StoreError::AlreadyBound(room));
         }
+        let reserved = reserved_sessions(&rooms)?
+            .into_iter()
+            .any(|(held, invite)| held == session && Some(&invite) != accepted);
+        if reserved {
+            return Err(StoreError::SessionReserved);
+        }
         let room = genesis.room_id();
         let target = rooms.join(room.to_hex());
         if std::fs::symlink_metadata(&target).is_ok() {
             return Err(StoreError::RoomExists(room));
+        }
+        if !still_wanted() {
+            return Err(StoreError::Withdrawn);
         }
         let staging = rooms.join(STAGING);
         remove_stale(&staging)?;
@@ -464,6 +535,7 @@ impl RoomStore {
             genesis,
             feeds,
             fingerprint: Fingerprint(Vec::new()),
+            projected: OnceLock::new(),
         };
         // A crash between two steps of a promotion leaves entries whose causes are stored.
         store.promote(&mut Delta {
@@ -522,10 +594,28 @@ impl RoomStore {
         self.feeds.set()
     }
 
-    /// The room as this host's stored set shows it. A pure fold, recomputed on every call.
+    /// The room as this host's stored set shows it: a pure fold, computed once per change of
+    /// the stored set.
+    #[must_use]
+    pub fn projected(&self) -> &Projection {
+        self.projected
+            .get_or_init(|| fold(self.feeds.set(), self.profile))
+    }
+
+    /// An owned copy of [`Self::projected`].
     #[must_use]
     pub fn projection(&self) -> Projection {
-        fold(self.feeds.set(), self.profile)
+        self.projected().clone()
+    }
+
+    /// Whether no other owner changed the room's files since this store read them. A store
+    /// that is not current is out of date: open the room again before reading it.
+    ///
+    /// # Errors
+    ///
+    /// The room's directory cannot be listed.
+    pub fn is_current(&self) -> Result<bool, StoreError> {
+        Ok(fingerprint(&self.room_dir)? == self.fingerprint)
     }
 
     /// Take the room lock and confirm that nobody else changed the files since this store
@@ -595,9 +685,6 @@ impl RoomStore {
         let deps = self
             .feeds
             .deps_for(&key, if seq == 0 { join } else { None });
-        if deps.len() > MAX_DEPS {
-            return Err(StoreError::TooManyDeps);
-        }
         let signed = sign_entry(
             signer,
             UnsignedEntry {
@@ -684,6 +771,7 @@ impl RoomStore {
         write_atomically(&self.room_dir.join(HEADS_FILE), "heads", &text)
             .map_err(StoreError::Write)?;
         sync_dir(&self.room_dir)?;
+        self.projected = OnceLock::new();
         self.feeds
             .set_mut()
             .insert_heads(heads)
@@ -695,6 +783,8 @@ impl RoomStore {
     /// Classify, store or park one entry, then promote what it completed. No lock, no
     /// fingerprint: the callers hold the room lock.
     fn offer(&mut self, entry: VerifiedEntry) -> Result<Delta, StoreError> {
+        // Whatever this stores or parks, the fold computed before it is out of date.
+        self.projected = OnceLock::new();
         self.feeds.check(&entry)?;
         let mut delta = Delta {
             arrival: Arrival::Repeat,
@@ -1056,10 +1146,10 @@ fn load_pending(
     }
     found.sort_by_key(VerifiedEntry::hash);
     for entry in found {
-        feeds
-            .admit_pending(&entry)
-            .map_err(|error| corrupt("pending", 0, error.to_string()))?;
         feeds.park(entry);
+    }
+    if feeds.pending_over_bounds() {
+        return Err(corrupt("pending", 0, "above the pending area's bounds"));
     }
     sync_dir(dir)
 }

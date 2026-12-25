@@ -301,10 +301,13 @@ struct DaemonDisplay {
     low_power_emits_boundary: bool,
 }
 
-/// Only the effective switch: the winning layer's path stays out of `config show`.
+/// The effective switch and labels: the winning layer's path stays out of `config show`.
 #[derive(Debug, Serialize)]
 struct RoomsDisplay {
     enabled: bool,
+    operator: String,
+    agent: String,
+    domain: String,
 }
 
 impl ConfigDisplay {
@@ -455,6 +458,9 @@ impl ConfigDisplay {
             },
             rooms: RoomsDisplay {
                 enabled: config.rooms.enabled,
+                operator: config.rooms.operator.clone(),
+                agent: config.rooms.agent.clone(),
+                domain: config.rooms.domain.clone(),
             },
             mcp_servers,
         }

@@ -69,12 +69,16 @@ impl LazyPeerOwner {
             selection: self.selection.clone(),
             attempts_dir: None,
         };
+        let rooms = server
+            .shared_room_host()
+            .map(|host| super::room_compose::RoomsDeps { host });
         let listener = super::compose_p2p_listener(
             &self.workspace,
             handler,
             signer.transport_secret_key_bytes(),
             self.shutdown.child_token(),
             Some(&conversation),
+            rooms.as_ref(),
         )
         .await
         .map_err(|error| format!("{error:#}"))?;

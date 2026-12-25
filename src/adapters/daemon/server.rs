@@ -613,6 +613,10 @@ impl TeamSendTestHooks {
             | DaemonFrame::PeerOwnerResult { .. }
             | DaemonFrame::HeldPeerMessages { .. }
             | DaemonFrame::CreateRoomResult { .. }
+            | DaemonFrame::RoomResult { .. }
+            | DaemonFrame::RoomInviteResult { .. }
+            | DaemonFrame::RoomInvites { .. }
+            | DaemonFrame::RoomInviteNotice { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -4545,21 +4549,11 @@ impl AttachServer {
                 self.send_to(conn_id, DaemonFrame::HeldPeerMessages { outcome })
                     .await;
             }
-            ClientFrame::CreateRoom {
-                name,
-                topic,
-                budget,
-                own_limit,
-            } => {
-                let ask = shared_room::RoomAsk {
-                    name,
-                    topic,
-                    budget,
-                    own_limit,
-                };
-                let outcome = self.create_room(conn_id, mode, tier, ask).await;
-                self.send_to(conn_id, DaemonFrame::CreateRoomResult { outcome })
-                    .await;
+            ClientFrame::CreateRoom { .. }
+            | ClientFrame::RoomAct { .. }
+            | ClientFrame::GetRoom
+            | ClientFrame::RoomInvite { .. } => {
+                self.room_frame(conn_id, mode, tier, frame).await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps

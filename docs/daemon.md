@@ -45,7 +45,7 @@ that agent permission. A message the agent sends is not shown on the writer's
 Stage or thread; only the operator's own sends are. Peer text is attributed, untrusted content, not
 approval or permission.
 
-When enabled, protocol 19 has trusted-local current-writer frames to list
+When enabled, the attach protocol (version 21) has trusted-local current-writer frames to list
 held messages and release or discard one. Decisions are tied to the listed
 generation, and release rechecks pairing authority; stale, expired, revoked,
 or otherwise invalid releases are refused. Read-only, non-writer and peer-tier

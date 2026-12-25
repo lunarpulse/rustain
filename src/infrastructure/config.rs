@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::adapters::cli::commands::Cli;
+use crate::adapters::shared_room::{MAX_LABEL_BYTES, check_label};
 use crate::domain::errors::{ConfigError, DomainError};
 use crate::domain::models::{AppConfig, RoomsConfig, RoomsSettingSource};
 use crate::domain::ports::ProfileResolver;
@@ -418,6 +419,69 @@ impl figment::Provider for CapturedFile<'_> {
     }
 }
 
+/// The highest layer that sets `rooms.<key>`.
+fn winning<'a>(
+    layers: &'a [(&Value, RoomsSettingSource, String)],
+    key: &str,
+) -> Option<(&'a Value, &'a RoomsSettingSource, &'a str)> {
+    let pointer = format!("/rooms/{key}");
+    layers.iter().find_map(|(view, source, label)| {
+        view.pointer(&pointer)
+            .map(|value| (value, source, label.as_str()))
+    })
+}
+
+fn rooms_key_error(key: &str, layer: &str) -> DomainError {
+    config_error(format!("invalid configuration at rooms.{key} in {layer}"))
+}
+
+/// A configured room label: one valid line of declared text. The environment and `-c` type
+/// their values (`1234` arrives as a number), so a number is read as the digits typed.
+fn room_label(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    check_label(&text, MAX_LABEL_BYTES).ok()?;
+    Some(text)
+}
+
+/// The account name the system reports for the effective user of this process, never the
+/// environment. `None` when there is none or it is not a valid label.
+fn account_name() -> Option<String> {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer is valid for the call and `buffer` outlives the use of `entry`.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 64 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwuid_r` filled `entry`, and `pw_name` points into `buffer`.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry.as_ptr()).pw_name) };
+        let name = name.to_str().ok()?;
+        return check_label(name, MAX_LABEL_BYTES)
+            .is_ok()
+            .then(|| name.to_owned());
+    }
+}
+
 fn config_error(reason: impl std::fmt::Display) -> DomainError {
     DomainError::Config(ConfigError::Extract {
         reason: reason.to_string(),
@@ -773,10 +837,12 @@ impl ConfigSnapshot {
         }
     }
 
-    /// `rooms.enabled` from operator-owned layers only, highest first: `-c`, the
-    /// environment, the file named with `--config-file`, the user config, the default.
-    /// The first layer that sets the key wins, `false` included. A malformed winning
-    /// value is an error that names the layer, never the value.
+    /// `[rooms]` from operator-owned layers only, highest first: `-c`, the environment, the
+    /// file named with `--config-file`, the user config, the default. Each key is resolved on
+    /// its own: the first layer that sets it wins, `false` included. A malformed winning value
+    /// (a switch that is not a boolean, a label that is not one valid line of text) is an error
+    /// that names the key and the layer, never the value. `operator` defaults to the account
+    /// name of the process's effective user.
     fn resolve_rooms(
         &self,
         cli: &Cli,
@@ -793,7 +859,7 @@ impl ConfigSnapshot {
             .is_some()
             .then(|| file(WORKSPACE_CONFIG_PRIORITY))
             .flatten();
-        let layers = [
+        let layers: Vec<(&Value, RoomsSettingSource, String)> = [
             overrides.map(|view| {
                 (
                     view,
@@ -815,17 +881,33 @@ impl ConfigSnapshot {
             }),
             file(USER_GLOBAL_CONFIG_PRIORITY)
                 .map(|(path, view)| (view, RoomsSettingSource::User, path.display().to_string())),
-        ];
-        for (view, source, label) in layers.into_iter().flatten() {
-            let Some(value) = view.pointer("/rooms/enabled") else {
-                continue;
-            };
-            let enabled = value.as_bool().ok_or_else(|| {
-                config_error(format!("invalid configuration at rooms.enabled in {label}"))
-            })?;
-            return Ok((RoomsConfig { enabled }, source));
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let mut rooms = RoomsConfig::default();
+        let mut source = RoomsSettingSource::Default;
+        if let Some((value, layer, label)) = winning(&layers, "enabled") {
+            let enabled = value.as_bool();
+            rooms.enabled = enabled.ok_or_else(|| rooms_key_error("enabled", label))?;
+            source = layer.clone();
         }
-        Ok((RoomsConfig::default(), RoomsSettingSource::Default))
+        for (key, slot) in [
+            ("operator", &mut rooms.operator),
+            ("agent", &mut rooms.agent),
+            ("domain", &mut rooms.domain),
+        ] {
+            if let Some((value, _, label)) = winning(&layers, key) {
+                *slot = room_label(value).ok_or_else(|| rooms_key_error(key, label))?;
+            }
+        }
+        if winning(&layers, "operator").is_none() {
+            if let Some(name) = account_name() {
+                rooms.operator = name;
+            }
+        }
+        Ok((rooms, source))
     }
 
     pub(crate) fn load(

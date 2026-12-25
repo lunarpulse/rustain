@@ -8,10 +8,12 @@
 //! document with `rooms.enabled` set, or nothing is written. A layout this cannot edit safely
 //! is refused, never guessed at (the same discipline as `rustain init`'s channel step).
 //!
-//! The write is one critical section: an exclusive lock beside the file, a fresh read under it,
-//! the edit, a synced temporary file, a rename and a sync of the directory. A symbolic link at
-//! the configuration path stays a link; the file it points at is the one edited, and the lock
-//! belongs to that file, so every name of it excludes every other.
+//! The write is one critical section: an exclusive lock on the file's directory, a fresh read
+//! under it, the edit, a synced temporary file, a rename and a sync of the directory. The lock
+//! is the directory itself (opened without following a link), so no lock file is left beside
+//! the file, which may live in a repository. A symbolic link at the configuration path stays a
+//! link; the file it points at is the one edited, and the lock is that file's resolved
+//! directory, so every name of it excludes every other.
 //!
 //! Nothing an error says carries a path or any text of the file: the setting's name and the
 //! layer that decides it are all the operator reads.
@@ -30,8 +32,6 @@ use crate::domain::models::RoomsSettingSource;
 
 /// A configuration file larger than this is not read.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-/// The lock sits beside the configuration file, named after it.
-const LOCK_SUFFIX: &str = ".lock";
 /// Another rustain edits a file for a moment only; a longer wait means it is wedged.
 const LOCK_PATIENCE: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(2);
@@ -148,7 +148,7 @@ pub fn set_rooms(
         RoomsSettingSource::Default | RoomsSettingSource::User => {}
     }
     let target = resolve_target(config)?;
-    let _lock = lock_beside(&target)?;
+    let _lock = lock_directory(&target)?;
     let (original, permissions) = read_current(&target)?;
     if !enable && membership_is_current() {
         return Err(SettingRefusal::MembershipCurrent);
@@ -159,8 +159,7 @@ pub fn set_rooms(
     Ok(RoomsSettingSource::User)
 }
 
-/// The file that is really edited, and the one the lock is named after: `config` with every
-/// link resolved. An absent file resolves to its name in its (created) directory.
+/// The file that is really edited: `config` with every link resolved. An absent file resolves to its name in its (created) directory.
 fn resolve_target(config: &Path) -> Result<PathBuf, SettingRefusal> {
     match std::fs::symlink_metadata(config) {
         Ok(_) => {
@@ -186,22 +185,16 @@ fn resolve_target(config: &Path) -> Result<PathBuf, SettingRefusal> {
     }
 }
 
-/// Take the exclusive lock of `target`, waiting at most [`LOCK_PATIENCE`]. `flock` belongs to
-/// the open file description, so two threads of one process exclude each other exactly as two
-/// processes do. The lock file is never replaced or removed.
-fn lock_beside(target: &Path) -> Result<File, SettingRefusal> {
-    let mut name = target
-        .file_name()
-        .ok_or(SettingRefusal::Unwritable)?
-        .to_os_string();
-    name.push(LOCK_SUFFIX);
+/// Take the exclusive lock of the directory that holds `target`, waiting at most
+/// [`LOCK_PATIENCE`]. The directory is opened without following a link, so a path swapped for a
+/// link after it was resolved is refused. `flock` belongs to the open file description, so two
+/// threads of one process exclude each other exactly as two processes do. Nothing is created.
+fn lock_directory(target: &Path) -> Result<File, SettingRefusal> {
+    let dir = target.parent().ok_or(SettingRefusal::Unwritable)?;
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(target.with_file_name(name))
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
         .map_err(io("opening the edit lock"))?;
     let give_up = Instant::now() + LOCK_PATIENCE;
     loop {

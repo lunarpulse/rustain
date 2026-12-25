@@ -255,6 +255,8 @@ pub(super) struct Evidence {
     attested: BTreeMap<PeerId, Vec<EntryHash>>,
     /// Per (entry, attester): the first valid `refused` in room order.
     refused: BTreeMap<(EntryHash, PeerId), (RefusalReason, EntryHash)>,
+    /// Per feed number: the `seq` at which it forked. Below it the chain is unique.
+    forks: Vec<Option<u64>>,
 }
 
 impl Evidence {
@@ -262,11 +264,13 @@ impl Evidence {
         links: BTreeMap<EntryHash, Link>,
         attested: BTreeMap<PeerId, Vec<EntryHash>>,
         refused: BTreeMap<(EntryHash, PeerId), (RefusalReason, EntryHash)>,
+        forks: Vec<Option<u64>>,
     ) -> Self {
         Self {
             links,
             attested,
             refused,
+            forks,
         }
     }
 
@@ -281,8 +285,21 @@ impl Evidence {
         let (Some(target), Some(tips)) = (self.links.get(entry), self.attested.get(peer)) else {
             return false;
         };
+        let below_fork = self
+            .forks
+            .get(target.feed)
+            .copied()
+            .flatten()
+            .is_none_or(|at| target.seq < at);
         tips.iter().any(|tip| {
             let mut at = *tip;
+            if below_fork {
+                // The chain below a feed's fork is unique: one comparison answers it.
+                return self
+                    .links
+                    .get(tip)
+                    .is_some_and(|link| link.feed == target.feed && link.seq >= target.seq);
+            }
             loop {
                 let Some(link) = self.links.get(&at) else {
                     return false;

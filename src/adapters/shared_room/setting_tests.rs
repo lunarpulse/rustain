@@ -179,8 +179,8 @@ fn a_value_already_in_place_is_not_rewritten() {
     );
     assert_eq!(
         names(dir.path()),
-        ["config.toml", "config.toml.lock"],
-        "no temporary file is left behind"
+        ["config.toml"],
+        "no temporary and no lock file is left behind"
     );
 }
 
@@ -301,7 +301,11 @@ fn a_symlinked_configuration_file_stays_a_link_and_its_target_is_edited() {
         ["config.toml"],
         "nothing is created beside the link"
     );
-    assert!(names(&store).contains(&"real.toml.lock".to_owned()));
+    assert_eq!(
+        names(&store),
+        ["real.toml"],
+        "no lock file is left in the linked file's folder"
+    );
 }
 
 #[test]
@@ -339,22 +343,34 @@ fn turning_on_never_asks_for_memberships() {
     assert!(!asked.get());
 }
 
-/// The lock file of `path`, opened the way another rustain would.
+/// The lock of `path`, taken the way another rustain does: its directory, opened read-only.
 fn lock_file(path: &Path) -> std::fs::File {
-    let mut name = path.file_name().expect("name").to_os_string();
-    name.push(LOCK_SUFFIX);
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(name))
-        .expect("open the lock")
+    std::fs::File::open(path.parent().expect("directory")).expect("open the lock")
 }
 
 fn flock(file: &std::fs::File, operation: libc::c_int) -> bool {
     // SAFETY: `file` owns a valid descriptor for the call.
     unsafe { libc::flock(file.as_raw_fd(), operation) == 0 }
+}
+
+#[test]
+fn the_lock_does_not_follow_a_link_to_a_directory() {
+    let dir = tempfile::tempdir().expect("scratch dir");
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).expect("real");
+    let link = dir.path().join("link");
+    symlink(&real, &link).expect("symlink");
+
+    let refused = lock_directory(&link.join("config.toml"));
+    assert!(matches!(
+        refused,
+        Err(SettingRefusal::Io {
+            step: "opening the edit lock",
+            ..
+        })
+    ));
+    assert!(lock_directory(&real.join("config.toml")).is_ok(), "control");
+    assert!(names(&real).is_empty(), "no lock file was made");
 }
 
 #[test]

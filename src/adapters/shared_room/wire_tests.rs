@@ -847,3 +847,77 @@ fn a_reply_is_a_short_token_and_an_unknown_class_is_still_a_refusal() {
         Err(LinkError::Oversized)
     );
 }
+
+/// An unknown version addressed to another host is a frame for another host, never the
+/// "needs a newer rustain" refusal: the destination is judged first (AD-2811).
+#[test]
+fn a_future_version_for_another_host_is_not_for_this_host() {
+    let fixture = Fixture::new();
+    let other = signer(3).identity().peer_id.clone();
+    let future = json!({
+        "v": 2,
+        "room": fixture.room,
+        "to": other,
+        "op": {"from_the_future": {}}
+    })
+    .to_string();
+    assert_eq!(fixture.decode(&future), Err(LinkError::WrongDestination));
+    // Control: the same frame addressed here is the version refusal.
+    let here = future.replace(other.as_str(), fixture.local.as_str());
+    assert_eq!(fixture.decode(&here), Err(LinkError::UnsupportedVersion));
+}
+
+/// Text that is one line to a terminal but not to a reader (line separators, direction
+/// overrides, zero-width characters) is refused wherever a frame carries a name, a topic or a
+/// label, on the way out and on the way in.
+#[test]
+fn display_unsafe_text_is_refused_in_terms_and_roster_labels() {
+    let fixture = Fixture::new();
+    let invite = fixture
+        .request(RoomOp::Invite(Box::new(fixture.invite())))
+        .to_text()
+        .expect("text");
+    let with = |path: &[&str], text: &str| {
+        let mut frame: Value = serde_json::from_str(&invite).expect("json");
+        let mut at = &mut frame["op"]["invite"];
+        for key in path {
+            at = &mut at[*key];
+        }
+        *at = json!(text);
+        frame.to_string()
+    };
+    let name = ["terms", "name"];
+    let topic = ["terms", "topic"];
+    assert!(fixture.decode(&with(&name, "Docs room")).is_ok(), "control");
+    for unsafe_text in ["a\u{2028}b", "a\u{202e}b", "\u{200b}", "a\u{2066}b", "a\nb"] {
+        for path in [&name[..], &topic[..]] {
+            let text = with(path, unsafe_text);
+            assert_eq!(fixture.decode(&text), Err(LinkError::Malformed), "{path:?}");
+        }
+    }
+    // The roster is a JSON array: edit its first line directly.
+    let mut frame: Value = serde_json::from_str(&invite).expect("json");
+    frame["op"]["invite"]["roster"][0]["operator"] = json!("Ki\u{202e}ra");
+    assert_eq!(
+        fixture.decode(&frame.to_string()),
+        Err(LinkError::Malformed)
+    );
+    frame["op"]["invite"]["roster"][0]["operator"] = json!("Kira");
+    frame["op"]["invite"]["roster"][0]["agent"] = json!("\u{2029}");
+    assert_eq!(
+        fixture.decode(&frame.to_string()),
+        Err(LinkError::Malformed)
+    );
+
+    // The encoder refuses the same text before anything is signed.
+    for unsafe_text in ["a\u{2028}b", "\u{202e}", "\u{200b}"] {
+        let mut named = fixture.invite();
+        named.terms.name = unsafe_text.to_owned();
+        let mut labelled = fixture.invite();
+        labelled.roster[0].agent_name = unsafe_text.to_owned();
+        for bad in [named, labelled] {
+            let request = fixture.request(RoomOp::Invite(Box::new(bad)));
+            assert!(request.to_text().is_err(), "{unsafe_text:?}");
+        }
+    }
+}

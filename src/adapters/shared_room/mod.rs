@@ -11,15 +11,24 @@
 //! - [`binding`]: the one-session-one-room binding and the locks around it (AD-2808).
 //! - [`fold`]: the projection of the signed record (AD-2802).
 //! - [`local`]: creating a room on this host, behind the live switch and the writer lease.
+//! - [`act`]: the attached writer acting in its room, and the one copy of each room the host keeps.
+//! - [`view`]: the room as a surface reads it, projected from the fold.
 //! - [`setting`]: turning rooms on or off in the operator's own settings file.
 //! - [`wire`]: the frame one host sends another about a room (AD-2811).
+//! - [`invites`]: the invites this host holds, of both directions, durable (AD-2804).
+//! - [`join`]: inviting a paired peer, answering an invite and confirming the join (AD-2804).
 
+mod act;
+mod admission;
 mod binding;
 mod evidence;
 mod feeds;
 mod fold;
 #[cfg(test)]
 mod fold_tests;
+mod invites;
+mod join;
+mod link;
 mod local;
 mod object;
 mod profile;
@@ -27,8 +36,14 @@ mod setting;
 mod store;
 #[cfg(test)]
 mod tests;
+mod view;
 pub mod wire;
 
+pub use act::{
+    InviteAction, InviteChoice, InviteDoor, MAX_CARDS, PairedPeer, PairedPeers, Prepared,
+    RoomAction,
+};
+pub use admission::{PermitScope, RoomAuthority, RoomPermit};
 pub use binding::bound_room;
 pub use evidence::{
     HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, record_outcome, sign_heads,
@@ -38,12 +53,22 @@ pub use fold::{
     EntryStatus, Equivocation, Invite, InviteState, Member, MemberState, Post, Projection, Refusal,
     SetError, TermsChange, VerifiedSet, Void, VoidReason, fold,
 };
-pub use local::{LeaseProbe, MemberView, NewRoom, RoomHost, RoomRefusal, RoomView};
+pub use invites::{
+    BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
+    MAX_RECEIVED, MAX_RECEIVED_PER_PEER, MAX_SENT, ReceivedInvite, ReceivedState, SentInvite,
+    SentState,
+};
+pub use join::{Monotonic, PairedGrant, PairedKeys, RoomJoin, SystemMonotonic};
+pub use link::{
+    Announced, Backoff, PairedRoutes, RoomLink, RoomOps, RoomRoute, RoomRoutes, RoomTransport,
+    RouteAsk, SEND_WAIT, SendError, StoreOps, StoreRoutes, Switch,
+};
+pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal};
 pub use object::{
     Actor, Budget, ChatBody, EntryHash, FeedKey, GenesisBody, Hash32, InviteBody, JoinBody,
-    MemberDescriptor, ObjectError, RefusalReason, RefusedBody, RemoveBody, RoomId,
+    MAX_LABEL_BYTES, MemberDescriptor, ObjectError, RefusalReason, RefusedBody, RemoveBody, RoomId,
     SignedAcceptance, SignedEntry, Terms, TermsBody, UnsignedAcceptance, UnsignedEntry,
-    VerifiedEntry, check_leave_body, sign_acceptance, sign_entry, verify_entry,
+    VerifiedEntry, check_label, check_leave_body, sign_acceptance, sign_entry, verify_entry,
 };
 pub use profile::{
     Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_CHAT_TEXT_WIRE_BYTES, MAX_DEPS, MAX_ENTRY_BYTES,
@@ -52,3 +77,8 @@ pub use profile::{
 };
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
+pub use view::{
+    CardBlock, CardInviter, CardMember, CardShares, DeclaredLabels, EntryKind, INVITE_LIFETIME_MS,
+    InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PostView,
+    RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
+};

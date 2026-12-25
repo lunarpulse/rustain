@@ -46,6 +46,8 @@ mod local_sessions;
 pub mod mcp_admission;
 #[cfg(unix)]
 mod pidfile;
+#[cfg(all(unix, feature = "p2p"))]
+mod room_compose;
 // Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
 #[cfg(unix)]
 #[allow(dead_code)]
@@ -1280,12 +1282,19 @@ async fn spawn_p2p_listener(
             selection: selection.clone(),
             attempts_dir: None,
         };
+        // Rooms ride this transport when the daemon holds a room host (it does whenever it
+        // has a data directory); without p2p or a transport the host still creates and
+        // serves a room on this machine alone.
+        let rooms = server
+            .shared_room_host()
+            .map(|host| room_compose::RoomsDeps { host });
         let listener = compose_p2p_listener(
             workspace,
             handler,
             signer.transport_secret_key_bytes(),
             shutdown,
             Some(&conversation),
+            rooms.as_ref(),
         )
         .await?;
         // The transport's owner answers the local IPC (probe, ping, route steps)
@@ -1345,6 +1354,7 @@ async fn compose_p2p_listener(
     transport_secret_key: [u8; 32],
     shutdown: tokio_util::sync::CancellationToken,
     conversation: Option<&conversation_compose::ConversationDeps>,
+    rooms: Option<&room_compose::RoomsDeps>,
 ) -> Result<P2pListener> {
     use crate::domain::ports::PeerTransport;
 
@@ -1554,6 +1564,24 @@ async fn compose_p2p_listener(
     if let Some(composed) = conversation {
         ingress.bind_conversation(composed.wire);
     }
+    // Default off: the room link, the authority and the handler exist only here, beside a
+    // bound transport, and the ingress answers room frames only through them.
+    if let Some(deps) = rooms {
+        let signer = crate::adapters::rap::AgentSigner::from_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&transport_secret_key),
+        );
+        let composed = room_compose::compose(
+            deps,
+            workspace,
+            std::sync::Arc::new(
+                crate::infrastructure::runtime::peer_bridge::IrohRoomTransport(transport.clone()),
+            ),
+            signer,
+        );
+        if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {
+            tracing::warn!("shared rooms were already bound to this ingress");
+        }
+    }
     let owned = transport.clone();
     let task = tokio::spawn(async move {
         if let Err(error) = ingress.run(shutdown).await {
@@ -1677,6 +1705,7 @@ mod p2p_listener_composition_tests {
             server_key.to_bytes(),
             shutdown.child_token(),
             None,
+            None,
         )
         .await
         .expect("compose the production listener");
@@ -1789,6 +1818,7 @@ mod p2p_listener_composition_tests {
             server_key.to_bytes(),
             shutdown.child_token(),
             None,
+            None,
         )
         .await
         .expect("compose the production listener");
@@ -1874,6 +1904,7 @@ mod p2p_listener_composition_tests {
             receiver,
             server_key.to_bytes(),
             shutdown.child_token(),
+            None,
             None,
         )
         .await

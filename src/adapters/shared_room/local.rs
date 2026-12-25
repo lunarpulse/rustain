@@ -11,33 +11,35 @@
 //! Only then is the host's peer identity key read, with the read-only loader that never
 //! creates one, and the genesis entry signed with it. The writer lease is asked once more
 //! immediately before the store writes, so a writer replaced while the entry was being signed
-//! creates nothing. A refusal is a unit value with a fixed sentence: it never carries the
+//! creates nothing (it is asked under the store's binding lock, after any wait for it). A
+//! refusal is a unit value with a fixed sentence: it never carries the
 //! name, the topic or a path.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
+use super::act::{InviteDoor, PairedPeers};
+use super::admission::AdmissionCache;
 use super::object::{
-    Actor, Budget, GenesisBody, MemberDescriptor, ObjectError, RoomId, UnsignedEntry,
-    VerifiedEntry, sign_entry, verify_entry,
+    Actor, Budget, GenesisBody, MemberDescriptor, RoomId, UnsignedEntry, check_label, sign_entry,
+    verify_entry,
 };
 use super::profile::{Kind, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile};
 use super::store::{RoomStore, StoreError};
-use crate::adapters::rap::{IdentityKeyStore, KeyStoreError};
+use super::view::RoomView;
+use crate::adapters::rap::{AgentSigner, IdentityKeyStore, KeyStoreError};
 use crate::domain::clock::Clock;
 use crate::domain::models::conversation_delivery::WriterLease;
+use crate::domain::models::failover::ModelTarget;
 use crate::domain::models::{AppConfig, PeerId};
-use crate::domain::services::pricing_resolver::lookup_pricing;
-
-/// What this host declares about its agent in a room it creates. A later story lets the
-/// operator choose; until then the descriptor is the same on every host, which also keeps a
-/// declared name from carrying anything the operator did not type into the form.
-const AGENT_NAME: &str = "rustain";
-const AGENT_DOMAIN: &str = "general";
-const OPERATOR_LABEL: &str = "operator";
+use crate::domain::services::model_router::{ModelResolutionRequest, resolve_effective_model};
+use crate::infrastructure::runtime::ask_limits::route_has_tariff;
 
 /// Whether connection `epoch` is the writer *now*; asked at the moment the write commits.
 pub type LeaseProbe = Arc<dyn Fn(u64) -> bool + Send + Sync>;
@@ -85,12 +87,64 @@ pub enum RoomRefusal {
     NoSession,
     /// This session is already bound to a room.
     AlreadyInRoom,
+    /// A room with exactly these bytes was created here in the same instant.
+    RoomCollision,
     /// Another change to the rooms holds the store.
     StoreBusy,
     /// The store could not write the room; nothing was created.
     StoreFailed,
     /// The entry could not be built or signed.
     Internal,
+    /// This session is in no room.
+    NotInRoom,
+    /// This host's agent is no current member: it left or was removed, and its copy is read-only.
+    NotCurrentMember,
+    /// Only the room's creator changes the terms or removes a member.
+    NotCreator,
+    /// The creator cannot leave their own room.
+    CreatorCannotLeave,
+    /// The creator is never removed.
+    CreatorCannotBeRemoved,
+    /// The member to remove is not a current member.
+    TargetNotMember,
+    /// The entry asked about is no post of this room.
+    UnknownEntry,
+    TextEmpty,
+    TextTooLong,
+    /// The text has a control character other than a line break or a tab.
+    TextNotPlain,
+    /// The room's record could not be read safely; it is closed and its files are untouched.
+    RoomUnreadable,
+    /// The change could not be written; nothing was changed.
+    NotSaved,
+    /// The room's record reached a storage bound.
+    RecordFull,
+    /// The room's own record would give the entry no effect.
+    EntryRefused,
+    /// This daemon has no peer connection set up, so no invite can be sent or answered.
+    NoPeerConnection,
+    /// No invite with that identity is held here: it is gone, or it was replaced by another.
+    UnknownInvite,
+    /// The invite is no longer waiting for an answer.
+    InviteNotOpen,
+    /// The agent is not paired with this host.
+    NotPaired,
+    /// The agent is already a current member of the room.
+    AlreadyMember,
+    /// The room's budget has a money dimension and this host's route has no price for it.
+    BudgetMoneyUnmeasurable,
+    /// The tokens of your own limit must be above zero.
+    OwnLimitTokensZero,
+    /// The money of your own limit must be above zero.
+    OwnLimitMoneyZero,
+    /// The room has no free place.
+    RoomFull,
+    /// This host holds as many sent invites as it keeps.
+    InviteBookFull,
+    /// The invited host has rooms turned off.
+    PeerRoomsOff,
+    /// The invite cannot be sent in a form the other host can check.
+    InviteUnsupported,
 }
 
 impl RoomRefusal {
@@ -118,9 +172,38 @@ impl RoomRefusal {
             Self::IdentityUnreadable => "This host's peer identity could not be read safely.",
             Self::NoSession => "This session has no identifier to bind a room to.",
             Self::AlreadyInRoom => "This session is already in a room.",
+            Self::RoomCollision => "An identical room was just created here; try again.",
             Self::StoreBusy => "Another change to the rooms is in progress; try again.",
             Self::StoreFailed => "The room could not be stored; nothing was created.",
             Self::Internal => "The room could not be created.",
+            Self::NotInRoom => "This session is not in a room.",
+            Self::NotCurrentMember => "Read-only: you are no longer a member of this room.",
+            Self::NotCreator => "Only the creator of the room can do that.",
+            Self::CreatorCannotLeave => "The creator cannot leave the room.",
+            Self::CreatorCannotBeRemoved => "The creator cannot be removed from the room.",
+            Self::TargetNotMember => "That agent is not a current member of the room.",
+            Self::UnknownEntry => "That entry is not a message of this room.",
+            Self::TextEmpty => "A message needs some text.",
+            Self::TextTooLong => "The message is longer than 4 KiB.",
+            Self::TextNotPlain => "The message holds characters that cannot be shown.",
+            Self::RoomUnreadable => "The room's record could not be read safely; it is closed.",
+            Self::NotSaved => "The change could not be saved; nothing was changed.",
+            Self::RecordFull => "The room's record is full.",
+            Self::EntryRefused => "The room's record does not accept that change.",
+            Self::NoPeerConnection => "No peer connection is set up on this daemon.",
+            Self::UnknownInvite => "That invite is not here any more.",
+            Self::InviteNotOpen => "That invite is no longer waiting for an answer.",
+            Self::NotPaired => "That agent is not paired with this host.",
+            Self::AlreadyMember => "That agent is already in the room.",
+            Self::BudgetMoneyUnmeasurable => {
+                "The room budget is in money and this host has no price for its model route."
+            }
+            Self::OwnLimitTokensZero => "The tokens of your own limit must be above zero.",
+            Self::OwnLimitMoneyZero => "The money of your own limit must be above zero.",
+            Self::RoomFull => "The room is full.",
+            Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
+            Self::PeerRoomsOff => "Rooms are off on their side.",
+            Self::InviteUnsupported => "That invite cannot be sent.",
         }
     }
 }
@@ -131,59 +214,23 @@ impl std::fmt::Display for RoomRefusal {
     }
 }
 
-/// One member of a room as the writer sees it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MemberView {
-    pub peer: PeerId,
-    pub agent_name: String,
-    pub domain: String,
-    pub operator_label: String,
-    pub own_limit: Budget,
-    pub creator: bool,
-}
-
-/// A room as the writer sees it. Slice 3 projects it from the whole record; a room that was
-/// just created holds its creator alone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RoomView {
-    pub room: RoomId,
-    pub name: String,
-    pub topic: String,
-    pub version: u16,
-    pub budget: Budget,
-    pub members: Vec<MemberView>,
-}
-
-impl RoomView {
-    fn of_genesis(genesis: &VerifiedEntry) -> Result<Self, ObjectError> {
-        let entry = genesis.entry();
-        let body = GenesisBody::from_value(&entry.body, entry.v)?;
-        Ok(Self {
-            room: genesis.room_id(),
-            name: body.name,
-            topic: body.topic,
-            version: entry.v,
-            budget: body.budget,
-            members: vec![MemberView {
-                peer: entry.author.clone(),
-                agent_name: body.creator.agent_name,
-                domain: body.creator.domain,
-                operator_label: body.creator.operator_label,
-                own_limit: body.creator.own_limit,
-                creator: true,
-            }],
-        })
-    }
-}
-
 /// This host's rooms: where they live, the live switch, the clock and the writer lease probe.
 pub struct RoomHost {
     data_dir: PathBuf,
-    config: Arc<ArcSwap<AppConfig>>,
+    pub(super) config: Arc<ArcSwap<AppConfig>>,
     clock: Arc<dyn Clock>,
-    lease_live: LeaseProbe,
+    pub(super) lease_live: LeaseProbe,
+    /// Each room opened once and kept: the one copy every write and every read goes through,
+    /// so two sessions never hold two writers over one room.
+    pub(super) stores: Mutex<HashMap<RoomId, RoomStore>>,
+    admission: AdmissionCache,
+    /// The join half, bound once beside a peer transport. Absent: no invite is sent or answered.
+    pub(super) door: OnceLock<Arc<dyn InviteDoor>>,
+    /// Who this host is paired with, for the picker and for the alias of an inviter.
+    pub(super) peers: RwLock<Option<Arc<dyn PairedPeers>>>,
+    /// Bumped whenever the invites this host holds change; attached clients are told once per
+    /// change, coalesced by the receiver.
+    invites: watch::Sender<u64>,
 }
 
 impl RoomHost {
@@ -201,7 +248,44 @@ impl RoomHost {
             config,
             clock,
             lease_live,
+            stores: Mutex::new(HashMap::new()),
+            admission: AdmissionCache::default(),
+            door: OnceLock::new(),
+            peers: RwLock::new(None),
+            invites: watch::channel(0).0,
         }
+    }
+
+    /// Tell the attached clients that the invites this host holds changed: one arrived, one was
+    /// voided, expired, answered or confirmed. Cheap and never blocks; changes that follow each
+    /// other before the receiver looks are one change.
+    pub fn invites_changed(&self) {
+        self.invites.send_modify(|generation| *generation += 1);
+    }
+
+    /// A receiver that wakes on every [`Self::invites_changed`].
+    #[must_use]
+    pub fn watch_invites(&self) -> watch::Receiver<u64> {
+        self.invites.subscribe()
+    }
+
+    /// The directory this host keeps its rooms and invites under.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// The live switch, read from the effective configuration.
+    pub(super) fn rooms_enabled(&self) -> bool {
+        self.config.load().rooms.enabled
+    }
+
+    pub(super) fn now_ms(&self) -> i64 {
+        self.clock.wall_now_ms()
+    }
+
+    pub(super) fn admission(&self) -> &AdmissionCache {
+        &self.admission
     }
 
     /// Create a room for `new.session` and return its view. Blocking.
@@ -210,28 +294,22 @@ impl RoomHost {
     ///
     /// The [`RoomRefusal`] that says why no room was created.
     pub fn create(&self, lease: &WriterLease, new: NewRoom) -> Result<RoomView, RoomRefusal> {
-        {
+        let labels = {
             let config = self.config.load();
             if !config.rooms.enabled {
                 return Err(RoomRefusal::RoomsOff);
             }
             check_limits(&new, &config)?;
-        }
+            config.rooms.clone()
+        };
         if new.session.is_empty() {
             return Err(RoomRefusal::NoSession);
         }
-        let signer = IdentityKeyStore::new(&self.data_dir)
-            .load_checked()
-            .map_err(|error| match error {
-                KeyStoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
-                    RoomRefusal::NoIdentity
-                }
-                _ => RoomRefusal::IdentityUnreadable,
-            })?;
+        let signer = load_signer(&self.data_dir)?;
         let creator = MemberDescriptor {
-            agent_name: AGENT_NAME.to_owned(),
-            domain: AGENT_DOMAIN.to_owned(),
-            operator_label: OPERATOR_LABEL.to_owned(),
+            agent_name: labels.agent,
+            domain: labels.domain,
+            operator_label: labels.operator,
             home_relay: None,
             own_limit: new.own_limit,
             supported_versions: (1..=Profile::HIGHEST_VERSION).collect(),
@@ -262,19 +340,36 @@ impl RoomHost {
         )
         .map_err(|_| RoomRefusal::Internal)?;
         let genesis = verify_entry(signed.as_bytes()).map_err(|_| RoomRefusal::Internal)?;
-        let view = RoomView::of_genesis(&genesis).map_err(|_| RoomRefusal::Internal)?;
-        // The last word: a writer that was replaced while the entry was signed creates nothing.
-        if !(self.lease_live)(lease.epoch()) {
-            return Err(RoomRefusal::NotWriter);
-        }
-        RoomStore::create(&self.data_dir, &new.session, &genesis).map_err(refusal_of)?;
+        let view = RoomView::of_genesis(&genesis).ok_or(RoomRefusal::Internal)?;
+        // The last word is asked under the binding lock, after any wait for it: a writer that
+        // was replaced while the entry was signed or the lock was awaited creates nothing.
+        let epoch = lease.epoch();
+        RoomStore::create_while(&self.data_dir, &new.session, &genesis, || {
+            (self.lease_live)(epoch)
+        })
+        .map_err(refusal_of)?;
+        self.admission.invalidate();
         Ok(view)
     }
 }
 
-fn refusal_of(error: StoreError) -> RoomRefusal {
+/// The host's peer identity key, read with the loader that never creates one.
+pub(super) fn load_signer(data_dir: &Path) -> Result<AgentSigner, RoomRefusal> {
+    IdentityKeyStore::new(data_dir)
+        .load_checked()
+        .map_err(|error| match error {
+            KeyStoreError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                RoomRefusal::NoIdentity
+            }
+            _ => RoomRefusal::IdentityUnreadable,
+        })
+}
+
+pub(super) fn refusal_of(error: StoreError) -> RoomRefusal {
     match error {
-        StoreError::AlreadyBound(_) | StoreError::RoomExists(_) => RoomRefusal::AlreadyInRoom,
+        StoreError::AlreadyBound(_) | StoreError::SessionReserved => RoomRefusal::AlreadyInRoom,
+        StoreError::RoomExists(_) => RoomRefusal::RoomCollision,
+        StoreError::Withdrawn => RoomRefusal::NotWriter,
         StoreError::BadSession => RoomRefusal::NoSession,
         StoreError::Busy(_) => RoomRefusal::StoreBusy,
         other => {
@@ -294,15 +389,10 @@ fn check_limits(new: &NewRoom, config: &AppConfig) -> Result<(), RoomRefusal> {
     if new.name.len() > MAX_NAME_BYTES {
         return Err(RoomRefusal::NameTooLong);
     }
-    if new.name.chars().any(char::is_control) {
+    if check_label(&new.name, MAX_NAME_BYTES).is_err() {
         return Err(RoomRefusal::NameNotOneLine);
     }
-    if new.topic.len() > MAX_TOPIC_BYTES {
-        return Err(RoomRefusal::TopicTooLong);
-    }
-    if new.topic.chars().any(char::is_control) {
-        return Err(RoomRefusal::TopicNotOneLine);
-    }
+    check_topic(&new.topic)?;
     check_budget(
         &new.budget,
         RoomRefusal::BudgetNoDimension,
@@ -320,6 +410,31 @@ fn check_limits(new: &NewRoom, config: &AppConfig) -> Result<(), RoomRefusal> {
     Ok(())
 }
 
+/// A topic of at most 100 bytes on one line.
+pub(super) fn check_topic(topic: &str) -> Result<(), RoomRefusal> {
+    if topic.len() > MAX_TOPIC_BYTES {
+        return Err(RoomRefusal::TopicTooLong);
+    }
+    if !topic.is_empty() && check_label(topic, MAX_TOPIC_BYTES).is_err() {
+        return Err(RoomRefusal::TopicNotOneLine);
+    }
+    Ok(())
+}
+
+/// The room's own budget changed by a `terms` entry: one positive dimension at least, and
+/// money only on a priced route.
+pub(super) fn check_terms_budget(budget: &Budget, config: &AppConfig) -> Result<(), RoomRefusal> {
+    check_budget(
+        budget,
+        RoomRefusal::BudgetNoDimension,
+        RoomRefusal::BudgetZero,
+    )?;
+    if budget.cost_micros.is_some() && !route_is_priced(config) {
+        return Err(RoomRefusal::MoneyUnpriced);
+    }
+    Ok(())
+}
+
 fn check_budget(budget: &Budget, empty: RoomRefusal, zero: RoomRefusal) -> Result<(), RoomRefusal> {
     if budget.tokens.is_none() && budget.cost_micros.is_none() {
         return Err(empty);
@@ -330,25 +445,26 @@ fn check_budget(budget: &Budget, empty: RoomRefusal, zero: RoomRefusal) -> Resul
     Ok(())
 }
 
-/// Whether the route this host serves has a usable price: no price means no money limit,
-/// never a free call (AD-2807). The route is the first enabled configured provider with its
-/// model, else the configured model; a price keyed to that provider wins over the model's.
-fn route_is_priced(config: &AppConfig) -> bool {
+/// Whether the route this host's turns are served by has a usable, unambiguous price: no price
+/// means no money limit, never a free call (AD-2807). The route is what the daemon starts a
+/// turn on: the first enabled configured provider entry (the built-in `anthropic` when there is
+/// none) with the model the router resolves for a default turn, and every alternative of the
+/// failover route keyed by that pair. Each is judged by the strict tariff rule of the 23.7
+/// spend limit, which refuses a model id served by two entries without a price of its own.
+pub(super) fn route_is_priced(config: &AppConfig) -> bool {
     let providers = &config.provider;
-    let route = providers.iter().find(|(_, provider)| provider.enabled);
-    let (model, own_key) = match route {
-        Some((id, provider)) => (
-            provider.model_id.as_str(),
-            Some(format!("{id}/{}", provider.model_id)),
-        ),
-        None => (config.model.as_str(), None),
+    let provider = providers
+        .iter()
+        .find(|(_, provider)| provider.enabled)
+        .map_or("anthropic", |(id, _)| id.as_str());
+    let request = ModelResolutionRequest {
+        explicit_override: None,
+        tier_hint: None,
+        step_kind: None,
+        retry_count: 0,
+        input_tokens: 0,
+        fallback_model: config.model.clone(),
     };
-    own_key
-        .and_then(|key| config.pricing.get(&key))
-        .or_else(|| lookup_pricing(&config.pricing, model))
-        .is_some_and(|rate| {
-            [rate.input_per_million, rate.output_per_million]
-                .iter()
-                .all(|per_million| per_million.is_finite() && *per_million >= 0.0)
-        })
+    let model = resolve_effective_model(&request, &config.router).model;
+    route_has_tariff(config, &ModelTarget::new(provider, model))
 }

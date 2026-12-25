@@ -258,6 +258,7 @@ async fn host_with(
         key(seed).to_bytes(),
         shutdown.child_token(),
         Some(&deps),
+        None,
     )
     .await
     .expect("the production listener composes");
