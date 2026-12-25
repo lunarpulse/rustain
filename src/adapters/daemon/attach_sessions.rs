@@ -4,7 +4,9 @@
 //! The client resolves nothing and changes nothing itself: what it shows is the daemon's
 //! answer, and the daemon decides who may change what and which session an ID names.
 
-use super::protocol::{ClientFrame, SendNote, SessionAccept, SessionsAction, SessionsOutcome};
+use super::protocol::{
+    AgentSendNote, ClientFrame, SendNote, SessionAccept, SessionsAction, SessionsOutcome,
+};
 
 /// What the writer is told when the form is wrong.
 const USAGE: &str = "Usage: /sessions | /sessions policy accept|hold|refuse | /sessions allow-send <id> | /sessions withdraw-send <id>. An ID is at least eight characters of one that /sessions shows.";
@@ -76,6 +78,7 @@ pub(crate) fn outcome_text(outcome: &SessionsOutcome) -> (bool, String) {
     match outcome {
         SessionsOutcome::Refused { reason } => (true, one_line(reason)),
         SessionsOutcome::Sends { sends, .. } => (false, sends_text(sends)),
+        SessionsOutcome::AgentSends { sends, .. } => (false, agent_sends_text(sends)),
         SessionsOutcome::State {
             policy,
             targets,
@@ -169,6 +172,31 @@ pub(crate) fn sends_text(sends: &[SendNote]) -> String {
         .collect();
     format!(
         "Messages this session sent, newest first: {}.",
+        rows.join("; ")
+    )
+}
+
+/// What this session's agent sent to paired peers, newest first, each with its last
+/// receipt in words.
+#[must_use]
+pub(crate) fn agent_sends_text(sends: &[AgentSendNote]) -> String {
+    if sends.is_empty() {
+        return "This session's agent has sent no messages to paired peers.".to_owned();
+    }
+    let rows: Vec<String> = sends
+        .iter()
+        .map(|send| {
+            one_line(&format!(
+                "{} to {} [{}]: {}",
+                send.kind,
+                send.peer,
+                crate::adapters::tui::conversation_thread::mode_word(send.mode),
+                send.words
+            ))
+        })
+        .collect();
+    format!(
+        "Messages this session's agent sent, newest first: {}.",
         rows.join("; ")
     )
 }

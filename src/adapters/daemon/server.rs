@@ -13334,7 +13334,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 20);
+                assert_eq!(daemon, 21);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }

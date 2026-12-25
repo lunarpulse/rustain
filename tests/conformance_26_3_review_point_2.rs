@@ -412,11 +412,11 @@ async fn a_block_whose_signed_validity_runs_out_during_the_blocking_check_is_not
     }
 }
 
-// ---- SEC-263-6: interrupt cancellation is gated off -------------------------------------
+// ---- SEC-263-6: the cancellation is bound to the exact item selected --------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_interrupt_fires_no_cancellation_whether_or_not_the_pairing_is_revoked() {
-    for revoked in [false, true] {
+async fn a_revoke_that_completes_after_the_selection_fires_no_cancellation() {
+    for (revoked, fired) in [(false, true), (true, false)] {
         let authority = Authority::new();
         let (rx, _) = receiver(policy(&[(1, "allow", true)]), Arc::clone(&authority));
         let token = CancellationToken::new();
@@ -429,13 +429,11 @@ async fn an_interrupt_fires_no_cancellation_whether_or_not_the_pairing_is_revoke
         });
         let sched = scheduler(&rx, &port);
         rx.step_began();
-        // The profile sets `can_interrupt = true`; the gate ignores it, so the interrupt is
-        // refused at ingest, before any pairing decision about a cancellation exists.
-        let admission = admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
-        assert_eq!(
-            admission,
-            Admission::Decided(IngestOutcome::Refused(RefusalReason::InterruptNotPermitted))
-        );
+        assert!(accepted(
+            &admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await
+        ));
+        // The run's reads, in order: the fence (still qualified), then the decision about
+        // the very item it selected for the cancellation, which a revoke has since beaten.
         authority.answers(vec![
             Some(grant("g1")),
             if revoked { None } else { Some(grant("g1")) },
@@ -443,16 +441,67 @@ async fn an_interrupt_fires_no_cancellation_whether_or_not_the_pairing_is_revoke
         let ran = tokio::time::timeout(BOUND, sched.run(Boundary::StepResult))
             .await
             .expect("bounded");
-        assert!(!token.is_cancelled(), "{ran:?}");
-        assert!(!ran.cancelled && !ran.started, "{ran:?}");
-        assert_eq!(
-            receipt(&rx, &key(1, "i1")),
-            Some(DeliveryReceipt::Refused(
-                RefusalReason::InterruptNotPermitted
-            ))
-        );
-        assert!(!ConversationRequestHook::staged(rx.as_ref()));
-        assert_eq!(port.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(token.is_cancelled(), fired, "{ran:?}");
+        assert_eq!(ran.cancelled, fired, "{ran:?}");
+        if revoked {
+            assert_eq!(
+                receipt(&rx, &key(1, "i1")),
+                Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+            );
+            assert!(!ConversationRequestHook::staged(rx.as_ref()));
+            assert_eq!(port.starts.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+// ---- RR-263-36, expiry half: the cancellation re-reads the item's validity ---------------
+
+/// The item is taken at the selection with time left; its signed validity runs out while the
+/// commit's pairing read is made. The commit retires it as expired and fires nothing: no
+/// cancellation, no replacement, and the sender is told `expired`. The control, whose
+/// validity holds, fires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expiry_that_passes_after_the_selection_fires_no_cancellation_and_the_sender_hears_expired()
+ {
+    for (expires, fired) in [(false, true), (true, false)] {
+        let authority = Authority::new();
+        let (rx, clock) = receiver(policy(&[(1, "allow", true)]), Arc::clone(&authority));
+        let token = CancellationToken::new();
+        let port = Arc::new(Port {
+            running: Some(RunningTurn {
+                generation: 1,
+                token: Some(token.clone()),
+            }),
+            starts: AtomicUsize::new(0),
+        });
+        let sched = scheduler(&rx, &port);
+        rx.step_began();
+        let mut message = arrival(1, "i1", DeliveryMode::Interrupt, "stop");
+        message.valid_for_ms = 5_000;
+        assert!(accepted(&admit(&rx, message).await));
+        // The run's reads, in order: the fence (nothing has expired), then the decision
+        // about the very item it selected for the cancellation, during which time passes.
+        authority.on_reads(vec![
+            None,
+            expires.then(|| -> Hook {
+                let clock = Arc::clone(&clock);
+                Box::new(move || clock.advance(10_000))
+            }),
+        ]);
+        let ran = tokio::time::timeout(BOUND, sched.run(Boundary::StepResult))
+            .await
+            .expect("bounded");
+        assert_eq!(token.is_cancelled(), fired, "{ran:?}");
+        assert_eq!(ran.cancelled, fired, "{ran:?}");
+        if expires {
+            assert_eq!(
+                receipt(&rx, &key(1, "i1")),
+                Some(DeliveryReceipt::Refused(RefusalReason::Expired)),
+                "the sender hears that it expired"
+            );
+            assert!(!ConversationRequestHook::staged(rx.as_ref()));
+            assert_eq!(port.starts.load(Ordering::SeqCst), 0);
+        }
     }
 }
 

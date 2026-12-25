@@ -17,8 +17,9 @@ operator's user profile; see [paired conversation policy](daemon.md#paired-conve
 and [`peer send`](p2p.md#paired-conversation). Its receipts describe mailbox
 and provider milestones, not an A2A task result. The writer TUI provides
 conversation and held-message screens for this separate path. It shows the operator's own
-sends and their receipts, not messages a local agent sent, and no peer
-interrupt cancels a running step.
+sends and their receipts, and, to the attached writer only, one Stage line and one notice
+per outcome for what a local agent sent (no text). A peer's interrupt
+cancels the running step only where the receiving host's profile permits it.
 
 ## Workspace configuration
 

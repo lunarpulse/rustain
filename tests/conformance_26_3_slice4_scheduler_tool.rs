@@ -399,62 +399,105 @@ async fn a_steer_during_a_turn_rides_its_next_request_and_spends_exactly_one_res
     assert_eq!(session.starts.load(Ordering::SeqCst), 0);
 }
 
-// ---- interrupt: cancellation is gated off, whatever the profile sets ----------------------
+// ---- interrupt: the exact step, only when separately permitted ----------------------------
 
-/// A peer interrupt never cancels a running step: it is refused as not permitted at ingest,
-/// the profile's `can_interrupt` is not consulted, and nothing about the running turn changes
-/// (no cancel, no cleanup, no replacement), even where its cleanup would have failed or its
-/// step has since been replaced.
 #[tokio::test]
-async fn an_interrupt_is_refused_as_not_permitted_whatever_the_profile_sets_and_cancels_nothing() {
-    // (profile's can_interrupt, cleanup finishes, cleanup unproved, the step is replaced)
-    for (set, cleans_up, unproved, replaced) in [
-        (true, true, false, false),
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
+async fn an_authorized_interrupt_cancels_the_exact_step_and_waits_for_cleanup_before_the_replacement()
+ {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(
+        &rx,
+        arrival(1, "i1", DeliveryMode::Interrupt, "stop and look"),
+    )
+    .await;
+
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(ran.cancelled && ran.started, "{ran:?}");
+    assert!(token.is_cancelled());
+    assert_eq!(
+        session.log(),
+        ["cancelled", "cleaned", "start"],
+        "the replacement opens only after the cancelled turn cleaned up"
+    );
+    assert!(
+        rx.take(true)
+            .expect("staged")
+            .block
+            .contains("stop and look")
+    );
+}
+
+/// Without the receiver's own `can_interrupt` for that peer (unset, or set but the peer is
+/// refused, or the peer is not listed) an interrupt is refused at ingest and nothing running
+/// is touched: no cancel, no cleanup, no replacement.
+#[tokio::test]
+async fn a_profile_without_can_interrupt_refuses_an_interrupt_and_cancels_nothing() {
+    for (entries, sender) in [
+        (vec![(1, "allow", false)], 1),
+        (vec![(1, "hold", false)], 1),
+        (vec![(1, "refuse", true)], 1),
+        (vec![(1, "allow", true)], 2),
     ] {
-        let (rx, _) = receiver(policy(&[(1, "allow", set)], ""));
+        let (rx, _) = receiver(policy(&entries, ""));
         let session = Session::idle();
-        session.cleans_up.store(cleans_up, Ordering::SeqCst);
-        session.unproved.store(unproved, Ordering::SeqCst);
         let sched = scheduler(&rx, &session);
         let token = session.running().await;
         rx.step_began();
-        admit(
-            &rx,
-            arrival(1, "i1", DeliveryMode::Interrupt, "stop and look"),
-        )
-        .await;
-        if replaced {
-            rx.step_ended();
-            rx.step_began();
-        }
+        admit(&rx, arrival(sender, "i1", DeliveryMode::Interrupt, "stop")).await;
         let ran = run(&sched, Boundary::Idle).await;
-        let case = format!("{set} {cleans_up} {unproved} {replaced}: {ran:?}");
-        assert!(
-            !ran.cancelled && !ran.started && !ran.cleanup_failed,
-            "{case}"
-        );
-        assert!(
-            !token.is_cancelled(),
-            "the running step is untouched: {case}"
-        );
-        assert!(
-            session.log().is_empty(),
-            "nothing was cancelled or started: {case}"
-        );
+        let case = format!("{entries:?} from {sender}: {ran:?}");
+        assert!(!ran.cancelled && !ran.started, "{case}");
+        assert!(!token.is_cancelled(), "{case}");
+        assert!(session.log().is_empty(), "{case}");
         assert_eq!(session.starts.load(Ordering::SeqCst), 0, "{case}");
-        assert!(rx.take(true).is_none(), "no replacement was staged: {case}");
-        assert_eq!(
-            receipt(&rx, &key(1, "i1")),
-            Some(DeliveryReceipt::Refused(
-                RefusalReason::InterruptNotPermitted
-            )),
+        assert!(rx.take(true).is_none(), "{case}");
+        assert_ne!(
+            receipt(&rx, &key(sender, "i1")),
+            Some(DeliveryReceipt::Queued),
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_interrupt_that_is_stale_or_unpermitted_cancels_nothing_and_the_successor_survives() {
+    // Permitted peer, but its step ended and a successor began before the decision.
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    rx.step_ended();
+    rx.step_began();
+    let ran = run(&sched, Boundary::Idle).await;
+    assert_eq!(ran.refused, 1);
+    assert!(!token.is_cancelled(), "the successor step was not touched");
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::StaleStep))
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+
+    // A peer without the separate permission is refused at ingest; the running turn is untouched.
+    let (rx, _) = receiver(policy(&[(2, "allow", false)], ""));
+    let session = Session::idle();
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(2, "i2", DeliveryMode::Interrupt, "stop")).await;
+    run(&sched, Boundary::Idle).await;
+    assert!(!token.is_cancelled());
+    assert_eq!(
+        receipt(&rx, &key(2, "i2")),
+        Some(DeliveryReceipt::Refused(
+            RefusalReason::InterruptNotPermitted
+        ))
+    );
 }
 
 #[tokio::test]
@@ -472,11 +515,11 @@ async fn both_wake_allowances_are_reserved_before_anything_is_cancelled_or_start
     );
     let token = session.running().await;
     rx.step_began();
-    admit(&rx, arrival(1, "a2", DeliveryMode::Steer, "two")).await;
+    admit(&rx, arrival(1, "a2", DeliveryMode::Interrupt, "two")).await;
     let ran = run(&sched, Boundary::Idle).await;
     assert!(!ran.cancelled && !ran.started);
     assert_eq!(ran.held, 1);
-    assert!(!token.is_cancelled(), "a held wake touches nothing running");
+    assert!(!token.is_cancelled(), "no quota, no cancel");
     assert!(matches!(
         receipt(&rx, &key(1, "a2")),
         Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
@@ -518,6 +561,29 @@ async fn both_wake_allowances_are_reserved_before_anything_is_cancelled_or_start
         session.starts.load(Ordering::SeqCst),
         1,
         "exactly one activation"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_that_never_finishes_refuses_the_replacement_and_starts_nothing() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    session.cleans_up.store(false, Ordering::SeqCst);
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(
+        ran.cancelled && ran.cleanup_failed && !ran.started,
+        "{ran:?}"
+    );
+    assert!(token.is_cancelled());
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
     );
 }
 
@@ -1011,6 +1077,83 @@ async fn host_revoke_retires_what_that_peer_left_pending_and_the_pairing_generat
     );
 }
 
+// ---- CE-263-04 / SEC-263-04: unlock is not proof the cancelled turn cleaned up ---------------
+
+#[tokio::test]
+async fn a_cancelled_turn_that_reports_unproved_cleanup_keeps_the_replacement_from_starting() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    // The turn does end (the lock frees) but says its hook tree was not proved stopped.
+    session.unproved.store(true, Ordering::SeqCst);
+    let sched = scheduler(&rx, &session);
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+    let ran = run(&sched, Boundary::Idle).await;
+    assert!(token.is_cancelled());
+    assert!(
+        ran.cancelled && ran.cleanup_failed && !ran.started,
+        "{ran:?}"
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(!ConversationRequestHook::staged(rx.as_ref()));
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+    );
+}
+
+#[tokio::test]
+async fn a_turn_end_nudge_cannot_start_the_replacement_before_the_cleanup_is_proved() {
+    let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
+    let session = Session::idle();
+    session.hold_end.store(true, Ordering::SeqCst);
+    // The cleanup bound must outlast the whole choreography: this test releases the
+    // cleanup itself, structurally, rather than racing a timer.
+    let sched = Arc::new(
+        ConversationScheduler::new(
+            Arc::clone(&rx),
+            session.clone() as Arc<dyn ConversationTurnPort>,
+        )
+        .with_cleanup_bound(BOUND),
+    );
+    let token = session.running().await;
+    rx.step_began();
+    admit(&rx, arrival(1, "i1", DeliveryMode::Interrupt, "stop")).await;
+
+    let interrupting = {
+        let sched = Arc::clone(&sched);
+        tokio::spawn(async move { sched.run(Boundary::Idle).await })
+    };
+    tokio::time::timeout(BOUND, token.cancelled())
+        .await
+        .expect("the interrupt fires the cancel");
+    // The turn's lock is free and the session reports idle, but its cleanup has not
+    // been judged: the turn-end nudge must neither start the staged replacement nor
+    // lose it.
+    session.idle.store(true, Ordering::SeqCst);
+    let nudge = run(&sched, Boundary::TurnEnd).await;
+    assert!(!nudge.started, "{nudge:?}");
+    assert_eq!(session.starts.load(Ordering::SeqCst), 0);
+    assert!(
+        ConversationRequestHook::staged(rx.as_ref()),
+        "the replacement waits for proof"
+    );
+
+    // Proof arrives: exactly one start, by the run that fired the cancel.
+    session.hold_end.store(false, Ordering::SeqCst);
+    session.ended.notify_waiters();
+    let ran = tokio::time::timeout(BOUND, interrupting)
+        .await
+        .expect("bounded")
+        .expect("joined");
+    assert!(
+        ran.cancelled && ran.started && !ran.cleanup_failed,
+        "{ran:?}"
+    );
+    assert_eq!(session.starts.load(Ordering::SeqCst), 1);
+}
+
 // ---- CE-263-07 / SEC-263-08 / SEC-263-03: a consent card pins nothing it waited through ------
 
 struct Gate {
@@ -1096,7 +1239,7 @@ async fn consent_that_outlasts_the_signed_validity_admits_nothing() {
 }
 
 #[tokio::test]
-async fn an_interrupt_that_waited_on_consent_is_refused_and_names_no_step() {
+async fn an_interrupt_that_waited_on_consent_binds_to_the_step_it_arrived_in() {
     let (rx, _) = receiver(policy(&[(1, "allow", true)], ""));
     let gate = Gate::new();
     rx.step_began(); // step A is running when the interrupt arrives
@@ -1110,7 +1253,10 @@ async fn an_interrupt_that_waited_on_consent_is_refused_and_names_no_step() {
             .await
         })
     };
-    // Step A ends and step B begins while the writer decides; the writer then allows.
+    tokio::time::timeout(BOUND, gate.entered.notified())
+        .await
+        .expect("the card opens");
+    // While the card is open step A ends and step B begins; the writer then allows.
     rx.step_ended();
     rx.step_began();
     gate.release.notify_one();
@@ -1118,21 +1264,14 @@ async fn an_interrupt_that_waited_on_consent_is_refused_and_names_no_step() {
         .await
         .expect("bounded")
         .expect("joined");
-    assert!(
-        matches!(
-            admission,
-            Admission::Decided(IngestOutcome::Refused(
-                RefusalReason::InterruptNotPermitted | RefusalReason::StaleStep
-            ))
-        ),
-        "{admission:?}"
+    assert_eq!(
+        admission,
+        Admission::Decided(IngestOutcome::Refused(RefusalReason::StaleStep))
     );
-    assert!(
-        !matches!(
-            receipt(&rx, &key(1, "i1")),
-            Some(DeliveryReceipt::Queued | DeliveryReceipt::Held(_))
-        ),
-        "an interrupt is never taken in"
+    assert_eq!(
+        receipt(&rx, &key(1, "i1")),
+        Some(DeliveryReceipt::Refused(RefusalReason::StaleStep)),
+        "step B is never named by the interrupt"
     );
 }
 
@@ -1280,9 +1419,7 @@ async fn an_interrupt_of_a_revoked_peer_cancels_nothing() {
     assert!(!token.is_cancelled(), "the protected step survives");
     assert_eq!(
         receipt(&rx, &key(1, "i1")),
-        Some(DeliveryReceipt::Refused(
-            RefusalReason::InterruptNotPermitted
-        ))
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
     );
 }
 
@@ -1533,10 +1670,78 @@ async fn a_real_interrupt_of_a_revoked_pairing_cancels_nothing() {
     assert!(!token.is_cancelled(), "the protected step survives");
     assert_eq!(
         receipt(&real.rx, &key(1, "i1")),
-        Some(DeliveryReceipt::Refused(
-            RefusalReason::InterruptNotPermitted
-        ))
+        Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
     );
+}
+
+/// The real pairing authority, with the operator's revoke landing between the selection of
+/// the cancellation and the commit's own pairing read: `skip` reads pass untouched, the next
+/// one is preceded by the revoke. Nothing tells the receiver about it.
+struct RevokesAtRead {
+    inner: WorkspaceGrantAuthority,
+    dir: std::path::PathBuf,
+    skip: AtomicUsize,
+    armed: AtomicBool,
+}
+
+impl rustain::domain::ports::conversation_delivery::GrantAuthority for RevokesAtRead {
+    fn qualified(
+        &self,
+        peer: &PeerId,
+    ) -> Option<rustain::domain::ports::conversation_delivery::QualifiedGrant> {
+        if self.armed.load(Ordering::SeqCst) {
+            if self.skip.load(Ordering::SeqCst) == 0 {
+                self.armed.store(false, Ordering::SeqCst);
+                Pairings::for_workspace(&self.dir)
+                    .revoke("peer1")
+                    .expect("the operator revokes");
+            } else {
+                self.skip.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.inner.qualified(peer)
+    }
+}
+
+#[tokio::test]
+async fn a_real_revoke_between_the_selection_and_the_pairing_read_cancels_nothing() {
+    for (revoked, fired) in [(false, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        pair(dir.path(), Hex([1; 16]), "peer1", [1; 32]);
+        let authority = Arc::new(RevokesAtRead {
+            inner: WorkspaceGrantAuthority::new(dir.path().to_path_buf()),
+            dir: dir.path().to_path_buf(),
+            skip: AtomicUsize::new(0),
+            armed: AtomicBool::new(false),
+        });
+        let grant = authority.inner.qualified(&pid(1)).expect("qualified").grant;
+        let (rx, _) = receiver_with(policy(&[(1, "allow", true)], ""), authority.clone());
+        let session = Session::idle();
+        let sched = scheduler(&rx, &session);
+        let token = session.running().await;
+        rx.step_began();
+        let mut stop = arrival(1, "i1", DeliveryMode::Interrupt, "stop");
+        stop.grant = grant;
+        assert!(matches!(
+            admit(&rx, stop).await,
+            Admission::Decided(IngestOutcome::Accepted { .. })
+        ));
+        if revoked {
+            // The run's own reads: the fence passes untouched, the commit's is beaten.
+            authority.skip.store(1, Ordering::SeqCst);
+            authority.armed.store(true, Ordering::SeqCst);
+        }
+        let ran = run(&sched, Boundary::StepResult).await;
+        assert_eq!(token.is_cancelled(), fired, "revoked: {revoked}: {ran:?}");
+        assert_eq!(ran.cancelled, fired, "{ran:?}");
+        if revoked {
+            assert_eq!(
+                receipt(&rx, &key(1, "i1")),
+                Some(DeliveryReceipt::Refused(RefusalReason::Revoked))
+            );
+            assert_eq!(session.starts.load(Ordering::SeqCst), 0, "no replacement");
+        }
+    }
 }
 
 #[tokio::test]

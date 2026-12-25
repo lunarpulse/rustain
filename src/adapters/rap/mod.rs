@@ -8,10 +8,11 @@ mod wire;
 pub mod work_receipt;
 
 pub use conversation::{
-    Answer, ArrivalVerdict, ContentArrival, ContentBody, ConversationHost, ConversationLink,
-    ConversationWire, FRAME_TTL_MS, Frame, Handled, HelloBody, OBSERVE_HORIZON_MS, Observation,
-    Observed, PairedPeer, ReceiptBody, SendRequest, Settle, Submitted, WIRE_VERSION, WireIntent,
-    WireParent, decision_pending_from_verdict, proof_from_verdict, remaining_validity_ms,
+    AgentSend, Answer, ArrivalVerdict, ContentArrival, ContentBody, ConversationHost,
+    ConversationLink, ConversationWire, FRAME_TTL_MS, Frame, Handled, HelloBody, MAX_AGENT_SENDS,
+    OBSERVE_HORIZON_MS, Observation, Observed, PairedPeer, ReceiptBody, SendRequest, Settle,
+    Submitted, WIRE_VERSION, WireIntent, WireParent, decision_pending_from_verdict,
+    proof_from_verdict, remaining_validity_ms,
 };
 pub use conversation_tool::{
     CONVERSATION_TOOL_NAME, ConversationTool, PeerDirectory, WorkspacePeerDirectory,

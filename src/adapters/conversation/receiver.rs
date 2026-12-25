@@ -1247,6 +1247,10 @@ impl ConversationReceiver {
     ) -> bool {
         let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
+        // The expiry half of the fresh decision: a wake whose item outlived its signed
+        // validity since the selection is retired as expired here, so no cancellation fires
+        // on authority the sender no longer signed for.
+        self.drop_stale_staged(&mut state);
         let intact = state
             .staged
             .as_ref()

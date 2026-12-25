@@ -81,7 +81,10 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// over messaging between the sessions of one account (the policy for messages from other
 /// sessions, the targets this session's agent may write to) and the read of the live
 /// sessions. A v19 peer on either side fails at the handshake, before any of it.
-pub const PROTOCOL_VERSION: u32 = 20;
+/// v21 (Story 26.10): `SessionsAction::AgentSends` and `SessionsOutcome::AgentSends`, the
+/// writer's body-free read of what its own agent sent to paired peers. A v20 peer fails at
+/// the handshake, before any of it. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 21;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1331,6 +1334,27 @@ pub enum SessionsAction {
     /// Read what became of this session's own recent sends, for the writer's notices. Only
     /// the current writer is answered.
     Sends,
+    /// Read what this session's agent sent to paired peers and what became of each, for the
+    /// writer's Stage line and notices. Only the current writer is answered.
+    AgentSends,
+}
+
+/// One message this session's agent sent to a paired peer, body-free: no text, no thread,
+/// no key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSendNote {
+    /// The peer's alias as the roster has it now; `(peer)` when it is no longer known.
+    pub peer: String,
+    pub message: String,
+    /// `a note`, `a question` or `a reply`.
+    pub kind: String,
+    pub mode: crate::domain::models::conversation_delivery::DeliveryMode,
+    pub state: SendState,
+    /// The last receipt in fixed words.
+    pub words: String,
+    /// How long ago it was sent, in milliseconds.
+    pub age_ms: u64,
 }
 
 /// Where one message this session's agent sent has got to, from the last receipt.
@@ -1422,6 +1446,12 @@ pub enum SessionsOutcome {
     /// The answer to [`SessionsAction::Sends`]. `live` is false when there is nothing to
     /// follow (messaging is off, or the asker is not the writer): the asker stops asking.
     Sends { live: bool, sends: Vec<SendNote> },
+    /// The answer to [`SessionsAction::AgentSends`]. `live` is false when the asker is not
+    /// the current writer or no paired link is bound: the asker stops asking.
+    AgentSends {
+        live: bool,
+        sends: Vec<AgentSendNote>,
+    },
     /// Nothing changed; the sentence says why.
     Refused { reason: String },
 }

@@ -307,7 +307,43 @@ async fn a_writer_from_before_the_local_wake_source_is_refused_at_the_handshake(
     /// The last attach protocol whose approval source had no local-session form.
     const LAST_WITHOUT_LOCAL_SOURCE: u32 = 19;
     const { assert!(PROTOCOL_VERSION > LAST_WITHOUT_LOCAL_SOURCE) };
+    refused_at_the_handshake(LAST_WITHOUT_LOCAL_SOURCE).await;
+}
 
+async fn agent_read(
+    server: &AttachServer,
+    who: &mut Seat,
+) -> crate::adapters::daemon::protocol::SessionsOutcome {
+    use crate::adapters::daemon::protocol::SessionsAction;
+    server
+        .handle_client_frame_tiered(
+            ClientFrame::SessionsAct {
+                action: SessionsAction::AgentSends,
+            },
+            who.mode,
+            who.tier,
+            who.id,
+        )
+        .await;
+    match who.rx.try_recv().expect("an answer to its own connection") {
+        DaemonFrame::SessionsResult { outcome } => outcome,
+        other => panic!("a sessions answer expected, got {other:?}"),
+    }
+}
+
+/// Story 26.10: the writer's read of its agent's sends to paired peers is a frame no v20
+/// build knows. Its first version refuses a v20 attach at the handshake, before any of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v20_writer_is_refused_at_the_handshake_because_it_cannot_read_the_agent_sends() {
+    /// The last attach protocol without `AgentSends`.
+    const LAST_WITHOUT_AGENT_SENDS: u32 = 20;
+    const { assert!(PROTOCOL_VERSION > LAST_WITHOUT_AGENT_SENDS) };
+    refused_at_the_handshake(LAST_WITHOUT_AGENT_SENDS).await;
+}
+
+/// An attach that declares `version` is refused at the handshake, before proof,
+/// registration or any grant.
+async fn refused_at_the_handshake(version: u32) {
     let tmp = tempfile::tempdir().unwrap();
     let (bus, domain_rx) = crate::infrastructure::runtime::event_bus::EventBus::new(16);
     let server = AttachServer::new(
@@ -332,14 +368,14 @@ async fn a_writer_from_before_the_local_wake_source_is_refused_at_the_handshake(
     };
     let proof = signer.attach_proof(
         &nonce,
-        LAST_WITHOUT_LOCAL_SOURCE,
+        version,
         ConnectionTier::TrustedLocal.proof_tag(),
         false,
     );
     write_frame(
         &mut stream,
         &ClientFrame::Attach {
-            protocol_version: LAST_WITHOUT_LOCAL_SOURCE,
+            protocol_version: version,
             read_only_ok: false,
             tier: ConnectionTier::TrustedLocal,
             challenge_nonce: nonce,
@@ -352,7 +388,7 @@ async fn a_writer_from_before_the_local_wake_source_is_refused_at_the_handshake(
     match read_frame::<_, DaemonFrame>(&mut stream).await.unwrap() {
         Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
             assert_eq!(daemon, PROTOCOL_VERSION);
-            assert_eq!(client, LAST_WITHOUT_LOCAL_SOURCE);
+            assert_eq!(client, version);
         }
         other => panic!("a version refusal expected, got {other:?}"),
     }
@@ -394,6 +430,127 @@ fn a_hostile_local_text_stays_inside_its_rows_under_the_label() {
         2,
         "the forged footer is one more body row, the real one is last"
     );
+}
+
+/// Story 26.10: the writer's read of its agent's sends to paired peers. Only the current
+/// writer is answered; a mirror, a stale writer and a daemon with no paired link are told
+/// there is nothing to follow, a Peer-tier client is refused; and a peer the roster no
+/// longer knows shows as `(peer)`.
+#[tokio::test]
+async fn the_agent_sends_answer_goes_to_the_current_writer_only_and_names_nobody_it_cannot() {
+    use crate::adapters::daemon::protocol::{SendState, SessionsOutcome};
+    use crate::adapters::rap::AgentSend;
+    use crate::domain::models::conversation_delivery::{
+        AttemptIntent, DeliveryReceipt, GrantId, HeldReason, MessageId,
+    };
+    use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
+
+    struct Roster(std::sync::atomic::AtomicBool);
+    impl GrantAuthority for Roster {
+        fn qualified(&self, _: &PeerId) -> Option<QualifiedGrant> {
+            self.0.load(Ordering::SeqCst).then(|| QualifiedGrant {
+                alias: "srv".into(),
+                generation: 1,
+                grant: GrantId::parse("g1").unwrap(),
+            })
+        }
+    }
+    let known = Arc::new(Roster(std::sync::atomic::AtomicBool::new(true)));
+    let dir = tempfile::tempdir().unwrap();
+    let (domain_tx, _domain_rx) = mpsc::unbounded_channel();
+    let server = AttachServer::new(
+        core(dir.path()),
+        Arc::new(Mutex::new(crate::domain::models::Conversation::default())),
+        domain_tx,
+    );
+    let authority = Arc::clone(&known);
+    server.conversation_session(move || {
+        ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::disabled(),
+            Startup::ProvenFresh,
+            Arc::new(|| 1_000),
+            authority,
+        )
+    });
+    let mut writer = seat(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    let mut mirror = seat(
+        &server,
+        2,
+        AttachMode::ReadOnly,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    let mut stale = seat(
+        &server,
+        3,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+    let off = SessionsOutcome::AgentSends {
+        live: false,
+        sends: Vec::new(),
+    };
+
+    // No paired link is bound: nothing to follow, even for the writer.
+    assert_eq!(agent_read(&server, &mut writer).await, off);
+
+    let peer = PeerId::from_public_key(&[4; 32]).unwrap();
+    assert!(server.bind_agent_sends(Arc::new(move || {
+        vec![AgentSend {
+            peer: peer.clone(),
+            message: MessageId::parse("m-9").unwrap(),
+            kind: AttemptIntent::Ask,
+            mode: DeliveryMode::Steer,
+            receipt: Some(DeliveryReceipt::Held(HeldReason::UnsolicitedDefault)),
+            late: None,
+            created_unix_ms: 0,
+        }]
+    })));
+    let SessionsOutcome::AgentSends { live: true, sends } = agent_read(&server, &mut writer).await
+    else {
+        panic!("the writer is answered");
+    };
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        (
+            sends[0].peer.as_str(),
+            sends[0].kind.as_str(),
+            sends[0].mode
+        ),
+        ("srv", "a question", DeliveryMode::Steer)
+    );
+    assert_eq!(sends[0].state, SendState::Held);
+    assert!(sends[0].words.starts_with("held: "), "{:?}", sends[0]);
+    assert_eq!(sends[0].message, "m-9");
+
+    // Not the writer: nothing to follow, and nothing of the send.
+    assert_eq!(agent_read(&server, &mut mirror).await, off);
+    assert_eq!(agent_read(&server, &mut stale).await, off);
+    // A Peer-tier client is refused outright.
+    let mut peer_seat = seat(&server, 4, AttachMode::ReadWrite, ConnectionTier::Peer).await;
+    server.last_writer_conn_id.store(4, Ordering::SeqCst);
+    assert!(matches!(
+        agent_read(&server, &mut peer_seat).await,
+        SessionsOutcome::Refused { .. }
+    ));
+    server.last_writer_conn_id.store(1, Ordering::SeqCst);
+
+    // A peer the roster no longer knows is not named.
+    known.0.store(false, Ordering::SeqCst);
+    let SessionsOutcome::AgentSends { sends, .. } = agent_read(&server, &mut writer).await else {
+        panic!("answered");
+    };
+    assert_eq!(sends[0].peer, "(peer)");
 }
 
 #[cfg(target_os = "linux")]

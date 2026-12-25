@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::adapters::daemon::protocol::{
-    HeldSession, SendNote, SendState, SessionsAction, SessionsOutcome,
+    AgentSendNote, HeldSession, SendNote, SendState, SessionsAction, SessionsOutcome,
 };
 use crate::adapters::rap::{Observation, Observed};
 use crate::adapters::tui::notifications::NotificationStore;
@@ -892,18 +892,22 @@ fn the_held_list_poll_also_reads_the_sends_and_a_stopped_daemon_ends_it() {
     state.conversation.held_wanted = true;
     let frames = tick(&mut state);
     assert!(
-        frames
-            .iter()
-            .all(|frame| !matches!(frame, ClientFrame::SessionsAct { .. })),
+        frames.iter().all(|frame| !matches!(
+            frame,
+            ClientFrame::SessionsAct {
+                action: SessionsAction::Sends
+            }
+        )),
         "{frames:?}"
     );
     state.conversation.in_flight = None;
     on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
-    assert!(
-        tick(&mut state)
-            .iter()
-            .all(|frame| !matches!(frame, ClientFrame::SessionsAct { .. }))
-    );
+    assert!(tick(&mut state).iter().all(|frame| !matches!(
+        frame,
+        ClientFrame::SessionsAct {
+            action: SessionsAction::Sends
+        }
+    )));
     // An operator's own `/sessions` answer is not this client's read.
     assert!(!on_sessions(
         &mut state,
@@ -1031,4 +1035,238 @@ fn a_wake_limit_is_warned_once_per_episode_with_its_scope_and_window() {
     let records: Vec<_> = state.notifications.records().collect();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].count, 2, "the second episode was not counted");
+}
+
+// ---- What became of the agent's sends to paired peers (Story 26.10, slice 2) ----
+
+fn agent_note(peer: &str, message: &str, state: SendState, words: &str) -> AgentSendNote {
+    AgentSendNote {
+        peer: peer.to_owned(),
+        message: message.to_owned(),
+        kind: "a question".to_owned(),
+        mode: DeliveryMode::Steer,
+        state,
+        words: words.to_owned(),
+        age_ms: 3_000,
+    }
+}
+
+fn agent_sends(state: &mut TuiState, notes: Vec<AgentSendNote>) {
+    assert!(on_sessions(
+        state,
+        &SessionsOutcome::AgentSends {
+            live: true,
+            sends: notes
+        }
+    ));
+}
+
+#[test]
+fn the_held_list_poll_also_asks_for_the_agents_sends_and_a_stopped_daemon_ends_it() {
+    let mut state = rig();
+    tick(&mut state);
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        for frame in tick(&mut state) {
+            if let ClientFrame::SessionsAct { action } = frame {
+                asked.push(action);
+            }
+        }
+        state.conversation.in_flight = None;
+    }
+    assert_eq!(asked, [SessionsAction::Sends, SessionsAction::AgentSends]);
+    // Nothing paired to follow: it is not asked again.
+    assert!(on_sessions(
+        &mut state,
+        &SessionsOutcome::AgentSends {
+            live: false,
+            sends: Vec::new()
+        }
+    ));
+    state.conversation.held_wanted = true;
+    tick(&mut state);
+    state.conversation.in_flight = None;
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
+    let frames: Vec<_> = (0..3).flat_map(|_| tick(&mut state)).collect();
+    assert!(
+        frames.iter().all(|frame| !matches!(
+            frame,
+            ClientFrame::SessionsAct {
+                action: SessionsAction::AgentSends
+            }
+        )),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn an_agent_send_raises_one_notice_per_state_and_none_on_first_read() {
+    let mut state = rig();
+    agent_sends(
+        &mut state,
+        vec![agent_note(
+            "srv",
+            "m1",
+            SendState::Refused,
+            "refused: the writer discarded it",
+        )],
+    );
+    assert!(
+        notices(&state).is_empty(),
+        "what was there before is not announced"
+    );
+
+    agent_sends(
+        &mut state,
+        vec![
+            agent_note("srv", "m2", SendState::Queued, "queued"),
+            agent_note(
+                "srv",
+                "m1",
+                SendState::Refused,
+                "refused: the writer discarded it",
+            ),
+        ],
+    );
+    assert!(notices(&state).is_empty(), "queued is no news");
+    let held = agent_note(
+        "srv",
+        "m2",
+        SendState::Held,
+        "held: hold mode, waits for the operator",
+    );
+    agent_sends(&mut state, vec![held.clone()]);
+    agent_sends(&mut state, vec![held]);
+    agent_sends(
+        &mut state,
+        vec![agent_note(
+            "srv",
+            "m2",
+            SendState::Expired,
+            "refused (it waited as long as it could and expired)",
+        )],
+    );
+    let all = notices(&state);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(
+        all[0],
+        "Your agent's message (a question) to srv [steer]: held: hold mode, waits for the operator."
+    );
+    assert!(all[1].ends_with("expired)."), "{all:?}");
+    assert!(state.modal_stack.is_empty());
+}
+
+#[test]
+fn a_second_peers_message_with_the_same_id_is_its_own_send_and_changes_nothing_of_the_first() {
+    let mut state = rig();
+    agent_sends(
+        &mut state,
+        vec![agent_note(
+            "srv",
+            "m1",
+            SendState::Held,
+            "held: hold mode, waits for the operator",
+        )],
+    );
+    // The held state of srv's m1 was the baseline. Another peer's `m1` is refused:
+    // one notice, for that peer, and srv's m1 is not announced again.
+    agent_sends(
+        &mut state,
+        vec![
+            agent_note(
+                "third",
+                "m1",
+                SendState::Refused,
+                "refused: the writer discarded it",
+            ),
+            agent_note(
+                "srv",
+                "m1",
+                SendState::Held,
+                "held: hold mode, waits for the operator",
+            ),
+        ],
+    );
+    let all = notices(&state);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains("to third"), "{all:?}");
+    assert!(!all[0].contains("srv"), "{all:?}");
+}
+
+#[test]
+fn the_stage_shows_the_newer_of_the_operators_send_and_the_models_send() {
+    let (mut state, clock) = clocked_writer();
+    open(&mut state, "srv");
+    tick(&mut state);
+    on_held(&mut state, empty_thread("srv"));
+    type_text(&mut state, "hello");
+    press(&mut state, &[Key::Ctrl('x'), Key::Enter]);
+    tick(&mut state);
+    on_owner(
+        &mut state,
+        PeerOwnerOutcome::Submitted {
+            attempt: "a1".to_owned(),
+            thread: "t1".to_owned(),
+            message: "m1".to_owned(),
+        },
+    );
+    assert_eq!(
+        stage_receipt(&state).as_deref(),
+        Some("-> srv [steer] sending 0s")
+    );
+    // The agent sends later: its line is the newer.
+    clock.advance(Duration::from_secs(5));
+    agent_sends(
+        &mut state,
+        vec![agent_note("hq2", "m7", SendState::Queued, "queued")],
+    );
+    assert_eq!(
+        stage_receipt(&state).as_deref(),
+        Some("agent -> hq2 [steer] queued 3s")
+    );
+    // The operator's receipt moves later still: the Stage goes back to it.
+    clock.advance(Duration::from_secs(5));
+    let frames = tick(&mut state);
+    assert!(matches!(
+        converse_or_observe(&frames),
+        PeerOwnerRequest::Observe { .. }
+    ));
+    on_owner(
+        &mut state,
+        PeerOwnerOutcome::Events {
+            observation: Observation {
+                events: vec![Observed {
+                    receipt: DeliveryReceipt::Queued,
+                    late: false,
+                }],
+                next: 1,
+                terminal: false,
+                decision_pending: false,
+            },
+        },
+    );
+    assert!(
+        stage_receipt(&state)
+            .unwrap()
+            .starts_with("-> srv [steer] queued"),
+        "{:?}",
+        stage_receipt(&state)
+    );
+    // A final state goes quiet after the linger, as the operator's does.
+    clock.advance(Duration::from_secs(5));
+    agent_sends(
+        &mut state,
+        vec![agent_note("hq2", "m7", SendState::Refused, "refused")],
+    );
+    assert_eq!(
+        stage_receipt(&state).as_deref(),
+        Some("agent -> hq2 [steer] refused 3s")
+    );
+    clock.advance(STAGE_LINE_LINGER + Duration::from_secs(1));
+    assert!(
+        stage_receipt(&state).is_none_or(|line| !line.starts_with("agent")),
+        "{:?}",
+        stage_receipt(&state)
+    );
 }

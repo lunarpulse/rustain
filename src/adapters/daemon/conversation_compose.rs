@@ -202,6 +202,13 @@ pub(super) fn compose(
         Arc::new(WorkspacePeerDirectory::new(workspace)),
     ));
     deps.server.bind_conversation_tool(tool);
+    let sends_link = Arc::downgrade(&link);
+    deps.server.bind_agent_sends(Arc::new(move || {
+        sends_link
+            .upgrade()
+            .map(|link| link.recent_agent_sends(crate::adapters::rap::MAX_AGENT_SENDS))
+            .unwrap_or_default()
+    }));
     // A released reply tells the asking side's own record `answered`.
     let answered_link = Arc::downgrade(&link);
     deps.server
