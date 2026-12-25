@@ -891,6 +891,31 @@ results, cost and approval decisions into the session's protected store (see
 layer (your user config, `--config-file`, the environment, `-c`) can set this key; the workspace
 file, the local override and every profile are ignored for it.
 
+## Shared rooms (`[rooms]`)
+
+```toml
+[rooms]
+enabled = false      # the default; true lets this host create and join shared rooms
+operator = "Kira"    # optional; default: the account name the system reports for your user
+agent = "scribe"     # optional; default "agent"
+domain = "docs"      # optional; default "general"
+```
+
+`enabled` is the switch for shared rooms; nothing listens, signs or lists while it is off. The
+three labels are what this host declares about itself in a room it creates or joins, and they
+are signed into the room. A label is one line of visible text of at most 40 bytes (no control,
+line-separator, direction or zero-width characters); anything else stops startup with an error
+that names the key and the layer, never the value. An unset `operator` stays unset in the
+configuration; when a room is created the host uses the account name of the process's
+effective user (as the system reports it, never the `USER` variable), and refuses with a
+message asking for `[rooms] operator` if that name is not a valid label. `rustain config show`
+prints the effective values.
+
+Only an operator-owned layer (your user config, `--config-file`, the environment as
+`RUSTAIN_ROOMS__OPERATOR` and so on, `-c rooms.operator=...`) can set these keys; the workspace
+file, the local override and every profile are ignored for the whole table. Each key is
+resolved on its own: the highest layer that sets it wins.
+
 ## Oversized tool output (`[tool_output]`)
 
 ```toml

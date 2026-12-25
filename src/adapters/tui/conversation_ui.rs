@@ -26,9 +26,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem, HeldPeerOutcome,
-    PeerOwnerOutcome, PeerOwnerRequest, RedactedText, SendNote, SendState, SessionsAction,
-    SessionsOutcome,
+    AgentSendNote, ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem,
+    HeldPeerOutcome, PeerOwnerOutcome, PeerOwnerRequest, RedactedText, SendNote, SendState,
+    SessionsAction, SessionsOutcome,
 };
 use crate::adapters::tui::conversation_thread::{
     Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, Speaker, ThreadModel, age_words,
@@ -86,6 +86,8 @@ enum Request {
     Observe(usize),
     /// What became of the messages this session's agent sent to other sessions.
     Sends,
+    /// What became of the messages this session's agent sent to paired peers.
+    AgentSends,
 }
 
 /// What a request in flight will be answered as.
@@ -141,6 +143,12 @@ pub struct ConversationUi {
     sends_off: bool,
     /// A held-list read was answered since the sends were last asked for.
     sends_due: bool,
+    /// The model's sends to paired peers: the last read (newest first), when it was read, the
+    /// state each was last announced in by `(peer, message)`, whether the first read has
+    /// been taken as the baseline, and when the newest one last changed (for the Stage).
+    agent: AgentSends,
+    /// The daemon said there is nothing to follow for the model's sends: stop asking.
+    agents_off: bool,
     last_thread_poll: Option<Instant>,
     last_held_poll: Option<Instant>,
     /// `^X` was pressed in the field: the next `Enter` sends.
@@ -155,6 +163,18 @@ pub struct ConversationUi {
     /// Decisions on held results of this session's own background tasks, for the host that
     /// holds their mailbox: the card's message and whether the writer released it.
     owned_decisions: VecDeque<(PeerMessagePayload, bool)>,
+}
+
+/// What the writer's front keeps of its agent's sends to paired peers.
+#[derive(Default)]
+struct AgentSends {
+    notes: Vec<AgentSendNote>,
+    read_at: Option<Instant>,
+    /// The last state announced for each send, by its attempt.
+    announced: BTreeMap<String, SendState>,
+    seeded: bool,
+    /// The newest send as `(attempt, state)` and when that last changed.
+    newest: Option<((String, SendState), Instant)>,
 }
 
 impl Default for ConversationUi {
@@ -180,6 +200,8 @@ impl Default for ConversationUi {
             limit_episode: None,
             sends_off: false,
             sends_due: false,
+            agent: AgentSends::default(),
+            agents_off: false,
             last_thread_poll: None,
             last_held_poll: None,
             chord: false,
@@ -228,6 +250,7 @@ pub fn set_writer(state: &mut TuiState, writer: bool) {
         state.conversation.unavailable = None;
         // A writer again: the sends are worth asking for once more.
         state.conversation.sends_off = false;
+        state.conversation.agents_off = false;
     }
     state.needs_redraw = true;
 }
@@ -537,6 +560,9 @@ fn frame_for(
         Request::Sends => ClientFrame::SessionsAct {
             action: SessionsAction::Sends,
         },
+        Request::AgentSends => ClientFrame::SessionsAct {
+            action: SessionsAction::AgentSends,
+        },
         Request::Converse(plan) => ClientFrame::PeerOwner {
             request: PeerOwnerRequest::Converse {
                 alias: plan.peer.clone(),
@@ -627,14 +653,23 @@ pub fn tick(state: &mut TuiState) {
     // Once a held-list read has been answered (so the daemon holds a conversation), the same
     // poll also asks what became of this session's own sends: no timer of its own, and
     // nothing asked of a daemon that has said it holds no conversation.
-    if ui.sends_due && !ui.sends_off && !ui.local_front {
+    if ui.sends_due && !ui.local_front {
         ui.sends_due = false;
-        if !ui
-            .pending
-            .iter()
-            .any(|request| matches!(request, Request::Sends))
+        if !ui.sends_off
+            && !ui
+                .pending
+                .iter()
+                .any(|request| matches!(request, Request::Sends))
         {
             ui.pending.push_back(Request::Sends);
+        }
+        if !ui.agents_off
+            && !ui
+                .pending
+                .iter()
+                .any(|request| matches!(request, Request::AgentSends))
+        {
+            ui.pending.push_back(Request::AgentSends);
         }
     }
     tick_pump(state, now);
@@ -843,6 +878,23 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
 /// The daemon's answer to a sends read. `true` when the answer was this client's own read
 /// (whatever it said); any other sessions answer is the operator's `/sessions`, shown as text.
 pub fn on_sessions(state: &mut TuiState, outcome: &SessionsOutcome) -> bool {
+    if let SessionsOutcome::AgentSends { live, sends } = outcome {
+        if matches!(
+            state.conversation.in_flight,
+            Some(InFlight {
+                request: Request::AgentSends,
+                ..
+            })
+        ) {
+            state.conversation.in_flight = None;
+        }
+        if *live {
+            follow_agent_sends(state, sends);
+        } else {
+            state.conversation.agents_off = true;
+        }
+        return true;
+    }
     let SessionsOutcome::Sends { live, sends } = outcome else {
         return false;
     };
@@ -922,6 +974,104 @@ fn follow_sends(state: &mut TuiState, sends: &[SendNote]) {
             notifications::info(state, NoticeSource::Session, text);
         }
     }
+}
+
+/// One notice per state of each of the agent's sends that the writer should know of, none
+/// for a state already announced, none for what was there when this client first looked.
+/// The Stage follows the newest. Sends are told apart by their attempt: another peer's message
+/// with the same ID is another send, and a peer whose alias changed is the same one.
+fn follow_agent_sends(state: &mut TuiState, sends: &[AgentSendNote]) {
+    let now = state.notifications.now();
+    let ui = &mut state.conversation;
+    let first = !ui.agent.seeded;
+    ui.agent.seeded = true;
+    ui.agent
+        .announced
+        .retain(|attempt, _| sends.iter().any(|send| &send.attempt == attempt));
+    let mut notices: Vec<(bool, String)> = Vec::new();
+    for send in sends {
+        let before = ui.agent.announced.insert(send.attempt.clone(), send.state);
+        if first || before == Some(send.state) {
+            continue;
+        }
+        let warn = match send.state {
+            SendState::Refused | SendState::Expired | SendState::NotSent | SendState::Unknown => {
+                true
+            }
+            SendState::Held | SendState::Answered => false,
+            SendState::Pending | SendState::Queued | SendState::Admitted => continue,
+        };
+        notices.push((
+            warn,
+            format!(
+                "Your agent's message ({}) to {} [{}]: {}.",
+                visible(&send.kind),
+                visible(&send.peer),
+                mode_word(send.mode),
+                visible(&send.words)
+            ),
+        ));
+    }
+    let newest = sends.first().map(|send| (send.attempt.clone(), send.state));
+    if newest != ui.agent.newest.as_ref().map(|(seen, _)| seen.clone()) {
+        ui.agent.newest = newest.map(|seen| (seen, now));
+    }
+    ui.agent.notes = sends.to_vec();
+    ui.agent.read_at = Some(now);
+    for (warn, text) in notices {
+        if warn {
+            notifications::warning(state, NoticeSource::Peer, text);
+        } else {
+            notifications::info(state, NoticeSource::Peer, text);
+        }
+    }
+    state.needs_redraw = true;
+}
+
+/// The Stage line for the agent's newest send: `agent -> srv [steer] queued 3s`.
+fn agent_stage(state: &TuiState) -> Option<(String, Instant)> {
+    let ui = &state.conversation;
+    let note = ui.agent.notes.first()?;
+    let (_, changed) = ui.agent.newest.as_ref()?;
+    let final_state = matches!(
+        note.state,
+        SendState::Answered
+            | SendState::Refused
+            | SendState::Expired
+            | SendState::NotSent
+            | SendState::Unknown
+    );
+    let now = state.notifications.now();
+    if final_state && now.saturating_duration_since(*changed) > STAGE_LINE_LINGER {
+        return None;
+    }
+    let since_read = ui
+        .agent
+        .read_at
+        .map_or(0, |at| duration_ms(now.saturating_duration_since(at)));
+    let word = match note.state {
+        SendState::Pending => "sending",
+        SendState::Queued => "queued",
+        SendState::Admitted => "admitted",
+        SendState::Held => "held",
+        SendState::Refused | SendState::Expired => "refused",
+        SendState::NotSent => "not sent",
+        SendState::Unknown => "unknown",
+        SendState::Answered => "answered",
+    };
+    Some((
+        format!(
+            "agent -> {} [{}] {word} {}",
+            visible(&note.peer),
+            mode_word(note.mode),
+            age_words(note.age_ms.saturating_add(since_read))
+        ),
+        *changed,
+    ))
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
@@ -1138,6 +1288,20 @@ pub fn on_owner(state: &mut TuiState, outcome: PeerOwnerOutcome) {
 /// It ends with the delivery and goes quiet shortly after a final state.
 #[must_use]
 pub fn stage_receipt(state: &TuiState) -> Option<String> {
+    // The newer of the operator's own send and the agent's: each from its own record, so a
+    // peer that reuses a message ID shows up in neither.
+    match (operator_stage(state), agent_stage(state)) {
+        (Some((line, at)), Some((agent, agent_at))) => {
+            Some(if agent_at > at { agent } else { line })
+        }
+        (Some((line, _)), None) => Some(line),
+        (None, Some((agent, _))) => Some(agent),
+        (None, None) => None,
+    }
+}
+
+/// The Stage line of the operator's own newest send and when it last changed.
+fn operator_stage(state: &TuiState) -> Option<(String, Instant)> {
     let ui = &state.conversation;
     let (alias, message, changed) = ui.stage.as_ref()?;
     let model = ui.models.get(alias)?;
@@ -1166,7 +1330,10 @@ pub fn stage_receipt(state: &TuiState) -> Option<String> {
         return None;
     }
     let age = ui.now_ms().saturating_sub(turn.seen_ms);
-    Some(stage_line(alias, turn.mode, turn.receipt.as_ref(), age))
+    Some((
+        stage_line(alias, turn.mode, turn.receipt.as_ref(), age),
+        *changed,
+    ))
 }
 
 /// The held-message count for a status cue.

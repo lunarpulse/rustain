@@ -59,6 +59,9 @@ mod k20_review_items;
 #[path = "conformance_21_3_keymap/k12_gate.rs"]
 pub(crate) mod k12_gate;
 
+#[path = "conformance_21_3_keymap/k13_rooms.rs"]
+mod k13_rooms;
+
 #[path = "conformance_21_3_keymap/k9_dispatch.rs"]
 mod k9_dispatch;
 

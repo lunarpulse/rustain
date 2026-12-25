@@ -820,6 +820,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/effort.rs"))
         .expect("the effort handler answers through `AttachServer::send_to`");
     callers.remove(effort);
+    // The writer's room frames are answered through it too (Story 28.1).
+    let rooms = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/shared_room.rs"))
+        .expect("the room frames answer through `AttachServer::send_to`");
+    callers.remove(rooms);
     // Story 26.3 adds exactly one more: the conversation sender link, which is
     // itself composed nowhere in production until slice 6 (no owner binds it).
     callers.sort();

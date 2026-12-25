@@ -95,6 +95,9 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     // Story 26.2: the pairing frame, offered in both hosts (a writer opens it; an
     // observer is told why it cannot).
     cmd("pair", true, Offered, false),
+    // Story 28.1: the shared-room door, offered in both hosts; a standalone client answers that
+    // rooms live in the daemon.
+    cmd("rooms", true, Offered, false),
     // Story 26.3: one paired peer's conversation (S-THREAD), offered in both hosts; the
     // argument is the peer's alias. An observer is told why it cannot.
     cmd("talk", true, Offered, true),
@@ -203,6 +206,7 @@ mod tests {
                 "quit",
                 "notifications",
                 "pair",
+                "rooms",
                 "talk",
                 "sessions",
                 "detach"

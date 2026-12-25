@@ -34,6 +34,8 @@ pub mod palette_gate;
 pub mod presentation;
 pub mod quit_confirm;
 pub mod refresh_tracker;
+pub mod room_door;
+pub mod room_record;
 #[cfg(feature = "session-visit")]
 pub mod session_visit;
 pub mod state;

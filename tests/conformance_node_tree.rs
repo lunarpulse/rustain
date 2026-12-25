@@ -628,7 +628,10 @@ fn test_import_site_count_pinned() {
     // 37 -> 38 (Story 27.2): `adapters/subagent/owned_tasks.rs` builds a real provider over
     // `NodeTree::new()` in its `#[cfg(test)]` module only, to drive the owned-task supervisor
     // through the production entry. No new tree instance in production.
-    const EXPECTED: usize = 38;
+    // 38 -> 40 (Story 28.2): `adapters/acp_client/broker.rs` asks the owning node whether its
+    // turn is another party's before an external agent's call is judged, and
+    // `adapters/subagent/external_child.rs` hands it the tree. No new tree instance.
+    const EXPECTED: usize = 40;
 
     let src_files = collect_rs_files("src");
     assert!(!src_files.is_empty());

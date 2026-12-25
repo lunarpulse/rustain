@@ -64,6 +64,8 @@ class ConversationScenario(Scenario):
     agents_allowed = False
     # ... and srv/hq may also interrupt each other's running step (a separate permission).
     interrupts_allowed = False
+    # What each side's profile says about the other's unsolicited content.
+    accept = "allow"
     # srv also pairs with a second control centre (`hq2`, its own daemon) and accepts it too.
     third_peer = False
 
@@ -96,7 +98,7 @@ class ConversationScenario(Scenario):
         rule = ""
         if self.agents_allowed:
             other = self.hq_id if world is self.srv else self.srv_id
-            rule = RULE.format(peer=peer_id_of_endpoint(other), accept="allow") + "agent_sends = true\n"
+            rule = RULE.format(peer=peer_id_of_endpoint(other), accept=self.accept) + "agent_sends = true\n"
             if self.interrupts_allowed:
                 rule += "can_interrupt = true\n"
             if self.third_peer and world is self.srv:
@@ -700,63 +702,6 @@ def test_a_message_sent_during_a_busy_step_waits_for_its_own_delivery_boundary(
         _says(srv_tui, "Seen, and noted the message." if mode == "steer"
               else "Read the queued message.", "srv's last turn finishing", 60)
         assert len(_model_calls(evidence, "srv")) == wanted
-
-
-@MARK
-@pytest.mark.timeout(420)
-@pytest.mark.parametrize("profile_sets_it", [True, False], ids=["can-interrupt-true", "default"])
-def test_a_peer_interrupt_never_cancels_the_running_step_whatever_the_profile_says(
-        monkeypatch, short_root, profile_sets_it):
-    """AC2 (interrupt cancellation is gated off) through the real daemons: hq sends
-    `--mode interrupt` while srv's turn is inside a slow tool step. With `can_interrupt = true`
-    in srv's profile, or with only `accept = "allow"`, the CLI reports
-    `interrupt is not permitted for you there`, nothing is cancelled and the step finishes: its
-    result is srv's second request and the interrupting text never reaches the model."""
-    width, height = 80, 24
-    binary = _binary()
-    evidence = _evidence(f"26-3-interrupt-gated-{'set' if profile_sets_it else 'default'}-")
-    first = _tool_turn("Check the disk", "Bash", {"command": "sleep 12; echo stepdone",
-                                                  "description": "wait, then say so"})
-    ConversationScenario.turns = {"srv": [first, _text_turn("stepdone", "Finished the step.")]}
-    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
-    monkeypatch.setattr(ConversationScenario, "interrupts_allowed", profile_sets_it)
-    with ConversationScenario(binary, evidence, short_root, monkeypatch, width, height) as run:
-        run.pair()
-        srv_alias = run.alias(run.srv)
-        srv_tui = run.front(run.srv, True, "srv-writer")
-        time.sleep(1.0)
-        asked, last = [], {}
-
-        def looking(done):
-            _answer_cards(evidence, asked, last, "srv", srv_tui)
-            return done()
-
-        _typed(srv_tui, "Check the disk now.")
-        srv_tui.send("\r")
-        _wait(lambda: looking(lambda: _model_calls(evidence, "srv")), "srv's first request", 60)
-        _wait(lambda: looking(lambda: any("tool permission" in line for line in asked)),
-              "srv's tool permission card, allowed", 60)
-        # The CLI follows the delivery while srv's writer answers its sender-consent card.
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(_cli_send, run.hq, srv_alias, "stop that and look at /var",
-                                  "--mode", "interrupt", wait="15")
-            _wait(lambda: looking(pending.done), "hq's CLI finishing", 60)
-            sent = pending.result()
-        text = sent.stdout + sent.stderr
-        (evidence / "hq.send.txt").write_text(text)
-        _wait(lambda: looking(lambda: len(_model_calls(evidence, "srv")) >= 2),
-              "srv's second request", 120)
-        rows = _model_calls(evidence, "srv")
-        (evidence / "srv.model-rows.json").write_text(json.dumps(rows, indent=1))
-        (evidence / "writer-actions.txt").write_text("\n".join(asked) + "\n")
-        assert not any(row.get("desync") for row in rows)
-        assert "interrupt is not permitted for you there" in text, text
-        assert rows[1]["tool_results"] == 1 and "stepdone" in rows[1]["last_user"]
-        assert "[peer message from" not in rows[1]["last_user"]
-        assert "A message from a paired peer" not in rows[1]["last_user"]
-        _says(srv_tui, "Finished the step.", "srv's turn finishing", 60)
-        assert len(_model_calls(evidence, "srv")) == 2
 
 
 def _follow(world, alias, body, *args, wait):

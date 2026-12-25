@@ -77,6 +77,8 @@ use crate::infrastructure::runtime::turn_driver::{TurnDriver, TurnViewState, Use
 // module so it can use the private team/approval/surface machinery.
 #[path = "attach_keys.rs"]
 pub(super) mod attach_keys;
+#[path = "attach_room.rs"]
+pub(super) mod attach_room;
 
 // Story 26.7: the decision port a try-it run answers through; inert in every other client.
 #[path = "attach_replay.rs"]
@@ -2247,6 +2249,7 @@ pub async fn run_attached(
     // Story 26.3 — the paired conversation: its requests are frames the daemon judges at
     // dispatch (writer lease, same host); a read-only client holds no drafts it can send.
     crate::adapters::tui::conversation_ui::set_writer(&mut state, !read_only);
+    attach_room::AttachedRoom::attach(&mut state, !read_only, &frame_tx);
     if read_only {
         // AC6 #2 — one-time, never-silent notice.
         notifications::info(
@@ -2324,6 +2327,7 @@ pub async fn run_attached(
                 permission_mode,
                 &attach_info,
             );
+            attached_chrome.room.paint(f, &state);
         });
         if rendered.is_some() {
             after_attached_draw(&mut state, drawn.is_ok());
@@ -2394,6 +2398,9 @@ pub async fn run_attached(
                     }
                 }
                 Some(Ok(Event::Paste(text))) => {
+                    if attached_chrome.room.paste(&mut state, &frame_tx, &text) {
+                        continue;
+                    }
                     let pending = false;
                     attached_chrome
                         .paste(&mut state, &text, pending, workspace)
@@ -2577,6 +2584,9 @@ pub async fn run_attached(
                         crate::adapters::tui::handlers::recipient_actions::apply_context_state(
                             &mut state, selected_item_ids, inventory, show_inventory,
                         );
+                    }
+                    Ok(Some(frame)) if attach_room::is_room_frame(&frame) => {
+                        attached_chrome.room.apply(&mut state, &frame_tx, &frame);
                     }
                     // AttachAck/History are not expected post-handshake; ignore.
                     Ok(Some(_)) => {}

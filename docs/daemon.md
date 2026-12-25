@@ -28,24 +28,37 @@ session_wakes = 20
 
 [tools.config.conversation.peers."<peer id>"]
 accept = "hold"       # hold (default), allow, or refuse
-can_interrupt = false # accepted but inert: interrupt cancellation is not available
+can_interrupt = false # true: this peer's interrupt stops the exact running step first
 agent_sends = false   # local agent's permission to send to this peer, default false
 ```
 
 Use the peer ID, not its alias, for the policy key. `allow` permits automatic
-queueing. A peer interrupt never cancels a running step: it is refused as not
-permitted whatever `can_interrupt` says, and a profile that sets it to `true`
-raises one fixed notice that the setting has no effect. `hold` parks unsolicited
+queueing. `can_interrupt = true` lets that paired peer's `interrupt` message stop
+the step that was running when it arrived (it is independent of `accept`, and a
+`refuse` rule never interrupts); a profile that sets it for any peer raises one fixed
+notice saying so, told once to the attached writer and logged. A permitted peer can
+interrupt again and again (at most the message limits allow), and the permission is read
+once when the daemon composes: removing the key takes a restart, while `peer revoke` acts at
+once. A permitted peer can also stop a turn that carries another peer's message. Without it an interrupt is refused as not permitted and the step
+finishes. Expiry and revocation are checked again at the moment of cancelling (an interrupt that would expire before the cleanup can end is refused as expired and cancels nothing), and an
+interrupt between local sessions is always refused. `hold` parks unsolicited
 content for the writer; `refuse` refuses it. An unlisted peer defaults to hold
 with no agent-send permission. Sender consent is enforced
 separately; without an enforcing consent manager conversation is refused.
 A local agent's `converse_with_peer` tool also needs `agent_sends` for its
 target and ordinary tool permission; the operator's `peer send` does not need
-that agent permission. A message the agent sends is not shown on the writer's
-Stage or thread; only the operator's own sends are. Peer text is attributed, untrusted content, not
-approval or permission.
+that agent permission. What the agent sends is shown to the attached writer, and to
+nobody else: one Stage line for the newest, `agent -> srv [steer] queued 3s`, one notice
+when a send ends held, refused, expired, not sent, unknown or answered (once per state,
+and none for what was already there when you attached). A send refused before an attempt
+exists (the agent's tool call is turned away) shows no line; `/sessions` lists what you
+sent, not what your agent sent. The read is body-free (peer alias, kind, mode, the receipt in words and its age) and keeps
+only the newest eight sends in memory, so a daemon restart forgets the display (the
+sender's record keeps the attempts). A read-only attachment and a stale writer are told
+there is nothing to follow; a Peer-tier attachment is refused. Peer text is attributed,
+untrusted content, not approval or permission.
 
-When enabled, protocol 20 has trusted-local current-writer frames to list
+When enabled, the attach protocol (version 21) has trusted-local current-writer frames to list
 held messages and release or discard one. Decisions are tied to the listed
 generation, and release rechecks pairing authority; stale, expired, revoked,
 or otherwise invalid releases are refused. Read-only, non-writer and peer-tier

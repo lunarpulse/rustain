@@ -1716,3 +1716,39 @@ pub(super) mod two_daemons {
         .expect("bounded");
     }
 }
+
+/// The scheduler waits for the cancelled generation itself. Another turn already queued on the
+/// turn lock (here: held by the test) is irrelevant to whether the cleanup was clean, and its
+/// running whole first must not make the bound pass.
+#[tokio::test]
+async fn the_cleanup_proof_waits_for_the_cancelled_generation_not_for_the_turn_lock() {
+    use super::rap_inbound::DaemonSessionTurns;
+    let dir = tempfile::tempdir().unwrap();
+    let server = bare_server(dir.path());
+    let turns = DaemonSessionTurns::new(Arc::downgrade(&server));
+    // Another turn took the lock the moment the cancelled one released it.
+    let other_turn = server.turn_serial.lock().await;
+
+    let waiting = {
+        let turns = DaemonSessionTurns::new(Arc::downgrade(&server));
+        tokio::spawn(async move { turns.turn_ended(5).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "generation 5 has not ended yet");
+    server.note_generation_ended(5);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("it does not wait for the turn lock")
+            .unwrap(),
+        "a clean end of the generation is proof"
+    );
+    drop(other_turn);
+
+    // An unproved cleanup of that very generation is still read, and only that one.
+    server.note_unproved_cleanup(7);
+    server.note_generation_ended(7);
+    assert!(!turns.turn_ended(7).await);
+    server.note_generation_ended(8);
+    assert!(turns.turn_ended(8).await);
+}

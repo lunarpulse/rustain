@@ -61,7 +61,12 @@ pub(super) struct ConversationSession {
     /// and the model's tool both send through it.
     #[cfg(target_os = "linux")]
     local_link: OnceLock<Arc<crate::adapters::local_sessions::link::LocalLink>>,
+    /// What this session's model has sent to paired peers, read from the paired link.
+    agent_sends: OnceLock<AgentSends>,
 }
+
+/// Reads the newest sends of the session's model to paired peers (body-free).
+pub type AgentSends = Arc<dyn Fn() -> Vec<crate::adapters::rap::AgentSend> + Send + Sync>;
 
 /// The answered hook of the writer's surface. A paired peer's record is told through the
 /// paired composition's route and a local session's through the local one; a kind without
@@ -142,6 +147,7 @@ impl AttachServer {
                 replaced: OnceLock::new(),
                 #[cfg(target_os = "linux")]
                 local_link: OnceLock::new(),
+                agent_sends: OnceLock::new(),
             }
         });
         (
@@ -180,6 +186,17 @@ impl AttachServer {
         &self,
     ) -> Option<Arc<ReceiptPublisher>> {
         self.conversation_session.get()?.publisher.get().cloned()
+    }
+
+    /// Hand `notice` to the next attached writer, once for the daemon's life: a later call is
+    /// ignored, and so is one after a writer has been told.
+    pub fn queue_writer_notice(&self, notice: &str) {
+        if !self
+            .writer_notice_queued
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.writer_notice.lock() = Some(notice.to_owned());
+        }
     }
 
     /// Claim the session for the paired composition: `true` once. A second paired
@@ -253,6 +270,22 @@ impl AttachServer {
         self.conversation_session
             .get()
             .is_some_and(|session| session.local_link.set(link).is_ok())
+    }
+
+    /// Keep the paired link's read of the model's sends: `true` once, and only on a daemon
+    /// that has a receiver.
+    pub fn bind_agent_sends(&self, reader: AgentSends) -> bool {
+        self.conversation_session
+            .get()
+            .is_some_and(|session| session.agent_sends.set(reader).is_ok())
+    }
+
+    /// The newest sends of this session's model to paired peers; `None` when no paired
+    /// link is bound (so there is nothing to show).
+    #[must_use]
+    pub fn agent_sends(&self) -> Option<Vec<crate::adapters::rap::AgentSend>> {
+        let reader = self.conversation_session.get()?.agent_sends.get()?;
+        Some(reader())
     }
 
     /// The local sessions' sender; `None` unless the daemon opted in and composed it.

@@ -416,10 +416,9 @@ impl ConversationTurnPort for DaemonSessionTurns {
         let Some(server) = self.server.upgrade() else {
             return false;
         };
-        // The turn lock is held until the turn has settled; what it says about
-        // cleanup is the outcome the cancelled generation itself recorded.
-        drop(server.turn_serial.lock().await);
-        !server.cleanup_unproved(generation)
+        // The cancelled generation's own end, not the turn lock: another turn already
+        // waiting for it would run whole first and the bound would pass on a clean cleanup.
+        server.generation_cleanup_proved(generation).await
     }
 
     async fn start_turn(&self) -> bool {

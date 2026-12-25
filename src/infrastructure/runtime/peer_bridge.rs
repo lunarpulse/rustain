@@ -1041,6 +1041,64 @@ struct OwnerCore {
     holds: HoldTable,
 }
 
+/// The room link's way onto the daemon's transport (Story 28.1, AD-2803): one signed frame to
+/// one room route, dialed for that frame alone.
+///
+/// This is the whole of what rooms add to the transport's surface. The route reaches
+/// `send_room_frame` as an argument and is never stored: the pin list, the pairing journal,
+/// the saved routes and the transport's own address table do not learn it. Only the room
+/// module can make a [`crate::adapters::shared_room::RoomRoute`], so no other caller can use
+/// that method.
+#[cfg(all(unix, feature = "p2p"))]
+pub struct IrohRoomTransport(pub std::sync::Arc<crate::adapters::iroh::IrohPeerTransport>);
+
+#[cfg(all(unix, feature = "p2p"))]
+#[async_trait::async_trait]
+impl crate::adapters::shared_room::RoomTransport for IrohRoomTransport {
+    async fn send_room(
+        &self,
+        route: &crate::adapters::shared_room::RoomRoute,
+        envelope: crate::domain::models::AgentEnvelope<serde_json::Value>,
+    ) -> Result<crate::domain::models::FrameVerdict, crate::domain::ports::PeerTransportError> {
+        self.0.send_room_frame(route, envelope).await
+    }
+}
+
+/// The relay a promoted pairing agreed with a peer, read from the files on each call.
+#[cfg(all(unix, feature = "p2p"))]
+pub struct WorkspacePairedRoutes {
+    workspace: std::path::PathBuf,
+}
+
+#[cfg(all(unix, feature = "p2p"))]
+impl WorkspacePairedRoutes {
+    #[must_use]
+    pub fn new(workspace: std::path::PathBuf) -> Self {
+        Self { workspace }
+    }
+}
+
+#[cfg(all(unix, feature = "p2p"))]
+impl crate::adapters::shared_room::PairedRoutes for WorkspacePairedRoutes {
+    fn paired_relay(&self, peer: &PeerId) -> Option<String> {
+        // Exactly the pairing the union decision names, and the route that pairing agreed:
+        // an operator pin or an unpromoted ceremony names no relay for a room.
+        peer_authority::paired_with(&self.workspace, peer)?;
+        let relay = crate::adapters::relay_config::load_workspace_relay_config(
+            &crate::infrastructure::paths::workspace_relay_config_path(&self.workspace),
+        )
+        .mode();
+        let relay_set = crate::adapters::relay_config::relay_url_set(&relay);
+        let dial_map = peer_authority::dial_map(&self.workspace, &relay_set);
+        if !dial_map.is_pairing_route(peer) {
+            return None;
+        }
+        crate::domain::services::peer_reach_filter::relay_urls_of(dial_map.get(peer)?)
+            .into_iter()
+            .next()
+    }
+}
+
 /// A grant's lease staged for one probe: what the probe needs of it.
 #[cfg(all(unix, feature = "p2p"))]
 struct StagedLease {
@@ -6498,5 +6556,93 @@ mod send_tests {
         // It still crosses the local socket intact.
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains("the secret plan"));
+    }
+}
+
+/// The relay a promoted pairing agreed, as the room link hands it to the transport.
+#[cfg(all(test, unix, feature = "p2p"))]
+mod room_route_tests {
+    use super::*;
+    use crate::adapters::relay_config::{load_workspace_relay_config, relay_url_set};
+    use crate::adapters::shared_room::PairedRoutes as _;
+    use crate::domain::services::pairing::Hex;
+    use crate::domain::services::peer_reach_filter::canonical_relay_url;
+
+    const RELAY: &str = "https://relay.example/";
+
+    fn public(seed: u8) -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes()
+    }
+
+    fn peer(seed: u8) -> PeerId {
+        PeerId::from_public_key(&public(seed)).expect("a peer id")
+    }
+
+    fn workspace_with_relay(relays: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("workspace");
+        let path = crate::infrastructure::paths::workspace_relay_config_path(dir.path());
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &path,
+            serde_json::json!({ "mode": "configured", "relays": relays }).to_string(),
+        )
+        .expect("relay.json");
+        dir
+    }
+
+    fn pair(workspace: &std::path::Path, seed: u8, relay: &str) {
+        let journal = Pairings::for_workspace(workspace);
+        let ceremony = Hex([1; 16]);
+        journal
+            .begin_pending_routed(ceremony, "srv", Hex(public(seed)), Some(relay.to_owned()))
+            .expect("pending");
+        journal.commit(&ceremony).expect("commit");
+    }
+
+    /// The string the pairing gives is the string the relay set and the transport's
+    /// `allows` compare: the canonical form, in the operator's set.
+    #[test]
+    fn the_paired_relay_is_written_as_the_relay_set_names_it() {
+        let dir = workspace_with_relay(&[RELAY]);
+        pair(dir.path(), 7, RELAY);
+        let routes = WorkspacePairedRoutes::new(dir.path().to_path_buf());
+
+        let relay = routes.paired_relay(&peer(7)).expect("a pairing relay");
+
+        let mode = load_workspace_relay_config(
+            &crate::infrastructure::paths::workspace_relay_config_path(dir.path()),
+        )
+        .mode();
+        assert!(relay_url_set(&mode).contains(&relay), "{relay}");
+        assert_eq!(canonical_relay_url(&relay).as_deref(), Some(relay.as_str()));
+        assert_eq!(relay, RELAY);
+    }
+
+    #[test]
+    fn only_a_promoted_pairing_names_a_relay() {
+        let dir = workspace_with_relay(&[RELAY]);
+        pair(dir.path(), 7, RELAY);
+        let routes = WorkspacePairedRoutes::new(dir.path().to_path_buf());
+
+        assert!(routes.paired_relay(&peer(8)).is_none(), "a stranger");
+        let other = tempfile::tempdir().expect("workspace");
+        let none = WorkspacePairedRoutes::new(other.path().to_path_buf());
+        assert!(none.paired_relay(&peer(7)).is_none(), "no pairing here");
+    }
+
+    /// A promoted pairing's relay is the pairing's own exception to the operator's set: the
+    /// dial map keeps it for that peer (26.2), so it is given here. A room frame cannot use
+    /// it to open a connection the ordinary route could not: `send_room_frame` asks the
+    /// transport's `allows`, which passes only an operator relay or the relay the owner staged
+    /// for this peer at its current pairing revision (the room_boundary case
+    /// `production_send` pins the refusal at the dial).
+    #[test]
+    fn a_pairing_relay_outside_the_configured_set_is_the_pairings_own_exception() {
+        let dir = workspace_with_relay(&["https://configured.example/"]);
+        pair(dir.path(), 7, RELAY);
+        let routes = WorkspacePairedRoutes::new(dir.path().to_path_buf());
+        assert_eq!(routes.paired_relay(&peer(7)).as_deref(), Some(RELAY));
     }
 }

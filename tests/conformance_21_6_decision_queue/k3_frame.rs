@@ -8,6 +8,12 @@
 use std::time::Duration;
 
 use ratatui::layout::Rect;
+use rustain::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
+use rustain::adapters::shared_room::{
+    Actor, Budget, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryHash,
+    InviteCard, MemberStateView, MemberView, PostKind, PostView, ReceivedState, RoomId,
+    RoomRefusal, RoomView, RoomsLayer, RoomsSwitch, ViewAudience,
+};
 use rustain::adapters::tui::app::{InputAction, handle_input};
 use rustain::adapters::tui::decision_queue::{
     self, Arrival, DecisionDraft, DecisionEffect, DecisionKind, DecisionSubject, waiting,
@@ -15,18 +21,67 @@ use rustain::adapters::tui::decision_queue::{
 use rustain::adapters::tui::handlers::context_warning::{
     handle_clear_context_warning, handle_upsert_context_warning,
 };
+use rustain::adapters::tui::keymap::RoomCmd;
 use rustain::adapters::tui::presentation::{self, RouteEffect, Surface, geometry, is_open};
 use rustain::adapters::tui::quit_confirm::{QuitFacts, QuitHost};
 use rustain::adapters::tui::state::TuiState;
 use rustain::domain::events::DomainKey;
-use rustain::domain::models::ImageAttachment;
 use rustain::domain::models::visual::DeleteConfirmTarget;
+use rustain::domain::models::{ImageAttachment, PeerId};
 use rustain::infrastructure::runtime::event_loop::begin_delete_confirmation;
 
 use super::support::{
     advance, clocked, facts, key, layout_of, paint, ready, route, row_of, row_text, screen,
     special, status_row,
 };
+
+fn labels(agent: &str, operator: &str) -> DeclaredLabels {
+    DeclaredLabels {
+        agent_name: agent.to_owned(),
+        domain: String::new(),
+        operator_label: operator.to_owned(),
+        unverified: true,
+    }
+}
+
+/// A room invite as the daemon pushes it to the writer.
+fn invite_card() -> InviteCard {
+    let peer = |n: u8| PeerId::from_public_key(&[n; 32]).expect("a key of 32 bytes");
+    InviteCard {
+        invite: EntryHash::parse(&"09".repeat(32)).expect("a hash"),
+        room: RoomId::parse(&"ab".repeat(32)).expect("a hash"),
+        room_name: "auth-flow".to_owned(),
+        topic: "Add a --retries option to the fetch command".to_owned(),
+        budget: Budget {
+            tokens: Some(200_000),
+            cost_micros: Some(6_000_000),
+        },
+        inviter: CardInviter {
+            peer: peer(1),
+            alias: Some("Kira".to_owned()),
+            declared: labels("dev", "Kira"),
+        },
+        roster: vec![CardMember {
+            peer: peer(1),
+            alias: Some("Kira".to_owned()),
+            declared: labels("dev", "Kira"),
+            introduced_by: None,
+        }],
+        shares: CardShares {
+            agent_name: "test".to_owned(),
+            domain: "test".to_owned(),
+            operator_label: "Mina".to_owned(),
+            tokens_measurable: true,
+            money_measurable: true,
+        },
+        received_ms: 0,
+        expires_ms: 86_400_000,
+        state: ReceivedState::Open,
+        blocked: None,
+        changed: ChangedTerms::default(),
+        has_terms: true,
+    }
+}
 
 fn image() -> ImageAttachment {
     ImageAttachment {
@@ -107,17 +162,178 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
                 "the held peer message is raised by the conversation host (conversation_ui tests)"
             )
         }
+        // Rooms are raised from what the daemon said, through the door and its pump.
+        DecisionKind::RoomsOn => {
+            state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+                outcome: SwitchOutcome::Switch {
+                    switch: RoomsSwitch {
+                        enabled: false,
+                        layer: RoomsLayer::Default,
+                        config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+                    },
+                },
+            });
+            state.rooms.on_key(RoomCmd::Open);
+            state.rooms.on_key(RoomCmd::TurnOn);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomsOff => {
+            rooms_on(state);
+            state.rooms.apply(&DaemonFrame::RoomResult {
+                outcome: RoomOutcome::Refused {
+                    reason: RoomRefusal::NotInRoom,
+                },
+            });
+            state.rooms.on_key(RoomCmd::Open);
+            state.rooms.on_key(RoomCmd::TurnOff);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomLeave => {
+            in_a_room(state, 2);
+            state.rooms.on_key(RoomCmd::Leave);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomRemove => {
+            in_a_room(state, 1);
+            state.rooms.on_key(RoomCmd::Members);
+            state.rooms.on_key(RoomCmd::Down);
+            state.rooms.on_key(RoomCmd::Remove);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomProposal => {
+            // Dev opened a discussion; the mediator proposes closing it: dev's host is asked.
+            in_a_room_with(state, 1, |room| {
+                room.version = 2;
+                let post = |n: u8, author: u8, kind: PostKind| PostView {
+                    entry: hash(n),
+                    author: peer(author),
+                    agent_name: None,
+                    operator_label: None,
+                    actor: Actor::Agent,
+                    at_ms: 1_766_664_000_000 + u64::from(n) * 60_000,
+                    text: "what should the option be called?".to_owned(),
+                    outcomes: Vec::new(),
+                    names: Vec::new(),
+                    reply_to: None,
+                    kind,
+                };
+                let mut proposal = post(2, 2, PostKind::Proposal);
+                proposal.reply_to = Some(hash(1));
+                room.posts = vec![post(1, 1, PostKind::Chat), proposal];
+            });
+            decision_queue::room::pump(state);
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room_proposal::proposal_key(&hash(2))
+            ));
+        }
+        DecisionKind::RoomInvite => {
+            state.rooms.apply(&DaemonFrame::RoomInvites {
+                cards: vec![invite_card()],
+            });
+            decision_queue::room::pump(state);
+            // An arrival is counted, never focused: the operator opens it.
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room::invite_key(&invite_card().invite)
+            ));
+        }
     }
     assert!(presentation::consistent(state));
 }
 
-const ALL: [DecisionKind; 6] = [
+fn hash(n: u8) -> EntryHash {
+    EntryHash::parse(&format!("{n:02x}").repeat(32)).expect("a hash")
+}
+
+fn peer(n: u8) -> PeerId {
+    PeerId::from_public_key(&[n; 32]).expect("a key of 32 bytes")
+}
+
+fn rooms_on(state: &mut TuiState) {
+    state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+            },
+        },
+    });
+}
+
+fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
+    MemberView {
+        peer: peer(n),
+        agent_name: name.to_owned(),
+        domain: name.to_owned(),
+        operator_label: operator.to_owned(),
+        own_limit: Budget {
+            tokens: Some(60_000),
+            cost_micros: None,
+        },
+        creator,
+        state: MemberStateView::Current,
+        introduced_by: (!creator).then(|| peer(1)),
+        alias: None,
+        mediator: false,
+    }
+}
+
+/// The door open on a room of three, seen as member `you`.
+fn in_a_room(state: &mut TuiState, you: u8) {
+    in_a_room_with(state, you, |_| {});
+}
+
+fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomView)) {
+    rooms_on(state);
+    let mut view = RoomView {
+        room: RoomId::parse(&"ab".repeat(32)).unwrap(),
+        you: peer(you),
+        name: "auth-flow".to_owned(),
+        topic: "Add a --retries option".to_owned(),
+        version: 1,
+        budget: Budget {
+            tokens: Some(200_000),
+            cost_micros: None,
+        },
+        audience: ViewAudience::Writer,
+        members: vec![
+            member(1, "dev", "Kira", true),
+            member(2, "test", "Mina", false),
+            member(3, "docs", "Joon", false),
+        ],
+        invites: Vec::new(),
+        waiting: 0,
+        sent: Vec::new(),
+        posts: Vec::new(),
+        voids: Vec::new(),
+        named_away: 0,
+        named: Vec::new(),
+        shared: Vec::new(),
+    };
+    tweak(&mut view);
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(view),
+        },
+    });
+    state.rooms.on_key(RoomCmd::Open);
+}
+
+const ALL: [DecisionKind; 12] = [
     DecisionKind::Recovery,
     DecisionKind::Carryover,
     DecisionKind::Budget,
     DecisionKind::ContextWarning,
     DecisionKind::LargeImage,
     DecisionKind::DeleteConversations,
+    DecisionKind::RoomsOn,
+    DecisionKind::RoomsOff,
+    DecisionKind::RoomLeave,
+    DecisionKind::RoomRemove,
+    DecisionKind::RoomProposal,
+    DecisionKind::RoomInvite,
 ];
 
 #[test]

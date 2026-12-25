@@ -25,7 +25,7 @@
 //! [`ConversationHost`] refuses every conversation frame, and the daemon composes
 //! none until slice 6.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -40,10 +40,10 @@ use super::wire::{AgentSigner, entry_hash};
 use crate::adapters::conversation::attempts::{AttemptTracker, ReceiptClaim};
 pub use crate::adapters::conversation::attempts::{Observation, Observed};
 use crate::domain::models::conversation_delivery::{
-    AskAddressee, AskHandle, AttemptId, ConversationItem, Cursor, DeliveryIntent, DeliveryMode,
-    DeliveryReceipt, DestinationBinding, GrantId, ItemParts, LastConfirmed, LocalAuthor,
-    LocalPrincipal, MessageId, NotSentReason, Origin, Principal, PrincipalKey, ReadHandle,
-    RefusalReason, SendHandle, SessionIncarnation, ThreadId, WatchResult,
+    AskAddressee, AskHandle, AttemptId, AttemptIntent, ConversationItem, Cursor, DeliveryIntent,
+    DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, ItemParts, LastConfirmed,
+    LocalAuthor, LocalPrincipal, MessageId, NotSentReason, Origin, Principal, PrincipalKey,
+    ReadHandle, RefusalReason, SendHandle, SessionIncarnation, ThreadId, WatchResult,
 };
 use crate::domain::models::{
     AgentEnvelope, AgentId, CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply,
@@ -362,6 +362,26 @@ struct Lane {
     position: FeedPosition,
 }
 
+/// How many of its model's newest sends a link remembers for the writer's display.
+pub const MAX_AGENT_SENDS: usize = 8;
+
+/// One message this session's model sent to a paired peer, body-free: who, which message,
+/// what kind, how, and what the sender's own record says became of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSend {
+    /// The sender-side attempt: one send, whatever its peer is called later.
+    pub attempt: AttemptId,
+    pub peer: PeerId,
+    pub message: MessageId,
+    pub kind: AttemptIntent,
+    pub mode: DeliveryMode,
+    /// The latest receipt of the record; `None` while no verdict is known.
+    pub receipt: Option<DeliveryReceipt>,
+    /// Evidence that arrived after the attempt turned `unknown`.
+    pub late: Option<DeliveryReceipt>,
+    pub created_unix_ms: u64,
+}
+
 /// The sending half: negotiation, durable intent, one signed write, and the
 /// mapping of everything the receiver says back onto the seven receipts.
 pub struct ConversationLink {
@@ -373,6 +393,9 @@ pub struct ConversationLink {
     lanes: parking_lot::Mutex<HashMap<PeerId, Arc<Mutex<Lane>>>>,
     attempts: Arc<AttemptTracker>,
     counter: AtomicU64,
+    /// The attempts this link's model began, newest last: memory only, bounded, ids only.
+    /// What the writer reads of them comes from the sender record.
+    agent_attempts: parking_lot::Mutex<VecDeque<AttemptId>>,
 }
 
 fn random_id(prefix: &str) -> String {
@@ -432,7 +455,40 @@ impl ConversationLink {
             wall_ms,
             lanes: parking_lot::Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
+            agent_attempts: parking_lot::Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// The newest sends of this session's model to paired peers, newest first and at most
+    /// `limit` (and [`MAX_AGENT_SENDS`]). The operator's own sends are not among them.
+    #[must_use]
+    pub fn recent_agent_sends(&self, limit: usize) -> Vec<AgentSend> {
+        let ids: Vec<AttemptId> = self
+            .agent_attempts
+            .lock()
+            .iter()
+            .rev()
+            .take(limit.min(MAX_AGENT_SENDS))
+            .cloned()
+            .collect();
+        ids.iter()
+            .filter_map(|id| {
+                let record = self.attempts.record(id)?;
+                let Principal::Paired { peer, .. } = record.destination.principal else {
+                    return None;
+                };
+                Some(AgentSend {
+                    attempt: record.id,
+                    peer,
+                    message: record.message,
+                    kind: record.intent,
+                    mode: record.mode,
+                    receipt: record.receipt,
+                    late: record.late,
+                    created_unix_ms: record.created_unix_ms,
+                })
+            })
+            .collect()
     }
 
     #[must_use]
@@ -561,6 +617,7 @@ impl ConversationLink {
             .await
             .map_err(SubmitError::NotSent)?;
         let preflight = SubmitError::NotSent(NotSentReason::Preflight);
+        let request_author = request.author.clone();
         let thread = match (&request.intent, request.thread) {
             (DeliveryIntent::Reply(parent), _) => parent.thread.clone(),
             (_, Some(thread)) => thread,
@@ -580,6 +637,13 @@ impl ConversationLink {
         .map_err(|_| preflight)?;
         let handle = SendHandle::authorize(destination);
         let attempt = self.submit_item(&handle, item).await?;
+        if matches!(request_author, LocalAuthor::Agent) {
+            let mut ring = self.agent_attempts.lock();
+            ring.push_back(attempt.clone());
+            while ring.len() > MAX_AGENT_SENDS {
+                ring.pop_front();
+            }
+        }
         Ok(Submitted {
             attempt,
             thread,
@@ -1171,5 +1235,166 @@ mod validity_tests {
             59_750
         );
         assert_eq!(remaining_validity_ms(1_000, Duration::from_secs(5)), 0);
+    }
+}
+
+#[cfg(test)]
+mod agent_send_tests {
+    use super::*;
+    use crate::adapters::conversation_attempt_store::FileAttemptStore;
+    use crate::domain::models::PathObservation;
+    use crate::domain::models::conversation_delivery::WatchRefusal;
+    use crate::domain::ports::PeerAddress;
+
+    struct Host {
+        peer: PeerId,
+    }
+
+    #[async_trait]
+    impl ConversationHost for Host {
+        fn local(&self) -> LocalPrincipal {
+            LocalPrincipal::parse("a").unwrap()
+        }
+        fn incarnation(&self) -> SessionIncarnation {
+            SessionIncarnation::from_bytes([1; 16])
+        }
+        async fn paired(&self, peer: &PeerId) -> Option<PairedPeer> {
+            (*peer == self.peer).then(|| PairedPeer {
+                alias: "b".into(),
+                generation: 1,
+                grant: GrantId::parse("g1").unwrap(),
+            })
+        }
+        fn receives_from(&self, _: &PeerId) -> bool {
+            true
+        }
+        fn sends_to(&self, _: &PeerId) -> bool {
+            true
+        }
+        fn agent_may_send(&self, _: &PeerId) -> bool {
+            true
+        }
+        async fn arrival(&self, _: ContentArrival) -> ArrivalVerdict {
+            ArrivalVerdict::Unavailable
+        }
+        fn register_ask(&self, _: AskHandle, _: u64) -> Result<(), RefusalReason> {
+            Ok(())
+        }
+        fn reply_accepted(&self, _: &AskHandle) {}
+        async fn peer_revoked(&self, _: &PeerId) {}
+        fn reply_wanted(&self) -> Vec<(AskHandle, AskAddressee)> {
+            Vec::new()
+        }
+        fn watch(&self, _: &ReadHandle, _: Option<&Cursor>) -> WatchResult {
+            WatchResult::Refused(WatchRefusal::StaleHandle)
+        }
+    }
+
+    /// Answers a hello with an offer and any content with `queued`.
+    struct Queues;
+
+    #[async_trait]
+    impl PeerTransport for Queues {
+        fn local_address(&self) -> Result<PeerAddress, PeerTransportError> {
+            PeerAddress::from_bytes(vec![1])
+        }
+        async fn dial(&self, _: &PeerId) -> Result<(), PeerTransportError> {
+            Ok(())
+        }
+        async fn send_to(
+            &self,
+            _: &PeerId,
+            envelope: AgentEnvelope<Value>,
+        ) -> Result<FrameVerdict, PeerTransportError> {
+            let answer = if envelope.body["op"] == "hello" {
+                Answer::Offer {
+                    v: WIRE_VERSION,
+                    to: envelope.signer.peer_id.as_str().to_owned(),
+                    incarnation: SessionIncarnation::from_bytes([5; 16]),
+                    grant: GrantId::parse("g1").unwrap(),
+                }
+            } else {
+                Answer::Verdict {
+                    v: WIRE_VERSION,
+                    receipt: DeliveryReceipt::Queued,
+                }
+            };
+            Ok(FrameVerdict::accepted(PathObservation::Direct).with_answer(answer.encode()))
+        }
+        fn inbound(
+            &self,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<crate::domain::ports::InboundFrame>,
+            PeerTransportError,
+        > {
+            Err(PeerTransportError::InboundUnavailable)
+        }
+        async fn shutdown(&self) -> Result<(), PeerTransportError> {
+            Ok(())
+        }
+    }
+
+    fn request(peer: &PeerId, author: LocalAuthor, body: &str) -> SendRequest {
+        SendRequest {
+            peer: peer.clone(),
+            author,
+            thread: None,
+            intent: DeliveryIntent::Ask(AskAddressee::Agent),
+            mode: DeliveryMode::Steer,
+            body: body.to_owned(),
+        }
+    }
+
+    /// Only the model's sends are remembered, once each, with peer, message, kind and mode
+    /// and no text; the record they read from carries what became of each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_send_is_recorded_once_with_peer_message_kind_mode_and_no_body() {
+        let store = tempfile::tempdir().unwrap();
+        let peer = PeerId::from_public_key(&[2; 32]).unwrap();
+        let link = ConversationLink::new(
+            Arc::new(Queues),
+            AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[1; 32])),
+            Arc::new(Host { peer: peer.clone() }),
+            Arc::new(FileAttemptStore::open(store.path()).unwrap()),
+            || chrono::Utc::now().timestamp_millis(),
+        );
+        assert!(link.recent_agent_sends(8).is_empty());
+
+        // The operator's own send is not the model's.
+        let own = link
+            .submit_request(request(&peer, LocalAuthor::Writer, "OPERATOR-TEXT"))
+            .await
+            .expect("sent");
+        assert!(link.recent_agent_sends(8).is_empty());
+
+        let model = link
+            .submit_request(request(&peer, LocalAuthor::Agent, "MODEL-SECRET-TEXT"))
+            .await
+            .expect("sent");
+        // Its receipts arrive on the same record the display reads.
+        let observed = link
+            .observe(&model.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(observed.events[0].receipt, DeliveryReceipt::Queued);
+        let sends = link.recent_agent_sends(8);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].peer, peer);
+        assert_eq!(sends[0].message, model.message);
+        assert_ne!(sends[0].message, own.message);
+        assert_eq!(sends[0].kind, AttemptIntent::Ask);
+        assert_eq!(sends[0].mode, DeliveryMode::Steer);
+        assert_eq!(sends[0].receipt, Some(DeliveryReceipt::Queued));
+        assert!(!format!("{sends:?}").contains("MODEL-SECRET-TEXT"));
+
+        // Bounded: only the newest few are kept.
+        for _ in 0..MAX_AGENT_SENDS + 2 {
+            link.submit_request(request(&peer, LocalAuthor::Agent, "more"))
+                .await
+                .expect("sent");
+        }
+        let sends = link.recent_agent_sends(100);
+        assert_eq!(sends.len(), MAX_AGENT_SENDS);
+        assert_eq!(link.recent_agent_sends(2).len(), 2);
     }
 }

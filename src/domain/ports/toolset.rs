@@ -109,6 +109,14 @@ pub trait ToolSetPort: Send + Sync {
         Ok(())
     }
 
+    /// After a turn was aborted: finish every command process group this tool set started
+    /// and has not seen end (kill the whole group, wait until it is gone). Returns how many
+    /// groups could not be proved gone; the caller treats any as unproved cleanup. The
+    /// default has no commands.
+    async fn settle_commands(&self) -> usize {
+        0
+    }
+
     /// Support downcasting from `dyn ToolSetPort` to concrete types.
     /// Used by infrastructure code that needs adapter-specific methods
     /// (e.g., status panel MCP sub-rows, startup MCP connect).

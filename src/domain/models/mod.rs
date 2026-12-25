@@ -181,6 +181,7 @@ pub use config::{
     SandboxConfig, SearchConfig, SubTaskFailurePolicy, SubagentIsolation, SubagentsConfig,
     ToolProgressConfig,
 };
+pub use config::{RoomsConfig, RoomsSettingSource};
 #[allow(unused_imports)]
 pub use content::{
     ContentBlockType, MAX_TIMELINE_SEGMENTS, ResponseSpan, ResponseSpanBuilder, SpanSegment,
@@ -266,7 +267,8 @@ pub use peer_ticket::{
 #[allow(unused_imports)]
 pub use permission::{
     FileContextProvenance, FileOperation, LIST_SESSIONS_TOOL_NAME, PathAccessType, PermissionMode,
-    PlanApprovalOutcome, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk, risk_for_builtin,
+    PlanApprovalOutcome, ROOM_TOOL_NAME, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk,
+    risk_for_builtin,
 };
 #[allow(unused_imports)]
 pub use plan::{
@@ -424,8 +426,8 @@ pub use tools::{
 };
 #[allow(unused_imports)]
 pub use turn::{
-    InvocationStatus, PartId, ResponseMark, ToolOutput, Turn, TurnId, TurnOrigin, TurnPart,
-    TurnRoute, generate_turn_id, migrate_chat_message_to_turn, tool_call_id_for,
+    InvocationStatus, PartId, ResponseMark, RoomPrincipal, ToolOutput, Turn, TurnId, TurnOrigin,
+    TurnPart, TurnRoute, generate_turn_id, migrate_chat_message_to_turn, tool_call_id_for,
 };
 #[allow(unused_imports)]
 pub use turn_group::{

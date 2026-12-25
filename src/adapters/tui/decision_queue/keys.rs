@@ -19,6 +19,7 @@ use crate::adapters::tui::handlers::clipboard::notify_failure;
 use crate::adapters::tui::keymap::table_card::CardCmd;
 use crate::adapters::tui::keymap::table_overlay::OverlayCmd;
 use crate::adapters::tui::keymap::table_permission::PermissionCmd;
+use crate::adapters::tui::keymap::table_room::RoomCmd;
 use crate::adapters::tui::keymap::{self, CommandId, Context, Host, Key, Resolved};
 use crate::adapters::tui::notification_log::LogFacts;
 use crate::adapters::tui::presentation::text_field::TextField;
@@ -106,6 +107,8 @@ enum Cmd {
     Review,
     /// A card row (consent, question, skill trust, plan, delegation, spawn gate, …).
     Card(CardCmd),
+    /// A room card row (turn rooms on, a room invite).
+    Room(RoomCmd),
 }
 
 fn command_of(id: CommandId) -> Option<Cmd> {
@@ -129,6 +132,7 @@ fn command_of(id: CommandId) -> Option<Cmd> {
         CommandId::Permission(PermissionCmd::DenyWithFeedback) => Cmd::Feedback,
         CommandId::Permission(PermissionCmd::Review) => Cmd::Review,
         CommandId::Card(card) => Cmd::Card(card),
+        CommandId::Room(room) => Cmd::Room(room),
         _ => return None,
     })
 }
@@ -191,6 +195,7 @@ pub(crate) fn context_of(item: &DecisionItem) -> Context {
             Context::DecisionCompose
         }
         DecisionSubject::Ticket(payload) if payload.editing => Context::DecisionCompose,
+        subject if super::room::editing(subject) => Context::DecisionCompose,
         DecisionSubject::Question(payload) if payload.editing => Context::Question,
         DecisionSubject::SkillTrust(payload) if payload.inspecting => Context::SkillTrustInspect,
         _ => item.kind.context(),
@@ -219,6 +224,9 @@ fn payload_mut<'a>(
 /// while it is open (the Deny + feedback field, the question's answer field) and its byte
 /// bound. A frame's keys and paste edit this field and never `state.input_buffer`.
 fn edit_target(subject: &mut DecisionSubject) -> Option<(&mut TextField, usize)> {
+    if matches!(subject, DecisionSubject::RoomInvite(_)) {
+        return super::room::edit_target(subject);
+    }
     match subject {
         DecisionSubject::Permission(payload) => payload
             .feedback
@@ -308,6 +316,7 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
     let kind = item.kind;
     let responder = item.responder;
     let stale = item.is_stale();
+    let closes_on_esc = super::room::esc_closes(item);
     let in_field = field_open(item);
     let reviewing = matches!(&item.subject, DecisionSubject::Permission(p) if p.reviewing)
         || matches!(&item.subject, DecisionSubject::TeamProposal(p) if p.reviewing);
@@ -381,6 +390,11 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
             crate::adapters::tui::pair_ui::escape(state);
             return PaneOutcome::Consumed;
         }
+        // An invite that is void only informs: Esc closes it, nothing is deferred.
+        Some(Cmd::Back | Cmd::Esc) if closes_on_esc => {
+            super::room::close(state, &item_key);
+            return PaneOutcome::Consumed;
+        }
         Some(Cmd::Back) => {
             defer_current(state, &item_key);
             return PaneOutcome::Consumed;
@@ -420,6 +434,11 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
     let Some(command) = command else {
         return PaneOutcome::Consumed;
     };
+    if let Cmd::Room(room) = command {
+        // The room cards answer through the door, which queues the frame for the host.
+        super::room::on_command(state, &item_key, room);
+        return PaneOutcome::Consumed;
+    }
     if pair_rail.is_some() {
         match command {
             Cmd::Yes | Cmd::Card(CardCmd::Yes) => {
@@ -809,6 +828,11 @@ fn field_key(
     };
     let empty = field.is_empty();
     match compose::apply(field, context, key, host, max) {
+        FieldKey::Send if kind == DecisionKind::RoomInvite => {
+            // Keeping a typed limit decides nothing, so it is never inert.
+            super::room::commit_limit(state, item_key);
+            PaneOutcome::Consumed
+        }
         FieldKey::Send => {
             // An empty answer sends nothing; a send inside the inert window is dropped
             // like every deciding key (the field itself types at once).
@@ -838,7 +862,8 @@ fn field_key(
                 Some(DecisionSubject::Question(payload)) => payload.editing = false,
                 Some(DecisionSubject::Ticket(payload)) => payload.editing = false,
                 Some(DecisionSubject::RecipientDraft(payload)) => payload.compose = None,
-                _ => {}
+                Some(subject) => super::room::leave_field(subject),
+                None => {}
             }
             PaneOutcome::Consumed
         }

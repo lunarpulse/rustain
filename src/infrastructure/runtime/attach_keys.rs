@@ -28,6 +28,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
+use super::attach_room::{AttachedRoom, Taken};
 use super::{
     AttachedTeamRequests, ComposerOutcome, SocketTurnDriver,
     attached_composer_key_with_team_requests, open_thread_for_node, preview_line, retractable_rows,
@@ -89,6 +90,8 @@ pub(super) struct AttachedChrome {
     commands: CommandRegistry,
     palette: PaletteRegistry,
     last_slash_filter: Option<String>,
+    /// The room door: its keys, frames and paint (Story 28.1).
+    pub(super) room: AttachedRoom,
 }
 
 impl AttachedChrome {
@@ -98,6 +101,7 @@ impl AttachedChrome {
             commands: CommandRegistry::new(),
             palette: PaletteRegistry::for_host(CommandHost::Attached),
             last_slash_filter: None,
+            room: AttachedRoom::new(),
         }
     }
 
@@ -225,6 +229,7 @@ fn attached_description(commands: &CommandRegistry, name: &str) -> String {
                 "quit" => "Leave this client (asks first when work is in flight)",
                 "notifications" => "Open the notification log",
                 "pair" => "Pair with a server agent: paste its link",
+                "rooms" => "Open the room, or the door to turn rooms on and create one",
                 "detach" => "Detach this client; the daemon and its work keep running",
                 _ => "",
             }
@@ -428,8 +433,16 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
             )
             || matches!(
                 item.kind,
-                DecisionKind::Consolidation | DecisionKind::TeamRetract | DecisionKind::Pair
+                DecisionKind::Consolidation
+                    | DecisionKind::TeamRetract
+                    | DecisionKind::Pair
+                    | DecisionKind::RoomsOn
+                    | DecisionKind::RoomsOff
+                    | DecisionKind::RoomLeave
+                    | DecisionKind::RoomRemove
             ) && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
+            || item.kind == DecisionKind::RoomInvite
+                && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'l' | 'L'))
             || item.kind == DecisionKind::ReplyArrived
                 && matches!(key.code, KeyCode::Enter | KeyCode::Char('x' | 'X'))
             || item.kind == DecisionKind::TeamProposal
@@ -451,8 +464,25 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
     answer && (key.kind != KeyEventKind::Press || !key.modifiers.is_empty())
 }
 
-/// The attached key front door. Called by `run_attached` for every key event.
+/// The attached key front door. Called by `run_attached` for every key event. After each key
+/// the room cards are brought in line and what they queued (a card answer, a door command)
+/// is sent.
 pub(super) async fn handle_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
+    let flow = route_attached_key(ctx, key).await;
+    AttachedRoom::pump(ctx.state, ctx.frame_tx);
+    flow
+}
+
+async fn route_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
+    match ctx
+        .chrome
+        .room
+        .key(ctx.state, ctx.read_only, ctx.frame_tx, &key)
+    {
+        Taken::Handled => return KeyFlow::Continue,
+        Taken::Quit => return request_quit(ctx),
+        Taken::Not => {}
+    }
     if invalid_decision_key(ctx.state, key)
         || crate::adapters::tui::thread_inspector::ignores_raw_key(ctx.state, &key)
         || crate::adapters::tui::mission_control::keys::ignores_raw_key(ctx.state, &key)
@@ -1332,6 +1362,7 @@ async fn leader_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
             );
         }
         LeaderCmd::Detach => return KeyFlow::Detach,
+        LeaderCmd::Rooms => ctx.chrome.room.open(ctx.state, ctx.frame_tx),
         // The shared boundary intercepts Ctrl+Q before dismissing a legacy menu.
         LeaderCmd::QuitRequest => return request_quit(ctx),
         // Portable multiline send: the same path as Enter, exactly once.
@@ -1600,6 +1631,8 @@ enum LocalSlash {
     Notifications,
     /// `/pair`: the pairing frame, empty and waiting for a paste (Story 26.2).
     Pair,
+    /// `/rooms`: the shared-room door, the same as `Ctrl+X o` (Story 28.1).
+    Rooms,
     /// `/talk <alias>`: a paired peer's conversation (Story 26.3).
     Talk(Option<String>),
     /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
@@ -1617,6 +1650,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "quit" => Some(LocalSlash::Quit),
         "notifications" => Some(LocalSlash::Notifications),
         "pair" => Some(LocalSlash::Pair),
+        "rooms" => Some(LocalSlash::Rooms),
         "talk" => Some(LocalSlash::Talk(args.map(str::to_owned))),
         other if builtin_commands::attached_unavailable(other) => {
             builtin_commands::find(other).map(|builtin| LocalSlash::Unavailable(builtin.name))
@@ -1652,6 +1686,10 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
         }
         LocalSlash::Pair => {
             crate::adapters::tui::pair_ui::open_empty(ctx.state);
+            KeyFlow::Continue
+        }
+        LocalSlash::Rooms => {
+            ctx.chrome.room.open(ctx.state, ctx.frame_tx);
             KeyFlow::Continue
         }
         LocalSlash::Talk(alias) => {
@@ -1819,6 +1857,7 @@ pub(crate) mod tests {
                     clock.clone(),
                 );
             state.focus = FocusState::Input;
+            state.rooms.set_writer(!read_only);
             Self {
                 workspace,
                 read_only,
@@ -1961,6 +2000,9 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn paste(&mut self, text: &str) {
+            if self.chrome.room.paste(&mut self.state, &self.tx, text) {
+                return;
+            }
             let pending = false;
             self.chrome
                 .paste(&mut self.state, text, pending, self.workspace.path())
@@ -1991,12 +2033,18 @@ pub(crate) mod tests {
                             ..Default::default()
                         },
                     );
+                    self.chrome.room.paint(frame, &self.state);
                 })
                 .unwrap();
             if rendered.is_some() {
                 super::super::after_attached_draw(&mut self.state, true);
             }
             terminal
+        }
+
+        /// Which key set of the room door is live; `None` while it is closed.
+        pub(crate) fn pane(&self) -> Option<crate::adapters::tui::keymap::RoomPane> {
+            self.state.rooms.pane()
         }
 
         fn feedback(&self, id: &str) -> Option<&str> {
@@ -2374,6 +2422,18 @@ pub(crate) mod tests {
                 .is_some_and(|text| text.contains("Messages only"))
         );
         exercised.insert("J".to_owned());
+
+        // `O`: the door opens over the composer and keeps its draft and focus; `Esc` closes it.
+        let mut rig = Rig::new(false);
+        rig.type_text("keep me").await;
+        rig.ctrl('x').await;
+        assert_eq!(rig.ch('o').await, KeyFlow::Continue);
+        assert!(rig.pane().is_some());
+        assert_eq!(rig.esc().await, KeyFlow::Continue);
+        assert!(rig.pane().is_none());
+        assert_eq!(rig.state.focus, FocusState::Input);
+        assert_eq!(rig.state.input_buffer, "keep me");
+        exercised.insert("O".to_owned());
 
         // The painted menu inventory equals the exercised routes, so hiding an
         // attached chord (or painting one without a caller) fails here.
@@ -3285,6 +3345,7 @@ pub(crate) mod tests {
                 "quit",
                 "notifications",
                 "pair",
+                "rooms",
                 "talk",
                 "sessions",
                 "detach"
@@ -3580,7 +3641,7 @@ pub(crate) mod tests {
     impl Rig {
         /// An approval reaches the loop as the daemon sends it (request, input, complete);
         /// the loop then paints the card by its own rule.
-        fn approval_arrives(&mut self, id: &str) {
+        pub(crate) fn approval_arrives(&mut self, id: &str) {
             use crate::domain::models::tool_call::{ApprovalSource, RequestId};
             let data = r#"{"command":"ok"}"#;
             let request_id = || RequestId(id.into());
@@ -5555,6 +5616,11 @@ pub(crate) mod tests {
                     assert_eq!(frames.len(), 1, "{label}: one user frame");
                     assert_eq!(user_text(&frames[0]), Some("draft"));
                     assert!(rig.state.input_buffer.is_empty(), "{label}: composer sent");
+                    assert_eq!(posted, 0, "{label}");
+                }
+                LeaderCmd::Rooms => {
+                    assert!(rig.pane().is_some(), "{label}: the door is open");
+                    assert_eq!(rig.state.input_buffer, "draft", "{label}");
                     assert_eq!(posted, 0, "{label}");
                 }
                 LeaderCmd::Cancel => {

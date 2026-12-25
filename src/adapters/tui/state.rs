@@ -2269,6 +2269,9 @@ pub struct TuiState {
     /// The paired conversation's front door (Story 26.3): the peers' read models, drafts and
     /// the requests waiting for the daemon. Never holds a message the daemon did not give it.
     pub conversation: crate::adapters::tui::conversation_ui::ConversationUi,
+    /// What this client knows about shared rooms (Story 28.1): the switch, the room and the
+    /// invites. Never holds anything the daemon did not say.
+    pub rooms: crate::adapters::tui::room_door::RoomDoor,
     /// When the last printable key was typed, from the injected clock (RU-6: an
     /// arriving decision never takes focus from someone who is typing).
     pub last_printable_at: Option<Instant>,
@@ -2835,6 +2838,7 @@ impl TuiState {
             decisions: Default::default(),
             pair: Default::default(),
             conversation: Default::default(),
+            rooms: Default::default(),
             last_printable_at: None,
             pending_z: false,
             pending_bracket: None,

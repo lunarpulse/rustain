@@ -200,3 +200,69 @@ fn a_local_session_wake_is_restricted_like_a_remote_peers_and_matches_no_peer_tr
     .approval_source("c1");
     assert_ne!(spelled.scope_agent_id(), remote_source.scope_agent_id());
 }
+
+/// Story 28.2 (U0): a room's wake carries the room and no peer. Every restriction of a
+/// remote peer's wake applies to it, and no peer trust rule, standing grant or other
+/// party's approval scope can be the room's.
+#[test]
+fn a_room_wake_is_restricted_like_a_remote_peers_and_matches_no_peer_trust() {
+    use rustain::domain::models::PermissionMode;
+    use rustain::domain::models::RoomPrincipal;
+    use rustain::domain::models::hooks::{HookAdmission, HookIneligible};
+    use rustain::domain::models::taint::ProvenanceTag;
+    use rustain::domain::models::turn::TurnRoute;
+
+    let room_id = "ab".repeat(32);
+    let principal = RoomPrincipal::new(&room_id).expect("64 lowercase hex");
+    assert_eq!(principal.as_str(), room_id);
+    let refused = [
+        room_id[..63].to_owned(),
+        format!("{room_id}0"),
+        room_id.to_uppercase(),
+        format!("{}g", &room_id[..63]),
+        String::new(),
+    ];
+    for refused in &refused {
+        assert!(RoomPrincipal::new(refused).is_none(), "{refused}");
+    }
+    assert!(
+        serde_json::from_str::<RoomPrincipal>("\"not-a-room\"").is_err(),
+        "a principal read back is judged again"
+    );
+
+    let remote = TurnOrigin::RemotePeer {
+        principal: PolicyPrincipal::rap(peer_id()),
+    };
+    let room = TurnOrigin::Room {
+        principal: principal.clone(),
+    };
+    assert_eq!(room.route(), TurnRoute::Room);
+    assert_ne!(room.route(), TurnRoute::Interactive);
+    assert_eq!(room.provenance(), ProvenanceTag::SelfOriginated);
+    assert_eq!(room.provenance(), remote.provenance());
+    assert_eq!(room.node_origin(), NodeOrigin::Remote);
+    assert_eq!(
+        HookAdmission::evaluate(PermissionMode::Yolo, Some(room.route()), false, false),
+        HookAdmission::Ineligible(HookIneligible::NonLocalTurn)
+    );
+
+    let source = room.approval_source("c1");
+    assert!(matches!(source, ApprovalSource::Room { .. }));
+    assert!(source.from_other_party());
+    assert!(
+        source.policy_principal().is_none(),
+        "no pinned or pseudonymous peer rule can match it"
+    );
+    assert_eq!(source.conversation_id(), "c1");
+    assert_ne!(
+        source.scope_agent_id(),
+        remote.approval_source("c1").scope_agent_id()
+    );
+    // The same words as a local session's principal are not the room's scope.
+    let local = TurnOrigin::LocalSession {
+        principal: rustain::domain::models::conversation_delivery::LocalPrincipal::parse(&room_id)
+            .unwrap(),
+    }
+    .approval_source("c1");
+    assert_ne!(source.scope_agent_id(), local.scope_agent_id());
+}

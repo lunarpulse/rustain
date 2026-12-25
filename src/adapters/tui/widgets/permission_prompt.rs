@@ -75,6 +75,9 @@ fn source_prefix(source: &ApprovalSource) -> String {
         ApprovalSource::LocalSession { principal, .. } => {
             format!("[local session] {} ", principal.as_str())
         }
+        ApprovalSource::Room { principal, .. } => {
+            format!("[room] {} ", &principal.as_str()[..8])
+        }
         _ => String::new(),
     }
 }

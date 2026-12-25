@@ -491,9 +491,9 @@ pub fn mode_word(mode: DeliveryMode) -> &'static str {
 #[must_use]
 pub fn delivery_caveat(peer: &str, mode: DeliveryMode, peer_idle: bool) -> String {
     let text = match mode {
-        // Gated in this build (RR-263-36): refused whether the peer is busy or idle.
+        // The receiver's own profile decides, per peer; without its permission it is refused.
         DeliveryMode::Interrupt => {
-            format!("{peer} refuses it: no peer can stop a step in this build")
+            format!("{peer} stops its running step only if its profile allows it")
         }
         DeliveryMode::Steer | DeliveryMode::Queue if peer_idle => {
             format!("{peer} is idle: eligible messages start at once; hold still waits for release")

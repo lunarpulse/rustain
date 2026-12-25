@@ -81,7 +81,19 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// over messaging between the sessions of one account (the policy for messages from other
 /// sessions, the targets this session's agent may write to) and the read of the live
 /// sessions. A v19 peer on either side fails at the handshake, before any of it.
-pub const PROTOCOL_VERSION: u32 = 20;
+/// v21 (Stories 26.10 and 28.1): `SessionsAction::AgentSends` and `SessionsOutcome::AgentSends`,
+/// the writer's body-free read of what its own agent sent to paired peers, each send carrying
+/// its attempt id; and the writer's shared-room frames `CreateRoom`, `RoomAct`, `GetRoom`,
+/// `RoomInvite` and `RoomsSwitch` with their results, with the pushed `RoomInvites` (the
+/// writer's cards) and `RoomInviteNotice` (an observer's count). A v20 peer on either side
+/// does not know them; the exact-match version makes the combination fail at the handshake.
+/// Local IPC only: no peer wire changes.
+/// v22 (Story 28.2): `RoomAction` gains `Mediator`, `Share` and `Unshare`, and `Post` carries
+/// the members it names and the entry it answers; the room view carries the names, the
+/// wake evidence, the mediator, the kind of each post and what the operator shares. A v21 peer
+/// on either side does not know them; the exact-match version makes the combination fail at
+/// the handshake. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -834,6 +846,47 @@ pub enum ClientFrame {
     /// every frame: an observer, a peer connection or a connection that lost the
     /// lease is refused, so no hidden control can vote.
     Pair { action: PairAction },
+    /// The writer creates a shared room bound to this session (Story 28.1, AD-2808): the
+    /// room's name, a one-line topic, its budget and the writer's own limit. TrustedLocal,
+    /// read-write, **and** the connection that holds the writer lease, checked at dispatch
+    /// and again immediately before the room is written; an observer, a stale lease or
+    /// another tier is refused and nothing is created. With rooms off it is refused before
+    /// any key or file is touched. Answered with [`DaemonFrame::CreateRoomResult`].
+    CreateRoom {
+        name: String,
+        topic: String,
+        budget: crate::adapters::shared_room::Budget,
+        own_limit: crate::adapters::shared_room::Budget,
+    },
+    /// The writer acts in the room bound to this session (Story 28.1, AD-2808): post operator
+    /// text, change the terms, leave, remove a member, or open a post's details. The same
+    /// gate as `CreateRoom`: TrustedLocal, read-write, the connection holding the writer
+    /// lease, checked at dispatch and again immediately before the write, with the rooms
+    /// switch read live. Answered with [`DaemonFrame::RoomResult`].
+    RoomAct {
+        action: crate::adapters::shared_room::RoomAction,
+    },
+    /// Read this session's room (Story 28.1). TrustedLocal only: the writer gets the whole
+    /// view, a read-only mirror the same record without the waiting invites, and a Peer
+    /// attachment a refusal that says nothing about whether a room exists. Answered with
+    /// [`DaemonFrame::RoomResult`].
+    GetRoom,
+    /// The writer's invites (Story 28.1, AD-2803, AD-2804): which paired agents may be invited,
+    /// invite one, the cards of the invites received here, and the answer to one card, bound
+    /// to the exact invite hash the card showed. The same gate as `RoomAct`: TrustedLocal,
+    /// read-write, the connection holding the writer lease, with the rooms switch read live, and
+    /// both asked again immediately before the answer is carried out. Answered with
+    /// [`DaemonFrame::RoomInviteResult`].
+    RoomInvite {
+        action: crate::adapters::shared_room::InviteAction,
+    },
+    /// The rooms switch (Story 28.1, AD-2812): any trusted-local connection reads it (the
+    /// configuration path is told to the writer only); turning it on or off is the current
+    /// read-write writer's alone, with the lease asked again immediately before the user
+    /// configuration file is written. Answered with [`DaemonFrame::RoomsSwitchResult`].
+    RoomsSwitch {
+        action: crate::adapters::shared_room::SwitchAction,
+    },
     /// Deliberately acknowledge one recipient-owned durable item.
     /// Trusted-local + read-write; the daemon also enforces the room-content role.
     AcknowledgeRecipientItem { item_id: String },
@@ -1273,6 +1326,75 @@ impl std::fmt::Debug for HeldPeerItem {
     }
 }
 
+/// The answer to a [`ClientFrame::CreateRoom`]: the room that now exists, or the one reason
+/// none was made. A refusal carries no text the writer typed and no path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CreateRoomOutcome {
+    Created {
+        view: Box<crate::adapters::shared_room::RoomView>,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::RoomRefusal,
+    },
+}
+
+/// The answer to a [`ClientFrame::RoomAct`] or a [`ClientFrame::GetRoom`]: the room as it is
+/// now, or the one reason nothing was done. A refusal carries no text the writer typed and no
+/// path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomOutcome {
+    View {
+        view: Box<crate::adapters::shared_room::RoomView>,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::RoomRefusal,
+    },
+}
+
+/// The answer to a [`ClientFrame::RoomInvite`]. A refusal carries no text of any invite and no
+/// path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InviteOutcome {
+    /// The paired agents that may be invited: alias only, no operator name.
+    Invitable {
+        peers: Vec<crate::adapters::shared_room::PairedPeer>,
+    },
+    /// The invite was sent; the room as it is now, with the pending row.
+    Invited {
+        invite: crate::adapters::shared_room::EntryHash,
+        view: Box<crate::adapters::shared_room::RoomView>,
+    },
+    /// The received invites.
+    Cards {
+        cards: Vec<crate::adapters::shared_room::InviteCard>,
+    },
+    /// The answer was carried out; `state` is where the invite stands, and the cards are as
+    /// they are now.
+    Answered {
+        state: crate::adapters::shared_room::ReceivedState,
+        cards: Vec<crate::adapters::shared_room::InviteCard>,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::RoomRefusal,
+    },
+}
+
+/// The answer to a [`ClientFrame::RoomsSwitch`]: the switch as it now stands, or the one
+/// reason it was not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchOutcome {
+    Switch {
+        switch: crate::adapters::shared_room::RoomsSwitch,
+    },
+    Refused {
+        reason: crate::adapters::shared_room::SwitchRefusal,
+    },
+}
+
 /// The answer to a [`ClientFrame::HeldPeerMessages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1331,6 +1453,30 @@ pub enum SessionsAction {
     /// Read what became of this session's own recent sends, for the writer's notices. Only
     /// the current writer is answered.
     Sends,
+    /// Read what this session's agent sent to paired peers and what became of each, for the
+    /// writer's Stage line and notices. Only the current writer is answered.
+    AgentSends,
+}
+
+/// One message this session's agent sent to a paired peer, body-free: no text, no thread,
+/// no key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSendNote {
+    /// The sender-side attempt, stable for the send's life: a display tells sends apart by
+    /// it, never by alias (a revoked peer's alias changes) or message ID.
+    pub attempt: String,
+    /// The peer's alias as the roster has it now; `(peer)` when it is no longer known.
+    pub peer: String,
+    pub message: String,
+    /// `a note`, `a question` or `a reply`.
+    pub kind: String,
+    pub mode: crate::domain::models::conversation_delivery::DeliveryMode,
+    pub state: SendState,
+    /// The last receipt in fixed words.
+    pub words: String,
+    /// How long ago it was sent, in milliseconds.
+    pub age_ms: u64,
 }
 
 /// Where one message this session's agent sent has got to, from the last receipt.
@@ -1422,6 +1568,12 @@ pub enum SessionsOutcome {
     /// The answer to [`SessionsAction::Sends`]. `live` is false when there is nothing to
     /// follow (messaging is off, or the asker is not the writer): the asker stops asking.
     Sends { live: bool, sends: Vec<SendNote> },
+    /// The answer to [`SessionsAction::AgentSends`]. `live` is false when the asker is not
+    /// the current writer or no paired link is bound: the asker stops asking.
+    AgentSends {
+        live: bool,
+        sends: Vec<AgentSendNote>,
+    },
     /// Nothing changed; the sentence says why.
     Refused { reason: String },
 }
@@ -1686,6 +1838,23 @@ pub enum DaemonFrame {
     PeerOwnerResult { outcome: PeerOwnerOutcome },
     /// The answer to a [`ClientFrame::HeldPeerMessages`], to its connection alone.
     HeldPeerMessages { outcome: HeldPeerOutcome },
+    /// The answer to a [`ClientFrame::CreateRoom`], to its connection alone.
+    CreateRoomResult { outcome: CreateRoomOutcome },
+    /// The answer to a [`ClientFrame::RoomAct`] or [`ClientFrame::GetRoom`], to its connection
+    /// alone.
+    RoomResult { outcome: RoomOutcome },
+    /// The answer to a [`ClientFrame::RoomInvite`], to its connection alone.
+    RoomInviteResult { outcome: InviteOutcome },
+    /// The answer to a [`ClientFrame::RoomsSwitch`], to its connection alone.
+    RoomsSwitchResult { outcome: SwitchOutcome },
+    /// Pushed to the writer when an invite arrives, is voided, expires or is confirmed: the
+    /// cards as they stand.
+    RoomInvites {
+        cards: Vec<crate::adapters::shared_room::InviteCard>,
+    },
+    /// Pushed to a read-only mirror: how many invites wait for the writer's decision, nothing
+    /// else. A peer attachment is sent neither.
+    RoomInviteNotice { waiting: usize },
     /// The answer to a [`ClientFrame::SessionsAct`], to its connection alone.
     SessionsResult { outcome: SessionsOutcome },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the

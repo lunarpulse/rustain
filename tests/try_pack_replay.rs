@@ -56,8 +56,11 @@ mod replay {
     }
 
     /// Wait for the window sockets and open them, as `rustain try --hq` and `--srv` do.
-    fn windows(root: &Path) -> Vec<Window> {
-        let deadline = Instant::now() + Duration::from_secs(180);
+    fn windows(root: &Path, child: &mut Child) -> Vec<Window> {
+        // The launcher starts two real rustains and a relay before either window exists, and
+        // the bound of the run itself (`finish`) is minutes: this wait is as long as the
+        // slowest start the host can show, and ends at once if the launcher is gone.
+        let deadline = Instant::now() + Duration::from_secs(600);
         let found = |name: &str| -> Option<PathBuf> {
             std::fs::read_dir(root)
                 .ok()?
@@ -72,6 +75,9 @@ mod replay {
                     if let Ok(stream) = UnixStream::connect(&socket) {
                         break stream;
                     }
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    panic!("the launcher ended ({status}) before the {name} window appeared");
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -140,8 +146,8 @@ mod replay {
     #[test]
     fn scene_one_replays_after_scene_zero_once_and_the_run_leaves_nothing() {
         let root = root();
-        let child = launcher(root.path(), &["plain", "1"]);
-        let open = windows(root.path());
+        let mut child = launcher(root.path(), &["plain", "1"]);
+        let open = windows(root.path(), &mut child);
         let (code, out) = finish(child, &open, Duration::from_secs(480));
         assert_eq!(code, 0, "{out}");
         let held: Vec<&str> = out
@@ -162,8 +168,8 @@ mod replay {
     #[test]
     fn the_ask_crosses_the_relay_and_the_answer_and_the_steer_come_back() {
         let root = root();
-        let child = launcher(root.path(), &["plain", "3"]);
-        let open = windows(root.path());
+        let mut child = launcher(root.path(), &["plain", "3"]);
+        let open = windows(root.path(), &mut child);
         let (code, out) = finish(child, &open, Duration::from_secs(600));
         assert_eq!(code, 0, "{out}");
         let held: Vec<&str> = out
@@ -191,8 +197,8 @@ mod replay {
     #[test]
     fn an_ask_made_while_the_relay_is_cut_never_reaches_srv_and_the_next_one_does() {
         let root = root();
-        let child = launcher(root.path(), &["cut"]);
-        let open = windows(root.path());
+        let mut child = launcher(root.path(), &["cut"]);
+        let open = windows(root.path(), &mut child);
         let (code, out) = finish(child, &open, Duration::from_secs(900));
         assert_eq!(code, 0, "{out}");
         assert!(

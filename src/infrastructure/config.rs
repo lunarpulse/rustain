@@ -28,8 +28,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::adapters::cli::commands::Cli;
+use crate::adapters::shared_room::{MAX_LABEL_BYTES, check_label};
 use crate::domain::errors::{ConfigError, DomainError};
-use crate::domain::models::AppConfig;
+use crate::domain::models::{AppConfig, RoomsConfig, RoomsSettingSource};
 use crate::domain::ports::ProfileResolver;
 
 pub const CONFIG_OVERRIDE_PRIORITY: u8 = 0;
@@ -73,6 +74,7 @@ pub const KNOWN_TOP_LEVEL_FIELDS: &[&str] = &[
     "channel_approvals",
     "tool_output",
     "work_record",
+    "rooms",
     "effort",
     "models",
 ];
@@ -381,9 +383,9 @@ fn without_dialects_json(view: &Value) -> Value {
 
 /// The layer of an untrusted source (workspace, local override, unselected or exposed
 /// profile, any agent-writable file) with its whole `provider` subtree removed: such a
-/// source can neither add, change nor mention a provider. `stripped` is set when
-/// something was removed.
-fn without_providers(
+/// source can neither add, change nor mention a provider, and cannot touch `rooms`.
+/// `stripped` is set when something was removed.
+fn without_operator_tables(
     layer: &figment::value::Dict,
     stripped: &std::cell::Cell<bool>,
 ) -> figment::value::Dict {
@@ -391,7 +393,7 @@ fn without_providers(
     // `failover` is as operator-only as `provider`: a malformed untrusted value must not
     // reach the typed extraction. Choosing the profile is an operator concern too: an
     // untrusted `active_profile` is always dropped.
-    for key in ["provider", "failover", "active_profile"] {
+    for key in ["provider", "failover", "active_profile", "rooms"] {
         if layer.remove(key).is_some() {
             stripped.set(true);
         }
@@ -415,6 +417,30 @@ impl figment::Provider for CapturedFile<'_> {
     ) -> Result<figment::value::Map<figment::Profile, figment::value::Dict>, figment::Error> {
         Ok(figment::Profile::Default.collect(self.value.clone()))
     }
+}
+
+/// The highest layer that sets `rooms.<key>`.
+fn winning<'a>(
+    layers: &'a [(&Value, RoomsSettingSource, String)],
+    key: &str,
+) -> Option<(&'a Value, &'a RoomsSettingSource, &'a str)> {
+    let pointer = format!("/rooms/{key}");
+    layers.iter().find_map(|(view, source, label)| {
+        view.pointer(&pointer)
+            .map(|value| (value, source, label.as_str()))
+    })
+}
+
+fn rooms_key_error(key: &str, layer: &str) -> DomainError {
+    config_error(format!("invalid configuration at rooms.{key} in {layer}"))
+}
+
+/// A configured room label: a string that is one valid line of declared text. (The typed
+/// configuration refuses a non-string first, so a number never gets here.)
+fn room_label(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    check_label(text, MAX_LABEL_BYTES).ok()?;
+    Some(text.to_owned())
 }
 
 fn config_error(reason: impl std::fmt::Display) -> DomainError {
@@ -772,6 +798,74 @@ impl ConfigSnapshot {
         }
     }
 
+    /// `[rooms]` from operator-owned layers only, highest first: `-c`, the environment, the
+    /// file named with `--config-file`, the user config, the default. Each key is resolved on
+    /// its own: the first layer that sets it wins, `false` included. A malformed winning value
+    /// (a switch that is not a boolean, a label that is not one valid line of text) is an error
+    /// that names the key and the layer, never the value. An unset `operator` stays unset: the
+    /// host resolves it to the account name where it builds a descriptor.
+    fn resolve_rooms(
+        &self,
+        cli: &Cli,
+        overrides: Option<&Value>,
+    ) -> Result<(RoomsConfig, RoomsSettingSource), DomainError> {
+        let file = |priority: u8| {
+            self.layers
+                .iter()
+                .find(|(layer, _)| layer.priority == priority)
+                .and_then(|(layer, file)| Some((layer.path.as_ref()?, &file.as_ref()?.view)))
+        };
+        let explicit = cli
+            .config_file
+            .is_some()
+            .then(|| file(WORKSPACE_CONFIG_PRIORITY))
+            .flatten();
+        let layers: Vec<(&Value, RoomsSettingSource, String)> = [
+            overrides.map(|view| {
+                (
+                    view,
+                    RoomsSettingSource::Override,
+                    "configuration overrides".to_string(),
+                )
+            }),
+            Some((
+                &self.env,
+                RoomsSettingSource::Environment,
+                "the environment".to_string(),
+            )),
+            explicit.map(|(path, view)| {
+                (
+                    view,
+                    RoomsSettingSource::ExplicitFile(path.clone()),
+                    path.display().to_string(),
+                )
+            }),
+            file(USER_GLOBAL_CONFIG_PRIORITY)
+                .map(|(path, view)| (view, RoomsSettingSource::User, path.display().to_string())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let mut rooms = RoomsConfig::default();
+        let mut source = RoomsSettingSource::Default;
+        if let Some((value, layer, label)) = winning(&layers, "enabled") {
+            let enabled = value.as_bool();
+            rooms.enabled = enabled.ok_or_else(|| rooms_key_error("enabled", label))?;
+            source = layer.clone();
+        }
+        for (key, slot) in [("agent", &mut rooms.agent), ("domain", &mut rooms.domain)] {
+            if let Some((value, _, label)) = winning(&layers, key) {
+                *slot = room_label(value).ok_or_else(|| rooms_key_error(key, label))?;
+            }
+        }
+        if let Some((value, _, label)) = winning(&layers, "operator") {
+            let operator = room_label(value).ok_or_else(|| rooms_key_error("operator", label))?;
+            rooms.operator = Some(operator);
+        }
+        Ok((rooms, source))
+    }
+
     pub(crate) fn load(
         &self,
         cli: &Cli,
@@ -833,7 +927,12 @@ impl ConfigSnapshot {
                             if let Some(value) = &profile_raw {
                                 let value = match value {
                                     figment::value::Value::Dict(tag, dict) => {
-                                        figment::value::Value::Dict(*tag, without_dialects(dict))
+                                        let mut dict = without_dialects(dict);
+                                        // Rooms are switched on by operator-owned layers only.
+                                        if dict.remove("rooms").is_some() {
+                                            stripped.set(true);
+                                        }
+                                        figment::value::Value::Dict(*tag, dict)
                                     }
                                     other => other.clone(),
                                 };
@@ -851,7 +950,7 @@ impl ConfigSnapshot {
                             if let (Some(value), Some(path)) = (file, &layer.path) {
                                 let stripped_raw;
                                 let raw = if untrusted(layer) {
-                                    stripped_raw = without_providers(&value.raw, &stripped);
+                                    stripped_raw = without_operator_tables(&value.raw, &stripped);
                                     &stripped_raw
                                 } else {
                                     &value.raw
@@ -995,9 +1094,10 @@ impl ConfigSnapshot {
         }
         if stripped.get() {
             tracing::warn!(
-                "Ignored the `[provider]` or `[failover]` table, or the `active_profile`, of a layer \
-                 that is not operator-owned (workspace or local override); define providers in \
-                 your user config, environment or `-c`"
+                "Ignored the `[provider]`, `[failover]` or `[rooms]` table, or the \
+                 `active_profile`, of a layer that is not operator-owned (workspace, local \
+                 override or profile); define providers in your user config, environment or \
+                 `-c`, and turn rooms on there"
             );
         }
         // Channel approvals are enabled only by an operator-owned layer; no
@@ -1017,6 +1117,8 @@ impl ConfigSnapshot {
                 .extract_inner::<bool>("work_record.enabled")
                 .unwrap_or(true),
         };
+        // Rooms follow the same rule: the trusted layers decide, in the documented order.
+        (config.rooms, config.rooms_source) = self.resolve_rooms(cli, overrides)?;
         register_configured_credential_names(&config);
         #[cfg(feature = "models-dev")]
         crate::adapters::models_dev::merge_into_config(&mut config);
