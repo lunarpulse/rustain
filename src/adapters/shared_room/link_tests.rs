@@ -308,6 +308,7 @@ impl Rig {
                 feeds: vec![FeedWant {
                     feed: FeedKey::creator(peer(&signer(1)), &self.room()),
                     from_seq,
+                    locator: Vec::new(),
                 }],
                 hashes: Vec::new(),
                 max_objects,
@@ -461,6 +462,7 @@ async fn a_route_for_another_member_or_a_changed_route_is_stale() {
         RoomOp::InviteVoid {
             invite: rig.invite_joon.hash(),
             reason: VoidReason::TermsChanged,
+            changed: Default::default(),
         },
     );
     let wrong = rig.link.send(&route, elsewhere).await;
@@ -481,6 +483,7 @@ async fn a_bootstrap_frame_goes_only_to_a_paired_peer_for_an_invite_this_host_se
             RoomOp::InviteVoid {
                 invite,
                 reason: VoidReason::TermsChanged,
+                changed: Default::default(),
             },
         )
     };
@@ -769,6 +772,7 @@ async fn every_operation_this_build_does_not_serve_gets_the_closed_refusal() {
         RoomOp::InviteVoid {
             invite,
             reason: VoidReason::Archived,
+            changed: Default::default(),
         },
         RoomOp::Answer {
             invite,
@@ -908,6 +912,7 @@ async fn a_pull_returns_nothing_of_another_room() {
             feeds: vec![FeedWant {
                 feed: FeedKey::creator(peer(&signer(1)), &other.room()),
                 from_seq: 0,
+                locator: Vec::new(),
             }],
             hashes: vec![secret.hash(), other.genesis.hash()],
             max_objects: 64,
@@ -932,6 +937,7 @@ async fn a_pull_names_hashes_and_feeds_without_repeating_an_entry() {
             feeds: vec![FeedWant {
                 feed: FeedKey::creator(peer(&signer(1)), &rig.room()),
                 from_seq: note.entry().seq,
+                locator: Vec::new(),
             }],
             hashes: vec![note.hash()],
             max_objects: 64,
@@ -944,6 +950,52 @@ async fn a_pull_names_hashes_and_feeds_without_repeating_an_entry() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].as_bytes(), note.bytes());
     assert!(!more);
+}
+
+#[tokio::test]
+async fn a_locator_starts_the_page_after_the_last_entry_both_hold_and_hashes_come_first() {
+    let mut rig = Rig::new();
+    for n in 0..6 {
+        rig.say(&format!("note {n}"));
+    }
+    let ops = rig.ops();
+    let all = rig.feed.clone();
+    assert_eq!(all.len(), 10);
+    let feed = FeedKey::creator(peer(&signer(1)), &rig.room());
+    let elsewhere = EntryHash::from_hash(super::super::object::Hash32::of(b"another branch"));
+    let ask = |locator: Vec<EntryHash>, hashes: Vec<EntryHash>| {
+        rig.request(
+            &signer(1),
+            RoomOp::Pull(Pull {
+                feeds: vec![FeedWant {
+                    feed: feed.clone(),
+                    from_seq: 0,
+                    locator,
+                }],
+                hashes,
+                max_objects: 64,
+                max_bytes: u32::MAX,
+            }),
+        )
+    };
+
+    // The asker holds this chain up to the sixth entry and one entry of another branch: the
+    // page starts after the last entry both hold, whatever `from_seq` says.
+    let (entries, more) = page(&rig, &ops, ask(vec![elsewhere, all[5].hash()], Vec::new())).await;
+    let sent: Vec<&[u8]> = entries.iter().map(ObjectBytes::as_bytes).collect();
+    let wanted: Vec<&[u8]> = all[6..].iter().map(VerifiedEntry::bytes).collect();
+    assert_eq!(sent, wanted);
+    assert!(!more);
+
+    // Nothing in the locator is common: the feed from its first entry.
+    let (entries, _) = page(&rig, &ops, ask(vec![elsewhere], Vec::new())).await;
+    assert_eq!(entries.len(), 10);
+
+    // An entry named by hash is served before the chain that leads to it, and only once.
+    let (entries, _) = page(&rig, &ops, ask(vec![all[5].hash()], vec![all[9].hash()])).await;
+    let sent: Vec<&[u8]> = entries.iter().map(ObjectBytes::as_bytes).collect();
+    let wanted: Vec<&[u8]> = [9, 6, 7, 8].iter().map(|at| all[*at].bytes()).collect();
+    assert_eq!(sent, wanted);
 }
 
 #[tokio::test]

@@ -1685,6 +1685,8 @@ mod invites {
             ],
             received_at_ms: 1_000,
             state: ReceivedState::Open,
+            newer: None,
+            changed: Default::default(),
         }
     }
 

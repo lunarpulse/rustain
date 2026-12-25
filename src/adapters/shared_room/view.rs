@@ -20,6 +20,7 @@ use super::fold::{
 };
 use super::object::{Actor, Budget, EntryHash, RefusalReason, RoomId, VerifiedEntry};
 use super::profile::{Kind, Profile};
+use super::wire::ChangedTerms;
 use super::{ReceivedInvite, ReceivedState, SentState};
 use crate::domain::models::PeerId;
 
@@ -82,6 +83,10 @@ pub struct SentInviteView {
     /// The viewer's own pairing alias of the invited agent.
     pub alias: Option<String>,
     pub state: SentState,
+    /// Wall milliseconds at which the invitee's answer, the void or the expiry was recorded;
+    /// `None` while the invite is pending or joined.
+    #[serde(default)]
+    pub at_ms: Option<u64>,
 }
 
 /// What the inviter wrote about itself: declared, never checked.
@@ -137,6 +142,9 @@ pub enum CardBlock {
     AlreadyInRoom,
     /// The room budget is in money and this host cannot price its route.
     MoneyUnmeasurable,
+    /// The room runs a protocol version this build does not implement: nothing in it can be
+    /// read or joined here (the invite is refused, not answered).
+    NewerRustain,
 }
 
 /// One invite as the writer's card shows it. `invite` is the exact hash an answer must name.
@@ -157,6 +165,9 @@ pub struct InviteCard {
     pub expires_ms: u64,
     pub state: ReceivedState,
     pub blocked: Option<CardBlock>,
+    /// Which terms changed, on a card the inviter voided by changing them.
+    #[serde(default)]
+    pub changed: ChangedTerms,
 }
 
 fn declared(agent_name: &str, domain: &str, operator_label: &str) -> DeclaredLabels {
@@ -198,7 +209,9 @@ impl InviteCard {
                 }
             })
             .collect();
-        let blocked = if in_room {
+        let blocked = if invite.newer.is_some() {
+            Some(CardBlock::NewerRustain)
+        } else if in_room {
             Some(CardBlock::AlreadyInRoom)
         } else if invite.terms.budget.cost_micros.is_some() && !shares.money_measurable {
             Some(CardBlock::MoneyUnmeasurable)
@@ -226,6 +239,7 @@ impl InviteCard {
             expires_ms: invite.received_at_ms.saturating_add(INVITE_LIFETIME_MS),
             state: invite.state,
             blocked,
+            changed: invite.changed,
         }
     }
 
@@ -333,6 +347,8 @@ pub enum VoidWhy {
     InviteUsed,
     AcceptanceMismatch,
     RoomFull,
+    /// The room has used every membership it can ever have.
+    TooManyMemberships,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -355,6 +371,7 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::InviteUsed => Self::InviteUsed,
             VoidReason::AcceptanceMismatch => Self::AcceptanceMismatch,
             VoidReason::RoomFull => Self::RoomFull,
+            VoidReason::TooManyMemberships => Self::TooManyMemberships,
         }
     }
 }

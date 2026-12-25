@@ -21,14 +21,15 @@ use super::{
 };
 use crate::adapters::daemon::protocol::ClientFrame;
 use crate::adapters::shared_room::{
-    Budget, CardBlock, EntryHash, InviteCard, InviteChoice, ReceivedState, RoomRefusal,
+    Budget, CardBlock, ChangedTerms, EntryHash, InviteCard, InviteChoice, ReceivedState,
+    RoomRefusal,
 };
 use crate::adapters::tui::keymap::table_room::RoomCmd;
 use crate::adapters::tui::keymap::{self, CommandId, Context, KeyHints};
 use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::presentation::text_field::TextField;
 use crate::adapters::tui::room_door::{
-    JoinWhy, Toast, budget_words, countdown, inert, money, parse_money, parse_tokens, tokens,
+    Ask, JoinWhy, Toast, budget_words, countdown, inert, money, parse_money, parse_tokens, tokens,
     withdrawn_words, wrap, wrap_hanging,
 };
 use crate::adapters::tui::state::TuiState;
@@ -75,6 +76,55 @@ impl RoomInviteDecision {
     fn can_accept(&self) -> bool {
         self.card.blocked.is_none() && self.in_room.is_none() && self.limit.is_some()
     }
+}
+
+/// What a turn-off, a leave or a removal card remembers: what it asks, of which room, and the
+/// incarnation of the writer it was raised for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomConfirmPayload {
+    pub ask: Ask,
+    pub room: String,
+    /// The member a removal names, as the card words it.
+    pub who: String,
+    /// The user configuration file a turn-off would edit.
+    pub path: String,
+    pub incarnation: u64,
+}
+
+fn confirm_kind(ask: &Ask) -> DecisionKind {
+    match ask {
+        Ask::TurnOff => DecisionKind::RoomsOff,
+        Ask::Leave => DecisionKind::RoomLeave,
+        Ask::Remove(_) => DecisionKind::RoomRemove,
+    }
+}
+
+/// The identity of the confirmation of `ask`.
+#[must_use]
+pub fn confirm_key(ask: &Ask) -> DecisionKey {
+    DecisionKey {
+        kind: confirm_kind(ask),
+        source: match ask {
+            Ask::TurnOff => "rooms-off".to_owned(),
+            Ask::Leave => "room-leave".to_owned(),
+            Ask::Remove(peer) => format!("room-remove:{peer}"),
+        },
+        conversation_id: None,
+    }
+}
+
+/// The rail of a confirmation: the words of the act, then the way out that changes nothing.
+pub(super) fn confirm_rail(kind: DecisionKind) -> Vec<(String, &'static str)> {
+    let (yes, no) = match kind {
+        DecisionKind::RoomLeave => ("Leave", "Stay"),
+        DecisionKind::RoomRemove => ("Remove", "Keep"),
+        _ => ("Turn off", "Keep on"),
+    };
+    vec![
+        (key_command(Context::RoomsOn, RoomCmd::Confirm), yes),
+        (key_command(Context::RoomsOn, RoomCmd::Keep), no),
+        (esc_key(), "Later"),
+    ]
 }
 
 /// The identity of the turn-on confirmation.
@@ -179,6 +229,12 @@ fn arrived_toast(toast: Toast) -> (bool, String) {
             ),
         ),
         Toast::Withdrawn { room } => (false, withdrawn_words(&room)),
+        Toast::Voided { room } => (
+            true,
+            format!(
+                "{room}: your answer is void, the inviter changed the terms. Nothing was changed."
+            ),
+        ),
         Toast::Refused { room, why } => {
             let why = match why {
                 JoinWhy::Full => "the room is full (16 members)",
@@ -207,12 +263,66 @@ pub fn pump(state: &mut TuiState) -> Vec<ClientFrame> {
     if state.rooms.take_confirm_request() {
         raise_turn_on(state);
     }
+    if let Some(ask) = state.rooms.take_ask() {
+        raise_confirm(state, ask);
+    }
     sync_turn_on(state);
+    sync_confirms(state);
     sync_cards(state);
-    for reason in state.rooms.take_answer_refusals() {
-        refuse_answers(state, reason);
+    for (invite, reason) in state.rooms.take_answer_refusals() {
+        refuse_answer(state, &invite, reason);
     }
     state.rooms.take_outbox()
+}
+
+fn raise_confirm(state: &mut TuiState, ask: Ask) {
+    let payload = RoomConfirmPayload {
+        room: state.rooms.room_name().unwrap_or_default().to_owned(),
+        who: match &ask {
+            Ask::Remove(peer) => state.rooms.member_label(peer).unwrap_or_default(),
+            _ => String::new(),
+        },
+        path: state
+            .rooms
+            .switch()
+            .and_then(|switch| switch.config_path.clone())
+            .unwrap_or_default(),
+        incarnation: state.rooms.incarnation(),
+        ask,
+    };
+    let key = confirm_key(&payload.ask);
+    let draft = DecisionDraft::new(key.kind, "")
+        .source(key.source)
+        .subject(DecisionSubject::RoomConfirm(Box::new(payload)));
+    // The operator just asked for it: it opens now, over anything but typing.
+    let _: Raised = raise(state, draft, Arrival::Requested);
+}
+
+/// Whether the change a confirmation asks for can still be made as the card describes it.
+fn confirm_applies(state: &TuiState, payload: &RoomConfirmPayload) -> bool {
+    payload.incarnation == state.rooms.incarnation()
+        && match &payload.ask {
+            Ask::TurnOff => state.rooms.may_switch(),
+            Ask::Leave => state.rooms.can_act(),
+            Ask::Remove(peer) => state.rooms.can_act() && state.rooms.member_label(peer).is_some(),
+        }
+}
+
+/// A confirmation goes stale when what it would change is no longer there to change.
+fn sync_confirms(state: &mut TuiState) {
+    let queued: Vec<(DecisionKey, RoomConfirmPayload)> = state
+        .decisions
+        .items()
+        .filter_map(|item| match &item.subject {
+            DecisionSubject::RoomConfirm(payload) => Some((item.key(), (**payload).clone())),
+            _ => None,
+        })
+        .collect();
+    for (key, payload) in queued {
+        if !confirm_applies(state, &payload) {
+            withdraw_key(state, &key, NO_LONGER_PENDING);
+        }
+    }
 }
 
 /// The confirmation goes when it is done, or when it cannot be answered any more.
@@ -252,7 +362,10 @@ fn sync_cards(state: &mut TuiState) {
         let readable = card.is_some_and(|card| {
             matches!(card.state, ReceivedState::Open | ReceivedState::Voided(_))
         });
-        if card.is_none() || payload.incarnation != incarnation {
+        if card.is_none() && payload.sent && payload.incarnation == incarnation {
+            // Our own answer ended it (joined, declined, taken back): done, not stale.
+            close(state, key);
+        } else if card.is_none() || payload.incarnation != incarnation {
             // Another writer, or the host no longer holds it: if its frame is open it turns
             // stale and waits for Close.
             withdraw_key(state, key, NO_LONGER_PENDING);
@@ -307,9 +420,9 @@ fn show(state: &mut TuiState, payload: RoomInviteDecision) {
     let _: Raised = raise(state, draft, Arrival::Accumulate);
 }
 
-fn refuse_answers(state: &mut TuiState, reason: RoomRefusal) {
+fn refuse_answer(state: &mut TuiState, invite: &EntryHash, reason: RoomRefusal) {
     for (key, mut payload) in queued_invites(state) {
-        if payload.sent {
+        if payload.sent && payload.invite == *invite {
             payload.sent = false;
             payload.error = Some(reason.words().to_owned());
             show_in_place(state, &key, payload);
@@ -422,6 +535,9 @@ pub(super) fn on_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) 
     match key.kind {
         DecisionKind::RoomsOn => turn_on_command(state, key, cmd),
         DecisionKind::RoomInvite => invite_command(state, key, cmd),
+        DecisionKind::RoomsOff | DecisionKind::RoomLeave | DecisionKind::RoomRemove => {
+            confirm_command(state, key, cmd);
+        }
         _ => {}
     }
 }
@@ -447,6 +563,30 @@ fn turn_on_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
         RoomCmd::Confirm => {
             close(state, key);
             state.rooms.request_switch(true);
+        }
+        RoomCmd::Keep => close(state, key),
+        _ => {}
+    }
+}
+
+fn confirm_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
+    let Some(DecisionSubject::RoomConfirm(payload)) =
+        state.decisions.item(key).map(|item| item.subject.clone())
+    else {
+        return;
+    };
+    if !confirm_applies(state, &payload) {
+        stale(state, key);
+        return;
+    }
+    match cmd {
+        RoomCmd::Confirm => {
+            close(state, key);
+            match payload.ask {
+                Ask::TurnOff => state.rooms.request_switch(false),
+                Ask::Leave => state.rooms.send_leave(),
+                Ask::Remove(peer) => state.rooms.send_remove(peer),
+            }
         }
         RoomCmd::Keep => close(state, key),
         _ => {}
@@ -564,6 +704,83 @@ pub(crate) fn rooms_on_lines(
     styled(rows, theme)
 }
 
+/// The words of a confirmation at `width` cells: what is asked, what is lost, and what the
+/// others see.
+pub(crate) fn confirm_lines(
+    payload: &RoomConfirmPayload,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let compact = width < COMPACT_BELOW;
+    let room = inert(&payload.room, 40);
+    let path = if payload.path.is_empty() {
+        "your user config file".to_owned()
+    } else {
+        inert(&payload.path, 300)
+    };
+    let mut rows = Vec::new();
+    let say = |rows: &mut Vec<String>, text: &str| rows.extend(wrap(text, width));
+    let gap = |rows: &mut Vec<String>| {
+        if !compact {
+            rows.push(String::new());
+        }
+    };
+    match &payload.ask {
+        Ask::Leave => {
+            say(&mut rows, &format!("Leave {room}?"));
+            gap(&mut rows);
+            say(
+                &mut rows,
+                "It takes effect at once. Your posts stay in the record, marked as from a former member. Your agent receives nothing more from this room.",
+            );
+            say(
+                &mut rows,
+                "You keep a read-only copy of the record. Someone can invite you again.",
+            );
+        }
+        Ask::Remove(_) => {
+            say(&mut rows, &format!("Remove {} from {room}?", payload.who));
+            gap(&mut rows);
+            say(
+                &mut rows,
+                "It takes effect at once, on every machine that has seen it. Its next post is refused, and you will see that refusal.",
+            );
+            say(
+                &mut rows,
+                "Its posts stay, marked as from a former member. Copies it already received stay with it.",
+            );
+            say(&mut rows, "The room sees that you removed it.");
+        }
+        Ask::TurnOff => {
+            say(&mut rows, "Rooms are on. Turn them off?");
+            gap(&mut rows);
+            say(
+                &mut rows,
+                "Your rustain then neither creates rooms nor receives invites. Room files stay as they are, and nothing is sent from them.",
+            );
+            say(
+                &mut rows,
+                "Rooms are turned off only while your agent is in no room. You can turn them on again at any time.",
+            );
+            say(
+                &mut rows,
+                "This sets `enabled = false` under `[rooms]` in your user config file:",
+            );
+            rows.extend(geom::wrap_hard(&path, width).into_iter().map(str::to_owned));
+        }
+    }
+    gap(&mut rows);
+    say(
+        &mut rows,
+        if compact {
+            "Keys live after 500 ms."
+        } else {
+            "Actions become live 500 ms after first paint."
+        },
+    );
+    styled(rows, theme)
+}
+
 fn inviter_name(card: &InviteCard) -> String {
     card.inviter
         .alias
@@ -584,10 +801,11 @@ fn budget_row(budget: &Budget) -> String {
     }
 }
 
-/// The words of an invite card at `width` cells, `now_ms` being this host's wall clock.
+/// The words of an invite card at `width` cells, `now_ms` being this host's wall clock (None
+/// for a copy, which names no countdown).
 pub(crate) fn invite_lines(
     payload: &RoomInviteDecision,
-    now_ms: u64,
+    now_ms: Option<u64>,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
@@ -609,13 +827,9 @@ pub(crate) fn invite_lines(
     };
     let name = inert(&card.room_name, 40);
     let topic = inert(&card.topic, 100);
-    if compact {
-        let line = geom::truncate_to_width(&format!("{name}: {topic}"), width.saturating_sub(2));
-        rows.push(format!("│ {line}"));
-    } else {
-        quoted(&mut rows, format!("Room     {name}"));
-        quoted(&mut rows, format!("Topic    {topic}"));
-    }
+    // The terms are never cut: a long name or topic wraps on gutter rows at any width.
+    quoted(&mut rows, format!("Room     {name}"));
+    quoted(&mut rows, format!("Topic    {topic}"));
     let members: Vec<String> = card
         .roster
         .iter()
@@ -645,7 +859,7 @@ pub(crate) fn invite_lines(
     );
     if let ReceivedState::Voided(_) = card.state {
         rows.push(String::new());
-        rows.extend(wrap("This invite is void: the terms changed.", width));
+        rows.extend(wrap(&void_sentence(&card.changed), width));
         rows.extend(wrap(
             &format!("Ask {inviter} to invite you again. Nothing was changed."),
             width,
@@ -664,6 +878,21 @@ pub(crate) fn invite_lines(
                 &format!(
                     "You can set a limit only in a dimension your machine can measure. Ask {inviter} for a room with a token budget."
                 ),
+                width,
+            ));
+        }
+        return styled(rows, theme);
+    }
+    if card.blocked == Some(CardBlock::NewerRustain) {
+        rows.push(String::new());
+        rows.extend(wrap(
+            "This room needs a newer rustain. Your build does not implement the version of this room. Nothing was changed.",
+            width,
+        ));
+        if !compact {
+            rows.push(String::new());
+            rows.extend(wrap(
+                &format!("Update rustain, then ask {inviter} to invite you again."),
                 width,
             ));
         }
@@ -730,7 +959,11 @@ pub(crate) fn invite_lines(
     if compact {
         rows.push("Fallback    off".to_owned());
         rows.extend(wrap(
-            "Everyone in the room sees your limit and your spend.",
+            "Everyone in the room sees your limit, your spend and the fallback setting.",
+            width,
+        ));
+        rows.extend(wrap(
+            "Messages that name your agent reach its model as from room members, unverified. They approve nothing.",
             width,
         ));
     } else {
@@ -752,14 +985,19 @@ pub(crate) fn invite_lines(
             width,
         ));
     }
-    let remaining = countdown(card.expires_ms.saturating_sub(now_ms));
+    // The countdown counts from receipt here, so it is an upper bound; a copy has no clock.
+    let expiry = now_ms.map_or_else(
+        || format!("{inviter}'s machine decides the expiry."),
+        |now| {
+            let remaining = countdown(card.expires_ms.saturating_sub(now));
+            format!("{inviter}'s machine decides the expiry (at most {remaining}).")
+        },
+    );
     rows.extend(wrap(
         &if compact {
-            "Accepting is your say-so. Keys live after 500 ms.".to_owned()
+            format!("Accepting is your say-so. {expiry} Keys live after 500 ms.")
         } else {
-            format!(
-                "{inviter}'s machine decides the expiry (about {remaining}). Keys live after 500 ms."
-            )
+            format!("{expiry} Keys live after 500 ms.")
         },
         width,
     ));
@@ -773,6 +1011,28 @@ pub(crate) fn invite_lines(
         rows.extend(wrap(error, width));
     }
     styled(rows, theme)
+}
+
+/// What the inviter changed, in the words of the void card: each term it names, or just that
+/// the terms changed when the frame carried none.
+fn void_sentence(changed: &ChangedTerms) -> String {
+    let named: Vec<&str> = [
+        (changed.name, "name"),
+        (changed.topic, "topic"),
+        (changed.tokens, "token budget"),
+        (changed.money, "money budget"),
+    ]
+    .into_iter()
+    .filter_map(|(is, word)| is.then_some(word))
+    .collect();
+    match named.as_slice() {
+        [] => "This invite is void: the terms changed.".to_owned(),
+        [one] => format!("This invite is void: the {one} changed."),
+        [rest @ .., last] => format!(
+            "This invite is void: the {} and the {last} changed.",
+            rest.join(", the ")
+        ),
+    }
 }
 
 fn pad_to(left: &str, right: &str, width: usize) -> String {

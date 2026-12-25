@@ -28,7 +28,7 @@
 //! hash order, as soon as its causes are stored, also at open, so a crash between two steps of
 //! a cascade is finished by the next open.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -226,10 +226,68 @@ pub(super) fn read_private(path: &Path, max: u64) -> Result<Vec<u8>, StoreError>
     Ok(bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one `fsync` on this thread: a test hook to show how many a write costs.
+fn note_sync() {
+    #[cfg(test)]
+    SYNCS.with(|taken| taken.set(taken.get() + 1));
+}
+
+/// The `fsync`s this thread's store calls have made since it started: a test hook.
+#[cfg(test)]
+pub(super) fn syncs_taken() -> usize {
+    SYNCS.with(std::cell::Cell::get)
+}
+
+fn sync_file(file: &File, what: &'static str) -> Result<(), StoreError> {
+    note_sync();
+    file.sync_all().map_err(io(what))
+}
+
 pub(super) fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    note_sync();
     File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(io("syncing a directory"))
+}
+
+/// One line to append to a file, and what must be durable before it may be.
+#[derive(Debug)]
+struct Append {
+    dir: PathBuf,
+    name: String,
+    line: Vec<u8>,
+    hash: EntryHash,
+    causes: Vec<EntryHash>,
+}
+
+/// The writes of a batch, in the order the entries were stored in memory.
+#[derive(Debug, Default)]
+struct Journal {
+    appends: Vec<Append>,
+    parks: Vec<VerifiedEntry>,
+    unparks: Vec<EntryHash>,
+}
+
+/// The result of [`RoomStore::ingest_batch`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Every entry that became stored, in the order they were.
+    pub stored: Vec<EntryHash>,
+    /// Entries that wait for a cause.
+    pub parked: usize,
+}
+
+impl Batch {
+    /// Whether the stored set grew.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        !self.stored.is_empty()
+    }
 }
 
 /// What an arriving entry turned out to be.
@@ -331,6 +389,8 @@ pub struct RoomStore {
     /// The fold of `feeds`, computed on first use and dropped by every change of the stored
     /// set, so a read that follows no write folds nothing.
     projected: OnceLock<Projection>,
+    /// Set while a batch is stored: the writes it would make, kept to be made together.
+    journal: Option<Journal>,
 }
 
 impl RoomStore {
@@ -585,6 +645,7 @@ impl RoomStore {
             feeds,
             fingerprint: Fingerprint(Vec::new()),
             projected: OnceLock::new(),
+            journal: None,
         };
         // A crash between two steps of a promotion leaves entries whose causes are stored.
         store.promote(&mut Delta {
@@ -684,6 +745,7 @@ impl RoomStore {
                 feeds.push(FeedWant {
                     feed: key,
                     from_seq: next,
+                    locator: Vec::new(),
                 });
             } else if !self.feeds.holds(&head.entry) && hashes.len() < MAX_PULL_HASHES {
                 hashes.push(head.entry);
@@ -771,6 +833,127 @@ impl RoomStore {
             return Err(StoreError::Stale);
         }
         Ok(guard)
+    }
+
+    /// Store a page or a proof: every entry as [`Self::ingest`] would, in the order given, but
+    /// with the writes made together. The entries are classified first and nothing is made
+    /// durable before they all were; then each touched feed file is appended once and synced
+    /// once, the directory once, and the room's files are listed once.
+    ///
+    /// The guarantee of [`Self::ingest`] holds entry by entry: nothing is acknowledged before it
+    /// is durable, and an entry is never durable before its causes. A file takes the entries
+    /// whose causes are on disk already or earlier in the same file, in one write, and the
+    /// files with entries that wait for another file's are written in later rounds. A crash
+    /// leaves a prefix of every file, and what the closure check needs is there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::ingest`]. An entry that is refused ends the batch: the ones before it
+    /// are made durable first and stay stored.
+    pub fn ingest_batch(&mut self, entries: &[VerifiedEntry]) -> Result<Batch, StoreError> {
+        let _guard = self.begin()?;
+        self.journal = Some(Journal::default());
+        let mut batch = Batch::default();
+        let mut refused = None;
+        for entry in entries {
+            match self.offer(entry.clone()) {
+                Ok(delta) => {
+                    batch.stored.extend(delta.stored);
+                    if delta.arrival == Arrival::Pending {
+                        batch.parked += 1;
+                    }
+                }
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Err(error) = self.flush_journal() {
+            // Memory is ahead of the disk: no later call may trust it.
+            self.fingerprint = Fingerprint(Vec::new());
+            return Err(error);
+        }
+        self.fingerprint = fingerprint(&self.room_dir)?;
+        match refused {
+            Some(error) => Err(error),
+            None => Ok(batch),
+        }
+    }
+
+    /// Make the queued writes durable: pending files, then the appends in rounds, then the
+    /// removal of the pending files that were promoted.
+    fn flush_journal(&mut self) -> Result<(), StoreError> {
+        let Some(journal) = self.journal.take() else {
+            return Ok(());
+        };
+        let pending_dir = self.room_dir.join(PENDING_DIR);
+        for entry in &journal.parks {
+            let body = std::str::from_utf8(entry.bytes())
+                .map_err(|_| StoreError::Write("an entry is not UTF-8".to_owned()))?;
+            write_atomically(&pending_dir.join(format!("{}.json", entry.hash())), "pending", body)
+                .map_err(StoreError::Write)?;
+        }
+        if !journal.parks.is_empty() {
+            sync_dir(&pending_dir)?;
+        }
+
+        let mut waiting = journal.appends;
+        let mut unflushed: BTreeSet<EntryHash> = waiting.iter().map(|op| op.hash).collect();
+        while !waiting.is_empty() {
+            // One round: for each file the longest run of its entries whose causes are durable
+            // or in the same run. A file with an entry that waits is closed for the round, so
+            // its later entries never overtake it.
+            type FileKey = (PathBuf, String);
+            let mut run: BTreeMap<FileKey, Vec<u8>> = BTreeMap::new();
+            let mut in_round: BTreeMap<EntryHash, FileKey> = BTreeMap::new();
+            let mut closed: BTreeSet<FileKey> = BTreeSet::new();
+            let mut rest = Vec::new();
+            for op in waiting {
+                let file = (op.dir.clone(), op.name.clone());
+                let ready = !closed.contains(&file)
+                    && op.causes.iter().all(|cause| {
+                        !unflushed.contains(cause) || in_round.get(cause) == Some(&file)
+                    });
+                if ready {
+                    run.entry(file.clone()).or_default().extend_from_slice(&op.line);
+                    in_round.insert(op.hash, file);
+                } else {
+                    closed.insert(file);
+                    rest.push(op);
+                }
+            }
+            if run.is_empty() {
+                return Err(StoreError::Write(
+                    "a stored entry waits for a cause that is never written".to_owned(),
+                ));
+            }
+            let mut fresh_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            for ((dir, name), bytes) in &run {
+                if append_unsynced(dir, name, bytes)? {
+                    fresh_dirs.insert(dir.clone());
+                }
+            }
+            for dir in &fresh_dirs {
+                sync_dir(dir)?;
+            }
+            for hash in in_round.keys() {
+                unflushed.remove(hash);
+            }
+            waiting = rest;
+        }
+
+        for hash in &journal.unparks {
+            match std::fs::remove_file(pending_dir.join(format!("{hash}.json"))) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io("removing a pending entry")(error)),
+            }
+        }
+        if !journal.unparks.is_empty() {
+            sync_dir(&pending_dir)?;
+        }
+        Ok(())
     }
 
     /// Store `entry`, whoever wrote it. The author's current membership is not a condition
@@ -907,6 +1090,18 @@ impl RoomStore {
         else {
             return Ok(false);
         };
+        // A statement that changes nothing the fold reads (it names positions this copy does
+        // not hold yet, which only sync needs) is kept in memory: the file is not rewritten
+        // and the cached fold stays.
+        let reads_change = self.feeds.set().attested_tips(kept.as_slice())
+            != self
+                .feeds
+                .set()
+                .attested_tips(self.feeds.set().heads_of(&attester));
+        if !reads_change {
+            self.feeds.set_mut().set_heads(attester, kept);
+            return Ok(true);
+        }
         let mut all: Vec<&VerifiedHeads> = self
             .feeds
             .set()
@@ -1012,21 +1207,36 @@ impl RoomStore {
         }
     }
 
-    /// Append `entry` to its chain file or to the fork file, durable.
-    fn persist(&self, entry: &VerifiedEntry, place: Place) -> Result<(), StoreError> {
+    /// Append `entry` to its chain file or to the fork file, durable; in a batch, queued.
+    fn persist(&mut self, entry: &VerifiedEntry, place: Place) -> Result<(), StoreError> {
         let mut line = entry.bytes().to_vec();
         line.push(b'\n');
-        match place {
-            Place::Main => append_to(
-                &self.room_dir.join(FEEDS_DIR),
-                &entry.feed_key().file_name(),
-                &line,
+        let (dir, name) = match place {
+            Place::Main => (
+                self.room_dir.join(FEEDS_DIR),
+                entry.feed_key().file_name(),
             ),
-            Place::Fork => append_to(&self.room_dir, FORKS_FILE, &line),
+            Place::Fork => (self.room_dir.clone(), FORKS_FILE.to_owned()),
+        };
+        if let Some(journal) = &mut self.journal {
+            let head = entry.entry();
+            journal.appends.push(Append {
+                dir,
+                name,
+                line,
+                hash: entry.hash(),
+                causes: head.prev.iter().chain(head.deps.iter()).copied().collect(),
+            });
+            return Ok(());
         }
+        append_to(&dir, &name, &line)
     }
 
-    fn park_file(&self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+    fn park_file(&mut self, entry: &VerifiedEntry) -> Result<(), StoreError> {
+        if let Some(journal) = &mut self.journal {
+            journal.parks.push(entry.clone());
+            return Ok(());
+        }
         let dir = self.room_dir.join(PENDING_DIR);
         let body = std::str::from_utf8(entry.bytes())
             .map_err(|_| StoreError::Write("an entry is not UTF-8".to_owned()))?;
@@ -1035,7 +1245,17 @@ impl RoomStore {
         sync_dir(&dir)
     }
 
-    fn unpark_file(&self, hash: &EntryHash) -> Result<(), StoreError> {
+    fn unpark_file(&mut self, hash: &EntryHash) -> Result<(), StoreError> {
+        if let Some(journal) = &mut self.journal {
+            // A file that was never written needs no removal.
+            match journal.parks.iter().position(|held| held.hash() == *hash) {
+                Some(at) => {
+                    journal.parks.remove(at);
+                }
+                None => journal.unparks.push(*hash),
+            }
+            return Ok(());
+        }
         let dir = self.room_dir.join(PENDING_DIR);
         match std::fs::remove_file(dir.join(format!("{hash}.json"))) {
             Ok(()) => {}
@@ -1055,11 +1275,24 @@ fn append_to(dir: &Path, name: &str, line: &[u8]) -> Result<(), StoreError> {
     file.seek(SeekFrom::End(0))
         .map_err(io("seeking to the end of a feed"))?;
     file.write_all(line).map_err(io("appending to a feed"))?;
-    file.sync_all().map_err(io("syncing a feed"))?;
+    sync_file(&file, "syncing a feed")?;
     if fresh {
         sync_dir(dir)?;
     }
     Ok(())
+}
+
+/// Append `bytes` to `dir/name` and sync the file; `true` when the file is new, so its
+/// directory still has to be synced.
+fn append_unsynced(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool, StoreError> {
+    let path = dir.join(name);
+    let fresh = len_opt(&path)?.is_none();
+    let mut file = open_private(&path, true, true)?;
+    file.seek(SeekFrom::End(0))
+        .map_err(io("seeking to the end of a feed"))?;
+    file.write_all(bytes).map_err(io("appending to a feed"))?;
+    sync_file(&file, "syncing a feed")?;
+    Ok(fresh)
 }
 
 fn remove_stale(staging: &Path) -> Result<(), StoreError> {

@@ -15,7 +15,9 @@ use crate::adapters::rap::{
     ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
     VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
 };
-use crate::adapters::shared_room::wire::{LinkRefusal, RoomReply, VerifiedHop, decode_link};
+use crate::adapters::shared_room::wire::{
+    LinkError, LinkRefusal, RoomReply, VerifiedHop, decode_link, newer_invite,
+};
 use crate::adapters::shared_room::{PermitScope, RoomAuthority, RoomOps};
 use crate::domain::models::{
     CorrelationId, FeedPosition, FrameOutcome, FrameRefusal, FrameReply, MessageKind, PeerId,
@@ -358,11 +360,18 @@ impl IrohPeerIngress {
                 );
                 continue;
             }
-            // A slot's standing is decided when it is opened and again once per window: a peer
-            // that was revoked or removed does not keep an unlimited or unbounded slot, and one
-            // that has become paired gets a paired slot with its next frame.
+            // With a room door bound and rooms on, a slot's standing is decided when it is
+            // opened and again once per window: a peer that was revoked or removed does not keep
+            // an unlimited or unbounded slot, and one that has become paired gets a paired slot
+            // with its next frame. Without that — no door, or rooms off — a slot lives as it
+            // always did, and every frame of a revoked peer meets the allowlist refusal and its
+            // quota-bounded row (AC5, 18.4b).
             let mut doomed = false;
-            if take == Take::Rolled {
+            let rooms_on = self
+                .rooms
+                .get()
+                .is_some_and(|door| door.authority.enabled());
+            if take == Take::Rolled && rooms_on {
                 let is_room_frame = frame.envelope.header.kind == MessageKind::Room;
                 if self.dialable(&peer).await {
                     slot.scope = SlotScope::Paired;
@@ -767,6 +776,17 @@ impl IrohPeerIngress {
         let request = match decoded {
             Ok(request) => request,
             Err(error) => {
+                // An invite from a paired peer to a room this build cannot serve is refused
+                // here, and the operator is told it exists: nothing of it is decoded.
+                if enabled
+                    && paired
+                    && error == LinkError::UnsupportedVersion
+                    && let Some(newer) = newer_invite(&hop, &door.local)
+                {
+                    door.ops
+                        .newer_invite(hop.signer().clone(), newer.room, newer.version)
+                        .await;
+                }
                 return (enabled || paired).then(|| RoomReply::Refused(error.refusal()));
             }
         };

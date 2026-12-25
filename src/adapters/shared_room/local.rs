@@ -129,6 +129,10 @@ pub enum RoomRefusal {
     UnknownInvite,
     /// The invite is no longer waiting for an answer.
     InviteNotOpen,
+    /// The room runs a protocol version this build does not implement: it cannot be joined here.
+    NewerRustain,
+    /// The invited agent's rustain is too old for this room's version: it said so.
+    PeerOlderRustain,
     /// The agent is not paired with this host.
     NotPaired,
     /// The agent is already a current member of the room.
@@ -141,6 +145,8 @@ pub enum RoomRefusal {
     OwnLimitMoneyZero,
     /// The room has no free place.
     RoomFull,
+    /// The room has used every membership it can ever have.
+    RoomLifetimeFull,
     /// This host holds as many sent invites as it keeps.
     InviteBookFull,
     /// The invited host has rooms turned off.
@@ -196,6 +202,10 @@ impl RoomRefusal {
             Self::NoPeerConnection => "No peer connection is set up on this daemon.",
             Self::UnknownInvite => "That invite is not here any more.",
             Self::InviteNotOpen => "That invite is no longer waiting for an answer.",
+            Self::PeerOlderRustain => "Their rustain is too old for this room; it needs an update.",
+            Self::NewerRustain => {
+                "This room needs a newer rustain; update, then ask for a new invite."
+            }
             Self::NotPaired => "That agent is not paired with this host.",
             Self::AlreadyMember => "That agent is already in the room.",
             Self::BudgetMoneyUnmeasurable => {
@@ -204,6 +214,9 @@ impl RoomRefusal {
             Self::OwnLimitTokensZero => "The tokens of your own limit must be above zero.",
             Self::OwnLimitMoneyZero => "The money of your own limit must be above zero.",
             Self::RoomFull => "The room is full.",
+            Self::RoomLifetimeFull => {
+                "This room has had its 64 memberships, counting those who left. Start a new room."
+            }
             Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
             Self::PeerRoomsOff => "Rooms are off on their side.",
         }

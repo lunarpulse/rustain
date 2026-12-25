@@ -10,9 +10,9 @@ use ratatui::{Terminal, backend::TestBackend};
 use super::*;
 use crate::adapters::daemon::protocol::{ClientFrame, DaemonFrame, InviteOutcome, SwitchOutcome};
 use crate::adapters::shared_room::{
-    Budget, CardBlock, CardInviter, CardMember, CardShares, DeclaredLabels, EntryHash,
-    InviteAction, InviteCard, InviteChoice, InviteRefusal, InviteVoid, ReceivedState, RoomId,
-    RoomsLayer, RoomsSwitch,
+    Budget, CardBlock, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels,
+    EntryHash, InviteAction, InviteCard, InviteChoice, InviteRefusal, InviteVoid, ReceivedState,
+    RoomId, RoomsLayer, RoomsSwitch,
 };
 use crate::adapters::tui::keymap::Host;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
@@ -83,6 +83,7 @@ fn card(n: u8, state: ReceivedState) -> InviteCard {
         expires_ms: 85_290_000,
         state,
         blocked: None,
+        changed: ChangedTerms::default(),
     }
 }
 
@@ -167,6 +168,19 @@ fn draw(state: &TuiState, width: u16, height: u16) -> String {
         .join("\n")
 }
 
+/// Everything the card says at this size: the first page, then each page the scroll keys
+/// reach, so a sentence below the fold counts as long as the operator can scroll to it.
+fn pages(state: &mut TuiState, width: u16, height: u16) -> String {
+    let mut all = String::new();
+    for scroll in (0..80).step_by(2) {
+        state.decisions.scroll = scroll;
+        all.push_str(&draw(state, width, height));
+        all.push('\n');
+    }
+    state.decisions.scroll = 0;
+    all
+}
+
 fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -216,7 +230,7 @@ fn the_card_says_every_fixed_sentence_at_the_three_sizes() {
     type_text(&mut state, "$2.00 60k");
     press(&mut state, PaneKey::Enter);
     for (width, height) in SIZES {
-        let shown = squash(&draw(&state, width, height));
+        let shown = squash(&pages(&mut state, width, height));
         let always = [
             "Kira invited your agent \"test\" to a room.",
             "The invite says (from Kira, unverified):",
@@ -243,10 +257,30 @@ fn the_card_says_every_fixed_sentence_at_the_three_sizes() {
             "Everyone in the room sees your limit, your spend and the fallback setting.",
             "Accepting is your say-so.",
             "They approve nothing. You can leave at any time.",
-            "Kira's machine decides the expiry (about 23:41 h).",
+            "Kira's machine decides the expiry (at most 23:41 h).",
         ];
-        let compact = ["Everyone in the room sees your limit and your spend."];
-        let wanted: &[&str] = if width < 70 { &compact } else { &full };
+        // Narrow: the terms wrap on gutter rows and nothing the story names is dropped.
+        let ungutted = shown.replace("│ ", "");
+        let compact = [
+            "Room auth-flow",
+            "Topic Add a --retries option to the fetch command (AUTH-412)",
+            "Everyone in the room sees your limit, your spend and the fallback setting.",
+            "They approve nothing.",
+            "Kira's machine decides the expiry (at most 23:41 h).",
+        ];
+        if width < 70 && height >= 24 {
+            for sentence in compact {
+                assert!(
+                    ungutted.contains(sentence),
+                    "{width}x{height} lacks {sentence:?}:\n{shown}"
+                );
+            }
+        }
+        let wanted: &[&str] = if width < 70 {
+            &["Room auth-flow"]
+        } else {
+            &full
+        };
         for sentence in wanted {
             assert!(
                 shown.contains(sentence),
@@ -322,7 +356,7 @@ fn accept_sends_that_invite_with_the_typed_limit_once() {
     state.rooms.apply(&DaemonFrame::RoomInviteResult {
         outcome: InviteOutcome::Answered {
             state: ReceivedState::Joined,
-            cards: vec![card(9, ReceivedState::Joined)],
+            cards: Vec::new(),
         },
     });
     let frames = room::pump(&mut state);
@@ -343,6 +377,53 @@ fn accept_sends_that_invite_with_the_typed_limit_once() {
             .any(|frame| matches!(frame, ClientFrame::GetRoom)),
         "the room is read, not shown"
     );
+}
+
+#[test]
+fn a_join_the_inviter_confirms_later_reaches_the_client_in_the_frames_the_host_sends() {
+    let (mut state, _clock) = rig();
+    arrive(&mut state, vec![card(9, ReceivedState::Open)]);
+    state.rooms.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Answered {
+            state: ReceivedState::Waiting,
+            cards: vec![card(9, ReceivedState::Waiting)],
+        },
+    });
+    room::pump(&mut state);
+    // The confirmation is a push of the list, which no longer holds the invite.
+    state
+        .rooms
+        .apply(&DaemonFrame::RoomInvites { cards: Vec::new() });
+    let frames = room::pump(&mut state);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, ClientFrame::GetRoom))
+    );
+    assert!(
+        state
+            .notifications
+            .records()
+            .any(|record| format!("{record:?}").contains("Joined auth-flow.")),
+    );
+}
+
+#[test]
+fn an_answer_of_my_own_closes_the_card_without_a_stale_copy() {
+    let (mut state, clock) = rig();
+    arrive(&mut state, vec![card(9, ReceivedState::Open)]);
+    open_ready(&mut state, &clock, 9);
+    let frames = press(&mut state, PaneKey::Char('n'));
+    assert!(has_answer(&frames, InviteChoice::Decline));
+    state.rooms.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Answered {
+            state: ReceivedState::Declined,
+            cards: Vec::new(),
+        },
+    });
+    room::pump(&mut state);
+    assert!(!state.decisions.contains_key(&key_of(9)));
+    assert!(state.modal_stack.is_empty(), "closed, not stale");
 }
 
 #[test]
@@ -462,7 +543,7 @@ fn a_blocked_card_offers_only_what_still_works() {
     arrive(&mut state, vec![money]);
     open_ready(&mut state, &clock, 9);
     for (width, height) in SIZES {
-        let shown = squash(&draw(&state, width, height));
+        let shown = squash(&pages(&mut state, width, height));
         for sentence in [
             "Money: your model has no known price here. This room has a money budget, so your agent cannot join. Nothing was changed.",
             "[n] Decline [Esc] Later",
@@ -620,4 +701,340 @@ fn keep_off_and_esc_send_nothing_and_a_replaced_writer_turns_the_prompt_stale() 
     room::pump(&mut state);
     assert!(press(&mut state, PaneKey::Char('y')).is_empty());
     assert!(state.rooms.take_outbox().is_empty(), "nothing was written");
+}
+
+// ── Story 28.1, slice 8: the confirmations of leaving, removing and turning rooms off ──────
+
+use crate::adapters::daemon::protocol::RoomOutcome;
+use crate::adapters::shared_room::{
+    MemberStateView, MemberView, RoomAction, RoomRefusal, RoomView, SwitchAction, ViewAudience,
+};
+use crate::adapters::tui::room_door::Ask;
+
+fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
+    MemberView {
+        peer: peer(n),
+        agent_name: name.to_owned(),
+        domain: name.to_owned(),
+        operator_label: operator.to_owned(),
+        own_limit: Budget {
+            tokens: Some(60_000),
+            cost_micros: None,
+        },
+        creator,
+        state: MemberStateView::Current,
+        introduced_by: (!creator).then(|| peer(1)),
+    }
+}
+
+fn room_of(you: u8) -> RoomView {
+    RoomView {
+        room: RoomId::parse(&"ab".repeat(32)).unwrap(),
+        you: peer(you),
+        name: "auth-flow".to_owned(),
+        topic: "Add a --retries option".to_owned(),
+        version: 1,
+        budget: Budget {
+            tokens: Some(200_000),
+            cost_micros: None,
+        },
+        audience: ViewAudience::Writer,
+        members: vec![
+            member(1, "dev", "Kira", true),
+            member(2, "test", "Mina", false),
+            member(3, "docs", "Joon", false),
+        ],
+        invites: Vec::new(),
+        waiting: 0,
+        sent: Vec::new(),
+        posts: Vec::new(),
+        voids: Vec::new(),
+    }
+}
+
+/// A rig in `room` as `you`, rooms on from the user file, with the door's reads answered.
+fn in_a_room(you: u8) -> (TuiState, Arc<MockClock>) {
+    let (mut state, clock) = rig();
+    state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+            },
+        },
+    });
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(room_of(you)),
+        },
+    });
+    state.rooms.on_key(RoomCmd::Open);
+    room::pump(&mut state);
+    (state, clock)
+}
+
+/// Every sentence at the two tall sizes; at 60x16 the title and the keys, the card scrolls.
+fn contains_everywhere(state: &TuiState, sentences: &[&str]) {
+    for (width, height) in SIZES {
+        let shown = squash(&draw(state, width, height));
+        let wanted: Vec<&&str> = if height < 20 {
+            sentences
+                .first()
+                .into_iter()
+                .chain(sentences.last())
+                .collect()
+        } else {
+            sentences.iter().collect()
+        };
+        for sentence in wanted {
+            assert!(
+                shown.contains(sentence),
+                "{width}x{height} lacks {sentence:?}:\n{shown}"
+            );
+        }
+    }
+}
+
+#[test]
+fn leaving_says_what_is_lost_and_what_the_others_see_and_sends_one_frame_on_y() {
+    let (mut state, clock) = in_a_room(2);
+    state.rooms.on_key(RoomCmd::Leave);
+    assert!(room::pump(&mut state).is_empty(), "the key only asks");
+    let key = room::confirm_key(&Ask::Leave);
+    assert!(state.decisions.contains_key(&key));
+    note_painted(&mut state);
+    contains_everywhere(
+        &state,
+        &[
+            "Leave auth-flow?",
+            "It takes effect at once.",
+            "Your posts stay",
+            "marked as from a former member.",
+            "Your agent receives nothing more from this room.",
+            "[y] Leave [n] Stay [Esc] Later",
+        ],
+    );
+    let wide = squash(&draw(&state, 120, 30));
+    assert!(
+        wide.contains("You keep a read-only copy of the record. Someone can invite you again.")
+    );
+    assert!(wide.contains("Actions become live 500 ms after first paint."));
+    assert!(
+        press(&mut state, PaneKey::Char('y')).is_empty(),
+        "inert for 500 ms"
+    );
+    clock.advance(INERT_AFTER_PAINT);
+    let frames = press(&mut state, PaneKey::Char('y'));
+    assert_eq!(
+        wire(&frames),
+        wire(&[ClientFrame::RoomAct {
+            action: RoomAction::Leave
+        }])
+    );
+    assert!(!state.decisions.contains_key(&key));
+    assert!(press(&mut state, PaneKey::Char('y')).is_empty(), "once");
+}
+
+#[test]
+fn stay_and_later_leave_the_room_as_it_is() {
+    let (mut state, clock) = in_a_room(2);
+    state.rooms.on_key(RoomCmd::Leave);
+    room::pump(&mut state);
+    let key = room::confirm_key(&Ask::Leave);
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    clock.advance(INERT_AFTER_PAINT);
+    assert!(press(&mut state, PaneKey::Esc).is_empty());
+    assert!(
+        state.decisions.contains_key(&key),
+        "Esc is Later: still counted"
+    );
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    clock.advance(INERT_AFTER_PAINT);
+    assert!(press(&mut state, PaneKey::Char('n')).is_empty());
+    assert!(!state.decisions.contains_key(&key));
+}
+
+#[test]
+fn removing_names_the_member_and_what_the_room_sees() {
+    let (mut state, clock) = in_a_room(1);
+    state.rooms.on_key(RoomCmd::Members);
+    state.rooms.on_key(RoomCmd::Down);
+    state.rooms.on_key(RoomCmd::Down);
+    state.rooms.on_key(RoomCmd::Remove);
+    room::pump(&mut state);
+    let key = room::confirm_key(&Ask::Remove(peer(3)));
+    assert!(state.decisions.contains_key(&key));
+    note_painted(&mut state);
+    contains_everywhere(
+        &state,
+        &[
+            "Remove docs (Joon, introduced by you) from auth-flow?",
+            "It takes effect at once, on every machine that has seen it.",
+            "Its next post is refused, and you will see that refusal.",
+            "Its posts stay, marked as from a former member.",
+            "The room sees that you removed it.",
+            "[y] Remove [n] Keep [Esc] Later",
+        ],
+    );
+    clock.advance(INERT_AFTER_PAINT);
+    let frames = press(&mut state, PaneKey::Char('y'));
+    assert_eq!(
+        wire(&frames),
+        wire(&[ClientFrame::RoomAct {
+            action: RoomAction::Remove { target: peer(3) }
+        }])
+    );
+}
+
+#[test]
+fn a_confirmation_whose_room_changed_turns_stale_and_sends_nothing() {
+    let (mut state, clock) = in_a_room(1);
+    state.rooms.on_key(RoomCmd::Members);
+    state.rooms.on_key(RoomCmd::Down);
+    state.rooms.on_key(RoomCmd::Remove);
+    room::pump(&mut state);
+    let key = room::confirm_key(&Ask::Remove(peer(2)));
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    clock.advance(INERT_AFTER_PAINT);
+    // The member left before the creator answered.
+    let mut changed = room_of(1);
+    changed.members[1].state = MemberStateView::Left;
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(changed),
+        },
+    });
+    room::pump(&mut state);
+    assert!(
+        press(&mut state, PaneKey::Char('y')).is_empty(),
+        "nothing is removed twice"
+    );
+    assert!(state.rooms.take_outbox().is_empty());
+}
+
+#[test]
+fn turning_rooms_off_is_a_card_first_and_a_switch_frame_on_y() {
+    // Rooms are turned off only with no room: use a door that is in none.
+    let (mut none, none_clock) = rig();
+    none.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+            },
+        },
+    });
+    none.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::Refused {
+            reason: RoomRefusal::NotInRoom,
+        },
+    });
+    none.rooms.on_key(RoomCmd::Open);
+    room::pump(&mut none);
+    none.rooms.on_key(RoomCmd::TurnOff);
+    assert!(room::pump(&mut none).is_empty(), "the key only asks");
+    let key = room::confirm_key(&Ask::TurnOff);
+    assert!(none.decisions.contains_key(&key));
+    note_painted(&mut none);
+    contains_everywhere(
+        &none,
+        &[
+            "Rooms are on. Turn them off?",
+            "`enabled = false` under `[rooms]`",
+            "/home/op/.config/rustain/config.toml",
+            "[y] Turn off [n] Keep on [Esc] Later",
+        ],
+    );
+    none_clock.advance(INERT_AFTER_PAINT);
+    let frames = press(&mut none, PaneKey::Char('y'));
+    assert_eq!(
+        wire(&frames),
+        wire(&[ClientFrame::RoomsSwitch {
+            action: SwitchAction::Set { enable: false }
+        }])
+    );
+}
+
+#[test]
+fn a_room_that_needs_a_newer_rustain_offers_decline_and_later_only() {
+    let (mut state, clock) = rig();
+    let mut card = card(9, ReceivedState::Open);
+    card.blocked = Some(CardBlock::NewerRustain);
+    arrive(&mut state, vec![card]);
+    open_ready(&mut state, &clock, 9);
+    contains_everywhere(
+        &state,
+        &[
+            "This room needs a newer rustain.",
+            "Nothing was changed.",
+            "[n] Decline [Esc] Later",
+        ],
+    );
+    let wide = squash(&draw(&state, 120, 30));
+    assert!(
+        wide.contains("Update rustain, then ask Kira to invite you again."),
+        "{wide}"
+    );
+    assert!(!wide.contains("[y] Accept") && !wide.contains("[l]"));
+    assert!(press(&mut state, PaneKey::Char('y')).is_empty());
+    assert!(press(&mut state, PaneKey::Char('l')).is_empty());
+}
+
+// ── The review of the cards ───────────────────────────────────────────────────────────────
+
+#[test]
+fn a_void_card_names_the_term_that_changed_and_a_waiting_answer_that_is_voided_is_told() {
+    let (mut state, _clock) = rig();
+    arrive(&mut state, vec![card(9, ReceivedState::Open)]);
+    state.rooms.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Answered {
+            state: ReceivedState::Waiting,
+            cards: vec![card(9, ReceivedState::Waiting)],
+        },
+    });
+    room::pump(&mut state);
+    let mut void = card(9, ReceivedState::Voided(InviteVoid::TermsChanged));
+    void.changed = ChangedTerms {
+        topic: true,
+        tokens: true,
+        ..ChangedTerms::default()
+    };
+    arrive(&mut state, vec![void]);
+    assert!(
+        state
+            .notifications
+            .records()
+            .any(|record| format!("{record:?}").contains("your answer is void")),
+        "a waiting answer that is voided is told"
+    );
+}
+
+#[test]
+fn a_refused_answer_is_shown_on_its_own_card_only() {
+    let (mut state, clock) = rig();
+    arrive(
+        &mut state,
+        vec![card(9, ReceivedState::Open), card(8, ReceivedState::Open)],
+    );
+    open_ready(&mut state, &clock, 9);
+    // Answer one: its card says "Joining..." and the other stays as it was.
+    let frames = press(&mut state, PaneKey::Char('n'));
+    assert!(has_answer(&frames, InviteChoice::Decline));
+    state.rooms.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Refused {
+            reason: crate::adapters::shared_room::RoomRefusal::StoreBusy,
+        },
+    });
+    room::pump(&mut state);
+    let held = |n: u8| match &state.decisions.item(&key_of(n)).unwrap().subject {
+        DecisionSubject::RoomInvite(payload) => (payload.sent, payload.error.clone()),
+        _ => panic!("a room card"),
+    };
+    assert!(held(9).1.is_some(), "the card that was answered shows why");
+    assert!(held(8).1.is_none(), "another card is untouched");
 }

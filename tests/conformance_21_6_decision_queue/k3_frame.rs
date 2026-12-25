@@ -8,10 +8,11 @@
 use std::time::Duration;
 
 use ratatui::layout::Rect;
-use rustain::adapters::daemon::protocol::{DaemonFrame, SwitchOutcome};
+use rustain::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
 use rustain::adapters::shared_room::{
-    Budget, CardInviter, CardMember, CardShares, DeclaredLabels, EntryHash, InviteCard,
-    ReceivedState, RoomId, RoomsLayer, RoomsSwitch,
+    Budget, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryHash,
+    InviteCard, MemberStateView, MemberView, ReceivedState, RoomId, RoomRefusal, RoomView,
+    RoomsLayer, RoomsSwitch, ViewAudience,
 };
 use rustain::adapters::tui::app::{InputAction, handle_input};
 use rustain::adapters::tui::decision_queue::{
@@ -77,6 +78,7 @@ fn invite_card() -> InviteCard {
         expires_ms: 86_400_000,
         state: ReceivedState::Open,
         blocked: None,
+        changed: ChangedTerms::default(),
     }
 }
 
@@ -174,6 +176,29 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
             state.rooms.on_key(RoomCmd::TurnOn);
             decision_queue::room::pump(state);
         }
+        DecisionKind::RoomsOff => {
+            rooms_on(state);
+            state.rooms.apply(&DaemonFrame::RoomResult {
+                outcome: RoomOutcome::Refused {
+                    reason: RoomRefusal::NotInRoom,
+                },
+            });
+            state.rooms.on_key(RoomCmd::Open);
+            state.rooms.on_key(RoomCmd::TurnOff);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomLeave => {
+            in_a_room(state, 2);
+            state.rooms.on_key(RoomCmd::Leave);
+            decision_queue::room::pump(state);
+        }
+        DecisionKind::RoomRemove => {
+            in_a_room(state, 1);
+            state.rooms.on_key(RoomCmd::Members);
+            state.rooms.on_key(RoomCmd::Down);
+            state.rooms.on_key(RoomCmd::Remove);
+            decision_queue::room::pump(state);
+        }
         DecisionKind::RoomInvite => {
             state.rooms.apply(&DaemonFrame::RoomInvites {
                 cards: vec![invite_card()],
@@ -189,7 +214,71 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
     assert!(presentation::consistent(state));
 }
 
-const ALL: [DecisionKind; 8] = [
+fn peer(n: u8) -> PeerId {
+    PeerId::from_public_key(&[n; 32]).expect("a key of 32 bytes")
+}
+
+fn rooms_on(state: &mut TuiState) {
+    state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: Some("/home/op/.config/rustain/config.toml".to_owned()),
+            },
+        },
+    });
+}
+
+fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
+    MemberView {
+        peer: peer(n),
+        agent_name: name.to_owned(),
+        domain: name.to_owned(),
+        operator_label: operator.to_owned(),
+        own_limit: Budget {
+            tokens: Some(60_000),
+            cost_micros: None,
+        },
+        creator,
+        state: MemberStateView::Current,
+        introduced_by: (!creator).then(|| peer(1)),
+    }
+}
+
+/// The door open on a room of three, seen as member `you`.
+fn in_a_room(state: &mut TuiState, you: u8) {
+    rooms_on(state);
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(RoomView {
+                room: RoomId::parse(&"ab".repeat(32)).unwrap(),
+                you: peer(you),
+                name: "auth-flow".to_owned(),
+                topic: "Add a --retries option".to_owned(),
+                version: 1,
+                budget: Budget {
+                    tokens: Some(200_000),
+                    cost_micros: None,
+                },
+                audience: ViewAudience::Writer,
+                members: vec![
+                    member(1, "dev", "Kira", true),
+                    member(2, "test", "Mina", false),
+                    member(3, "docs", "Joon", false),
+                ],
+                invites: Vec::new(),
+                waiting: 0,
+                sent: Vec::new(),
+                posts: Vec::new(),
+                voids: Vec::new(),
+            }),
+        },
+    });
+    state.rooms.on_key(RoomCmd::Open);
+}
+
+const ALL: [DecisionKind; 11] = [
     DecisionKind::Recovery,
     DecisionKind::Carryover,
     DecisionKind::Budget,
@@ -197,6 +286,9 @@ const ALL: [DecisionKind; 8] = [
     DecisionKind::LargeImage,
     DecisionKind::DeleteConversations,
     DecisionKind::RoomsOn,
+    DecisionKind::RoomsOff,
+    DecisionKind::RoomLeave,
+    DecisionKind::RoomRemove,
     DecisionKind::RoomInvite,
 ];
 

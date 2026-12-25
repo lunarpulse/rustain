@@ -2698,13 +2698,20 @@ fn a_replaced_head_file_of_the_same_size_is_noticed() {
     for entry in [&invite, &join] {
         store.ingest(entry.clone()).expect("ingests");
     }
+    // It names a head this copy holds, so the fold reads it and the file is written.
+    let head = HeadRef {
+        author: scene.kira.peer(),
+        membership: *scene.room().as_hash(),
+        seq: join.entry().seq,
+        entry: join.hash(),
+    };
     let statement = verify_heads(
-        sign_heads(&signer(2), scene.room(), Vec::new(), 5)
+        sign_heads(&signer(2), scene.room(), vec![head], 5)
             .expect("signs")
             .as_bytes(),
     )
     .expect("verifies");
-    store.record_heads(statement).expect("kept");
+    assert!(store.record_heads(statement).expect("kept"));
     assert!(store.is_current().expect("lists"));
     let path = dir
         .path()
@@ -2884,23 +2891,88 @@ fn a_leave_on_a_fork_branch_holds_its_place_until_the_creator_removes_the_member
 }
 
 #[test]
-fn a_leave_the_creator_has_seen_frees_the_place_and_one_rule_says_so_everywhere() {
+fn an_ordinary_leave_frees_the_place_at_once_and_a_branch_leave_only_when_seen() {
     let mut scene = Scene::new();
     let (invite, join) = scene.admit(&signer(2), "Mina");
     let mut chain = Chain::member(signer(2), &join);
     let leave = chain.push(&[], Kind::Leave, json!({}));
-    let unseen = set_of(&scene.genesis, &[&invite, &join, &leave]);
     let v1 = Profile::for_genesis(1).expect("v1");
-    let projection = super::fold::fold(&unseen, v1);
-    assert!(projection.holds_place(&chain.peer()));
-    assert_eq!(projection.places_held(), 2);
+
+    // A leave on the feed's chain: the next creator entry cites it, so the place is free for
+    // the offer and no removal is needed, before anyone has written that entry.
+    let uncited = set_of(&scene.genesis, &[&invite, &join, &leave]);
+    let projection = super::fold::fold(&uncited, v1);
+    assert!(!projection.holds_place(&chain.peer()));
+    assert_eq!(projection.places_held(), 1);
 
     let note = scene.kira.say(&[&leave], "noted");
-    let seen = set_of(&scene.genesis, &[&invite, &join, &leave, &note]);
-    let projection = super::fold::fold(&seen, v1);
+    let cited = set_of(&scene.genesis, &[&invite, &join, &leave, &note]);
+    let projection = super::fold::fold(&cited, v1);
     assert!(!projection.holds_place(&chain.peer()));
     assert_eq!(projection.places_held(), 1);
     assert!(projection.members()[1].state != super::fold::MemberState::Current);
+}
+
+#[test]
+fn a_back_dated_leave_on_a_branch_neither_takes_a_place_back_nor_voids_the_join() {
+    let mut scene = Scene::new();
+    let mut members: Vec<(VerifiedEntry, VerifiedEntry)> = Vec::new();
+    for seed in 0..(MAX_MEMBERS as u8 - 1) {
+        members.push(scene.admit(&signer(20 + seed), "Member"));
+    }
+    let mut chain = Chain::member(signer(20), &members[0].1);
+    let m0 = chain.say(&[], "m0");
+    let m1 = chain.say(&[], "m1");
+    let m2 = chain.say(&[], "m2");
+    // The back-dated leave stands at the same position as the member's next post.
+    let back_dated = chain.build(&[], Kind::Leave, json!({}));
+    let m3 = chain.build(&[], Kind::Chat, text("m3"));
+    chain.adopt(&m3);
+    let leave = chain.push(&[], Kind::Leave, json!({}));
+    let note = scene.kira.say(&[&leave], "noted");
+    let newcomer = signer(100);
+    let (invite, join) = scene.admit(&newcomer, "Newcomer");
+    let post = Chain::member(signer(100), &join).say(&[], "hello");
+
+    let mut base = set_of(&scene.genesis, &[]);
+    for (invite, join) in &members {
+        base.insert(invite.clone()).expect("same room");
+        base.insert(join.clone()).expect("same room");
+    }
+    for entry in [&m0, &m1, &m2] {
+        base.insert(entry.clone()).expect("same room");
+    }
+    let v1 = Profile::for_genesis(1).expect("v1");
+    // Host A never saw the back-dated leave; host B holds it. Every arrival order on each.
+    let host_a = [&m3, &leave, &note, &invite, &join, &post];
+    let host_b = [&m3, &leave, &note, &invite, &join, &post, &back_dated];
+    let mut projections = Vec::new();
+    for entries in [&host_a[..], &host_b[..]] {
+        let mut known: Option<super::fold::Projection> = None;
+        for order in permutations(entries) {
+            let mut set = base.clone();
+            for entry in order {
+                set.insert(entry.clone()).expect("same room");
+            }
+            let projection = super::fold::fold(&set, v1);
+            match &known {
+                None => known = Some(projection),
+                Some(first) => assert_eq!(*first, projection),
+            }
+        }
+        projections.push(known.expect("an order ran"));
+    }
+    for projection in &projections {
+        assert_eq!(projection.status(&join.hash()), Some(EntryStatus::Valid));
+        assert_eq!(projection.status(&post.hash()), Some(EntryStatus::Valid));
+        assert!(
+            projection
+                .current_member(&newcomer.identity().peer_id)
+                .is_some()
+        );
+        assert!(!projection.holds_place(&signer(20).identity().peer_id));
+        assert_eq!(projection.places_held(), MAX_MEMBERS);
+    }
 }
 
 #[test]
@@ -3017,4 +3089,262 @@ fn one_author_cannot_hold_more_than_its_share_of_the_pending_area() {
     );
     // The share is storage policy: the projection never saw any of it.
     assert!(store.projection().posts().is_empty());
+}
+
+#[test]
+fn a_statement_that_changes_nothing_the_fold_reads_keeps_the_fold_and_the_file() {
+    let mut scene = Scene::new();
+    let (invite, join) = scene.admit(&signer(2), "Mina");
+    let post = scene.kira.say(&[], "post");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    for entry in [&invite, &join, &post] {
+        store.ingest(entry.clone()).expect("ingests");
+    }
+    let mina = signer(2);
+    let path = dir
+        .path()
+        .join("shared-rooms")
+        .join(scene.room().to_hex())
+        .join("heads.jsonl");
+    let statement = |head: HeadRef, at: u64| {
+        verify_heads(
+            sign_heads(&mina, scene.room(), vec![head], at)
+                .expect("signs")
+                .as_bytes(),
+        )
+        .expect("verifies")
+    };
+
+    // It names a position this copy does not hold: sync reads it, the fold does not.
+    let ahead = statement(
+        HeadRef {
+            author: scene.kira.peer(),
+            membership: *scene.room().as_hash(),
+            seq: post.entry().seq + 40,
+            entry: EntryHash::from_hash(Hash32::of(b"further on")),
+        },
+        1,
+    );
+    let _ = store.projected();
+    assert!(store.record_heads(ahead).expect("kept"));
+    assert!(store.is_folded(), "the cached fold stays");
+    assert!(!path.exists(), "the file is not written");
+    assert!(store.is_current().expect("lists"));
+
+    // One that names a held head changes what the fold reads: written, and the fold drops. It
+    // comes from another attester: Mina's own further position would replace her first.
+    let held = verify_heads(
+        sign_heads(
+            &signer(1),
+            scene.room(),
+            vec![HeadRef {
+                author: scene.kira.peer(),
+                membership: *scene.room().as_hash(),
+                seq: post.entry().seq,
+                entry: post.hash(),
+            }],
+            2,
+        )
+        .expect("signs")
+        .as_bytes(),
+    )
+    .expect("verifies");
+    assert!(store.record_heads(held).expect("kept"));
+    assert!(!store.is_folded());
+    assert!(path.exists());
+}
+
+// ── memberships over a room's life ───────────────────────────────────────────────────────────
+
+#[test]
+fn the_sixty_fifth_membership_is_void_in_every_arrival_order() {
+    use super::profile::MAX_MEMBERSHIPS;
+    let mut scene = Scene::new();
+    let mut entries: Vec<VerifiedEntry> = Vec::new();
+    // Sixty-two members come and go, each leaving before the next is invited, so the room
+    // is never full by the cap of current members: only its life is.
+    for seed in 0..(MAX_MEMBERSHIPS as u8 - 2) {
+        let who = signer(20 + seed);
+        let (invite, join) = scene.admit(&who, "Member");
+        let mut chain = Chain::member(signer(20 + seed), &join);
+        let leave = chain.push(&[], Kind::Leave, json!({}));
+        let note = scene.kira.say(&[&leave], "noted");
+        entries.extend([invite, join, leave, note]);
+    }
+    // The creator and sixty-two members are sixty-three memberships. Two more are invited
+    // before either joins: the first takes the last one, the second has none left.
+    let (a, b) = (signer(150), signer(151));
+    let invite_a = scene
+        .kira
+        .push(&[], Kind::Invite, invite_body(&a, &scene.terms));
+    let invite_b = scene
+        .kira
+        .push(&[], Kind::Invite, invite_body(&b, &scene.terms));
+    let accepted_a = acceptance(&a, &invite_a, scene.terms.digest(), "A");
+    let accepted_b = acceptance(&b, &invite_b, scene.terms.digest(), "B");
+    let join_a = scene.kira.push(&[], Kind::Join, join_body(&accepted_a));
+    let join_b = scene.kira.push(&[], Kind::Join, join_body(&accepted_b));
+    let post_a = Chain::member(signer(150), &join_a).say(&[], "a");
+    let post_b = Chain::member(signer(151), &join_b).say(&[], "b");
+
+    let mut base = set_of(&scene.genesis, &[]);
+    for entry in &entries {
+        base.insert(entry.clone()).expect("same room");
+    }
+    let v1 = Profile::for_genesis(1).expect("v1");
+    let tail = [&invite_a, &invite_b, &join_a, &join_b, &post_a, &post_b];
+    let mut known: Option<super::fold::Projection> = None;
+    for order in permutations(&tail) {
+        let mut set = base.clone();
+        for entry in order {
+            set.insert(entry.clone()).expect("same room");
+        }
+        let projection = super::fold::fold(&set, v1);
+        match &known {
+            None => known = Some(projection),
+            Some(first) => assert_eq!(*first, projection),
+        }
+    }
+    let projection = known.expect("an order ran");
+    assert_eq!(projection.members().len(), MAX_MEMBERSHIPS);
+    assert_eq!(projection.status(&join_a.hash()), Some(EntryStatus::Valid));
+    assert_eq!(projection.status(&post_a.hash()), Some(EntryStatus::Valid));
+    assert_eq!(
+        projection.status(&join_b.hash()),
+        Some(EntryStatus::Void(super::fold::Void {
+            reason: VoidReason::TooManyMemberships,
+            by: None
+        }))
+    );
+    assert!(matches!(
+        projection.status(&post_b.hash()),
+        Some(EntryStatus::Void(super::fold::Void {
+            reason: VoidReason::NoMembership,
+            ..
+        }))
+    ));
+    // Only two places are held: the limit is about the room's life, not its size.
+    assert_eq!(projection.places_held(), 2);
+}
+
+#[test]
+fn the_refusal_says_why_and_advises_a_new_room() {
+    let words = RoomRefusal::RoomLifetimeFull.words();
+    assert!(words.contains("64"), "{words}");
+    assert!(words.contains("new room"), "{words}");
+    assert!(words.contains("left"), "{words}");
+    assert_ne!(words, RoomRefusal::RoomFull.words());
+}
+
+// ── batches ──────────────────────────────────────────────────────────────────────────────────
+
+/// Kira, Mina and Joon, with `each` posts apiece, in an order every cause comes first in.
+fn busy_room(each: usize) -> (Scene, Vec<VerifiedEntry>) {
+    let mut scene = Scene::new();
+    let (invite_m, join_m) = scene.admit(&signer(2), "Mina");
+    let (invite_j, join_j) = scene.admit(&signer(3), "Joon");
+    let mut mina = Chain::member(signer(2), &join_m);
+    let mut joon = Chain::member(signer(3), &join_j);
+    let mut all = vec![invite_m, join_m, invite_j, join_j];
+    for n in 0..each {
+        all.push(scene.kira.say(&[], &format!("k{n}")));
+    }
+    for n in 0..each {
+        all.push(mina.say(&[], &format!("m{n}")));
+    }
+    for n in 0..each {
+        all.push(joon.say(&[], &format!("j{n}")));
+    }
+    (scene, all)
+}
+
+#[test]
+fn a_batch_stores_what_one_by_one_would_with_a_few_syncs() {
+    use super::store::syncs_taken;
+    let (scene, all) = busy_room(20);
+    let one = tempfile::tempdir().expect("tempdir");
+    let many = tempfile::tempdir().expect("tempdir");
+
+    let mut single = open_room(one.path(), &scene);
+    let before = syncs_taken();
+    for entry in &all {
+        single.ingest(entry.clone()).expect("ingests");
+    }
+    let one_by_one = syncs_taken() - before;
+
+    let mut batched = open_room(many.path(), &scene);
+    let before = syncs_taken();
+    let batch = batched.ingest_batch(&all).expect("the batch stores");
+    let together = syncs_taken() - before;
+
+    assert_eq!(batch.stored.len(), all.len());
+    assert_eq!(batch.parked, 0);
+    // Kira's file once, then Mina's and Joon's (their first entries wait for Kira's join to be
+    // durable) and the new files' directory once.
+    assert!(together <= 6, "{together} syncs for the batch");
+    assert!(
+        one_by_one >= all.len(),
+        "{one_by_one} syncs one by one for {} entries",
+        all.len()
+    );
+    assert_eq!(batched.projection(), single.projection());
+    assert_eq!(
+        snapshot(many.path(), &scene.room()),
+        snapshot(one.path(), &scene.room())
+    );
+    // What is on disk is a room that opens, with every cause where the closure check wants it.
+    let reopened = RoomStore::open_verified(many.path(), &scene.room()).expect("reopens");
+    assert_eq!(reopened.projection(), single.projection());
+    assert!(batched.is_current().expect("lists"));
+}
+
+#[test]
+fn a_batch_in_the_wrong_order_waits_and_promotes_without_leaving_files_behind() {
+    let (scene, all) = busy_room(3);
+    let reversed: Vec<VerifiedEntry> = all.iter().rev().cloned().collect();
+    let forward = tempfile::tempdir().expect("tempdir");
+    let backward = tempfile::tempdir().expect("tempdir");
+    let mut first = open_room(forward.path(), &scene);
+    first.ingest_batch(&all).expect("stores");
+    let mut second = open_room(backward.path(), &scene);
+    let batch = second.ingest_batch(&reversed).expect("stores");
+    assert_eq!(batch.stored.len(), all.len());
+    assert!(batch.parked > 0);
+    assert_eq!(second.pending_len(), 0);
+    assert_eq!(pending_files(backward.path(), &scene.room()), 0);
+    assert_eq!(second.projection(), first.projection());
+    assert_eq!(
+        snapshot(backward.path(), &scene.room()),
+        snapshot(forward.path(), &scene.room())
+    );
+}
+
+#[test]
+fn a_refused_entry_ends_a_batch_after_what_came_before_it_is_durable() {
+    let (scene, all) = busy_room(2);
+    let other = genesis(&signer(1), 99);
+    let foreign = Chain::creator(signer(1), &other).build(&[], Kind::Chat, text("elsewhere"));
+    let mut batch = all[..6].to_vec();
+    batch.push(foreign);
+    batch.extend_from_slice(&all[6..]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_room(dir.path(), &scene);
+    assert!(matches!(
+        store.ingest_batch(&batch),
+        Err(StoreError::OutsideRoom)
+    ));
+    // The six before the refusal are stored and on disk; the ones after it never were.
+    assert_eq!(store.set().len(), 1 + 6);
+    assert!(store.is_current().expect("lists"));
+    let reopened = RoomStore::open_verified(dir.path(), &scene.room()).expect("reopens");
+    assert_eq!(reopened.set().len(), 1 + 6);
+    store.ingest_batch(&all[6..]).expect("the rest still stores");
+}
+
+#[test]
+fn a_landing_under_way_is_answered_busy() {
+    use super::wire::{LinkRefusal, RoomReply};
+    let reply = RoomReply::Refused(LinkRefusal::Busy);
+    assert_eq!(RoomReply::from_answer(&reply.to_answer()), Ok(reply));
 }

@@ -748,7 +748,10 @@ fn build_body(
             decision_queue::room::rooms_on_lines(payload, width, theme)
         }
         DecisionSubject::RoomInvite(payload) => {
-            decision_queue::room::invite_lines(payload, state.rooms.now_ms(), width, theme)
+            decision_queue::room::invite_lines(payload, Some(state.rooms.now_ms()), width, theme)
+        }
+        DecisionSubject::RoomConfirm(payload) => {
+            decision_queue::room::confirm_lines(payload, width, theme)
         }
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
@@ -1112,7 +1115,14 @@ pub(crate) fn ticket_focus_row(
 /// The breadcrumb's source: the item's own summary, else its source identity.
 fn crumb_source(item: &DecisionItem) -> &str {
     // A room card's source is a hash: the title says what it is.
-    if matches!(item.kind, DecisionKind::RoomsOn | DecisionKind::RoomInvite) {
+    if matches!(
+        item.kind,
+        DecisionKind::RoomsOn
+            | DecisionKind::RoomInvite
+            | DecisionKind::RoomsOff
+            | DecisionKind::RoomLeave
+            | DecisionKind::RoomRemove
+    ) {
         return "";
     }
     if item.summary.is_empty() {
@@ -1636,8 +1646,11 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         DecisionSubject::RoomsOn(payload) => {
             plain(&decision_queue::room::rooms_on_lines(payload, 200, theme))
         }
-        DecisionSubject::RoomInvite(payload) => {
-            plain(&decision_queue::room::invite_lines(payload, 0, 200, theme))
+        DecisionSubject::RoomInvite(payload) => plain(&decision_queue::room::invite_lines(
+            payload, None, 200, theme,
+        )),
+        DecisionSubject::RoomConfirm(payload) => {
+            plain(&decision_queue::room::confirm_lines(payload, 200, theme))
         }
     }
 }

@@ -26,7 +26,7 @@
 //! entries are collected as evidence and never feed back into any of the steps above.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use thiserror::Error;
 
@@ -172,6 +172,29 @@ impl VerifiedSet {
         self.heads.insert(attester, kept);
     }
 
+    /// The entries `statements` name as heads that this set holds as what the statement says
+    /// they are: all the fold reads of a statement.
+    pub(super) fn attested_tips(&self, statements: &[VerifiedHeads]) -> BTreeSet<EntryHash> {
+        statements
+            .iter()
+            .flat_map(|statement| statement.refs())
+            .filter(|head| {
+                self.entries.get(&head.entry).is_some_and(|held| {
+                    let key = held.feed_key();
+                    key.author == head.author
+                        && key.membership == head.membership
+                        && held.entry().seq == head.seq
+                })
+            })
+            .map(|head| head.entry)
+            .collect()
+    }
+
+    /// The statements kept for `attester`.
+    pub(super) fn heads_of(&self, attester: &PeerId) -> &[VerifiedHeads] {
+        self.heads.get(attester).map_or(&[], Vec::as_slice)
+    }
+
     #[must_use]
     pub fn get(&self, hash: &EntryHash) -> Option<&VerifiedEntry> {
         self.entries.get(hash)
@@ -239,6 +262,9 @@ pub enum VoidReason {
     AcceptanceMismatch,
     /// Accepting would add a member beyond the room's limit.
     RoomFull,
+    /// The room has already had as many memberships as one head statement can name
+    /// (`MAX_MEMBERSHIPS`), whoever of them is still in it.
+    TooManyMemberships,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.
@@ -286,9 +312,9 @@ pub struct Member {
     pub invite: Option<EntryHash>,
     pub state: MemberState,
     /// Whether the membership still takes one of the room's places. It does until the creator
-    /// removes the member or a valid creator entry has the member's `leave` in its causal
-    /// past: the rule that judges a join against the cap and a removal against its target. A
-    /// `leave` that only stands on a fork branch ends admission (`state`) and holds its place.
+    /// removes the member, a valid creator entry has any `leave` of the member in its causal
+    /// past, or the member's chain holds a `leave` below its fork. A `leave` that only stands
+    /// on a fork branch ends admission (`state`) and holds the place.
     pub holds_place: bool,
     /// The `seq` from which the member's feed is void because it forked.
     pub equivocated: Option<u64>,
@@ -535,8 +561,14 @@ struct Graph<'a> {
     reach: Vec<Option<u64>>,
     /// The lowest `seq` at which each feed forked, and the two entries that prove it.
     fork: Vec<Option<(u64, [EntryHash; 2])>>,
-    /// The earliest `leave` of each member feed before its fork.
+    /// The earliest `leave` of each member feed, on any branch: the entry a state names.
     first_leave: Vec<Option<(u64, usize)>>,
+    /// The lowest `reach` over every projected `leave` of each member feed: the first creator
+    /// entry that has any of them in its past.
+    leave_reach: Vec<Option<u64>>,
+    /// Whether a member feed has a `leave` below its fork (or no fork): one every creator
+    /// entry written from a copy that holds it cites, because `deps` name the chain's head.
+    ordinary_leave: Vec<bool>,
     excluded: Vec<EntryHash>,
 }
 
@@ -673,9 +705,18 @@ impl<'a> Graph<'a> {
         // A projected `leave` ends the membership on whichever branch of a fork it stands: the
         // earliest by `seq`, then by hash. A member never comes back by equivocating.
         let mut first_leave: Vec<Option<(u64, usize)>> = vec![None; width];
+        let mut leave_reach: Vec<Option<u64>> = vec![None; width];
+        let mut ordinary_leave = vec![false; width];
         for &index in &order {
             let node = &nodes[index];
             if matches!(node.body, Body::Leave) && node.feed != CREATOR_FEED {
+                if let Some(first) = reach[index] {
+                    let known = leave_reach[node.feed];
+                    leave_reach[node.feed] = Some(known.map_or(first, |held| held.min(first)));
+                }
+                if fork[node.feed].is_none_or(|(at, _)| node.seq < at) {
+                    ordinary_leave[node.feed] = true;
+                }
                 let better = first_leave[node.feed]
                     .is_none_or(|(seq, held)| (node.seq, node.hash) < (seq, nodes[held].hash));
                 if better {
@@ -694,6 +735,8 @@ impl<'a> Graph<'a> {
             reach,
             fork,
             first_leave,
+            leave_reach,
+            ordinary_leave,
             excluded,
         }
     }
@@ -752,10 +795,13 @@ impl MemberRec {
         if self.removed.is_some() {
             return false;
         }
+        // Any projected leave of the feed in the past ends it, whichever branch it stands on:
+        // a creator entry's past never grows, so a back-dated leave on a branch can neither
+        // take a freed place back nor void a join that filled it.
         let left = self
             .feed
-            .and_then(|feed| graph.first_leave[feed])
-            .is_some_and(|(_, leave)| graph.seen_by(leave, graph.nodes[at].seq));
+            .and_then(|feed| graph.leave_reach[feed])
+            .is_some_and(|first| first <= graph.nodes[at].seq);
         !left
     }
 }
@@ -815,6 +861,11 @@ impl Creator {
         }
         if self.active_member(graph, &acceptance.joiner, at).is_some() {
             return fail(VoidReason::AlreadyMember, None);
+        }
+        // Every membership the creator's feed admitted before this join is in its past, so the
+        // count is the same on every host in every order.
+        if self.members.len() >= profile.max_memberships() {
+            return fail(VoidReason::TooManyMemberships, None);
         }
         let current = self
             .members
@@ -1007,9 +1058,15 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
         .members
         .iter()
         .map(|record| {
-            let left = record.feed.and_then(|feed| graph.first_leave[feed]);
+            // One rule for the place: it is free once the creator removed the member, or some
+            // leave of the member is in a valid creator entry's past, or the member's chain
+            // holds a leave that the next creator entry will cite. A leave that only stands on a
+            // fork branch nobody cites holds it.
             let holds_place = record.removed.is_none()
-                && !left.is_some_and(|(_, leave)| graph.seen_by(leave, horizon));
+                && !record.feed.is_some_and(|feed| {
+                    graph.ordinary_leave[feed]
+                        || graph.leave_reach[feed].is_some_and(|first| first <= horizon)
+                });
             let state = if let Some(removal) = record.removed {
                 MemberState::Removed {
                     entry: graph.hash(removal),

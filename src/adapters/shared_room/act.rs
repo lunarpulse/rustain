@@ -32,13 +32,13 @@ use super::local::{
     route_is_priced,
 };
 use super::object::{
-    Actor, Budget, ChatBody, EntryHash, RemoveBody, RoomId, TermsBody, VerifiedEntry,
+    Actor, Budget, ChatBody, EntryHash, RemoveBody, RoomId, TermsBody, VerifiedEntry, is_plain_chat,
 };
 use super::profile::{Kind, MAX_CHAT_TEXT_LOCAL_BYTES};
-use super::store::{Delta, Draft, RoomStore, StoreError};
+use super::store::{Batch, Delta, Draft, RoomStore, StoreError};
 use super::view::{CardShares, InviteCard, RoomView, SentInviteView, ViewAudience, alias_in};
 use super::wire::DeclineReason;
-use super::{InviteBook, ReceivedInvite, ReceivedState, RoomJoin, SentInvite};
+use super::{InviteBook, ReceivedInvite, ReceivedState, RoomJoin, SentInvite, SentState};
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::conversation_delivery::WriterLease;
 use crate::domain::models::{AppConfig, PeerId};
@@ -241,10 +241,7 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
             if text.len() > MAX_CHAT_TEXT_LOCAL_BYTES {
                 return Err(RoomRefusal::TextTooLong);
             }
-            if text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-            {
+            if !is_plain_chat(text) {
                 return Err(RoomRefusal::TextNotPlain);
             }
             Ok(())
@@ -283,6 +280,7 @@ fn write_refusal(error: StoreError) -> RoomRefusal {
             Void::NotAuthority => RoomRefusal::NotCreator,
             Void::NotAMember => RoomRefusal::TargetNotMember,
             Void::Removed | Void::Left | Void::NoMembership => RoomRefusal::NotCurrentMember,
+            Void::TooManyMemberships => RoomRefusal::RoomLifetimeFull,
             _ => RoomRefusal::EntryRefused,
         },
         StoreError::OutsideRoom | StoreError::BadChain(_) => RoomRefusal::EntryRefused,
@@ -574,9 +572,40 @@ impl RoomHost {
                 invite: invite.hash,
                 to: invite.to,
                 state: invite.state,
+                at_ms: invite.at_ms,
             })
             .collect();
         view
+    }
+
+    /// Whether `session` may answer an invite of `room`: it is bound to no room, or to `room`
+    /// itself, a copy this host keeps after leaving it, which `join` rebinds (J-1).
+    fn session_may_join(&self, session: &str, room: &RoomId) -> Result<(), RoomRefusal> {
+        let kept = {
+            let stores = self.stores.lock();
+            match self.room_of(&stores, session) {
+                Ok(kept) => Some(kept),
+                Err(RoomRefusal::NotInRoom) => None,
+                Err(other) => return Err(other),
+            }
+        };
+        let Some(kept) = kept else {
+            return Ok(());
+        };
+        if kept != *room {
+            return Err(RoomRefusal::AlreadyInRoom);
+        }
+        let me = load_signer(self.data_dir())?.identity().peer_id.clone();
+        let former = self
+            .read_room(&kept, |store| {
+                store.projected().current_member(&me).is_none()
+            })
+            .unwrap_or(false);
+        if former {
+            Ok(())
+        } else {
+            Err(RoomRefusal::AlreadyInRoom)
+        }
     }
 
     /// Whether `session` is bound to a room.
@@ -708,6 +737,27 @@ impl RoomHost {
         Some((cards, waiting))
     }
 
+    /// Where each invite this host sent from the room of `session` stands, with the time its
+    /// state was recorded: what the pump compares, so a decline or a void is pushed although
+    /// no received card changed. Empty without a door or a room. Blocking.
+    #[must_use]
+    pub fn sent_snapshot(&self, session: &str) -> Vec<(EntryHash, SentState, Option<u64>)> {
+        let Some(door) = self.door.get() else {
+            return Vec::new();
+        };
+        let room = {
+            let stores = self.stores.lock();
+            self.room_of(&stores, session)
+        };
+        let Ok(room) = room else {
+            return Vec::new();
+        };
+        door.sent(&room)
+            .into_iter()
+            .map(|sent| (sent.hash, sent.state, sent.at_ms))
+            .collect()
+    }
+
     /// Everything that needs no network before the writer's answer to the card `invite` is
     /// carried out. The answer is bound to that exact hash: an invite that was replaced or
     /// changed has another one, and the old key press finds nothing. Blocking.
@@ -733,6 +783,10 @@ impl RoomHost {
         if !matches!(card.state, ReceivedState::Open) {
             return Err(RoomRefusal::InviteNotOpen);
         }
+        // A card of a room this build cannot serve is declined or left, never accepted.
+        if card.newer.is_some() && choice == InviteChoice::Accept {
+            return Err(RoomRefusal::NewerRustain);
+        }
         let config = self.config.load_full();
         let priced = route_is_priced(&config);
         match choice {
@@ -757,9 +811,7 @@ impl RoomHost {
                 if card.terms.budget.cost_micros.is_some() && !priced {
                     return Err(RoomRefusal::BudgetMoneyUnmeasurable);
                 }
-                if self.in_room(session)? {
-                    return Err(RoomRefusal::AlreadyInRoom);
-                }
+                self.session_may_join(session, &card.room)?;
                 Ok(Prepared::Accept { door, limit })
             }
         }
@@ -844,5 +896,130 @@ impl RoomHost {
             }
         }
         Err(RoomRefusal::StoreBusy)
+    }
+}
+
+impl RoomHost {
+    /// Store the entries of a page or a proof as one batch: [`RoomStore::ingest_batch`]. The
+    /// cache of admission and the record are told once. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// The switch is off, the room is not here, or the store refuses an entry; the entries
+    /// before it stay stored.
+    pub fn ingest_batch(
+        &self,
+        room: &RoomId,
+        entries: &[VerifiedEntry],
+    ) -> Result<Batch, RoomRefusal> {
+        if !self.rooms_enabled() {
+            return Err(RoomRefusal::RoomsOff);
+        }
+        let mut stores = self.stores.lock();
+        for _ in 0..2 {
+            let store = self.open_cached(&mut stores, room)?;
+            match store.ingest_batch(entries) {
+                Ok(batch) => {
+                    if batch.changed() {
+                        self.admission().invalidate();
+                        self.record_changed();
+                    }
+                    return Ok(batch);
+                }
+                Err(StoreError::Stale) => {
+                    stores.remove(room);
+                }
+                Err(error) => {
+                    // What was stored before the refusal is real: tell the others.
+                    self.admission().invalidate();
+                    self.record_changed();
+                    return Err(write_refusal(error));
+                }
+            }
+        }
+        Err(RoomRefusal::StoreBusy)
+    }
+}
+
+#[cfg(test)]
+mod act_tests {
+    use std::sync::Arc;
+
+    use arc_swap::ArcSwap;
+    use serde_json::json;
+
+    use super::super::tests::{Chain, Scene, genesis, signer};
+    use super::*;
+    use crate::adapters::rap::IdentityKeyStore;
+    use crate::domain::clock::MockClock;
+
+    #[test]
+    fn a_post_holding_a_bidirectional_or_other_control_is_not_plain() {
+        let config = AppConfig::default();
+        let post = |text: &str| {
+            check_action(
+                &RoomAction::Post {
+                    text: text.to_owned(),
+                },
+                &config,
+            )
+        };
+        assert_eq!(post("two\nlines\tand a tab"), Ok(()));
+        for bad in [
+            "a\u{202e}b",
+            "a\u{2067}b",
+            "a\u{200f}b",
+            "bell\u{7}",
+            "esc\u{1b}[0m",
+        ] {
+            assert_eq!(post(bad), Err(RoomRefusal::TextNotPlain), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_session_of_a_kept_copy_may_answer_a_new_invite_of_that_very_room() {
+        let data = tempfile::tempdir().expect("dir");
+        let mut config = AppConfig::default();
+        config.rooms.enabled = true;
+        let host = RoomHost::new(
+            data.path().to_path_buf(),
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(MockClock::at_wall_ms(1_000)),
+            Arc::new(|_| true),
+        );
+        let mina = IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .expect("this host has an identity");
+        let mut scene = Scene::new();
+        RoomStore::create(data.path(), "session-mina", &scene.genesis).expect("room creates");
+        let mut store = RoomStore::open_verified(data.path(), &scene.room()).expect("opens");
+        let (invite, join) = scene.admit(&mina, "Mina");
+        store.ingest(invite).expect("stored");
+        store.ingest(join.clone()).expect("stored");
+        // Another room: `Scene::new()` would give the same genesis, hence the same room.
+        let other_room = genesis(&signer(1), 99).room_id();
+
+        // While this host is a current member its session is taken, for every room.
+        for room in [scene.room(), other_room] {
+            assert_eq!(
+                host.session_may_join("session-mina", &room),
+                Err(RoomRefusal::AlreadyInRoom)
+            );
+        }
+        // A session in no room is free.
+        assert_eq!(host.session_may_join("session-free", &scene.room()), Ok(()));
+
+        // After leaving, the session still shows the kept copy: it may take a new invite of
+        // that room, and of no other.
+        let mut chain = Chain::member(mina.clone(), &join);
+        store
+            .ingest(chain.push(&[], Kind::Leave, json!({})))
+            .expect("stored");
+        drop(store);
+        assert_eq!(host.session_may_join("session-mina", &scene.room()), Ok(()));
+        assert_eq!(
+            host.session_may_join("session-mina", &other_room),
+            Err(RoomRefusal::AlreadyInRoom)
+        );
     }
 }

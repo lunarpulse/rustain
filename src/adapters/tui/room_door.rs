@@ -17,6 +17,7 @@
 
 mod form;
 mod paint;
+mod say;
 #[cfg(test)]
 mod tests;
 mod words;
@@ -26,11 +27,13 @@ pub(crate) use words::{
     wrap, wrap_hanging,
 };
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
+use super::decision_queue::INERT_AFTER_PAINT;
 use crate::adapters::daemon::protocol::{
     ClientFrame, CreateRoomOutcome, DaemonFrame, InviteOutcome, RoomOutcome, SwitchOutcome,
 };
@@ -40,10 +43,14 @@ use crate::adapters::shared_room::{
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::{RoomCmd, RoomPane};
+use crate::adapters::tui::room_record::{Move, RoomCursor};
 use crate::domain::clock::{Clock, SystemClock};
 use crate::domain::models::PeerId;
 
 use form::Form;
+use say::{Expect, Say};
+
+pub use say::Ask;
 
 /// What the client knows about its room.
 #[derive(Debug)]
@@ -69,6 +76,24 @@ enum Notice {
     Refused(RoomRefusal),
     /// The operator took back its answer to this room's invite; the session is free.
     Withdrawn(String),
+    /// A sentence of the door's own: what a key could not do and why.
+    Plain(String),
+    /// An invite this operator sent was refused: whose, and why.
+    InviteRefused {
+        who: String,
+        reason: RoomRefusal,
+    },
+    /// The creator asked to leave, which this version of the room does not allow.
+    CreatorLeave,
+}
+
+/// A frame sent that the host has not answered yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    /// An invite to this agent (its own name for it).
+    Invite(String),
+    /// An answer to this received invite.
+    Answer(EntryHash),
 }
 
 /// A line the host shows once, as a toast.
@@ -82,6 +107,8 @@ pub enum Toast {
     Refused { room: String, why: JoinWhy },
     /// The operator took back its answer; the session is free.
     Withdrawn { room: String },
+    /// The inviter withdrew the invite while the operator's accepted answer waited.
+    Voided { room: String },
 }
 
 /// Why a join was refused, in the words the operator reads.
@@ -118,17 +145,34 @@ pub struct RoomDoor {
     members_open: bool,
     selected: usize,
     /// The first press of Withdraw was made; the second one sends it.
-    confirm_withdraw: bool,
+    /// The first press of Withdraw: the card it named and when. The second press answers
+    /// that card once the inert interval has passed, never a held key.
+    confirm_withdraw: Option<(EntryHash, u64)>,
     wants_confirm: bool,
     toasts: Vec<Toast>,
     /// Why the host refused an answer to a card, until the card shows it.
-    answer_refusals: Vec<RoomRefusal>,
+    answer_refusals: Vec<(EntryHash, RoomRefusal)>,
+    /// The invites sent and answers given that the host has not answered, in the order asked.
+    pending: VecDeque<Pending>,
+    /// Invite lists asked by the attach itself, whose refusal (rooms off) is no news.
+    attach_lists: u8,
     outbox: Vec<ClientFrame>,
+    /// Where the reader is in the record, and what it opened.
+    cursor: RoomCursor,
+    /// The operator's own draft for the room.
+    say: Say,
+    /// The room answers the host still owes this door, oldest first.
+    expect: VecDeque<Expect>,
+    /// A change that waits for its confirmation card.
+    ask: Option<Ask>,
 }
 
 impl Default for RoomDoor {
     fn default() -> Self {
-        Self::with_clock(Arc::new(SystemClock::default()))
+        let mut door = Self::with_clock(Arc::new(SystemClock::default()));
+        // Clock times of the record read in the operator's own zone.
+        door.cursor = RoomCursor::new(chrono::Local::now().offset().local_minus_utc());
+        door
     }
 }
 
@@ -161,11 +205,17 @@ impl RoomDoor {
             to_invite: Vec::new(),
             members_open: false,
             selected: 0,
-            confirm_withdraw: false,
+            confirm_withdraw: None,
             wants_confirm: false,
             toasts: Vec::new(),
             answer_refusals: Vec::new(),
+            attach_lists: 0,
+            pending: VecDeque::new(),
             outbox: Vec::new(),
+            cursor: RoomCursor::new(0),
+            say: Say::default(),
+            expect: VecDeque::new(),
+            ask: None,
         }
     }
 
@@ -173,10 +223,10 @@ impl RoomDoor {
     /// typed text.
     #[must_use]
     pub fn pane(&self) -> Option<RoomPane> {
-        match (self.open, &self.form) {
+        match (self.open, self.form.is_some() || self.say.writing) {
             (false, _) => None,
-            (true, None) => Some(RoomPane::Door),
-            (true, Some(_)) => Some(RoomPane::Form),
+            (true, false) => Some(RoomPane::Door),
+            (true, true) => Some(RoomPane::Form),
         }
     }
 
@@ -186,6 +236,21 @@ impl RoomDoor {
         if self.writer != writer {
             self.writer = writer;
             self.incarnation += 1;
+            // Nothing asked as the old writer is answered to this one.
+            self.pending.clear();
+        }
+    }
+
+    /// This connection has just attached: say whether it is the writer and, if it is, ask for
+    /// the invites held for it, so one that arrived while nobody was attached is not missed.
+    /// With rooms off the host refuses before reading any file, and that refusal is silent.
+    pub fn attach(&mut self, writer: bool) {
+        self.set_writer(writer);
+        if writer {
+            self.attach_lists = self.attach_lists.saturating_add(1);
+            self.outbox.push(ClientFrame::RoomInvite {
+                action: InviteAction::ListInvites,
+            });
         }
     }
 
@@ -233,7 +298,7 @@ impl RoomDoor {
         std::mem::take(&mut self.toasts)
     }
 
-    pub(crate) fn take_answer_refusals(&mut self) -> Vec<RoomRefusal> {
+    pub(crate) fn take_answer_refusals(&mut self) -> Vec<(EntryHash, RoomRefusal)> {
         std::mem::take(&mut self.answer_refusals)
     }
 
@@ -264,6 +329,7 @@ impl RoomDoor {
         if !self.writer {
             return;
         }
+        self.pending.push_back(Pending::Answer(invite));
         self.outbox.push(ClientFrame::RoomInvite {
             action: InviteAction::Answer {
                 invite,
@@ -273,12 +339,13 @@ impl RoomDoor {
         });
     }
 
-    fn refresh(&self) -> Vec<ClientFrame> {
+    fn refresh(&mut self) -> Vec<ClientFrame> {
+        let read = self.read_room();
         let mut frames = vec![
             ClientFrame::RoomsSwitch {
                 action: SwitchAction::Get,
             },
-            ClientFrame::GetRoom,
+            read,
         ];
         if self.writer {
             frames.push(ClientFrame::RoomInvite {
@@ -335,6 +402,11 @@ impl RoomDoor {
             DaemonFrame::RoomInvites { cards } => {
                 self.set_writer(true);
                 self.take_cards(cards.clone());
+                // What the invites sent from an open room say changed with them.
+                if self.open && matches!(self.room, Room::In(_)) {
+                    let read = self.read_room();
+                    self.outbox.push(read);
+                }
                 true
             }
             DaemonFrame::RoomInviteNotice { waiting } => {
@@ -355,7 +427,8 @@ impl RoomDoor {
                 self.notice = None;
                 if changed {
                     self.room = Room::Unknown;
-                    self.outbox.push(ClientFrame::GetRoom);
+                    let read = self.read_room();
+                    self.outbox.push(read);
                     if self.writer {
                         self.outbox.push(ClientFrame::RoomInvite {
                             action: InviteAction::ListInvites,
@@ -385,7 +458,10 @@ impl RoomDoor {
                         Some(Notice::InOtherSession(room.clone()))
                     }
                     SwitchRefusal::NotSaved { config_path } => Some(Notice::NotSaved {
-                        enable: asked.unwrap_or(true),
+                        // The direction asked; if a read answered first, the opposite of what is held.
+                        enable: asked
+                            .or_else(|| self.switch.as_ref().map(|held| !held.enabled))
+                            .unwrap_or(true),
                         path: config_path.clone(),
                     }),
                 };
@@ -396,11 +472,23 @@ impl RoomDoor {
     }
 
     fn on_room(&mut self, outcome: &RoomOutcome) {
+        let expected = self.expect.pop_front().unwrap_or(Expect::Read);
+        let refused = match outcome {
+            RoomOutcome::View { .. } => None,
+            RoomOutcome::Refused { reason } => Some(*reason),
+        };
+        match &expected {
+            Expect::Post(text) => self.post_answered(text, refused),
+            other => self.act_answered(other, refused),
+        }
         match outcome {
             RoomOutcome::View { view } => {
                 self.clamp_selection(view);
                 self.room = Room::In(view.clone());
             }
+            // An act that was refused leaves the room as it was: the refusal is not a fact
+            // about the room.
+            RoomOutcome::Refused { .. } if !matches!(expected, Expect::Read) => {}
             RoomOutcome::Refused { reason } => {
                 self.room = match reason {
                     RoomRefusal::NotInRoom => Room::None,
@@ -428,8 +516,21 @@ impl RoomDoor {
             CreateRoomOutcome::Created { view } => {
                 self.clamp_selection(view);
                 self.room = Room::In(view.clone());
+                let paired = self
+                    .form
+                    .as_ref()
+                    .and_then(|form| form.peers.clone())
+                    .unwrap_or_default();
                 self.form = None;
                 for peer in std::mem::take(&mut self.to_invite) {
+                    let alias = paired
+                        .iter()
+                        .find(|paired| paired.peer == peer)
+                        .map_or_else(
+                            || "paired agent".to_owned(),
+                            |paired| words::inert(&paired.alias, 24),
+                        );
+                    self.pending.push_back(Pending::Invite(alias));
                     self.outbox.push(ClientFrame::RoomInvite {
                         action: InviteAction::Invite { peer },
                     });
@@ -456,39 +557,72 @@ impl RoomDoor {
                 }
             }
             InviteOutcome::Invited { view, .. } => {
+                if matches!(self.pending.front(), Some(Pending::Invite(_))) {
+                    self.pending.pop_front();
+                }
                 self.clamp_selection(view);
                 self.room = Room::In(view.clone());
             }
-            InviteOutcome::Cards { cards } => self.take_cards(cards.clone()),
+            InviteOutcome::Cards { cards } => {
+                self.attach_lists = self.attach_lists.saturating_sub(1);
+                self.take_cards(cards.clone());
+            }
             InviteOutcome::Answered { state, cards } => {
-                if *state == ReceivedState::Withdrawn {
-                    // The card that waited is gone from the list: name its room from the copy
-                    // held until now.
-                    let room = self
-                        .cards
-                        .iter()
-                        .find(|held| {
-                            held.state == ReceivedState::Waiting
-                                && !cards.iter().any(|now| now.invite == held.invite)
-                        })
-                        .map_or_else(
-                            || "the room".to_owned(),
-                            |held| words::inert(&held.room_name, 40),
-                        );
-                    self.notice = Some(Notice::Withdrawn(room.clone()));
-                    self.toasts.push(Toast::Withdrawn { room });
+                if matches!(self.pending.front(), Some(Pending::Answer(_))) {
+                    self.pending.pop_front();
                 }
-                self.confirm_withdraw = false;
+                // The card the answer ended is gone from the list: name its room from the
+                // copy held until now.
+                let ended = self.cards.iter().find(|held| {
+                    held.state.is_open() && !cards.iter().any(|now| now.invite == held.invite)
+                });
+                let room = ended.map_or_else(
+                    || "the room".to_owned(),
+                    |held| words::inert(&held.room_name, 40),
+                );
+                match state {
+                    ReceivedState::Withdrawn => {
+                        self.notice = Some(Notice::Withdrawn(room.clone()));
+                        self.toasts.push(Toast::Withdrawn { room });
+                    }
+                    ReceivedState::Joined => {
+                        self.toasts.push(Toast::Joined { room });
+                        let read = self.read_room();
+                        self.outbox.push(read);
+                    }
+                    _ => {}
+                }
+                // What the answer ended is accounted for here, not again as a departure.
+                self.seen
+                    .retain(|(hash, _)| cards.iter().any(|now| now.invite == *hash));
+                self.confirm_withdraw = None;
                 self.take_cards(cards.clone());
             }
             InviteOutcome::Refused { reason } => {
-                if matches!(reason, RoomRefusal::NotWriter) {
+                if self.attach_lists > 0
+                    && matches!(reason, RoomRefusal::RoomsOff | RoomRefusal::Unavailable)
+                {
+                    self.attach_lists -= 1;
+                } else if matches!(reason, RoomRefusal::NotWriter) {
                     self.set_writer(false);
                 } else if let Some(form) = &mut self.form {
                     form.error = Some(reason.words().to_owned());
+                } else if let Some(Pending::Invite(who)) = self.pending.front().cloned() {
+                    self.pending.pop_front();
+                    self.notice = Some(Notice::InviteRefused {
+                        who,
+                        reason: *reason,
+                    });
+                    // What the room shows of its invites is read again.
+                    let read = self.read_room();
+                    self.outbox.push(read);
                 } else {
                     self.notice = Some(Notice::Refused(*reason));
-                    self.answer_refusals.push(*reason);
+                    // The card whose answer it was shows it; no other does.
+                    if let Some(Pending::Answer(invite)) = self.pending.front().cloned() {
+                        self.pending.pop_front();
+                        self.answer_refusals.push((invite, *reason));
+                    }
                 }
             }
         }
@@ -512,10 +646,8 @@ impl RoomDoor {
                         .map_or_else(|| "A paired agent".to_owned(), |a| words::inert(a, 40));
                     self.toasts.push(Toast::Arrived { alias });
                 }
-                (Some(ReceivedState::Waiting), ReceivedState::Joined)
-                | (Some(ReceivedState::Open), ReceivedState::Joined) => {
-                    self.toasts.push(Toast::Joined { room });
-                    self.outbox.push(ClientFrame::GetRoom);
+                (Some(ReceivedState::Waiting), ReceivedState::Voided(_)) => {
+                    self.toasts.push(Toast::Voided { room });
                 }
                 (
                     Some(ReceivedState::Waiting | ReceivedState::Open),
@@ -528,6 +660,24 @@ impl RoomDoor {
                 }
                 _ => {}
             }
+        }
+        // An accepted answer that leaves the list without a word of ours is the inviter's
+        // confirmation: the host joined, the room is there to read.
+        let confirmed = self.seen.iter().find(|(hash, state)| {
+            *state == ReceivedState::Waiting && !cards.iter().any(|card| card.invite == *hash)
+        });
+        if let Some((hash, _)) = confirmed {
+            let room = self
+                .cards
+                .iter()
+                .find(|held| held.invite == *hash)
+                .map_or_else(
+                    || "the room".to_owned(),
+                    |held| words::inert(&held.room_name, 40),
+                );
+            self.toasts.push(Toast::Joined { room });
+            let read = self.read_room();
+            self.outbox.push(read);
         }
         self.seen = cards.iter().map(|card| (card.invite, card.state)).collect();
         self.waiting = cards.iter().filter(|card| card.is_open()).count();
@@ -546,6 +696,8 @@ impl RoomDoor {
         }
         if self.form.is_some() {
             self.form_key(cmd);
+        } else if self.say.writing {
+            self.say_key(cmd);
         } else {
             self.door_key(cmd);
         }
@@ -555,13 +707,15 @@ impl RoomDoor {
     fn door_key(&mut self, cmd: RoomCmd) {
         match cmd {
             RoomCmd::Close => {
-                if self.confirm_withdraw {
-                    self.confirm_withdraw = false;
-                } else if self.members_open {
-                    self.members_open = false;
-                } else {
-                    self.open = false;
-                    self.notice = None;
+                // Closing first takes back an armed Withdraw, then the members block.
+                if self.confirm_withdraw.take().is_none() {
+                    if self.members_open {
+                        self.members_open = false;
+                    } else {
+                        self.looked();
+                        self.open = false;
+                        self.notice = None;
+                    }
                 }
             }
             RoomCmd::TurnOn => {
@@ -571,7 +725,7 @@ impl RoomDoor {
             }
             RoomCmd::TurnOff => {
                 if self.may_switch() && self.enabled() {
-                    self.request_switch(false);
+                    self.ask = Some(Ask::TurnOff);
                 }
             }
             RoomCmd::New => {
@@ -589,11 +743,18 @@ impl RoomDoor {
             RoomCmd::Withdraw => {
                 let waiting = self.waiting_card();
                 if let (true, Some(invite)) = (self.writer, waiting) {
-                    if self.confirm_withdraw {
-                        self.confirm_withdraw = false;
-                        self.answer(invite, InviteChoice::Withdraw, None);
-                    } else {
-                        self.confirm_withdraw = true;
+                    // The second press answers the card the first one named, and no other.
+                    let now = self.now_ms();
+                    match self.confirm_withdraw {
+                        Some((armed, at)) if armed == invite => {
+                            let inert =
+                                u64::try_from(INERT_AFTER_PAINT.as_millis()).unwrap_or(u64::MAX);
+                            if now.saturating_sub(at) >= inert {
+                                self.confirm_withdraw = None;
+                                self.answer(invite, InviteChoice::Withdraw, None);
+                            }
+                        }
+                        _ => self.confirm_withdraw = Some((invite, now)),
                     }
                 }
             }
@@ -602,6 +763,8 @@ impl RoomDoor {
                     self.members_open = !self.members_open;
                 }
             }
+            RoomCmd::Up if !self.members_open => self.move_entry(Move::Previous),
+            RoomCmd::Down if !self.members_open => self.move_entry(Move::Next),
             RoomCmd::Up => self.selected = self.selected.saturating_sub(1),
             RoomCmd::Down => {
                 if let Room::In(view) = &self.room {
@@ -609,10 +772,25 @@ impl RoomDoor {
                     self.selected = (self.selected + 1).min(last);
                 }
             }
+            RoomCmd::Say => self.start_say(),
+            RoomCmd::Leave => self.ask_leave(),
+            RoomCmd::Remove => self.ask_remove(),
+            RoomCmd::Details => self.toggle_details(),
+            RoomCmd::Submit => self.open_selected(),
             RoomCmd::Invite => {
                 if let (true, Room::In(view)) = (self.writer && self.members_open, &self.room)
                     && let Some(peer) = paint::invite_again(view, self.selected)
                 {
+                    let alias = view
+                        .sent
+                        .iter()
+                        .find(|sent| sent.to == peer)
+                        .and_then(|sent| sent.alias.as_deref())
+                        .map_or_else(
+                            || "paired agent".to_owned(),
+                            |alias| words::inert(alias, 24),
+                        );
+                    self.pending.push_back(Pending::Invite(alias));
                     self.outbox.push(ClientFrame::RoomInvite {
                         action: InviteAction::Invite { peer },
                     });

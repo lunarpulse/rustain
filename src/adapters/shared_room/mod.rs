@@ -87,3 +87,4 @@ pub use view::{
     InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PostView,
     RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
+pub use wire::ChangedTerms;

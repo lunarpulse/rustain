@@ -96,6 +96,12 @@ pub enum DecisionKind {
     RoomsOn,
     /// A room invite waits for the operator (Story 28.1).
     RoomInvite,
+    /// Turning rooms off waits for the operator's confirmation (Story 28.1).
+    RoomsOff,
+    /// Leaving the room waits for the operator's confirmation (Story 28.1).
+    RoomLeave,
+    /// Removing a member waits for the creator's confirmation (Story 28.1).
+    RoomRemove,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -131,7 +137,7 @@ impl DecisionKind {
             | Self::Pair
             | Self::PeerMessage
             | Self::Fork => Context::DecisionConfirm,
-            Self::RoomsOn => Context::RoomsOn,
+            Self::RoomsOn | Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => Context::RoomsOn,
             Self::RoomInvite => Context::RoomInvite,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
@@ -185,6 +191,9 @@ impl DecisionKind {
             Self::PeerMessage => "Peer message",
             Self::RoomsOn => "Turn rooms on",
             Self::RoomInvite => "Room invite",
+            Self::RoomsOff => "Turn rooms off",
+            Self::RoomLeave => "Leave the room",
+            Self::RoomRemove => "Remove member",
         }
     }
 
@@ -227,6 +236,9 @@ impl DecisionKind {
             Self::PeerMessage => "Decision: Peer message",
             Self::RoomsOn => "Decision: Turn rooms on",
             Self::RoomInvite => "Decision: Room invite",
+            Self::RoomsOff => "Decision: Turn rooms off",
+            Self::RoomLeave => "Decision: Leave the room",
+            Self::RoomRemove => "Decision: Remove member",
         }
     }
 
@@ -537,6 +549,7 @@ impl DecisionKind {
             Self::Pair => pair_rail(PairRail::Compare),
             Self::PeerMessage => peer_message_rail(),
             Self::RoomsOn => super::room::rooms_on_rail(),
+            Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => super::room::confirm_rail(self),
             Self::RoomInvite => vec![(
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
@@ -652,6 +665,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::Pair(payload) => pair_rail(payload.rail),
             DecisionSubject::PeerMessage(_) => peer_message_rail(),
             DecisionSubject::RoomsOn(_) => super::room::rooms_on_rail(),
+            DecisionSubject::RoomConfirm(_) => item.kind.rail(),
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
@@ -895,6 +909,8 @@ pub enum DecisionSubject {
     RoomsOn(Box<super::room::RoomsOnPayload>),
     /// One room invite card, bound to its invite hash and the writer's incarnation.
     RoomInvite(Box<super::room::RoomInviteDecision>),
+    /// A turn-off, leave or removal that waits for its confirmation.
+    RoomConfirm(Box<super::room::RoomConfirmPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

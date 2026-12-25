@@ -41,16 +41,16 @@ use thiserror::Error;
 
 use super::admission::{PermitScope, RoomPermit};
 use super::fold::Member;
-use super::invites::{InviteBook, ReceivedState};
+use super::invites::{InviteBook, InviteRefusal, ReceivedState};
 use super::join::RoomJoin;
 use super::local::{RoomHost, RoomRefusal};
 use super::object::{EntryHash, FeedKey, InviteBody, RoomId, VerifiedEntry, verify_entry};
 use super::profile::MAX_ENTRY_BYTES;
-use super::store::{Arrival, RoomStore};
+use super::store::RoomStore;
 use super::sync::RoomSync;
 use super::wire::{
-    EncodeError, LinkRefusal, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull, RoomOp,
-    RoomReply, RoomRequest, encode_link,
+    EncodeError, FeedWant, LinkRefusal, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull,
+    RoomOp, RoomReply, RoomRequest, encode_link,
 };
 use crate::adapters::rap::{AgentSigner, entry_hash};
 use crate::domain::clock::Clock;
@@ -599,7 +599,10 @@ impl StoreRoutes {
         .ok_or(SendError::UnknownRoom)?;
         let answering = matches!(
             held.state,
-            ReceivedState::Waiting | ReceivedState::Declined | ReceivedState::Withdrawn
+            ReceivedState::Waiting
+                | ReceivedState::Declined
+                | ReceivedState::Withdrawn
+                | ReceivedState::Refused(InviteRefusal::Expired)
         ) || (held.leave.is_some() && !held.leave_sent);
         if held.room != ask.room || held.from != ask.to || !answering {
             return Err(SendError::NotMember);
@@ -700,6 +703,10 @@ fn resolve(
 #[async_trait]
 pub trait RoomOps: Send + Sync {
     async fn handle(&self, permit: RoomPermit, request: RoomRequest) -> RoomReply;
+
+    /// A paired peer sent an invite to a room of a version this build cannot serve. The frame
+    /// was refused at the wire and is not decoded; this host may keep a card that says so.
+    async fn newer_invite(&self, _from: PeerId, _room: RoomId, _version: u32) {}
 }
 
 /// The operations this build serves: the four join frames (through the join half, when one is
@@ -745,6 +752,12 @@ impl StoreOps {
 
 #[async_trait]
 impl RoomOps for StoreOps {
+    async fn newer_invite(&self, from: PeerId, room: RoomId, version: u32) {
+        if let Some(join) = &self.join {
+            join.keep_newer(from, room, version).await;
+        }
+    }
+
     async fn handle(&self, permit: RoomPermit, request: RoomRequest) -> RoomReply {
         if permit.room != request.room {
             return RoomReply::Refused(LinkRefusal::NotAuthorized);
@@ -822,15 +835,11 @@ pub(super) fn ingest_all(
         }
         verified.push(entry);
     }
-    let mut got = Ingested::default();
-    for entry in verified {
-        let delta = host.ingest(&room, entry).map_err(refusal_of)?;
-        got.stored += delta.stored.len();
-        if delta.arrival == Arrival::Pending {
-            got.parked += 1;
-        }
-    }
-    Ok(got)
+    let batch = host.ingest_batch(&room, &verified).map_err(refusal_of)?;
+    Ok(Ingested {
+        stored: batch.stored.len(),
+        parked: batch.parked,
+    })
 }
 
 /// The entries `pull` asks for, from this one room, unchanged, within the page bounds. `more`
@@ -844,14 +853,40 @@ pub(super) fn serve_page(
         .map_err(refusal_of)?
 }
 
+/// The first sequence of this host's chain of `want.feed` the asker lacks: one past the
+/// highest entry the locator names that lies on this host's own chain (a locator entry of
+/// another branch, or one this host does not hold, is no common ground), or the start of the
+/// feed when the locator names something and none of it is common; `from_seq` when it names
+/// nothing.
+fn first_wanted(store: &RoomStore, want: &FeedWant) -> u64 {
+    if want.locator.is_empty() {
+        return want.from_seq;
+    }
+    want.locator
+        .iter()
+        .filter_map(|hash| {
+            let entry = store.set().get(hash)?;
+            if entry.feed_key() != want.feed {
+                return None;
+            }
+            let seq = entry.entry().seq;
+            let chained = store.feed_from(&want.feed, seq).next()?;
+            (chained.hash() == *hash).then_some(seq)
+        })
+        .max()
+        .map_or(0, |seq| seq.saturating_add(1))
+}
+
 /// One page of `pull`, in causal order.
 ///
-/// The asker names, for each feed, the first sequence it lacks, so it holds everything below
-/// that. The page takes the next entry of the feed whose causes are all held by the asker or
-/// already in the page (lowest hash first among the ready ones), so every prefix of the page is
-/// closed under causes and the asker can store it as it reads it, never parking more than the
-/// causes a page boundary cuts. Fork evidence of the asked feeds follows the chains, then the
-/// entries named by hash.
+/// The entries named by hash come first: a cause the asker waits on arrives before the chains
+/// that lead to it, so it is parked for the length of one page at most. The asker then names,
+/// for each feed, where it lacks the chain ([`first_wanted`]: after the last entry both hold,
+/// so two branches of any length are bridged from their common entry). The page takes the next
+/// entry of a feed whose causes are all held by the asker or already in the page (lowest hash
+/// first among the ready ones), so every prefix of the page is closed under causes and the
+/// asker stores the entries as it reads them, on its chain or as fork evidence, never parking
+/// what comes in chain order. Fork evidence of the asked feeds follows the chains.
 fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), LinkRefusal> {
     let max_objects = usize::from(pull.max_objects).clamp(1, MAX_PAGE_OBJECTS);
     let max_bytes = usize::try_from(pull.max_bytes)
@@ -859,10 +894,11 @@ fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), L
         .clamp(MAX_ENTRY_BYTES, MAX_PAGE_BYTES);
     let mut firsts: BTreeMap<FeedKey, u64> = BTreeMap::new();
     for want in &pull.feeds {
+        let first = first_wanted(store, want);
         firsts
             .entry(want.feed.clone())
-            .and_modify(|first| *first = (*first).min(want.from_seq))
-            .or_insert(want.from_seq);
+            .and_modify(|held| *held = (*held).min(first))
+            .or_insert(first);
     }
     let mut cursors: Vec<_> = firsts
         .iter()
@@ -872,6 +908,17 @@ fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), L
     let mut bytes = 0usize;
     let mut emitted: HashSet<EntryHash> = HashSet::new();
     let mut more = false;
+    for entry in pull.hashes.iter().filter_map(|hash| store.set().get(hash)) {
+        if emitted.contains(&entry.hash()) {
+            continue;
+        }
+        if page.len() == max_objects || bytes.saturating_add(entry.bytes().len()) > max_bytes {
+            return Ok((page, true));
+        }
+        bytes += entry.bytes().len();
+        page.push(ObjectBytes::entry(entry.bytes().to_vec()).map_err(|_| LinkRefusal::TooLarge)?);
+        emitted.insert(entry.hash());
+    }
     let held_by_asker = |dep: &EntryHash, emitted: &HashSet<EntryHash>| {
         store.set().get(dep).is_none_or(|held| {
             firsts
@@ -880,6 +927,13 @@ fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), L
         })
     };
     loop {
+        // What went out by hash is not sent again with its chain.
+        for cursor in &mut cursors {
+            while cursor
+                .next_if(|entry| emitted.contains(&entry.hash()))
+                .is_some()
+            {}
+        }
         let mut best: Option<(usize, EntryHash)> = None;
         for (at, cursor) in cursors.iter_mut().enumerate() {
             if let Some(entry) = cursor.peek()
@@ -921,8 +975,7 @@ fn page_of(store: &RoomStore, pull: &Pull) -> Result<(Vec<ObjectBytes>, bool), L
         })
         .collect();
     forks.sort_by_key(|entry| (entry.entry().seq, entry.hash()));
-    let by_hash = pull.hashes.iter().filter_map(|hash| store.set().get(hash));
-    for entry in forks.into_iter().chain(by_hash) {
+    for entry in forks {
         if emitted.contains(&entry.hash()) {
             continue;
         }

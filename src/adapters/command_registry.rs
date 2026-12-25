@@ -411,6 +411,13 @@ impl CommandRegistry {
                 usage: &[],
             },
             SlashCommandDef {
+                name: "rooms".to_string(),
+                description: "Open the room, or the door to turn rooms on and create one (daemon-attached session)".to_string(),
+                source: CommandSource::BuiltIn,
+                content: None,
+                usage: &[],
+            },
+            SlashCommandDef {
                 name: "talk".to_string(),
                 description: "Open a paired peer's conversation: /talk <alias>. Send, reply and read in one thread; the peer's policy decides what happens".to_string(),
                 source: CommandSource::BuiltIn,

@@ -31,7 +31,7 @@ use super::object::{Budget, EntryHash, MemberDescriptor, RoomId};
 use super::store::{
     ROOMS_DIR, StoreError, check_dir_opt, create_private_dir, read_private, sync_dir,
 };
-use super::wire::{DeclineReason, JoinRefusal, RosterLine, Terms, VoidReason};
+use super::wire::{ChangedTerms, DeclineReason, JoinRefusal, RosterLine, Terms, VoidReason};
 use crate::adapters::peer_authority::write_atomically;
 use crate::domain::models::PeerId;
 use crate::domain::services::pairing::{ClockReading, Hex};
@@ -184,6 +184,9 @@ pub enum SentState {
     Voided(InviteVoid),
     /// The deadline passed, or its clock continuity was lost.
     Expired,
+    /// The invitee's host runs a rustain too old for this room's version and said so
+    /// (`unsupported_version`): final for this invite.
+    NewerRustain,
 }
 
 impl SentState {
@@ -230,7 +233,19 @@ impl Deadline {
     /// exactly the deadline is still inside it: it is accepted at 24 hours and refused after.
     #[must_use]
     pub fn expired(&self, now: &ClockReading) -> bool {
-        now.boot != self.boot || now.nanos > self.at_nanos
+        self.rebooted(now) || self.passed(now)
+    }
+
+    /// The time ran out on the boot that set it. An answer at exactly the deadline is inside.
+    #[must_use]
+    pub fn passed(&self, now: &ClockReading) -> bool {
+        now.boot == self.boot && now.nanos > self.at_nanos
+    }
+
+    /// `now` belongs to another boot: the two cannot be compared.
+    #[must_use]
+    pub fn rebooted(&self, now: &ClockReading) -> bool {
+        now.boot != self.boot
     }
 }
 
@@ -247,6 +262,12 @@ pub struct ReceivedInvite {
     pub roster: Vec<RosterLine>,
     pub received_at_ms: u64,
     pub state: ReceivedState,
+    /// Which terms the inviter says changed, on a card voided by a change of terms.
+    pub changed: ChangedTerms,
+    /// The room protocol version a room needs that this build does not implement. Such an
+    /// invite was refused at the wire and nothing of it was decoded: `terms`, `inviter` and
+    /// `roster` are empty, and it can be declined or left, never accepted.
+    pub newer: Option<u32>,
 }
 
 /// An invite this host sent.
@@ -256,6 +277,10 @@ pub struct SentInvite {
     pub to: PeerId,
     pub deadline: Deadline,
     pub state: SentState,
+    /// Wall milliseconds at which the invitee's answer (a decline, a refusal, "rooms off", "needs
+    /// a newer rustain") or the void or expiry was recorded here; `None` while the invite is
+    /// pending or joined.
+    pub at_ms: Option<u64>,
 }
 
 /// Why the book could not be read or changed.
@@ -327,6 +352,12 @@ pub(super) struct StoredReceived {
     /// The inviter took the `leave`.
     #[serde(default)]
     pub leave_sent: bool,
+    /// The version of a room this build cannot serve: a card that only says so.
+    #[serde(default)]
+    pub newer: Option<u32>,
+    /// Which terms the inviter says changed, when it voided this card.
+    #[serde(default)]
+    pub changed: ChangedTerms,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,6 +371,15 @@ pub(super) struct StoredSent {
     pub state: SentState,
     /// The invitee has been told of a void.
     pub notified: bool,
+    /// When the row settled to a state that is not open or joined, wall milliseconds.
+    #[serde(default)]
+    pub at_ms: Option<u64>,
+    /// The room's terms as this invite was issued on them: what a void is compared with.
+    #[serde(default)]
+    pub terms: Option<StoredTerms>,
+    /// Which terms changed, once the invite is void.
+    #[serde(default)]
+    pub changed: ChangedTerms,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -408,8 +448,7 @@ impl BookFile {
     pub(super) fn expire_received(&mut self, now: &ClockReading) -> bool {
         let mut ended = false;
         for held in &mut self.received {
-            if held.state.is_open() && held.expires.is_some_and(|limit| limit.expired(now)) {
-                held.state = ReceivedState::Refused(InviteRefusal::Expired);
+            if held.state.is_open() && held.lapse(now) == Lapse::Ended {
                 ended = true;
             }
         }
@@ -425,7 +464,47 @@ impl BookFile {
     }
 }
 
+/// What the passing of a received card's own time did to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lapse {
+    /// Nothing ended: the time has not run out, or a reboot started it again.
+    Held,
+    /// An open card ran out of time and ended as expired.
+    Ended,
+    /// An answer the inviter never took was given up on, at the card's own deadline.
+    GaveUp,
+}
+
 impl StoredReceived {
+    /// Apply the card's own clock. This clock protects nobody but the invitee, so another boot
+    /// starts a fresh 24 hours instead of ending the card or the answer. When the time does run
+    /// out, an open card ends as expired; a waiting answer ends the same way but is then told
+    /// to the inviter as the ordinary decline, for another 24 hours; an answer already ended
+    /// that the inviter still has not taken is given up on.
+    pub(super) fn lapse(&mut self, now: &ClockReading) -> Lapse {
+        let Some(limit) = self.expires else {
+            return Lapse::Held;
+        };
+        if limit.rebooted(now) {
+            self.expires = Deadline::after(now);
+            return Lapse::Held;
+        }
+        if !limit.passed(now) {
+            return Lapse::Held;
+        }
+        if self.state.is_open() {
+            if self.state == ReceivedState::Waiting {
+                self.answered = false;
+                self.expires = Deadline::after(now);
+            }
+            self.state = ReceivedState::Refused(InviteRefusal::Expired);
+            Lapse::Ended
+        } else {
+            self.answered = true;
+            Lapse::GaveUp
+        }
+    }
+
     pub(super) fn card(&self) -> ReceivedInvite {
         ReceivedInvite {
             hash: self.hash,
@@ -448,6 +527,8 @@ impl StoredReceived {
                 .collect(),
             received_at_ms: self.received_at_ms,
             state: self.state,
+            changed: self.changed,
+            newer: self.newer,
         }
     }
 }
@@ -459,6 +540,7 @@ impl StoredSent {
             to: self.to.clone(),
             deadline: self.deadline,
             state: self.state,
+            at_ms: self.at_ms,
         }
     }
 }

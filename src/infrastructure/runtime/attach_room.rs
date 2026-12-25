@@ -138,6 +138,10 @@ impl AttachedRoom {
             return Taken::Not;
         };
         let context = pane.context();
+        if pane == RoomPane::Form {
+            // A form or the Say draft is text being typed: RU-6's grace applies to it.
+            state.last_printable_at = Some(state.notifications.now());
+        }
         match resolve(context, Host::Attached, &[Key::from_crossterm(key)]) {
             Resolved::Hit(row) => match row.command {
                 CommandId::Global(GlobalCmd::OpenLeader) => {
@@ -179,6 +183,7 @@ impl AttachedRoom {
             return false;
         }
         if state.rooms.pane() == Some(RoomPane::Form) {
+            state.last_printable_at = Some(state.notifications.now());
             for c in text.chars().filter(|c| !c.is_control()) {
                 self.run(state, frame_tx, RoomCmd::Char(c));
             }

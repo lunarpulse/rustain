@@ -7,7 +7,7 @@ use rustain::adapters::try_pack::ROOM_KEYS;
 use rustain::adapters::tui::keymap::model::shipped_graph;
 use rustain::adapters::tui::keymap::table::LeaderCmd;
 use rustain::adapters::tui::keymap::table_overlay::OverlayCmd;
-use rustain::adapters::tui::keymap::table_room::READ_ONLY;
+use rustain::adapters::tui::keymap::table_room::{READ_ONLY, SHARE_LATER};
 use rustain::adapters::tui::keymap::{
     AvailCtx, Availability, Binding, CommandId, Context, Host, Key, KeyHints, LeaderStep, Resolved,
     RoomCmd, leader_step, resolve, table, validate,
@@ -122,7 +122,7 @@ fn the_room_keys_conflict_with_nothing() {
 #[test]
 fn the_row_counts_are_pinned() {
     let count = |context: Context| table().iter().filter(|row| row.context == context).count();
-    assert_eq!(count(Context::RoomDoor), 16);
+    assert_eq!(count(Context::RoomDoor), 20);
     assert_eq!(count(Context::RoomForm), 11);
     assert_eq!(count(Context::RoomsOn), 2);
     assert_eq!(count(Context::RoomInvite), 3);
@@ -152,6 +152,10 @@ fn has_no_row_of_its_own(cmd: RoomCmd) -> bool {
         | RoomCmd::Details
         | RoomCmd::Limit
         | RoomCmd::Withdraw
+        | RoomCmd::Say
+        | RoomCmd::Leave
+        | RoomCmd::Remove
+        | RoomCmd::Share
         | RoomCmd::Backspace => false,
     }
 }
@@ -180,6 +184,10 @@ fn every_command_has_a_row_or_a_named_reason_not_to() {
         RoomCmd::Details,
         RoomCmd::Limit,
         RoomCmd::Withdraw,
+        RoomCmd::Say,
+        RoomCmd::Leave,
+        RoomCmd::Remove,
+        RoomCmd::Share,
         RoomCmd::Backspace,
     ] {
         let has_row = table()
@@ -204,6 +212,9 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         RoomCmd::New,
         RoomCmd::Invite,
         RoomCmd::Withdraw,
+        RoomCmd::Say,
+        RoomCmd::Leave,
+        RoomCmd::Remove,
         RoomCmd::Submit,
     ];
     let writer = AvailCtx::attached(80, false);
@@ -215,6 +226,16 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         let CommandId::Room(cmd) = row.command else {
             continue;
         };
+        if cmd == RoomCmd::Share {
+            // Nothing is shared with the agent in this version: dead for everyone, with the why.
+            for ctx in [&writer, &watcher] {
+                assert_eq!(
+                    row.availability(ctx),
+                    Availability::Unavailable(SHARE_LATER)
+                );
+            }
+            continue;
+        }
         assert_eq!(
             row.availability(&writer),
             Availability::Available,
@@ -293,6 +314,10 @@ fn words_of_a_row(name: &str) -> Option<String> {
         "room_new" => format!("[{}] New room", key_of(Context::RoomDoor, RoomCmd::New)),
         "room_members" => format!("[{}] Members", key_of(Context::RoomDoor, RoomCmd::Members)),
         "member_invite" => format!("[{}] Invite", key_of(Context::RoomDoor, RoomCmd::Invite)),
+        "share_summary" => format!(
+            "[{}] Share this summary",
+            key_of(Context::RoomDoor, RoomCmd::Share)
+        ),
         _ => return None,
     })
 }
@@ -306,10 +331,6 @@ const NAVIGATION: [(&str, Key); 6] = [
     ("home", Key::Home),
     ("end", Key::End),
 ];
-
-/// Playbook keys whose row is not in the table yet. A row of that key appearing fails the
-/// test below, so the entry is removed and the words are checked like the others.
-const NOT_A_ROW_YET: [(&str, &str); 1] = [("share_summary", "u")];
 
 #[test]
 fn the_playbook_key_words_are_the_words_of_the_registry_rows() {
@@ -326,18 +347,6 @@ fn the_playbook_key_words_are_the_words_of_the_registry_rows() {
                 .replace("PgDn", "Page Down");
             assert_eq!(words, spelled, "playbook key `{name}`");
             assert!(Key::universe().contains(key), "{name}: unknown key");
-        } else if let Some((_, letter)) = NOT_A_ROW_YET.iter().find(|(known, _)| *known == name) {
-            assert!(
-                words.starts_with(&format!("[{letter}] ")),
-                "playbook key `{name}` is bracketed `{letter}`"
-            );
-            let has_row = table()
-                .iter()
-                .any(|row| ROOM_CONTEXTS.contains(&row.context) && row.compact_label() == *letter);
-            assert!(
-                !has_row,
-                "`{name}` now has a row: check its words against it and leave NOT_A_ROW_YET"
-            );
         } else {
             panic!("playbook key `{name}` is checked against nothing: classify it here");
         }

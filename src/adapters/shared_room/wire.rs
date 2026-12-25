@@ -34,7 +34,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand_core::{OsRng, RngCore};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -57,8 +57,12 @@ pub const MAX_PAGE_BYTES: usize = 512 * 1024;
 pub const MAX_STATEMENT_BYTES: usize = 64 * 1024;
 /// Heads one pull names: feeds, with the lowest sequence wanted of each.
 pub const MAX_PULL_FEEDS: usize = 64;
+/// Hashes of one feed's locator: entries the asker holds, newest first.
+pub const MAX_LOCATOR: usize = 16;
 /// Entry hashes one pull names directly: one entry's `prev` and its `deps`.
 pub const MAX_PULL_HASHES: usize = MAX_DEPS + 1;
+/// Terms a void frame can name.
+const MAX_CHANGED_TERMS: usize = 4;
 /// Lines in an invite's roster snapshot: the member cap of a room.
 pub const MAX_ROSTER: usize = 16;
 /// The frame text, before anything in it is read.
@@ -161,6 +165,8 @@ pub enum LinkRefusal {
     Malformed,
     /// The frame was above a bound.
     TooLarge,
+    /// A landing of this very proof is under way on the receiving host.
+    Busy,
     /// A class this build does not know. Decoded only, never sent.
     Unclassified,
 }
@@ -176,6 +182,7 @@ impl LinkRefusal {
             Self::UnsupportedVersion => "unsupported_version",
             Self::Malformed => "malformed",
             Self::TooLarge => "too_large",
+            Self::Busy => "busy",
             Self::Unclassified => "unclassified",
         }
     }
@@ -190,6 +197,7 @@ impl LinkRefusal {
             Self::UnsupportedVersion,
             Self::Malformed,
             Self::TooLarge,
+            Self::Busy,
         ]
         .into_iter()
         .find(|class| class.token() == token)
@@ -369,6 +377,39 @@ pub enum DeclineReason {
     Unpriced,
 }
 
+/// Which terms of a room changed, for an invite the change voided: the card tells the invitee.
+/// The name never changes in version 1 and is carried for the versions that may.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedTerms {
+    pub name: bool,
+    pub topic: bool,
+    /// The budget's token dimension.
+    pub tokens: bool,
+    /// The budget's money dimension.
+    pub money: bool,
+}
+
+impl ChangedTerms {
+    /// Whether nothing is named.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        !(self.name || self.topic || self.tokens || self.money)
+    }
+
+    fn names(self) -> Vec<&'static str> {
+        [
+            (self.name, "name"),
+            (self.topic, "topic"),
+            (self.tokens, "tokens"),
+            (self.money, "money"),
+        ]
+        .into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
+    }
+}
+
 /// The inviter's typed refusal of an answer (AD-2804).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinRefusal {
@@ -391,11 +432,19 @@ pub enum JoinOutcome {
     Refused(JoinRefusal),
 }
 
-/// The lowest sequence wanted of one feed.
+/// What is wanted of one feed: from `from_seq` on, or, when the asker holds a branch of the
+/// feed that may not be the server's, from after the last entry both hold.
+///
+/// The `locator` names entries of this feed the asker holds: the head of each branch it knows,
+/// and from each head the entries 1, 2, 4, 8, … below it down to the first of the feed (at
+/// most [`MAX_LOCATOR`] in all). The server answers from after the highest `seq` of its own
+/// chain that the locator names, so two branches of any length are bridged from their common
+/// entry. A locator that names nothing the server holds, or none, means `from_seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeedWant {
     pub feed: FeedKey,
     pub from_seq: u64,
+    pub locator: Vec<EntryHash>,
 }
 
 /// A request for history: feeds from a sequence, entries by hash, and the page the asker takes.
@@ -414,6 +463,8 @@ pub enum RoomOp {
     InviteVoid {
         invite: EntryHash,
         reason: VoidReason,
+        /// Which terms changed; empty when the sender does not say.
+        changed: ChangedTerms,
     },
     Answer {
         invite: EntryHash,
@@ -708,6 +759,10 @@ fn feed_wants(raw: &RawValue) -> Result<Vec<FeedWant>, LinkError> {
                     membership: leaf::<Hash32>(fields.take("membership")?)?,
                 },
                 from_seq: leaf(fields.take("from")?)?,
+                locator: parse_list(fields.take("locator")?, MAX_LOCATOR)?
+                    .into_iter()
+                    .map(entry_hash)
+                    .collect::<Result<Vec<_>, _>>()?,
             };
             fields.finish()?;
             if want.from_seq >= MAX_FEED_ENTRIES {
@@ -825,8 +880,24 @@ fn decode_op(raw: &RawValue, room: &RoomId) -> Result<RoomOp, LinkError> {
                 "archived" => VoidReason::Archived,
                 _ => return Err(LinkError::Malformed),
             };
+            let mut changed = ChangedTerms::default();
+            if let Some(list) = args.take_opt("changed") {
+                for item in parse_list(list, MAX_CHANGED_TERMS)? {
+                    match token(item)? {
+                        "name" => changed.name = true,
+                        "topic" => changed.topic = true,
+                        "tokens" => changed.tokens = true,
+                        "money" => changed.money = true,
+                        _ => return Err(LinkError::Malformed),
+                    }
+                }
+            }
             args.finish()?;
-            RoomOp::InviteVoid { invite, reason }
+            RoomOp::InviteVoid {
+                invite,
+                reason,
+                changed,
+            }
         }
         "answer" => decode_answer(args)?,
         "join_result" => decode_join_result(args)?,
@@ -930,6 +1001,52 @@ fn decode_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
     })
 }
 
+/// What the envelope of a frame shows of an invite to a room whose version this build does not
+/// implement, and nothing more: the room, the version it needs and that the operation is an
+/// `invite`. Nothing of the operation's body is read, since its meaning is a newer profile's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewerInvite {
+    pub room: RoomId,
+    /// The room protocol version the frame concerns, saturated at `u32::MAX`.
+    pub version: u32,
+}
+
+/// The [`NewerInvite`] a verified hop shows, if it is an `invite` for this host to a room of a
+/// version this build cannot serve. `None` for anything else, a frame for another host, a
+/// supported version, another operation, or an envelope that is not the version-independent
+/// shape (`to`, `v`, `room`, one `op`) and nothing besides.
+#[must_use]
+pub fn newer_invite(hop: &VerifiedHop, local: &PeerId) -> Option<NewerInvite> {
+    let envelope = hop.envelope();
+    if envelope.header.kind != MessageKind::Room {
+        return None;
+    }
+    let text = envelope
+        .body
+        .as_str()
+        .filter(|text| text.len() <= MAX_LINK_BODY_BYTES)?;
+    let mut fields = parse_fields(text).ok()?;
+    let to: PeerId = leaf(fields.take("to").ok()?).ok()?;
+    if to != *local {
+        return None;
+    }
+    let version: u64 = leaf(fields.take("v").ok()?).ok()?;
+    if u16::try_from(version).is_ok_and(|version| Profile::for_genesis(version).is_ok()) {
+        return None;
+    }
+    let room: RoomId = leaf(fields.take("room").ok()?).ok()?;
+    let op = fields.take("op").ok()?;
+    fields.finish().ok()?;
+    let named = parse_fields(op.get()).ok()?;
+    let [(name, _)] = named.items.as_slice() else {
+        return None;
+    };
+    (name == "invite").then(|| NewerInvite {
+        room,
+        version: u32::try_from(version).unwrap_or(u32::MAX),
+    })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------------------------
@@ -1000,16 +1117,25 @@ impl RoomOp {
                     }),
                 )
             }
-            Self::InviteVoid { invite, reason } => (
-                "invite_void",
-                json!({
-                    "invite": invite,
-                    "reason": match reason {
+            Self::InviteVoid {
+                invite,
+                reason,
+                changed,
+            } => {
+                let mut args = Map::new();
+                args.insert("invite".to_owned(), json!(invite));
+                args.insert(
+                    "reason".to_owned(),
+                    json!(match reason {
                         VoidReason::TermsChanged => "terms_changed",
                         VoidReason::Archived => "archived",
-                    },
-                }),
-            ),
+                    }),
+                );
+                if !changed.is_empty() {
+                    args.insert("changed".to_owned(), json!(changed.names()));
+                }
+                ("invite_void", Value::Object(args))
+            }
             Self::Answer { invite, answer } => {
                 let mut args = Map::new();
                 args.insert("invite".to_owned(), json!(invite));
@@ -1074,6 +1200,13 @@ impl RoomOp {
                 {
                     return Err(LinkError::Malformed);
                 }
+                if pull
+                    .feeds
+                    .iter()
+                    .any(|want| want.locator.len() > MAX_LOCATOR)
+                {
+                    return Err(LinkError::ListTooLong);
+                }
                 (
                     "pull",
                     json!({
@@ -1081,6 +1214,7 @@ impl RoomOp {
                             "author": want.feed.author,
                             "membership": want.feed.membership,
                             "from": want.from_seq,
+                            "locator": want.locator,
                         })).collect::<Vec<_>>(),
                         "hashes": pull.hashes,
                         "max_objects": pull.max_objects,

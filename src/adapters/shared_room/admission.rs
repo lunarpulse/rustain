@@ -340,13 +340,12 @@ fn invite_scope(
             )
         })
         .unwrap_or((false, false));
-    if host_in {
-        // Only a member of the room is told this host is in it.
-        return Err(if sender_in {
-            LinkRefusal::NotAuthorized
-        } else {
-            LinkRefusal::NotMember
-        });
+    // Only a member of the room is told anything about this host's place in it. And a member's
+    // invite is taken even where this host's copy still shows it as a member: the copy may be
+    // one that never received this host's removal, and refusing would leave the invitee with no
+    // card while the invite is retried until it expires. The join judges the rest.
+    if host_in && !sender_in {
+        return Err(LinkRefusal::NotMember);
     }
     Ok(PermitScope::Bootstrap(entry.hash()))
 }

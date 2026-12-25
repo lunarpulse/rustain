@@ -365,16 +365,22 @@ fn label(
     label_reason(text, max).map_err(|reason| invalid(field, reason))
 }
 
+/// Whether chat `text` is plain: its newline and tab are kept, every other control and the
+/// bidirectional characters are not. The wire rule, for a writer to apply before it signs.
+#[must_use]
+pub fn is_plain_chat(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || bidirectional(c))
+}
+
 /// Chat text keeps its newline and tab; every other control and the bidirectional characters
 /// are refused.
 fn check_chat_text(text: &str) -> Result<(), ObjectError> {
     if text.is_empty() || text.len() > MAX_CHAT_TEXT_WIRE_BYTES {
         return Err(invalid("text", "empty or above the wire bound"));
     }
-    if text
-        .chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || bidirectional(c))
-    {
+    if !is_plain_chat(text) {
         return Err(invalid("text", "a control or bidirectional character"));
     }
     Ok(())

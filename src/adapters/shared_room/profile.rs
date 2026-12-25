@@ -48,6 +48,12 @@ pub const PENDING_RESERVE_OBJECTS: usize = 32;
 pub const PENDING_RESERVE_BYTES: u64 = 512 * 1024;
 /// Current members of a room, the creator included (E28-FR-02, owner 2026-12-19).
 pub const MAX_MEMBERS: usize = 16;
+/// Memberships a room admits over its whole life, the creator's included: current members,
+/// those who left or were removed, and every rejoin. One head statement names at most
+/// [`super::evidence::MAX_HEAD_REFS`] feeds, so a room with more feeds than that could not be
+/// described by one statement and its catch-up would lose the feeds it cut. The 65th join is
+/// invalid; a room that has used them all is replaced by a new room.
+pub const MAX_MEMBERSHIPS: usize = 64;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -134,6 +140,12 @@ impl Profile {
     #[must_use]
     pub fn version(&self) -> u16 {
         self.version
+    }
+
+    /// Memberships this version admits over a room's life, the creator included.
+    #[must_use]
+    pub fn max_memberships(&self) -> usize {
+        MAX_MEMBERSHIPS
     }
 
     /// Current members this version admits, the creator included.

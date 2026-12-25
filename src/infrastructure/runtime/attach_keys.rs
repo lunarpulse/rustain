@@ -229,6 +229,7 @@ fn attached_description(commands: &CommandRegistry, name: &str) -> String {
                 "quit" => "Leave this client (asks first when work is in flight)",
                 "notifications" => "Open the notification log",
                 "pair" => "Pair with a server agent: paste its link",
+                "rooms" => "Open the room, or the door to turn rooms on and create one",
                 "detach" => "Detach this client; the daemon and its work keep running",
                 _ => "",
             }
@@ -436,6 +437,9 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
                     | DecisionKind::TeamRetract
                     | DecisionKind::Pair
                     | DecisionKind::RoomsOn
+                    | DecisionKind::RoomsOff
+                    | DecisionKind::RoomLeave
+                    | DecisionKind::RoomRemove
             ) && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
             || item.kind == DecisionKind::RoomInvite
                 && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'l' | 'L'))
@@ -1627,6 +1631,8 @@ enum LocalSlash {
     Notifications,
     /// `/pair`: the pairing frame, empty and waiting for a paste (Story 26.2).
     Pair,
+    /// `/rooms`: the shared-room door, the same as `Ctrl+X o` (Story 28.1).
+    Rooms,
     /// `/talk <alias>`: a paired peer's conversation (Story 26.3).
     Talk(Option<String>),
     /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
@@ -1644,6 +1650,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "quit" => Some(LocalSlash::Quit),
         "notifications" => Some(LocalSlash::Notifications),
         "pair" => Some(LocalSlash::Pair),
+        "rooms" => Some(LocalSlash::Rooms),
         "talk" => Some(LocalSlash::Talk(args.map(str::to_owned))),
         other if builtin_commands::attached_unavailable(other) => {
             builtin_commands::find(other).map(|builtin| LocalSlash::Unavailable(builtin.name))
@@ -1679,6 +1686,10 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
         }
         LocalSlash::Pair => {
             crate::adapters::tui::pair_ui::open_empty(ctx.state);
+            KeyFlow::Continue
+        }
+        LocalSlash::Rooms => {
+            ctx.chrome.room.open(ctx.state, ctx.frame_tx);
             KeyFlow::Continue
         }
         LocalSlash::Talk(alias) => {
@@ -3333,6 +3344,7 @@ pub(crate) mod tests {
                 "quit",
                 "notifications",
                 "pair",
+                "rooms",
                 "talk",
                 "detach"
             ]
@@ -3627,7 +3639,7 @@ pub(crate) mod tests {
     impl Rig {
         /// An approval reaches the loop as the daemon sends it (request, input, complete);
         /// the loop then paints the card by its own rule.
-        fn approval_arrives(&mut self, id: &str) {
+        pub(crate) fn approval_arrives(&mut self, id: &str) {
             use crate::domain::models::tool_call::{ApprovalSource, RequestId};
             let data = r#"{"command":"ok"}"#;
             let request_id = || RequestId(id.into());

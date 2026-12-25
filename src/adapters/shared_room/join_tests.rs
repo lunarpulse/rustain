@@ -14,16 +14,18 @@ use serde_json::Value;
 use super::super::admission::RoomAuthority;
 use super::super::link::{RoomOps, RoomRoute, RoomTransport, StoreOps, StoreRoutes, Switch};
 use super::super::object::Hash32;
-use super::super::tests::{Scene, signer, tokens};
+use super::super::tests::{Chain, Scene, signer, tokens};
 use super::super::view::ViewAudience;
-use super::super::wire::{VerifiedHop, decode_link};
+use super::super::wire::{Pull, VerifiedHop, decode_link, encode_link, newer_invite};
 use super::super::{
     InviteDecline, InviteRefusal, MAX_RECEIVED, MAX_RECEIVED_PER_PEER, RoomAction, bound_room,
 };
 use super::*;
 use crate::domain::clock::MockClock;
 use crate::domain::models::conversation_delivery::WriterLease;
-use crate::domain::models::{AgentEnvelope, AppConfig, FrameVerdict, PathObservation};
+use crate::domain::models::{
+    AgentEnvelope, AppConfig, FeedPosition, FrameVerdict, PathObservation,
+};
 use crate::domain::ports::PeerTransportError;
 use crate::domain::services::pairing::Hex;
 
@@ -57,6 +59,10 @@ struct Net {
     nodes: Mutex<HashMap<PeerId, Hosted>>,
     down: Mutex<HashSet<PeerId>>,
     drops: Mutex<Vec<(PeerId, &'static str)>>,
+    /// The next `op` frame to `to` is answered with this refusal before it reaches the handler.
+    refusals: Mutex<Vec<(PeerId, &'static str, LinkRefusal)>>,
+    /// The next `op` frame to `to` waits here, sent but not delivered, until it is notified.
+    gates: Mutex<Vec<(PeerId, &'static str, Arc<tokio::sync::Notify>)>>,
     frames: Mutex<Vec<(PeerId, &'static str)>>,
 }
 
@@ -72,6 +78,18 @@ impl Net {
     /// The next `op` frame sent to `to` is lost on the way.
     fn lose_next(&self, to: &PeerId, op: &'static str) {
         self.drops.lock().push((to.clone(), op));
+    }
+
+    /// The next `op` frame sent to `to` is held on the way until the returned gate is opened.
+    fn hold_next(&self, to: &PeerId, op: &'static str) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        self.gates.lock().push((to.clone(), op, Arc::clone(&gate)));
+        gate
+    }
+
+    /// The next `op` frame sent to `to` is refused with `class` at the wire.
+    fn refuse_next(&self, to: &PeerId, op: &'static str, class: LinkRefusal) {
+        self.refusals.lock().push((to.clone(), op, class));
     }
 
     /// Frames of `op` that were sent to `to`, delivered or not.
@@ -105,6 +123,27 @@ impl RoomTransport for Net {
                 drops.remove(at);
                 return Err(PeerTransportError::Closed);
             }
+        }
+        let refusal = {
+            let mut refusals = self.refusals.lock();
+            refusals
+                .iter()
+                .position(|(who, op, _)| *who == to && *op == name)
+                .map(|at| refusals.remove(at).2)
+        };
+        if let Some(class) = refusal {
+            return Ok(FrameVerdict::accepted(PathObservation::Direct)
+                .with_answer(RoomReply::Refused(class).to_answer()));
+        }
+        let gate = {
+            let mut gates = self.gates.lock();
+            gates
+                .iter()
+                .position(|(who, op, _)| *who == to && *op == name)
+                .map(|at| gates.remove(at).2)
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
         }
         let hosted = self.nodes.lock().get(&to).cloned();
         let Some((host, ops)) = hosted else {
@@ -1425,6 +1464,8 @@ fn stored(from: &AgentSigner, at: u8, state: ReceivedState) -> StoredReceived {
         expires: None,
         leave: None,
         leave_sent: false,
+        newer: None,
+        changed: ChangedTerms::default(),
     }
 }
 
@@ -1698,6 +1739,9 @@ fn a_row_that_settled_keeps_its_state_when_a_review_writes_late() {
             deadline,
             state: SentState::Joined { join },
             notified: false,
+            at_ms: None,
+            terms: None,
+            changed: ChangedTerms::default(),
         })
         .map(|()| ((), true))
     })
@@ -2087,6 +2131,9 @@ async fn an_answer_the_closed_sets_cannot_name_is_not_signed_or_told_as_one() {
                 deadline,
                 state: SentState::Offered,
                 notified: false,
+                at_ms: None,
+                terms: None,
+                changed: ChangedTerms::default(),
             })
             .map(|()| ((), true))
         })
@@ -2140,4 +2187,614 @@ fn only_the_reasons_the_closed_sets_name_are_told() {
     ] {
         assert_eq!(void_refusal(unnamed), None, "{unnamed:?}");
     }
+}
+
+// ── an invite to a room this build cannot serve ──────────────────────────────────────────────
+
+/// A frame from `from` whose text is `text`: the envelope of a real frame with the body
+/// replaced, as a newer build would have sent it.
+fn hop_with(from: &AgentSigner, text: &str) -> VerifiedHop {
+    let request = RoomRequest {
+        version: 1,
+        room: RoomId::from_hash(Hash32::of(b"a room")),
+        to: peer(from),
+        op: RoomOp::Pull(Pull {
+            feeds: Vec::new(),
+            hashes: vec![EntryHash::from_hash(Hash32::of(b"an entry"))],
+            max_objects: 1,
+            max_bytes: 1,
+        }),
+    };
+    let mut envelope =
+        encode_link(from, &request, &FeedPosition::start(), 1_000).expect("a frame encodes");
+    envelope.body = Value::String(text.to_owned());
+    VerifiedHop::new(envelope)
+}
+
+fn text_of(to: &PeerId, room: &RoomId, version: u64, ops: &[&str]) -> String {
+    let ops = ops
+        .iter()
+        .map(|name| format!(r#""{name}":{{"anything":[1,2]}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"op":{{{ops}}},"room":"{room}","to":"{}","v":{version}}}"#,
+        to.as_str()
+    )
+}
+
+#[test]
+fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() {
+    let (kira, mina) = (signer(1), signer(2));
+    let room = RoomId::from_hash(Hash32::of(b"a room"));
+    let to = peer(&mina);
+    let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
+
+    assert_eq!(
+        hint(text_of(&to, &room, 2, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 2))
+    );
+    assert_eq!(
+        hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),
+        Some(u32::MAX),
+        "the version saturates"
+    );
+    assert_eq!(hint(text_of(&to, &room, 1, &["invite"])), None, "supported");
+    assert_eq!(
+        hint(text_of(&to, &room, 2, &["pull"])),
+        None,
+        "not an invite"
+    );
+    assert_eq!(hint(text_of(&to, &room, 2, &["invite", "pull"])), None);
+    assert_eq!(
+        hint(text_of(&peer(&kira), &room, 2, &["invite"])),
+        None,
+        "for another host"
+    );
+    let extra = text_of(&to, &room, 2, &["invite"]).replacen('{', r#"{"extra":1,"#, 1);
+    assert_eq!(
+        hint(extra),
+        None,
+        "an envelope with a field of its own is not the shape"
+    );
+}
+
+fn newer_card(node: &Node, room: &RoomId) -> super::super::InviteCard {
+    let shares = super::super::CardShares {
+        agent_name: "agent".to_owned(),
+        domain: "general".to_owned(),
+        operator_label: "operator".to_owned(),
+        tokens_measurable: true,
+        money_measurable: false,
+    };
+    let held = node
+        .book
+        .received()
+        .into_iter()
+        .find(|held| held.room == *room)
+        .expect("a card is held");
+    super::super::InviteCard::of(&held, &[], &shares, false)
+}
+
+#[tokio::test]
+async fn a_newer_invite_is_kept_as_a_card_that_can_be_declined_or_left_and_never_accepted() {
+    let (_net, kira, mut mina, _scene, room) = kira_and_mina();
+
+    mina.join.keep_newer(kira.peer.clone(), room, 2).await;
+    mina.join.keep_newer(kira.peer.clone(), room, 2).await;
+
+    let cards = mina.book.received();
+    assert_eq!(cards.len(), 1, "one inviter, room and version: one card");
+    let card = &cards[0];
+    assert_eq!((card.state, card.newer), (ReceivedState::Open, Some(2)));
+    assert_eq!(card.from, kira.peer);
+    assert!(card.terms.name.is_empty() && card.terms.topic.is_empty());
+    assert!(card.roster.is_empty());
+    assert!(
+        card.inviter.operator_label.is_empty(),
+        "nothing was decoded"
+    );
+    let shown = newer_card(&mina, &room);
+    assert_eq!(shown.blocked, Some(super::super::CardBlock::NewerRustain));
+    assert!(shown.room_name.is_empty());
+    assert!(
+        mina.files().iter().all(|file| !file.contains("feeds")),
+        "no room, no record: {:?}",
+        mina.files()
+    );
+
+    // Never accepted, and an upgrade does not change that: a new invite is needed.
+    let hash = card.hash;
+    assert_eq!(
+        mina.join.accept(&hash, "session-mina", tokens(1_000)).await,
+        Err(RoomRefusal::NewerRustain)
+    );
+    mina.restart();
+    assert_eq!(
+        mina.join.accept(&hash, "session-mina", tokens(1_000)).await,
+        Err(RoomRefusal::NewerRustain)
+    );
+    assert_eq!(
+        mina.received_state(&hash),
+        ReceivedState::Open,
+        "left as it was"
+    );
+
+    // Declined: the card ends here, and nothing is sent to the inviter.
+    mina.join
+        .decline(&hash, DeclineReason::Declined)
+        .await
+        .expect("declined");
+    settle(&[&kira, &mina]).await;
+    assert_eq!(mina.received_state(&hash), ReceivedState::Declined);
+    assert_eq!(kira.net.count(&kira.peer, "answer"), 0);
+}
+
+#[tokio::test]
+async fn a_newer_invite_is_kept_only_from_a_pairing_with_rooms_on_and_within_the_bounds() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let stranger = signer(9);
+
+    mina.join.keep_newer(peer(&stranger), room, 2).await;
+    assert!(mina.book.received().is_empty(), "not paired: no card");
+
+    mina.set_enabled(false);
+    let before = mina.files();
+    mina.join.keep_newer(kira.peer.clone(), room, 2).await;
+    assert!(mina.book.received().is_empty());
+    assert_eq!(mina.files(), before, "rooms off: no trace");
+    mina.set_enabled(true);
+
+    // The per-peer bound of open cards holds, as for every invite.
+    for at in 0..=MAX_RECEIVED_PER_PEER {
+        let other = RoomId::from_hash(Hash32::of(&[u8::try_from(at).expect("small")]));
+        mina.join.keep_newer(kira.peer.clone(), other, 2).await;
+    }
+    assert_eq!(mina.book.received().len(), MAX_RECEIVED_PER_PEER);
+}
+
+#[tokio::test]
+async fn a_newer_card_expires_on_this_hosts_clock_like_any_other() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    mina.join.keep_newer(kira.peer.clone(), room, 2).await;
+    let hash = mina.book.received()[0].hash;
+
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    mina.join.tick().await;
+
+    assert_eq!(
+        mina.received_state(&hash),
+        ReceivedState::Refused(InviteRefusal::Expired)
+    );
+}
+
+// ── what a void says, and an invitee that is too old ─────────────────────────────────────────
+
+fn card_changed(node: &Node, invite: &EntryHash) -> ChangedTerms {
+    node.book
+        .received()
+        .into_iter()
+        .find(|held| held.hash == *invite)
+        .expect("the card is held")
+        .changed
+}
+
+#[tokio::test]
+async fn a_void_card_says_which_terms_changed() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let topic_only = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    kira.host
+        .apply(
+            &lease(),
+            "session-kira",
+            RoomAction::Terms {
+                topic: "ship the changelog".to_owned(),
+                budget: tokens(100_000),
+            },
+        )
+        .expect("the creator changes the topic");
+    kira.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(
+        mina.received_state(&topic_only),
+        ReceivedState::Voided(InviteVoid::TermsChanged)
+    );
+    assert_eq!(
+        card_changed(&mina, &topic_only),
+        ChangedTerms {
+            name: false,
+            topic: true,
+            tokens: false,
+            money: false,
+        }
+    );
+
+    // A new invite on the new terms; now only a dimension of the budget moves.
+    let tokens_only = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    kira.host
+        .apply(
+            &lease(),
+            "session-kira",
+            RoomAction::Terms {
+                topic: "ship the changelog".to_owned(),
+                budget: tokens(200_000),
+            },
+        )
+        .expect("the creator changes the budget");
+    kira.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(
+        card_changed(&mina, &tokens_only),
+        ChangedTerms {
+            name: false,
+            topic: false,
+            tokens: true,
+            money: false,
+        }
+    );
+    let shown = {
+        let shares = super::super::CardShares {
+            agent_name: "agent".to_owned(),
+            domain: "general".to_owned(),
+            operator_label: "operator".to_owned(),
+            tokens_measurable: true,
+            money_measurable: false,
+        };
+        let held = mina
+            .book
+            .received()
+            .into_iter()
+            .find(|held| held.hash == tokens_only)
+            .expect("the card is held");
+        super::super::InviteCard::of(&held, &[], &shares, false)
+    };
+    assert!(
+        shown.changed.tokens && !shown.changed.topic,
+        "the card carries it"
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_answer_that_is_voided_stays_a_card_and_the_screen_is_told() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(5_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    assert_eq!(mina.received_state(&invite), ReceivedState::Waiting);
+
+    net.bring_up(&kira.peer);
+    kira.host
+        .apply(
+            &lease(),
+            "session-kira",
+            RoomAction::Terms {
+                topic: "ship the changelog".to_owned(),
+                budget: tokens(100_000),
+            },
+        )
+        .expect("the creator changes the topic");
+    let mut watch = mina.host.watch_invites();
+    watch.mark_unchanged();
+    kira.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(
+        mina.received_state(&invite),
+        ReceivedState::Voided(InviteVoid::TermsChanged)
+    );
+    assert!(card_changed(&mina, &invite).topic);
+    assert!(
+        watch.has_changed().expect("the host is alive"),
+        "the writer is told the card changed"
+    );
+    assert!(
+        RoomStore::create(mina.data.path(), "session-mina", &unrelated_room()).is_ok(),
+        "the session is free again"
+    );
+}
+
+#[tokio::test]
+async fn an_invitee_that_answers_unsupported_version_ends_the_invite_for_good() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    net.refuse_next(&mina.peer, "invite", LinkRefusal::UnsupportedVersion);
+
+    let offered = kira.join.offer(&room, &mina.peer).await;
+
+    assert_eq!(offered, Err(RoomRefusal::PeerOlderRustain));
+    let row = kira.book.sent(&room).remove(0);
+    assert_eq!(row.state, SentState::NewerRustain);
+    assert_eq!(row.at_ms, Some(1_000_000), "when it was recorded");
+    // No retry until the deadline, however long the loop runs.
+    for _ in 0..3 {
+        kira.clock.advance(Duration::from_secs(61));
+        kira.join.tick().await;
+        settle(&[&kira, &mina]).await;
+    }
+    assert_eq!(net.count(&mina.peer, "invite"), 1);
+    assert!(mina.book.received().is_empty());
+}
+
+#[tokio::test]
+async fn the_time_of_a_decline_is_recorded_on_the_inviters_row() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    assert_eq!(kira.book.sent(&room)[0].at_ms, None, "pending: no time");
+
+    mina.join
+        .decline(&invite, DeclineReason::Declined)
+        .await
+        .expect("declined");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(kira.book.sent(&room)[0].at_ms, Some(1_000_000));
+}
+
+#[tokio::test]
+async fn the_writers_pump_can_tell_that_a_sent_invite_changed() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    assert!(
+        kira.host
+            .bind_join(Arc::clone(&kira.join), Arc::clone(&kira.book))
+    );
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    let before = kira.host.sent_snapshot("session-kira");
+    assert_eq!(before, vec![(invite, SentState::Offered, None)]);
+
+    mina.join
+        .decline(&invite, DeclineReason::Declined)
+        .await
+        .expect("declined");
+    settle(&[&kira, &mina]).await;
+
+    let after = kira.host.sent_snapshot("session-kira");
+    assert_ne!(
+        after, before,
+        "a decline changes no received card, and still shows"
+    );
+    assert_eq!(
+        after,
+        vec![(
+            invite,
+            SentState::Declined(InviteDecline::Declined),
+            Some(1_000_000)
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_member_that_left_in_a_full_room_frees_its_place_for_the_next_invite() {
+    let net = Arc::new(Net::default());
+    let kira = Node::new(&net, 1);
+    let mut scene = Scene::new();
+    kira.create(&scene, "session-kira");
+    let room = scene.room();
+    let mut store = RoomStore::open_verified(kira.data.path(), &room).expect("room opens");
+    let mut leaver = None;
+    for seed in 10..25 {
+        let (invite, join) = scene.admit(&signer(seed), "Member");
+        if seed == 10 {
+            leaver = Some(Chain::member(signer(seed), &join));
+        }
+        store.ingest(invite).expect("invite stored");
+        store.ingest(join).expect("join stored");
+    }
+    let mut leaver = leaver.expect("the first member");
+    let third = Node::new(&net, 62);
+    kira.pairs.pair(&third.signer);
+    third.pairs.pair(&kira.signer);
+    assert_eq!(
+        kira.join.offer(&room, &third.peer).await,
+        Err(RoomRefusal::RoomFull),
+        "sixteen members: no place"
+    );
+
+    // The leave reaches Kira; no creator entry cites it yet.
+    store
+        .ingest(leaver.push(&[], Kind::Leave, serde_json::json!({})))
+        .expect("leave stored");
+    drop(store);
+    let invite = kira.offer(&room, &third).await;
+    settle(&[&kira, &third]).await;
+    third
+        .join
+        .accept(&invite, "session-third", tokens(1_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &third]).await;
+
+    assert_eq!(third.received_state(&invite), ReceivedState::Joined);
+}
+
+// ── a run per invite, and the invitee's own clock ────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_answer_that_repeats_while_the_proof_goes_out_starts_no_second_run() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    let gate = net.hold_next(&mina.peer, "result");
+    mina.join
+        .accept(&invite, "session-mina", tokens(1_000))
+        .await
+        .expect("accepted");
+    mina.join.settled().await;
+    tokio::time::timeout(WAIT, async {
+        while net.count(&mina.peer, "result") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the proof starts");
+    assert_eq!(net.count(&kira.peer, "answer"), 1);
+
+    // Mina asks again while the first page has not been taken.
+    mina.clock.advance(Duration::from_secs(3_600));
+    mina.join.tick().await;
+    mina.join.settled().await;
+    assert_eq!(net.count(&kira.peer, "answer"), 2, "the answer came again");
+    assert_eq!(
+        net.count(&mina.peer, "result"),
+        1,
+        "and started no second run"
+    );
+
+    gate.notify_one();
+    settle(&[&kira, &mina]).await;
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+}
+
+#[tokio::test]
+async fn a_reboot_of_the_invitees_host_starts_its_cards_again() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+
+    mina.mono.reboot();
+    mina.join.tick().await;
+    assert_eq!(mina.received_state(&invite), ReceivedState::Open);
+
+    // The new 24 hours count from the new boot.
+    mina.mono.advance(Deadline::LIFE - Duration::from_secs(1));
+    mina.join.tick().await;
+    assert_eq!(mina.received_state(&invite), ReceivedState::Open);
+    mina.mono.advance(Duration::from_secs(2));
+    mina.join.tick().await;
+    assert_eq!(
+        mina.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::Expired)
+    );
+}
+
+#[tokio::test]
+async fn a_card_that_lived_through_a_reboot_can_still_be_accepted() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+
+    mina.mono.reboot();
+    mina.join
+        .accept(&invite, "session-mina", tokens(1_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+}
+
+#[tokio::test]
+async fn a_waiting_answer_is_asked_again_after_a_reboot() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(1_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    mina.mono.reboot();
+    net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(3_600));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&invite), ReceivedState::Joined);
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_by_time_is_told_as_a_decline_and_a_later_join_is_left() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    // Kira takes the answer and joins Mina; the proof never reaches Mina.
+    net.take_down(&mina.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(1_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+    assert_eq!(kira.entries(&room, Kind::Join).len(), 1);
+    assert_eq!(mina.received_state(&invite), ReceivedState::Waiting);
+
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    mina.join.tick().await;
+    assert_eq!(
+        mina.received_state(&invite),
+        ReceivedState::Refused(InviteRefusal::Expired)
+    );
+    net.bring_up(&mina.peer);
+    mina.clock.advance(Duration::from_secs(3_600));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(net.count(&kira.peer, "answer"), 2, "the decline was told");
+    assert_eq!(
+        kira.entries(&room, Kind::Leave).len(),
+        1,
+        "the join in the record is answered with the leave"
+    );
+    assert!(mina.host.read_room(&room, |_| ()).is_err(), "never entered");
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_by_time_before_any_join_leaves_the_inviters_row_declined() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .accept(&invite, "session-mina", tokens(1_000))
+        .await
+        .expect("accepted");
+    settle(&[&kira, &mina]).await;
+
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    mina.join.tick().await;
+    net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(3_600));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(
+        kira.sent_state(&room, &invite),
+        SentState::Declined(InviteDecline::Declined)
+    );
+}
+
+#[tokio::test]
+async fn a_decline_nobody_takes_is_given_up_at_the_cards_own_deadline() {
+    let (net, kira, mina, _scene, room) = kira_and_mina();
+    let invite = kira.offer(&room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    net.take_down(&kira.peer);
+    mina.join
+        .decline(&invite, DeclineReason::Declined)
+        .await
+        .expect("declined");
+    settle(&[&kira, &mina]).await;
+    let tries = net.count(&kira.peer, "answer");
+    assert!(tries >= 1);
+
+    mina.mono.advance(Deadline::LIFE + Duration::from_secs(1));
+    mina.clock.advance(Duration::from_secs(3_600));
+    mina.join.tick().await;
+    settle(&[&kira, &mina]).await;
+    let after = net.count(&kira.peer, "answer");
+    for _ in 0..3 {
+        mina.clock.advance(Duration::from_secs(3_600));
+        mina.join.tick().await;
+        settle(&[&kira, &mina]).await;
+    }
+
+    assert_eq!(net.count(&kira.peer, "answer"), after, "no more tries");
 }

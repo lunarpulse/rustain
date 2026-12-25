@@ -115,14 +115,20 @@ async fn invite_pump(
 ) {
     let mut last_cards: Vec<InviteCard> = Vec::new();
     let mut last_waiting = 0usize;
+    let mut last_sent = Vec::new();
     while changes.changed().await.is_ok() {
         let Some(held) = host.upgrade() else { break };
         let session = conversation.lock().await.id.clone();
-        let snapshot = tokio::task::spawn_blocking(move || held.push_snapshot(&session)).await;
-        let Ok(Some((cards, waiting))) = snapshot else {
+        let snapshot = tokio::task::spawn_blocking(move || {
+            (held.push_snapshot(&session), held.sent_snapshot(&session))
+        })
+        .await;
+        let Ok((Some((cards, waiting)), sent)) = snapshot else {
             continue;
         };
-        let new_cards = cards != last_cards;
+        // A change in the invites this host sent changes no card, and the writer's open door
+        // still has to re-read the room: the same cards go out again.
+        let new_cards = cards != last_cards || sent != last_sent;
         let new_waiting = waiting != last_waiting;
         if !new_cards && !new_waiting {
             continue;
@@ -138,6 +144,7 @@ async fn invite_pump(
         }
         last_cards = cards;
         last_waiting = waiting;
+        last_sent = sent;
     }
 }
 

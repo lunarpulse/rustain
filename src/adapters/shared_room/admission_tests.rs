@@ -198,9 +198,11 @@ fn an_invite_is_a_bootstrap_only_for_its_invitee_from_its_signer() {
 }
 
 #[test]
-fn an_invite_to_a_host_already_in_the_room_is_refused() {
+fn a_members_invite_is_taken_by_a_host_whose_copy_still_shows_it_in_the_room() {
     let data = tempfile::tempdir().expect("dir");
     let (mut scene, _store) = room_with_mina(data.path());
+    // This host's copy never got its removal, so it still lists Mina as a member. Kira's new
+    // invite must still reach her as a card, not be refused until it expires.
     let again = scene
         .kira
         .push(&[], Kind::Invite, invite_body(&signer(2), &scene.terms));
@@ -210,7 +212,7 @@ fn an_invite_to_a_host_already_in_the_room_is_refused() {
             &peer(1),
             &invite_frame(&scene, &again, &peer(2))
         ),
-        Err(LinkRefusal::NotAuthorized)
+        Ok(PermitScope::Bootstrap(again.hash()))
     );
 }
 
@@ -286,6 +288,7 @@ fn operations_that_need_a_held_invite_admit_nobody_until_one_is_held() {
     let void = RoomOp::InviteVoid {
         invite: scene.genesis.hash(),
         reason: VoidReason::Archived,
+        changed: Default::default(),
     };
     assert_eq!(
         judge(

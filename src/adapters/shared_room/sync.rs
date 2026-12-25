@@ -16,6 +16,19 @@
 //! old statement changes nothing, and one signed with a far-future clock is no better than its
 //! positions. The record layer of a post's outcome reads them (`record_outcome`).
 //!
+//! # A feed that forks
+//!
+//! A member that signs two entries at one position makes its feed void from there on, for every
+//! host that holds both. A feed whose announced head is not on this host's chain is asked with
+//! a locator (see [`FeedWant`]): the hashes of entries of that feed this host holds, at the head
+//! of each branch it knows and 1, 2, 4, 8, … below it down to the first, at most 16. The member
+//! serves from after the highest of them that lies on its own chain, and serves asked hashes
+//! before chains, so two branches of any length are bridged from their common entry, and what
+//! arrives in chain order is stored (on the chain or as fork evidence), never parked. The first
+//! pair that proves a fork is pushed once to every member that does not name it. A host that
+//! holds the proof asks that feed for nothing while no entry waits for a cause, so the traffic
+//! ends with the proof.
+//!
 //! # What is bounded
 //!
 //! - A pull is asked only of a current member and answered only to a current member, judged on
@@ -39,6 +52,7 @@
 //! frame after the switch is turned on wakes it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -49,15 +63,20 @@ use tokio_util::task::TaskTracker;
 use super::admission::RoomAuthority;
 use super::evidence::{HeadRef, VerifiedHeads, sign_heads, verify_heads};
 use super::fold::MemberState;
-use super::link::{Backoff, RoomLink, ingest_all, serve_page};
+use super::link::{Announced, Backoff, RoomLink, SEND_WAIT, ingest_all, serve_page};
 use super::local::RoomHost;
-use super::object::RoomId;
-use super::store::ROOMS_DIR;
-use super::wire::{LinkRefusal, ObjectBytes, Pull, RoomOp, RoomReply, RoomRequest};
+use super::object::{EntryHash, FeedKey, RoomId};
+use super::store::{ROOMS_DIR, RoomStore};
+use super::wire::{
+    FeedWant, LinkRefusal, MAX_LOCATOR, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull,
+    RoomOp, RoomReply, RoomRequest,
+};
 use crate::domain::models::PeerId;
 
-/// How long a pull waits for its page before it is asked again.
-const PAGE_WAIT: Duration = Duration::from_secs(30);
+/// How long a pull waits for its page before it counts as failed: the time one page may take to
+/// be sent. A member that takes a pull and sends nothing holds up the room's one catch-up for
+/// this long and no longer.
+const PAGE_WAIT: Duration = SEND_WAIT;
 /// Pages one catch-up with one member asks for at most: a full room, a page at a time, and a
 /// few more for causes fetched by hash.
 pub const MAX_ROUNDS: u32 = 4_096 + 16;
@@ -69,6 +88,8 @@ struct Duty {
     inflight: bool,
     next: Option<Instant>,
     backoff: Backoff,
+    /// Failures since the last success: a member that failed least is tried first.
+    fails: u32,
 }
 
 impl Duty {
@@ -78,11 +99,13 @@ impl Duty {
 
     fn failed(&mut self, now: Instant) {
         self.owed = true;
+        self.fails = self.fails.saturating_add(1);
         self.next = Some(now + self.backoff.failed());
     }
 
     fn succeeded(&mut self) {
         self.backoff.succeeded();
+        self.fails = 0;
         self.next = None;
     }
 }
@@ -104,6 +127,16 @@ struct Peer {
     unreachable: bool,
     /// Pages this catch-up asked for.
     rounds: u32,
+    /// A page answered the last pull and moved nothing: the hashes of causes nobody sends were
+    /// asked of this member and are not asked again until it says more.
+    hashes_spent: bool,
+}
+
+/// Whether a refusal is the member's last word: it does not count this host a member, or the
+/// frame was malformed. Any other (rooms busy, the switch just off, a room not there yet) is a
+/// reason of the moment, and what was refused stays owed on the backoff.
+fn final_refusal(class: LinkRefusal) -> bool {
+    matches!(class, LinkRefusal::NotMember | LinkRefusal::Malformed)
 }
 
 /// This host's own statement for a room: what it attests and the bytes it sends.
@@ -117,6 +150,11 @@ struct Room {
     version: u16,
     statement: Option<Statement>,
     peers: HashMap<PeerId, Peer>,
+    /// The first pair of entries that proves each fork this copy holds, by the hash of the
+    /// entry off the chain: evidence for everybody.
+    forks: HashMap<EntryHash, Vec<ObjectBytes>>,
+    /// The members each fork's proof was pushed to: once.
+    shown: HashSet<(EntryHash, PeerId)>,
 }
 
 #[derive(Default)]
@@ -127,6 +165,8 @@ struct State {
 enum Job {
     Announce(RoomId, PeerId, u16),
     Pull(RoomId, PeerId, u16),
+    /// The two entries of a fork, pushed to a member that does not name them.
+    Evidence(RoomId, PeerId, u16, EntryHash, Vec<ObjectBytes>),
 }
 
 fn earlier(soonest: &mut Option<Instant>, at: Instant) {
@@ -139,6 +179,9 @@ pub struct RoomSync {
     link: Arc<RoomLink>,
     local: PeerId,
     state: Mutex<State>,
+    /// Whether the last pass saw rooms on: the edges of the switch are what start and end the
+    /// exchange.
+    running: AtomicBool,
     /// Bumped to wake the loop; dropping the half ends the loop.
     wake: watch::Sender<u64>,
     tasks: TaskTracker,
@@ -149,6 +192,7 @@ impl RoomSync {
     pub fn new(host: Arc<RoomHost>, link: Arc<RoomLink>) -> Arc<Self> {
         Arc::new(Self {
             local: link.signer().identity().peer_id.clone(),
+            running: AtomicBool::new(host.rooms_enabled()),
             host,
             link,
             state: Mutex::new(State::default()),
@@ -184,8 +228,10 @@ impl RoomSync {
     /// room is read.
     pub async fn start(self: &Arc<Self>) {
         if !self.host.rooms_enabled() {
+            self.halt();
             return;
         }
+        self.running.store(true, Ordering::Release);
         let rooms = self
             .blocking(|this| stored_rooms(&this.host))
             .await
@@ -206,6 +252,12 @@ impl RoomSync {
     /// pull that is due. Tests call it with an injected clock; the loop calls it on a wake.
     pub async fn cycle(self: &Arc<Self>) {
         if !self.host.rooms_enabled() {
+            self.halt();
+            return;
+        }
+        if !self.running.load(Ordering::Acquire) {
+            // The switch went on: every stored room states its heads and asks, as after a start.
+            self.start().await;
             return;
         }
         let mut rooms: HashSet<RoomId> = self.host.cached_rooms().into_iter().collect();
@@ -222,6 +274,13 @@ impl RoomSync {
         })
         .await;
         self.drive();
+    }
+
+    /// Rooms went off: nothing is owed to anybody and no timer is kept. A pull that was asked
+    /// is forgotten, so a late page is refused.
+    fn halt(&self) {
+        self.running.store(false, Ordering::Release);
+        self.state.lock().rooms.clear();
     }
 
     /// The loop: start, then wake on a record change, an inbound member frame or the due time
@@ -265,26 +324,44 @@ impl RoomSync {
         }
     }
 
-    /// How long until the earliest retry that is owed. `None` when nothing is owed with a time.
+    /// How long until the earliest retry that is owed. `None` when nothing is owed with a time,
+    /// and with rooms off.
+    ///
+    /// A room whose one catch-up is going (a pull being sent, or a ticket open) contributes the
+    /// end of that ticket only: the retries of the other members cannot start before it, so
+    /// their times are no reason to wake.
     fn next_delay(&self) -> Option<Duration> {
+        if !self.host.rooms_enabled() {
+            return None;
+        }
         let now = self.link.clock().now();
         let mut soonest = None;
         let state = self.state.lock();
-        for peer in state.rooms.values().flat_map(|room| room.peers.values()) {
-            if peer.announce.owed
-                && !peer.announce.inflight
-                && let Some(next) = peer.announce.next
-            {
-                earlier(&mut soonest, next);
+        for room in state.rooms.values() {
+            let mut open = false;
+            for peer in room.peers.values() {
+                if peer.announce.owed
+                    && !peer.announce.inflight
+                    && let Some(next) = peer.announce.next
+                {
+                    earlier(&mut soonest, next);
+                }
+                if peer.pull.inflight {
+                    open = true;
+                }
+                if let Some(asked) = peer.asked {
+                    open = true;
+                    earlier(&mut soonest, asked + PAGE_WAIT);
+                }
             }
-            if peer.pull.owed && !peer.pull.inflight {
-                match peer.asked {
-                    Some(asked) => earlier(&mut soonest, asked + PAGE_WAIT),
-                    None => {
-                        if let Some(next) = peer.pull.next {
-                            earlier(&mut soonest, next);
-                        }
-                    }
+            if open {
+                continue;
+            }
+            for peer in room.peers.values() {
+                if peer.pull.owed
+                    && let Some(next) = peer.pull.next
+                {
+                    earlier(&mut soonest, next);
                 }
             }
         }
@@ -307,15 +384,22 @@ impl RoomSync {
                 .filter(|member| member.state == MemberState::Current && member.peer != me)
                 .map(|member| member.peer.clone())
                 .collect();
-            Ok((current, members, store.head_refs(), projection.version()))
+            Ok((
+                current,
+                members,
+                store.head_refs(),
+                projection.version(),
+                fork_pairs(store),
+            ))
         });
-        let Ok((current, members, refs, version)) = read else {
+        let Ok((current, members, refs, version, forks)) = read else {
             return;
         };
         let due = {
             let mut state = self.state.lock();
             let held = state.rooms.entry(*room).or_default();
             held.version = version;
+            held.forks = forks;
             if current {
                 held.peers.retain(|peer, _| members.contains(peer));
                 for member in &members {
@@ -371,7 +455,27 @@ impl RoomSync {
                     version,
                     statement,
                     peers,
+                    forks,
+                    shown,
                 } = held;
+                // The proof of a fork goes once to every member that does not name it, so a
+                // fork that lands on one host is known to all of them.
+                for (off_chain, entries) in forks.iter() {
+                    for (peer, duties) in peers.iter() {
+                        let names = duties.theirs.as_ref().is_some_and(|theirs| {
+                            theirs.refs().iter().any(|head| head.entry == *off_chain)
+                        });
+                        if !names && shown.insert((*off_chain, peer.clone())) {
+                            jobs.push(Job::Evidence(
+                                *room,
+                                peer.clone(),
+                                *version,
+                                *off_chain,
+                                entries.clone(),
+                            ));
+                        }
+                    }
+                }
                 // A pull whose page never came (lost, dropped or replaced on its way) is asked
                 // again after the member's backoff: the wait is a failure like any other.
                 for duties in peers.values_mut() {
@@ -385,7 +489,7 @@ impl RoomSync {
                 }
                 // One catch-up at a time per room: the pages of two members would carry the
                 // same entries twice.
-                let mut pulling = peers.values().any(|duties| {
+                let pulling = peers.values().any(|duties| {
                     duties.pull.inflight
                         || duties
                             .asked
@@ -397,12 +501,25 @@ impl RoomSync {
                         duties.announce.inflight = true;
                         jobs.push(Job::Announce(*room, peer.clone(), *version));
                     }
-                    if !pulling && duties.pull.due(now) {
-                        pulling = true;
-                        duties.pull.inflight = true;
-                        duties.asked = None;
-                        jobs.push(Job::Pull(*room, peer.clone(), *version));
-                    }
+                }
+                // The member that failed least is asked first. The ticket is open from the
+                // moment the pull is sent, so a page that overtakes its own acknowledgement
+                // is still the answer.
+                let chosen = if pulling {
+                    None
+                } else {
+                    peers
+                        .iter()
+                        .filter(|(_, duties)| duties.pull.due(now))
+                        .min_by_key(|(peer, duties)| (duties.pull.fails, (*peer).clone()))
+                        .map(|(peer, _)| peer.clone())
+                };
+                if let Some(peer) = chosen
+                    && let Some(duties) = peers.get_mut(&peer)
+                {
+                    duties.pull.inflight = true;
+                    duties.asked = Some(now);
+                    jobs.push(Job::Pull(*room, peer, *version));
                 }
             }
         }
@@ -412,9 +529,46 @@ impl RoomSync {
                 match job {
                     Job::Announce(room, peer, version) => this.announce(room, peer, version).await,
                     Job::Pull(room, peer, version) => this.pull(room, peer, version).await,
+                    // A proof that could not be sent is owed again on the member's statement
+                    // backoff, not by a pass of its own.
+                    Job::Evidence(room, peer, version, off_chain, entries) => {
+                        this.show(room, peer, version, off_chain, entries).await;
+                        return;
+                    }
                 }
                 this.nudge();
             });
+        }
+    }
+
+    /// Push the two entries that prove a fork to `peer`.
+    async fn show(
+        self: &Arc<Self>,
+        room: RoomId,
+        peer: PeerId,
+        version: u16,
+        off_chain: EntryHash,
+        entries: Vec<ObjectBytes>,
+    ) {
+        let request = RoomRequest {
+            version,
+            room,
+            to: peer.clone(),
+            op: RoomOp::Push { entries },
+        };
+        let sent = match self.link.route(&request).await {
+            Ok(route) => self.link.send(&route, request).await,
+            Err(error) => Err(error),
+        };
+        if sent.is_err() {
+            let now = self.link.clock().now();
+            let mut state = self.state.lock();
+            if let Some(held) = state.rooms.get_mut(&room) {
+                held.shown.remove(&(off_chain, peer.clone()));
+                if let Some(duties) = held.peers.get_mut(&peer) {
+                    duties.announce.failed(now);
+                }
+            }
         }
     }
 
@@ -428,15 +582,12 @@ impl RoomSync {
             .map(|statement| statement.bytes.clone());
         let taken = match statement {
             None => false,
-            // A member that answered, even to refuse, has said what it will do: it has rooms
-            // off, speaks another version, or does not count this host a member. Asking again
-            // changes none of that, and it asks for this host's statement when it needs it.
-            // Only a send that got no answer is owed again.
-            Some(bytes) => self
-                .link
-                .announce_heads(room, version, &peer, bytes)
-                .await
-                .is_ok(),
+            // Taken, or refused for good. A refusal for a reason of the moment is owed again.
+            Some(bytes) => match self.link.announce_heads(room, version, &peer, bytes).await {
+                Ok(Announced::Sent(RoomReply::Refused(class))) => final_refusal(class),
+                Ok(_) => true,
+                Err(_) => false,
+            },
         };
         let now = self.link.clock().now();
         let mut state = self.state.lock();
@@ -455,25 +606,28 @@ impl RoomSync {
     }
 
     async fn pull(self: &Arc<Self>, room: RoomId, peer: PeerId, version: u16) {
-        let theirs = self
+        let (theirs, with_hashes) = self
             .state
             .lock()
             .rooms
             .get(&room)
             .and_then(|held| held.peers.get(&peer))
-            .and_then(|duties| duties.theirs.clone());
-        let plan = self
+            .map_or((None, true), |duties| {
+                (duties.theirs.clone(), !duties.hashes_spent)
+            });
+        let wanted = self
             .blocking(move |this| {
                 this.host
-                    .read_room(&room, |store| store.pull_for(theirs.as_ref()))
+                    .read_room(&room, |store| plan(store, theirs.as_ref(), with_hashes))
                     .ok()
                     .flatten()
             })
             .await
             .flatten();
-        let Some(pull) = plan else {
+        let Some(pull) = wanted else {
             self.settle_pull(&room, &peer, |duties| {
                 duties.pull.owed = false;
+                duties.asked = None;
                 duties.pull.succeeded();
             });
             return;
@@ -491,18 +645,27 @@ impl RoomSync {
         let now = self.link.clock().now();
         self.settle_pull(&room, &peer, |duties| match sent {
             Ok(RoomReply::Accepted) => {
-                // Taken, not answered: the backoff resets when the page comes.
+                // Taken, not answered: the backoff resets when the page comes. A page that
+                // overtook this answer has used the ticket already.
                 duties.pull.next = None;
-                duties.asked = Some(now);
+                if duties.asked.is_some() {
+                    duties.asked = Some(now);
+                }
                 duties.unreachable = false;
             }
-            // The member says it will not serve this host: asking again does not change that.
-            Ok(RoomReply::Refused(_)) => {
-                duties.pull.owed = false;
+            // The member says it will not serve this host: for good, or for now.
+            Ok(RoomReply::Refused(class)) => {
+                duties.asked = None;
                 duties.unreachable = false;
+                if final_refusal(class) {
+                    duties.pull.owed = false;
+                } else {
+                    duties.pull.failed(now);
+                }
             }
             Err(_) => {
                 duties.pull.failed(now);
+                duties.asked = None;
                 duties.unreachable = true;
             }
         });
@@ -598,10 +761,15 @@ impl RoomSync {
             return Ok(());
         }
         let judged = self.host.with_room_mut(room, |store| {
-            if store.knows(heads.attester()) {
+            // Judged before anything is kept, on the fold as it is. A statement that names
+            // entries this copy lacks is not evidence yet and costs no write: it is kept when
+            // the catch-up has brought them (`on_entries`), once.
+            let lacking = plan(store, Some(&heads), true).is_some();
+            let behind = store.behind(&heads);
+            if !lacking && store.knows(heads.attester()) {
                 store.record_heads(heads.clone())?;
             }
-            Ok((store.pull_for(Some(&heads)).is_some(), store.behind(&heads)))
+            Ok((lacking, behind))
         });
         let (lacking, behind) = judged.map_err(|error| {
             tracing::debug!(%error, "shared room: a head statement could not be judged");
@@ -615,17 +783,24 @@ impl RoomSync {
             .peers
             .entry(from.clone())
             .or_default();
-        // Only a statement that says more than the last resets the backoff of a pull: a
-        // member cannot speed up its own retries by repeating itself.
+        // A member cannot speed up its own retries by announcing more: its backoff is cleared
+        // only when the last pull could not be sent at all, and a statement that says more
+        // than the last starts the page count again.
         let news = duties
             .theirs
             .as_ref()
             .is_none_or(|held| heads.replaces(held));
+        if news {
+            // What the member says now may name what it sends: its hashes are asked again.
+            duties.hashes_spent = false;
+        }
         if lacking {
             duties.pull.owed = true;
             if news {
-                duties.pull.next = None;
                 duties.rounds = 0;
+                if duties.unreachable {
+                    duties.pull.next = None;
+                }
             }
         }
         if behind && heads.attester() == from {
@@ -680,15 +855,29 @@ impl RoomSync {
             .rooms
             .get_mut(&room)
             .and_then(|held| held.peers.get_mut(&from))
-            .and_then(|duties| duties.asked.take().map(|_| duties.theirs.clone()));
-        let Some(theirs) = ticket else {
+            .and_then(|duties| {
+                duties
+                    .asked
+                    .take()
+                    .map(|_| (duties.theirs.clone(), !duties.hashes_spent))
+            });
+        let Some((theirs, with_hashes)) = ticket else {
             return RoomReply::Refused(LinkRefusal::NotAuthorized);
         };
         let host = Arc::clone(&self.host);
         let (stored, behind) = tokio::task::spawn_blocking(move || {
             let stored = ingest_all(&host, room, &entries);
             let behind = host
-                .read_room(&room, |store| store.pull_for(theirs.as_ref()).is_some())
+                .with_room_mut(&room, |store| {
+                    let behind = plan(store, theirs.as_ref(), with_hashes).is_some();
+                    if !behind
+                        && let Some(heads) = theirs.as_ref()
+                        && store.knows(heads.attester())
+                    {
+                        store.record_heads(heads.clone())?;
+                    }
+                    Ok(behind)
+                })
                 .unwrap_or(false);
             (stored, behind)
         })
@@ -709,9 +898,12 @@ impl RoomSync {
             {
                 duties.rounds = duties.rounds.saturating_add(1);
                 if progressed {
+                    duties.hashes_spent = false;
                     duties.pull.owed = behind && duties.rounds < MAX_ROUNDS;
                     duties.pull.succeeded();
                 } else if behind {
+                    // The causes nobody sends were asked once: from here on chains only.
+                    duties.hashes_spent = true;
                     // A page that moved nothing while this host is still behind what the member
                     // says it holds is a failed pull: it is asked again on the backoff, and
                     // another member is still a source meanwhile. A quiet member sends no
@@ -781,6 +973,169 @@ impl RoomSync {
         });
         RoomReply::Accepted
     }
+}
+
+/// The first pair of entries that proves each fork of `store`, by the hash of the entry off the
+/// chain: the entry of the lowest `seq` held off the chain of a feed, and the entry the chain
+/// has at that `seq`. Evidence for everybody (see [`Room::forks`]).
+fn fork_pairs(store: &RoomStore) -> HashMap<EntryHash, Vec<ObjectBytes>> {
+    let mut lowest: HashMap<FeedKey, &super::object::VerifiedEntry> = HashMap::new();
+    for entry in store.fork_evidence() {
+        let key = entry.feed_key();
+        let better = lowest
+            .get(&key)
+            .is_none_or(|held| (entry.entry().seq, entry.hash()) < (held.entry().seq, held.hash()));
+        if better {
+            lowest.insert(key, entry);
+        }
+    }
+    lowest
+        .into_iter()
+        .filter_map(|(key, off_chain)| {
+            let on_chain = store.feed_from(&key, off_chain.entry().seq).next()?;
+            if on_chain.hash() == off_chain.hash() {
+                return None;
+            }
+            let pair = vec![
+                ObjectBytes::entry(on_chain.bytes().to_vec()).ok()?,
+                ObjectBytes::entry(off_chain.bytes().to_vec()).ok()?,
+            ];
+            Some((off_chain.hash(), pair))
+        })
+        .collect()
+}
+
+/// The entries of `key` this copy holds that tell a member where this copy's branches of the
+/// feed meet its own: for the chain and for every other branch, the head and then the entries
+/// 1, 2, 4, 8, … below it down to the first of the feed. At most [`MAX_LOCATOR`], the chain's
+/// first.
+fn locator_of(store: &RoomStore, key: &FeedKey, tip: Option<u64>) -> Vec<EntryHash> {
+    let mut found: Vec<EntryHash> = Vec::new();
+    if let Some(tip) = tip {
+        let mut seqs = vec![tip];
+        let mut step = 1u64;
+        while step <= tip && seqs.len() < 12 {
+            seqs.push(tip - step);
+            step = step.saturating_mul(2);
+        }
+        if seqs.last() != Some(&0) {
+            seqs.push(0);
+        }
+        found.extend(
+            seqs.into_iter()
+                .filter_map(|seq| store.feed_from(key, seq).next().map(|entry| entry.hash())),
+        );
+    }
+    // Every other branch: the entries off the chain of this feed that no other cites as `prev`.
+    let off: HashMap<EntryHash, &super::object::VerifiedEntry> = store
+        .fork_evidence()
+        .filter(|entry| entry.feed_key() == *key)
+        .map(|entry| (entry.hash(), entry))
+        .collect();
+    let cited: HashSet<EntryHash> = off
+        .values()
+        .filter_map(|entry| entry.entry().prev)
+        .collect();
+    let mut heads: Vec<&super::object::VerifiedEntry> = off
+        .values()
+        .copied()
+        .filter(|entry| !cited.contains(&entry.hash()))
+        .collect();
+    heads.sort_by_key(|entry| (std::cmp::Reverse(entry.entry().seq), entry.hash()));
+    for head in heads {
+        let mut branch = vec![head.hash()];
+        let mut at = head;
+        // Down the branch to where it leaves the entries held off the chain.
+        while let Some(prev) = at.entry().prev {
+            match off.get(&prev) {
+                Some(&entry) => {
+                    branch.push(prev);
+                    at = entry;
+                }
+                None => break,
+            }
+        }
+        let mut step = 1usize;
+        found.push(branch[0]);
+        while step < branch.len() && found.len() < MAX_LOCATOR {
+            found.push(branch[step]);
+            step = step.saturating_mul(2);
+        }
+        if let Some(root) = branch.last() {
+            found.push(*root);
+        }
+    }
+    let mut seen = HashSet::new();
+    found.retain(|hash| seen.insert(*hash));
+    found.truncate(MAX_LOCATOR);
+    found
+}
+
+/// What this copy lacks, judged by what `theirs` says its attester holds and by the causes of
+/// the entries waiting here: the pull that asks for it. `None` when nothing is lacking.
+///
+/// A head this copy holds, on its chain or off it, asks for nothing. A head it does not hold
+/// asks for its feed with a [`locator`](FeedWant::locator), so the member answers from where
+/// the branches meet. A feed this copy holds fork evidence of is asked for only while some
+/// entry waits for a cause: its later entries are void, and the traffic ends with the
+/// proof, not with the whole of a branch nobody needs. While an entry waits, the feed is asked
+/// from the common point on, since the cause may be any entry of it, and a hash alone would
+/// peel one entry of a branch per page.
+pub(super) fn plan(
+    store: &RoomStore,
+    theirs: Option<&VerifiedHeads>,
+    with_hashes: bool,
+) -> Option<Pull> {
+    let cited: Vec<EntryHash> = store
+        .pull_for(None)
+        .map(|pull| pull.hashes)
+        .unwrap_or_default();
+    let forked: HashSet<FeedKey> = store
+        .fork_evidence()
+        .map(super::object::VerifiedEntry::feed_key)
+        .collect();
+    let tips: HashMap<FeedKey, u64> = store
+        .head_refs()
+        .into_iter()
+        .map(|head| {
+            (
+                FeedKey {
+                    author: head.author,
+                    membership: head.membership,
+                },
+                head.seq,
+            )
+        })
+        .collect();
+    let mut feeds = Vec::new();
+    for head in theirs.map_or(&[][..], VerifiedHeads::refs) {
+        if store.set().get(&head.entry).is_some() {
+            continue;
+        }
+        let key = FeedKey {
+            author: head.author.clone(),
+            membership: head.membership,
+        };
+        if forked.contains(&key) && cited.is_empty() {
+            continue;
+        }
+        let tip = tips.get(&key).copied();
+        feeds.push(FeedWant {
+            from_seq: tip.map_or(0, |seq| seq.saturating_add(1)),
+            locator: locator_of(store, &key, tip),
+            feed: key,
+        });
+    }
+    let hashes = if with_hashes { cited } else { Vec::new() };
+    if feeds.is_empty() && hashes.is_empty() {
+        return None;
+    }
+    Some(Pull {
+        feeds,
+        hashes,
+        max_objects: u16::try_from(MAX_PAGE_OBJECTS).unwrap_or(u16::MAX),
+        max_bytes: u32::try_from(MAX_PAGE_BYTES).unwrap_or(u32::MAX),
+    })
 }
 
 /// The rooms in this host's data directory. A directory that is no room's name is skipped.

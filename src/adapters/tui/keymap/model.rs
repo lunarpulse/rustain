@@ -467,7 +467,7 @@ pub enum Context {
     RoomDoor,
     /// The door's new-room form: printable keys are text; it owns every key.
     RoomForm,
-    /// The rooms-switch confirmation, a decision frame.
+    /// The confirmation of a rooms change (turn on or off, leave, remove), a decision frame.
     RoomsOn,
     /// An invite to a room, a decision frame.
     RoomInvite,
@@ -624,7 +624,7 @@ impl Context {
             Context::ReplyArrived => "Reply arrived",
             Context::RoomDoor => "Room",
             Context::RoomForm => "Room form",
-            Context::RoomsOn => "Turn rooms on",
+            Context::RoomsOn => "Room confirmation",
             Context::RoomInvite => "Room invite",
         }
     }

@@ -560,7 +560,10 @@ fn an_invalid_label_is_a_configuration_error_naming_the_key_and_never_the_value(
     let output = Setup::new().var("RUSTAIN_ROOMS__DOMAIN", "1234").run();
     let shown = text(&output);
     assert!(!output.status.success(), "{shown}");
-    assert!(shown.contains("rooms.domain") && !shown.contains("1234"), "{shown}");
+    assert!(
+        shown.contains("rooms.domain") && !shown.contains("1234"),
+        "{shown}"
+    );
     // A malformed label in an ignored layer neither breaks startup nor appears.
     let ignored = format!("[rooms]\noperator = \"{SENTINEL}\\u2028\"\n");
     let output = Setup::new().workspace(&ignored).run();

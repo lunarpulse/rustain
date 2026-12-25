@@ -25,7 +25,7 @@ use super::super::tests::{Chain, Scene, genesis, permutations, remove_body, set_
 use super::super::wire::{VerifiedHop, decode_link};
 use super::*;
 use crate::adapters::rap::AgentSigner;
-use crate::domain::clock::MockClock;
+use crate::domain::clock::{Clock, MockClock};
 use crate::domain::models::{
     AgentEnvelope, AppConfig, FrameRefusal, FrameVerdict, PathObservation,
 };
@@ -102,6 +102,15 @@ impl Net {
             .map(|(peer, _, _)| peer.clone())
     }
 
+    /// Frames of `name` sent to anybody.
+    fn total(&self, name: &str) -> usize {
+        self.frames
+            .lock()
+            .iter()
+            .filter(|(_, op, _)| *op == name)
+            .count()
+    }
+
     fn any_frame_to(&self, to: &PeerId) -> usize {
         self.frames
             .lock()
@@ -176,6 +185,7 @@ impl PairedRoutes for NoPairs {
 // ── one host ─────────────────────────────────────────────────────────────────────────────────
 
 struct Node {
+    seed: u8,
     signer: AgentSigner,
     peer: PeerId,
     data: tempfile::TempDir,
@@ -187,12 +197,21 @@ struct Node {
 
 impl Node {
     fn new(net: &Arc<Net>, seed: u8) -> Self {
+        Self::open(net, seed, tempfile::tempdir().expect("temp dir"))
+    }
+
+    /// A restart: every thing in memory is new, the files are the same.
+    fn restart(self, net: &Arc<Net>) -> Self {
+        let Self { seed, data, .. } = self;
+        Self::open(net, seed, data)
+    }
+
+    fn open(net: &Arc<Net>, seed: u8, data: tempfile::TempDir) -> Self {
         let signer = signer(seed);
         let mut config = AppConfig::default();
         config.rooms.enabled = true;
         let live = Arc::new(ArcSwap::from_pointee(config));
         let clock = Arc::new(MockClock::at_wall_ms(1_000_000));
-        let data = tempfile::tempdir().expect("temp dir");
         let host = Arc::new(RoomHost::new(
             data.path().to_path_buf(),
             Arc::clone(&live),
@@ -212,6 +231,7 @@ impl Node {
             .lock()
             .insert(peer(&signer), (Arc::clone(&host), Arc::clone(&ops)));
         Self {
+            seed,
             peer: peer(&signer),
             signer,
             data,
@@ -320,6 +340,8 @@ struct Trio {
     joon: Node,
     room: RoomId,
     scene: Scene,
+    /// The join entry that admitted Joon.
+    joon_join: VerifiedEntry,
 }
 
 fn trio() -> Trio {
@@ -340,6 +362,7 @@ fn trio() -> Trio {
         joon,
         room: scene.room(),
         scene,
+        joon_join: join_joon,
     }
 }
 
@@ -749,7 +772,9 @@ async fn hostile_pages_cost_a_bounded_amount_and_change_nothing() {
         "a refused page is a failed pull: asked again on the backoff, not at once"
     );
 
-    // A good entry beside a tampered one: the page takes none of it with it.
+    // A good entry beside a tampered one: the page takes none of it with it. The backoff of
+    // the refused page has run out first.
+    mina.clock.advance(Duration::from_secs(61));
     armed(&rig, "two").await;
     let real = kira
         .host
@@ -782,6 +807,7 @@ async fn hostile_pages_cost_a_bounded_amount_and_change_nothing() {
 
     // A page of entries already held, claiming more without end: no progress while still
     // behind, so it is a failed pull on the backoff; nothing asks for another at once.
+    mina.clock.advance(Duration::from_secs(61));
     armed(&rig, "three").await;
     let pulls = rig.net.count(&kira.peer, "pull");
     let (permit, request) = page(mina, kira, room, vec![genesis_bytes.clone()], true);
@@ -1024,6 +1050,57 @@ async fn nothing_is_scheduled_unless_a_statement_is_owed_and_a_failure_is_retrie
     assert_eq!(kira.sync().next_delay(), None);
 }
 
+fn switch(node: &Node, on: bool) {
+    let mut config = AppConfig::default();
+    config.rooms.enabled = on;
+    node.host.config.store(Arc::new(config));
+}
+
+#[tokio::test]
+async fn turning_rooms_on_starts_the_catch_up_of_the_rooms_already_stored() {
+    let rig = trio();
+    let (kira, mina, room) = (&rig.kira, &rig.mina, rig.room);
+    // Kira holds the room with rooms off; Mina writes meanwhile and is told rooms are off.
+    switch(kira, false);
+    kira.sync().cycle().await;
+    mina.post(&room, "while off");
+    settle(&[mina]).await;
+
+    // Nobody writes and no peer sends: the switch alone starts the exchange.
+    switch(kira, true);
+    settle(&[kira, mina]).await;
+
+    assert_eq!(kira.chats(&room), ["while off"]);
+}
+
+#[tokio::test]
+async fn turning_rooms_off_ends_the_timers_and_turning_them_on_starts_again() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    rig.net.take_down(&joon.peer);
+    kira.post(&room, "one");
+    settle(&[kira, mina]).await;
+    assert_eq!(kira.sync().next_delay(), Some(Backoff::FIRST));
+
+    switch(kira, false);
+    kira.sync().cycle().await;
+    assert_eq!(
+        kira.sync().next_delay(),
+        None,
+        "nothing is owed with rooms off"
+    );
+    let sent = rig.net.count(&joon.peer, "heads");
+    kira.clock.advance(Backoff::FIRST * 4);
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert_eq!(rig.net.count(&joon.peer, "heads"), sent);
+
+    rig.net.bring_up(&joon.peer);
+    switch(kira, true);
+    settle(&[kira, mina, joon]).await;
+    assert_eq!(joon.chats(&room), ["one"]);
+}
+
 #[tokio::test]
 async fn rooms_off_nothing_is_signed_or_sent() {
     let rig = trio();
@@ -1038,4 +1115,379 @@ async fn rooms_off_nothing_is_signed_or_sent() {
 
     assert_eq!(rig.net.any_frame_to(&joon.peer), 0);
     assert_eq!(kira.sync().next_delay(), None);
+}
+
+#[tokio::test]
+async fn a_refusal_for_a_reason_of_the_moment_leaves_the_statement_and_the_pull_owed() {
+    let rig = trio();
+    let (kira, mina, room) = (&rig.kira, &rig.mina, rig.room);
+
+    // Mina's switch is off for a moment: Kira's statement is refused, not lost.
+    switch(mina, false);
+    kira.post(&room, "while Mina is off");
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert_eq!(kira.sync().next_delay(), Some(Backoff::FIRST));
+    switch(mina, true);
+    kira.clock.advance(Backoff::FIRST);
+    settle(&[kira, mina]).await;
+    assert_eq!(mina.chats(&room), ["while Mina is off"]);
+
+    // And Kira's switch is off when Mina asks: the pull is owed on the backoff.
+    kira.post(&room, "while Kira is off");
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    switch(kira, false);
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert_eq!(mina.sync().next_delay(), Some(Backoff::FIRST));
+    switch(kira, true);
+    mina.clock.advance(Backoff::FIRST);
+    settle(&[kira, mina]).await;
+    assert_eq!(
+        mina.chats(&room),
+        ["while Mina is off", "while Kira is off"]
+    );
+}
+
+#[tokio::test]
+async fn the_hash_of_a_cause_nobody_sends_is_asked_once_per_statement() {
+    let rig = trio();
+    let (kira, mina, room) = (&rig.kira, &rig.mina, rig.room);
+
+    // The members have each other's statements first: a new statement asks the member for the
+    // hashes once more, so it must not come in the middle of what is measured.
+    settle(&[kira, mina]).await;
+
+    // Joon's second entry reaches Mina by push; its first, the cause, is held by nobody.
+    let mut chain = Chain::member(signer(3), &rig.joon_join);
+    let _lost = chain.say(&[], "lost");
+    let parked = chain.say(&[], "parked");
+    let pushed = RoomRequest {
+        version: 1,
+        room,
+        to: mina.peer.clone(),
+        op: RoomOp::Push {
+            entries: vec![ObjectBytes::entry(parked.bytes().to_vec()).expect("bytes")],
+        },
+    };
+    let permit = mina.member_permit(room, &kira.peer);
+    assert_eq!(mina.ops.handle(permit, pushed).await, RoomReply::Accepted);
+
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    kira.sync().settled().await;
+    assert_eq!(
+        rig.net.count(&kira.peer, "pull"),
+        1,
+        "asked for the cause once"
+    );
+
+    // The page held nothing: what stays owed is chains, and there are none to ask for.
+    for _ in 0..4 {
+        mina.clock.advance(Duration::from_secs(61));
+        settle(&[kira, mina]).await;
+    }
+    assert_eq!(rig.net.count(&kira.peer, "pull"), 1);
+    assert_eq!(mina.sync().next_delay(), None, "nothing is owed, no timer");
+}
+
+#[tokio::test]
+async fn a_pull_waiting_behind_another_members_ticket_is_no_reason_to_wake() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    kira.post(&room, "P1");
+    settle(&[kira, joon]).await;
+    rig.net.withhold_pages(&mina.peer);
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+
+    // One member is being caught up from; the other's backoff has run out.
+    {
+        let now = mina.clock.now();
+        let mut state = mina.sync().state.lock();
+        let held = state.rooms.get_mut(&room).expect("the room is known");
+        let mut waiting = 0;
+        for duties in held.peers.values_mut() {
+            if duties.asked.is_none() && duties.pull.owed {
+                duties.pull.next = Some(now);
+                waiting += 1;
+            }
+        }
+        assert_eq!(waiting, 1, "the second source waits behind the first");
+    }
+    assert_eq!(
+        mina.sync().next_delay(),
+        Some(PAGE_WAIT),
+        "only the end of the open ticket is a reason to wake, not a pass that starts nothing"
+    );
+
+    switch(mina, false);
+    assert_eq!(mina.sync().next_delay(), None, "rooms off: no timer");
+}
+
+#[tokio::test]
+async fn a_member_that_announces_ever_higher_heads_and_sends_no_page_never_delays_another_source() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    rig.net.withhold_pages(&mina.peer);
+    // Statements of a member, each naming one more position of Kira's feed than the last.
+    let higher = |n: u8| {
+        let head = HeadRef {
+            author: kira.peer.clone(),
+            membership: *room.as_hash(),
+            seq: 1_000 + u64::from(n),
+            entry: EntryHash::from_hash(Hash32::of(&[n])),
+        };
+        let signed = sign_heads(&joon.signer, room, vec![head], 50 + u64::from(n)).expect("signs");
+        ObjectBytes::statement(signed.as_bytes().to_vec()).expect("bytes")
+    };
+    joon.link
+        .announce_heads(room, 1, &mina.peer, higher(1))
+        .await
+        .expect("sent");
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert_eq!(rig.net.count(&joon.peer, "pull"), 1);
+
+    // An honest member has something to give while Joon's ticket is open.
+    kira.post(&room, "P1");
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert_eq!(
+        mina.sync().next_delay(),
+        Some(PAGE_WAIT),
+        "the wait is the send wait, no longer"
+    );
+    rig.net.release_pages(&mina.peer);
+    mina.clock.advance(PAGE_WAIT);
+    for n in 2..8 {
+        joon.link
+            .announce_heads(room, 1, &mina.peer, higher(n))
+            .await
+            .expect("sent");
+    }
+    settle(&[kira, mina]).await;
+
+    assert_eq!(
+        mina.chats(&room),
+        ["P1"],
+        "the honest source was asked at once"
+    );
+    assert_eq!(
+        rig.net.count(&joon.peer, "pull"),
+        1,
+        "more heads did not shorten the backoff"
+    );
+    let kept = mina
+        .host
+        .read_room(&room, |store| {
+            store
+                .set()
+                .heads()
+                .filter(|held| *held.attester() == joon.peer)
+                .count()
+        })
+        .expect("held");
+    assert_eq!(
+        kept, 0,
+        "a statement of entries nobody holds is not kept, and not written"
+    );
+}
+
+// ── a member that signs two branches of its feed ─────────────────────────────────────────────
+
+const KIRA: usize = 0;
+const A: usize = 1;
+const B: usize = 2;
+const C: usize = 3;
+const M: usize = 4;
+
+/// Kira (creator), A, B and C, and M, who has signed `m0` and then two branches of one feed:
+/// `x` of `nx` entries, held by Kira, A and M, and `y` of `ny`, held by B. C holds neither.
+struct Fork {
+    net: Arc<Net>,
+    nodes: Vec<Node>,
+    room: RoomId,
+}
+
+fn fork(nx: usize, ny: usize) -> Fork {
+    let net = Arc::new(Net::default());
+    let mut scene = Scene::new();
+    let who = [signer(2), signer(3), signer(5), signer(4)];
+    let mut base = Vec::new();
+    let mut joins = Vec::new();
+    for (member, name) in who.iter().zip(["A", "B", "C", "M"]) {
+        let (invite, join) = scene.admit(member, name);
+        base.push(invite);
+        base.push(join.clone());
+        joins.push(join);
+    }
+    let mut chain = Chain::member(signer(4), &joins[3]);
+    let m0 = chain.say(&[], "m0");
+    let branch = |label: &str, length: usize| {
+        let mut own = Chain::member(signer(4), &joins[3]);
+        own.adopt(&m0);
+        (1..=length)
+            .map(|n| own.say(&[], &format!("{label}{n}")))
+            .collect::<Vec<VerifiedEntry>>()
+    };
+    let x = branch("x", nx);
+    let y = branch("y", ny);
+    let nodes: Vec<Node> = [1, 2, 3, 5, 4]
+        .into_iter()
+        .map(|seed| Node::new(&net, seed))
+        .collect();
+    for (at, node) in nodes.iter().enumerate() {
+        let mut held: Vec<&VerifiedEntry> = base.iter().collect();
+        held.push(&m0);
+        match at {
+            KIRA | A | M => held.extend(x.iter()),
+            B => held.extend(y.iter()),
+            _ => {}
+        }
+        node.seat(&scene, &held);
+    }
+    Fork {
+        net,
+        nodes,
+        room: scene.room(),
+    }
+}
+
+fn pick<'a>(nodes: &'a [Node], order: &[usize]) -> Vec<&'a Node> {
+    order.iter().map(|at| &nodes[*at]).collect()
+}
+
+/// `count` passes of every host, then every send it started.
+async fn rounds(nodes: &[&Node], count: usize) {
+    for _ in 0..count {
+        for node in nodes {
+            node.sync().cycle().await;
+            node.sync().settled().await;
+        }
+    }
+}
+
+type View = (
+    Vec<super::super::Member>,
+    Vec<super::super::Equivocation>,
+    Vec<String>,
+);
+
+/// What a host's copy shows of the room: the members, the forks and the valid posts.
+fn view(node: &Node, room: &RoomId) -> View {
+    node.host
+        .read_room(room, |store| {
+            let projection = store.projected();
+            let mut chats: Vec<String> = projection
+                .posts()
+                .iter()
+                .filter(|post| post.status == super::super::EntryStatus::Valid)
+                .map(|post| post.text.clone())
+                .collect();
+            chats.sort();
+            (
+                projection.members().to_vec(),
+                projection.equivocations().to_vec(),
+                chats,
+            )
+        })
+        .expect("the room is held")
+}
+
+/// M signs two branches of `nx` and `ny` entries and shows each to some of the members; the
+/// honest members post behind both; Kira removes M. Pulls go in `order`, one host's pages are
+/// lost for the first two passes and one host restarts.
+async fn forked_feed(nx: usize, ny: usize, order: [usize; 4]) {
+    let mut rig = fork(nx, ny);
+    let room = rig.room;
+    rig.nodes[A].post(&room, "a1");
+    rig.nodes[B].post(&room, "b1");
+    let removal = rig.nodes[KIRA].write(&room, Kind::Remove, remove_body(&rig.nodes[M].peer));
+
+    rig.net.withhold_pages(&rig.nodes[B].peer);
+    rounds(&pick(&rig.nodes, &order), 2).await;
+    rig.net.release_pages(&rig.nodes[B].peer);
+    let old = rig.nodes.remove(C);
+    rig.nodes.insert(C, old.restart(&rig.net));
+    rig.nodes[C].sync().start().await;
+    for _ in 0..5 {
+        for node in &rig.nodes[..M] {
+            node.clock.advance(Duration::from_secs(61));
+        }
+        settle(&pick(&rig.nodes, &order)).await;
+    }
+
+    // The same view everywhere, the removal stored everywhere.
+    let honest = pick(&rig.nodes, &[KIRA, A, B, C]);
+    let first = view(honest[0], &room);
+    for node in &honest {
+        assert_eq!(view(node, &room), first, "({nx}, {ny}) {order:?}");
+        let held = node
+            .host
+            .read_room(&room, |store| store.set().get(&removal.hash()).is_some())
+            .expect("held");
+        assert!(held, "the removal is stored ({nx}, {ny}) {order:?}");
+    }
+    assert!(first.0.iter().any(|member| {
+        member.peer == rig.nodes[M].peer && matches!(member.state, MemberState::Removed { .. })
+    }));
+    assert_eq!(first.1.len(), 1, "one fork");
+    assert_eq!(first.2, ["a1", "b1", "m0"]);
+
+    // Nobody serves M a later post, and M cannot ask for one.
+    let m = &rig.nodes[M];
+    let to_m = rig.net.count(&m.peer, "entries") + rig.net.count(&m.peer, "push");
+    rig.nodes[KIRA].post(&room, "later");
+    settle(&pick(&rig.nodes, &[KIRA, A, B, C, M])).await;
+    for node in &honest {
+        assert!(node.chats(&room).contains(&"later".to_owned()));
+    }
+    assert!(!m.chats(&room).contains(&"later".to_owned()));
+    assert_eq!(
+        rig.net.count(&m.peer, "entries") + rig.net.count(&m.peer, "push"),
+        to_m
+    );
+    let request = RoomRequest {
+        version: 1,
+        room,
+        to: rig.nodes[A].peer.clone(),
+        op: RoomOp::Pull(super::super::wire::Pull {
+            feeds: Vec::new(),
+            hashes: vec![removal.hash()],
+            max_objects: 8,
+            max_bytes: 4_096,
+        }),
+    };
+    let route = m.link.route(&request).await.expect("M still routes");
+    assert_eq!(
+        m.link.send(&route, request).await.expect("answered"),
+        RoomReply::Refused(LinkRefusal::NotMember)
+    );
+
+    // The traffic ends: hours pass and nobody asks anybody anything.
+    let pulls = rig.net.total("pull");
+    for _ in 0..2 {
+        for node in &rig.nodes[..M] {
+            node.clock.advance(Duration::from_secs(600));
+        }
+        settle(&honest).await;
+    }
+    assert_eq!(rig.net.total("pull"), pulls, "({nx}, {ny}) {order:?}");
+    for node in &honest {
+        assert_eq!(node.sync().next_delay(), None);
+    }
+}
+
+#[tokio::test]
+async fn a_member_that_signs_two_branches_is_one_fork_for_everybody_whatever_their_lengths() {
+    for (nx, ny, order) in [
+        (1, 2, [KIRA, A, B, C]),
+        (2, 20, [C, B, A, KIRA]),
+        (20, 60, [B, KIRA, C, A]),
+        (60, 1, [A, C, KIRA, B]),
+    ] {
+        forked_feed(nx, ny, order).await;
+    }
 }

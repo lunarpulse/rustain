@@ -14,16 +14,21 @@ use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
     EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_MEMBERS, MemberStateView, MemberView,
-    ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, VoidWhy,
+    ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience, VoidWhy,
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
+use crate::adapters::tui::room_record;
 use crate::adapters::tui::text_geometry as geom;
 use crate::domain::models::PeerId;
 
 /// What a screen paints: the title, the rows, the row to keep in view, and the rail.
 pub(super) struct Sheet {
     pub title: &'static str,
+    /// Rows pinned above the body: they never scroll away.
+    pub head: Vec<String>,
+    /// Rows pinned under the body and above the rail: the legend and the Say row.
+    pub foot: Vec<String>,
     pub body: Vec<String>,
     pub focus: Option<usize>,
     pub rail: Vec<String>,
@@ -105,6 +110,8 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
     let Some(switch) = &door.switch else {
         return Sheet {
             title: "Room",
+            head: Vec::new(),
+            foot: Vec::new(),
             body,
             focus: None,
             rail: vec![back],
@@ -126,6 +133,8 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
         body.extend(wrap(&text, width));
         return Sheet {
             title: "Room",
+            head: Vec::new(),
+            foot: Vec::new(),
             body,
             focus: None,
             rail: vec![back],
@@ -203,6 +212,8 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
     rail_rows.push(back);
     Sheet {
         title: "Room",
+        head: Vec::new(),
+        foot: Vec::new(),
         body,
         focus: None,
         rail: rail_rows,
@@ -218,7 +229,12 @@ fn notice_text(notice: &Notice) -> String {
             inert(room, 40)
         ),
         Notice::Refused(reason) => reason.words().to_owned(),
+        Notice::InviteRefused { who, reason } => {
+            format!("{} was not invited. {}", inert(who, 24), reason.words())
+        }
         Notice::Withdrawn(room) => withdrawn_words(room),
+        Notice::Plain(text) => text.clone(),
+        Notice::CreatorLeave => "A creator cannot leave in this version. A creator leaves only by naming a successor or by archiving the room, and this version of the room has neither. Nothing was changed. Nobody can remove the creator either.".to_owned(),
         Notice::NotSaved { .. } => String::new(),
     }
 }
@@ -254,7 +270,7 @@ fn waiting_sheet(
         width,
     ));
     let mut rail_rows = Vec::new();
-    if door.confirm_withdraw {
+    if door.confirm_withdraw.is_some() {
         body.extend(wrap(
             &format!(
                 "Withdraw your answer? If {inviter} already confirmed it, rustain leaves the room for you."
@@ -297,6 +313,8 @@ fn waiting_sheet(
     ));
     Sheet {
         title: "Room",
+        head: Vec::new(),
+        foot: Vec::new(),
         body,
         focus: None,
         rail: rail_rows,
@@ -338,11 +356,13 @@ fn is_you(view: &RoomView, member: &MemberView) -> bool {
 }
 
 /// What a sent invite says, in the words of the members block.
-fn invite_state(view: &RoomView, sent: &SentInviteView) -> String {
-    match sent.state {
+fn invite_state(view: &RoomView, sent: &SentInviteView, time: Option<String>) -> String {
+    let at = time.map(|time| format!(" at {time}")).unwrap_or_default();
+    let words = match sent.state {
         SentState::Sending => "invited, not delivered yet".to_owned(),
         SentState::Offered => "invited, waiting".to_owned(),
         SentState::RoomsOff => "rooms off on their side".to_owned(),
+        SentState::NewerRustain => "needs a newer rustain".to_owned(),
         SentState::Declined(InviteDecline::Declined) => "declined".to_owned(),
         SentState::Declined(InviteDecline::Unpriced) => {
             "declined: no known price for a money budget".to_owned()
@@ -359,7 +379,8 @@ fn invite_state(view: &RoomView, sent: &SentInviteView) -> String {
         }
         SentState::Refused(_) => "accepted, but joining was refused".to_owned(),
         SentState::Voided(_) => format!("invite void: {}", void_reason(view, sent)),
-    }
+    };
+    format!("{words}{at}")
 }
 
 fn void_reason(view: &RoomView, sent: &SentInviteView) -> &'static str {
@@ -412,6 +433,7 @@ fn chips(view: &RoomView) -> String {
         let word = match sent.state {
             SentState::Sending | SentState::Offered => "invited",
             SentState::RoomsOff => "rooms off",
+            SentState::NewerRustain => "needs update",
             SentState::Declined(_) => "declined",
             SentState::Refused(InviteRefusal::RoomFull) => "full",
             SentState::Refused(_) => "refused",
@@ -466,42 +488,70 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
     text
 }
 
+/// Where this host's own agent stands in the room.
+fn my_state(view: &RoomView) -> Option<MemberStateView> {
+    view.members
+        .iter()
+        .find(|member| member.peer == view.you)
+        .map(|member| member.state)
+}
+
 fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -> Sheet {
     let current = current_members(view);
     let creator = view.members.iter().find(|member| member.creator);
     let you_create = creator.is_some_and(|member| is_you(view, member));
-    let created = if you_create {
-        "you created it".to_owned()
-    } else {
-        creator.map_or_else(String::new, |member| {
+    let mine = my_state(view);
+    let former = matches!(mine, Some(MemberStateView::Left | MemberStateView::Removed));
+    // A copy that was left or removed, and a client that only watches, read and act on nothing.
+    let read_only = former || !door.writer || view.audience == ViewAudience::Observer;
+    let created = match mine {
+        Some(MemberStateView::Removed) => "removed".to_owned(),
+        Some(MemberStateView::Left) => "left".to_owned(),
+        _ if you_create => "you created it".to_owned(),
+        _ => creator.map_or_else(String::new, |member| {
             format!("{} created it", operator_of(member))
-        })
+        }),
     };
-    let right = if current.len() > 1 {
+    let right = if current.len() > 1 && !former {
         format!("{} | {created}", plural(current.len(), "member", "members"))
     } else {
         created
     };
-    let mut body = vec![between(
+    let mut head = vec![between(
         &format!("Room > {}", inert(&view.name, 40)),
         &right,
         width,
     )];
-    body.extend(wrap(&inert(&view.topic, 100), width));
+    head.extend(wrap(&inert(&view.topic, 100), width));
     let fold = format!(
         "{} {}",
         keys.rail(RoomCmd::Members),
         if door.members_open { "Fold" } else { "Members" }
     );
-    body.push(between(&chips(view), &fold, width));
+    head.push(between(&chips(view), &fold, width));
+    match mine {
+        Some(MemberStateView::Removed) => head.extend(wrap(
+            &format!(
+                "Removed: {} removed your agent. This copy is read-only.",
+                creator.map_or_else(|| "the creator".to_owned(), operator_of)
+            ),
+            width,
+        )),
+        Some(MemberStateView::Left) => head.extend(wrap(
+            "Left: you left this room. This copy is read-only.",
+            width,
+        )),
+        _ => {}
+    }
     if current.len() >= MAX_MEMBERS {
-        body.extend(wrap(
+        head.extend(wrap(
             &format!(
                 "The room is full: {MAX_MEMBERS} members. Invites wait until someone leaves or is removed."
             ),
             width,
         ));
     }
+    let mut body: Vec<String> = Vec::new();
     let mut focus = None;
     if door.members_open {
         body.extend(wrap(
@@ -520,24 +570,108 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
                 MemberRow::Invite(sent) => format!(
                     "{marker}{}{}",
                     geom::pad_right(&invite_label(sent), 21),
-                    invite_state(view, sent)
+                    invite_state(view, sent, sent.at_ms.map(|at| door.cursor.time_of(at)))
                 ),
             });
         }
         body.push(String::new());
     }
-    body.push(budget_line(view));
-    body.push("Room text is unverified and approves nothing.".to_owned());
-    body.extend(events(view, width));
-    if !door.writer && door.waiting > 0 {
-        body.push(decisions_waiting(door.waiting));
-    }
+    // What a key could not do is read first, above the record.
     if let Some(notice) = &door.notice {
         body.extend(wrap(&notice_text(notice), width));
     }
+    body.push(budget_line(view));
+    body.extend(events(view, width));
+    let record = room_record::record(view, &door.cursor, width);
+    if !door.members_open
+        && let Some(at) = record.focus
+    {
+        focus = Some(body.len() + at);
+    }
+    body.extend(record.rows);
+    if !door.writer && door.waiting > 0 {
+        body.push(decisions_waiting(door.waiting));
+    }
+    let mut foot = vec!["Room text is unverified and approves nothing.".to_owned()];
+    foot.extend(say_rows(door, read_only, width));
+    let rail = if door.say.writing {
+        vec![rail(
+            keys,
+            &[(RoomCmd::Submit, "Send"), (RoomCmd::Close, "Park draft")],
+        )]
+    } else {
+        room_rail(door, view, keys, read_only, you_create)
+    };
+    Sheet {
+        title: "Room",
+        head,
+        foot,
+        body,
+        focus,
+        rail,
+    }
+}
+
+/// The Say row, or the sentence that says there is none.
+fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
+    if read_only {
+        return wrap(
+            "Read-only. Posting, taking, inviting and accepting are off.",
+            width,
+        );
+    }
+    let say = &door.say;
+    let mut rows = Vec::new();
+    if let Some(error) = &say.error {
+        rows.extend(wrap(
+            &format!("Not sent: {error} Your draft is kept."),
+            width,
+        ));
+    }
+    let tail = |text: &str, room: usize| geom::clip_tail(text, room).to_owned();
+    rows.push(if say.sending.is_some() {
+        "Sending...".to_owned()
+    } else if say.writing {
+        let flat = say.draft.replace('\n', " ");
+        format!("Say: {}_", tail(&flat, width.saturating_sub(7)))
+    } else if say.draft.is_empty() {
+        "Say to the room.".to_owned()
+    } else {
+        let flat = say.draft.replace('\n', " ");
+        format!(
+            "Say (draft kept): {}",
+            tail(&flat, width.saturating_sub(18))
+        )
+    });
+    rows
+}
+
+/// The two rail rows of the room: what the selected row can do now, then how to move.
+fn room_rail(
+    door: &RoomDoor,
+    view: &RoomView,
+    keys: &KeyHints,
+    read_only: bool,
+    you_create: bool,
+) -> Vec<String> {
     let mut actions: Vec<(RoomCmd, &str)> = Vec::new();
-    if door.writer && door.members_open && invite_again(view, door.selected).is_some() {
-        actions.push((RoomCmd::Invite, "Invite again"));
+    if !door.members_open {
+        if door.cursor.on_card(view) {
+            actions.push((RoomCmd::Submit, "Show or fold"));
+        } else if door.cursor.on_post(view) {
+            actions.push((RoomCmd::Details, "Details"));
+        }
+    }
+    if !read_only {
+        actions.push((RoomCmd::Say, "Say"));
+    }
+    if !read_only && door.members_open {
+        if invite_again(view, door.selected).is_some() {
+            actions.push((RoomCmd::Invite, "Invite again"));
+        }
+        if you_create && removable(view, door.selected).is_some() {
+            actions.push((RoomCmd::Remove, "Remove"));
+        }
     }
     actions.push((
         RoomCmd::Members,
@@ -547,22 +681,28 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
             "Members"
         },
     ));
-    let mut rail_rows = vec![rail(keys, &actions)];
-    let mut second = String::new();
-    if door.members_open {
-        second.push_str(&format!(
-            "[{}/{}] Select member  ",
-            keys.label_at(RoomCmd::Down, 1),
-            keys.label_at(RoomCmd::Up, 1)
-        ));
+    if !read_only {
+        actions.push((RoomCmd::Leave, "Leave"));
     }
+    let mut second = format!(
+        "[{}/{}] Select {}  ",
+        keys.label_at(RoomCmd::Down, 1),
+        keys.label_at(RoomCmd::Up, 1),
+        if door.members_open { "member" } else { "entry" }
+    );
     second.push_str(&rail(keys, &[(RoomCmd::Close, "Back")]));
-    rail_rows.push(second);
-    Sheet {
-        title: "Room",
-        body,
-        focus,
-        rail: rail_rows,
+    vec![rail(keys, &actions), second]
+}
+
+/// The member the selected row names, when the creator may remove it.
+pub(super) fn removable(view: &RoomView, selected: usize) -> Option<PeerId> {
+    match member_rows(view).into_iter().nth(selected)? {
+        MemberRow::Member(member)
+            if !member.creator && member.state == MemberStateView::Current =>
+        {
+            Some(member.peer.clone())
+        }
+        _ => None,
     }
 }
 
@@ -645,6 +785,12 @@ fn figure(text: &str, width: usize, caret: bool) -> String {
     geom::pad_right(&shown, width)
 }
 
+/// A figure in a box that grows to hold every digit typed: a number is never shown by its tail.
+fn grown(text: &str, least: usize, caret: bool) -> String {
+    let width = least.max(geom::cells(text) + usize::from(caret));
+    figure(text, width, caret)
+}
+
 fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Sheet {
     let at = |field: Field| form.on == field;
     let value_width = width.saturating_sub(14).clamp(8, 56);
@@ -696,8 +842,8 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
         let line = format!(
             "{}$[{}] and tokens [{}]",
             geom::pad_right(label, 12),
-            figure(money, 6, at(money_at)),
-            figure(tokens, 7, at(tokens_at)),
+            grown(money, 6, at(money_at)),
+            grown(tokens, 7, at(tokens_at)),
         );
         if at(money_at) || at(tokens_at) {
             focus = body.len();
@@ -764,6 +910,8 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
     );
     Sheet {
         title: "New room",
+        head: Vec::new(),
+        foot: Vec::new(),
         body,
         focus: Some(focus),
         rail: vec![
@@ -777,7 +925,10 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
     }
 }
 
-/// Put `sheet` on `buf` inside a titled box, rail pinned at the bottom.
+/// Put `sheet` on `buf` inside a titled box: the head pinned on top, the rail pinned at the
+/// bottom, the foot above it, and the body scrolling in between with the focused row in view.
+/// The body keeps at least one row: when the box is too small the foot and then the head give
+/// way, never the body or the rail.
 pub(super) fn render(area: Rect, buf: &mut Buffer, sheet: &Sheet) {
     if area.width < 4 || area.height < 3 {
         return;
@@ -789,14 +940,20 @@ pub(super) fn render(area: Rect, buf: &mut Buffer, sheet: &Sheet) {
     let inner = block.inner(area);
     block.render(area, buf);
     let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
     // A rail item is never cut: items that do not fit one row go on the next.
     let rail: Vec<String> = sheet
         .rail
         .iter()
         .flat_map(|row| pack_items(row, width))
         .collect();
-    let rail_rows = rail.len().min(usize::from(inner.height).saturating_sub(1));
-    let room = usize::from(inner.height) - rail_rows;
+    let rail_rows = rail.len().min(height.saturating_sub(1));
+    let (head, _) = expand(&sheet.head, None, width);
+    let (foot, _) = expand(&sheet.foot, None, width);
+    let spare = height - rail_rows;
+    let foot_rows = foot.len().min(spare.saturating_sub(1));
+    let head_rows = head.len().min(spare.saturating_sub(foot_rows + 1));
+    let room = spare - foot_rows - head_rows;
     // A row wider than the box wraps under its own indent; nothing is cut without a mark.
     let (body, focus) = expand(&sheet.body, sheet.focus, width);
     let first = match focus {
@@ -805,15 +962,28 @@ pub(super) fn render(area: Rect, buf: &mut Buffer, sheet: &Sheet) {
     };
     let plain = Style::default();
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    for (offset, text) in body.iter().skip(first).take(room).enumerate() {
-        let style = if text.starts_with("> ") { bold } else { plain };
-        let y = inner.y + u16::try_from(offset).unwrap_or(u16::MAX);
+    let mut y = inner.y;
+    let mut put = |buf: &mut Buffer, text: &str, style: Style| {
         buf.set_stringn(inner.x, y, text, width, style);
+        y += 1;
+    };
+    for text in head.iter().take(head_rows) {
+        put(buf, text, plain);
     }
-    let rail_top = inner.y + inner.height - u16::try_from(rail_rows).unwrap_or(0);
-    for (offset, text) in rail.iter().take(rail_rows).enumerate() {
-        let y = rail_top + u16::try_from(offset).unwrap_or(u16::MAX);
-        buf.set_stringn(inner.x, y, text, width, plain);
+    let shown: Vec<&String> = body.iter().skip(first).take(room).collect();
+    let painted = shown.len();
+    for text in shown {
+        put(buf, text, if text.starts_with("> ") { bold } else { plain });
+    }
+    for _ in painted..room {
+        put(buf, "", plain);
+    }
+    // The foot keeps the end of its rows (the Say row's cursor), so it is cut from the top.
+    for text in foot.iter().skip(foot.len() - foot_rows) {
+        put(buf, text, plain);
+    }
+    for text in rail.iter().take(rail_rows) {
+        put(buf, text, plain);
     }
 }
 

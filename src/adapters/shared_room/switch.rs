@@ -233,6 +233,9 @@ impl RoomHost {
             next.rooms_source = source.clone();
             Arc::new(next)
         });
+        // The sync loop looks at the switch on every wake: on starts the exchange for the rooms
+        // already stored, off ends its timers.
+        self.record_changed();
     }
 
     fn config_file(&self) -> Option<std::path::PathBuf> {

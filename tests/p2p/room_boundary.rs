@@ -347,6 +347,8 @@ fn remove(data: &Path, genesis: &VerifiedEntry, creator: &AgentSigner, target: &
 
 struct RecordingOps {
     seen: parking_lot::Mutex<Vec<(PeerId, RoomId, PermitScope)>>,
+    /// Invites to a room of a version this build cannot serve: who, which room, which version.
+    newer: parking_lot::Mutex<Vec<(PeerId, RoomId, u32)>>,
     events: mpsc::UnboundedSender<PeerId>,
 }
 
@@ -359,6 +361,10 @@ impl RoomOps for RecordingOps {
         let _ = self.events.send(permit.peer);
         RoomReply::Accepted
     }
+
+    async fn newer_invite(&self, from: PeerId, room: RoomId, version: u32) {
+        self.newer.lock().push((from, room, version));
+    }
 }
 
 impl RecordingOps {
@@ -367,6 +373,7 @@ impl RecordingOps {
         (
             Arc::new(Self {
                 seen: parking_lot::Mutex::new(Vec::new()),
+                newer: parking_lot::Mutex::new(Vec::new()),
                 events,
             }),
             receiver,
@@ -403,6 +410,8 @@ struct Server {
     host: Arc<RoomHost>,
     /// Where the allowlist lives.
     workspace: PathBuf,
+    /// The ingress clock, in wall milliseconds; a test moves it to roll a slot's window.
+    clock: Arc<AtomicI64>,
     ops: Arc<RecordingOps>,
     delivered: mpsc::UnboundedReceiver<String>,
     /// Held so the front door's receipt channel stays open: a closed one refuses the frame.
@@ -431,12 +440,14 @@ async fn server(paired: &[u8], enabled: bool) -> Server {
     let config = rooms_config(enabled);
     let (ops, _events) = RecordingOps::new();
     let (handler, delivered, domain) = front_door();
+    let clock = Arc::new(AtomicI64::new(NOW_MS));
+    let now = Arc::clone(&clock);
     let ingress = Arc::new(
         IrohPeerIngress::with_now(
             Arc::clone(&transport),
             handler,
             tmp.path().to_path_buf(),
-            || NOW_MS,
+            move || now.load(Ordering::SeqCst),
         )
         .expect("compose ingress"),
     );
@@ -449,6 +460,7 @@ async fn server(paired: &[u8], enabled: bool) -> Server {
     let shutdown = CancellationToken::new();
     tokio::spawn(Arc::clone(&ingress).run(shutdown.clone()));
     Server {
+        clock,
         workspace: tmp.path().to_path_buf(),
         _tmp: tmp,
         data,
@@ -912,6 +924,15 @@ fn seam(paired: &[u8], scope: PermitScope) -> Seam {
 }
 
 fn seam_with(paired: &[u8], authority: Arc<dyn RoomAuthority>) -> Seam {
+    build_seam(paired, Some(authority))
+}
+
+/// An ingress with no room door bound: what a daemon without rooms runs.
+fn seam_without_rooms(paired: &[u8]) -> Seam {
+    build_seam(paired, None)
+}
+
+fn build_seam(paired: &[u8], authority: Option<Arc<dyn RoomAuthority>>) -> Seam {
     let tmp = tempfile::tempdir().expect("tempdir");
     write_allowlist(tmp.path(), paired);
     let clock = Arc::new(AtomicI64::new(NOW_MS));
@@ -926,11 +947,13 @@ fn seam_with(paired: &[u8], authority: Arc<dyn RoomAuthority>) -> Seam {
     ));
     let local = peer_of(17);
     let (ops, handled) = RecordingOps::new();
-    assert!(ingress.bind_rooms(
-        local.clone(),
-        authority,
-        Arc::clone(&ops) as Arc<dyn RoomOps>,
-    ));
+    if let Some(authority) = authority {
+        assert!(ingress.bind_rooms(
+            local.clone(),
+            authority,
+            Arc::clone(&ops) as Arc<dyn RoomOps>,
+        ));
+    }
     let shutdown = CancellationToken::new();
     tokio::spawn(Arc::clone(&ingress).run(shutdown.clone()));
     Seam {
@@ -1333,6 +1356,54 @@ async fn switch_race() {
 }
 
 #[tokio::test]
+async fn without_rooms() {
+    in_time(async {
+        // No room door bound: a paired peer, then revoked, then a window after window.
+        let seam = seam_without_rooms(&[PAT]);
+        let pat = signer(PAT);
+        let mut position = FeedPosition::start();
+        let first = ordinary(&pat, MessageKind::PeerMessage, &position, "r", "one");
+        position = after(&first);
+        let taken = in_time(seam.deliver_answered(first, &pat).await)
+            .await
+            .expect("answered");
+        assert_eq!(taken.outcome, FrameOutcome::Accepted);
+
+        write_allowlist(seam._tmp.path(), &[]);
+        for step in 1..=3_i64 {
+            seam.clock.store(NOW_MS + step * 1_000, Ordering::SeqCst);
+            let envelope = ordinary(&pat, MessageKind::PeerMessage, &position, "r", "later");
+            let reply = in_time(seam.deliver_answered(envelope, &pat).await)
+                .await
+                .expect("a revoked peer is answered in every window");
+            assert_eq!(
+                reply.outcome,
+                FrameOutcome::Refused(FrameRefusal::NotAdmitted),
+                "window {step}"
+            );
+        }
+
+        // A room frame from the same revoked key is refused as any other kind.
+        let request = RoomRequest {
+            version: 1,
+            room: RoomId::from_hash(Hash32::of(b"room")),
+            to: seam.local.clone(),
+            op: pull_op(),
+        };
+        let frame = encode_link(&pat, &request, &position, NOW_MS).expect("frame encodes");
+        let reply = in_time(seam.deliver_answered(frame, &pat).await)
+            .await
+            .expect("answered");
+        assert_eq!(
+            reply.outcome,
+            FrameOutcome::Refused(FrameRefusal::NotAdmitted)
+        );
+        seam.shutdown.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn revoked() {
     in_time(async {
         let mut server = server(&[PAT], false).await;
@@ -1368,6 +1439,18 @@ async fn revoked() {
             ordinary.outcome(),
             FrameOutcome::Refused(FrameRefusal::NotAdmitted)
         );
+        // Window after window, with rooms off, every frame of a revoked peer is still refused
+        // with the allowlist refusal: no slot is judged again, none is dropped, no frame goes
+        // unanswered.
+        for step in 1..=3 {
+            server.clock.store(NOW_MS + step * 1_000, Ordering::SeqCst);
+            let verdict = pat.send(envelope.clone()).await;
+            assert_eq!(
+                verdict.outcome(),
+                FrameOutcome::Refused(FrameRefusal::NotAdmitted),
+                "window {step}"
+            );
+        }
 
         // Paired again, the very same frame is a fresh one: it is answered, so the refusals
         // above spent no position.
@@ -2920,4 +3003,51 @@ mod production_send {
         })
         .await;
     }
+}
+
+/// The frame text of an invite to a room of version `version`: the version-independent envelope
+/// and an operation body this build cannot read.
+fn newer_text(to: &PeerId, room: RoomId, version: u32) -> String {
+    format!(
+        r#"{{"op":{{"invite":{{"anything":[1,2]}}}},"room":"{room}","to":"{}","v":{version}}}"#,
+        to.as_str()
+    )
+}
+
+#[tokio::test]
+async fn newer_version() {
+    in_time(async {
+        let server = server(&[PAT], true).await;
+        let room = RoomId::from_hash(Hash32::of(b"a newer room"));
+        let text = newer_text(&server.id, room, 2);
+
+        // A paired inviter is refused with the reason, and the host is told the invite exists.
+        let mut pat = Client::connect(PAT, &server).await;
+        let verdict = pat.ordinary(MessageKind::Room, &text).await;
+        assert_eq!(
+            answer_of(&verdict),
+            Some(refused(LinkRefusal::UnsupportedVersion).as_str())
+        );
+        assert_eq!(
+            server.ops.newer.lock().clone(),
+            vec![(peer_of(PAT), room, 2)],
+            "only what the envelope shows"
+        );
+        assert_eq!(server.ops.count(), 0, "no room operation ran");
+
+        // Rooms off: the paired sender is still refused, and nothing is kept.
+        server.config.store(Arc::new({
+            let mut config = AppConfig::default();
+            config.rooms.enabled = false;
+            config
+        }));
+        let verdict = pat.ordinary(MessageKind::Room, &text).await;
+        assert_eq!(
+            answer_of(&verdict),
+            Some(refused(LinkRefusal::UnsupportedVersion).as_str())
+        );
+        assert_eq!(server.ops.newer.lock().len(), 1);
+        server.stop().await;
+    })
+    .await;
 }

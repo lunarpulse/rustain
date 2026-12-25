@@ -183,10 +183,22 @@ impl Fixture {
             RoomOp::InviteVoid {
                 invite: hash("invite"),
                 reason: VoidReason::TermsChanged,
+                changed: ChangedTerms::default(),
+            },
+            RoomOp::InviteVoid {
+                invite: hash("invite"),
+                reason: VoidReason::TermsChanged,
+                changed: ChangedTerms {
+                    name: false,
+                    topic: true,
+                    tokens: false,
+                    money: true,
+                },
             },
             RoomOp::InviteVoid {
                 invite: hash("invite"),
                 reason: VoidReason::Archived,
+                changed: ChangedTerms::default(),
             },
             RoomOp::Answer {
                 invite: hash("invite"),
@@ -216,6 +228,7 @@ impl Fixture {
                 feeds: vec![FeedWant {
                     feed: FeedKey::creator(self.sender.identity().peer_id.clone(), &self.room),
                     from_seq: 3,
+                    locator: vec![hash("held")],
                 }],
                 hashes: vec![hash("missing")],
                 max_objects: 64,
@@ -502,9 +515,14 @@ fn an_extra_field_is_refused_at_every_level() {
     );
 
     // Inside a listed object too.
+    let mut operations = fixture.every_operation();
+    let at = operations
+        .iter()
+        .position(|op| matches!(op, RoomOp::Pull(_)))
+        .expect("a pull");
     let mut pull: Value = serde_json::from_str(
         &fixture
-            .request(fixture.every_operation().remove(9))
+            .request(operations.remove(at))
             .to_text()
             .expect("text"),
     )
@@ -569,7 +587,8 @@ fn lists_above_their_bounds_are_refused_and_the_bounds_themselves_pass() {
     let feed = json!({
         "author": fixture.sender.identity().peer_id,
         "membership": fixture.room,
-        "from": 0
+        "from": 0,
+        "locator": []
     });
     let pull = |feeds: usize, hashes: usize| {
         fixture.text(&json!({"pull": {
@@ -593,6 +612,25 @@ fn lists_above_their_bounds_are_refused_and_the_bounds_themselves_pass() {
         fixture.decode(&pull(1, MAX_PULL_HASHES + 1)),
         Err(LinkError::ListTooLong),
         "deps"
+    );
+    let located = |held: usize| {
+        fixture.text(&json!({"pull": {
+            "feeds": [{
+                "author": fixture.sender.identity().peer_id,
+                "membership": fixture.room,
+                "from": 0,
+                "locator": vec![hash("h"); held]
+            }],
+            "hashes": [],
+            "max_objects": 1,
+            "max_bytes": 1
+        }}))
+    };
+    assert!(fixture.decode(&located(MAX_LOCATOR)).is_ok());
+    assert_eq!(
+        fixture.decode(&located(MAX_LOCATOR + 1)),
+        Err(LinkError::ListTooLong),
+        "locator"
     );
 
     // The invite's closure and roster, edited into an otherwise valid invite.
@@ -920,4 +958,48 @@ fn display_unsafe_text_is_refused_in_terms_and_roster_labels() {
             assert!(request.to_text().is_err(), "{unsafe_text:?}");
         }
     }
+}
+
+#[test]
+fn a_void_frame_names_the_terms_that_changed_from_a_closed_list_or_none() {
+    let fixture = Fixture::new();
+    let void = |changed: Option<Value>| {
+        let mut args = json!({"invite": hash("invite"), "reason": "terms_changed"});
+        if let (Some(changed), Some(fields)) = (changed, args.as_object_mut()) {
+            fields.insert("changed".to_owned(), changed);
+        }
+        fixture.decode(&fixture.text(&json!({"invite_void": args})))
+    };
+    let named = |request: Result<RoomRequest, LinkError>| match request.map(|found| found.op) {
+        Ok(RoomOp::InviteVoid { changed, .. }) => Ok(changed),
+        Ok(_) => panic!("a void frame"),
+        Err(error) => Err(error),
+    };
+
+    assert_eq!(named(void(None)), Ok(ChangedTerms::default()));
+    assert_eq!(
+        named(void(Some(json!(["topic", "money"])))),
+        Ok(ChangedTerms {
+            name: false,
+            topic: true,
+            tokens: false,
+            money: true,
+        })
+    );
+    assert_eq!(
+        named(void(Some(json!(["budget"])))),
+        Err(LinkError::Malformed),
+        "a name outside the list"
+    );
+    assert_eq!(
+        named(void(Some(json!([
+            "name", "topic", "tokens", "money", "name"
+        ])))),
+        Err(LinkError::ListTooLong)
+    );
+    assert_eq!(
+        named(void(Some(json!("topic")))),
+        Err(LinkError::Malformed),
+        "a list, not a word"
+    );
 }

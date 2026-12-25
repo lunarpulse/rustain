@@ -139,3 +139,48 @@ fn a_standalone_session_answers_the_leader_key_with_one_sentence() {
     assert_eq!(said, [STANDALONE]);
     assert!(state.modal_stack.is_empty());
 }
+
+/// Typing in the door is typing: an approval that arrives meanwhile waits, counted, and the
+/// letters still go to the field, never to the prompt.
+#[tokio::test]
+async fn an_approval_arriving_while_a_topic_is_typed_waits() {
+    use crate::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
+    use crate::adapters::shared_room::{RoomRefusal, RoomsLayer, RoomsSwitch};
+    let mut rig = Rig::new(false);
+    rig.ctrl('x').await;
+    rig.ch('o').await;
+    rig.state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: None,
+            },
+        },
+    });
+    rig.state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::Refused {
+            reason: RoomRefusal::NotInRoom,
+        },
+    });
+    rig.ch('n').await;
+    assert_eq!(rig.pane(), Some(RoomPane::Form));
+    for c in "fix".chars() {
+        rig.ch(c).await;
+    }
+    rig.approval_arrives("while-typing");
+    assert_eq!(rig.state.decisions.undecided(), 1, "counted");
+    assert!(
+        rig.state.modal_stack.is_empty(),
+        "no frame took the keyboard"
+    );
+    assert_eq!(rig.pane(), Some(RoomPane::Form));
+    rig.ready();
+    rig.ch('y').await;
+    assert_eq!(
+        rig.state.decisions.undecided(),
+        1,
+        "`y` typed a letter, it approved nothing"
+    );
+    assert_eq!(rig.pane(), Some(RoomPane::Form));
+}

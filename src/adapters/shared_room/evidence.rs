@@ -40,6 +40,8 @@ use crate::domain::models::PeerId;
 pub const HEADS_DOMAIN: &[u8] = b"rustain.room.heads.";
 /// Heads one statement may carry: one per feed, and a room has at most this many feeds in play.
 pub const MAX_HEAD_REFS: usize = 64;
+// A statement must be able to name the feed of every membership a room can ever have.
+const _: () = assert!(super::profile::MAX_MEMBERSHIPS <= MAX_HEAD_REFS);
 /// One head statement, in bytes.
 pub const MAX_HEADS_BYTES: usize = 16 * 1024;
 
