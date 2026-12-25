@@ -401,6 +401,25 @@ impl AttemptTracker {
         }
     }
 
+    /// The records of the newest attempts this process began toward a local session, newest
+    /// first and at most `limit`. History recovered from an earlier process is not included.
+    #[must_use]
+    pub fn recent_local(&self, limit: usize) -> Vec<AttemptRecord> {
+        let attempts = self.attempts.lock();
+        attempts
+            .order
+            .iter()
+            .rev()
+            .filter_map(|id| {
+                let tracked = attempts.by_id.get(id)?;
+                (tracked.source.is_some() && matches!(tracked.principal, PrincipalKey::Local(_)))
+                    .then(|| self.store.get(id))
+                    .flatten()
+            })
+            .take(limit)
+            .collect()
+    }
+
     fn attempt_for(
         &self,
         principal: &PrincipalKey,

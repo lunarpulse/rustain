@@ -296,13 +296,16 @@ fn state_of(
                 .collect(),
         ),
         SessionsOutcome::Refused { reason } => panic!("refused: {reason}"),
+        SessionsOutcome::Sends { .. } => panic!("a state expected, got a sends answer"),
     }
 }
 
 fn refusal(outcome: &SessionsOutcome) -> &str {
     match outcome {
         SessionsOutcome::Refused { reason } => reason,
-        SessionsOutcome::State { .. } => panic!("expected a refusal, got {outcome:?}"),
+        SessionsOutcome::State { .. } | SessionsOutcome::Sends { .. } => {
+            panic!("expected a refusal, got {outcome:?}")
+        }
     }
 }
 

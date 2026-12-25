@@ -229,3 +229,14 @@ mod linux {
             .map_err(|e| format!("cannot remove probe {}: {e}", probe.display()))
     }
 }
+
+/// A private directory for `XDG_RUNTIME_DIR` of a daemon that runs with
+/// `RUSTAIN_LOCAL_SESSIONS=1`: under the same acceptable parent as the data roots, never under
+/// a root a tool command may write (`/tmp`, the workspace), which the daemon refuses.
+#[allow(dead_code)]
+pub fn registry_root(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(data_root_parent())
+        .expect("registry root under the home")
+}

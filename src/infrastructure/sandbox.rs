@@ -94,6 +94,12 @@ impl HostPaths {
         if let Ok(root) = crate::infrastructure::paths::conversation_root() {
             credential_files.push(root);
         }
+        // Story 27.1: the same-user session registry holds every session's signing seed.
+        // A tool child that could read one could speak as that session while it lives.
+        #[cfg(target_os = "linux")]
+        if let Ok(base) = crate::adapters::local_sessions::registry::base_path() {
+            credential_files.push(base);
+        }
         Self {
             home,
             temp_dirs,
@@ -1734,6 +1740,37 @@ mod tests {
     fn the_conversation_attempt_namespace_is_in_the_tool_child_deny_set() {
         let root = crate::infrastructure::paths::conversation_root().unwrap();
         assert!(HostPaths::detect().credential_files.contains(&root));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_session_registry_is_in_the_tool_child_deny_set() {
+        let base = crate::adapters::local_sessions::registry::base_path().unwrap();
+        assert!(HostPaths::detect().credential_files.contains(&base));
+    }
+
+    /// A registry in the account's runtime directory is not tool-writable, so the opt-in
+    /// starts on an ordinary host; one under a root a tool command can write is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_directory_registry_is_not_tool_writable_and_one_under_the_workspace_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let host = HostPaths::default();
+        let config = crate::domain::models::SandboxConfig::default();
+        let runtime = crate::adapters::local_sessions::registry::base_from(
+            Some("/run/user/1000"),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(!tool_writable(&config, &workspace, &host, &runtime));
+        let under_workspace = crate::adapters::local_sessions::registry::base_from(
+            Some(workspace.join("run").to_str().unwrap()),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(tool_writable(&config, &workspace, &host, &under_workspace));
     }
 
     #[test]

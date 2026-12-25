@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::adapters::daemon::protocol::HeldSession;
+use crate::adapters::daemon::protocol::{
+    HeldSession, SendNote, SendState, SessionsAction, SessionsOutcome,
+};
 use crate::adapters::rap::{Observation, Observed};
 use crate::adapters::tui::notifications::NotificationStore;
 use crate::domain::clock::MockClock;
@@ -830,4 +832,175 @@ fn the_writer_answers_a_local_question_with_its_own_text_and_a_read_only_client_
     let mut observer = TuiState::new(80, 24);
     command(&mut observer, Some("local ab12cd34 hello"));
     assert!(tick(&mut observer).is_empty());
+}
+
+// ---- What became of this session's own sends (Story 27.1, slice 3) ----
+
+fn send_note(message: &str, state: SendState, words: &str, limit: Option<&str>) -> SendNote {
+    SendNote {
+        target: "ab12cd34".to_owned(),
+        message: message.to_owned(),
+        kind: "a question".to_owned(),
+        state,
+        words: words.to_owned(),
+        limit: limit.map(str::to_owned),
+    }
+}
+
+fn sends(state: &mut TuiState, notes: Vec<SendNote>) {
+    assert!(on_sessions(
+        state,
+        &SessionsOutcome::Sends {
+            live: true,
+            sends: notes
+        }
+    ));
+}
+
+fn notices(state: &TuiState) -> Vec<String> {
+    state
+        .notifications
+        .records()
+        .map(|record| record.message.clone())
+        .collect()
+}
+
+#[test]
+fn the_held_list_poll_also_reads_the_sends_and_a_stopped_daemon_ends_it() {
+    let mut state = rig();
+    assert!(matches!(
+        tick(&mut state).as_slice(),
+        [ClientFrame::HeldPeerMessages {
+            action: HeldPeerAction::List
+        }]
+    ));
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
+    assert!(matches!(
+        tick(&mut state).as_slice(),
+        [ClientFrame::SessionsAct {
+            action: SessionsAction::Sends
+        }]
+    ));
+    // Messaging is off in that daemon: nothing to follow, and it is never asked again.
+    assert!(on_sessions(
+        &mut state,
+        &SessionsOutcome::Sends {
+            live: false,
+            sends: Vec::new()
+        }
+    ));
+    state.conversation.held_wanted = true;
+    let frames = tick(&mut state);
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !matches!(frame, ClientFrame::SessionsAct { .. })),
+        "{frames:?}"
+    );
+    state.conversation.in_flight = None;
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
+    assert!(
+        tick(&mut state)
+            .iter()
+            .all(|frame| !matches!(frame, ClientFrame::SessionsAct { .. }))
+    );
+    // An operator's own `/sessions` answer is not this client's read.
+    assert!(!on_sessions(
+        &mut state,
+        &SessionsOutcome::Refused {
+            reason: "No live session matches that ID.".to_owned()
+        }
+    ));
+}
+
+#[test]
+fn each_end_of_a_send_is_announced_once_and_nothing_before_the_baseline() {
+    let mut state = rig();
+    // What ended before this client looked is not announced.
+    sends(
+        &mut state,
+        vec![send_note(
+            "m1",
+            SendState::Refused,
+            "refused (WriterDiscarded)",
+            None,
+        )],
+    );
+    assert!(notices(&state).is_empty());
+
+    sends(
+        &mut state,
+        vec![
+            send_note(
+                "m2",
+                SendState::Held,
+                "held (the receiver holds messages by default)",
+                None,
+            ),
+            send_note("m1", SendState::Refused, "refused (WriterDiscarded)", None),
+        ],
+    );
+    assert_eq!(
+        notices(&state),
+        [
+            "Your message (a question) to local ab12cd34: held (the receiver holds messages by default)."
+        ]
+    );
+    // The same state again: nothing. A queued state is no news; a refusal is.
+    sends(
+        &mut state,
+        vec![send_note(
+            "m2",
+            SendState::Held,
+            "held (the receiver holds messages by default)",
+            None,
+        )],
+    );
+    assert_eq!(notices(&state).len(), 1);
+    sends(
+        &mut state,
+        vec![send_note(
+            "m2",
+            SendState::Expired,
+            "refused (it waited as long as it could and expired)",
+            None,
+        )],
+    );
+    sends(
+        &mut state,
+        vec![send_note(
+            "m2",
+            SendState::Expired,
+            "refused (it waited as long as it could and expired)",
+            None,
+        )],
+    );
+    let all = notices(&state);
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[1].ends_with("expired)."), "{all:?}");
+    // Announcing takes no focus and changes no draft.
+    assert!(state.modal_stack.is_empty());
+}
+
+#[test]
+fn a_wake_limit_is_warned_once_per_episode_with_its_scope_and_window() {
+    let limit = "the wake limit for messages from this session (5 per 60 s)";
+    let mut state = rig();
+    sends(&mut state, Vec::new());
+    let held =
+        |message: &str| send_note(message, SendState::Held, "held (wake limit)", Some(limit));
+    sends(&mut state, vec![held("m1")]);
+    sends(&mut state, vec![held("m2"), held("m1")]);
+    let all = notices(&state);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].contains(limit), "{all:?}");
+    assert_eq!(state.notifications.records().next().unwrap().count, 1);
+    // The episode ends when no send is held by a limit; the next one warns again.
+    sends(&mut state, Vec::new());
+    sends(&mut state, vec![held("m3")]);
+    // The notification store folds an identical warning into one record and counts it, and
+    // that count is what the operator sees: the second episode is a second occurrence.
+    let records: Vec<_> = state.notifications.records().collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].count, 2, "the second episode was not counted");
 }

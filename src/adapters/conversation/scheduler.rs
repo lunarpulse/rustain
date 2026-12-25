@@ -95,8 +95,8 @@ impl ConversationScheduler {
     /// Start the session's one deadline timer. A held or queued item that nobody touches
     /// would only be noticed as expired at the next arrival, release or turn end, so an
     /// idle receiver would tell its sender far too late. The timer sleeps until the earliest
-    /// validity among the items that wait and then runs an idle decision, whose first act
-    /// is to retire what has run out and so to tell the sender. It sleeps on the receiver's
+    /// validity among the items that wait and then retires what has run out, which tells
+    /// the sender, and runs an idle decision after it. It sleeps on the receiver's
     /// changes when nothing waits (no polling, no wake-up for an empty mailbox) and ends
     /// with the session.
     pub fn watch_deadlines(self: &Arc<Self>) {
@@ -219,7 +219,13 @@ async fn deadline_timer(
                         return;
                     };
                     acted_on = next;
-                    this.run(Boundary::Idle).await;
+                    // What ran out is retired first, whatever the session is doing: a
+                    // staged wake would stop a whole decision before it got there. The
+                    // ordinary decision follows only when something was retired, as the
+                    // room it leaves may let other work start.
+                    if this.receiver.retire_expired() > 0 {
+                        this.run(Boundary::Idle).await;
+                    }
                 }
             }
         }
@@ -265,6 +271,7 @@ mod tests {
     };
     use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
     use crate::domain::services::conversation_mailbox::Startup;
+    use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook as _;
 
     const START_MS: u64 = 1_000;
 
@@ -436,6 +443,34 @@ mod tests {
         assert_eq!(after_expiry, 1);
         rig.pass_to(deadline + 10 * 3_600_000).await;
         assert_eq!(rig.runs(), after_expiry);
+    }
+
+    /// A steer is staged for the running turn when another held item runs out: the staged
+    /// wake stops a whole scheduling decision before it expires anything, but the sender of
+    /// the held item is still told at its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_item_expires_on_time_while_a_wake_is_staged() {
+        use crate::adapters::conversation::policy::Accept;
+        use crate::domain::services::conversation_mailbox::Boundary;
+
+        let rig = Rig::start();
+        let held = rig.send("held", 5_000);
+        let deadline = rig.deadline();
+        rig.receiver.set_session_policy(Accept::Allow);
+        rig.receiver.step_began();
+        rig.send("steer", 60_000);
+        let turn = RunningTurn {
+            generation: 1,
+            token: None,
+        };
+        let scheduled = rig.receiver.schedule(Boundary::StepResult, Some(&turn));
+        assert!(scheduled.staged, "{scheduled:?}");
+        assert!(matches!(rig.receipt(&held), Some(DeliveryReceipt::Held(_))));
+        rig.let_the_timer_run().await;
+
+        rig.pass_to(deadline).await;
+        rig.until(|| rig.receipt(&held) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
+            .await;
     }
 
     #[tokio::test(start_paused = true)]

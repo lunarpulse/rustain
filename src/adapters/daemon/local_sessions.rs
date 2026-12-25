@@ -16,7 +16,9 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use super::conversation_receiver::{compose_for_local_sessions, conversation_root, open_store};
+use super::conversation_receiver::{
+    compose_for_local_sessions, conversation_root, open_store, refuse_tool_writable,
+};
 use super::receipt_publisher::{ReceiptNote, ReceiptSender, Recipient};
 use super::server::AttachServer;
 use crate::adapters::conversation::attempts::AttemptTracker;
@@ -85,6 +87,16 @@ impl Plan {
         workspace: &Path,
         root: Option<PathBuf>,
     ) -> Result<Bound> {
+        // A tool command that could write the registry could publish a registration of its
+        // own, or redirect another session's: refused before anything is created.
+        refuse_tool_writable(
+            server,
+            workspace,
+            &self.base,
+            "session registry",
+            "XDG_RUNTIME_DIR",
+        )
+        .context("RUSTAIN_LOCAL_SESSIONS=1: the session registry is unsafe")?;
         let root = conversation_root(server, workspace, root)
             .context("RUSTAIN_LOCAL_SESSIONS=1: the conversation directory is unusable")?;
         let scope = SessionScope::open(&root, workspace)

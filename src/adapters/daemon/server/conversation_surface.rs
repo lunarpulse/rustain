@@ -293,9 +293,12 @@ impl ConversationSurface {
 
         let refuse = |reason: String| HeldPeerOutcome::Refused { reason };
         let prefix = session.to_ascii_lowercase();
-        if prefix.is_empty() || prefix.len() > 32 || !prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        let wanted = super::sessions_surface::MIN_PREFIX_CHARS;
+        if !(wanted..=32).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return refuse("Name the session by the ID in its label.".to_owned());
+            return refuse(format!(
+                "Name the session by at least {wanted} characters of the ID in its label. Nothing was sent."
+            ));
         }
         let text = body.into_inner();
         if text.trim().is_empty() {

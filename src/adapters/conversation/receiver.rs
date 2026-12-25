@@ -507,6 +507,15 @@ impl ConversationReceiver {
         std::sync::Arc::clone(&self.deadlines)
     }
 
+    /// Retire the waiting items that ran out of validity, and only those: the senders are
+    /// told as for any retirement, whatever the session is doing (a staged wake included).
+    /// Returns how many.
+    pub fn retire_expired(&self) -> usize {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let now = (self.now_ms)();
+        self.state.lock().mailbox.expire(now).len()
+    }
+
     /// The time, on this receiver's clock, at which the first item that waits (held or
     /// queued) runs out of validity; `None` when nothing waits.
     #[must_use]
@@ -831,11 +840,6 @@ impl ConversationReceiver {
             .lock()
             .targets
             .remove(&(session.clone(), incarnation))
-    }
-
-    /// Forget every allowed send target.
-    pub fn forget_targets(&self) {
-        self.state.lock().targets.clear();
     }
 
     /// One fresh decision about `peer`'s pairing, on a blocking worker: the stable

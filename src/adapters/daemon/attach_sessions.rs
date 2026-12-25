@@ -4,7 +4,7 @@
 //! The client resolves nothing and changes nothing itself: what it shows is the daemon's
 //! answer, and the daemon decides who may change what and which session an ID names.
 
-use super::protocol::{ClientFrame, SessionAccept, SessionsAction, SessionsOutcome};
+use super::protocol::{ClientFrame, SendNote, SessionAccept, SessionsAction, SessionsOutcome};
 
 /// What the writer is told when the form is wrong.
 const USAGE: &str = "Usage: /sessions | /sessions policy accept|hold|refuse | /sessions allow-send <id> | /sessions withdraw-send <id>. An ID is at least eight characters of one that /sessions shows.";
@@ -75,12 +75,15 @@ fn policy_words(policy: SessionAccept) -> &'static str {
 pub(crate) fn outcome_text(outcome: &SessionsOutcome) -> (bool, String) {
     match outcome {
         SessionsOutcome::Refused { reason } => (true, one_line(reason)),
+        SessionsOutcome::Sends { sends, .. } => (false, sends_text(sends)),
         SessionsOutcome::State {
             policy,
             targets,
             sessions,
             own,
             incomplete,
+            sends,
+            send_counts,
         } => {
             let mut text = match own {
                 Some(own) => format!("This session: {}.", id_of(own)),
@@ -125,6 +128,19 @@ pub(crate) fn outcome_text(outcome: &SessionsOutcome) -> (bool, String) {
             } else {
                 text.push_str(&format!(" Live sessions: {}.", others.join(", ")));
             }
+            if !sends.is_empty() {
+                text.push(' ');
+                text.push_str(&sends_text(sends));
+            } else if send_counts.total > 0 {
+                text.push_str(&format!(
+                    " Recent messages this session sent: {} ({} held, {} refused, {} unknown, {} answered).",
+                    send_counts.total,
+                    send_counts.held,
+                    send_counts.refused,
+                    send_counts.unknown,
+                    send_counts.answered
+                ));
+            }
             if let Some(note) = incomplete {
                 text.push(' ');
                 text.push_str(&one_line(note));
@@ -132,6 +148,29 @@ pub(crate) fn outcome_text(outcome: &SessionsOutcome) -> (bool, String) {
             (false, text)
         }
     }
+}
+
+/// The recent sends of this session, newest first, each with its last receipt in words.
+#[must_use]
+pub(crate) fn sends_text(sends: &[SendNote]) -> String {
+    if sends.is_empty() {
+        return "This session has sent no messages to other sessions.".to_owned();
+    }
+    let rows: Vec<String> = sends
+        .iter()
+        .map(|send| {
+            one_line(&format!(
+                "{} to {}: {}",
+                send.kind,
+                id_of(&send.target),
+                send.words
+            ))
+        })
+        .collect();
+    format!(
+        "Messages this session sent, newest first: {}.",
+        rows.join("; ")
+    )
 }
 
 /// A daemon sentence as one terminal-safe line.
@@ -144,7 +183,7 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::daemon::protocol::{AllowedTarget, SessionRow};
+    use crate::adapters::daemon::protocol::{AllowedTarget, SendCounts, SessionRow};
 
     fn action_of(line: SessionsLine) -> SessionsAction {
         match line {
@@ -255,6 +294,8 @@ mod tests {
             ],
             own: Some("cccccccc11112222333344445555666".into()),
             incomplete: Some("Only the first 32 sessions are shown.\u{1b}[2J".into()),
+            sends: Vec::new(),
+            send_counts: SendCounts::default(),
         }
     }
 
@@ -294,6 +335,8 @@ mod tests {
             sessions: Vec::new(),
             own: None,
             incomplete: None,
+            sends: Vec::new(),
+            send_counts: SendCounts::default(),
         });
         assert!(text.contains("not listed right now"), "{text}");
         assert!(text.contains("write to no other session"), "{text}");

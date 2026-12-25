@@ -18,11 +18,12 @@
 //! Delivery never holds the follower up. Each sender address has one ordered, bounded queue
 //! and one worker; the time bound is per send, so a sender that cannot be reached costs only
 //! its own queue, and a slow one still gets every later receipt. At most [`Bounds::lanes`]
-//! workers run, each with at most [`Bounds::queue`] receipts waiting, and no kind of sender
-//! may hold more than [`Bounds::kind_lanes`] of them, so that a flood of one kind cannot
-//! leave the other unserved. A receipt that finds its queue (or no free lane) full is dropped
-//! and logged: its sender stays at its last milestone and ends the attempt by its own
-//! horizon. A worker ends when its queue has been idle for [`Bounds::idle`], and all end
+//! workers run, each with at most [`Bounds::queue`] receipts waiting, and local sessions
+//! may hold no more than [`Bounds::local_lanes`] of them, so that a flood of them cannot
+//! leave the paired peers unserved (who keep the whole bound they always had). A receipt
+//! that finds its queue (or no free lane) full is dropped and logged: its sender stays at
+//! its last milestone and ends the attempt by its own horizon. A worker ends when its
+//! queue has been idle for [`Bounds::idle`], and all end
 //! with the session; a lane whose worker is gone any other way (it panicked) is replaced by
 //! the next receipt for its address.
 
@@ -45,8 +46,8 @@ pub(in crate::adapters::daemon) struct Bounds {
     pub send: Duration,
     /// Sender addresses served at once (one worker each).
     pub lanes: usize,
-    /// Of those, the most that paired peers, or local sessions, may take each.
-    pub kind_lanes: usize,
+    /// Of those, the most that local sessions may take; paired peers may take them all.
+    pub local_lanes: usize,
     /// Receipts waiting for one address.
     pub queue: usize,
     /// How long an idle worker stays.
@@ -61,7 +62,7 @@ impl Default for Bounds {
         Self {
             send: Duration::from_secs(10),
             lanes: 64,
-            kind_lanes: 32,
+            local_lanes: 32,
             queue: 64,
             idle: Duration::from_secs(30),
             retired: Duration::from_secs(10),
@@ -264,11 +265,10 @@ impl ReceiptPublisher {
                     }
                 }
             }
-            let of_kind = lanes
-                .keys()
-                .filter(|other| other.is_paired() == address.is_paired())
-                .count();
-            if lanes.len() >= self.bounds.lanes || of_kind >= self.bounds.kind_lanes {
+            let local_lanes = lanes.keys().filter(|other| !other.is_paired()).count();
+            if lanes.len() >= self.bounds.lanes
+                || (!address.is_paired() && local_lanes >= self.bounds.local_lanes)
+            {
                 dropped += 1;
                 tracing::warn!(
                     "a conversation receipt was dropped: no lane is free for its sender"
@@ -1167,13 +1167,26 @@ mod tests {
             assert_eq!(rig.publisher.enqueue(vec![told(DEAD, "d64")]), 1);
         }
 
-        /// Neither kind of sender can take the other's lanes: a flood of local sessions stops
-        /// at its share and the paired peers still have theirs, and the other way round.
+        /// A flood of local sessions stops at its share of the lanes, and the paired peers
+        /// keep the rest; paired peers alone may still take every lane, as they always could.
         #[tokio::test(start_paused = true)]
-        async fn each_kind_of_sender_has_its_own_share_of_the_lanes() {
+        async fn local_sessions_have_a_share_of_the_lanes_and_paired_peers_the_whole_bound() {
+            let all_paired = rig(Bounds {
+                lanes: 4,
+                local_lanes: 2,
+                ..Bounds::default()
+            });
+            let peers: Vec<Told> = (1..=5).map(|n| told_paired(n, "p")).collect();
+            assert_eq!(
+                all_paired.publisher.enqueue(peers),
+                1,
+                "four lanes, one dropped"
+            );
+            assert_eq!(all_paired.publisher.lane_count(), 4);
+
             let rig = rig(Bounds {
                 lanes: 4,
-                kind_lanes: 2,
+                local_lanes: 2,
                 ..Bounds::default()
             });
             let flood: Vec<Told> = (10..20).map(|n| told(n, "f")).collect();
@@ -1187,7 +1200,7 @@ mod tests {
             assert_eq!(
                 rig.publisher.enqueue(peers),
                 3,
-                "two paired lanes, three dropped"
+                "the two lanes left to paired peers, three dropped"
             );
             assert_eq!(rig.publisher.lane_count(), 4);
         }

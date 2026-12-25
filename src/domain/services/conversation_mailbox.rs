@@ -583,6 +583,13 @@ impl ConversationMailbox {
         self.position(key).map(|at| self.entries[at].valid_until_ms)
     }
 
+    /// Retire, as expired, the waiting items whose validity has run out at `now_ms`, and
+    /// nothing else: no activation, no wake, no release. Returns them.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<ItemKey> {
+        self.observe_clock(now_ms);
+        self.expire_stale(now_ms)
+    }
+
     /// When the first item that waits (held or queued, not one already handed to a
     /// request) runs out of validity. `None` when nothing waits.
     #[must_use]

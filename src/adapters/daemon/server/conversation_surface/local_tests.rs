@@ -405,6 +405,7 @@ mod answering {
     };
     use super::super::super::conversation_session_tests::{ask, items};
     use super::*;
+    use crate::adapters::daemon::protocol::{SendState, SessionsAction, SessionsOutcome};
     use crate::adapters::local_sessions::link::{LocalLink, LocalSend};
     use crate::domain::models::conversation_delivery::{
         AskAddressee, DeliveryIntent, DeliveryReceipt, LocalAuthor, NotSentReason,
@@ -509,6 +510,9 @@ mod answering {
                 refusal(ask(&b.server, &mut b.writer, reply("not-hex", None, "x")).await)
                     .contains("Name the session")
             );
+            // Fewer than eight characters name nothing, as for `/sessions`.
+            let short = refusal(ask(&b.server, &mut b.writer, reply(&a_id[..7], None, "x")).await);
+            assert!(short.contains("at least 8 characters"), "{short}");
             assert!(
                 refusal(ask(&b.server, &mut b.writer, reply(&a_id, None, "x")).await)
                     .contains("No question from that session")
@@ -577,5 +581,189 @@ mod answering {
         })
         .await
         .expect("bounded");
+    }
+
+    async fn sessions_act(
+        server: &AttachServer,
+        who: &mut super::super::super::conversation_session_tests::Attached,
+        mode: AttachMode,
+        tier: ConnectionTier,
+        action: SessionsAction,
+    ) -> SessionsOutcome {
+        server
+            .handle_client_frame_tiered(ClientFrame::SessionsAct { action }, mode, tier, who.id)
+            .await;
+        match who.rx.try_recv().expect("an answer to its own connection") {
+            DaemonFrame::SessionsResult { outcome } => outcome,
+            other => panic!("a sessions answer expected, got {other:?}"),
+        }
+    }
+
+    /// The writer of the sending session reads what became of its messages, body-free;
+    /// an observer gets counts, a Peer-tier client nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_sending_writer_reads_what_became_of_its_messages_and_an_observer_only_counts() {
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let mut a = Daemon::start(&base).await;
+            let mut b = Daemon::start(&base).await;
+            b.no_wakes();
+            let b_id = LocalLink::display_id(&b.selector());
+            let mut observer =
+                super::super::super::conversation_session_tests::attach(&a.server, 2).await;
+            let sent = a
+                .send(
+                    &b,
+                    DeliveryIntent::Ask(AskAddressee::Agent),
+                    "SECRET-ASK-BODY",
+                )
+                .await;
+            a.events(&sent, 1).await;
+
+            let writer_reads = |outcome: SessionsOutcome| match outcome {
+                SessionsOutcome::Sends { live: true, sends } => sends,
+                other => panic!("a live sends answer expected, got {other:?}"),
+            };
+            let held = writer_reads(
+                sessions_act(
+                    &a.server,
+                    &mut a.writer,
+                    AttachMode::ReadWrite,
+                    ConnectionTier::TrustedLocal,
+                    SessionsAction::Sends,
+                )
+                .await,
+            );
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert_eq!(held[0].state, SendState::Held);
+            assert_eq!(held[0].kind, "a question");
+            assert_eq!(held[0].target, b_id);
+            // The words are the shared table's (`adapters/conversation/words.rs`), so the
+            // writer and the sender's record read the same sentence for the same receipt.
+            assert!(held[0].words.starts_with("held: "), "{held:?}");
+            assert!(!format!("{held:?}").contains("SECRET-ASK-BODY"));
+
+            // B's writer refuses it; A's record says so.
+            b.decide(sent.message.as_str(), false).await;
+            a.events(&sent, 2).await;
+            let refused = writer_reads(
+                sessions_act(
+                    &a.server,
+                    &mut a.writer,
+                    AttachMode::ReadWrite,
+                    ConnectionTier::TrustedLocal,
+                    SessionsAction::Sends,
+                )
+                .await,
+            );
+            assert_eq!(refused[0].state, SendState::Refused);
+
+            // The writer's `/sessions` lists it; a read-only mirror gets counts and no row.
+            let SessionsOutcome::State { sends, .. } = sessions_act(
+                &a.server,
+                &mut a.writer,
+                AttachMode::ReadWrite,
+                ConnectionTier::TrustedLocal,
+                SessionsAction::Status,
+            )
+            .await
+            else {
+                panic!("a state");
+            };
+            assert_eq!(sends.len(), 1);
+            let SessionsOutcome::State {
+                sends, send_counts, ..
+            } = sessions_act(
+                &a.server,
+                &mut observer,
+                AttachMode::ReadOnly,
+                ConnectionTier::TrustedLocal,
+                SessionsAction::Status,
+            )
+            .await
+            else {
+                panic!("a state");
+            };
+            assert!(sends.is_empty(), "an observer reads no row: {sends:?}");
+            assert_eq!((send_counts.total, send_counts.refused), (1, 1));
+            // Nothing to follow for a client that is not the writer, and nothing at all for
+            // a Peer-tier one.
+            assert_eq!(
+                sessions_act(
+                    &a.server,
+                    &mut observer,
+                    AttachMode::ReadOnly,
+                    ConnectionTier::TrustedLocal,
+                    SessionsAction::Sends,
+                )
+                .await,
+                SessionsOutcome::Sends {
+                    live: false,
+                    sends: Vec::new()
+                }
+            );
+            let peer = sessions_act(
+                &a.server,
+                &mut observer,
+                AttachMode::ReadOnly,
+                ConnectionTier::Peer,
+                SessionsAction::Status,
+            )
+            .await;
+            assert!(matches!(peer, SessionsOutcome::Refused { .. }), "{peer:?}");
+            drop((a.sessions, b.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
+
+    /// The states a receipt becomes, and a wake limit named with its scope and window.
+    #[test]
+    fn a_receipt_becomes_a_state_in_words_and_a_wake_limit_names_scope_and_window() {
+        use super::super::super::sessions_surface::note_of;
+        use crate::adapters::local_sessions::link::{RecentSend, SendKind};
+        use crate::domain::models::conversation_delivery::{
+            HeldReason, LastConfirmed, MessageId, QuotaScope, RefusalReason, ThreadId,
+        };
+        let send = |receipt, late| RecentSend {
+            target: "ab12cd34".to_owned(),
+            thread: ThreadId::parse("t").unwrap(),
+            message: MessageId::parse("m").unwrap(),
+            kind: SendKind::Text,
+            receipt,
+            late,
+        };
+        assert_eq!(note_of(&send(None, None)).state, SendState::Pending);
+        let expired = note_of(&send(
+            Some(DeliveryReceipt::Refused(RefusalReason::Expired)),
+            None,
+        ));
+        assert_eq!(expired.state, SendState::Expired);
+        assert!(expired.words.contains("expired"), "{expired:?}");
+        // Evidence that came after `unknown` is the state the writer is told.
+        let late = note_of(&send(
+            Some(DeliveryReceipt::Unknown(LastConfirmed::Nothing)),
+            Some(DeliveryReceipt::Queued),
+        ));
+        assert_eq!(late.state, SendState::Queued);
+        for (scope, who) in [
+            (QuotaScope::Peer, "messages from this session"),
+            (QuotaScope::Session, "messages from all sessions"),
+        ] {
+            let limited = note_of(&send(
+                Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+                    scope,
+                    limit: 5,
+                    window_secs: 60,
+                })),
+                None,
+            ));
+            assert_eq!(limited.state, SendState::Held);
+            let limit = limited.limit.expect("the limit is named");
+            assert!(
+                limit.contains(who) && limit.contains("5 per 60 s"),
+                "{limit}"
+            );
+        }
     }
 }

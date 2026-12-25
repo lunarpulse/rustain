@@ -1372,3 +1372,55 @@ async fn a_link_in_place_of_the_conversation_root_is_refused_and_its_target_left
         "nothing was created through the link"
     );
 }
+
+/// A registry a tool command of this session could write stops the opt-in's start in one
+/// sentence, before anything is created; a registry no tool command can write binds. The
+/// default sandbox confines tool commands to the workspace, temp and cache roots, so a
+/// registry under the workspace is writable and one outside every root is not.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registry_a_tool_command_could_write_stops_local_sessions_before_anything_is_created() {
+    use crate::adapters::daemon::local_sessions::Plan;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let conversation = tempfile::tempdir().expect("conversation root");
+    let writable = workspace
+        .path()
+        .join("run")
+        .join("rustain")
+        .join("sessions");
+    let (confined, _bus) = server_with(workspace.path(), AppConfig::default());
+    let refused = Plan::new(writable.clone())
+        .bind(
+            &confined,
+            &ProfileSelection::default(),
+            workspace.path(),
+            Some(conversation.path().to_path_buf()),
+        )
+        .err()
+        .expect("refused");
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("could write the session registry"),
+        "{message}"
+    );
+    assert!(message.contains("XDG_RUNTIME_DIR"), "{message}");
+    assert!(!writable.exists(), "nothing was created");
+    assert!(
+        confined.conversation_receiver().is_none(),
+        "no receiver was composed"
+    );
+
+    // The same registry with the sandbox off confines nothing, so it binds.
+    let (open, _bus) = server(workspace.path());
+    assert!(
+        Plan::new(writable)
+            .bind(
+                &open,
+                &ProfileSelection::default(),
+                workspace.path(),
+                Some(conversation.path().to_path_buf()),
+            )
+            .is_ok()
+    );
+}

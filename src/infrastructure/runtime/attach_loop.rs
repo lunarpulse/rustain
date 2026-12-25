@@ -2456,12 +2456,16 @@ pub async fn run_attached(
                         state.needs_redraw = true;
                     }
                     Ok(Some(DaemonFrame::SessionsResult { outcome })) => {
-                        let (refused, text) =
-                            crate::adapters::daemon::attach_sessions::outcome_text(&outcome);
-                        if refused {
-                            notifications::warning(&mut state, NoticeSource::Session, text);
-                        } else {
-                            notifications::info(&mut state, NoticeSource::Session, text);
+                        // The sends read this client's own front door asked for is followed
+                        // there; any other answer is the operator's `/sessions`, shown as text.
+                        if !crate::adapters::tui::conversation_ui::on_sessions(&mut state, &outcome) {
+                            let (refused, text) =
+                                crate::adapters::daemon::attach_sessions::outcome_text(&outcome);
+                            if refused {
+                                notifications::warning(&mut state, NoticeSource::Session, text);
+                            } else {
+                                notifications::info(&mut state, NoticeSource::Session, text);
+                            }
                         }
                         state.needs_redraw = true;
                     }

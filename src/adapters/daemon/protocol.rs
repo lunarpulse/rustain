@@ -1328,6 +1328,53 @@ pub enum SessionsAction {
     AllowSend { selector: String },
     /// Take that permission back.
     WithdrawSend { selector: String },
+    /// Read what became of this session's own recent sends, for the writer's notices. Only
+    /// the current writer is answered.
+    Sends,
+}
+
+/// Where one message this session's agent sent has got to, from the last receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendState {
+    /// No verdict yet.
+    Pending,
+    Queued,
+    Admitted,
+    Held,
+    Refused,
+    /// Refused because its time ran out.
+    Expired,
+    NotSent,
+    Unknown,
+    Answered,
+}
+
+/// One message this session's agent sent to another session, body-free.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNote {
+    /// The first characters of the target's ID, as its label shows them.
+    pub target: String,
+    pub message: String,
+    /// `a note`, `a question` or `a reply`.
+    pub kind: String,
+    pub state: SendState,
+    /// The last receipt in fixed words.
+    pub words: String,
+    /// When a wake limit parked it: the limit, its scope and its window in words.
+    pub limit: Option<String>,
+}
+
+/// How this session's recent sends stand, as numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendCounts {
+    pub total: u32,
+    pub held: u32,
+    pub refused: u32,
+    pub unknown: u32,
+    pub answered: u32,
 }
 
 /// One send target the writer allowed.
@@ -1367,7 +1414,14 @@ pub enum SessionsOutcome {
         own: Option<String>,
         /// A sentence when the list of sessions or of targets is not the whole truth.
         incomplete: Option<String>,
+        /// This session's recent sends with their last receipt: the current writer's alone.
+        sends: Vec<SendNote>,
+        /// The same, as counts: all a read-only trusted-local attachment gets.
+        send_counts: SendCounts,
     },
+    /// The answer to [`SessionsAction::Sends`]. `live` is false when there is nothing to
+    /// follow (messaging is off, or the asker is not the writer): the asker stops asking.
+    Sends { live: bool, sends: Vec<SendNote> },
     /// Nothing changed; the sentence says why.
     Refused { reason: String },
 }

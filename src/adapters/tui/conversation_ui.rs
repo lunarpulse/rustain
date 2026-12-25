@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 
 use crate::adapters::daemon::protocol::{
     ClientFrame, ConverseIntent, DaemonFrame, HeldPeerAction, HeldPeerItem, HeldPeerOutcome,
-    PeerOwnerOutcome, PeerOwnerRequest, RedactedText,
+    PeerOwnerOutcome, PeerOwnerRequest, RedactedText, SendNote, SendState, SessionsAction,
+    SessionsOutcome,
 };
 use crate::adapters::tui::conversation_thread::{
     Applied, Compose, ComposeRefusal, Lease, SendPlan, SendResult, Speaker, ThreadModel, age_words,
@@ -83,6 +84,8 @@ enum Request {
         body: String,
     },
     Observe(usize),
+    /// What became of the messages this session's agent sent to other sessions.
+    Sends,
 }
 
 /// What a request in flight will be answered as.
@@ -126,6 +129,18 @@ pub struct ConversationUi {
     /// to the label and the instant. A card that vanishes after its instant ran out was
     /// refused as expired, and the writer is told so.
     expiries: BTreeMap<(String, String), (String, Instant)>,
+    /// The state each recent send was last announced in, by message ID. A send is announced
+    /// once per state.
+    sent: BTreeMap<String, SendState>,
+    /// Whether the first read of the sends has been taken as the baseline: what ended
+    /// before this client looked is for `/sessions`, not a burst of notices.
+    sent_seen: bool,
+    /// The wake limit already announced, until no send is held by one.
+    limit_episode: Option<String>,
+    /// The daemon said there is nothing to follow (messaging is off): stop asking.
+    sends_off: bool,
+    /// A held-list read was answered since the sends were last asked for.
+    sends_due: bool,
     last_thread_poll: Option<Instant>,
     last_held_poll: Option<Instant>,
     /// `^X` was pressed in the field: the next `Enter` sends.
@@ -157,6 +172,11 @@ impl Default for ConversationUi {
             deciding: BTreeSet::new(),
             held: Vec::new(),
             expiries: BTreeMap::new(),
+            sent: BTreeMap::new(),
+            sent_seen: false,
+            limit_episode: None,
+            sends_off: false,
+            sends_due: false,
             last_thread_poll: None,
             last_held_poll: None,
             chord: false,
@@ -485,6 +505,9 @@ fn frame_for(
                 body: RedactedText::new(body.clone()),
             },
         },
+        Request::Sends => ClientFrame::SessionsAct {
+            action: SessionsAction::Sends,
+        },
         Request::Converse(plan) => ClientFrame::PeerOwner {
             request: PeerOwnerRequest::Converse {
                 alias: plan.peer.clone(),
@@ -571,6 +594,19 @@ pub fn tick(state: &mut TuiState) {
         ui.held_wanted = false;
         ui.last_held_poll = Some(now);
         ui.pending.push_back(Request::HeldList);
+    }
+    // Once a held-list read has been answered (so the daemon holds a conversation), the same
+    // poll also asks what became of this session's own sends: no timer of its own, and
+    // nothing asked of a daemon that has said it holds no conversation.
+    if ui.sends_due && !ui.sends_off && !ui.local_front {
+        ui.sends_due = false;
+        if !ui
+            .pending
+            .iter()
+            .any(|request| matches!(request, Request::Sends))
+        {
+            ui.pending.push_back(Request::Sends);
+        }
     }
     tick_pump(state, now);
 }
@@ -775,7 +811,92 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
     }
 }
 
+/// The daemon's answer to a sends read. `true` when the answer was this client's own read
+/// (whatever it said); any other sessions answer is the operator's `/sessions`, shown as text.
+pub fn on_sessions(state: &mut TuiState, outcome: &SessionsOutcome) -> bool {
+    let SessionsOutcome::Sends { live, sends } = outcome else {
+        return false;
+    };
+    if matches!(
+        state.conversation.in_flight,
+        Some(InFlight {
+            request: Request::Sends,
+            ..
+        })
+    ) {
+        state.conversation.in_flight = None;
+    }
+    if !live {
+        state.conversation.sends_off = true;
+        return true;
+    }
+    follow_sends(state, sends);
+    true
+}
+
+/// One notice per send that reached a state the writer should know of, none for a state
+/// already announced, and one warning per episode of a wake limit. Nothing here takes focus
+/// or touches a draft.
+fn follow_sends(state: &mut TuiState, sends: &[SendNote]) {
+    let ui = &mut state.conversation;
+    ui.sent
+        .retain(|message, _| sends.iter().any(|send| &send.message == message));
+    let first = !ui.sent_seen;
+    ui.sent_seen = true;
+    let mut notices: Vec<(bool, String)> = Vec::new();
+    let mut limit_now: Option<String> = None;
+    for send in sends {
+        if let Some(limit) = &send.limit {
+            limit_now.get_or_insert_with(|| limit.clone());
+        }
+        let before = ui.sent.insert(send.message.clone(), send.state);
+        if first || before == Some(send.state) || send.limit.is_some() {
+            continue;
+        }
+        let warn = match send.state {
+            SendState::Refused | SendState::Expired | SendState::NotSent | SendState::Unknown => {
+                true
+            }
+            SendState::Held | SendState::Answered => false,
+            SendState::Pending | SendState::Queued | SendState::Admitted => continue,
+        };
+        notices.push((
+            warn,
+            format!(
+                "Your message ({}) to local {}: {}.",
+                visible(&send.kind),
+                visible(&send.target),
+                visible(&send.words)
+            ),
+        ));
+    }
+    match &limit_now {
+        Some(limit) if ui.limit_episode.as_ref() != Some(limit) => {
+            if !first {
+                notices.push((
+                    true,
+                    format!(
+                        "Messages this session sent are held by {}. They wait until the other session's writer lets them through.",
+                        visible(limit)
+                    ),
+                ));
+            }
+            ui.limit_episode = limit_now;
+        }
+        Some(_) => {}
+        None => ui.limit_episode = None,
+    }
+    for (warn, text) in notices {
+        if warn {
+            notifications::warning(state, NoticeSource::Session, text);
+        } else {
+            notifications::info(state, NoticeSource::Session, text);
+        }
+    }
+}
+
 fn on_items(state: &mut TuiState, items: Vec<HeldPeerItem>) {
+    state.conversation.sends_due = true;
     // Cards for what waits, none for what no longer does.
     let waiting: BTreeSet<(String, String)> = items
         .iter()
