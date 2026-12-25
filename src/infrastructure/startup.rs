@@ -311,6 +311,7 @@ pub async fn run() -> Result<()> {
         record_local_traces,
         pair_local_run,
         pair_local_ca_fd,
+        try_view,
     } = {
         // Leak the version string to get a 'static str required by clap's API.
         // This runs once at startup; the allocation is intentionally permanent.
@@ -406,6 +407,19 @@ pub async fn run() -> Result<()> {
     }) = cli.command
     {
         return dispatch_export(session_id, file, otlp_endpoint).await;
+    }
+
+    // `try --hq|--srv|--pane NAME` shows a pane of a live run, read-only: no logging,
+    // configuration, provider or key, and it writes nothing. The sentences live in
+    // `adapters::try_pack`.
+    if let (Some(Command::Try { .. }), Some(pane)) = (&cli.command, &try_view) {
+        return match crate::adapters::try_pack::view(pane).await {
+            Ok(()) => Ok(()),
+            Err(sentence) => {
+                eprintln!("{sentence}");
+                Err(SubcommandExit(2).into())
+            }
+        };
     }
 
     // `try` prints an embedded page: no logging, config, provider or terminal. Like the

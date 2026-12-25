@@ -725,6 +725,24 @@ async fn the_same_exchange_with_a_direct_path_bypasses_the_relay_entirely() {
 /// deadline, ⛔ never as the thing being proven.
 #[tokio::test]
 async fn a_cancelled_serve_loop_returns_success_after_shutting_the_relay_down() {
+    released(cancel_and_rebind_dev).await;
+}
+
+/// `proof` cancels a relay and binds what it held at once. A test beside this one can be
+/// given a port in the instant after its release, so a taken port is tried again on a new
+/// relay with new ports; a relay that keeps a socket fails every time.
+async fn released<F: Future<Output = std::io::Result<()>>>(proof: impl Fn() -> F) {
+    let mut last = None;
+    for _ in 0..3 {
+        match proof().await {
+            Ok(()) => return,
+            Err(error) => last = Some(error),
+        }
+    }
+    panic!("a socket was not released before serve returned: {last:?}");
+}
+
+async fn cancel_and_rebind_dev() -> std::io::Result<()> {
     let plan = ServePlan::resolve(&ServeArgs {
         dev: true,
         open: true,
@@ -751,8 +769,7 @@ async fn a_cancelled_serve_loop_returns_success_after_shutting_the_relay_down() 
     assert_eq!(exit, RelayExit::Cancelled);
     assert_eq!(exit.code(), 0, "an operator stop is a clean stop");
 
-    std::net::TcpListener::bind(bound)
-        .expect("shutdown was awaited to completion, so the port is free again");
+    std::net::TcpListener::bind(bound).map(drop)
 }
 
 /// The TLS arm of the rebind proof: all THREE sockets — captive-portal TCP,
@@ -761,6 +778,10 @@ async fn a_cancelled_serve_loop_returns_success_after_shutting_the_relay_down() 
 /// proves it on the pair a TLS operator actually runs.
 #[tokio::test]
 async fn a_cancelled_tls_relay_releases_all_three_sockets() {
+    released(cancel_and_rebind_tls).await;
+}
+
+async fn cancel_and_rebind_tls() -> std::io::Result<()> {
     let (_dir, cert, key) = self_signed_pems();
     let plan = ServePlan::resolve(&loopback_tls_args(&cert, &key)).expect("plan");
     let server = spawn_relay(&plan).await.expect("a TLS relay starts");
@@ -784,11 +805,9 @@ async fn a_cancelled_tls_relay_releases_all_three_sockets() {
         .expect("the serve task");
     assert_eq!(exit, RelayExit::Cancelled);
 
-    std::net::TcpListener::bind(http).expect("the probe socket was released before serve returned");
-    std::net::TcpListener::bind(https)
-        .expect("the relay socket was released before serve returned");
-    std::net::UdpSocket::bind(quic)
-        .expect("the discovery socket was released before serve returned");
+    std::net::TcpListener::bind(http)?;
+    std::net::TcpListener::bind(https)?;
+    std::net::UdpSocket::bind(quic).map(drop)
 }
 
 /// AC5b keystone: a relay that terminates on its own exits **non-zero**.

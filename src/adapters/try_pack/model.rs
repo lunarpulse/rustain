@@ -32,10 +32,11 @@ pub const ALLOWED_KEYS: [&str; 13] = [
     "ctrl_x_j",
 ];
 /// Every `await` kind, in the order of the ADR's operation table.
-pub const AWAIT_KINDS: [&str; 9] = [
+pub const AWAIT_KINDS: [&str; 10] = [
     "visible",
     "pair_decision",
     "permission_decision",
+    "consent_decision",
     "pair_link",
     "view_link",
     "control_link",
@@ -45,6 +46,9 @@ pub const AWAIT_KINDS: [&str; 9] = [
 ];
 /// Every `input` kind.
 pub const INPUT_KINDS: [&str; 3] = ["text", "key", "decide"];
+/// Every `command` verb (ADR-26-7-01, Amendment 3). A closed set: a scene never carries a
+/// shell string.
+pub const COMMAND_KINDS: [&str; 4] = ["pair", "peer_revoke", "peer_ping", "join_relay"];
 /// Every step `side`.
 pub const SIDES: [&str; 4] = ["hq", "srv", "relay", "stranger"];
 
@@ -127,24 +131,28 @@ struct RawStep {
     #[serde(rename = "await")]
     await_: Option<Await>,
     transfer: Option<Transfer>,
+    command: Option<SceneCommand>,
 }
 
 impl TryFrom<RawStep> for Step {
     type Error = String;
 
     fn try_from(raw: RawStep) -> Result<Self, String> {
-        let operation = match (raw.input, raw.await_, raw.transfer) {
-            (Some(input), None, None) => Operation::Input(input),
-            (None, Some(await_), None) => Operation::Await(await_),
-            (None, None, Some(transfer)) => Operation::Transfer(transfer),
-            (None, None, None) => {
+        let operation = match (raw.input, raw.await_, raw.transfer, raw.command) {
+            (Some(input), None, None, None) => Operation::Input(input),
+            (None, Some(await_), None, None) => Operation::Await(await_),
+            (None, None, Some(transfer), None) => Operation::Transfer(transfer),
+            (None, None, None, Some(command)) => Operation::Command(command),
+            (None, None, None, None) => {
                 return Err(
-                    "a step needs exactly one of input, await, transfer; found none".into(),
+                    "a step needs exactly one of input, await, transfer, command; found none"
+                        .into(),
                 );
             }
             _ => {
                 return Err(
-                    "a step needs exactly one of input, await, transfer; found more than one"
+                    "a step needs exactly one of input, await, transfer, command; found more \
+                     than one"
                         .into(),
                 );
             }
@@ -162,6 +170,35 @@ pub enum Operation {
     Await(Await),
     Input(Input),
     Transfer(Transfer),
+    Command(SceneCommand),
+}
+
+/// A stimulus the runner performs for a side: one of a closed set of verbs, each with the
+/// one typed operand it needs. The page prints the by-hand command of each verb.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SceneCommand {
+    /// `rustain pair` on srv: the pairing link and the three words.
+    Pair {},
+    /// Revoke the peer `peer` on this side.
+    PeerRevoke { peer: Actor },
+    /// Ask whether the peer `peer` is there, without sending it a message.
+    PeerPing { peer: Actor },
+    /// Point a third, unpaired rustain at the relay (side `stranger`).
+    JoinRelay {},
+}
+
+impl SceneCommand {
+    /// The verb as a scene file spells it.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Pair {} => "pair",
+            Self::PeerRevoke { .. } => "peer_revoke",
+            Self::PeerPing { .. } => "peer_ping",
+            Self::JoinRelay {} => "join_relay",
+        }
+    }
 }
 
 /// Wait for typed state from the step's side; capture under a binding name where the kind says so.
@@ -178,6 +215,12 @@ pub enum Await {
     },
     /// The writer's current tool-permission decision.
     PermissionDecision {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// The writer's current peer sender-consent decision.
+    ConsentDecision {
         #[serde(rename = "as")]
         binding: String,
         timeout_ms: u64,
@@ -227,6 +270,7 @@ impl Await {
             Self::Visible { timeout_ms, .. }
             | Self::PairDecision { timeout_ms, .. }
             | Self::PermissionDecision { timeout_ms, .. }
+            | Self::ConsentDecision { timeout_ms, .. }
             | Self::PairLink { timeout_ms, .. }
             | Self::ViewLink { timeout_ms, .. }
             | Self::ControlLink { timeout_ms, .. }
@@ -261,6 +305,7 @@ pub enum Choice {
     Confirm,
     Deny,
     AllowOnce,
+    AlwaysAllow,
 }
 
 impl Choice {
@@ -270,6 +315,7 @@ impl Choice {
             Self::Confirm => "confirm",
             Self::Deny => "deny",
             Self::AllowOnce => "allow_once",
+            Self::AlwaysAllow => "always_allow",
         }
     }
 }

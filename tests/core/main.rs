@@ -157,6 +157,8 @@ mod terminal_lifecycle;
 #[path = "../title_generation.rs"]
 mod title_generation;
 
+#[path = "../try_pack_provider.rs"]
+mod try_pack_provider;
 #[path = "../try_pack_scenes.rs"]
 mod try_pack_scenes;
 
