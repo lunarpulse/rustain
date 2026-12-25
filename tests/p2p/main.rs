@@ -44,3 +44,6 @@ mod conformance_p2p_transport;
 
 #[path = "../conformance_p2p_relay_admission.rs"]
 mod conformance_p2p_relay_admission;
+
+#[path = "../try_pack_run.rs"]
+mod try_pack_run;

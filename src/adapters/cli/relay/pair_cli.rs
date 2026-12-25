@@ -351,15 +351,23 @@ pub fn join_local_run(
     if run_dir.is_none() && ca_fd.is_none() {
         return Ok(());
     }
-    if matches!(
-        command,
-        Some(crate::adapters::cli::commands::Command::Relay { .. })
-    ) {
-        return Err(
-            "--pair-local-run and --pair-local-ca-fd are for participating processes, \
+    match command {
+        Some(crate::adapters::cli::commands::Command::Relay { .. }) => {
+            return Err(
+                "--pair-local-run and --pair-local-ca-fd are for participating processes, \
                     not for the relay and pairing services themselves"
-                .to_owned(),
-        );
+                    .to_owned(),
+            );
+        }
+        // The launcher hosts a run of its own; it never joins another.
+        Some(crate::adapters::cli::commands::Command::Try { .. }) => {
+            return Err(
+                "--pair-local-run and --pair-local-ca-fd are for participating processes, \
+                    not for `try`, which hosts a run of its own"
+                    .to_owned(),
+            );
+        }
+        _ => {}
     }
     live::join(run_dir, ca_fd)
 }
@@ -421,6 +429,22 @@ mod tests {
             REGISTER_SERVICE
                 .contains("Requires=rustain-pair-publish.service rustain-pair-register.socket")
         );
+    }
+
+    /// Story 26.7 slice 2: `try` hosts a run of its own, so it never joins one.
+    #[test]
+    fn the_try_launcher_refuses_the_local_run_flags() {
+        use crate::adapters::cli::commands::Command;
+        let command = Command::Try {
+            room: true,
+            scene: None,
+            playbook: true,
+        };
+        let refusal =
+            super::join_local_run(Some(std::path::Path::new("/run")), Some(9), Some(&command))
+                .expect_err("a launcher is not a participant");
+        assert!(refusal.contains("`try`"), "{refusal}");
+        assert_eq!(super::join_local_run(None, None, Some(&command)), Ok(()));
     }
 
     /// SEC-A02: the publisher is given the origin it serves by the operator.
