@@ -299,8 +299,10 @@ impl OwnedSessions {
     }
 }
 
-/// The longest the loop waits, in all, for the children of every session it is ending.
-const END_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+/// The longest the loop waits, in all, for the children of every session it is ending. A
+/// little more than the supervisor's own bound on one owner's drain, so the supervisor
+/// aborts children that ignored their cancel before this wait gives up on it.
+const END_BOUND: std::time::Duration = std::time::Duration::from_secs(35);
 
 /// End `sessions` together: every token is cancelled first, then every owner's children are
 /// drained at once under one bound, so closing or quitting with many live children waits for

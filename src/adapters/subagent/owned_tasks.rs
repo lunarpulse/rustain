@@ -63,7 +63,9 @@ pub const WAKE_ALL_LIMIT: usize = 8;
 
 /// How long shutdown waits for a cancelled child to settle before the
 /// supervisor task is aborted (which closes its owner connection).
-const DRAIN_ALLOWANCE: Duration = Duration::from_secs(30);
+/// It ends, and aborts what is left, before the host's own bound for ending sessions (30 s)
+/// does, so that bound never cuts the wait short of the abort.
+const DRAIN_ALLOWANCE: Duration = Duration::from_secs(20);
 
 /// The operator's explicit allowance for background work, read from the user profile only
 /// (see `owned_profile`). Without one nothing can launch a background child.
@@ -295,11 +297,40 @@ struct Expired {
     grant: CapabilityTokenId,
 }
 
+/// The owners whose session ended: they can launch nothing more. A session that ended long ago
+/// is let go, oldest first, so the set does not grow with the process's life; an owner is a
+/// session incarnation, which never comes back.
+#[derive(Default)]
+struct Fenced {
+    set: HashSet<OwnerKey>,
+    order: VecDeque<OwnerKey>,
+}
+
+/// The most ended sessions remembered.
+const FENCED_KEPT: usize = 1024;
+
+impl Fenced {
+    fn contains(&self, owner: &OwnerKey) -> bool {
+        self.set.contains(owner)
+    }
+
+    fn insert(&mut self, owner: OwnerKey) {
+        if self.set.insert(owner.clone()) {
+            self.order.push_back(owner);
+        }
+        while self.order.len() > FENCED_KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// By public handle.
     entries: HashMap<String, Entry>,
-    fenced: HashSet<OwnerKey>,
+    fenced: Fenced,
     closed: bool,
     /// The handles that expired, oldest first.
     expired: VecDeque<Expired>,
@@ -1488,6 +1519,48 @@ mod provider_tests {
         assert_eq!(fx.owned().held_by(&first.owner), 0);
     }
 
+    #[tokio::test]
+    async fn a_follow_up_dropped_midway_never_leaves_the_child_marked_as_taken() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let call = fx.call(1, 1);
+        let started = fx.run("task", Some(&call), one("a")).await;
+        let handle = handles_in(&started.content).remove(0);
+        fx.owned().settled(&handle).await.expect("settled");
+        let input = json!({"description": "d", "prompt": "again", "task_id": handle});
+        // The turn is cancelled while the successor is being prepared: the call is dropped.
+        let mut doomed = Box::pin(fx.run("task", Some(&call), input.clone()));
+        assert!(futures::poll!(&mut doomed).is_pending());
+        drop(doomed);
+        // Whatever the dropped call did or did not start, the handle comes free again.
+        let mut last = String::new();
+        for _ in 0..1000 {
+            let answer = fx.run("task", Some(&call), input.clone()).await;
+            if !answer.is_error {
+                return;
+            }
+            last = answer.content;
+            assert!(
+                last.contains("under way") || last.contains("still running"),
+                "{last}"
+            );
+            tokio::task::yield_now().await;
+        }
+        panic!("the child stayed marked as having a follow-up on the way: {last}");
+    }
+
+    #[test]
+    fn the_set_of_ended_sessions_is_bounded_and_forgets_the_oldest() {
+        let mut fenced = Fenced::default();
+        for tab in 0..(FENCED_KEPT as u64 + 10) {
+            fenced.insert(owner(tab, 1));
+        }
+        assert_eq!(fenced.set.len(), FENCED_KEPT);
+        assert!(!fenced.contains(&owner(0, 1)));
+        assert!(fenced.contains(&owner(FENCED_KEPT as u64 + 9, 1)));
+        fenced.insert(owner(FENCED_KEPT as u64 + 9, 1));
+        assert_eq!(fenced.order.len(), FENCED_KEPT, "a repeat adds nothing");
+    }
+
     const MINUTE: Duration = Duration::from_secs(60);
 
     #[tokio::test]
@@ -1691,10 +1764,7 @@ mod provider_tests {
         let handle = handles_in(&started.content).remove(0);
         fx.owned().settled(&handle).await.expect("settled");
         let spool_id = fx.runner.namespaces.lock()[0].spool_id().to_owned();
-        let file = fx
-            .root
-            .join("spool/protected")
-            .join(format!("{spool_id}.out"));
+        let file = fx.root.join("owned-spool").join(format!("{spool_id}.out"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "done");
 
         let restarted = Fixture::over(&fx.root, Some(POLICY)).await;

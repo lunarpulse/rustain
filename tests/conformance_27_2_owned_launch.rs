@@ -1433,8 +1433,8 @@ async fn read_task_output_denies_every_protected_name_uniformly_and_still_serves
 
     // Path-shaped ids cannot step into the protected directory from the ordinary level.
     for path in [
-        format!("protected/{}", namespace.spool_id()),
-        format!("../spool/protected/{}", namespace.spool_id()),
+        format!("owned-spool/{}", namespace.spool_id()),
+        format!("../owned-spool/{}", namespace.spool_id()),
         format!("./{}", namespace.spool_id()),
     ] {
         assert!(names_a_path(&path), "{path}");

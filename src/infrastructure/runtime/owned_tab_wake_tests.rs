@@ -428,7 +428,14 @@ fn assert_wake_turn(world: &World, owner_rows: &[ChatMessage]) {
         .iter()
         .find(|row| row.content.contains("result of a"))
         .expect("the transcript shows what the child wrote");
-    assert_eq!(result.role, MessageRole::System);
+    assert_eq!(result.role, MessageRole::User);
+    assert!(
+        result
+            .content_blocks
+            .contains(&crate::domain::models::ContentBlockType::PeerText),
+        "shown as a peer's text: plain, in a gutter, not as markdown"
+    );
+    assert!(!result.synthetic, "it is not host-synthesized");
     assert_eq!(result.history_source, HistorySource::PeerDisplay);
     assert!(result.content.contains("[conversation delivery"));
     let notice = owner_rows

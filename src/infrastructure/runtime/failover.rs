@@ -1632,6 +1632,133 @@ mod turn_tests {
         );
     }
 
+    /// A receiving session's hook that hands out one marked block, as a wake's does, and
+    /// records what became of it.
+    struct BlockHook {
+        block: Option<&'static str>,
+        taken: AtomicUsize,
+        unsent: AtomicUsize,
+        settled: AtomicUsize,
+    }
+
+    impl BlockHook {
+        fn new(block: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                block,
+                taken: AtomicUsize::new(0),
+                unsent: AtomicUsize::new(0),
+                settled: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook for BlockHook {
+        fn step_began(&self) {}
+        fn step_ended(&self) {}
+        fn take(
+            &self,
+            _can_prove_acceptance: bool,
+        ) -> Option<crate::infrastructure::runtime::tui_turn_lifecycle::ConversationInjection>
+        {
+            let block = self.block?;
+            let id = self.taken.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            Some(
+                crate::infrastructure::runtime::tui_turn_lifecycle::ConversationInjection {
+                    id,
+                    block: block.to_owned(),
+                    marker: "conv.1.test".to_owned(),
+                },
+            )
+        }
+        fn confirm(&self, _id: u64) -> bool {
+            true
+        }
+        fn staged(&self) -> bool {
+            true
+        }
+        fn unsent(&self, _id: u64) {
+            self.unsent.fetch_add(1, Ordering::SeqCst);
+        }
+        fn witness(&self, _id: u64, _: crate::adapters::provider::request_evidence::Witness) {}
+        fn settled(&self, _id: u64, _: crate::adapters::provider::request_evidence::Witness) {
+            self.settled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn run_with_hook(
+        route: TurnRoute,
+        hook: Arc<BlockHook>,
+    ) -> (Vec<String>, Vec<(String, String, Option<UsageProvenance>)>) {
+        let hook: Arc<
+            dyn crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook,
+        > = hook;
+        crate::infrastructure::runtime::tui_turn_lifecycle::CONVERSATION
+            .scope(
+                hook,
+                run(
+                    route,
+                    Vec::new(),
+                    Arc::new(crate::adapters::noop::NoOpToolSet),
+                ),
+            )
+            .await
+    }
+
+    /// F-272c-3: a request that carried a conversation block (a wake's results, a peer's or
+    /// session's message) is delivered input. If it fails, no replacement candidate is sent
+    /// the block, or the turn without it: the turn stops, once, and the block's receipt is the
+    /// first attempt's.
+    #[tokio::test]
+    async fn a_failure_after_a_block_was_attached_sends_nothing_to_the_next_candidate() {
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let hook = BlockHook::new(Some("[conversation delivery conv.1.test]\nresult"));
+        let (events, rows) = run_with_hook(
+            plan(&[("a", "big", a.clone()), ("b", "x", b.clone())]),
+            Arc::clone(&hook),
+        )
+        .await;
+        assert_eq!(a.count(), 1, "the block went out once");
+        assert_eq!(b.count(), 0, "the second candidate gets no request at all");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("Provider failover stopped"))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|e| !e.contains("Provider switch")),
+            "{events:?}"
+        );
+        assert!(events.iter().all(|e| e != "text"));
+        assert_eq!(hook.taken.load(Ordering::SeqCst), 1, "never taken twice");
+        assert_eq!(
+            hook.settled.load(Ordering::SeqCst),
+            1,
+            "its receipt is the first attempt's, settled once"
+        );
+    }
+
+    /// The same failure with no block attached still fails over: the stop is the block's, not
+    /// the route's.
+    #[tokio::test]
+    async fn the_same_failure_without_a_block_still_fails_over() {
+        let a = Script::new("a", vec![Err(connect)]);
+        let b = Script::new("b", vec![answer()]);
+        let hook = BlockHook::new(None);
+        let (events, _) = run_with_hook(
+            plan(&[("a", "big", a.clone()), ("b", "x", b.clone())]),
+            hook,
+        )
+        .await;
+        assert_eq!((a.count(), b.count()), (1, 1));
+        assert!(events.iter().any(|e| e.contains("Provider switch")));
+        assert_eq!(events.iter().filter(|e| *e == "text").count(), 1);
+    }
+
     #[tokio::test]
     async fn a_stream_that_breaks_after_output_is_not_replayed() {
         let a = Script::new(

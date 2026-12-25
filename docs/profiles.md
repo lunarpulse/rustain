@@ -260,7 +260,8 @@ many children one request of yours may start in total, including the ones starte
 result woke the agent; a new request of yours begins a new count.
 
 **Holds.** Results use the conversation's wake limits. A result that cannot start a turn now
-(a cold start, a wake limit, a changed route) is **held**: you are told once with the child's
+(a cold start, a wake limit) is **held**; a result whose route can no longer prove delivery is
+not held but refused with a notice, as described under **Route**: you are told once with the child's
 name and handle, it is listed as a held message, and you decide: release it (the agent reads
 it in the next turn) or discard it. A group of results is released only when every result of
 it is released; discarding one retires the others of its group. A result that is not released

@@ -466,6 +466,14 @@ pub fn decide(state: &mut TuiState, payload: &PeerMessagePayload, release: bool)
     // A result of this session's own background task is decided in this process, by the
     // host that holds its mailbox: there is no daemon, frame or lease to ask.
     if peer_message::is_owned_peer(&payload.peer) {
+        // The card and its open frame go now, in this key's own redraw: the host applies the
+        // decision at the top of the loop, after this key was painted, and a screen that
+        // waited for that would keep showing a decided card until the next input. If the
+        // decision is then refused as stale, the host brings the card back.
+        peer_message::remove(
+            state,
+            &peer_message::key_of(&payload.peer, &payload.message),
+        );
         state
             .conversation
             .owned_decisions

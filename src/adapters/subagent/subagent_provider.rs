@@ -83,6 +83,20 @@ async fn start_child(
     }
 }
 
+/// Withdraws the mark of a successor on the way unless it was handed over.
+struct PendingSuccessor {
+    owned: Arc<OwnerTasks>,
+    handle: Option<String>,
+}
+
+impl Drop for PendingSuccessor {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.owned.abort_follow_up(&handle);
+        }
+    }
+}
+
 /// A successor attempt of a finished child, ready to start.
 struct SuccessorJob {
     owner: OwnerKey,
@@ -1165,9 +1179,16 @@ impl SubagentProvider {
                 .unwrap_or(Err(FollowUpError::Uncertain))
             }
             Target::Completed(done) => {
+                // A call dropped while the successor is prepared must not leave the child
+                // marked as having one on the way.
+                let mut pending = PendingSuccessor {
+                    owned: Arc::clone(owned),
+                    handle: Some(handle.to_owned()),
+                };
                 let job = self
                     .prepare_successor(call, owned, &done, &prompt, &inputs, lineage)
                     .await;
+                pending.handle = None;
                 match job {
                     Ok(job) => {
                         let runner = Arc::clone(&self.runner);

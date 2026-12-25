@@ -17,8 +17,10 @@ use tokio::io::AsyncWriteExt;
 use crate::domain::models::{AgentId, NodeState, SubagentError};
 use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
 
-/// Directory, below the spool, that holds only protected output.
-pub const PROTECTED_DIR: &str = "protected";
+/// Directory that holds only protected output, beside the spool and not inside it: the
+/// sandbox denies it to tool commands, and a denied path carves out every directory on the way
+/// to it, so it must not lie in the ordinary spool, which grows with every task ever run.
+pub const PROTECTED_DIR: &str = "owned-spool";
 
 const RING_CAP: usize = 8192;
 
@@ -67,7 +69,7 @@ impl SubagentSpool {
     pub async fn new(spool_dir: PathBuf) -> Result<Self, std::io::Error> {
         fs::create_dir_all(&spool_dir).await?;
         Ok(Self {
-            protected_dir: spool_dir.join(PROTECTED_DIR),
+            protected_dir: spool_dir.with_file_name(PROTECTED_DIR),
             spool_dir,
             tails: tokio::sync::RwLock::new(HashMap::new()),
         })
@@ -323,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn protected_output_is_kept_in_its_own_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let spool = SubagentSpool::new(dir.path().to_path_buf()).await.unwrap();
+        let spool = SubagentSpool::new(dir.path().join("spool")).await.unwrap();
         let namespace = ProtectedNamespace::fresh();
         let id = namespace.spool_id();
         spool.append(id, b"secret").await.unwrap();
@@ -335,8 +337,8 @@ mod tests {
                 .join(format!("{id}.out"))
                 .exists()
         );
-        assert!(!dir.path().join(format!("{id}.out")).exists());
-        assert!(dir.path().join("plain.out").exists());
+        assert!(!dir.path().join(format!("spool/{id}.out")).exists());
+        assert!(dir.path().join("spool/plain.out").exists());
         assert_eq!(spool.read_full(id).await.unwrap(), "secret");
         assert_eq!(spool.pread(id, 1, 3).await.unwrap(), b"ecr");
         assert_eq!(spool.read_tail(id, 3).await.unwrap(), "ret");

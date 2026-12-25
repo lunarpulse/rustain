@@ -538,6 +538,11 @@ fn decide_on(
         Err(error) => {
             if matches!(error, DecisionError::NoSuchItem | DecisionError::NotHeld) {
                 peer_message::remove(state, &card);
+            } else if let Some(surface) = surface {
+                // The card was taken down when the key was pressed; the result is still
+                // held, so it is shown again at its current version on the next look.
+                surface.cards.remove(&key);
+                surface.cursor = None;
             }
             notifications::warning(
                 state,
@@ -757,6 +762,71 @@ mod tests {
         assert!(
             told.iter().all(|text| !text.contains("(discarded by")),
             "the operator's own discard is not reported back as news"
+        );
+    }
+
+    fn frame_open(state: &TuiState) -> bool {
+        state.modal_stack.top().is_some_and(|frame| {
+            frame.surface == crate::adapters::tui::presentation::Surface::Decision
+        })
+    }
+
+    #[test]
+    fn a_decision_takes_the_open_card_down_in_the_same_redraw_as_its_key() {
+        for release in [false, true] {
+            let (receiver, mut surface, mut state) = held_pair();
+            surface.pump(&receiver, &words, &mut state);
+            let payload = payload_of(&state, "a");
+            let card = peer_message::key_of(&payload.peer, &payload.message);
+            assert!(crate::adapters::tui::decision_queue::open(
+                &mut state, &card
+            ));
+            assert!(frame_open(&state));
+            state.needs_redraw = false;
+
+            // The key press, and nothing of the host's pass yet.
+            conversation_ui::decide(&mut state, &payload, release);
+            assert!(
+                !frame_open(&state),
+                "the frame closes with the key, not with the next input (release: {release})"
+            );
+            assert!(state.needs_redraw, "and the key's own redraw shows it");
+            assert_eq!(cards(&state), 1, "only the other result's card remains");
+
+            // The host's pass then applies exactly the decision that was made.
+            let decided = conversation_ui::take_owned_decisions(&mut state);
+            assert_eq!(decided.len(), 1);
+            assert_eq!(decided[0].1, release);
+        }
+    }
+
+    #[test]
+    fn a_decision_refused_as_stale_brings_its_card_back() {
+        let (receiver, mut surface, mut state) = held_pair();
+        surface.pump(&receiver, &words, &mut state);
+        let mut stale = payload_of(&state, "a");
+        stale.generation += 1_000;
+        conversation_ui::decide(&mut state, &stale, true);
+        assert_eq!(cards(&state), 1, "taken down with the key");
+        for (payload, release) in conversation_ui::take_owned_decisions(&mut state) {
+            assert!(!decide_on(
+                &receiver,
+                Some(&mut surface),
+                &mut state,
+                &payload,
+                release
+            ));
+        }
+        surface.pump(&receiver, &words, &mut state);
+        assert_eq!(
+            cards(&state),
+            2,
+            "the result is still held, so its card is back"
+        );
+        assert_eq!(
+            payload_of(&state, "a").generation,
+            payload_of(&state, "b").generation - 1,
+            "at the version the mailbox holds now"
         );
     }
 

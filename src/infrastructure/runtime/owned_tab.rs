@@ -391,9 +391,14 @@ impl TabEntry {
         };
         let who = delivery
             .words_for(staged.group.as_str())
-            .unwrap_or_else(|| format!("background task {}", staged.children.join(", ")));
+            .unwrap_or_else(|| {
+                format!(
+                    "Background task {} finished, but",
+                    staged.children.join(", ")
+                )
+            });
         delivery.notify(format!(
-            "{who} finished, but the model route changed to one that cannot confirm a request was accepted, so its result was not sent. It stays readable through its handle."
+            "{who} the model route changed to one that cannot confirm a request was accepted, so its result was not sent. It stays readable through its handle."
         ));
     }
 
@@ -424,9 +429,14 @@ impl TabEntry {
         };
         let who = delivery
             .words_for(staged.group.as_str())
-            .unwrap_or_else(|| format!("background task {}", staged.children.join(", ")));
+            .unwrap_or_else(|| {
+                format!(
+                    "Background task {} finished, but",
+                    staged.children.join(", ")
+                )
+            });
         delivery.notify(format!(
-            "{who} finished, but the turn meant to carry its result ended before it was sent, so the result did not reach the model. It stays readable through its handle."
+            "{who} the turn meant to carry its result ended before it was sent, so the result did not reach the model. It stays readable through its handle."
         ));
     }
 }
@@ -1018,14 +1028,16 @@ impl OwnedTabHost {
 /// and never sent to the model as a message of its own (it is a peer-display row, so the turn
 /// carries the text in its requests and later turns carry the handle). It is neither the
 /// operator's text nor the host's.
-fn result_row(block: String) -> crate::domain::models::ChatMessage {
+pub(crate) fn result_row(block: String) -> crate::domain::models::ChatMessage {
     crate::domain::models::ChatMessage {
         id: crate::domain::models::generate_message_id(),
-        role: crate::domain::models::MessageRole::System,
+        role: crate::domain::models::MessageRole::User,
         content: block,
+        // A peer's row, which the chat pane shows as plain text in a reserved gutter: the
+        // text is shown as written and never as host-synthesized or as markdown.
+        content_blocks: vec![crate::domain::models::ContentBlockType::PeerText],
         created_at: crate::domain::models::session_meta::now_unix(),
-        synthetic: true,
-        authorship: crate::domain::models::Authorship::Unknown,
+        synthetic: false,
         history_source: crate::domain::models::HistorySource::PeerDisplay,
         ..Default::default()
     }
@@ -1067,7 +1079,11 @@ mod tests {
     }
 
     fn names() -> GroupNames {
-        Arc::new(|group| Some(format!("background task t-{group} (handle h-{group})")))
+        Arc::new(|group| {
+            Some(format!(
+                "Background task t-{group} (handle h-{group}) finished, but"
+            ))
+        })
     }
 
     struct Rig {
@@ -1504,8 +1520,12 @@ mod tests {
             other => panic!("one named notice, got {other:?}"),
         };
         assert!(
-            notice.contains("background task t-g1 (handle h-g1)"),
-            "the notice names the child and its handle: {notice}"
+            notice.contains("Background task t-g1 (handle h-g1) finished, but the turn"),
+            "the notice names the child and its handle, in one sentence: {notice}"
+        );
+        assert!(
+            !notice.contains("finished, but finished"),
+            "no word is said twice: {notice}"
         );
         assert!(s.notices.try_recv().is_err(), "exactly one notice");
 

@@ -1478,6 +1478,12 @@ async fn run_turn_body(
                 {
                     carried = taken.onto_request(tail);
                 }
+                // A carried block is delivered input, like a fragment the model produced: it was
+                // judged against this destination's evidence and settled by this request. No
+                // replacement destination may be sent it, or sent the turn without it.
+                if carried.is_some() {
+                    latched = true;
+                }
                 // A wake's block is the input of the whole turn: the working history keeps it
                 // on the wake's own row, so every later request of this turn (after a tool
                 // call) carries it again. It is the turn's copy only; the stored transcript

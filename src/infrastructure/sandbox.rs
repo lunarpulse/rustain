@@ -43,9 +43,7 @@ impl HostPaths {
             data_dir.join("auth.json.tmp"),
             data_dir.join("session-stores"),
             // Story 27.2: the output of owned background tasks stays with its owner's tools.
-            data_dir
-                .join("spool")
-                .join(crate::infrastructure::subagent::spool::PROTECTED_DIR),
+            data_dir.join(crate::infrastructure::subagent::spool::PROTECTED_DIR),
         ]
     }
 
@@ -1907,11 +1905,33 @@ mod tests {
         );
     }
 
+    /// A denied path carves out every directory on the way to it, one grant per entry, in every
+    /// command's ruleset. A populated directory on the way costs every command; so each path
+    /// of the default set is a direct child of the data directory, or names its reason here.
+    #[test]
+    fn the_default_deny_set_has_only_direct_children_of_the_data_directory() {
+        // Reasons for a path that is not a direct child: none today.
+        let reasons: &[(&str, &str)] = &[];
+        let data = Path::new("/data");
+        for path in HostPaths::credential_paths(data) {
+            let direct = path.parent() == Some(data);
+            let excused = reasons
+                .iter()
+                .any(|(excused, _)| Path::new(excused) == path);
+            assert!(
+                direct || excused,
+                "{} is not a direct child of {}",
+                path.display(),
+                data.display()
+            );
+        }
+    }
+
     #[test]
     fn the_default_deny_set_names_the_protected_task_spool() {
         let paths = HostPaths::credential_paths(Path::new("/data"));
         assert!(
-            paths.contains(&PathBuf::from("/data/spool/protected")),
+            paths.contains(&PathBuf::from("/data/owned-spool")),
             "{paths:?}"
         );
         // The ordinary spool of foreground tasks is not part of it.

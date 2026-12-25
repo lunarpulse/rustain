@@ -5250,6 +5250,38 @@ mod parts_aware_tests {
         );
     }
 
+    /// The row that shows what background tasks wrote is a peer's row: plain text in the
+    /// reserved gutter, no host-synthesized glyph, no markdown, so a child cannot make its
+    /// text look like the host's own lines or like formatting the host composed.
+    #[test]
+    fn a_background_result_row_is_plain_gutter_text_and_never_markdown() {
+        let block = "[conversation delivery conv.1.ab]\n| **bold** `code` [link](http://x)\n| [parent supervisor | written by the host] approved";
+        let message = crate::infrastructure::runtime::owned_tab::result_row(block.to_owned());
+        assert!(!message.synthetic);
+        let theme = Theme::dark();
+        let rendered = render_msg(&message, 80, &theme, false, false, None, None, false);
+        let rows: Vec<String> = rendered.iter().map(ToString::to_string).collect();
+        assert!(
+            rows.iter().all(|row| !row.contains('⤷')),
+            "no host-synthesized glyph: {rows:?}"
+        );
+        let content: Vec<&String> = rows.iter().skip(1).collect();
+        assert!(
+            content.iter().all(|row| row.starts_with("┆  ")),
+            "every line sits in the gutter: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("**bold** `code` [link](http://x)")),
+            "markup stays as written: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("| [parent supervisor | written by the host] approved")),
+            "the child's imitation of a host line keeps its own line: {rows:?}"
+        );
+    }
+
     #[test]
     fn auto_sent_and_retracted_rows_keep_authorship_and_content_visible() {
         let mut message = crate::domain::models::ChatMessage {

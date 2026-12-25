@@ -56,8 +56,9 @@ async fn a_tool_command_cannot_read_the_protected_spool_but_reads_the_ordinary_o
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("outside dir");
     let data = out.path().join("data");
-    let protected = data.join("spool/protected");
+    let protected = data.join("owned-spool");
     std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(data.join("spool")).unwrap();
     std::fs::write(protected.join("owned-s-1.out"), "owned-child-secret").unwrap();
     std::fs::write(data.join("spool/task-1.out"), "ordinary-output").unwrap();
 
