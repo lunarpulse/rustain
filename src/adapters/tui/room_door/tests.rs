@@ -73,6 +73,7 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         posts: Vec::new(),
         voids: Vec::new(),
         named_away: 0,
+        named: Vec::new(),
         shared: Vec::new(),
     }
 }
@@ -2143,12 +2144,41 @@ fn a_proposal_is_labelled_and_closes_nothing() {
     );
 }
 
+/// A client that starts after the absence has looked at nothing: its first look is the whole
+/// catch-up, and the line is there on it. Only what it has not been told of counts afterwards.
+#[test]
+fn the_catch_up_line_shows_on_the_first_look_of_a_client_and_counts_only_what_is_unseen() {
+    let mut room = with_posts(
+        talk_room(2),
+        vec![post(1, 1, 1, "one"), post(2, 1, 2, "two")],
+    );
+    room.named = vec![hash(1), hash(2)];
+    room.named_away = 2;
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room.clone()));
+    assert_says_tall(
+        &door,
+        &["test was named in 2 messages while you were away. Your agent was not woken."],
+    );
+    // Left and looked at again with one more: only the new one is told.
+    door.on_key(RoomCmd::Close);
+    room.posts.push(post(3, 1, 3, "three"));
+    room.named = vec![hash(1), hash(2), hash(3)];
+    room.named_away = 3;
+    push_view(&mut door, room);
+    door.on_key(RoomCmd::Open);
+    assert_says_tall(
+        &door,
+        &["test was named in 1 message while you were away. Your agent was not woken."],
+    );
+}
+
 #[test]
 fn the_catch_up_card_says_how_often_the_agent_was_named_while_away_and_not_woken() {
     let mut room = with_posts(talk_room(2), vec![post(1, 1, 1, "one")]);
     let mut door = door_with(switch(true, RoomsLayer::User), in_room(room.clone()));
     door.on_key(RoomCmd::Close);
     room.posts.push(post(2, 1, 9, "two"));
+    room.named = vec![hash(2)];
     room.named_away = 1;
     push_view(&mut door, room.clone());
     door.on_key(RoomCmd::Open);
@@ -2156,6 +2186,7 @@ fn the_catch_up_card_says_how_often_the_agent_was_named_while_away_and_not_woken
         &door,
         &["test was named in 1 message while you were away. Your agent was not woken."],
     );
+    room.named = vec![hash(2), hash(3), hash(4)];
     room.named_away = 3;
     push_view(&mut door, room);
     assert_says_tall(
@@ -2221,6 +2252,18 @@ fn a_view_that_says_what_is_shared_makes_u_stop_sharing_after_a_reattach() {
     push_view(&mut door, room);
     assert_says_tall(&door, &["[u] Stop sharing"]);
     assert_silent(&door, &["[u] Share with my agent"]);
+}
+
+/// A name that was deleted from the text is not kept alive by another name that begins with it.
+#[test]
+fn a_deleted_name_is_not_kept_alive_by_a_longer_one() {
+    use super::say::mentions;
+    assert!(mentions("ask @test now", "test"));
+    assert!(mentions("ask @test", "test"));
+    assert!(mentions("@test\nnow", "test"));
+    assert!(!mentions("ask @test2 now", "test"));
+    assert!(!mentions("ask @test2", "test"));
+    assert!(mentions("@test2 and @test", "test"));
 }
 
 #[test]

@@ -753,6 +753,7 @@ fn room_of(you: u8) -> RoomView {
         posts: Vec::new(),
         voids: Vec::new(),
         named_away: 0,
+        named: Vec::new(),
         shared: Vec::new(),
     }
 }

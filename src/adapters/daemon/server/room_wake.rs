@@ -38,6 +38,45 @@ use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
 /// Namings that may wait for one room's turn; the next is refused at once.
 pub(super) const MAX_QUEUED_PER_ROOM: usize = 8;
 
+/// Namings of one room by one member that may wake this host's agent in an hour, and in a day.
+/// A host-local bound that stands until the wake limit of 28.6: its numbers are the PRD's
+/// "20 in 10 minutes" (ADR-28-2-01) widened to the hour, and five times that for the day, so
+/// that it is looser than the rule it precedes. Above it a naming is recorded `held`.
+pub(super) const MAX_WAKES_PER_AUTHOR_HOUR: usize = 20;
+pub(super) const MAX_WAKES_PER_AUTHOR_DAY: usize = 100;
+
+/// Who woke this host's agent, and when, per room and author: the monotonic instants of the
+/// namings that were let through during the last day.
+#[derive(Default)]
+struct WakeLimits {
+    stamps: HashMap<(RoomId, PeerId), VecDeque<std::time::Instant>>,
+}
+
+impl WakeLimits {
+    /// Count a naming of `author` at `now`; `false` (and nothing counted) when the hour or the
+    /// day is full.
+    fn admit(&mut self, room: RoomId, author: &PeerId, now: std::time::Instant) -> bool {
+        const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+        const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let stamps = self.stamps.entry((room, author.clone())).or_default();
+        while stamps
+            .front()
+            .is_some_and(|first| now.saturating_duration_since(*first) >= DAY)
+        {
+            stamps.pop_front();
+        }
+        let last_hour = stamps
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < HOUR)
+            .count();
+        if last_hour >= MAX_WAKES_PER_AUTHOR_HOUR || stamps.len() >= MAX_WAKES_PER_AUTHOR_DAY {
+            return false;
+        }
+        stamps.push_back(now);
+        true
+    }
+}
+
 /// What the writer of one naming's evidence is handed: the class and, for some, a reason.
 type Evidence = (WakeClass, Option<&'static str>);
 
@@ -85,6 +124,7 @@ impl Queues {
 pub(super) struct RoomWake {
     host: Weak<RoomHost>,
     queues: Mutex<Queues>,
+    limits: Mutex<WakeLimits>,
     work: Arc<Notify>,
     runtime: tokio::runtime::Handle,
 }
@@ -94,6 +134,7 @@ impl RoomWake {
         Arc::new(Self {
             host: Arc::downgrade(host),
             queues: Mutex::new(Queues::default()),
+            limits: Mutex::new(WakeLimits::default()),
             work: Arc::new(Notify::new()),
             runtime,
         })
@@ -109,23 +150,32 @@ impl Drop for RoomWake {
 
 impl NamedSink for RoomWake {
     /// Never blocks: a naming is queued, or refused on a blocking worker.
-    fn named(&self, room: &RoomId, naming: &EntryHash, _author: &PeerId) {
+    fn named(&self, room: &RoomId, naming: &EntryHash, author: &PeerId) {
+        if !self
+            .limits
+            .lock()
+            .admit(*room, author, std::time::Instant::now())
+        {
+            self.refuse(room, naming, WakeClass::Held, "wake limit");
+            return;
+        }
         if self.queues.lock().push(*room, *naming) {
             self.work.notify_one();
             return;
         }
+        self.refuse(room, naming, WakeClass::Refused, "queue full");
+    }
+}
+
+impl RoomWake {
+    /// Record `class` for a naming that will not be queued, on a blocking worker.
+    fn refuse(&self, room: &RoomId, naming: &EntryHash, class: WakeClass, reason: &'static str) {
         let Some(host) = self.host.upgrade() else {
             return;
         };
         let (room, naming) = (*room, *naming);
         self.runtime.spawn_blocking(move || {
-            record(
-                &host,
-                &room,
-                &naming,
-                WakeClass::Refused,
-                Some("queue full"),
-            );
+            record(&host, &room, &naming, class, Some(reason));
         });
     }
 }
@@ -335,6 +385,14 @@ impl AttachServer {
     ) -> Option<Arc<dyn ConversationRequestHook>> {
         let host = self.shared_room_host()?;
         let log = EvidenceLog::start(Arc::clone(&host), *room, *naming);
+        // The daily money cap stops a room's turn as it stops a channel's: no operator typed it.
+        if let Ok(rt) = self.core.ensure_runtime().await
+            && let Some(reason) = self.daily_budget_refusal(&rt).await
+        {
+            tracing::info!("room: a naming is held: {reason}");
+            log.write(WakeClass::Held, Some("daily budget"));
+            return None;
+        }
         let built = {
             let host = Arc::clone(&host);
             let workspace = self.core.workspace.to_path_buf();
@@ -367,6 +425,45 @@ impl AttachServer {
 mod tests {
     use super::*;
     use crate::adapters::shared_room::Hash32;
+
+    #[test]
+    fn one_author_wakes_at_most_twenty_times_an_hour_and_a_hundred_a_day_in_one_room() {
+        use std::time::Duration;
+        let mut limits = WakeLimits::default();
+        let kira = PeerId::from_public_key(&[1; 32]).expect("a peer id");
+        let joon = PeerId::from_public_key(&[3; 32]).expect("a peer id");
+        let t0 = std::time::Instant::now();
+        let hour = Duration::from_secs(3600);
+        for n in 0..MAX_WAKES_PER_AUTHOR_HOUR as u64 {
+            assert!(limits.admit(room(1), &kira, t0 + Duration::from_secs(n)));
+        }
+        assert!(
+            !limits.admit(room(1), &kira, t0 + hour / 2),
+            "the hour is full"
+        );
+        assert!(
+            limits.admit(room(1), &joon, t0 + hour / 2),
+            "another author has its own"
+        );
+        assert!(
+            limits.admit(room(2), &kira, t0 + hour / 2),
+            "another room has its own"
+        );
+
+        // Four more full hours, an hour and a minute apart: the day holds a hundred.
+        for batch in 1..5u64 {
+            let start = t0 + (hour + Duration::from_secs(60)) * batch as u32;
+            for n in 0..MAX_WAKES_PER_AUTHOR_HOUR as u64 {
+                assert!(limits.admit(room(1), &kira, start + Duration::from_secs(n)));
+            }
+        }
+        let later = t0 + (hour + Duration::from_secs(60)) * 5;
+        assert!(
+            !limits.admit(room(1), &kira, later),
+            "the hour is empty, the day is full"
+        );
+        assert!(limits.admit(room(1), &kira, t0 + Duration::from_secs(25 * 3600)));
+    }
 
     fn room(byte: u8) -> RoomId {
         RoomId::from_hash(Hash32::of(&[byte; 4]))

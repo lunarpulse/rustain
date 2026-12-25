@@ -52,6 +52,8 @@ pub struct RoomCursor {
     card_open: Option<bool>,
     /// The summaries the reader shared with its agent (`u`), as the host last confirmed.
     shared: Vec<EntryHash>,
+    /// The namings of this host's agent the reader has been told of and left behind.
+    seen_named: Vec<EntryHash>,
     /// The posts the reader had in front of it when it last left the room; `None` before the
     /// first look.
     looked: Option<Vec<EntryHash>>,
@@ -235,7 +237,18 @@ impl RoomCursor {
     /// The reader leaves the room: what is in the record now is no longer new.
     pub fn looked_now(&mut self, view: &RoomView) {
         self.looked = Some(view.posts.iter().map(|post| post.entry).collect());
+        self.seen_named = view.named.clone();
         self.card_open = None;
+    }
+
+    /// How many messages that named this host's agent, and woke it nothing, the reader has not
+    /// been told of yet: every one at the first look of a client run, then only the new.
+    #[must_use]
+    pub fn named_unseen(&self, view: &RoomView) -> usize {
+        view.named
+            .iter()
+            .filter(|entry| !self.seen_named.contains(entry))
+            .count()
     }
 
     /// How many posts arrived since the reader last looked.
@@ -638,16 +651,12 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usiz
         rows.push(format!("{}{head}", marker(&EntryKey::Card)));
         // Under the fold, folded or not: what arrived naming this agent while the reader was
         // away, and that none of it woke the agent.
-        if matches!(catch, Catch::Away { .. }) && view.named_away > 0 {
+        let named = cursor.named_unseen(view);
+        if named > 0 {
             let who = find(view, &view.you).map_or_else(|| "your agent".to_owned(), member_name);
             rows.push(format!(
-                "  {who} was named in {} {} while you were away. Your agent was not woken.",
-                view.named_away,
-                if view.named_away == 1 {
-                    "message"
-                } else {
-                    "messages"
-                }
+                "  {who} was named in {named} {} while you were away. Your agent was not woken.",
+                if named == 1 { "message" } else { "messages" }
             ));
         }
         if open {

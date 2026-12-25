@@ -309,6 +309,7 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
         posts: Vec::new(),
         voids: Vec::new(),
         named_away: 0,
+        named: Vec::new(),
         shared: Vec::new(),
     };
     tweak(&mut view);

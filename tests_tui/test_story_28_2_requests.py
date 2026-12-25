@@ -17,7 +17,7 @@ import time
 
 from room_support import (
     ENTER, JOON, KIRA, MARK, MINA, RoomScenario, _binary, _evidence, _screen_of, _wait,
-    config_text, ensure_door, flat, seen, short_root, type_into,
+    ensure_door, flat, seen, short_root, type_into,
 )  # noqa: F401  (`short_root` is a fixture)
 from test_story_28_1_room import say
 from test_story_28_2_talk import WAKE_NOTICE, open_details, room_of_three, scene
@@ -116,3 +116,72 @@ def test_named_reaches_test_only(monkeypatch, short_root):
         assert needle(second, "forged_row") is True, second
         assert needle(second, "forged_label") is False, "a label was taken from text"
         assert not model_rows(run, "srv") and not model_rows(run, "hq2"), run.stub.rows()
+
+
+OFFLINE_NEEDLES = {
+    "offline_one": "offline naming one",
+    "offline_two": "offline naming two",
+    "live": "a live naming after the return",
+    "block": "[room delivery ",
+}
+
+
+@MARK
+def test_offline_naming_no_wake(monkeypatch, short_root):
+    """Mina's host is down while Kira names her twice. On its return the catch-up card counts
+    the two and says the agent was not woken, and her model is never asked about them; a new
+    naming, sent once the exchange is live again, wakes her model once, and its request holds
+    that message and neither of the old ones."""
+    from harness import stop_process_group
+    with talk_scenario(monkeypatch, short_root, "offline",
+                       scene_doc=scene(OFFLINE_NEEDLES, mina_turns=1)) as run:
+        writers = room_of_three(run)
+        kira = writers[KIRA]
+        ensure_door(kira)
+
+        stop_process_group(run.hq.daemon)
+        _wait(lambda: run.hq.daemon.poll() is not None, "Mina's daemon down", 30)
+        named_say(kira, run.alias(MINA), "offline naming one")
+        named_say(kira, run.alias(MINA), "offline naming two")
+        seen(kira, "offline naming two", "Kira's own second naming", 30)
+
+        run._daemon(run.hq)
+        mina = run.front(MINA)
+        ensure_door(mina)
+        # The first look of this client: the card counts what named her, and says no wake.
+        seen(mina, "was named in 2 messages while you were away. Your agent was not woken.",
+             "the catch-up line", 120)
+        time.sleep(10)
+        assert not model_rows(run, "hq"), run.stub.rows()
+
+        # Live again: a new naming wakes her once.
+        named_say(kira, run.alias(MINA), "a live naming after the return")
+        asked = _wait(lambda: model_rows(run, "hq"), "Mina's model asked about the new naming", 90)
+        assert len(asked) == 1, asked
+        needles = asked[0]["request_observations"]["needle_present"]
+        assert needles["live"] is True and needles["block"] is True, needles
+        assert needles["offline_one"] is False and needles["offline_two"] is False, needles
+
+
+@MARK
+def test_room_turn_sink_asks(monkeypatch, short_root):
+    """Mina has granted Bash for good (her settings say `always_tools`). A named wake whose model
+    calls Bash still waits for a card, and nothing runs before it: a grant is the operator's
+    for the operator's own turns, not for text that another member wrote."""
+    marker = short_root / "bash-ran"
+    call = {"type": "tool_use", "name": "Bash", "input": {"command": f"touch {marker}"}}
+    doc = {"scene": "28-2", "personas": {
+        "srv": {"turns": []}, "hq2": {"turns": []},
+        "hq": {"turns": [{"expect": WAKE_NOTICE, "content": [call], "stop_reason": "tool_use",
+                          "usage": {"input_tokens": 10, "output_tokens": 2}}]}}}
+    grant = {MINA: '\n[permissions]\nalways_tools = ["Bash"]\n'}
+    with talk_scenario(monkeypatch, short_root, "sink", scene_doc=doc, extra=grant) as run:
+        writers = room_of_three(run)
+        kira, mina = writers[KIRA], writers[MINA]
+        ensure_door(kira)
+        named_say(kira, run.alias(MINA), "please run the probe")
+        _wait(lambda: model_rows(run, "hq"), "Mina's model asked", 90)
+        card = seen(mina, "Bash", "the permission card on Mina's screen", 60)
+        assert "Decision" in card or "Permission" in card or "allow" in flat(card).lower(), card
+        time.sleep(3)
+        assert not marker.exists(), "the tool ran before anyone answered"

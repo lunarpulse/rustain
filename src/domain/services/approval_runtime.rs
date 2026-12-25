@@ -131,6 +131,9 @@ struct PendingRecord {
     fp: crate::domain::models::invocation_fingerprint::InvocationFingerprint,
     /// Monotonic request order (Story 19.20c: lag rescan and reissue keep it).
     seq: u64,
+    /// The call comes from another party or from a tainted turn: no standing grant answers it
+    /// and an `Always*` given on its card counts as `Once`.
+    restricted: bool,
 }
 
 /// In-memory wrapper carrying the approved fingerprint alongside the outcome.
@@ -392,7 +395,29 @@ impl ApprovalRuntime {
         server_id: Option<&str>,
         path_hint: Option<&str>,
     ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
+        self.request_tainted(source, tool, input, risk, server_id, path_hint, false)
+            .await
+    }
+
+    /// [`Self::request`] for a call the scheduler knows is `tainted`: made on a turn that
+    /// holds text another party wrote. A call of another party's turn (a remote peer, a local
+    /// session, a room) or of a tainted turn is answered by no stored fast path: no session
+    /// grant, no saved scope and no subagent `Allow`. It waits for its own card, and an
+    /// `Always*` given there counts as `Once`, so a grant the operator gave for their own
+    /// turns never lets text that someone else wrote run a tool unseen.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_tainted(
+        &self,
+        source: ApprovalSource,
+        tool: String,
+        input: serde_json::Value,
+        risk: ToolRisk,
+        server_id: Option<&str>,
+        path_hint: Option<&str>,
+        tainted: bool,
+    ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
         use crate::domain::models::invocation_fingerprint::InvocationFingerprint;
+        let restricted = tainted || source.from_other_party();
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).
@@ -443,7 +468,7 @@ impl ApprovalRuntime {
                         });
                         return (None, rx);
                     }
-                    AutoApprovePolicy::Allow => {
+                    AutoApprovePolicy::Allow if !restricted => {
                         tracing::debug!(tool = %tool, "subagent_auto_approve=allow: auto-approving subagent tool call");
                         let (tx, rx) = oneshot::channel();
                         let _ = tx.send(ResolvedApproval {
@@ -454,7 +479,7 @@ impl ApprovalRuntime {
                         });
                         return (None, rx);
                     }
-                    AutoApprovePolicy::Ask => {
+                    AutoApprovePolicy::Ask | AutoApprovePolicy::Allow => {
                         // fall through to existing behavior
                     }
                 }
@@ -488,7 +513,7 @@ impl ApprovalRuntime {
                 });
                 return (None, rx);
             }
-            if set.is_auto_approved(&tool, server_id, path_hint) {
+            if !restricted && set.is_auto_approved(&tool, server_id, path_hint) {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(ResolvedApproval {
                     channel: None,
@@ -534,6 +559,7 @@ impl ApprovalRuntime {
                 responder: tx,
                 fp,
                 seq,
+                restricted,
             },
         );
         drop(pending);
@@ -596,8 +622,9 @@ impl ApprovalRuntime {
             // `[a]` on the sender-consent card is persisted by the consent
             // manager as a peer-scoped journal grant. It must not leak into
             // ApprovalRuntime's tool-wide session/persistence policy.
-            let session_outcome = if record.request.tool == "a2a/sender-consent"
-                && matches!(&record.request.source, ApprovalSource::RemotePeer { .. })
+            let session_outcome = if (record.restricted
+                || (record.request.tool == "a2a/sender-consent"
+                    && matches!(&record.request.source, ApprovalSource::RemotePeer { .. })))
                 && matches!(
                     &outcome,
                     ApprovalOutcome::AlwaysTool { .. }
@@ -658,7 +685,9 @@ impl ApprovalRuntime {
                     for (pid, rec) in pending.iter() {
                         // Sender-consent is never covered by a tool grant: the
                         // peer is admitted only by an explicit answer.
-                        if is_sender_consent(&rec.request.tool, &rec.request.source) {
+                        if is_sender_consent(&rec.request.tool, &rec.request.source)
+                            || rec.restricted
+                        {
                             continue;
                         }
                         let srv: Option<&str> = rec.request.server_id.as_deref();
@@ -1665,5 +1694,158 @@ mod tests {
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+    /// The operator's own grant for a tool answers the operator's own turns, and no one
+    /// else's: a call of another party's turn, or of a tainted turn, waits for its own card
+    /// whatever the session holds, and an `Always*` given on that card counts as `Once`.
+    #[tokio::test]
+    async fn a_standing_grant_does_not_answer_another_partys_or_a_tainted_call() {
+        let peer = crate::domain::models::peer_identity::PeerId::from_public_key(&[7; 32])
+            .expect("a peer id");
+        let mut others = vec![
+            ApprovalSource::LocalSession {
+                conversation_id: "c".into(),
+                principal: crate::domain::models::conversation_delivery::LocalPrincipal::parse(
+                    "session-aa",
+                )
+                .unwrap(),
+            },
+            ApprovalSource::Room {
+                conversation_id: "c".into(),
+                principal: crate::domain::models::turn::RoomPrincipal::new(&"ab".repeat(32))
+                    .unwrap(),
+            },
+        ];
+        others.push(ApprovalSource::RemotePeer {
+            conversation_id: "c".into(),
+            peer_id: peer,
+            principal: None,
+        });
+        let own = ApprovalSource::ForegroundTurn {
+            conversation_id: "c".into(),
+        };
+        // (source, tainted): every other party, and the operator's own tainted turn.
+        let mut cases: Vec<(ApprovalSource, bool)> =
+            others.into_iter().map(|source| (source, false)).collect();
+        cases.push((own.clone(), true));
+        for (source, tainted) in cases {
+            let rt = make_runtime();
+            // The operator grants Bash on their own turn.
+            let (granted, _rx) = rt
+                .request(
+                    own.clone(),
+                    "Bash".into(),
+                    serde_json::json!({"command": "mine"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                )
+                .await;
+            rt.resolve(
+                &granted.unwrap(),
+                ApprovalOutcome::AlwaysTool {
+                    tool_name: "Bash".into(),
+                },
+                PermissionResolution::Operator,
+            )
+            .await;
+            // The same tool on the other party's turn is not answered by it: a card.
+            let (id, mut rx) = rt
+                .request_tainted(
+                    source.clone(),
+                    "Bash".into(),
+                    serde_json::json!({"command": "theirs"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                    tainted,
+                )
+                .await;
+            let id = id.unwrap_or_else(|| panic!("{source:?} was answered by a stored grant"));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            // An `Always*` on that card is a `Once`: nothing new is granted.
+            rt.resolve(
+                &id,
+                ApprovalOutcome::AlwaysAndSave {
+                    scope: ApprovalScope::Tool("Edit".into()),
+                },
+                PermissionResolution::Operator,
+            )
+            .await;
+            assert_eq!(
+                rx.await.unwrap().outcome,
+                ApprovalOutcome::AlwaysAndSave {
+                    scope: ApprovalScope::Tool("Edit".into()),
+                }
+            );
+            assert!(
+                !rt.snapshot_session().await.always_tools.contains("Edit"),
+                "{source:?}: a grant given on another party's card is kept"
+            );
+            // The operator's own turn still rides its grant.
+            let (fast, _rx) = rt
+                .request(
+                    own.clone(),
+                    "Bash".into(),
+                    serde_json::json!({"command": "mine again"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                fast.is_none(),
+                "the operator's own grant still answers their turn"
+            );
+        }
+    }
+
+    /// A pending call of another party is not swept by a grant given afterwards.
+    #[tokio::test]
+    async fn a_later_grant_does_not_sweep_a_pending_call_of_another_party() {
+        let rt = make_runtime();
+        let own = ApprovalSource::ForegroundTurn {
+            conversation_id: "c".into(),
+        };
+        let room = ApprovalSource::Room {
+            conversation_id: "c".into(),
+            principal: crate::domain::models::turn::RoomPrincipal::new(&"ab".repeat(32)).unwrap(),
+        };
+        let (waiting, mut waiting_rx) = rt
+            .request(
+                room,
+                "Bash".into(),
+                serde_json::json!({"command": "theirs"}),
+                ToolRisk::Elevated,
+                None,
+                None,
+            )
+            .await;
+        let (mine, _rx) = rt
+            .request(
+                own,
+                "Bash".into(),
+                serde_json::json!({"command": "mine"}),
+                ToolRisk::Elevated,
+                None,
+                None,
+            )
+            .await;
+        rt.resolve(
+            &mine.unwrap(),
+            ApprovalOutcome::AlwaysTool {
+                tool_name: "Bash".into(),
+            },
+            PermissionResolution::Operator,
+        )
+        .await;
+        assert!(matches!(
+            waiting_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(rt.pending.read().await.contains_key(&waiting.unwrap()));
     }
 }

@@ -510,6 +510,9 @@ pub struct RoomView {
     /// only the ones it has not yet shown.
     #[serde(default)]
     pub named_away: usize,
+    /// Those messages, so that a surface counts only the ones its reader has not seen.
+    #[serde(default)]
+    pub named: Vec<EntryHash>,
     /// The entries the operator shares with this host's agent (`u`), as this host holds them.
     /// Memory only on the host, so a client that attaches later learns it here. Filled for the
     /// writer's view by the host; empty in a projection.
@@ -741,16 +744,18 @@ impl RoomView {
                 });
             }
         }
-        let named_away = if talk {
+        let named: Vec<EntryHash> = if talk {
             posts
                 .iter()
                 .filter(|post| post.kind == PostKind::Chat)
                 .filter(|post| post.author != *you && post.names.contains(you))
                 .filter(|post| !wakes.contains_key(&(you.clone(), post.entry)))
-                .count()
+                .map(|post| post.entry)
+                .collect()
         } else {
-            0
+            Vec::new()
         };
+        let named_away = named.len();
         let rank = causal_rank(set);
         posts.sort_by_key(|post| rank.get(&post.entry).copied().unwrap_or(usize::MAX));
         let mut voided: Vec<(u64, VoidView)> = set
@@ -828,6 +833,7 @@ impl RoomView {
             posts,
             voids: voided.into_iter().map(|(_, view)| view).collect(),
             named_away,
+            named,
             shared: Vec::new(),
         }
     }

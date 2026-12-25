@@ -321,7 +321,7 @@ impl RoomDoor {
         // Only the names still written in the text are sent; the rest were deleted from it.
         let named: Vec<Named> = std::mem::take(&mut self.say.named)
             .into_iter()
-            .filter(|named| text.contains(&format!("@{}", named.label)))
+            .filter(|named| mentions(&text, &named.label))
             .collect();
         self.say.writing = false;
         self.say.popup = None;
@@ -547,4 +547,16 @@ impl RoomDoor {
             _ => {}
         }
     }
+}
+
+/// Whether `text` still holds `@label` as a whole word: followed by white space or the end, so
+/// that `@test2` does not keep `@test` named.
+pub(super) fn mentions(text: &str, label: &str) -> bool {
+    let mention = format!("@{label}");
+    text.match_indices(&mention).any(|(at, _)| {
+        text[at + mention.len()..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    })
 }

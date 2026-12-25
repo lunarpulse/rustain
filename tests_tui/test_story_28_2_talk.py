@@ -44,9 +44,11 @@ def scene(needles=None, mina_turns=1):
     return doc
 
 
-def scenario(monkeypatch, root, prefix, width=120, height=36, scene_doc=None, **kwargs):
+def scenario(monkeypatch, root, prefix, width=120, height=36, scene_doc=None, extra=None,
+             **kwargs):
+    """`extra`: text appended to a world's user config (`{who: toml}`), before its daemon starts."""
     evidence = _evidence(f"28-2-{prefix}-{width}x{height}-")
-    configs = {who: config_text(who) for who in (KIRA, MINA, JOON)}
+    configs = {who: config_text(who) + (extra or {}).get(who, "") for who in (KIRA, MINA, JOON)}
     return RoomScenario(_binary(), evidence, root, monkeypatch, width, height,
                         configs=configs, scene=scene_doc or scene(), **kwargs)
 
@@ -129,3 +131,27 @@ def test_say_name_popup(monkeypatch, short_root):
         # of the evidence, or its host has not said yet; the unnamed member has no line of it.
         assert re.search(rf"{mina}\s+(queued|held|admitted|refused|unknown|no word yet)", shown), shown
         assert not re.search(rf"{joon}\s+(queued|held|admitted|refused|unknown|no word yet)", shown), shown
+
+
+@MARK
+def test_say_limit(monkeypatch, short_root):
+    """4,096 bytes are a message; one byte more is refused with the way out, nothing is cut. The
+    keys are typed as a person types them and the screen is read as it goes (a terminal that
+    nobody reads fills, and the control centre then stops reading keys)."""
+    with scenario(monkeypatch, short_root, "limit") as run:
+        writers = room_of_three(run)
+        kira = writers[KIRA]
+        ensure_door(kira)
+        kira.send("r")
+        time.sleep(0.3)
+        for _ in range(4096 // 64):
+            type_into(kira, "a" * 64)
+            _screen_of(kira)
+        seen(kira, "4096/4096 B", "the counter at the limit", 60)
+        kira.send("a")
+        refused = seen(kira, "Too long for chat (4.0 KB, limit 4 KB).", "the refusal", 30)
+        assert "Shorten it, or have your agent post it as a contribution." in flat(refused), refused
+        assert "4096/4096 B" in flat(refused), "nothing was cut and nothing was added"
+        kira.send(ENTER)
+        _wait(lambda: "Say:" not in flat(_screen_of(kira)), "the 4,096 bytes sent", 30)
+        seen(kira, "aaaaaaaa", "the post", 30)

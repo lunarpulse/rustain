@@ -718,6 +718,46 @@ impl AttachServer {
         }
     }
 
+    /// Why the daily money cap forbids another turn, when it does. Channel turns and room
+    /// turns, whose text no operator typed, stop here; an unreadable ledger stops them too.
+    pub(super) async fn daily_budget_refusal(
+        &self,
+        rt: &crate::adapters::daemon::runtime::DaemonTurnRuntime,
+    ) -> Option<String> {
+        let config = rt.app_config.load_full();
+        if !config.budget.daily_limit_usd.is_some_and(f64::is_finite) {
+            return None;
+        }
+        match rt
+            .usage_ledger
+            .read_since(
+                crate::infrastructure::clock_util::today_start_unix_ms(),
+                // A corrupt row must not disappear under a money cap (Story 23.6 AC7): a strict
+                // read fails, and the existing unreadable-ledger refusal applies.
+                crate::domain::ports::LedgerReadMode::Strict {
+                    end_unix_ms: i64::MAX,
+                },
+            )
+            .await
+        {
+            Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
+                .map(|stop| {
+                    if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {
+                        "Daily budget cannot be checked: some of today's usage is unpriced or unverified. Add the missing [pricing] entries.".to_string()
+                    } else {
+                        format!(
+                            "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
+                            stop.limit_usd, stop.spent_usd
+                        )
+                    }
+                }),
+            Err(error) => {
+                tracing::warn!(%error, "daemon: usage ledger unreadable");
+                Some("Daily budget cannot be checked: usage ledger unreadable.".to_string())
+            }
+        }
+    }
+
     pub(super) async fn drive_turn_inner(
         &self,
         input: TurnInput,
@@ -885,35 +925,12 @@ impl AttachServer {
                 return Err(e.to_string());
             }
         };
-        if matches!(turn_origin, TurnOrigin::Channel) {
-            let config = rt.app_config.load_full();
-            if config.budget.daily_limit_usd.is_some_and(f64::is_finite) {
-                let refusal = match rt.usage_ledger.read_since(
-                    crate::infrastructure::clock_util::today_start_unix_ms(),
-                    // A corrupt row must not disappear under a money cap (Story 23.6 AC7):
-                // a strict read fails, and the existing unreadable-ledger refusal applies.
-                crate::domain::ports::LedgerReadMode::Strict { end_unix_ms: i64::MAX },
-                ).await {
-                    Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
-                        .map(|stop| if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {
-                            "Daily budget cannot be checked: some of today's usage is unpriced or unverified. Add the missing [pricing] entries.".to_string()
-                        } else {
-                            format!(
-                                "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
-                                stop.limit_usd, stop.spent_usd
-                            )
-                        }),
-                    Err(error) => {
-                        tracing::warn!(%error, "daemon: channel usage ledger unreadable");
-                        Some("Daily budget cannot be checked: usage ledger unreadable.".to_string())
-                    }
-                };
-                if let Some(refusal) = refusal {
-                    self.resolve_pending_channel_response(&refusal).await;
-                    self.settle_turn_state().await;
-                    return Ok(false);
-                }
-            }
+        if matches!(turn_origin, TurnOrigin::Channel)
+            && let Some(refusal) = self.daily_budget_refusal(&rt).await
+        {
+            self.resolve_pending_channel_response(&refusal).await;
+            self.settle_turn_state().await;
+            return Ok(false);
         }
         self.ensure_approval_gate(rt.approval.clone()).await;
 
