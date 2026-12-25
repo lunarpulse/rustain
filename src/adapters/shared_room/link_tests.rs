@@ -420,6 +420,7 @@ async fn a_send_needs_this_host_to_be_a_current_member_too() {
         room: other.room(),
         to: peer(&rig.mina),
         invite: None,
+        handover: false,
     };
     assert!(matches!(
         stranger.route(&ask, &peer(&signer(9))),
@@ -429,6 +430,7 @@ async fn a_send_needs_this_host_to_be_a_current_member_too() {
         room: RoomId::from_hash(super::super::object::Hash32::of(b"nobody")),
         to: peer(&rig.mina),
         invite: None,
+        handover: false,
     };
     assert!(matches!(
         stranger.route(&unknown, &peer(&signer(1))),

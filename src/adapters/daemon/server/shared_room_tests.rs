@@ -215,12 +215,17 @@ async fn send(
     server
         .handle_client_frame_tiered(frame, who.mode, who.tier, who.id)
         .await;
-    let answer = who.rx.try_recv().expect("an answer");
-    let DaemonFrame::CreateRoomResult { outcome } = answer else {
-        panic!("the answer to CreateRoom is a CreateRoomResult");
-    };
-    assert!(who.rx.try_recv().is_err(), "exactly one answer");
-    outcome
+    // A change the host pushed meanwhile (the room that now exists) is not the answer.
+    let mut answers = Vec::new();
+    while let Ok(frame) = who.rx.try_recv() {
+        match frame {
+            DaemonFrame::CreateRoomResult { outcome } => answers.push(outcome),
+            DaemonFrame::RoomInvites { .. } | DaemonFrame::RoomInviteNotice { .. } => {}
+            other => panic!("the answer to CreateRoom is a CreateRoomResult, got {other:?}"),
+        }
+    }
+    assert_eq!(answers.len(), 1, "exactly one answer");
+    answers.remove(0)
 }
 
 fn fine() -> (Budget, Budget) {
@@ -896,12 +901,17 @@ async fn room_frame(server: &AttachServer, who: &mut Attached, frame: ClientFram
     server
         .handle_client_frame_tiered(frame, who.mode, who.tier, who.id)
         .await;
-    let answer = who.rx.try_recv().expect("an answer");
-    let DaemonFrame::RoomResult { outcome } = answer else {
-        panic!("the answer to a room frame is a RoomResult");
-    };
-    assert!(who.rx.try_recv().is_err(), "exactly one answer");
-    outcome
+    // A change the host pushed meanwhile (what the room says now) is not the answer.
+    let mut answers = Vec::new();
+    while let Ok(frame) = who.rx.try_recv() {
+        match frame {
+            DaemonFrame::RoomResult { outcome } => answers.push(outcome),
+            DaemonFrame::RoomInvites { .. } | DaemonFrame::RoomInviteNotice { .. } => {}
+            other => panic!("the answer to a room frame is a RoomResult, got {other:?}"),
+        }
+    }
+    assert_eq!(answers.len(), 1, "exactly one answer");
+    answers.remove(0)
 }
 
 async fn act_as(server: &AttachServer, who: &mut Attached, action: RoomAction) -> RoomOutcome {
@@ -2333,6 +2343,43 @@ mod invites {
             DaemonFrame::RoomInviteNotice { waiting: 1 }
         ));
         assert!(peer_conn.rx.try_recv().is_err());
+    }
+
+    /// What the room says changes for an observer too: a room that appears, and a post, are
+    /// told to the read-only mirror (as the count it already gets), so its open door re-reads.
+    #[tokio::test]
+    async fn a_change_in_the_room_is_told_to_the_observer_and_the_writer() {
+        let data = tempfile::tempdir().unwrap();
+        IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .unwrap();
+        let live = Arc::new(ArcSwap::from_pointee(config(true)));
+        let mut rig = Rig::new(data.path(), "session-a", &live).await;
+        let _door = wired(&rig, Vec::new());
+        let local = ConnectionTier::TrustedLocal;
+        let mut mirror = attach(&rig.server, 2, AttachMode::ReadOnly, local).await;
+        let mut peer_conn =
+            attach(&rig.server, 3, AttachMode::ReadWrite, ConnectionTier::Peer).await;
+        let before = rig.create().await;
+        assert!(
+            matches!(before, CreateRoomOutcome::Created { .. }),
+            "{before:?}"
+        );
+        let notice = next_frame(&mut mirror.rx).await;
+        assert!(
+            matches!(notice, DaemonFrame::RoomInviteNotice { .. }),
+            "the room that appeared is told"
+        );
+        let json = text_of(&notice);
+        for secret in [NAME, TOPIC] {
+            assert!(!json.contains(secret), "the notice leaks {secret}");
+        }
+        act_as(&rig.server, &mut rig.writer, post("hello")).await;
+        assert!(matches!(
+            next_frame(&mut mirror.rx).await,
+            DaemonFrame::RoomInviteNotice { .. }
+        ));
+        assert!(peer_conn.rx.try_recv().is_err(), "a peer is told nothing");
     }
 
     /// No refusal repeats what an invite said, in its frame or in its sentence.

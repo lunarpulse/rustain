@@ -84,6 +84,7 @@ fn card(n: u8, state: ReceivedState) -> InviteCard {
         state,
         blocked: None,
         changed: ChangedTerms::default(),
+        has_terms: true,
     }
 }
 
@@ -724,6 +725,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         creator,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
+        alias: None,
     }
 }
 
@@ -1037,4 +1039,92 @@ fn a_refused_answer_is_shown_on_its_own_card_only() {
     };
     assert!(held(9).1.is_some(), "the card that was answered shows why");
     assert!(held(8).1.is_none(), "another card is untouched");
+}
+
+// ── The second review: the cards ──────────────────────────────────────────────────────────
+
+#[test]
+fn the_card_of_a_room_this_build_cannot_read_has_no_terms_to_show() {
+    let (mut state, clock) = rig();
+    // The card the host builds for a room of a newer protocol: nothing of it is readable.
+    let mut newer = card(9, ReceivedState::Open);
+    newer.blocked = Some(CardBlock::NewerRustain);
+    newer.has_terms = false;
+    newer.room_name = String::new();
+    newer.topic = String::new();
+    newer.budget = Budget {
+        tokens: None,
+        cost_micros: None,
+    };
+    newer.roster = Vec::new();
+    arrive(&mut state, vec![newer]);
+    open_ready(&mut state, &clock, 9);
+    for (width, height) in SIZES {
+        let shown = squash(&pages(&mut state, width, height));
+        for gone in [
+            "The invite says",
+            "│ Room",
+            "│ Topic",
+            "│ Budget",
+            "no limit set",
+        ] {
+            assert!(
+                !shown.contains(gone),
+                "{width}x{height} shows {gone}:\n{shown}"
+            );
+        }
+        assert!(
+            shown.contains("This room needs a newer rustain."),
+            "{width}x{height}"
+        );
+        assert!(
+            shown.contains("[n] Decline [Esc] Later"),
+            "{width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn a_kept_read_only_copy_does_not_block_the_next_invite() {
+    // This session shows a copy it left; the host says nothing blocks the card.
+    let (mut state, _clock) = in_a_room(2);
+    let mut left = room_of(2);
+    left.members[1].state = MemberStateView::Left;
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(left),
+        },
+    });
+    arrive(&mut state, vec![card(9, ReceivedState::Open)]);
+    let Some(item) = state.decisions.item(&key_of(9)) else {
+        panic!("the card is raised")
+    };
+    let DecisionSubject::RoomInvite(payload) = &item.subject else {
+        panic!("a room card")
+    };
+    assert!(
+        payload.in_room.is_none(),
+        "nothing says this session is in a room"
+    );
+}
+
+#[test]
+fn a_join_refused_for_the_lifetime_cap_does_not_say_the_room_is_full() {
+    let (mut state, _clock) = rig();
+    arrive(&mut state, vec![card(9, ReceivedState::Open)]);
+    arrive(
+        &mut state,
+        vec![card(
+            9,
+            ReceivedState::Refused(InviteRefusal::TooManyMemberships),
+        )],
+    );
+    let said = state
+        .notifications
+        .records()
+        .map(|record| format!("{record:?}"))
+        .find(|text| text.contains("refused your join"))
+        .expect("a toast says it");
+    assert!(said.contains("every membership it can ever have"), "{said}");
+    assert!(!said.contains("16 members"), "{said}");
 }

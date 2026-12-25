@@ -3339,7 +3339,9 @@ fn a_refused_entry_ends_a_batch_after_what_came_before_it_is_durable() {
     assert!(store.is_current().expect("lists"));
     let reopened = RoomStore::open_verified(dir.path(), &scene.room()).expect("reopens");
     assert_eq!(reopened.set().len(), 1 + 6);
-    store.ingest_batch(&all[6..]).expect("the rest still stores");
+    store
+        .ingest_batch(&all[6..])
+        .expect("the rest still stores");
 }
 
 #[test]

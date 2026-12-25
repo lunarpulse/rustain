@@ -502,6 +502,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/shared_room/setting_tests.rs",
     "src/adapters/shared_room/sync_tests.rs",
     "src/adapters/shared_room/tests.rs",
+    "src/adapters/shared_room/view_tests.rs",
     "src/adapters/shared_room/wire_tests.rs",
     "src/adapters/tui/auth_outcome_tests.rs",
     "src/adapters/tui/conversation_thread/tests.rs",

@@ -419,6 +419,8 @@ pub enum JoinRefusal {
     Ended,
     NotAuthority,
     RoomFull,
+    /// The room has used every membership it can ever have (a lifetime cap, not a full roster).
+    TooManyMemberships,
 }
 
 /// What the inviter settled for one invite.
@@ -851,6 +853,7 @@ fn decode_join_result(mut args: Fields<'_>) -> Result<RoomOp, LinkError> {
             "ended" => JoinRefusal::Ended,
             "not_authority" => JoinRefusal::NotAuthority,
             "room_full" => JoinRefusal::RoomFull,
+            "too_many_memberships" => JoinRefusal::TooManyMemberships,
             _ => return Err(LinkError::Malformed),
         }),
         _ => return Err(LinkError::Malformed),
@@ -1175,6 +1178,7 @@ impl RoomOp {
                                 JoinRefusal::Ended => "ended",
                                 JoinRefusal::NotAuthority => "not_authority",
                                 JoinRefusal::RoomFull => "room_full",
+                                JoinRefusal::TooManyMemberships => "too_many_memberships",
                             }),
                         );
                     }

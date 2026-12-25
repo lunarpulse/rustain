@@ -2295,6 +2295,77 @@ async fn three_missed() {
     .await;
 }
 
+/// Whether `host`'s copy of the room counts `who` a current member.
+fn is_current(host: &Host, room: &RoomId, who: u8) -> bool {
+    host.host
+        .read_room(room, |store| {
+            store.projected().current_member(&peer_of(who)).is_some()
+        })
+        .expect("the room is held")
+}
+
+#[tokio::test]
+async fn leave_reaches_all() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA, JOON]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let joon_disk = Disk::new(JOON, &[KIRA]);
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon")] {
+            admit_via(
+                &kira_disk.data(),
+                &genesis,
+                &signer(KIRA),
+                &signer(seed),
+                name,
+                Some(RELAY),
+            );
+        }
+        replicate(
+            &kira_disk.data(),
+            &mina_disk.data(),
+            "session-mina",
+            &genesis,
+        );
+        replicate(
+            &kira_disk.data(),
+            &joon_disk.data(),
+            "session-joon",
+            &genesis,
+        );
+
+        // Joon's host is away when Mina leaves, through the action the screen uses.
+        let kira = boot(&kira_disk).await;
+        let mina = boot(&mina_disk).await;
+        introduce(&[&kira, &mina]).await;
+        start_all(&[&kira, &mina]).await;
+        quiesce(&[&kira, &mina]).await;
+        mina.host
+            .apply(&lease(), "session-mina", RoomAction::Leave)
+            .expect("Mina leaves");
+        quiesce(&[&kira, &mina]).await;
+        assert!(!is_current(&mina, &room, MINA));
+        assert!(!is_current(&kira, &room, MINA), "Kira was handed the leave");
+
+        // Mina's host restarts, and Joon's comes back: the leave still reaches it, from Mina.
+        mina.stop().await;
+        let mina = boot(&mina_disk).await;
+        let joon = boot(&joon_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        assert!(is_current(&joon, &room, MINA));
+        mina.clock.advance(Duration::from_secs(61));
+        start_all(&[&mina, &joon]).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        assert!(!is_current(&joon, &room, MINA), "Joon was handed the leave");
+
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn cold_pull() {
     in_time(async {

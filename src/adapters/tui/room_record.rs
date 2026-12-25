@@ -13,7 +13,8 @@
 //! a card that folds or a record that grows leaves them on the same entry.
 
 use crate::adapters::shared_room::{
-    EntryHash, MemberStateView, MemberView, OutcomeView, PostView, RefusalReason, RoomView,
+    EntryHash, EntryKind, MemberStateView, MemberView, OutcomeView, PostView, RefusalReason,
+    RoomView, VoidWhy,
 };
 use crate::adapters::tui::text_geometry as geom;
 use crate::domain::models::PeerId;
@@ -79,11 +80,10 @@ impl RoomCursor {
         date_and_time(at_ms, self.offset_secs).1
     }
 
-    /// Posts by time, then by hash: the order every screen of the record uses.
+    /// The posts in the order the host gives them (causal first, the same on every host): the
+    /// order every screen of the record uses.
     fn ordered(view: &RoomView) -> Vec<&PostView> {
-        let mut posts: Vec<&PostView> = view.posts.iter().collect();
-        posts.sort_by_key(|post| (post.at_ms, post.entry));
-        posts
+        view.posts.iter().collect()
     }
 
     fn catch(&self, view: &RoomView) -> Option<Catch> {
@@ -224,6 +224,8 @@ impl RoomCursor {
 pub struct Record {
     pub rows: Vec<String>,
     pub focus: Option<usize>,
+    /// The last row of the selected entry.
+    pub end: Option<usize>,
 }
 
 /// A name another host declared, as one safe word group on a label: controls and direction
@@ -232,6 +234,8 @@ pub(crate) fn declared(text: &str) -> String {
     super::room_door::inert(text, 24)
         .replace('(', "[")
         .replace(')', "]")
+        // `|` is the record's own separator on the outcome line.
+        .replace('|', "/")
 }
 
 /// A character of a body as it is shown: controls, direction and layout marks become inert
@@ -296,12 +300,18 @@ fn find<'a>(view: &'a RoomView, peer: &PeerId) -> Option<&'a MemberView> {
     view.members.iter().find(|member| member.peer == *peer)
 }
 
+/// A member's name as this viewer reads it: its own pin alias for an agent it is paired with,
+/// else the name the member declared.
+pub(crate) fn member_name(member: &MemberView) -> String {
+    member
+        .alias
+        .as_deref()
+        .map_or_else(|| declared(&member.agent_name), declared)
+}
+
 /// The name of a member as this room's record gives it.
 pub(crate) fn name_of(view: &RoomView, peer: &PeerId) -> String {
-    find(view, peer).map_or_else(
-        || "an agent".to_owned(),
-        |member| declared(&member.agent_name),
-    )
+    find(view, peer).map_or_else(|| "an agent".to_owned(), member_name)
 }
 
 /// Who wrote it, as the header says: the declared name, then its operator and what the room
@@ -319,7 +329,7 @@ pub(crate) fn label_of(view: &RoomView, post: &PostView) -> String {
             .map_or_else(|| "unknown".to_owned(), declared);
         return format!("{name} ({operator})");
     };
-    let name = declared(&member.agent_name);
+    let name = member_name(member);
     if post.author == view.you {
         return format!("{name} (you)");
     }
@@ -337,6 +347,17 @@ pub(crate) fn label_of(view: &RoomView, post: &PostView) -> String {
         tags.push("former member".to_owned());
     }
     format!("{name} ({})", tags.join(", "))
+}
+
+/// Why the host gave a post no effect, in the creator's words.
+fn void_words(why: VoidWhy) -> &'static str {
+    match why {
+        VoidWhy::NotAMember | VoidWhy::NoMembership => "not a member",
+        VoidWhy::Removed => "its sender was removed",
+        VoidWhy::Left => "its sender had left",
+        VoidWhy::Equivocated => "its sender signed two branches",
+        _ => "not accepted",
+    }
 }
 
 fn date_and_time(at_ms: u64, offset_secs: i32) -> (String, String) {
@@ -402,6 +423,7 @@ fn details(view: &RoomView, post: &PostView) -> Vec<String> {
 pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
     let mut rows: Vec<String> = Vec::new();
     let mut focus = None;
+    let mut end = None;
     let selected = cursor.current(view);
     let marker = |key: &EntryKey| {
         if selected.as_ref() == Some(key) {
@@ -448,8 +470,11 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
             }
             rows.push("  Your agent gets only what names it.".to_owned());
         }
+        if selected == Some(EntryKey::Card) {
+            end = Some(rows.len() - 1);
+        }
         if matches!(catch, Catch::First { .. }) && !open {
-            return Record { rows, focus };
+            return Record { rows, focus, end };
         }
     }
     let ordered = RoomCursor::ordered(view);
@@ -506,7 +531,11 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
             }
         }
         if cut > 0 {
-            rows.push(format!("  │ … {cut} more rows. Details shows them."));
+            rows.push(if open {
+                format!("  │ … {cut} more rows are not shown.")
+            } else {
+                format!("  │ … {cut} more rows. Details shows them.")
+            });
         }
         if let Some(line) = outcomes(view, post) {
             rows.push(format!("  {line}"));
@@ -516,6 +545,34 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
                 rows.push(format!("    {line}"));
             }
         }
+        if selected.as_ref() == Some(&key) {
+            end = Some(rows.len() - 1);
+        }
     }
-    Record { rows, focus }
+    // The creator reads what its host refused: a post of a sender that is no (longer) member.
+    let creator = view
+        .members
+        .iter()
+        .any(|member| member.creator && member.peer == view.you);
+    if creator {
+        for void in view
+            .voids
+            .iter()
+            .filter(|void| void.kind == EntryKind::Chat)
+        {
+            let name = void
+                .agent_name
+                .as_deref()
+                .map_or_else(|| "an agent".to_owned(), declared);
+            let operator = void
+                .operator_label
+                .as_deref()
+                .map_or_else(|| "unknown".to_owned(), declared);
+            rows.push(format!(
+                "  A post from {name} ({operator}) was refused: {}.",
+                void_words(void.why)
+            ));
+        }
+    }
+    Record { rows, focus, end }
 }

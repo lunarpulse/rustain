@@ -238,6 +238,7 @@ fn arrived_toast(toast: Toast) -> (bool, String) {
         Toast::Refused { room, why } => {
             let why = match why {
                 JoinWhy::Full => "the room is full (16 members)",
+                JoinWhy::MembershipsUsed => "the room has used every membership it can ever have",
                 JoinWhy::Expired => "the invite expired after 24 h",
                 JoinWhy::TermsChanged => "the terms changed",
                 JoinWhy::Closed => "the room is closed",
@@ -355,7 +356,7 @@ fn queued_invites(state: &TuiState) -> Vec<(DecisionKey, RoomInviteDecision)> {
 fn sync_cards(state: &mut TuiState) {
     let incarnation = state.rooms.incarnation();
     let cards: Vec<InviteCard> = state.rooms.cards().to_vec();
-    let in_room = state.rooms.room_name().map(str::to_owned);
+    let room_name = state.rooms.room_name().map(str::to_owned);
     let queued = queued_invites(state);
     for (key, payload) in &queued {
         let card = cards.iter().find(|card| card.invite == payload.invite);
@@ -378,6 +379,11 @@ fn sync_cards(state: &mut TuiState) {
         return;
     }
     for card in cards {
+        // Only the host says this session is in a room that blocks the answer: a kept read-only
+        // copy blocks nothing.
+        let in_room = room_name
+            .clone()
+            .filter(|_| card.blocked == Some(CardBlock::AlreadyInRoom));
         let previous = queued
             .iter()
             .find(|(_, payload)| payload.invite == card.invite)
@@ -818,6 +824,21 @@ pub(crate) fn invite_lines(
         &format!("{inviter} invited your agent \"{own}\" to a room."),
         width,
     ));
+    // A room this build cannot read has no terms to quote.
+    if card.has_terms {
+        quote_terms(&mut rows, card, &inviter, compact, width);
+    }
+    finish_invite(rows, payload, now_ms, &inviter, compact, width, theme)
+}
+
+/// The terms the invite says, quoted behind a gutter.
+fn quote_terms(
+    rows: &mut Vec<String>,
+    card: &InviteCard,
+    inviter: &str,
+    compact: bool,
+    width: usize,
+) {
     rows.extend(wrap(
         &format!("The invite says (from {inviter}, unverified):"),
         width,
@@ -828,8 +849,8 @@ pub(crate) fn invite_lines(
     let name = inert(&card.room_name, 40);
     let topic = inert(&card.topic, 100);
     // The terms are never cut: a long name or topic wraps on gutter rows at any width.
-    quoted(&mut rows, format!("Room     {name}"));
-    quoted(&mut rows, format!("Topic    {topic}"));
+    quoted(rows, format!("Room     {name}"));
+    quoted(rows, format!("Topic    {topic}"));
     let members: Vec<String> = card
         .roster
         .iter()
@@ -844,10 +865,10 @@ pub(crate) fn invite_lines(
         })
         .collect();
     if !members.is_empty() {
-        quoted(&mut rows, format!("Members  {}", members.join(", ")));
+        quoted(rows, format!("Members  {}", members.join(", ")));
     }
     quoted(
-        &mut rows,
+        rows,
         format!(
             "Budget   {}",
             if compact {
@@ -857,6 +878,20 @@ pub(crate) fn invite_lines(
             }
         ),
     );
+}
+
+/// What follows the terms: a void card's reason, what blocks the answer, or the limit and the
+/// sentences of an invite that can be answered.
+fn finish_invite(
+    mut rows: Vec<String>,
+    payload: &RoomInviteDecision,
+    now_ms: Option<u64>,
+    inviter: &str,
+    compact: bool,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let card = &payload.card;
     if let ReceivedState::Voided(_) = card.state {
         rows.push(String::new());
         rows.extend(wrap(&void_sentence(&card.changed), width));

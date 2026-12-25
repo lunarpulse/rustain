@@ -1491,3 +1491,100 @@ async fn a_member_that_signs_two_branches_is_one_fork_for_everybody_whatever_the
         forked_feed(nx, ny, order).await;
     }
 }
+
+// ── a member's own leave, and the creator's removal, reach everybody who stays ───────────────
+
+fn is_current(node: &Node, room: &RoomId, whom: &PeerId) -> bool {
+    node.host
+        .read_room(room, |store| {
+            store.projected().current_member(whom).is_some()
+        })
+        .expect("the room is held")
+}
+
+#[tokio::test]
+async fn a_leave_is_handed_to_every_member_even_one_that_was_down_and_across_a_restart() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (rig.kira, rig.mina, rig.joon, rig.room);
+    settle(&[&kira, &mina, &joon]).await;
+    net.take_down(&joon.peer);
+
+    // Mina leaves; her pass hands the leave to Kira and finds Joon down.
+    let leave = mina.write(&room, Kind::Leave, serde_json::json!({}));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert!(!is_current(&kira, &room, &mina.peer));
+    assert!(is_current(&joon, &room, &mina.peer));
+    assert!(
+        net.count(&mina.peer, "heads") + net.count(&mina.peer, "pull") == 0
+            || mina.sync().next_delay().is_some(),
+        "the debt to Joon is a timer"
+    );
+
+    // Her host restarts, and the debt is found again from the room itself.
+    let mina = mina.restart(&net);
+    mina.sync().start().await;
+    mina.sync().settled().await;
+    assert!(is_current(&joon, &room, &mina.peer), "Joon is still down");
+    net.bring_up(&joon.peer);
+    mina.clock.advance(Duration::from_secs(61));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert!(!is_current(&joon, &room, &mina.peer));
+    assert!(
+        joon.host
+            .read_room(&room, |store| store.set().get(&leave.hash()).is_some())
+            .expect("held")
+    );
+
+    // Everybody has it: nothing is owed and no timer is kept.
+    mina.clock.advance(Duration::from_secs(600));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert_eq!(mina.sync().next_delay(), None);
+}
+
+#[tokio::test]
+async fn a_leave_that_only_one_member_holds_reaches_the_creator_through_that_members_statement() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&kira.peer);
+
+    mina.write(&room, Kind::Leave, serde_json::json!({}));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert!(!is_current(joon, &room, &mina.peer));
+    assert!(is_current(kira, &room, &mina.peer));
+
+    // Mina is gone for good; the creator comes back and hears it from Joon.
+    net.bring_up(&kira.peer);
+    for _ in 0..3 {
+        joon.clock.advance(Duration::from_secs(61));
+        kira.clock.advance(Duration::from_secs(61));
+        settle(&[joon, kira]).await;
+    }
+    assert!(!is_current(kira, &room, &mina.peer));
+}
+
+#[tokio::test]
+async fn a_removal_reaches_every_member_but_the_removed_one_need_not_know() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&mina.peer);
+
+    kira.write(&room, Kind::Remove, remove_body(&joon.peer));
+    settle(&[kira, joon]).await;
+    net.bring_up(&mina.peer);
+    for _ in 0..3 {
+        kira.clock.advance(Duration::from_secs(61));
+        mina.clock.advance(Duration::from_secs(61));
+        settle(&[kira, mina]).await;
+    }
+    assert!(!is_current(mina, &room, &joon.peer));
+    assert!(!is_current(kira, &room, &joon.peer));
+}

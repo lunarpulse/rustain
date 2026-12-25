@@ -11,6 +11,9 @@
 //! (decisions are the writer's alone). A peer attachment is told nothing at all: the daemon
 //! refuses it before it asks for a view.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+
 use serde::{Deserialize, Serialize};
 
 use super::act::PairedPeer;
@@ -20,7 +23,7 @@ use super::fold::{
 };
 use super::object::{Actor, Budget, EntryHash, RefusalReason, RoomId, VerifiedEntry};
 use super::profile::{Kind, Profile};
-use super::wire::ChangedTerms;
+use super::wire::{ChangedTerms, Terms};
 use super::{ReceivedInvite, ReceivedState, SentState};
 use crate::domain::models::PeerId;
 
@@ -59,6 +62,12 @@ pub struct MemberView {
     pub operator_label: String,
     pub own_limit: Budget,
     pub creator: bool,
+    /// The viewer's own pin alias for this member, when the viewer is paired with it. Read from
+    /// the roster at view time, never from the record: a member's declared names are its own
+    /// claim, the alias is the viewer's (AD-2803). `None` for a member the viewer did not pair
+    /// with.
+    #[serde(default)]
+    pub alias: Option<String>,
     pub state: MemberStateView,
     /// Who invited this member ("introduced by"); the creator has none.
     pub introduced_by: Option<PeerId>,
@@ -165,9 +174,17 @@ pub struct InviteCard {
     pub expires_ms: u64,
     pub state: ReceivedState,
     pub blocked: Option<CardBlock>,
+    /// Whether the card carries the room's terms. A card of a room that needs a newer rustain
+    /// holds none: nothing of it was decoded, so `room_name`, `topic` and `budget` are empty.
+    #[serde(default = "terms_known")]
+    pub has_terms: bool,
     /// Which terms changed, on a card the inviter voided by changing them.
     #[serde(default)]
     pub changed: ChangedTerms,
+}
+
+fn terms_known() -> bool {
+    true
 }
 
 fn declared(agent_name: &str, domain: &str, operator_label: &str) -> DeclaredLabels {
@@ -209,6 +226,19 @@ impl InviteCard {
                 }
             })
             .collect();
+        // A newer room's card holds no terms, whatever was stored.
+        let shown_terms = if invite.newer.is_some() {
+            Terms {
+                name: String::new(),
+                topic: String::new(),
+                budget: Budget {
+                    tokens: None,
+                    cost_micros: None,
+                },
+            }
+        } else {
+            invite.terms.clone()
+        };
         let blocked = if invite.newer.is_some() {
             Some(CardBlock::NewerRustain)
         } else if in_room {
@@ -221,9 +251,9 @@ impl InviteCard {
         Self {
             invite: invite.hash,
             room: invite.room,
-            room_name: invite.terms.name.clone(),
-            topic: invite.terms.topic.clone(),
-            budget: invite.terms.budget,
+            room_name: shown_terms.name.clone(),
+            topic: shown_terms.topic.clone(),
+            budget: shown_terms.budget,
             inviter: CardInviter {
                 peer: invite.from.clone(),
                 alias: alias_in(paired, &invite.from),
@@ -239,6 +269,7 @@ impl InviteCard {
             expires_ms: invite.received_at_ms.saturating_add(INVITE_LIFETIME_MS),
             state: invite.state,
             blocked,
+            has_terms: invite.newer.is_none(),
             changed: invite.changed,
         }
     }
@@ -383,6 +414,13 @@ pub struct VoidView {
     pub entry: EntryHash,
     pub kind: EntryKind,
     pub author: PeerId,
+    /// The author's declared agent name, for a void `chat`: from the membership the author
+    /// held, `None` when it never held one (and for every other kind).
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    /// The author's declared operator label, under the same rule as `agent_name`.
+    #[serde(default)]
+    pub operator_label: Option<String>,
     pub why: VoidWhy,
     /// The entry that voided it, when there is one.
     pub by: Option<EntryHash>,
@@ -412,6 +450,51 @@ pub struct RoomView {
     pub voids: Vec<VoidView>,
 }
 
+/// Every entry of `set` in one order that every host computes alike from the same set: causal
+/// order first (an entry follows everything it names in `prev` and `deps`), and only between
+/// entries neither of which is in the other's past the author's declared clock, then the hash.
+/// A clock that steps back or a back-dated post cannot put an entry before one in its past.
+fn causal_rank(set: &VerifiedSet) -> HashMap<EntryHash, usize> {
+    let mut waiting: HashMap<EntryHash, usize> = HashMap::new();
+    let mut followers: HashMap<EntryHash, Vec<EntryHash>> = HashMap::new();
+    let mut clock: HashMap<EntryHash, u64> = HashMap::new();
+    let held: BTreeSet<EntryHash> = set.iter().map(VerifiedEntry::hash).collect();
+    for entry in set.iter() {
+        let hash = entry.hash();
+        clock.insert(hash, entry.entry().at_ms);
+        let before: BTreeSet<EntryHash> = entry
+            .entry()
+            .prev
+            .iter()
+            .chain(entry.entry().deps.iter())
+            .filter(|named| held.contains(*named))
+            .copied()
+            .collect();
+        waiting.insert(hash, before.len());
+        for named in before {
+            followers.entry(named).or_default().push(hash);
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<(u64, EntryHash)>> = waiting
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(hash, _)| Reverse((clock[hash], *hash)))
+        .collect();
+    let mut rank = HashMap::with_capacity(held.len());
+    while let Some(Reverse((_, hash))) = ready.pop() {
+        rank.insert(hash, rank.len());
+        for follower in followers.get(&hash).into_iter().flatten() {
+            if let Some(count) = waiting.get_mut(follower) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(Reverse((clock[follower], *follower)));
+                }
+            }
+        }
+    }
+    rank
+}
+
 impl RoomView {
     /// The view of the room `set` holds, as `projection` folds it, for `audience`.
     #[must_use]
@@ -432,6 +515,7 @@ impl RoomView {
                 operator_label: member.descriptor.operator_label.clone(),
                 own_limit: member.descriptor.own_limit,
                 creator: member.joined.is_none(),
+                alias: None,
                 state: match member.state {
                     MemberState::Current => MemberStateView::Current,
                     MemberState::Left { .. } => MemberStateView::Left,
@@ -452,7 +536,7 @@ impl RoomView {
             })
             .collect();
         let waiting = open.len();
-        let posts = projection
+        let posts: Vec<PostView> = projection
             .posts()
             .iter()
             .filter(|post| post.status == EntryStatus::Valid)
@@ -483,18 +567,37 @@ impl RoomView {
                 }
             })
             .collect();
+        let mut posts = posts;
+        let rank = causal_rank(set);
+        posts.sort_by_key(|post| rank.get(&post.entry).copied().unwrap_or(usize::MAX));
         let mut voided: Vec<(u64, VoidView)> = set
             .iter()
             .filter_map(|entry| {
                 let EntryStatus::Void(found) = projection.status(&entry.hash())? else {
                     return None;
                 };
+                let chat = entry.entry().kind == Kind::Chat;
+                // A refused post is the creator's to see, named by what its author declared.
+                if chat && !(audience == ViewAudience::Writer && projection.creator() == you) {
+                    return None;
+                }
+                let author = chat
+                    .then(|| {
+                        projection
+                            .members()
+                            .iter()
+                            .find(|member| member.peer == entry.entry().author)
+                    })
+                    .flatten();
                 Some((
                     entry.entry().at_ms,
                     VoidView {
                         entry: entry.hash(),
                         kind: entry.entry().kind.into(),
                         author: entry.entry().author.clone(),
+                        agent_name: author.map(|member| member.descriptor.agent_name.clone()),
+                        operator_label: author
+                            .map(|member| member.descriptor.operator_label.clone()),
                         why: found.reason.into(),
                         by: found.by,
                     },
@@ -513,6 +616,8 @@ impl RoomView {
                     entry: invite.entry,
                     kind: EntryKind::Invite,
                     author: invite.inviter.clone(),
+                    agent_name: None,
+                    operator_label: None,
                     why: found.reason.into(),
                     by: found.by,
                 },
@@ -565,3 +670,7 @@ impl RoomView {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod tests;

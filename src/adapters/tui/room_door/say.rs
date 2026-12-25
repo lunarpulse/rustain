@@ -230,7 +230,7 @@ impl RoomDoor {
         }
         Some(format!(
             "{} ({})",
-            crate::adapters::tui::room_record::declared(&member.agent_name),
+            crate::adapters::tui::room_record::member_name(member),
             tags.join(", ")
         ))
     }

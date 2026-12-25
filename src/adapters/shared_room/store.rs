@@ -488,6 +488,37 @@ impl RoomStore {
         sync_dir(&room_dir)
     }
 
+    /// Release `session` from the kept copy of `room`: the copy stays on disk, verified and
+    /// readable by its room ID, but no session is bound to it any more, so the session may
+    /// join another room. The copy's record is not touched. Releasing a session the room is not
+    /// bound to does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The session is invalid; the room is not here or cannot be read; the binding cannot be
+    /// written.
+    pub(super) fn release(data_dir: &Path, room: &RoomId, session: &str) -> Result<(), StoreError> {
+        check_session(session)?;
+        let rooms = data_dir.join(ROOMS_DIR);
+        let _binding = lock(&rooms.join(BINDING_LOCK))?;
+        let room_dir = rooms.join(room.to_hex());
+        if !check_dir_opt(&room_dir)? {
+            return Err(StoreError::NotFound(*room));
+        }
+        let _room_lock = lock(&room_dir.join(ROOM_LOCK))?;
+        let local = read_local(&room_dir)?;
+        if local.session != session {
+            return Ok(());
+        }
+        let body = serde_json::to_string(&LocalState {
+            session: released_session(room),
+            version: local.version,
+        })
+        .map_err(|error| StoreError::Write(error.to_string()))?;
+        write_atomically(&room_dir.join(LOCAL_FILE), "local", &body).map_err(StoreError::Write)?;
+        sync_dir(&room_dir)
+    }
+
     fn create_inner(
         data_dir: &Path,
         session: &str,
@@ -891,8 +922,12 @@ impl RoomStore {
         for entry in &journal.parks {
             let body = std::str::from_utf8(entry.bytes())
                 .map_err(|_| StoreError::Write("an entry is not UTF-8".to_owned()))?;
-            write_atomically(&pending_dir.join(format!("{}.json", entry.hash())), "pending", body)
-                .map_err(StoreError::Write)?;
+            write_atomically(
+                &pending_dir.join(format!("{}.json", entry.hash())),
+                "pending",
+                body,
+            )
+            .map_err(StoreError::Write)?;
         }
         if !journal.parks.is_empty() {
             sync_dir(&pending_dir)?;
@@ -916,7 +951,9 @@ impl RoomStore {
                         !unflushed.contains(cause) || in_round.get(cause) == Some(&file)
                     });
                 if ready {
-                    run.entry(file.clone()).or_default().extend_from_slice(&op.line);
+                    run.entry(file.clone())
+                        .or_default()
+                        .extend_from_slice(&op.line);
                     in_round.insert(op.hash, file);
                 } else {
                     closed.insert(file);
@@ -1212,10 +1249,7 @@ impl RoomStore {
         let mut line = entry.bytes().to_vec();
         line.push(b'\n');
         let (dir, name) = match place {
-            Place::Main => (
-                self.room_dir.join(FEEDS_DIR),
-                entry.feed_key().file_name(),
-            ),
+            Place::Main => (self.room_dir.join(FEEDS_DIR), entry.feed_key().file_name()),
             Place::Fork => (self.room_dir.clone(), FORKS_FILE.to_owned()),
         };
         if let Some(journal) = &mut self.journal {
@@ -1293,6 +1327,12 @@ fn append_unsynced(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool, StoreEr
     file.write_all(bytes).map_err(io("appending to a feed"))?;
     sync_file(&file, "syncing a feed")?;
     Ok(fresh)
+}
+
+/// The binding a released copy holds in place of a session: no session has this name, so a copy
+/// bound to it is bound to nobody.
+fn released_session(room: &RoomId) -> String {
+    format!("released:{}", room.to_hex())
 }
 
 fn remove_stale(staging: &Path) -> Result<(), StoreError> {

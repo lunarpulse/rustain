@@ -527,7 +527,8 @@ fn refusal_reason(reason: JoinRefusal) -> Option<RefusalReason> {
     match reason {
         JoinRefusal::Expired => Some(RefusalReason::Expired),
         JoinRefusal::TermsChanged => Some(RefusalReason::TermsChanged),
-        JoinRefusal::RoomFull => Some(RefusalReason::RoomFull),
+        // The signed set has no lifetime-cap reason; the closest it names is a full room.
+        JoinRefusal::RoomFull | JoinRefusal::TooManyMemberships => Some(RefusalReason::RoomFull),
         JoinRefusal::NotAuthority => Some(RefusalReason::NotAuthority),
         JoinRefusal::Archived | JoinRefusal::Ended => None,
     }
@@ -538,7 +539,8 @@ fn refusal_reason(reason: JoinRefusal) -> Option<RefusalReason> {
 fn void_refusal(reason: VoidReason) -> Option<JoinRefusal> {
     match reason {
         VoidReason::TermsChanged(_) => Some(JoinRefusal::TermsChanged),
-        VoidReason::RoomFull | VoidReason::TooManyMemberships => Some(JoinRefusal::RoomFull),
+        VoidReason::RoomFull => Some(JoinRefusal::RoomFull),
+        VoidReason::TooManyMemberships => Some(JoinRefusal::TooManyMemberships),
         VoidReason::NotAuthority => Some(JoinRefusal::NotAuthority),
         _ => None,
     }
@@ -1190,11 +1192,13 @@ impl RoomJoin {
             return Err(RoomRefusal::InviteNotOpen);
         }
         check_session(session).map_err(|_| RoomRefusal::NoSession)?;
-        // A session whose room this host keeps after leaving it may join that room again.
-        let rejoin = matches!(
-            bound_room(self.host.data_dir(), session),
-            Ok(Some(kept)) if kept == stored.room && self.is_former_member(&kept)
-        );
+        // A session that shows the copy of a room this host left may answer an invite: of that
+        // room, which the new membership takes over, or of another, which releases the session
+        // from the kept copy when the join lands.
+        let kept_copy = match bound_room(self.host.data_dir(), session) {
+            Ok(Some(kept)) if self.is_former_member(&kept) => Some(kept),
+            _ => None,
+        };
         let entry = unb64(&stored.invite)
             .and_then(|bytes| verify_entry(&bytes).ok())
             .ok_or(RoomRefusal::Internal)?;
@@ -1227,7 +1231,7 @@ impl RoomJoin {
         self.book
             .update(|file| {
                 let taken = match scan(&rooms, &session_owned)? {
-                    Some(kept) => !(rejoin && kept == stored.room),
+                    Some(kept) => kept_copy != Some(kept),
                     None => false,
                 };
                 if taken
@@ -1995,6 +1999,20 @@ impl RoomJoin {
                     },
                 )?;
                 self.host.forget_room(&held);
+            }
+            // The session still shows the kept copy of another room it left: that copy is
+            // released (it stays on disk), and the room of the join takes the session.
+            Err(StoreError::AlreadyBound(held)) if self.is_former_member(&held) => {
+                RoomStore::release(self.host.data_dir(), &held, session).map_err(|error| {
+                    tracing::warn!(%error, "shared room: the kept room could not be released");
+                    LinkRefusal::NotAuthorized
+                })?;
+                self.host.forget_room(&held);
+                RoomStore::create_joined(self.host.data_dir(), session, &genesis, &stored.hash)
+                    .map_err(|error| {
+                        tracing::warn!(%error, "shared room: the room of a confirmed join could not be made");
+                        LinkRefusal::NotAuthorized
+                    })?;
             }
             Err(error) => {
                 tracing::warn!(%error, "shared room: the room of a confirmed join could not be made");

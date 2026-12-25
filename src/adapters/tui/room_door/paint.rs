@@ -13,8 +13,9 @@ use super::form::{Field, Form};
 use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
-    EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_MEMBERS, MemberStateView, MemberView,
-    ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience, VoidWhy,
+    EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_MEMBERS, MemberStateView,
+    MemberView, ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience,
+    VoidWhy,
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
@@ -31,6 +32,8 @@ pub(super) struct Sheet {
     pub foot: Vec<String>,
     pub body: Vec<String>,
     pub focus: Option<usize>,
+    /// The last body row of the focused entry: it is kept in view whole when it fits.
+    pub focus_end: Option<usize>,
     pub rail: Vec<String>,
 }
 
@@ -38,6 +41,22 @@ pub(super) struct Sheet {
 pub(super) enum MemberRow<'a> {
     Member(&'a MemberView),
     Invite(&'a SentInviteView),
+}
+
+/// What names a row across refreshes: a member's peer, or an invite's hash.
+#[derive(PartialEq, Eq)]
+pub(super) enum RowId {
+    Member(PeerId),
+    Invite(EntryHash),
+}
+
+impl MemberRow<'_> {
+    pub(super) fn id(&self) -> RowId {
+        match self {
+            Self::Member(member) => RowId::Member(member.peer.clone()),
+            Self::Invite(sent) => RowId::Invite(sent.invite),
+        }
+    }
 }
 
 pub(super) fn member_rows(view: &RoomView) -> Vec<MemberRow<'_>> {
@@ -114,6 +133,7 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
             foot: Vec::new(),
             body,
             focus: None,
+            focus_end: None,
             rail: vec![back],
         };
     };
@@ -137,6 +157,7 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
             foot: Vec::new(),
             body,
             focus: None,
+            focus_end: None,
             rail: vec![back],
         };
     }
@@ -216,6 +237,7 @@ fn door_sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> 
         foot: Vec::new(),
         body,
         focus: None,
+        focus_end: None,
         rail: rail_rows,
     }
 }
@@ -230,7 +252,7 @@ fn notice_text(notice: &Notice) -> String {
         ),
         Notice::Refused(reason) => reason.words().to_owned(),
         Notice::InviteRefused { who, reason } => {
-            format!("{} was not invited. {}", inert(who, 24), reason.words())
+            format!("{} was not invited. {}", room_record::declared(who), reason.words())
         }
         Notice::Withdrawn(room) => withdrawn_words(room),
         Notice::Plain(text) => text.clone(),
@@ -317,16 +339,17 @@ fn waiting_sheet(
         foot: Vec::new(),
         body,
         focus: None,
+        focus_end: None,
         rail: rail_rows,
     }
 }
 
 fn name_of(member: &MemberView) -> String {
-    inert(&member.agent_name, 24)
+    room_record::member_name(member)
 }
 
 fn operator_of(member: &MemberView) -> String {
-    inert(&member.operator_label, 24)
+    room_record::declared(&member.operator_label)
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -371,6 +394,10 @@ fn invite_state(view: &RoomView, sent: &SentInviteView, time: Option<String>) ->
         SentState::Refused(InviteRefusal::RoomFull) => {
             "accepted, but joining was refused: the room is full".to_owned()
         }
+        SentState::Refused(InviteRefusal::TooManyMemberships) => {
+            "accepted, but joining was refused: the room has used every membership it can ever have"
+                .to_owned()
+        }
         SentState::Refused(InviteRefusal::Expired) | SentState::Expired => {
             "invite expired after 24 h".to_owned()
         }
@@ -402,7 +429,7 @@ fn void_reason(view: &RoomView, sent: &SentInviteView) -> &'static str {
 fn invite_label(sent: &SentInviteView) -> String {
     sent.alias
         .as_deref()
-        .map_or_else(|| "paired agent".to_owned(), |alias| inert(alias, 24))
+        .map_or_else(|| "paired agent".to_owned(), room_record::declared)
 }
 
 /// The chip line: up to four names, then `+N`.
@@ -583,10 +610,12 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
     body.push(budget_line(view));
     body.extend(events(view, width));
     let record = room_record::record(view, &door.cursor, width);
+    let mut focus_end = None;
     if !door.members_open
         && let Some(at) = record.focus
     {
         focus = Some(body.len() + at);
+        focus_end = record.end.map(|end| body.len() + end);
     }
     body.extend(record.rows);
     if !door.writer && door.waiting > 0 {
@@ -608,6 +637,7 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
         foot,
         body,
         focus,
+        focus_end,
         rail,
     }
 }
@@ -628,7 +658,14 @@ fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
             width,
         ));
     }
-    let tail = |text: &str, room: usize| geom::clip_tail(text, room).to_owned();
+    // A draft longer than the row shows its end, and a mark says its beginning is not shown.
+    let tail = |text: &str, room: usize| {
+        if geom::cells(text) <= room {
+            text.to_owned()
+        } else {
+            format!("…{}", geom::clip_tail(text, room.saturating_sub(1)))
+        }
+    };
     rows.push(if say.sending.is_some() {
         "Sending...".to_owned()
     } else if say.writing {
@@ -796,12 +833,14 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
     let value_width = width.saturating_sub(14).clamp(8, 56);
     let roomy = height >= 22;
     let mut body = vec!["Room > New room".to_owned()];
-    // What is happening, or what went wrong, is read first.
+    // What is happening, or what went wrong, stays pinned in sight whichever field has the
+    // focus.
+    let mut head = Vec::new();
     if form.creating {
-        body.push("Creating...".to_owned());
+        head.push("Creating...".to_owned());
     }
     if let Some(error) = &form.error {
-        body.extend(wrap(error, width));
+        head.extend(wrap(error, width));
     }
     if roomy {
         body.push(String::new());
@@ -910,10 +949,11 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
     );
     Sheet {
         title: "New room",
-        head: Vec::new(),
+        head,
         foot: Vec::new(),
         body,
         focus: Some(focus),
+        focus_end: None,
         rail: vec![
             first,
             format!(
@@ -956,8 +996,20 @@ pub(super) fn render(area: Rect, buf: &mut Buffer, sheet: &Sheet) {
     let room = spare - foot_rows - head_rows;
     // A row wider than the box wraps under its own indent; nothing is cut without a mark.
     let (body, focus) = expand(&sheet.body, sheet.focus, width);
-    let first = match focus {
-        Some(focus) if focus >= room => focus + 1 - room,
+    // The focused entry is shown whole when it fits. When it is taller than the body it starts
+    // on the first row and its last row says how many rows are below.
+    let end = sheet.focus_end.map(|end| {
+        let upto = sheet.body.get(..=end).unwrap_or(&sheet.body);
+        expand(upto, None, width).0.len().saturating_sub(1)
+    });
+    let mut cut_below = 0;
+    let first = match (focus, end) {
+        (Some(start), Some(end)) if end + 1 - start.min(end) > room => {
+            cut_below = end + 2 - (start + room);
+            start
+        }
+        (Some(_), Some(end)) if end >= room => end + 1 - room,
+        (Some(focus), _) if focus >= room => focus + 1 - room,
         _ => 0,
     };
     let plain = Style::default();
@@ -970,10 +1022,20 @@ pub(super) fn render(area: Rect, buf: &mut Buffer, sheet: &Sheet) {
     for text in head.iter().take(head_rows) {
         put(buf, text, plain);
     }
-    let shown: Vec<&String> = body.iter().skip(first).take(room).collect();
-    let painted = shown.len();
+    let mark = format!("  … {cut_below} more rows below. A taller window shows them.");
+    let take = if cut_below > 0 {
+        room.saturating_sub(1)
+    } else {
+        room
+    };
+    let shown: Vec<&String> = body.iter().skip(first).take(take).collect();
+    let mut painted = shown.len();
     for text in shown {
         put(buf, text, if text.starts_with("> ") { bold } else { plain });
+    }
+    if cut_below > 0 && room > 0 {
+        put(buf, &mark, plain);
+        painted += 1;
     }
     for _ in painted..room {
         put(buf, "", plain);

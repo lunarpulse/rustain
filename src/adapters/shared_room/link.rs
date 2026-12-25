@@ -40,7 +40,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::admission::{PermitScope, RoomPermit};
-use super::fold::Member;
+use super::fold::{Member, MemberState};
 use super::invites::{InviteBook, InviteRefusal, ReceivedState};
 use super::join::RoomJoin;
 use super::local::{RoomHost, RoomRefusal};
@@ -128,6 +128,9 @@ pub struct RouteAsk {
     /// The invite an invite, void, answer or join-result frame is about; `None` for any other
     /// frame.
     pub invite: Option<EntryHash>,
+    /// The frame is a push: the one frame a member that left may still send, to hand over its
+    /// `leave`.
+    pub handover: bool,
 }
 
 impl RouteAsk {
@@ -145,6 +148,7 @@ impl RouteAsk {
             room: request.room,
             to: request.to.clone(),
             invite,
+            handover: matches!(request.op, RoomOp::Push { .. }),
         }
     }
 }
@@ -678,7 +682,14 @@ fn resolve(
 ) -> Result<RoomRoute, SendError> {
     let projection = store.projection();
     if projection.current_member(local).is_none() {
-        return Err(SendError::NotMember);
+        // A member that left may push its last entries to the members that remain, and nothing
+        // else.
+        let left = projection.members().iter().any(|member| {
+            member.peer == *local && matches!(member.state, MemberState::Left { .. })
+        });
+        if !(ask.handover && left && projection.current_member(&ask.to).is_some()) {
+            return Err(SendError::NotMember);
+        }
     }
     let (key, relay) = if let Some(member) = projection.current_member(&ask.to) {
         let (key, recorded) = recorded(store, member).ok_or(SendError::NoRoute)?;

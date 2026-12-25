@@ -79,6 +79,7 @@ fn invite_card() -> InviteCard {
         state: ReceivedState::Open,
         blocked: None,
         changed: ChangedTerms::default(),
+        has_terms: true,
     }
 }
 
@@ -243,6 +244,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         creator,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
+        alias: None,
     }
 }
 

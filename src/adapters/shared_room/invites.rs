@@ -65,6 +65,7 @@ pub enum InviteRefusal {
     Ended,
     NotAuthority,
     RoomFull,
+    TooManyMemberships,
 }
 
 /// How an invitee said no.
@@ -102,6 +103,7 @@ impl From<JoinRefusal> for InviteRefusal {
             JoinRefusal::Ended => Self::Ended,
             JoinRefusal::NotAuthority => Self::NotAuthority,
             JoinRefusal::RoomFull => Self::RoomFull,
+            JoinRefusal::TooManyMemberships => Self::TooManyMemberships,
         }
     }
 }
@@ -115,6 +117,7 @@ impl From<InviteRefusal> for JoinRefusal {
             InviteRefusal::Ended => Self::Ended,
             InviteRefusal::NotAuthority => Self::NotAuthority,
             InviteRefusal::RoomFull => Self::RoomFull,
+            InviteRefusal::TooManyMemberships => Self::TooManyMemberships,
         }
     }
 }

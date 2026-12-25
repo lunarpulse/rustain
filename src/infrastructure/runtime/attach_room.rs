@@ -81,6 +81,17 @@ impl AttachedRoom {
         }
     }
 
+    /// This connection has attached: tell the door, and send what it asked for now, so a card
+    /// that arrived while nobody was attached shows without a key being pressed first.
+    pub(crate) fn attach(
+        state: &mut TuiState,
+        writer: bool,
+        frame_tx: &mpsc::UnboundedSender<ClientFrame>,
+    ) {
+        state.rooms.attach(writer);
+        Self::pump(state, frame_tx);
+    }
+
     /// Bring the Needs-you cards in line with the door and send what they queued, once.
     pub(crate) fn pump(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) {
         for frame in pump(state) {
@@ -184,7 +195,19 @@ impl AttachedRoom {
         }
         if state.rooms.pane() == Some(RoomPane::Form) {
             state.last_printable_at = Some(state.notifications.now());
-            for c in text.chars().filter(|c| !c.is_control()) {
+            // A line break is a space: two words never glue together.
+            let flat = text.replace("\r\n", "\n");
+            for c in flat
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .filter(|c| !c.is_control())
+            {
                 self.run(state, frame_tx, RoomCmd::Char(c));
             }
             Self::pump(state, frame_tx);

@@ -184,3 +184,68 @@ async fn an_approval_arriving_while_a_topic_is_typed_waits() {
     );
     assert_eq!(rig.pane(), Some(RoomPane::Form));
 }
+
+/// A writer that attaches asks for its invites at once: the frame is on the wire before any
+/// key or frame arrives, and a watcher sends nothing.
+#[test]
+fn attaching_sends_the_invite_list_without_waiting_for_a_key() {
+    use super::attach_loop::attach_room::AttachedRoom;
+    use crate::adapters::shared_room::InviteAction;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = TuiState::new(80, 24);
+    AttachedRoom::attach(&mut state, true, &tx);
+    let frame = rx.try_recv().expect("the list is asked at once");
+    assert!(matches!(
+        frame,
+        ClientFrame::RoomInvite {
+            action: InviteAction::ListInvites
+        }
+    ));
+    assert!(rx.try_recv().is_err(), "once");
+    let mut watcher = TuiState::new(80, 24);
+    AttachedRoom::attach(&mut watcher, false, &tx);
+    assert!(rx.try_recv().is_err(), "a watcher asks nothing");
+}
+
+/// A pasted line break is a space in the field: two lines never glue into one word.
+#[tokio::test]
+async fn a_paste_with_a_line_break_keeps_the_words_apart() {
+    use crate::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
+    use crate::adapters::shared_room::{RoomRefusal, RoomsLayer, RoomsSwitch};
+    let mut rig = Rig::new(false);
+    rig.ctrl('x').await;
+    rig.ch('o').await;
+    rig.state.rooms.apply(&DaemonFrame::RoomsSwitchResult {
+        outcome: SwitchOutcome::Switch {
+            switch: RoomsSwitch {
+                enabled: true,
+                layer: RoomsLayer::User,
+                config_path: None,
+            },
+        },
+    });
+    rig.state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::Refused {
+            reason: RoomRefusal::NotInRoom,
+        },
+    });
+    rig.ch('n').await;
+    rig.paste("fix\r\nthe\nbug").await;
+    let draw = rig.state.rooms.pane();
+    assert_eq!(draw, Some(RoomPane::Form));
+    let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 80, 24));
+    rig.state.rooms.draw(
+        ratatui::layout::Rect::new(0, 0, 80, 24),
+        &mut buf,
+        &crate::adapters::tui::keymap::KeyHints::default(),
+    );
+    let text: String = (0..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| buf[(x, y)].symbol().to_owned())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("fix the bug"), "{text}");
+}

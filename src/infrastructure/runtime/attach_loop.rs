@@ -2243,7 +2243,7 @@ pub async fn run_attached(
     // Story 26.3 — the paired conversation: its requests are frames the daemon judges at
     // dispatch (writer lease, same host); a read-only client holds no drafts it can send.
     crate::adapters::tui::conversation_ui::set_writer(&mut state, !read_only);
-    state.rooms.attach(!read_only);
+    attach_room::AttachedRoom::attach(&mut state, !read_only, &frame_tx);
     if read_only {
         // AC6 #2 — one-time, never-silent notice.
         notifications::info(

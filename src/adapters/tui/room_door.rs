@@ -115,6 +115,8 @@ pub enum Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinWhy {
     Full,
+    /// The room has used every membership it can ever have.
+    MembershipsUsed,
     Expired,
     TermsChanged,
     Closed,
@@ -403,18 +405,26 @@ impl RoomDoor {
                 self.set_writer(true);
                 self.take_cards(cards.clone());
                 // What the invites sent from an open room say changed with them.
-                if self.open && matches!(self.room, Room::In(_)) {
-                    let read = self.read_room();
-                    self.outbox.push(read);
-                }
+                self.reread_when_open();
                 true
             }
             DaemonFrame::RoomInviteNotice { waiting } => {
                 self.set_writer(false);
                 self.waiting = *waiting;
+                // The host sends it again when the room changes: an observer's open door reads
+                // the room (with an observer's content) as the writer's does.
+                self.reread_when_open();
                 true
             }
             _ => false,
+        }
+    }
+
+    /// What the host pushed says the room may have changed: an open door asks for it again.
+    fn reread_when_open(&mut self) {
+        if self.open && self.enabled() {
+            let read = self.read_room();
+            self.outbox.push(read);
         }
     }
 
@@ -488,7 +498,12 @@ impl RoomDoor {
             }
             // An act that was refused leaves the room as it was: the refusal is not a fact
             // about the room.
-            RoomOutcome::Refused { .. } if !matches!(expected, Expect::Read) => {}
+            // The one thing it does say is that this connection no longer writes.
+            RoomOutcome::Refused { reason } if !matches!(expected, Expect::Read) => {
+                if matches!(reason, RoomRefusal::NotWriter) {
+                    self.set_writer(false);
+                }
+            }
             RoomOutcome::Refused { reason } => {
                 self.room = match reason {
                     RoomRefusal::NotInRoom => Room::None,
@@ -506,9 +521,20 @@ impl RoomDoor {
         }
     }
 
+    /// The new view is about to replace the held one: the selected member or invite stays
+    /// selected whatever moved above it, and the index is kept in range otherwise.
     fn clamp_selection(&mut self, view: &RoomView) {
-        let rows = paint::member_rows(view).len();
-        self.selected = self.selected.min(rows.saturating_sub(1));
+        let held = match &self.room {
+            Room::In(old) => paint::member_rows(old)
+                .get(self.selected)
+                .map(paint::MemberRow::id),
+            _ => None,
+        };
+        let rows = paint::member_rows(view);
+        if let Some(at) = held.and_then(|id| rows.iter().position(|row| row.id() == id)) {
+            self.selected = at;
+        }
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
     }
 
     fn on_created(&mut self, outcome: &CreateRoomOutcome) {
@@ -605,6 +631,11 @@ impl RoomDoor {
                     self.attach_lists -= 1;
                 } else if matches!(reason, RoomRefusal::NotWriter) {
                     self.set_writer(false);
+                } else if let Some(Pending::Answer(invite)) = self.pending.front().cloned() {
+                    // The card whose answer it was shows it, whatever else is open.
+                    self.pending.pop_front();
+                    self.notice = Some(Notice::Refused(*reason));
+                    self.answer_refusals.push((invite, *reason));
                 } else if let Some(form) = &mut self.form {
                     form.error = Some(reason.words().to_owned());
                 } else if let Some(Pending::Invite(who)) = self.pending.front().cloned() {
@@ -618,11 +649,6 @@ impl RoomDoor {
                     self.outbox.push(read);
                 } else {
                     self.notice = Some(Notice::Refused(*reason));
-                    // The card whose answer it was shows it; no other does.
-                    if let Some(Pending::Answer(invite)) = self.pending.front().cloned() {
-                        self.pending.pop_front();
-                        self.answer_refusals.push((invite, *reason));
-                    }
                 }
             }
         }
@@ -844,6 +870,7 @@ fn join_why(why: crate::adapters::shared_room::InviteRefusal) -> JoinWhy {
     use crate::adapters::shared_room::InviteRefusal;
     match why {
         InviteRefusal::RoomFull => JoinWhy::Full,
+        InviteRefusal::TooManyMemberships => JoinWhy::MembershipsUsed,
         InviteRefusal::Expired => JoinWhy::Expired,
         InviteRefusal::TermsChanged => JoinWhy::TermsChanged,
         InviteRefusal::Archived | InviteRefusal::Ended => JoinWhy::Closed,

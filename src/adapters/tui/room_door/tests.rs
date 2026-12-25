@@ -52,6 +52,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         creator,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
+        alias: None,
     }
 }
 
@@ -544,6 +545,8 @@ fn the_members_block_says_where_each_invite_stands_in_its_own_words() {
             budget: true,
         },
         by: None,
+        agent_name: None,
+        operator_label: None,
     }];
     let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
     door.on_key(RoomCmd::Members);
@@ -661,6 +664,7 @@ fn card(n: u8, state: ReceivedState) -> InviteCard {
         state,
         blocked: None,
         changed: ChangedTerms::default(),
+        has_terms: true,
     }
 }
 
@@ -695,6 +699,7 @@ fn waiting_door_at(clock: Arc<MockClock>) -> RoomDoor {
     door.apply(&DaemonFrame::RoomInvites {
         cards: vec![card(9, ReceivedState::Waiting)],
     });
+    door.take_outbox();
     door
 }
 
@@ -1509,4 +1514,318 @@ fn a_confirmed_join_in_the_frames_the_host_sends_opens_the_room() {
     });
     assert_says(&door, &["Room > auth-flow"]);
     assert_silent(&door, &["still waits"]);
+}
+
+// ── The second review: the screen of the record ──────────────────────────────────────────
+
+const ALL_SIZES: [(u16, u16); 3] = [(60, 16), (80, 24), (120, 36)];
+
+fn many_posts(count: u8) -> Vec<PostView> {
+    (1..=count)
+        .map(|n| post(n, 1, u64::from(n), &format!("text of post {n}")))
+        .collect()
+}
+
+#[test]
+fn the_selected_post_is_shown_with_its_text_when_the_record_is_longer_than_the_screen() {
+    let room = with_posts(three(2), many_posts(9));
+    let mut door = looked_door(room);
+    for step in 0..9 {
+        for (width, height) in ALL_SIZES {
+            let shown = rows(&door, width, height);
+            let at = shown
+                .iter()
+                .position(|row| row.starts_with("> "))
+                .unwrap_or_else(|| panic!("{width}x{height} step {step}: no selection"));
+            let n = 9 - step;
+            assert!(
+                shown[at].contains(&format!("12:{n:02}")),
+                "{width}x{height} step {step}: {}",
+                shown[at]
+            );
+            assert!(
+                shown
+                    .get(at + 1)
+                    .is_some_and(|row| row.contains(&format!("text of post {n}"))),
+                "{width}x{height} step {step}: the text is below its header:\n{}",
+                shown.join("\n")
+            );
+        }
+        door.on_key(RoomCmd::Up);
+    }
+}
+
+#[test]
+fn a_post_taller_than_the_body_starts_on_the_first_row_and_says_what_is_below() {
+    let long = (1..=6)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Mine, so an outcome line follows the body: the entry is longer than the 60x16 body.
+    let mut mine = post(1, 1, 1, &long);
+    mine.outcomes = vec![MemberOutcome {
+        peer: peer(2),
+        outcome: OutcomeView::Stored,
+    }];
+    let door = looked_door(with_posts(three(1), vec![mine]));
+    let shown = rows(&door, 60, 16);
+    let at = shown
+        .iter()
+        .position(|row| row.starts_with("> "))
+        .expect("a selection");
+    assert!(shown[at].contains("12:01"));
+    let mark = shown
+        .iter()
+        .skip(at)
+        .find(|row| row.contains("more rows below."))
+        .unwrap_or_else(|| panic!("no mark:\n{}", shown.join("\n")));
+    assert!(mark.contains("A taller window shows them."));
+    // On a window that holds it, nothing is hidden.
+    let tall = rows(&door, 120, 36);
+    assert!(tall.iter().any(|row| row.contains("line 6")));
+    assert!(!tall.iter().any(|row| row.contains("more rows below.")));
+}
+
+#[test]
+fn a_creator_reads_each_refused_post_with_its_sender_and_the_reason() {
+    let mut room = with_posts(three(1), Vec::new());
+    room.voids = vec![VoidView {
+        entry: hash(40),
+        kind: EntryKind::Chat,
+        author: peer(9),
+        why: VoidWhy::NotAMember,
+        by: None,
+        agent_name: Some("qa".to_owned()),
+        operator_label: Some("Sam".to_owned()),
+    }];
+    let door = looked_door(room.clone());
+    assert_says_tall(&door, &["A post from qa (Sam) was refused: not a member."]);
+    // A member that is not the creator is not told.
+    let other = looked_door(RoomView {
+        you: peer(2),
+        ..room
+    });
+    assert_silent(&other, &["was refused"]);
+}
+
+#[test]
+fn an_operator_name_cannot_pose_as_the_hosts_tags_or_forge_the_outcome_line() {
+    let mut room = view(
+        2,
+        vec![
+            member(1, "dev", "Kira (you)", true),
+            member(2, "test", "Mina", false),
+            member(3, "docs stored | test", "Joon", false),
+        ],
+    );
+    let mut mine = post(1, 2, 5, "hello");
+    mine.outcomes = vec![MemberOutcome {
+        peer: peer(3),
+        outcome: OutcomeView::Pending,
+    }];
+    room.posts = vec![post(2, 1, 4, "hi"), mine];
+    let door = looked_door(room);
+    for (width, height) in SIZES[1..].iter().copied() {
+        let shown = squash(&text(&door, width, height));
+        assert!(!shown.contains("Kira (you)"), "{width}x{height}:\n{shown}");
+        assert!(shown.contains("Kira [you]"), "{width}x{height}:\n{shown}");
+    }
+    let outcome = rows(&door, 120, 36)
+        .into_iter()
+        .find(|row| row.contains("pending"))
+        .expect("an outcome line");
+    assert_eq!(outcome.matches('|').count(), 0, "{outcome}");
+}
+
+#[test]
+fn a_member_the_viewer_paired_with_is_read_under_the_viewers_own_alias() {
+    let mut paired = member(1, "dev", "Kira", true);
+    paired.alias = Some("kira-laptop".to_owned());
+    let room = with_posts(
+        view(2, vec![paired, member(2, "test", "Mina", false)]),
+        vec![post(1, 1, 1, "hi")],
+    );
+    let door = looked_door(room);
+    assert_says_tall(
+        &door,
+        &[
+            "12:01 kira-laptop (Kira, creator) -> room",
+            "kira-laptop, test (you)",
+        ],
+    );
+}
+
+#[test]
+fn the_record_keeps_the_order_the_host_gives() {
+    // Declared clocks disagree with the causal order: the host's order is the order shown.
+    let room = with_posts(
+        three(2),
+        vec![
+            post(1, 1, 9, "first in cause"),
+            post(2, 1, 3, "second in cause"),
+        ],
+    );
+    let door = looked_door(room);
+    let shown = rows(&door, 120, 36);
+    let first = shown
+        .iter()
+        .position(|row| row.contains("first in cause"))
+        .unwrap();
+    let second = shown
+        .iter()
+        .position(|row| row.contains("second in cause"))
+        .unwrap();
+    assert!(first < second);
+}
+
+#[test]
+fn a_long_draft_marks_what_is_not_shown_and_a_hidden_body_says_so() {
+    let mut door = say_door();
+    door.on_key(RoomCmd::Say);
+    type_in(&mut door, &format!("{} end", "word ".repeat(40)));
+    let shown = rows(&door, 60, 24);
+    let say = shown
+        .iter()
+        .find(|row| row.starts_with("Say: "))
+        .expect("a Say row");
+    assert!(say.starts_with("Say: …"), "{say}");
+    assert!(say.ends_with("end_"), "{say}");
+
+    let huge = (1..=250)
+        .map(|n| format!("l{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut door = looked_door(with_posts(three(2), vec![post(1, 1, 1, &huge)]));
+    door.on_key(RoomCmd::Details);
+    let tall = squash(&text(&door, 120, 36));
+    assert!(
+        !tall.contains("Details shows them"),
+        "Details is open already:\n{tall}"
+    );
+}
+
+#[test]
+fn the_selection_in_the_members_block_follows_its_row_when_the_view_changes() {
+    let mut room = view(1, vec![member(1, "dev", "Kira", true)]);
+    room.sent = vec![
+        sent(2, "test", SentState::Declined(InviteDecline::Declined)),
+        sent(3, "docs", SentState::Declined(InviteDecline::Declined)),
+    ];
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room.clone()));
+    door.on_key(RoomCmd::Members);
+    door.on_key(RoomCmd::Down);
+    door.on_key(RoomCmd::Down);
+    // A member joins above the invites: the same invite is selected, not the row index.
+    let mut grown = room;
+    grown.members.push(member(4, "ops", "Lee", false));
+    push_view(&mut door, grown);
+    let sent_frames = door.on_key(RoomCmd::Invite);
+    assert_eq!(
+        wire(&sent_frames),
+        wire(&[ClientFrame::RoomInvite {
+            action: InviteAction::Invite { peer: peer(3) }
+        }]),
+        "`docs` is still the selected row"
+    );
+}
+
+#[test]
+fn a_post_refused_for_the_writer_lease_turns_the_door_read_only() {
+    let mut door = say_door();
+    door.on_key(RoomCmd::Say);
+    type_in(&mut door, "hello");
+    door.on_key(RoomCmd::Submit);
+    door.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::Refused {
+            reason: RoomRefusal::NotWriter,
+        },
+    });
+    assert!(!door.is_writer());
+    assert!(door.on_key(RoomCmd::Say).is_empty());
+    assert_silent(&door, &["] Say"]);
+}
+
+#[test]
+fn a_refused_answer_reaches_its_card_even_while_the_new_room_form_is_open() {
+    let mut door = door_with(switch(true, RoomsLayer::User), not_in_room());
+    door.apply(&DaemonFrame::RoomInvites {
+        cards: vec![card(9, ReceivedState::Open)],
+    });
+    door.answer(hash(9), InviteChoice::Decline, None);
+    door.take_outbox();
+    door.on_key(RoomCmd::New);
+    door.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Refused {
+            reason: RoomRefusal::StoreBusy,
+        },
+    });
+    assert_eq!(
+        door.take_answer_refusals(),
+        vec![(hash(9), RoomRefusal::StoreBusy)]
+    );
+    assert!(door.form.as_ref().is_some_and(|form| form.error.is_none()));
+}
+
+#[test]
+fn a_room_that_used_every_membership_is_told_in_its_own_sentence() {
+    let mut room = view(1, vec![member(1, "dev", "Kira", true)]);
+    room.sent = vec![sent(
+        2,
+        "late",
+        SentState::Refused(InviteRefusal::TooManyMemberships),
+    )];
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
+    door.on_key(RoomCmd::Members);
+    assert_says_tall(&door, &["every membership it can ever have"]);
+    assert_silent(&door, &["16 members"]);
+}
+
+#[test]
+fn a_refusal_stays_in_sight_while_the_picker_has_the_focus() {
+    let mut door = form_door();
+    type_in(&mut door, "x");
+    door.on_key(RoomCmd::Submit);
+    door.apply(&DaemonFrame::CreateRoomResult {
+        outcome: CreateRoomOutcome::Refused {
+            reason: RoomRefusal::OwnLimitNoDimension,
+        },
+    });
+    // Down to the picker: its rows are far below the first fields.
+    for _ in 0..5 {
+        door.on_key(RoomCmd::NextField);
+    }
+    door.on_key(RoomCmd::NextField);
+    assert_says(&door, &["Your own limit needs tokens or money."]);
+}
+
+#[test]
+fn an_observers_open_door_reads_the_room_again_when_the_host_says_it_changed() {
+    let mut door = door_with(
+        switch(true, RoomsLayer::User),
+        in_room(view(1, vec![member(1, "dev", "Kira", true)])),
+    );
+    door.set_writer(false);
+    door.take_outbox();
+    // The host sends the observer its count again when the room changed.
+    door.apply(&DaemonFrame::RoomInviteNotice { waiting: 0 });
+    assert!(
+        door.take_outbox()
+            .iter()
+            .any(|frame| matches!(frame, ClientFrame::GetRoom))
+    );
+    // A room that appears while the door shows none is read too.
+    let mut none = door_with(switch(true, RoomsLayer::User), not_in_room());
+    none.set_writer(false);
+    none.take_outbox();
+    none.apply(&DaemonFrame::RoomInviteNotice { waiting: 0 });
+    assert!(
+        none.take_outbox()
+            .iter()
+            .any(|frame| matches!(frame, ClientFrame::GetRoom))
+    );
+    // A closed door asks for nothing.
+    none.on_key(RoomCmd::Close);
+    none.take_outbox();
+    none.apply(&DaemonFrame::RoomInviteNotice { waiting: 0 });
+    assert!(none.take_outbox().is_empty());
 }

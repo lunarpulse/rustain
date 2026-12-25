@@ -116,20 +116,27 @@ async fn invite_pump(
     let mut last_cards: Vec<InviteCard> = Vec::new();
     let mut last_waiting = 0usize;
     let mut last_sent = Vec::new();
+    let mut last_room = None;
     while changes.changed().await.is_ok() {
         let Some(held) = host.upgrade() else { break };
         let session = conversation.lock().await.id.clone();
         let snapshot = tokio::task::spawn_blocking(move || {
-            (held.push_snapshot(&session), held.sent_snapshot(&session))
+            (
+                held.push_snapshot(&session),
+                held.sent_snapshot(&session),
+                held.view_for(&session, ViewAudience::Observer).ok(),
+            )
         })
         .await;
-        let Ok((Some((cards, waiting)), sent)) = snapshot else {
+        let Ok((Some((cards, waiting)), sent, room)) = snapshot else {
             continue;
         };
-        // A change in the invites this host sent changes no card, and the writer's open door
-        // still has to re-read the room: the same cards go out again.
-        let new_cards = cards != last_cards || sent != last_sent;
-        let new_waiting = waiting != last_waiting;
+        // A change in the invites this host sent, or in what the room says, changes no card,
+        // and an open door (the writer's or an observer's) still has to re-read the room: the
+        // same cards and the same count go out again.
+        let new_room = room != last_room;
+        let new_cards = cards != last_cards || sent != last_sent || new_room;
+        let new_waiting = waiting != last_waiting || new_room;
         if !new_cards && !new_waiting {
             continue;
         }
@@ -145,6 +152,7 @@ async fn invite_pump(
         last_cards = cards;
         last_waiting = waiting;
         last_sent = sent;
+        last_room = room;
     }
 }
 
@@ -288,10 +296,15 @@ impl AttachServer {
             budget: ask.budget,
             own_limit: ask.own_limit,
         };
+        let host_for_push = Arc::clone(&host);
         match tokio::task::spawn_blocking(move || host.create(&lease, new)).await {
-            Ok(Ok(view)) => CreateRoomOutcome::Created {
-                view: Box::new(view),
-            },
+            Ok(Ok(view)) => {
+                // Another attached client shows the room that now exists.
+                host_for_push.invites_changed();
+                CreateRoomOutcome::Created {
+                    view: Box::new(view),
+                }
+            }
             Ok(Err(reason)) => refused(reason),
             Err(_) => refused(RoomRefusal::Internal),
         }
@@ -311,10 +324,15 @@ impl AttachServer {
             Err(reason) => return refused(reason),
         };
         let session = self.conversation.lock().await.id.clone();
+        let host_for_push = Arc::clone(&host);
         match tokio::task::spawn_blocking(move || host.apply(&lease, &session, action)).await {
-            Ok(Ok(view)) => RoomOutcome::View {
-                view: Box::new(view),
-            },
+            Ok(Ok(view)) => {
+                // Another attached client shows what the room says now.
+                host_for_push.invites_changed();
+                RoomOutcome::View {
+                    view: Box::new(view),
+                }
+            }
             Ok(Err(reason)) => refused(reason),
             Err(_) => refused(RoomRefusal::Internal),
         }

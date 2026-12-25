@@ -512,7 +512,17 @@ impl RoomHost {
             let store = self.open_cached(&mut stores, &room)?;
             RoomView::project(store.set(), &store.projection(), audience, &me)
         };
-        Ok(self.with_sent(view))
+        Ok(self.with_aliases(self.with_sent(view)))
+    }
+
+    /// Fill each member's alias from the viewer's own pairings, read now: the record never
+    /// says who the viewer paired with.
+    fn with_aliases(&self, mut view: RoomView) -> RoomView {
+        let paired = self.paired();
+        for member in &mut view.members {
+            member.alias = alias_in(&paired, &member.peer);
+        }
+        view
     }
 
     /// Bind the join half, once, beside a peer transport. Without it every invite action is
@@ -578,47 +588,39 @@ impl RoomHost {
         view
     }
 
-    /// Whether `session` may answer an invite of `room`: it is bound to no room, or to `room`
-    /// itself, a copy this host keeps after leaving it, which `join` rebinds (J-1).
-    fn session_may_join(&self, session: &str, room: &RoomId) -> Result<(), RoomRefusal> {
+    /// Whether `session` may answer an invite: it is bound to no room, or the copy it shows is
+    /// one this host keeps after leaving or being removed. That copy is taken over by a new
+    /// membership of the same room (J-1), or released from the session when another room's join
+    /// lands (it stays on disk, verified; no list in the door shows it).
+    fn session_may_join(&self, session: &str) -> Result<(), RoomRefusal> {
+        if self.session_is_member(session)? {
+            Err(RoomRefusal::AlreadyInRoom)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether `session` is bound to a room in which this host's agent is a current member.
+    /// A session that shows a read-only copy is not.
+    fn session_is_member(&self, session: &str) -> Result<bool, RoomRefusal> {
+        if session.is_empty() {
+            return Ok(false);
+        }
         let kept = {
             let stores = self.stores.lock();
             match self.room_of(&stores, session) {
-                Ok(kept) => Some(kept),
-                Err(RoomRefusal::NotInRoom) => None,
+                Ok(kept) => kept,
+                Err(RoomRefusal::NotInRoom) => return Ok(false),
                 Err(other) => return Err(other),
             }
         };
-        let Some(kept) = kept else {
-            return Ok(());
-        };
-        if kept != *room {
-            return Err(RoomRefusal::AlreadyInRoom);
-        }
         let me = load_signer(self.data_dir())?.identity().peer_id.clone();
         let former = self
             .read_room(&kept, |store| {
                 store.projected().current_member(&me).is_none()
             })
             .unwrap_or(false);
-        if former {
-            Ok(())
-        } else {
-            Err(RoomRefusal::AlreadyInRoom)
-        }
-    }
-
-    /// Whether `session` is bound to a room.
-    fn in_room(&self, session: &str) -> Result<bool, RoomRefusal> {
-        if session.is_empty() {
-            return Ok(false);
-        }
-        let stores = self.stores.lock();
-        match self.room_of(&stores, session) {
-            Ok(_) => Ok(true),
-            Err(RoomRefusal::NotInRoom) => Ok(false),
-            Err(other) => Err(other),
-        }
+        Ok(!former)
     }
 
     /// The paired agents the writer may invite: every pairing that is not already a current
@@ -702,7 +704,7 @@ impl RoomHost {
             tokens_measurable: true,
             money_measurable: route_is_priced(&config),
         };
-        let in_room = self.in_room(session)?;
+        let in_room = self.session_is_member(session)?;
         let paired = self.paired();
         Ok(door
             .received()
@@ -811,7 +813,7 @@ impl RoomHost {
                 if card.terms.budget.cost_micros.is_some() && !priced {
                     return Err(RoomRefusal::BudgetMoneyUnmeasurable);
                 }
-                self.session_may_join(session, &card.room)?;
+                self.session_may_join(session)?;
                 Ok(Prepared::Accept { door, limit })
             }
         }
@@ -976,8 +978,74 @@ mod act_tests {
         }
     }
 
+    struct Roster(parking_lot::Mutex<Vec<PairedPeer>>);
+
+    impl PairedPeers for Roster {
+        fn list(&self) -> Vec<PairedPeer> {
+            self.0.lock().clone()
+        }
+    }
+
+    /// A member the viewer is paired with is shown under the viewer's own alias, read from the
+    /// roster at view time; the declared names stay beside it, and nobody else has one.
     #[test]
-    fn the_session_of_a_kept_copy_may_answer_a_new_invite_of_that_very_room() {
+    fn a_paired_member_carries_the_viewers_alias_read_at_view_time() {
+        let data = tempfile::tempdir().expect("dir");
+        let mut config = AppConfig::default();
+        config.rooms.enabled = true;
+        let host = RoomHost::new(
+            data.path().to_path_buf(),
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(MockClock::at_wall_ms(1_000)),
+            Arc::new(|_| true),
+        );
+        let mina = IdentityKeyStore::new(data.path())
+            .load_or_generate()
+            .expect("this host has an identity");
+        let mut scene = Scene::new();
+        RoomStore::create(data.path(), "session-mina", &scene.genesis).expect("room creates");
+        let mut store = RoomStore::open_verified(data.path(), &scene.room()).expect("opens");
+        let (invite, join) = scene.admit(&mina, "Mina");
+        store.ingest(invite).expect("stored");
+        store.ingest(join).expect("stored");
+        drop(store);
+        let kira = scene.kira.peer();
+        let aliases = |host: &RoomHost| {
+            let view = host
+                .view_for("session-mina", ViewAudience::Writer)
+                .expect("the room reads");
+            view.members
+                .iter()
+                .map(|member| (member.peer.clone(), member.alias.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(aliases(&host).iter().all(|(_, alias)| alias.is_none()));
+        let roster = Arc::new(Roster(parking_lot::Mutex::new(vec![PairedPeer {
+            peer: kira.clone(),
+            alias: "kira-pin".to_owned(),
+        }])));
+        host.bind_peers(roster.clone());
+        for (peer, alias) in aliases(&host) {
+            let expected = (peer == kira).then(|| "kira-pin".to_owned());
+            assert_eq!(alias, expected, "{peer}");
+        }
+        let view = host
+            .view_for("session-mina", ViewAudience::Writer)
+            .expect("the room reads");
+        let creator = view
+            .members
+            .iter()
+            .find(|member| member.creator)
+            .expect("the creator is a member");
+        assert_eq!(creator.agent_name, "kira-agent", "the declared name stays");
+        // The roster is read when the view is, not kept: an unpaired viewer sees no alias.
+        roster.0.lock().clear();
+        assert!(aliases(&host).iter().all(|(_, alias)| alias.is_none()));
+    }
+
+    #[test]
+    fn the_session_of_a_kept_copy_may_answer_a_new_invite_of_any_room() {
         let data = tempfile::tempdir().expect("dir");
         let mut config = AppConfig::default();
         config.rooms.enabled = true;
@@ -996,30 +1064,25 @@ mod act_tests {
         let (invite, join) = scene.admit(&mina, "Mina");
         store.ingest(invite).expect("stored");
         store.ingest(join.clone()).expect("stored");
-        // Another room: `Scene::new()` would give the same genesis, hence the same room.
-        let other_room = genesis(&signer(1), 99).room_id();
 
-        // While this host is a current member its session is taken, for every room.
-        for room in [scene.room(), other_room] {
-            assert_eq!(
-                host.session_may_join("session-mina", &room),
-                Err(RoomRefusal::AlreadyInRoom)
-            );
-        }
+        // While this host is a current member its session is taken.
+        assert_eq!(host.session_is_member("session-mina"), Ok(true));
+        assert_eq!(
+            host.session_may_join("session-mina"),
+            Err(RoomRefusal::AlreadyInRoom)
+        );
         // A session in no room is free.
-        assert_eq!(host.session_may_join("session-free", &scene.room()), Ok(()));
+        assert_eq!(host.session_is_member("session-free"), Ok(false));
+        assert_eq!(host.session_may_join("session-free"), Ok(()));
 
-        // After leaving, the session still shows the kept copy: it may take a new invite of
-        // that room, and of no other.
+        // After leaving, the session still shows the kept copy: it is no member, so it may
+        // take a new invite, of that room (rebinding the copy) or of another (releasing it).
         let mut chain = Chain::member(mina.clone(), &join);
         store
             .ingest(chain.push(&[], Kind::Leave, json!({})))
             .expect("stored");
         drop(store);
-        assert_eq!(host.session_may_join("session-mina", &scene.room()), Ok(()));
-        assert_eq!(
-            host.session_may_join("session-mina", &other_room),
-            Err(RoomRefusal::AlreadyInRoom)
-        );
+        assert_eq!(host.session_is_member("session-mina"), Ok(false));
+        assert_eq!(host.session_may_join("session-mina"), Ok(()));
     }
 }

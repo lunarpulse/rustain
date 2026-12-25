@@ -64,7 +64,7 @@ def config_text(who: str, *, enabled: bool | None = None, model: str | None = No
 
 def flat(screen: str) -> str:
     """The screen on one line of single spaces: a sentence that wrapped still matches."""
-    return " ".join(screen.split())
+    return " ".join(screen.replace("│", " ").split())
 
 
 def sha(path: Path) -> str:
@@ -219,6 +219,11 @@ def create_room(tui, name: str, topic: str, budget: str, limit: str, invite=()):
         tui.send(TAB)
     # Now on the picker: pick each wanted agent, walking down the rows.
     wanted = list(invite)
+    time.sleep(0.4)
+    for _ in range(4):
+        tui.send("\x1b[A")  # to the first agent, whatever the cursor was
+        time.sleep(0.1)
+    time.sleep(0.3)
     for _ in range(8):
         screen = _screen_of(tui)
         row = next((line for line in screen.splitlines() if "> [" in line), "")
@@ -238,13 +243,34 @@ def submit_form(tui):
 
 
 def open_invite_card(tui) -> str:
-    """`Ctrl+X`, `Q`: the Needs-you list, then Enter on the room invite."""
-    tui.send(CTRL_X)
-    time.sleep(0.2)
-    tui.send("q")
-    seen(tui, "Room invite", "the invite in the Needs-you list")
-    tui.send(ENTER)
-    return seen(tui, "Decision: Room invite", "the invite card")
+    """`Ctrl+X`, `Q`: the Needs-you list, then Enter on the room invite. A leader chord that
+    lands while the client is still painting is pressed again, like a person would."""
+    deadline = time.monotonic() + 60
+    while True:
+        tui.send(CTRL_X)
+        time.sleep(0.3)
+        tui.send("q")
+        settle = time.monotonic() + 4
+        while time.monotonic() < settle:
+            if "Room invite" in flat(_screen_of(tui)):
+                tui.send(ENTER)
+                return seen(tui, "Decision: Room invite", "the invite card")
+            time.sleep(0.1)
+        assert time.monotonic() < deadline, "the invite never showed in the Needs-you list\n" + \
+            _screen_of(tui)
+        tui.send(ESC)
+        time.sleep(0.3)
+
+
+def reopen_door(tui) -> str:
+    """Close the door if it is open and open it again: a fresh read of the room."""
+    for _ in range(4):
+        if "Inspector: Room" not in _screen_of(tui):
+            break
+        tui.send(ESC)  # a first Esc may only fold a block or drop a selection
+        time.sleep(0.5)
+    absent(tui, "Inspector: Room", "the door closed")
+    return open_door(tui)
 
 
 def accept_with_limit(tui, limit: str):
@@ -268,13 +294,35 @@ def ensure_door(tui) -> str:
 
 
 def members_rows(tui) -> list[str]:
-    """The members block: the rows between its header and the spend line."""
+    """The rows of the members block: from its header to the spend line."""
     screen = _screen_of(tui)
     if "MEMBERS" not in screen:
         tui.send("m")
         screen = seen(tui, "MEMBERS", "the members block")
-    return [line.strip(" │") for line in screen.splitlines()]
+    rows = [line.strip(" │") for line in screen.splitlines()]
+    start = next(i for i, row in enumerate(rows) if row.startswith("MEMBERS"))
+    end = next((i for i, row in enumerate(rows) if i > start and row.startswith("Spend")), len(rows))
+    return rows[start + 1:end]
 
 
 def evidence_screen(evidence: Path, name: str, tui):
     (evidence / (name + ".screen.txt")).write_text(_screen_of(tui))
+
+
+def fold_members(tui):
+    """Fold the members block, so that the record has the rows."""
+    if "MEMBERS" in _screen_of(tui):
+        tui.send("m")
+        absent(tui, "MEMBERS", "the members block folded")
+
+
+def fresh_row(tui, needle, what, timeout=90.0):
+    """A members row, read from a fresh door each time until it shows."""
+    deadline = time.monotonic() + timeout
+    while True:
+        reopen_door(tui)
+        found = next((row for row in members_rows(tui) if needle in row), None)
+        if found:
+            return found
+        assert time.monotonic() < deadline, f"timed out waiting for {what}\n{_screen_of(tui)}"
+        time.sleep(2)

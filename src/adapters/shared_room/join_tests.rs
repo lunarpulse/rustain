@@ -1797,6 +1797,88 @@ async fn a_former_member_that_is_invited_again_joins_on_a_new_session() {
     assert_eq!(kira.members(&room).len(), 2);
 }
 
+/// A session that shows the read-only copy of a room it left may accept an invite of another
+/// room: the join releases the session from the copy, which stays on disk and verified.
+#[tokio::test]
+async fn a_former_member_accepts_an_invite_of_another_room_and_the_copy_is_released() {
+    let (_net, kira, mina, _scene, room) = kira_and_mina();
+    assert!(
+        mina.host
+            .bind_join(Arc::clone(&mina.join), Arc::clone(&mina.book))
+    );
+    joined(&kira, &mina, &room).await;
+
+    // Kira makes a second room and invites Mina to it while Mina is a member of the first.
+    let other_root = super::super::tests::genesis(&kira.signer, 11);
+    let other = Scene {
+        terms: super::super::object::GenesisBody::from_value(&other_root.entry().body, 1)
+            .expect("genesis body reads")
+            .terms(),
+        kira: Chain::creator(kira.signer.clone(), &other_root),
+        genesis: other_root,
+    };
+    kira.create(&other, "session-kira-2");
+    let other_room = other.room();
+    assert_ne!(other_room, room);
+    let second = kira.offer(&other_room, &mina).await;
+    settle(&[&kira, &mina]).await;
+    let blocked = |node: &Node| {
+        let cards = node.host.cards("session-mina").expect("cards read");
+        cards
+            .iter()
+            .find(|card| card.invite == second)
+            .expect("the card is shown")
+            .blocked
+    };
+    assert_eq!(
+        blocked(&mina),
+        Some(super::super::CardBlock::AlreadyInRoom),
+        "a current member's session is taken"
+    );
+
+    mina.host
+        .apply(&lease(), "session-mina", RoomAction::Leave)
+        .expect("Mina leaves");
+    kira.host
+        .ingest(&room, mina.entries(&room, Kind::Leave).remove(0))
+        .expect("Kira holds the leave");
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina").expect("scans"),
+        Some(room),
+        "the session still shows the copy"
+    );
+    assert_eq!(
+        blocked(&mina),
+        None,
+        "a session that shows a read-only copy may accept"
+    );
+    mina.join
+        .accept(&second, "session-mina", tokens(5_000))
+        .await
+        .expect("a session that shows a read-only copy may accept another room");
+    settle(&[&kira, &mina]).await;
+
+    assert_eq!(mina.received_state(&second), ReceivedState::Joined);
+    assert_eq!(
+        bound_room(mina.data.path(), "session-mina").expect("scans"),
+        Some(other_room),
+        "the session is the new room's"
+    );
+    let view = mina
+        .host
+        .view_for("session-mina", ViewAudience::Writer)
+        .expect("the session reads the new room");
+    assert_eq!(view.room, other_room);
+    // The copy of the first room is kept, verified and unbound.
+    let kept = RoomStore::open_verified(mina.data.path(), &room).expect("the copy is on disk");
+    assert_ne!(kept.session(), "session-mina");
+    assert!(
+        kept.projected().current_member(&mina.peer).is_none(),
+        "and it is still the record of a membership that ended"
+    );
+    assert_eq!(mina.members(&other_room).len(), 2);
+}
+
 #[tokio::test]
 async fn a_former_member_may_join_again_on_the_session_that_kept_the_copy() {
     let (_net, kira, mina, _scene, room) = kira_and_mina();
@@ -2297,6 +2379,27 @@ async fn a_newer_invite_is_kept_as_a_card_that_can_be_declined_or_left_and_never
     let shown = newer_card(&mina, &room);
     assert_eq!(shown.blocked, Some(super::super::CardBlock::NewerRustain));
     assert!(shown.room_name.is_empty());
+    assert!(!shown.has_terms, "a newer room's card holds no terms");
+    // Whatever terms were stored, the card shows none.
+    let mut held = cards[0].clone();
+    held.terms = super::super::wire::Terms {
+        name: "Docs".to_owned(),
+        topic: "secret".to_owned(),
+        budget: tokens(5),
+    };
+    let shares = super::super::CardShares {
+        agent_name: "agent".to_owned(),
+        domain: "general".to_owned(),
+        operator_label: "operator".to_owned(),
+        tokens_measurable: true,
+        money_measurable: true,
+    };
+    let bare = super::super::InviteCard::of(&held, &[], &shares, false);
+    assert_eq!(
+        (bare.has_terms, bare.room_name.as_str(), bare.topic.as_str()),
+        (false, "", "")
+    );
+    assert_eq!(bare.budget.tokens, None);
     assert!(
         mina.files().iter().all(|file| !file.contains("feeds")),
         "no room, no record: {:?}",
