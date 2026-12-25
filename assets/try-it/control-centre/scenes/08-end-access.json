@@ -9,7 +9,9 @@
     "proves": "Revoking a peer takes effect on the next frame."
   },
   "steps": [
-    {"side": "srv", "await": {"kind": "visible", "text": "hq did not admit this frame. Nothing was delivered.", "timeout_ms": 30000}}
+    {"side": "hq", "command": {"kind": "peer_revoke", "peer": "srv"}},
+    {"side": "srv", "command": {"kind": "peer_ping", "peer": "hq"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "did not admit this frame. Nothing was delivered.", "timeout_ms": 30000}}
   ],
   "personas": {}
 }

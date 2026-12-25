@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use super::link::{LocalLink, LocalSend, LocalSubmitted, RecentSend, receipt_words};
+use super::link::{LocalLink, LocalSend, LocalSubmitted, receipt_words};
 use crate::domain::errors::ToolError;
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, AttemptId, DeliveryIntent, DeliveryMode, DeliveryReceipt, LocalAuthor,
@@ -58,9 +58,6 @@ pub trait SessionSend: Send + Sync {
         attempt: &AttemptId,
         wait: std::time::Duration,
     ) -> Option<DeliveryReceipt>;
-
-    /// This session's own newest sends, newest first (a bounded, body-free view).
-    fn recent_sends(&self) -> Vec<RecentSend>;
 }
 
 #[async_trait]
@@ -85,10 +82,6 @@ impl SessionSend for LocalLink {
             .find(|event| !event.late)
             .map(|event| event.receipt)
     }
-
-    fn recent_sends(&self) -> Vec<RecentSend> {
-        LocalLink::recent_sends(self)
-    }
 }
 
 /// Where the daemon's tool set finds this session's sender. The tool set is composed on
@@ -102,15 +95,6 @@ impl SendSlot {
     /// Bind the sender: `true` once.
     pub fn bind(&self, link: Arc<dyn SessionSend>) -> bool {
         self.0.set(link).is_ok()
-    }
-
-    /// This session's own newest sends; empty while no sender is bound.
-    #[must_use]
-    pub fn recent_sends(&self) -> Vec<RecentSend> {
-        self.0
-            .get()
-            .map(|link| link.recent_sends())
-            .unwrap_or_default()
     }
 
     /// The tool, once a sender is bound.
@@ -138,13 +122,18 @@ pub struct SendSessionMessage {
 /// a verdict; anything else, including a connection that ended, is "no answer yet".
 fn verdict_words(verdict: Option<&DeliveryReceipt>) -> String {
     match verdict {
-        // What sent nothing is said in this tool's own words for the reason.
-        Some(DeliveryReceipt::NotSent(reason)) => format!("not sent: {}", not_sent_words(reason)),
+        // A definite unknown: the frame may have been written, so it is never sent again
+        // on the strength of this answer.
+        Some(DeliveryReceipt::Unknown(_)) => "unknown: it may have reached that session, so \
+             do not send it again blindly"
+            .to_owned(),
         Some(
             receipt @ (DeliveryReceipt::Queued
             | DeliveryReceipt::Held(_)
             | DeliveryReceipt::Refused(_)),
         ) => receipt_words(Some(receipt)),
+        // Admitted, answered and not sent are not a first verdict here (`not sent` is
+        // reported before this is asked).
         _ => receipt_words(None),
     }
 }
@@ -339,19 +328,29 @@ impl SendSessionMessage {
                     .link
                     .first_verdict(&submitted.attempt, VERDICT_WAIT)
                     .await;
-                let not_sent = matches!(verdict, Some(DeliveryReceipt::NotSent(_)));
-                result(
-                    tool_use_id,
-                    format!(
-                        "Handed over to session {display}: thread {} message {}. First verdict: \
-                         {}. This is not delivery; admitted and answered arrive later as \
-                         receipts, and a reply is text that session wrote.",
-                        submitted.thread.as_str(),
-                        submitted.message.as_str(),
-                        verdict_words(verdict.as_ref())
+                match verdict {
+                    // The attempt ended before any write: it was not handed over.
+                    Some(DeliveryReceipt::NotSent(reason)) => result(
+                        tool_use_id,
+                        format!(
+                            "Not sent to session {display}: {}. Nothing was sent.",
+                            not_sent_words(&reason)
+                        ),
+                        true,
                     ),
-                    not_sent,
-                )
+                    verdict => result(
+                        tool_use_id,
+                        format!(
+                            "Handed over to session {display}: thread {} message {}. First \
+                             verdict: {}. This is not delivery; admitted and answered arrive \
+                             later as receipts, and a reply is text that session wrote.",
+                            submitted.thread.as_str(),
+                            submitted.message.as_str(),
+                            verdict_words(verdict.as_ref())
+                        ),
+                        false,
+                    ),
+                }
             }
             Err(SubmitError::NotSent(reason)) => result(
                 tool_use_id,
@@ -417,10 +416,6 @@ mod tests {
         ) -> Option<DeliveryReceipt> {
             self.waited.lock().push(wait);
             self.verdict.clone()
-        }
-
-        fn recent_sends(&self) -> Vec<RecentSend> {
-            Vec::new()
         }
     }
 
@@ -611,14 +606,15 @@ mod tests {
             ),
             (
                 Some(DeliveryReceipt::NotSent(NotSentReason::Preflight)),
-                "First verdict: not sent: the operator has not allowed this session",
+                "Not sent to session",
             ),
             (None, "First verdict: no answer yet."),
             (
                 Some(DeliveryReceipt::Unknown(
                     crate::domain::models::conversation_delivery::LastConfirmed::Nothing,
                 )),
-                "First verdict: no answer yet.",
+                "First verdict: unknown: it may have reached that session, so do not send it \
+                 again blindly.",
             ),
         ];
         for (verdict, words) in cases {
@@ -643,10 +639,11 @@ mod tests {
                 "{}",
                 outcome.content
             );
-            assert_eq!(
-                outcome.is_error,
-                matches!(verdict, Some(DeliveryReceipt::NotSent(_)))
-            );
+            let not_sent = matches!(verdict, Some(DeliveryReceipt::NotSent(_)));
+            assert_eq!(outcome.is_error, not_sent);
+            // A send that never left is not "handed over"; every other verdict is.
+            assert_eq!(!outcome.content.starts_with("Handed over"), not_sent);
+            assert_eq!(outcome.content.contains("Nothing was sent"), not_sent);
             // One send, one watch, and the watch is bounded.
             assert_eq!(link.sent.lock().len(), 1);
             let waited = link.waited.lock().clone();

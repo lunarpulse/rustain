@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "scene-v1.schema.json",
   "title": "Try-it pack scene, v1",
-  "description": "The closed structural contract of one scene file under scenes/NN-slug.json (ADR-26-7-01). Every object is closed. The schema cannot say what the validator adds: the file name is NN-slug.json for this id and scene; requires lists only lower numbers that exist in the pack; ids and slugs are unique across the pack; an `as` is unique in its scene; a `ref` names an earlier binding of the right type and owner, and a decision or link is used once; a decision answer fits its type; link and decision owners are hq or srv; no string holds template syntax (`{{`, `{%`, `${`); a stop_reason of tool_use goes with a tool_use block and no other; a model turn may reference only a fact; tool input never holds a {\"ref\"} object; no string and no tool-input object key holds a control character (a newline is one) or template syntax. Intentionally narrower than this schema: the validator counts string length in UTF-8 bytes where maxLength counts characters, accepts only integers that fit u8 (id, requires) or u32 (usage), and accepts only whole numbers written without a fraction or exponent.",
+  "description": "The closed structural contract of one scene file under scenes/NN-slug.json (ADR-26-7-01). Every object is closed. The schema cannot say what the validator adds: the file name is NN-slug.json for this id and scene; requires lists only lower numbers that exist in the pack; ids and slugs are unique across the pack; an `as` is unique in its scene; a `ref` names an earlier binding of the right type and owner, and a decision or link is used once; a decision answer fits its type; link and decision owners are hq or srv; no string holds template syntax (`{{`, `{%`, `${`); a stop_reason of tool_use goes with a tool_use block and no other; a command is run for its own side (pair on srv, join_relay by the stranger, peer_revoke and peer_ping by an actor that names the other actor); a converse_with_peer call in a persona names the other actor in `peer` and never carries reply_to; a consent decision answers always_allow or deny; a model turn may reference only a fact; tool input never holds a {\"ref\"} object; no string and no tool-input object key holds a control character (a newline is one) or template syntax. Intentionally narrower than this schema: the validator counts string length in UTF-8 bytes where maxLength counts characters, accepts only integers that fit u8 (id, requires) or u32 (usage), and accepts only whole numbers written without a fraction or exponent.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "id", "scene", "requires", "playbook", "steps", "personas"],
@@ -79,13 +79,15 @@
         "side": { "$ref": "#/$defs/side" },
         "await": { "$ref": "#/$defs/await" },
         "input": { "$ref": "#/$defs/input" },
-        "transfer": { "$ref": "#/$defs/transfer" }
+        "transfer": { "$ref": "#/$defs/transfer" },
+        "command": { "$ref": "#/$defs/command" }
       },
       "additionalProperties": false,
       "oneOf": [
-        { "required": ["await"], "not": { "anyOf": [{ "required": ["input"] }, { "required": ["transfer"] }] } },
-        { "required": ["input"], "not": { "anyOf": [{ "required": ["await"] }, { "required": ["transfer"] }] } },
-        { "required": ["transfer"], "not": { "anyOf": [{ "required": ["await"] }, { "required": ["input"] }] } }
+        { "required": ["await"], "not": { "anyOf": [{ "required": ["input"] }, { "required": ["transfer"] }, { "required": ["command"] }] } },
+        { "required": ["input"], "not": { "anyOf": [{ "required": ["await"] }, { "required": ["transfer"] }, { "required": ["command"] }] } },
+        { "required": ["transfer"], "not": { "anyOf": [{ "required": ["await"] }, { "required": ["input"] }, { "required": ["command"] }] } },
+        { "required": ["command"], "not": { "anyOf": [{ "required": ["await"] }, { "required": ["input"] }, { "required": ["transfer"] }] } }
       ]
     },
     "await": {
@@ -107,8 +109,8 @@
           "properties": {
             "kind": {
               "enum": [
-                "pair_decision", "permission_decision", "pair_link", "view_link",
-                "control_link", "ask", "fact"
+                "pair_decision", "permission_decision", "consent_decision", "pair_link",
+                "view_link", "control_link", "ask", "fact"
               ]
             },
             "as": { "$ref": "#/$defs/identifier" },
@@ -154,7 +156,26 @@
           "properties": {
             "kind": { "const": "decide" },
             "ref": { "$ref": "#/$defs/identifier" },
-            "choice": { "enum": ["confirm", "deny", "allow_once"] }
+            "choice": { "enum": ["confirm", "deny", "allow_once", "always_allow"] }
+          }
+        }
+      ]
+    },
+    "command": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "enum": ["pair", "join_relay"] } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "peer"],
+          "properties": {
+            "kind": { "enum": ["peer_revoke", "peer_ping"] },
+            "peer": { "$ref": "#/$defs/actor" }
           }
         }
       ]

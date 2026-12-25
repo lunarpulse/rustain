@@ -44,3 +44,27 @@ mod conformance_p2p_transport;
 
 #[path = "../conformance_p2p_relay_admission.rs"]
 mod conformance_p2p_relay_admission;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
+#[path = "../common/data_root_parent.rs"]
+mod data_root_parent;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
+#[path = "../common/try_run_support.rs"]
+mod try_run_support;
+
+#[path = "../try_pack_route.rs"]
+mod try_pack_route;
+
+#[path = "../try_pack_run.rs"]
+mod try_pack_run;

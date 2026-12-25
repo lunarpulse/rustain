@@ -1,0 +1,728 @@
+//! Story 26.7 slice 2: the try-it pack's owned run — a launcher, a closed relay and an
+//! isolated rustain per named actor (`rustain::adapters::try_pack::OwnedRun`).
+//!
+//! The launcher is a real process: the `try-run-harness` `[[bin]]` hosts one `OwnedRun`,
+//! and the actors' daemons are the real `rustain` binary joined to the run through the
+//! 26.2 local-run flags. Nothing here waits for a fixed time: every wait is for an
+//! observed state (a line, a file, a process gone) under a bound.
+//!
+//! In a build without Linux, the relay server and the peer transport the only thing to
+//! prove is the refusal, and that it makes nothing. The harness binary also needs
+//! `p2p-test-utils`, so the real-process tests are built only with it.
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
+mod owned_run {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+
+    use crate::data_root_parent;
+    use crate::try_run_support::{Launcher, RUSTAIN, alive, inet_sockets, wait_until};
+
+    /// Names, modes and contents of a directory tree.
+    type Tree = BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>;
+
+    /// What the launcher's own environment holds that no actor may ever receive.
+    const SECRETS: [(&str, &str); 8] = [
+        ("ANTHROPIC_API_KEY", "sk-ant-PARENT-SECRET-1"),
+        ("ANTHROPIC_AUTH_TOKEN", "PARENT-SECRET-bearer-2"),
+        ("OPENAI_API_KEY", "sk-PARENT-SECRET-3"),
+        ("OPENROUTER_API_KEY", "PARENT-SECRET-4"),
+        ("HTTPS_PROXY", "http://PARENT-SECRET-proxy.invalid:3128"),
+        ("HTTP_PROXY", "http://PARENT-SECRET-proxy.invalid:3128"),
+        ("ALL_PROXY", "socks5://PARENT-SECRET-proxy.invalid:1080"),
+        ("RUSTAIN_TEST_PARENT_SETTING", "PARENT-SECRET-setting"),
+    ];
+
+    // ─── the user's own state, as a sentinel ────────────────────────────────
+
+    struct Fixture {
+        /// The runtime directory the runs are made in.
+        root: tempfile::TempDir,
+        /// What the launcher's own `HOME`, data and config directory point at.
+        parent: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::Builder::new()
+                .prefix(".rtry")
+                .tempdir_in(data_root_parent::data_root_parent())
+                .expect("runtime root");
+            let parent = tempfile::tempdir().expect("sentinel tree");
+            for (dir, file) in [
+                ("home", ".bashrc"),
+                ("home/.config/rustain", "config.toml"),
+                ("home/.local/share/rustain", "state"),
+                ("data", "auth.json"),
+                ("config", "config.toml"),
+            ] {
+                let dir = parent.path().join(dir);
+                std::fs::create_dir_all(&dir).expect("sentinel dir");
+                std::fs::write(dir.join(file), format!("sentinel {file}\n")).expect("sentinel");
+            }
+            Self { root, parent }
+        }
+
+        fn root(&self) -> &Path {
+            self.root.path()
+        }
+
+        /// The environment of the launcher: the user's, with every kind of thing an
+        /// actor must not see.
+        fn launcher_env(&self) -> Vec<(String, String)> {
+            let p = self.parent.path();
+            let path = |sub: &str| p.join(sub).display().to_string();
+            let mut env = vec![
+                ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
+                ("TERM".to_owned(), "xterm-256color".to_owned()),
+                ("LANG".to_owned(), "C.UTF-8".to_owned()),
+                ("HOME".to_owned(), path("home")),
+                ("XDG_DATA_HOME".to_owned(), path("home/.local/share")),
+                ("XDG_CONFIG_HOME".to_owned(), path("home/.config")),
+                ("XDG_RUNTIME_DIR".to_owned(), path("run")),
+                ("RUSTAIN_DATA_DIR".to_owned(), path("data")),
+                ("RUSTAIN_CONFIG_DIR".to_owned(), path("config")),
+            ];
+            env.extend(
+                SECRETS
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+            );
+            env
+        }
+
+        /// Everything under the sentinel tree: names, kinds, modes and contents.
+        fn snapshot(&self) -> Tree {
+            fn walk(dir: &Path, into: &mut Tree) {
+                for entry in std::fs::read_dir(dir).expect("list") {
+                    let entry = entry.expect("entry");
+                    let meta = std::fs::symlink_metadata(entry.path()).expect("meta");
+                    let mode = meta.permissions().mode();
+                    if meta.is_dir() {
+                        into.insert(entry.path(), (mode, None));
+                        walk(&entry.path(), into);
+                    } else {
+                        let body = std::fs::read(entry.path()).expect("read");
+                        into.insert(entry.path(), (mode, Some(body)));
+                    }
+                }
+            }
+            let mut found = BTreeMap::new();
+            walk(self.parent.path(), &mut found);
+            found
+        }
+
+        /// A script that stands in for the executable of a run: it records the process
+        /// id it will keep (a script that ends in `exec` keeps it), then does `body`.
+        fn wrapper(&self, name: &str, body: &str) -> (PathBuf, PathBuf) {
+            let markers = self.parent.path().join(format!("{name}-markers"));
+            std::fs::create_dir_all(&markers).expect("markers");
+            let script = format!(
+                "#!/bin/sh\nn=${{RUSTAIN_DATA_DIR%/d}}\nn=${{n##*/}}\necho $$ > \"{markers}/$n\"\n\
+                 {body}\nexec \"{real}\" \"$@\"\n",
+                markers = markers.display(),
+                real = RUSTAIN,
+            );
+            let path = self.parent.path().join(name);
+            std::fs::write(&path, script).expect("wrapper");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+            (path, markers)
+        }
+    }
+
+    // ─── the launcher, as a process ─────────────────────────────────────────
+
+    impl Launcher {
+        fn spawn(
+            fixture: &Fixture,
+            root: &Path,
+            binary: &str,
+            actors: &[&str],
+            issuer: &str,
+            ready_seconds: u64,
+            extra_env: &[(&str, &str)],
+        ) -> Self {
+            let mut env = fixture.launcher_env();
+            env.extend(
+                extra_env
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+            );
+            Self::spawn_with(&env, root, binary, actors, issuer, ready_seconds)
+        }
+
+        fn start(fixture: &Fixture, actors: &[&str], issuer: &str) -> Self {
+            Self::spawn(fixture, fixture.root(), RUSTAIN, actors, issuer, 120, &[])
+        }
+    }
+
+    // ─── observing processes ────────────────────────────────────────────────
+
+    fn assert_gone(pids: &[u32]) {
+        wait_until("the processes of the run to be gone", || {
+            pids.iter().all(|pid| !alive(*pid))
+        });
+    }
+
+    fn process_group(pid: u32) -> u32 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+        let rest = stat.rsplit(')').next().expect("stat shape");
+        rest.split_whitespace()
+            .nth(2)
+            .expect("group field")
+            .parse()
+            .expect("group")
+    }
+
+    fn environ(pid: u32) -> (String, BTreeMap<String, String>) {
+        let raw = std::fs::read(format!("/proc/{pid}/environ")).expect("environ");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let pairs = raw
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let entry = String::from_utf8_lossy(entry).into_owned();
+                entry
+                    .split_once('=')
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            })
+            .collect();
+        (text, pairs)
+    }
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").path())
+            .collect()
+    }
+
+    fn assert_no_secret(text: &str) {
+        assert!(
+            !text.contains("PARENT-SECRET"),
+            "a value of the launcher's environment reached an output: {text}"
+        );
+    }
+
+    // ─── the witnesses ──────────────────────────────────────────────────────
+
+    #[test]
+    fn two_actors_start_ready_isolated_on_loopback_only_and_stop_on_sigint() {
+        let fixture = Fixture::new();
+        // The launcher holds a descriptor it was started with (as `rustain try 5<file`
+        // would): no actor may inherit it.
+        let leaked = fixture.parent.path().join("leaked-descriptor");
+        std::fs::write(&leaked, "not for the actors\n").expect("leaked file");
+        let before = fixture.snapshot();
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            RUSTAIN,
+            &["hq", "srv"],
+            "srv",
+            120,
+            &[("TRY_HARNESS_LEAK_FILE", leaked.to_str().expect("utf-8"))],
+        );
+        let ready = launcher.ready();
+        let holds = |pid: u32| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .expect("fds")
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|target| target == leaked)
+        };
+        assert!(
+            holds(launcher.pid()),
+            "the instrument: the launcher holds it"
+        );
+        for actor in &ready.actors {
+            assert!(!holds(actor.pid), "{} inherited a descriptor", actor.name);
+        }
+
+        // One directory object, 0700, inside the runtime directory and nowhere else.
+        assert_eq!(
+            entries(fixture.root()),
+            std::slice::from_ref(&ready.run_dir)
+        );
+        assert!(
+            ready
+                .run_dir
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("rustain-try-"))
+        );
+        assert_eq!(
+            std::fs::metadata(&ready.run_dir)
+                .expect("run dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_to_string(ready.run_dir.join("relay/workspace/.rustain/p2p.json"))
+                .expect("roster"),
+            "{\"agents\":{}}\n",
+            "the run starts with an empty roster"
+        );
+
+        // Two actors, each ready by its own record and socket, each inside its own home.
+        let names: Vec<&str> = ready.actors.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["hq", "srv"]);
+        for actor in &ready.actors {
+            assert!(alive(actor.pid), "{}", actor.name);
+            let record = std::fs::read_to_string(actor.record()).expect("the daemon's record");
+            assert!(record.contains(&format!("pid = {}", actor.pid)), "{record}");
+            for path in [&actor.home, &actor.data, &actor.config, &actor.workspace] {
+                assert!(path.starts_with(ready.run_dir.join("a").join(&actor.name)));
+                assert_eq!(
+                    std::fs::metadata(path).expect("dir").permissions().mode() & 0o777,
+                    0o700,
+                    "{path:?}"
+                );
+            }
+            assert!(
+                std::fs::read_dir(actor.data.join("daemons"))
+                    .expect("socket directory")
+                    .any(|entry| entry
+                        .is_ok_and(|entry| entry.path().extension().is_some_and(|e| e == "sock"))),
+                "the daemon bound its socket in its own data directory"
+            );
+            let cmdline = std::fs::read(format!("/proc/{}/cmdline", actor.pid)).expect("cmdline");
+            let cmdline = String::from_utf8_lossy(&cmdline).into_owned();
+            assert!(cmdline.contains("--pair-local-run"), "{cmdline:?}");
+            assert!(cmdline.contains("--pair-local-ca-fd"), "{cmdline:?}");
+            assert_eq!(process_group(actor.pid), actor.pid, "its own process group");
+        }
+        assert_ne!(ready.actors[0].data, ready.actors[1].data);
+
+        // No vendor key, proxy or setting of the launcher, and nothing outside the home.
+        let allowed = [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "TMPDIR",
+            "RUSTAIN_DATA_DIR",
+            "RUSTAIN_CONFIG_DIR",
+            "PATH",
+            "TERM",
+            "LANG",
+        ];
+        for actor in &ready.actors {
+            let (raw, vars) = environ(actor.pid);
+            assert_no_secret(&raw);
+            for name in vars.keys() {
+                assert!(allowed.contains(&name.as_str()), "{name} was inherited");
+            }
+            for (name, _) in SECRETS {
+                assert!(!vars.contains_key(name), "{name}");
+            }
+            assert_eq!(vars["HOME"], actor.home.display().to_string());
+            assert_eq!(vars["RUSTAIN_DATA_DIR"], actor.data.display().to_string());
+            assert_eq!(
+                vars["RUSTAIN_CONFIG_DIR"],
+                actor.config.display().to_string()
+            );
+            assert_eq!(vars["TERM"], "xterm-256color");
+            assert_eq!(vars["LANG"], "C.UTF-8");
+            let parent = fixture.parent.path().display().to_string();
+            assert!(
+                vars.values().all(|value| !value.contains(&parent)),
+                "an actor's environment names the launcher's own state"
+            );
+        }
+
+        // Every socket the run's processes hold is on loopback. The launcher hosts the
+        // registrar and the relay, so it holding some is the instrument's positive control.
+        let host = inet_sockets(launcher.pid());
+        assert!(host.len() >= 3, "the relay and the registrar hold sockets");
+        let mut held = host;
+        for actor in &ready.actors {
+            held.extend(inet_sockets(actor.pid));
+        }
+        for socket in &held {
+            assert!(
+                socket.local_loopback && socket.remote_loopback,
+                "a socket of the run is not on loopback"
+            );
+        }
+        for origin in [&ready.registrar, &ready.relay] {
+            assert!(origin.starts_with("https://127.0.0.1:"), "{origin}");
+        }
+
+        // SIGINT ends the run: children, then the directory.
+        launcher.signal(libc::SIGINT);
+        assert!(launcher.until("STOPPING").contains("Interrupt"));
+        launcher.until("DONE");
+        assert!(launcher.wait().success());
+        assert_gone(&ready.pids());
+        assert!(!ready.run_dir.exists(), "the run's directory is removed");
+        assert!(entries(fixture.root()).is_empty());
+        assert_eq!(
+            fixture.snapshot(),
+            before,
+            "the user's home, data and config directory are untouched"
+        );
+        assert_no_secret(&launcher.stderr());
+    }
+
+    #[test]
+    fn a_second_run_at_the_same_time_is_independent_and_stopping_one_leaves_the_other() {
+        let fixture = Fixture::new();
+        let mut first = Launcher::start(&fixture, &["hq"], "hq");
+        let mut second = Launcher::start(&fixture, &["hq"], "hq");
+        let (one, two) = (first.ready(), second.ready());
+        assert_ne!(one.run_dir, two.run_dir);
+        assert_ne!(one.registrar, two.registrar);
+        assert_ne!(one.relay, two.relay);
+        assert_ne!(one.actors[0].data, two.actors[0].data);
+        assert_eq!(entries(fixture.root()).len(), 2);
+
+        first.signal(libc::SIGTERM);
+        assert!(first.until("STOPPING").contains("Terminate"));
+        first.until("DONE");
+        assert!(first.wait().success());
+        assert_gone(&one.pids());
+        assert!(!one.run_dir.exists());
+
+        // The other run was not contacted, stopped or touched.
+        assert!(alive(two.actors[0].pid));
+        assert!(two.actors[0].record().exists());
+        assert!(two.run_dir.is_dir());
+        assert_eq!(entries(fixture.root()), std::slice::from_ref(&two.run_dir));
+
+        second.signal(libc::SIGINT);
+        second.until("DONE");
+        assert!(second.wait().success());
+        assert_gone(&two.pids());
+        assert!(entries(fixture.root()).is_empty());
+    }
+
+    #[test]
+    fn an_occupied_port_is_neither_used_nor_contacted() {
+        // The ports a relay or a registrar would use by default. A holder that cannot
+        // bind them is already occupied by someone else, which is the same condition.
+        let tcp: Vec<std::net::TcpListener> = [8480_u16, 7842, 3478, 443]
+            .into_iter()
+            .filter_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .inspect(|socket| socket.set_nonblocking(true).expect("nonblocking"))
+            .collect();
+        let udp: Vec<std::net::UdpSocket> = [7842_u16, 3478]
+            .into_iter()
+            .filter_map(|port| std::net::UdpSocket::bind(("127.0.0.1", port)).ok())
+            .inspect(|socket| socket.set_nonblocking(true).expect("nonblocking"))
+            .collect();
+
+        let fixture = Fixture::new();
+        let mut launcher = Launcher::start(&fixture, &["hq"], "hq");
+        let ready = launcher.ready();
+        for origin in [&ready.registrar, &ready.relay] {
+            let port: u16 = origin
+                .trim_end_matches('/')
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse().ok())
+                .expect("a port");
+            assert!(![8480, 7842, 3478, 443].contains(&port), "{origin}");
+        }
+        // The UDP ports of every process of this run, read while it is up. A datagram on
+        // an occupied port only counts against the run when one of these sent it: the
+        // test binary runs other tests (real relays and endpoints) beside this one, and
+        // an endpoint of theirs probing 127.0.0.1:7842 is not this run's doing.
+        let mut run_ports: Vec<u16> = Vec::new();
+        for pid in std::iter::once(launcher.pid()).chain(ready.pids()) {
+            run_ports.extend(
+                inet_sockets(pid)
+                    .iter()
+                    .filter(|socket| !socket.tcp)
+                    .map(|socket| socket.local_port),
+            );
+        }
+        assert!(!run_ports.is_empty(), "the relay holds a UDP socket");
+        launcher.signal(libc::SIGINT);
+        launcher.until("DONE");
+        assert!(launcher.wait().success());
+
+        for listener in &tcp {
+            let outcome = listener.accept();
+            assert!(
+                matches!(&outcome, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "a connection reached an occupied port: {outcome:?}"
+            );
+        }
+        for socket in &udp {
+            let mut buffer = [0_u8; 64];
+            loop {
+                match socket.recv_from(&mut buffer) {
+                    Ok((_, from)) => assert!(
+                        !run_ports.contains(&from.port()),
+                        "this run sent a datagram to an occupied port: {from}"
+                    ),
+                    Err(error) => {
+                        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_runtime_directory_is_refused_before_anything_is_made() {
+        let fixture = Fixture::new();
+        let base = fixture.root();
+        let sealed = base.join("sealed");
+        let shared = base.join("shared");
+        let missing = base.join("missing");
+        for (dir, mode) in [(&sealed, 0o000), (&shared, 0o770)] {
+            std::fs::create_dir(dir).expect("dir");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode");
+        }
+        for dir in [&sealed, &shared, &missing] {
+            let mut launcher =
+                Launcher::spawn(&fixture, dir, RUSTAIN, &["hq", "srv"], "srv", 60, &[]);
+            assert_eq!(launcher.until("REFUSED"), "REFUSED");
+            assert_eq!(launcher.wait().code(), Some(2), "{dir:?}");
+            let statement = launcher.stderr();
+            assert!(
+                statement.contains("no usable runtime directory")
+                    && statement.contains("Nothing was started"),
+                "{statement}"
+            );
+            assert_no_secret(&statement);
+        }
+        for dir in [&sealed, &shared] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+            assert!(entries(dir).is_empty(), "{dir:?} was written to");
+        }
+        assert!(!missing.exists(), "a missing runtime directory is not made");
+    }
+
+    #[test]
+    fn a_daemon_that_dies_during_start_leaves_no_process_and_no_directory() {
+        let fixture = Fixture::new();
+        // The second actor's daemon dies once the first is up, so there is a running
+        // child to clean up.
+        let (script, markers) = fixture.wrapper(
+            "die-after-hq",
+            "if [ \"$n\" = srv ]; then\n\
+             hq=\"${RUSTAIN_DATA_DIR%/srv/d}/hq/w/.rustain/daemon.pid\"\n\
+             while [ ! -e \"$hq\" ]; do sleep 0.05; done\n\
+             exit 7\nfi",
+        );
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            script.to_str().expect("utf-8"),
+            &["hq", "srv"],
+            "srv",
+            120,
+            &[],
+        );
+        assert_eq!(launcher.until("REFUSED"), "REFUSED");
+        assert_eq!(launcher.wait().code(), Some(2));
+        let statement = launcher.stderr();
+        assert!(
+            statement.contains("waiting for the daemon of srv")
+                && statement.contains("exit status: 7")
+                && statement.contains("stopped and removed"),
+            "{statement}"
+        );
+        assert_no_secret(&statement);
+        let hq: u32 = std::fs::read_to_string(markers.join("hq"))
+            .expect("the first daemon ran")
+            .trim()
+            .parse()
+            .expect("pid");
+        assert_gone(&[hq]);
+        assert!(
+            entries(fixture.root()).is_empty(),
+            "no directory of the run"
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_is_never_ready_is_stopped_at_the_bound_and_leaves_nothing() {
+        let fixture = Fixture::new();
+        let (script, markers) = fixture.wrapper(
+            "never-ready",
+            "if [ \"$n\" = srv ]; then exec sleep 600; fi",
+        );
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            script.to_str().expect("utf-8"),
+            &["hq", "srv"],
+            "srv",
+            4,
+            &[],
+        );
+        assert_eq!(launcher.until("REFUSED"), "REFUSED");
+        assert_eq!(launcher.wait().code(), Some(2));
+        let statement = launcher.stderr();
+        assert!(
+            statement.contains("waiting for the daemon of")
+                && statement.contains("not ready within 4 seconds"),
+            "{statement}"
+        );
+        for actor in ["hq", "srv"] {
+            let pid: u32 = std::fs::read_to_string(markers.join(actor))
+                .expect("marker")
+                .trim()
+                .parse()
+                .expect("pid");
+            assert_gone(&[pid]);
+        }
+        assert!(entries(fixture.root()).is_empty());
+    }
+
+    #[test]
+    fn sigint_and_sigterm_during_start_leave_no_process_and_no_directory() {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let fixture = Fixture::new();
+            // The second actor's daemon never comes up, so the start is still waiting.
+            let (script, markers) =
+                fixture.wrapper("held-start", "if [ \"$n\" = srv ]; then exec sleep 600; fi");
+            let mut launcher = Launcher::spawn(
+                &fixture,
+                fixture.root(),
+                script.to_str().expect("utf-8"),
+                &["hq", "srv"],
+                "srv",
+                120,
+                &[],
+            );
+            // Observed state: the first daemon is ready and the second is the held one.
+            wait_until("the start to be held on the second daemon", || {
+                markers.join("srv").exists()
+                    && entries(fixture.root())
+                        .first()
+                        .is_some_and(|run| run.join("a/hq/w/.rustain/daemon.pid").exists())
+            });
+            let read = |actor: &str| -> u32 {
+                std::fs::read_to_string(markers.join(actor))
+                    .expect("marker")
+                    .trim()
+                    .parse()
+                    .expect("pid")
+            };
+            let pids = [read("hq"), read("srv")];
+            assert!(pids.iter().all(|pid| alive(*pid)));
+
+            launcher.signal(signal);
+            assert_eq!(launcher.until("REFUSED"), "REFUSED");
+            assert_eq!(launcher.wait().code(), Some(130));
+            let statement = launcher.stderr();
+            assert!(
+                statement.contains("interrupted while waiting for the daemons"),
+                "{statement}"
+            );
+            assert_gone(&pids);
+            assert!(entries(fixture.root()).is_empty());
+        }
+    }
+
+    #[test]
+    fn hangup_and_quit_end_a_running_run_like_an_interrupt() {
+        for (signal, name) in [(libc::SIGHUP, "Hangup"), (libc::SIGQUIT, "Quit")] {
+            let fixture = Fixture::new();
+            let mut launcher = Launcher::start(&fixture, &["hq"], "hq");
+            let ready = launcher.ready();
+            launcher.signal(signal);
+            assert!(launcher.until("STOPPING").contains(name));
+            launcher.until("DONE");
+            assert!(launcher.wait().success());
+            assert_gone(&ready.pids());
+            assert!(!ready.run_dir.exists());
+            assert!(entries(fixture.root()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_daemon_reaped_behind_the_runs_back_is_reported_gone_and_never_signalled() {
+        let fixture = Fixture::new();
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            RUSTAIN,
+            &["hq"],
+            "hq",
+            120,
+            &[("TRY_HARNESS_IGNORE_SIGCHLD", "1")],
+        );
+        let ready = launcher.ready();
+        let pid = libc::pid_t::try_from(ready.actors[0].pid).expect("pid");
+        // SAFETY: signalling the daemon of the run this test started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        // With SIGCHLD ignored the kernel reaps it at once, so the launcher can only
+        // find it gone: it says so, and ends the rest of the run cleanly.
+        let stopping = launcher.until("STOPPING");
+        assert!(
+            stopping.contains("ActorExited") && stopping.contains("gone before this run read"),
+            "{stopping}"
+        );
+        launcher.until("DONE");
+        assert!(launcher.wait().success());
+        assert_gone(&ready.pids());
+        assert!(!ready.run_dir.exists());
+    }
+
+    #[test]
+    fn a_killed_launcher_leaves_no_running_child() {
+        let fixture = Fixture::new();
+        let mut launcher = Launcher::start(&fixture, &["hq", "srv"], "srv");
+        let ready = launcher.ready();
+        assert!(ready.pids().iter().all(|pid| alive(*pid)));
+
+        launcher.signal(libc::SIGKILL);
+        assert!(!launcher.wait().success());
+        assert_gone(&ready.pids());
+        // Nothing cleans a dead run's directory on its own: it could belong to another
+        // run. The fixture's runtime directory removes it here.
+        assert!(ready.run_dir.is_dir());
+    }
+
+    #[test]
+    fn a_panic_unwinds_into_the_same_teardown() {
+        let fixture = Fixture::new();
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            RUSTAIN,
+            &["hq"],
+            "hq",
+            120,
+            &[("TRY_HARNESS_PANIC", "1")],
+        );
+        let ready = launcher.ready();
+        assert_eq!(launcher.wait().code(), Some(101), "the harness panicked");
+        assert_gone(&ready.pids());
+        assert!(!ready.run_dir.exists());
+        assert!(entries(fixture.root()).is_empty());
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
+mod unsupported_build {
+    use rustain::adapters::try_pack::{OwnedRun, RunRefusal, RunSpec};
+
+    #[tokio::test]
+    async fn this_build_refuses_before_making_anything() {
+        let root = tempfile::tempdir().expect("runtime root");
+        let mut spec = RunSpec::new(std::env::current_exe().expect("exe"), &["hq", "srv"], "srv");
+        spec.runtime_root = Some(root.path().to_path_buf());
+        let refusal = OwnedRun::start(spec).await.err().expect("refused");
+        assert_eq!(refusal, RunRefusal::Unsupported);
+        let statement = refusal.statement();
+        assert!(statement.contains("Linux") && statement.contains("relay-server"));
+        assert!(statement.contains("Nothing was started"));
+        assert!(root.path().read_dir().expect("list").next().is_none());
+    }
+}

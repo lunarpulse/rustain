@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 
 use super::catalog::{Catalog, UnknownScene};
 use super::model::{
-    Actor, ContentBlock, Operand, ROOM_KEYS, RoomAwait, RoomChoice, RoomInput, RoomOperation,
-    RoomScene, RoomStep, Scene, Turn,
+    Actor, ContentBlock, Operand, Operation, ROOM_KEYS, RoomAwait, RoomChoice, RoomInput,
+    RoomOperation, RoomScene, RoomStep, Scene, SceneCommand, Side, Turn,
 };
 use super::room_catalog::RoomCatalog;
 
@@ -46,8 +46,48 @@ impl Catalog {
         section(&mut page, "What to do", &scene.playbook.instruction);
         section(&mut page, "What you should see", &scene.playbook.expect);
         section(&mut page, "What it proves", &scene.playbook.proves);
+        render_commands(&mut page, scene);
         render_turns(&mut page, scene);
         Ok(page)
+    }
+}
+
+/// The by-hand command of each `command` step, in step order (ADR-26-7-01, Amendment 3).
+/// A scene with no command step prints nothing here.
+fn render_commands(page: &mut String, scene: &Scene) {
+    let lines: Vec<String> = scene
+        .steps
+        .iter()
+        .filter_map(|step| match &step.operation {
+            Operation::Command(command) => Some(command_line(step.side, command)),
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    let _ = writeln!(page, "\nBy hand");
+    for line in lines {
+        let _ = writeln!(page, "  {line}");
+    }
+}
+
+fn command_line(side: Side, command: &SceneCommand) -> String {
+    let side = side.as_str();
+    match command {
+        SceneCommand::Pair {} => format!("{side}: run `rustain pair`."),
+        SceneCommand::PeerRevoke { peer } => format!(
+            "{side}: run `rustain peer revoke <name of {}>`; `rustain peer list` shows the name.",
+            peer.side().as_str()
+        ),
+        SceneCommand::PeerPing { peer } => format!(
+            "{side}: run `rustain peer probe <name of {}>`; `rustain peer list` shows the name.",
+            peer.side().as_str()
+        ),
+        SceneCommand::JoinRelay {} => format!(
+            "{side}: start a third rustain that names this relay in its own \
+             `.rustain/relay.json` and run `rustain pair` there."
+        ),
     }
 }
 

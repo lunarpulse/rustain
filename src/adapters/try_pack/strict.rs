@@ -121,11 +121,13 @@ const INPUT: Shape = Shape::Object(&[
     ("choice", Shape::String),
 ]);
 const TRANSFER: Shape = Shape::Object(&[("ref", Shape::String), ("to", Shape::String)]);
+const COMMAND: Shape = Shape::Object(&[("kind", Shape::String), ("peer", Shape::String)]);
 const STEP: Shape = Shape::Object(&[
     ("side", Shape::String),
     ("await", AWAIT),
     ("input", INPUT),
     ("transfer", TRANSFER),
+    ("command", COMMAND),
 ]);
 const BLOCK: Shape = Shape::Object(&[
     ("type", Shape::String),
