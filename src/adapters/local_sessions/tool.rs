@@ -21,6 +21,7 @@ use crate::domain::ports::{CommandCeilings, ToolSetPort};
 
 use super::SessionsBinding;
 use super::lister;
+use super::send_tool::{SEND_SESSION_MESSAGE_TOOL_NAME, SendSessionMessage};
 
 pub struct SessionTools {
     inner: Arc<dyn ToolSetPort>,
@@ -72,11 +73,34 @@ fn is_ours(tool_name: &str) -> bool {
     tool_name == LIST_SESSIONS_TOOL_NAME
 }
 
+impl SessionTools {
+    /// The send tool of this call: `None` when no sender is bound, which is every daemon
+    /// that did not compose one, and then the name is an unknown tool to the inner set.
+    fn sender(&self, tool_name: &str) -> Option<SendSessionMessage> {
+        if tool_name == SEND_SESSION_MESSAGE_TOOL_NAME {
+            self.binding.send.tool()
+        } else {
+            None
+        }
+    }
+
+    async fn send(
+        tool: SendSessionMessage,
+        tool_use_id: &str,
+        input: serde_json::Value,
+    ) -> Result<ToolResult, ToolError> {
+        tool.execute(tool_use_id, input).await
+    }
+}
+
 #[async_trait]
 impl ToolSetPort for SessionTools {
     fn available_tools(&self) -> Vec<ToolDefinition> {
         let mut tools = self.inner.available_tools();
         tools.push(Self::definition());
+        if self.binding.send.tool().is_some() {
+            tools.push(SendSessionMessage::definition());
+        }
         tools
     }
 
@@ -127,6 +151,9 @@ impl ToolSetPort for SessionTools {
         if is_ours(tool_name) {
             return Ok(self.list("", &cancel).await);
         }
+        if let Some(tool) = self.sender(tool_name) {
+            return Self::send(tool, "", input).await;
+        }
         self.inner.execute(tool_name, input, cancel).await
     }
 
@@ -140,6 +167,9 @@ impl ToolSetPort for SessionTools {
     ) -> Result<ToolResult, ToolError> {
         if is_ours(tool_name) {
             return Ok(self.list(tool_use_id, &cancel).await);
+        }
+        if let Some(tool) = self.sender(tool_name) {
+            return Self::send(tool, tool_use_id, input).await;
         }
         self.inner
             .execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
@@ -157,6 +187,9 @@ impl ToolSetPort for SessionTools {
     ) -> Result<ToolResult, ToolError> {
         if is_ours(tool_name) {
             return Ok(self.list(tool_use_id, &cancel).await);
+        }
+        if let Some(tool) = self.sender(tool_name) {
+            return Self::send(tool, tool_use_id, input).await;
         }
         self.inner
             .execute_invocation(
@@ -197,7 +230,7 @@ impl ToolSetPort for SessionTools {
     }
 
     fn validate_input(&self, tool_name: &str, input: &serde_json::Value) -> Result<(), ToolError> {
-        if is_ours(tool_name) {
+        if is_ours(tool_name) || self.sender(tool_name).is_some() {
             return Ok(());
         }
         self.inner.validate_input(tool_name, input)

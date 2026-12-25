@@ -583,6 +583,17 @@ impl ConversationMailbox {
         self.position(key).map(|at| self.entries[at].valid_until_ms)
     }
 
+    /// When the first item that waits (held or queued, not one already handed to a
+    /// request) runs out of validity. `None` when nothing waits.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|e| e.state != EntryState::Delivering)
+            .map(|e| e.valid_until_ms)
+            .min()
+    }
+
     /// The writer front door installs the authenticated lease epoch; `None`
     /// withdraws it. Decisions recheck it themselves.
     pub fn set_writer_epoch(&mut self, epoch: Option<u64>) {

@@ -570,7 +570,18 @@ impl AttemptRecord {
                     | DeliveryReceipt::NotSent(_)
             )
         );
-        unresolved && now_unix_ms < self.observe_until_unix_ms
+        unresolved && !self.observation_ended() && now_unix_ms < self.observe_until_unix_ms
+    }
+
+    /// Whether nothing later can be learned about this attempt: a text to a local session
+    /// that its receiver admitted. A text has no answer and the receiver reports nothing
+    /// after the provider took it, so the sender stops observing there instead of holding
+    /// the record's slot to the horizon. An ask keeps its horizon: its answer can follow.
+    #[must_use]
+    pub fn observation_ended(&self) -> bool {
+        self.intent == AttemptIntent::Text
+            && matches!(self.receipt, Some(DeliveryReceipt::Admitted))
+            && matches!(self.destination.principal.key(), PrincipalKey::Local(_))
     }
 
     /// Apply a monotone receipt. `Unknown` always carries the highest milestone

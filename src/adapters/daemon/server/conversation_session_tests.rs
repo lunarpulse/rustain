@@ -98,12 +98,12 @@ fn receiver(policy: ConversationPolicy) -> Arc<ConversationReceiver> {
     ))
 }
 
-struct Attached {
-    id: u64,
-    rx: mpsc::Receiver<DaemonFrame>,
+pub(super) struct Attached {
+    pub(super) id: u64,
+    pub(super) rx: mpsc::Receiver<DaemonFrame>,
 }
 
-async fn attach(server: &AttachServer, id: u64) -> Attached {
+pub(super) async fn attach(server: &AttachServer, id: u64) -> Attached {
     let (tx, rx) = mpsc::channel(16);
     server.registry.lock().await.conns.push(Conn {
         id,
@@ -116,7 +116,11 @@ async fn attach(server: &AttachServer, id: u64) -> Attached {
     Attached { id, rx }
 }
 
-async fn ask(server: &AttachServer, who: &mut Attached, action: HeldPeerAction) -> HeldPeerOutcome {
+pub(super) async fn ask(
+    server: &AttachServer,
+    who: &mut Attached,
+    action: HeldPeerAction,
+) -> HeldPeerOutcome {
     server
         .handle_client_frame_tiered(
             ClientFrame::HeldPeerMessages { action },
@@ -125,13 +129,20 @@ async fn ask(server: &AttachServer, who: &mut Attached, action: HeldPeerAction) 
             who.id,
         )
         .await;
-    match who.rx.try_recv().expect("an answer to its own connection") {
-        DaemonFrame::HeldPeerMessages { outcome } => outcome,
-        other => panic!("a held-messages answer expected, got {other:?}"),
+    // Frames that are not the answer (the context state a `/clear` sends) are read past.
+    for _ in 0..8 {
+        if let DaemonFrame::HeldPeerMessages { outcome } =
+            who.rx.try_recv().expect("an answer to its own connection")
+        {
+            return outcome;
+        }
     }
+    panic!("no held-messages answer among the first frames");
 }
 
-fn items(outcome: HeldPeerOutcome) -> Vec<crate::adapters::daemon::protocol::HeldPeerItem> {
+pub(super) fn items(
+    outcome: HeldPeerOutcome,
+) -> Vec<crate::adapters::daemon::protocol::HeldPeerItem> {
     match outcome {
         HeldPeerOutcome::Items { items } => items,
         other => panic!("items expected, got {other:?}"),
@@ -177,7 +188,10 @@ fn receipt(receiver: &ConversationReceiver, principal: &str, message: &str) -> D
         .expect("the item is known")
 }
 
-fn decide(item: &crate::adapters::daemon::protocol::HeldPeerItem, release: bool) -> HeldPeerAction {
+pub(super) fn decide(
+    item: &crate::adapters::daemon::protocol::HeldPeerItem,
+    release: bool,
+) -> HeldPeerAction {
     HeldPeerAction::Decide {
         peer: item.peer.clone(),
         message: item.message.clone(),
@@ -414,11 +428,15 @@ async fn the_session_composes_one_receiver_under_a_race_and_its_surface_exists_o
     assert!(!server.claim_paired_conversation(), "nothing to claim yet");
 
     let composed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = tokio::runtime::Handle::current();
     let racers: Vec<_> = (0..16)
         .map(|_| {
             let server = Arc::clone(&server);
             let composed = Arc::clone(&composed);
+            let runtime = runtime.clone();
             std::thread::spawn(move || {
+                // The daemon composes inside its runtime; the racers do the same.
+                let _inside = runtime.enter();
                 server
                     .conversation_session(|| {
                         composed.fetch_add(1, Ordering::SeqCst);
@@ -1168,7 +1186,7 @@ async fn a_daemon_without_a_receiver_clears_as_before_and_binds_no_listener() {
 /// released by the writer's own held-message act; the receipts come back to the sender that
 /// sent each message; `/clear` at a receiver tells its senders and publishes a new selector.
 #[cfg(target_os = "linux")]
-mod two_daemons {
+pub(super) mod two_daemons {
     use super::*;
     use crate::adapters::conversation::attempts::Observed;
     use crate::adapters::conversation::scope::SessionScope;
@@ -1215,19 +1233,21 @@ mod two_daemons {
         )
     }
 
-    struct Daemon {
+    pub(in super::super) struct Daemon {
         _workspace: tempfile::TempDir,
         _root: tempfile::TempDir,
-        server: Arc<AttachServer>,
-        sessions: LocalSessions,
-        link: Arc<LocalLink>,
-        receiver: Arc<ConversationReceiver>,
-        binding: SessionsBinding,
-        writer: Attached,
+        pub(in super::super) server: Arc<AttachServer>,
+        pub(in super::super) sessions: LocalSessions,
+        pub(in super::super) link: Arc<LocalLink>,
+        pub(in super::super) receiver: Arc<ConversationReceiver>,
+        pub(in super::super) binding: SessionsBinding,
+        pub(in super::super) writer: Attached,
+        record_dir: std::path::PathBuf,
+        scope: LocalPrincipal,
     }
 
     impl Daemon {
-        async fn start(registry: &std::path::Path) -> Self {
+        pub(in super::super) async fn start(registry: &std::path::Path) -> Self {
             let workspace = tempfile::tempdir().unwrap();
             let root = tempfile::tempdir().unwrap();
             let server = quiet_server(workspace.path());
@@ -1241,16 +1261,14 @@ mod two_daemons {
                     Some(root.path().to_path_buf()),
                 )
                 .expect("the scope opens and the receiver composes");
-            let record_dir = SessionScope::open(root.path(), workspace.path())
-                .unwrap()
-                .record_dir(root.path())
-                .unwrap();
-            let tracker = server
-                .shared_attempt_tracker(Arc::new(|| chrono::Utc::now().timestamp_millis()), || {
-                    crate::adapters::daemon::conversation_receiver::open_store(&record_dir)
-                })
-                .expect("a session exists")
-                .expect("the record opens");
+            let opened = SessionScope::open(root.path(), workspace.path()).unwrap();
+            let record_dir = opened.record_dir(root.path()).unwrap();
+            let scope = opened.principal();
+            // The daemon's own way to the shared tracker.
+            let tracker = bound
+                .attempts(&server)
+                .expect("the sender record opens")
+                .expect("a session has a receiver");
             let (sessions, link) = bound
                 .start(Arc::clone(&server), Some(tracker))
                 .expect("the daemon publishes");
@@ -1266,22 +1284,77 @@ mod two_daemons {
                 receiver,
                 binding,
                 writer,
+                record_dir,
+                scope,
+            }
+        }
+
+        /// The tool set this daemon's agent has: its own tools (none here) behind the
+        /// session wrapper the daemon composes.
+        fn tools(&self) -> Arc<dyn crate::domain::ports::ToolSetPort> {
+            crate::adapters::local_sessions::tool::SessionTools::wrap(
+                Arc::new(crate::adapters::noop::NoOpToolSet),
+                self.binding.clone(),
+            )
+        }
+
+        /// This daemon's writer selects `other` as a send target for its agent.
+        fn allow_send_to(&self, other: &Daemon) {
+            self.receiver
+                .allow_target(other.scope.clone(), other.receiver.incarnation());
+        }
+
+        /// The attempts of the sender record on disk, oldest first.
+        fn recorded(&self) -> Vec<crate::domain::models::conversation_delivery::AttemptRecord> {
+            let path = self.record_dir.join("conversation-attempts.json");
+            match std::fs::read_to_string(path) {
+                Ok(text) => serde_json::from_str(&text).expect("the record is well formed"),
+                Err(_) => Vec::new(),
+            }
+        }
+
+        /// The model's own `send_session_message` call at this daemon's tool set.
+        async fn model_sends(&self, to: &Daemon, text: &str) -> crate::domain::models::ToolResult {
+            self.tools()
+                .execute_with_id(
+                    crate::domain::models::SEND_SESSION_MESSAGE_TOOL_NAME,
+                    "call-1",
+                    serde_json::json!({ "session": to.selector(), "text": text }),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .expect("the tool answers")
+        }
+
+        /// What the record says about the newest attempt, as something to observe.
+        fn newest_attempt(&self) -> LocalSubmitted {
+            let record = self.recorded().pop().expect("an attempt was recorded");
+            LocalSubmitted {
+                attempt: record.id,
+                thread: record.thread,
+                message: record.message,
             }
         }
 
         /// No wake turn starts here: an operator turn is "active". What is released stays
         /// queued, and the test reads the receipts of the release itself.
-        fn no_wakes(&self) {
+        pub(in super::super) fn no_wakes(&self) {
             self.server
                 .operator_turn_active
                 .store(true, Ordering::Release);
         }
 
-        fn selector(&self) -> String {
+        pub(in super::super) fn selector(&self) -> String {
             hex::encode(self.receiver.incarnation().as_bytes())
         }
 
-        async fn send(&self, to: &Daemon, intent: DeliveryIntent, body: &str) -> LocalSubmitted {
+        pub(in super::super) async fn send(
+            &self,
+            to: &Daemon,
+            intent: DeliveryIntent,
+            body: &str,
+        ) -> LocalSubmitted {
             self.link
                 .submit(LocalSend {
                     target: to.selector(),
@@ -1297,7 +1370,7 @@ mod two_daemons {
 
         /// This daemon's writer lists what is held and releases (or discards) the item
         /// `message` through the real held-message act.
-        async fn decide(&mut self, message: &str, release: bool) {
+        pub(in super::super) async fn decide(&mut self, message: &str, release: bool) {
             let held = items(ask(&self.server, &mut self.writer, HeldPeerAction::List).await);
             let item = held
                 .iter()
@@ -1313,7 +1386,11 @@ mod two_daemons {
             );
         }
 
-        async fn events(&self, sent: &LocalSubmitted, count: usize) -> Vec<Observed> {
+        pub(in super::super) async fn events(
+            &self,
+            sent: &LocalSubmitted,
+            count: usize,
+        ) -> Vec<Observed> {
             let mut seen = Vec::new();
             let mut after = 0;
             tokio::time::timeout(BOUND, async {
@@ -1333,11 +1410,11 @@ mod two_daemons {
         }
     }
 
-    fn receipts(seen: &[Observed]) -> Vec<DeliveryReceipt> {
+    pub(in super::super) fn receipts(seen: &[Observed]) -> Vec<DeliveryReceipt> {
         seen.iter().map(|event| event.receipt.clone()).collect()
     }
 
-    fn registry() -> (tempfile::TempDir, std::path::PathBuf) {
+    pub(in super::super) fn registry() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("rustain").join("sessions");
         (tmp, base)
@@ -1433,6 +1510,121 @@ mod two_daemons {
         })
         .await
         .expect("bounded");
+    }
+
+    /// The model's tool at the actual tool set of two daemons that are on: it is offered, a
+    /// message travels in both directions through the receiving writer's hold and release,
+    /// and each sender hears `held` and then `queued`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_model_tool_sends_between_two_real_daemons_in_both_directions_with_receipts() {
+        use crate::domain::models::SEND_SESSION_MESSAGE_TOOL_NAME;
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let mut a = Daemon::start(&base).await;
+            let mut b = Daemon::start(&base).await;
+            a.no_wakes();
+            b.no_wakes();
+            for daemon in [&a, &b] {
+                let offered = daemon.tools().available_tools();
+                assert!(
+                    offered
+                        .iter()
+                        .any(|tool| tool.name == SEND_SESSION_MESSAGE_TOOL_NAME),
+                    "a daemon with local sessions on offers the tool"
+                );
+            }
+            a.allow_send_to(&b);
+            b.allow_send_to(&a);
+
+            model_message_travels(&a, &mut b, "ping from a").await;
+            model_message_travels(&b, &mut a, "pong from b").await;
+            drop((a.sessions, b.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
+
+    /// `from`'s model sends `text` to `to`: it is held for `to`'s writer, who releases it,
+    /// and `from` hears both.
+    async fn model_message_travels(from: &Daemon, to: &mut Daemon, text: &str) {
+        let handed = from.model_sends(to, text).await;
+        assert!(!handed.is_error, "{}", handed.content);
+        assert!(handed.content.contains("Handed over"), "{}", handed.content);
+        let sent = from.newest_attempt();
+        assert!(matches!(
+            receipts(&from.events(&sent, 1).await).as_slice(),
+            [DeliveryReceipt::Held(_)]
+        ));
+        to.decide(sent.message.as_str(), true).await;
+        assert_eq!(
+            receipts(&from.events(&sent, 2).await)[1],
+            DeliveryReceipt::Queued
+        );
+    }
+
+    /// A target the writer has not allowed is refused by the tool before anything is
+    /// recorded or written: the recipient holds nothing and hears nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_tool_refuses_a_target_the_writer_has_not_allowed_and_writes_nothing() {
+        tokio::time::timeout(BOUND, async {
+            let (_tmp, base) = registry();
+            let a = Daemon::start(&base).await;
+            let mut b = Daemon::start(&base).await;
+            b.no_wakes();
+
+            let refused = a.model_sends(&b, "may I?").await;
+            assert!(refused.is_error);
+            assert!(
+                refused.content.contains("Nothing was sent")
+                    && refused.content.contains("operator has not allowed"),
+                "{}",
+                refused.content
+            );
+            assert!(a.recorded().is_empty(), "no attempt was recorded");
+            let held = items(ask(&b.server, &mut b.writer, HeldPeerAction::List).await);
+            assert!(held.is_empty(), "{held:?}");
+
+            // The same target, allowed for another incarnation only, is no more allowed.
+            a.receiver
+                .allow_target(b.scope.clone(), SessionIncarnation::from_bytes([9; 16]));
+            assert!(a.model_sends(&b, "still no").await.is_error);
+            assert!(a.recorded().is_empty());
+            drop((a.sessions, b.sessions));
+        })
+        .await
+        .expect("bounded");
+    }
+
+    /// Where no sender was bound (a daemon that started no mesh) the tool is not offered
+    /// and a forced call is an unknown tool, so nothing can reach a session by it.
+    #[tokio::test]
+    async fn a_session_that_bound_no_sender_neither_offers_nor_runs_the_tool() {
+        use crate::domain::models::{LIST_SESSIONS_TOOL_NAME, SEND_SESSION_MESSAGE_TOOL_NAME};
+        let (_tmp, base) = registry();
+        let plan = Plan::new(base);
+        let tools = crate::adapters::local_sessions::tool::SessionTools::wrap(
+            Arc::new(crate::adapters::noop::NoOpToolSet),
+            plan.binding(),
+        );
+        let names: Vec<String> = tools
+            .available_tools()
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert!(names.iter().any(|name| name == LIST_SESSIONS_TOOL_NAME));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name == SEND_SESSION_MESSAGE_TOOL_NAME)
+        );
+        let forced = tools
+            .execute(
+                SEND_SESSION_MESSAGE_TOOL_NAME,
+                serde_json::json!({ "session": "0".repeat(32), "text": "hi" }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(forced.is_err(), "{forced:?}");
     }
 
     /// `/clear` at the receiver: its senders are told `refused` with the old incarnation,

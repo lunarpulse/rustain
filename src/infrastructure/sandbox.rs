@@ -578,15 +578,14 @@ pub enum SandboxResolveError {
     #[error(
         "a write-capable session here could write the per-user hook registration location \
          (its writable roots contain your configuration directory). Run from a project \
-         directory that does not contain it, narrow [sandbox].writable_roots, or use plan mode."
+         directory that does not contain it, or narrow [sandbox].writable_roots."
     )]
     HookRegistrationExposed,
     #[error(
         "a write-capable session here could write the paired conversation's private directory \
          (`conversation` under your data directory, which holds the sender record and the \
          session scopes). Run from a project directory that does not reach it, narrow \
-         [sandbox].writable_roots, move RUSTAIN_DATA_DIR out of the writable roots, or use \
-         plan mode."
+         [sandbox].writable_roots, or move RUSTAIN_DATA_DIR out of the writable roots."
     )]
     ConversationNamespaceExposed,
 }
@@ -2683,6 +2682,21 @@ mod tests {
         }
         unsafe {
             std::env::remove_var("RUSTAIN_DATA_DIR");
+        }
+    }
+
+    /// Both refusals are given in every mode, plan mode included (the tests above), so
+    /// neither may advise plan mode as a way out.
+    #[test]
+    fn a_refusal_that_holds_in_every_mode_does_not_advise_plan_mode() {
+        for error in [
+            SandboxResolveError::HookRegistrationExposed,
+            SandboxResolveError::ConversationNamespaceExposed,
+        ] {
+            assert!(
+                !error.to_string().to_lowercase().contains("plan mode"),
+                "{error}"
+            );
         }
     }
 

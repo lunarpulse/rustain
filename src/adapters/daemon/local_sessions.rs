@@ -4,9 +4,10 @@
 //! Without it nothing here runs: no registration, no listener, no tool.
 //!
 //! The daemon opens its workspace's scope when this is on; a scope that cannot be opened
-//! stops the start, like an unsafe registry. The mesh listener serves the content
-//! operation only when a conversation is composed for it ([`Bound::start`] with a
-//! tracker); production passes none yet, so the listener answers `status` only.
+//! stops the start, like an unsafe registry, and so does a sender record that cannot be
+//! opened. The mesh listener serves the content operation, and the model is offered
+//! `send_session_message`, when the session has a receiver ([`Bound::attempts`] then
+//! [`Bound::start`]); a daemon whose profile composes none answers `status` only.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use super::conversation_receiver::{compose_for_local_sessions, conversation_root};
+use super::conversation_receiver::{compose_for_local_sessions, conversation_root, open_store};
 use super::receipt_publisher::{ReceiptNote, ReceiptSender, Recipient};
 use super::server::AttachServer;
 use crate::adapters::conversation::attempts::AttemptTracker;
@@ -24,6 +25,7 @@ use crate::adapters::local_sessions::link::{
     LocalInbox, LocalLink, SessionIdentity, note_answered,
 };
 use crate::adapters::local_sessions::registry::{self, Incarnation, Publication};
+use crate::adapters::local_sessions::send_tool::{SendSlot, SessionSend};
 use crate::adapters::local_sessions::server::{MeshInbox, MeshListener, StatusSource};
 use crate::adapters::local_sessions::wire::{ReceiptFrame, SessionState};
 use crate::adapters::local_sessions::{MAX_MESH_HANDLERS, OwnSelector, SessionsBinding};
@@ -36,6 +38,7 @@ pub(super) struct Plan {
     incarnation: Arc<Incarnation>,
     base: PathBuf,
     own: OwnSelector,
+    send: SendSlot,
 }
 
 impl Plan {
@@ -57,14 +60,17 @@ impl Plan {
             own: OwnSelector::new(incarnation.selector()),
             incarnation,
             base,
+            send: SendSlot::default(),
         }
     }
 
-    /// What the tool set needs to register `list_sessions`.
+    /// What the tool set needs to register `list_sessions`, and `send_session_message`
+    /// once [`Bound::start`] has bound the sender.
     pub(super) fn binding(&self) -> SessionsBinding {
         SessionsBinding {
             base: self.base.clone(),
             selector: self.own.clone(),
+            send: self.send.clone(),
         }
     }
 
@@ -94,6 +100,8 @@ impl Plan {
         Ok(Bound {
             plan: self,
             scope: scope.principal(),
+            root,
+            workspace: workspace.to_path_buf(),
             conversation,
         })
     }
@@ -104,18 +112,45 @@ impl Plan {
 pub(super) struct Bound {
     plan: Plan,
     scope: LocalPrincipal,
+    /// The conversation root and workspace the sender record directory is made from, and
+    /// only when a receiver exists.
+    root: PathBuf,
+    workspace: PathBuf,
     /// Whether the session's receiver exists.
     conversation: bool,
 }
 
 impl Bound {
+    /// The session's shared attempt tracker, opening the workspace's sender record unless
+    /// paired conversation already did: `None` when the session has no receiver, so that
+    /// nothing is sent or received. A record that cannot be opened stops the start rather
+    /// than leaving a daemon that sends without a durable record.
+    pub(super) fn attempts(&self, server: &AttachServer) -> Result<Option<Arc<AttemptTracker>>> {
+        if !self.conversation {
+            return Ok(None);
+        }
+        let record_dir = SessionScope::open(&self.root, &self.workspace)
+            .and_then(|scope| scope.record_dir(&self.root))
+            .context("RUSTAIN_LOCAL_SESSIONS=1: the send record directory is unusable")?;
+        let wall: Arc<dyn Fn() -> i64 + Send + Sync> =
+            Arc::new(|| chrono::Utc::now().timestamp_millis());
+        match server.shared_attempt_tracker(wall, || open_store(&record_dir)) {
+            Some(Ok(attempts)) => Ok(Some(attempts)),
+            Some(Err(error)) => Err(anyhow::Error::from(error)
+                .context("RUSTAIN_LOCAL_SESSIONS=1: the sender record cannot be opened")),
+            None => Ok(None),
+        }
+    }
+
     /// Bind the private listener, serve it, then publish the registration last. A refusal
     /// (unsafe registry, bind failure) stops the daemon from starting.
     ///
     /// With `attempts` (the session's shared tracker) the daemon also composes the local
     /// conversation: the sender, the inbox the listener serves, the receipts back and the
     /// answered route. Without it the listener answers `status` only. Either way a
-    /// replacement of the session publishes the new incarnation again.
+    /// replacement of the session publishes the new incarnation again. The sender is kept
+    /// by the session for as long as it lives and offered to the model as
+    /// `send_session_message`.
     pub(super) fn start(
         self,
         server: Arc<AttachServer>,
@@ -125,6 +160,7 @@ impl Bound {
             incarnation,
             base,
             own,
+            send,
         } = self.plan;
         let (publication, listener) = Publication::create(&base, &incarnation)
             .context("RUSTAIN_LOCAL_SESSIONS=1: refusing to publish this session")?;
@@ -134,6 +170,11 @@ impl Bound {
                 .context("RUSTAIN_LOCAL_SESSIONS=1: the registry cannot be reopened")?,
         );
         let identity = Arc::new(SessionIdentity::new(Arc::clone(&incarnation)));
+        server.bind_sessions(super::server::sessions_surface::registry_directory(
+            base.clone(),
+            Arc::clone(&registry),
+            own.clone(),
+        ));
         let conversation = match (attempts, server.conversation_receiver()) {
             (Some(attempts), Some((receiver, scheduler))) => {
                 let link = LocalLink::new(
@@ -145,6 +186,8 @@ impl Bound {
                 );
                 let inbox = LocalInbox::new(receiver, scheduler, Arc::clone(&attempts));
                 bind_routes(&server, &link, &attempts);
+                server.bind_local_link(Arc::clone(&link));
+                send.bind(Arc::clone(&link) as Arc<dyn SessionSend>);
                 Some((link, inbox as Arc<dyn MeshInbox>))
             }
             _ => None,

@@ -172,6 +172,27 @@ fn local_item(to: &str, message: &str) -> ConversationItem {
     .unwrap()
 }
 
+fn local_ask(to: &str, message: &str) -> ConversationItem {
+    ConversationItem::new(ItemParts {
+        intent: DeliveryIntent::Ask(AskAddressee::Agent),
+        thread: ThreadId::parse("t").unwrap(),
+        message: MessageId::parse(message).unwrap(),
+        mode: DeliveryMode::Steer,
+        origin: Origin::local(
+            LocalAuthor::Writer,
+            LocalPrincipal::parse("session-me").unwrap(),
+        ),
+        source_incarnation: incarnation(SOURCE),
+        destination: DestinationBinding {
+            principal: Principal::Local(LocalPrincipal::parse(to).unwrap()),
+            incarnation: incarnation(DESTINATION),
+            grant: None,
+        },
+        body: "hello".to_owned(),
+    })
+    .unwrap()
+}
+
 fn key(item: &ConversationItem) -> PrincipalKey {
     item.destination().principal.key()
 }
@@ -314,6 +335,56 @@ async fn local_attempts_hold_at_most_half_of_the_table_and_a_paired_send_finds_t
     rig.tracker
         .begin(&id("l4"), &third, HORIZON, || Ok(()))
         .expect("a resolved local attempt made room");
+}
+
+/// An hour and two minutes: a held local message's lifetime and the sender's grace.
+const LOCAL_HORIZON: u64 = 3_720_000;
+
+#[tokio::test]
+async fn a_local_text_is_no_longer_observed_once_admitted_so_200_fit_in_an_hour() {
+    let rig = rig(256);
+    for n in 0..200 {
+        let item = local_item("session-a", &format!("m{n}"));
+        let attempt = id(&format!("a{n}"));
+        rig.tracker
+            .begin(&attempt, &item, LOCAL_HORIZON, || Ok(()))
+            .unwrap_or_else(|reason| panic!("send {n} refused: {reason:?}"));
+        assert!(apply(&rig, &item, None, DeliveryReceipt::Admitted));
+    }
+    let first = id("a0");
+    let seen = rig.events(&first).await.expect("tracked");
+    assert!(seen.terminal, "admitted is where a local text's story ends");
+    // The horizon passing does not turn the settled text into an uncertainty.
+    rig.advance(i64::try_from(LOCAL_HORIZON).unwrap() + 1);
+    let seen = rig.events(&first).await.expect("tracked");
+    assert_eq!(
+        seen.events
+            .iter()
+            .map(|e| e.receipt.clone())
+            .collect::<Vec<_>>(),
+        vec![DeliveryReceipt::Admitted]
+    );
+}
+
+#[tokio::test]
+async fn a_local_ask_keeps_its_observation_after_admitted_and_still_counts_against_the_half() {
+    let rig = rig(4);
+    for (attempt, message) in [("l1", "m1"), ("l2", "m2")] {
+        let ask = local_ask("session-a", message);
+        rig.start(&id(attempt), &ask, LOCAL_HORIZON);
+        assert!(apply(&rig, &ask, None, DeliveryReceipt::Admitted));
+    }
+    let seen = rig.events(&id("l1")).await.expect("tracked");
+    assert!(!seen.terminal, "an answer can still follow an ask");
+    assert_eq!(
+        rig.tracker.begin(
+            &id("l3"),
+            &local_item("session-a", "m3"),
+            LOCAL_HORIZON,
+            || Ok(())
+        ),
+        Err(NotSentReason::StoreFull)
+    );
 }
 
 #[tokio::test]

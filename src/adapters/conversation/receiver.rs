@@ -296,19 +296,30 @@ pub struct ConversationReceiver {
     /// Woken after every change to the mailbox's state, so the receipt publisher follows
     /// the read stream without polling on a timer.
     changed: std::sync::Arc<tokio::sync::Notify>,
+    /// Woken on the same changes for the scheduler's deadline timer. A `Notify` hands one
+    /// waiter its wake-up, so the timer cannot share the follower's.
+    deadlines: std::sync::Arc<tokio::sync::Notify>,
     local: LocalPrincipal,
     /// This session's own principal for local-session traffic, bound once.
     session: std::sync::OnceLock<LocalPrincipal>,
     now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// Wakes whoever follows the mailbox when the method that holds it returns, after every
-/// lock of that method has been released.
-struct Wake<'a>(&'a tokio::sync::Notify);
+/// Wakes whoever follows the mailbox (the receipt follower, the deadline timer) when the
+/// method that holds it returns, after every lock of that method has been released.
+struct Wake<'a>(&'a tokio::sync::Notify, &'a tokio::sync::Notify);
 
 impl Drop for Wake<'_> {
     fn drop(&mut self) {
         self.0.notify_one();
+        self.1.notify_one();
+    }
+}
+
+/// The session's end wakes the deadline timer, which then ends with it.
+impl Drop for ConversationReceiver {
+    fn drop(&mut self) {
+        self.deadlines.notify_one();
     }
 }
 
@@ -358,6 +369,7 @@ impl ConversationReceiver {
             policy,
             authority,
             changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            deadlines: std::sync::Arc::new(tokio::sync::Notify::new()),
             local,
             session: std::sync::OnceLock::new(),
             now_ms,
@@ -388,7 +400,7 @@ impl ConversationReceiver {
     /// Both wake meters, their stamps, the newcomer table, the clock and a running
     /// cold-start hold are kept, as are pairing revocations. Idempotent while closed.
     pub fn close_session(&self) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         if !state.mailbox.is_open() {
             return;
@@ -443,7 +455,7 @@ impl ConversationReceiver {
     /// [`SessionError::AlreadyOpen`] when the session is open;
     /// [`SessionError::Reused`] when `incarnation` is the one that ended.
     pub fn open_session(&self, incarnation: SessionIncarnation) -> Result<(), SessionError> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         self.state.lock().mailbox.open(incarnation)
     }
 
@@ -489,6 +501,19 @@ impl ConversationReceiver {
         std::sync::Arc::clone(&self.changed)
     }
 
+    /// Notified after every change to the mailbox's state, for the one deadline timer.
+    #[must_use]
+    pub fn deadline_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.deadlines)
+    }
+
+    /// The time, on this receiver's clock, at which the first item that waits (held or
+    /// queued) runs out of validity; `None` when nothing waits.
+    #[must_use]
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.state.lock().mailbox.next_expiry()
+    }
+
     /// The local alias of `peer` while its pairing stands (a fresh decision, never a cache).
     #[must_use]
     pub fn alias_of(&self, peer: &PeerId) -> Option<String> {
@@ -511,7 +536,7 @@ impl ConversationReceiver {
     /// release, so unsolicited content still holds unless the operator allows the
     /// peer. No prompt is ever answered from the text.
     pub async fn admit(&self, consent: &dyn SenderConsent, arrival: VerifiedArrival) -> Admission {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let Some(mut verdict) = self.policy.ingest_policy(&arrival.peer) else {
             return Admission::NotAccepted;
         };
@@ -636,7 +661,7 @@ impl ConversationReceiver {
     /// here; the writer's session policy is the gate. The ask a reply answers is built
     /// here from this session and the verified source, never from the frame.
     pub fn admit_local(&self, arrival: LocalArrival) -> Admission {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let Some(session) = self.session.get() else {
             return Admission::NotAccepted;
         };
@@ -728,7 +753,7 @@ impl ConversationReceiver {
     /// already confirmed keeps its provider evidence. Paired items are untouched.
     /// Returns what was retired.
     pub fn set_session_policy(&self, accept: Accept) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         state.session_policy = accept;
         if accept != Accept::Refuse {
@@ -789,6 +814,25 @@ impl ConversationReceiver {
             .contains(&(session.clone(), incarnation))
     }
 
+    /// The send targets the writer selected, as they stand.
+    #[must_use]
+    pub fn allowed_targets(&self) -> Vec<(LocalPrincipal, SessionIncarnation)> {
+        self.state.lock().targets.iter().cloned().collect()
+    }
+
+    /// Stop letting this session's agent send to `session` at `incarnation`. `true` when it
+    /// was allowed.
+    pub fn withdraw_target(
+        &self,
+        session: &LocalPrincipal,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        self.state
+            .lock()
+            .targets
+            .remove(&(session.clone(), incarnation))
+    }
+
     /// Forget every allowed send target.
     pub fn forget_targets(&self) {
         self.state.lock().targets.clear();
@@ -838,7 +882,7 @@ impl ConversationReceiver {
     /// arrived after the cover was taken, is untouched: the test is the exact grant and
     /// item each was bound to, never "whatever is there now".
     fn retire_covered(&self, cover: &Cover, current: Option<&GrantId>) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         if current.is_none() {
             // Nothing of the pairing survives: the asks it covered go with its work.
@@ -1030,7 +1074,7 @@ impl ConversationReceiver {
         // Items already `delivering` are not retired by the mailbox: the block is not
         // going out, so each is settled here, as the reason that stopped it for its own
         // item and as never dispatched when it merely shared the block.
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         for key in state.taken.remove(&id).unwrap_or_default() {
             let reason = reasons
@@ -1074,7 +1118,7 @@ impl ConversationReceiver {
         running: Option<&RunningTurn>,
         fenced: Option<&Fenced>,
     ) -> Scheduled {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
         if !state.mailbox.is_open() || state.staged.is_some() {
@@ -1197,7 +1241,7 @@ impl ConversationReceiver {
         pending: &PendingCancel,
         current: Option<Option<GrantId>>,
     ) -> bool {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         let intact = state
             .staged
@@ -1340,7 +1384,7 @@ impl ConversationReceiver {
     /// Turn generation `generation` ended. A steer staged for it that never rode a
     /// request starts a turn of its own; and no later sample of it can bind new work.
     pub fn turn_finished(&self, generation: u64) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         state.finished_generation = state.finished_generation.max(generation);
         if let Some(staged) = state.staged.as_mut()
@@ -1356,7 +1400,7 @@ impl ConversationReceiver {
     /// the refusal change under one lock, so no nudge can start the replacement in
     /// between, and a different staged wake is never touched.
     pub fn cleanup_settled(&self, id: u64, proved: bool) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         if state.cleanup_pending == Some(id) {
             state.cleanup_pending = None;
@@ -1380,7 +1424,7 @@ impl ConversationReceiver {
     /// The staged wake never rode a request (the turn could not start or never
     /// reached a request): refuse its items as never dispatched.
     pub fn unstage(&self) -> usize {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         Self::unstage_locked(&mut state)
     }
@@ -1428,7 +1472,7 @@ impl ConversationReceiver {
     /// The pairing with `peer` was revoked at `generation`: refuse its pending
     /// work now and everything of that generation or older later.
     pub fn revoke(&self, peer: &PeerId, generation: u64) -> Vec<ItemKey> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         let entry = state.revoked.entry(peer.clone()).or_insert(generation);
         *entry = (*entry).max(generation);
@@ -1500,7 +1544,7 @@ impl ConversationReceiver {
         lease: &WriterLease,
         lease_live: Option<&dyn Fn() -> bool>,
     ) -> Result<DecisionOutcome, DecisionError> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         if decision == HeldDecision::Release
             && let PrincipalKey::Peer(peer) = &key.principal
         {
@@ -1571,7 +1615,7 @@ impl ConversationReceiver {
         can_prove_acceptance: bool,
         expects_wake: bool,
     ) -> Option<ConversationInjection> {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let now = (self.now_ms)();
         let mut state = self.state.lock();
         if !Self::serves(&state, incarnation) {
@@ -1732,7 +1776,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn unsent(&self, id: u64) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         let mut state = self.state.lock();
         state.confirmed.remove(&id);
         for key in state.taken.remove(&id).unwrap_or_default() {
@@ -1743,7 +1787,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn witness(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,
@@ -1760,7 +1804,7 @@ impl ConversationRequestHook for ConversationReceiver {
     }
 
     fn settled(&self, id: u64, witness: crate::adapters::provider::request_evidence::Witness) {
-        let _wake = Wake(&self.changed);
+        let _wake = Wake(&self.changed, &self.deadlines);
         use crate::adapters::provider::request_evidence::Witness;
         let receipt = match witness {
             Witness::Accepted => DeliveryReceipt::Admitted,

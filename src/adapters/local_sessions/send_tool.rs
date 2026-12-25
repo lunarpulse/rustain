@@ -12,10 +12,12 @@
 //! first eight characters of a selector, a thread and a message identifier appears in
 //! any text: no path, PID, scope or key.
 //!
-//! Nothing registers this type in this slice. Slice 3 composes it behind the
-//! operator's controls; until then only tests construct it.
+//! A daemon registers it, beside `list_sessions`, only when launched with the opt-in and
+//! once its sender exists ([`SendSlot`]); the model's call is then judged as an outward
+//! act like `converse_with_peer`, and the recipient's operator still decides whether
+//! this session may send to it at all.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -30,7 +32,7 @@ use crate::domain::models::{ToolDefinition, ToolResult};
 use crate::domain::ports::conversation_delivery::SubmitError;
 
 /// The tool's name in the model's catalogue.
-pub const SEND_SESSION_MESSAGE_TOOL_NAME: &str = "send_session_message";
+pub use crate::domain::models::SEND_SESSION_MESSAGE_TOOL_NAME;
 
 /// Length of a selector: 32 lowercase hexadecimal characters.
 const SELECTOR_LEN: usize = 32;
@@ -54,6 +56,36 @@ impl SessionSend for LocalLink {
 
     fn open_asks_from(&self, selector: &str) -> Vec<(AskHandle, AskAddressee)> {
         LocalLink::open_asks_from(self, selector)
+    }
+}
+
+/// Where the daemon's tool set finds this session's sender. The tool set is composed on
+/// first activity and the sender when the mesh starts, in either order, so the tool is
+/// offered exactly when the slot holds a sender: a daemon that never binds one (no
+/// opt-in, no receiver) never offers it, and nothing else fills it.
+#[derive(Clone, Default)]
+pub struct SendSlot(Arc<OnceLock<Arc<dyn SessionSend>>>);
+
+impl SendSlot {
+    /// Bind the sender: `true` once.
+    pub fn bind(&self, link: Arc<dyn SessionSend>) -> bool {
+        self.0.set(link).is_ok()
+    }
+
+    /// The tool, once a sender is bound.
+    #[must_use]
+    pub fn tool(&self) -> Option<SendSessionMessage> {
+        self.0
+            .get()
+            .map(|link| SendSessionMessage::new(Arc::clone(link)))
+    }
+}
+
+impl std::fmt::Debug for SendSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendSlot")
+            .field("bound", &self.0.get().is_some())
+            .finish()
     }
 }
 

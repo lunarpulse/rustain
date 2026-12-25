@@ -178,7 +178,8 @@ impl AttemptTracker {
     /// tracking slot, and no later evidence is taken for it.
     fn sweep(&self, now_unix: u64) {
         for record in self.store.records() {
-            let open = record.receipt.as_ref().is_none_or(|r| !r.is_terminal());
+            let open = record.receipt.as_ref().is_none_or(|r| !r.is_terminal())
+                && !record.observation_ended();
             if open && now_unix >= record.observe_until_unix_ms {
                 // The observation ended: nothing is parked any more, only unknown.
                 if let Some(tracked) = self.attempts.lock().by_id.get_mut(&record.id) {
@@ -283,7 +284,8 @@ impl AttemptTracker {
     /// end of its observation): durable first, then observable.
     pub fn finish(&self, attempt: &AttemptId, receipt: DeliveryReceipt) {
         if let Ok(stored) = self.store.update(attempt, AttemptUpdate::Receipt(receipt)) {
-            self.publish(attempt, stored.receipt, false);
+            let ended = stored.observation_ended();
+            self.publish(attempt, stored.receipt, false, ended);
         }
     }
 
@@ -314,23 +316,31 @@ impl AttemptTracker {
             tracked.decision_pending = false;
         }
         if matches!(stored.receipt, Some(DeliveryReceipt::Unknown(_))) {
-            self.publish(attempt, stored.late, true);
+            self.publish(attempt, stored.late, true, false);
         } else {
-            self.publish(attempt, stored.receipt, false);
+            let ended = stored.observation_ended();
+            self.publish(attempt, stored.receipt, false, ended);
         }
     }
 
     /// Make a stored change observable. A late event never clears the attempt's
-    /// terminal state.
-    fn publish(&self, attempt: &AttemptId, receipt: Option<DeliveryReceipt>, late: bool) {
+    /// terminal state. `ended`: the record says nothing later can be learned.
+    fn publish(
+        &self,
+        attempt: &AttemptId,
+        receipt: Option<DeliveryReceipt>,
+        late: bool,
+        ended: bool,
+    ) {
         let Some(receipt) = receipt else { return };
         let mut replies_to = None;
         {
             let mut attempts = self.attempts.lock();
             if let Some(tracked) = attempts.by_id.get_mut(attempt) {
                 if !late {
-                    tracked.terminal =
-                        receipt.is_terminal() || matches!(receipt, DeliveryReceipt::Unknown(_));
+                    tracked.terminal = ended
+                        || receipt.is_terminal()
+                        || matches!(receipt, DeliveryReceipt::Unknown(_));
                 }
                 if matches!(
                     receipt,

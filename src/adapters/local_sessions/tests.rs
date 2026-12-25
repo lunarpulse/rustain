@@ -303,6 +303,7 @@ async fn the_tool_marks_only_the_asking_sessions_own_row() {
         super::SessionsBinding {
             base: base.clone(),
             selector: super::OwnSelector::new(a.selector()),
+            send: super::send_tool::SendSlot::default(),
         },
     );
     assert!(
@@ -342,6 +343,56 @@ async fn the_tool_marks_only_the_asking_sessions_own_row() {
     );
     a.exit().await;
     b.exit().await;
+}
+
+/// A message to another session is an outward act: it is classed like the paired peer
+/// send, prompts the writer in the daemon's permanent normal mode (also for a turn whose
+/// context is the model's own, which the taint rule asks about again), and is refused in
+/// plan mode. Listing stays free.
+#[tokio::test]
+async fn sending_a_session_message_is_an_elevated_act_like_a_peer_send() {
+    use crate::adapters::security_adapter::HeadlessSecurityAdapter;
+    use crate::domain::models::taint::ProvenanceTag;
+    use crate::domain::models::{
+        PermissionMode, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk, risk_for_builtin,
+    };
+    use crate::domain::services::permission_chain::{
+        PermissionDecision, check_with_source_and_provenance, mode_risk_outcome,
+    };
+
+    assert_eq!(
+        risk_for_builtin(SEND_SESSION_MESSAGE_TOOL_NAME),
+        risk_for_builtin(crate::adapters::rap::CONVERSATION_TOOL_NAME)
+    );
+    assert_eq!(
+        risk_for_builtin(SEND_SESSION_MESSAGE_TOOL_NAME),
+        ToolRisk::Elevated
+    );
+    assert_eq!(
+        mode_risk_outcome(PermissionMode::Plan, ToolRisk::Elevated),
+        Some(false),
+        "plan mode refuses it"
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let security = HeadlessSecurityAdapter::new(workspace.path().to_path_buf());
+    let input = serde_json::json!({ "session": "0".repeat(32), "text": "hello" });
+    for provenance in [ProvenanceTag::UserOriginated, ProvenanceTag::SelfOriginated] {
+        let decision = check_with_source_and_provenance(
+            &security,
+            SEND_SESSION_MESSAGE_TOOL_NAME,
+            &input,
+            None,
+            None,
+            &crate::adapters::noop::NoOpToolSet,
+            None,
+            provenance,
+        )
+        .await;
+        assert!(
+            matches!(decision, PermissionDecision::Prompt { .. }),
+            "{provenance:?}: {decision:?}"
+        );
+    }
 }
 
 // ── AC2: same account only; permissions; unsafe roots ───────────────────────
@@ -1288,6 +1339,7 @@ async fn a_refusal_names_the_supplied_component_and_never_a_registry_entry() {
         super::SessionsBinding {
             base: base.clone(),
             selector: super::OwnSelector::new(Incarnation::new().selector()),
+            send: super::send_tool::SendSlot::default(),
         },
     );
     let result = tools
