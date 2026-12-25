@@ -87,7 +87,8 @@ impl Replay {
         {
             let port = self.port.as_mut()?;
             let (offer, queued) = run_port::tui_offer(state, facts);
-            port.serve(pending, offer, queued).map(run_port::key_event)
+            let answer = port.serve(pending, offer, queued)?;
+            run_port::tui_key(state, facts, answer)
         }
         #[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
         {

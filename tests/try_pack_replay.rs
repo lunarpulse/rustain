@@ -12,7 +12,12 @@
 //!
 //! One host, one account: this is the replay's witness, never the two-host one.
 
-#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
 mod replay {
     use std::io::Read as _;
     use std::os::unix::net::UnixStream;

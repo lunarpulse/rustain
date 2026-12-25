@@ -2508,6 +2508,76 @@ fn a_scene_that_is_not_in_the_pack_is_refused_before_anything_is_started() {
     }
 }
 
+/// `rustain try --scene 1` with no terminal on any standard stream: refused at once, in a build
+/// that can run it, with nothing made (it would otherwise wait for windows nobody can open).
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+#[test]
+fn a_run_without_any_terminal_is_refused_at_once_with_a_sentence() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .args(["try", "--scene", "1"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("RUSTAIN_DATA_DIR", home.path().join("data"))
+        .env("RUSTAIN_CONFIG_DIR", home.path().join("config"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("a run with no terminal waited instead of refusing");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert!(stderr.contains("needs a terminal") && stderr.ends_with("Nothing was started.\n"));
+    for dir in [home.path(), runtime.path()] {
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+}
+
+/// A closed or full output is not a crash: the refusal is still said as far as it can be, and
+/// the exit is the refusal's, never a panic (which a release build turns into an abort).
+#[test]
+fn a_refusal_to_a_full_output_is_still_a_refusal_and_never_a_panic() {
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let home = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (["try", "--scene", "15"], 2),
+        (["try", "--mode", "live"], 0),
+    ] {
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+            .args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("XDG_RUNTIME_DIR", home.path())
+            .env("RUSTAIN_DATA_DIR", home.path().join("data"))
+            .env("RUSTAIN_CONFIG_DIR", home.path().join("config"))
+            .stdin(std::process::Stdio::null())
+            .stdout(full())
+            .stderr(full())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{args:?}: {status:?}");
+    }
+}
+
 #[test]
 fn version_1_page_text_is_unchanged() {
     let page = Catalog::embedded().unwrap().render_page(0).unwrap();

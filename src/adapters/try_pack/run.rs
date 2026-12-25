@@ -237,6 +237,8 @@ pub enum RunRefusal {
     Unsupported,
     /// Run as root.
     Privileged,
+    /// The host cannot run it (a kernel without `close_range`).
+    Host(String),
     /// The spec is not valid.
     Spec(String),
     /// The runtime directory cannot be trusted or used.
@@ -270,6 +272,9 @@ impl RunRefusal {
                 server and the peer transport (the relay-server and p2p features). Nothing was \
                 started."
                 .to_owned(),
+            Self::Host(reason) => {
+                format!("this host cannot run rustain try: {reason}. Nothing was started.")
+            }
             Self::Privileged => "rustain try runs as an ordinary user and refuses to run as \
                 root. Nothing was started."
                 .to_owned(),
@@ -366,7 +371,8 @@ mod live {
     use crate::adapters::cli::relay::pair_local::{self, LocalArgs, LocalOptions, LocalRun};
     use crate::adapters::relay_admission::{RefusalReporter, safe};
     use crate::adapters::try_pack::child::{
-        ChildState, Keep, child_state, on_main_thread, open_ca, prepare, signal_group,
+        ChildState, Keep, child_state, close_range_supported, on_main_thread, open_ca, prepare,
+        signal_group,
     };
     use crate::domain::services::pairing::{Hex, PublicKey};
 
@@ -398,6 +404,8 @@ mod live {
         euid: u32,
         runtime_dir: Option<PathBuf>,
         temp_dirs: Vec<PathBuf>,
+        /// The kernel has `close_range` with its close-on-exec flag.
+        close_range: bool,
     }
 
     impl Host {
@@ -413,6 +421,7 @@ mod live {
                 euid: euid(),
                 runtime_dir: named("XDG_RUNTIME_DIR"),
                 temp_dirs,
+                close_range: close_range_supported(),
             }
         }
     }
@@ -484,6 +493,14 @@ mod live {
     fn preflight(spec: &RunSpec, host: &Host) -> Result<PathBuf, RunRefusal> {
         if host.euid == 0 {
             return Err(RunRefusal::Privileged);
+        }
+        if !host.close_range {
+            return Err(RunRefusal::Host(
+                "the kernel is older than Linux 5.11 and has no close_range with its \
+                 close-on-exec flag, which is how each child is kept from inheriting the \
+                 launcher's descriptors"
+                    .to_owned(),
+            ));
         }
         check_spec(spec)?;
         let root = spec
@@ -1297,6 +1314,9 @@ mod live {
                 write_seed(&home, file)
                     .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
             }
+            let key = endpoint_bytes(&home.data_dir)
+                .map_err(|cause| failed(StartStep::Identity(name.to_owned()), cause))?;
+            self.ids.push((name.to_owned(), hex::encode(key)));
             let provider = self.provider.iter().find(|entry| entry.actor == name);
             let actor = spawn_daemon(&self.binary, &self.join_dir, &self.ca_path, home, provider)
                 .map_err(|error| failed(StartStep::Start(name.to_owned()), error))?;
@@ -1435,6 +1455,7 @@ mod live {
                 euid,
                 runtime_dir: None,
                 temp_dirs: Vec::new(),
+                close_range: true,
             }
         }
 
@@ -1563,6 +1584,23 @@ mod live {
         }
 
         #[test]
+        fn a_kernel_without_close_range_is_refused_with_a_sentence_before_anything_is_made() {
+            let root = root();
+            let old = Host {
+                close_range: false,
+                ..host(1000)
+            };
+            let refused = refusal(spec(root.path()), old);
+            assert!(matches!(refused, RunRefusal::Host(_)), "{refused:?}");
+            let sentence = refused.statement();
+            assert!(
+                sentence.contains("5.11") && sentence.ends_with("Nothing was started."),
+                "{sentence}"
+            );
+            assert!(empty(&root));
+        }
+
+        #[test]
         fn a_bad_spec_is_refused_before_anything_is_made() {
             let root = root();
             let bad = |edit: &dyn Fn(&mut RunSpec)| {
@@ -1608,6 +1646,7 @@ mod live {
             assert!(runtime(&sealed, host(1000)).contains("trust"));
             let fine = make("fine", 0o700);
             let in_temp = Host {
+                close_range: true,
                 euid: 1000,
                 runtime_dir: None,
                 temp_dirs: vec![base.path().to_path_buf()],

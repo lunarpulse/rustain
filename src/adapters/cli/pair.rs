@@ -269,7 +269,7 @@ mod live {
                         .as_mut()
                         .and_then(|port| port.serve(request, offered, queued));
                     if let Some(answer) = answered {
-                        println!("REPLAY: the script answered {}.", answer.key());
+                        println!("REPLAY: the script answered {}.", answer.name());
                         let _ = std::io::stdout().flush();
                         vote(&session, &view.stage, answer == Answer::Yes);
                     }

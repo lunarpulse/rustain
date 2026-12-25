@@ -27,12 +27,13 @@ use super::catalog::{Catalog, Selection};
 use super::ledger::{RunLedger, SceneOutcome, SceneRow, count_requests, receipt};
 use super::model::{Await, Choice, Input, Operand, Operation, Scene, SceneCommand, Side, Step};
 use super::playbook;
-use super::provider::{Bindings, RequestKind, Responder, scripts_for_scenes};
+use super::provider::{Bindings, RequestKind, Responder, StopCause, scripts_for_scenes};
 use super::pty::{Pane, PaneSize, PaneSpec, Panes};
 use super::run::{
     ConfigSeed, OwnedRun, ProviderEnv, RefusalSink, RunSpec, SeedFile, Stop, StopSignal,
     provider_environment,
 };
+use super::say;
 use crate::adapters::run_port::{Answer, Decision, Outcome};
 
 /// The two actors of the control-centre pack: the control centre and the server.
@@ -93,8 +94,55 @@ const CUT_SCENE: &str = r#"{
 /// How long the relay stays cut: past the thirty seconds a quiet connection lasts, so an
 /// ask that rode an old connection would have arrived (F267C-1b).
 const CUT_HOLD: Duration = Duration::from_secs(35);
+/// How long the two get to rejoin the restored relay, and to reach each other, before the next
+/// ask.
+const REJOIN_BOUND: Duration = Duration::from_secs(180);
 /// How long after the restore the cut ask is still watched for.
 const RESTORE_HOLD: Duration = Duration::from_secs(10);
+
+/// The refusals the closed relay reported, newest last. Bounded: past the bound the oldest line
+/// goes, never the newest, and a [`RelayLog::mark`] keeps meaning what it meant.
+#[derive(Debug, Default)]
+struct RelayLog {
+    lines: std::collections::VecDeque<String>,
+    /// How many lines went out of the front.
+    dropped: usize,
+}
+
+impl RelayLog {
+    fn push(&mut self, line: String) {
+        if self.lines.len() >= MAX_RELAY_LINES {
+            self.lines.pop_front();
+            self.dropped += 1;
+        }
+        self.lines.push_back(line);
+    }
+
+    /// A position: lines pushed after it are the ones [`RelayLog::since`] returns.
+    fn mark(&self) -> usize {
+        self.dropped + self.lines.len()
+    }
+
+    /// The lines pushed after `mark` (those the bound has not dropped).
+    fn since(&self, mark: usize) -> impl Iterator<Item = &String> {
+        self.lines.iter().skip(mark.saturating_sub(self.dropped))
+    }
+}
+
+/// What a scene may read of the relay: the lines after the scene began that name a peer
+/// started during the run (the stranger), joined. A refusal of an actor that was always there,
+/// or one from an earlier scene, shows nothing.
+fn relay_text(log: &RelayLog, mark: usize, names: &[String]) -> String {
+    log.since(mark)
+        .filter(|line| names.iter().any(|name| line.contains(name.as_str())))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The tools a scene's model may call: each is known to start no process of its own. Any other
+/// tool is refused, because a child it starts is outside the run's teardown (F267B-1).
+const CHILDLESS_TOOLS: [&str; 4] = ["converse_with_peer", "Read", "Write", "Edit"];
 
 /// What a replay is asked to do.
 #[derive(Debug, Clone)]
@@ -222,6 +270,14 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The run is over: the provider serves nothing more, whatever the model asks next while the
+/// teardown is under way.
+fn end_provider(responder: &Responder, reason: &str) {
+    responder.stop(StopCause::Ended {
+        reason: printable(reason),
+    });
+}
+
 /// Refuse a pack that can start a tool child: its teardown does not reach one (F267B-1).
 fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
     for scene in plan {
@@ -229,12 +285,15 @@ fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
             for turn in &persona.turns {
                 for block in &turn.content {
                     if let super::model::ContentBlock::ToolUse { name, .. } = block {
-                        if name == "Bash" {
+                        if !CHILDLESS_TOOLS.contains(&name.as_str()) {
                             return Err(format!(
-                                "scene {} has a Bash turn. A tool child starts in a session of \
+                                "scene {} calls the tool {}. Only the tools known to start no \
+                                 child ({}) are played: a tool child starts in a session of \
                                  its own that the run's teardown does not reach, so this pack \
                                  is refused. Nothing was started.",
-                                scene.id
+                                scene.id,
+                                printable(name),
+                                CHILDLESS_TOOLS.join(", ")
                             ));
                         }
                     }
@@ -311,6 +370,9 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
         plan.insert(before, cut);
     }
     refuse_tool_children(&plan)?;
+    if !crate::adapters::run_port::descriptor_free() {
+        return Err(crate::adapters::run_port::DESCRIPTOR_BUSY.to_owned());
+    }
     // The command resets SIGPIPE to its default so a closed pipe ends it. A run holds sockets
     // to viewers that come and go: a viewer that is gone must be an error on its socket and
     // never the end of the run.
@@ -338,15 +400,12 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
         });
     }
 
-    let relay_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let relay_lines = Arc::new(Mutex::new(RelayLog::default()));
     let mut spec = RunSpec::new(options.binary.clone(), &[HQ, SRV], SRV);
     spec.runtime_root = options.runtime_root.clone();
     let sink = Arc::clone(&relay_lines);
     spec.refusals = Some(RefusalSink::new(move |line| {
-        let mut lines = sink.lock();
-        if lines.len() < MAX_RELAY_LINES {
-            lines.push(printable(line));
-        }
+        sink.lock().push(printable(line));
     }));
     spec.seed = [HQ, SRV]
         .iter()
@@ -388,6 +447,10 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
             responder: &responder,
             bindings: responder.bindings(),
             relay: relay_lines,
+            relay_mark: 0,
+            output_marks: BTreeMap::new(),
+            seen_mark: 0,
+            late_peers: Vec::new(),
             binary: options.binary.clone(),
             outputs: BTreeMap::new(),
             links: BTreeMap::new(),
@@ -419,7 +482,14 @@ struct Player<'a> {
     panes: &'a mut Panes,
     responder: &'a Responder,
     bindings: Bindings,
-    relay: Arc<Mutex<Vec<String>>>,
+    relay: Arc<Mutex<RelayLog>>,
+    /// Where the relay log, each side's command output and the provider's ledger stood when the
+    /// scene began: a wait reads only what came after.
+    relay_mark: usize,
+    output_marks: BTreeMap<String, usize>,
+    seen_mark: usize,
+    /// The peer ids of the actors this run started late, which the relay's lines may name.
+    late_peers: Vec<String>,
     binary: PathBuf,
     /// What each side's commands printed, printable characters only.
     outputs: BTreeMap<String, String>,
@@ -484,8 +554,10 @@ impl Player<'_> {
                 steps: done,
             };
             // Said as each scene ends, so a long run is not silent.
-            println!("{}", row.line());
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            say(&row.line());
+            if let SceneOutcome::DidNotHold(reason) = &outcome {
+                end_provider(self.responder, reason);
+            }
             self.ledger.scene(row);
             if let Some(reason) = ended {
                 return Err(reason);
@@ -553,7 +625,7 @@ impl Player<'_> {
 
     /// Say how to watch, then wait until every window is open.
     async fn announce_and_wait(&mut self, bound: Duration) -> Result<(), String> {
-        println!("{}", playbook::replay_banner(&[HQ, SRV]));
+        say(&playbook::replay_banner(&[HQ, SRV]));
         let deadline = Instant::now() + bound;
         // A window counts once it has been opened: one that is closed again before the other
         // opens must not leave the run waiting for ever.
@@ -643,6 +715,13 @@ impl Player<'_> {
     /// product's own tool result.
     fn begin(&mut self, scene: &Scene) -> Done {
         let seen = self.responder.seen();
+        self.seen_mark = seen.len();
+        self.relay_mark = self.relay.lock().mark();
+        self.output_marks = self
+            .outputs
+            .iter()
+            .map(|(side, printed)| (side.clone(), printed.len()))
+            .collect();
         for actor in [HQ, SRV] {
             let with_result = seen
                 .iter()
@@ -699,12 +778,17 @@ impl Player<'_> {
         let mut text = match side {
             Side::Hq => screen(HQ),
             Side::Srv => format!("{}\n{}", screen(SRV), screen(PAIR)),
-            Side::Relay => self.relay.lock().join("\n"),
+            Side::Relay => relay_text(&self.relay.lock(), self.relay_mark, &self.late_peers),
             Side::Stranger => String::new(),
         };
         if let Some(printed) = self.outputs.get(side.as_str()) {
+            let from = self
+                .output_marks
+                .get(side.as_str())
+                .copied()
+                .unwrap_or_default();
             text.push('\n');
-            text.push_str(printed);
+            text.push_str(printed.get(from..).unwrap_or_default());
         }
         squeezed(&text)
     }
@@ -784,6 +868,7 @@ impl Player<'_> {
                         me.responder
                             .seen()
                             .into_iter()
+                            .skip(me.seen_mark)
                             .filter(|entry| entry.actor == asker)
                             .find_map(|entry| entry.handed_over.into_iter().next())
                     })
@@ -998,7 +1083,16 @@ impl Player<'_> {
                 self.run
                     .add_actor(STRANGER, &seed)
                     .await
-                    .map_err(|refusal| Fail::Step(refusal.statement()))
+                    .map_err(|refusal| Fail::Step(refusal.statement()))?;
+                // The relay's refusals name a peer by this id; a scene about the stranger
+                // reads only lines that do.
+                let id = self
+                    .run
+                    .endpoint_id(STRANGER)
+                    .and_then(peer_id)
+                    .ok_or_else(|| Fail::Step("the stranger has no identity".into()))?;
+                self.late_peers.push(id);
+                Ok(())
             }
         }
     }
@@ -1077,13 +1171,13 @@ impl Player<'_> {
         }
         self.type_into(HQ, b"Ask srv for its hostname.")?;
         self.type_into(HQ, b"\r")?;
-        let card = self.await_card(HQ, "permission", 30_000).await?;
+        let card = self.await_card(HQ, "permission", 90_000).await?;
         self.decisions.insert("cut_send".to_owned(), card);
         self.decide("cut_send", Choice::AllowOnce).await?;
         let responder = self.responder;
         self.until(
             "hq's model to be told what became of the ask",
-            60_000,
+            180_000,
             |_| (responder.served(HQ) >= served + 2).then_some(()),
         )
         .await?;
@@ -1101,7 +1195,24 @@ impl Player<'_> {
             .await
             .map_err(|refusal| Fail::Step(refusal.statement()))?;
         self.hold_quiet(RESTORE_HOLD, turns, &known, "relay restored")
-            .await
+            .await?;
+        // The next ask is made once hq reaches srv again: an ask made before the two have
+        // rejoined the relay would be answered "not sent" where scene 2 expects it taken.
+        let deadline = Instant::now() + REJOIN_BOUND;
+        loop {
+            let said = self.cli(HQ, &["peer", "probe", &alias]).await?;
+            if said.contains("is reachable: it answered a probe") {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Fail::Step(
+                    "hq did not reach srv again after the relay was restored".into(),
+                ));
+            }
+            if let Some(reason) = self.stop_reason().await {
+                return Err(Fail::Stopped(reason));
+            }
+        }
     }
 
     /// After the next ask worked: srv held exactly one message, and it was that ask's.
@@ -1273,6 +1384,79 @@ mod tests {
         }
         let refused = refuse_tool_children(&[&bash]).expect_err("refused");
         assert!(refused.contains("Bash") && refused.contains("Nothing was started"));
+        // Not a list of the tools to refuse, but of the tools to allow: a tool that starts a
+        // child under another name is refused too.
+        for name in ["Grep", "BashOutput", "Task", "mcp__server__tool"] {
+            if let Some(persona) = bash.personas.srv.as_mut() {
+                persona.turns[0].content = vec![super::super::model::ContentBlock::ToolUse {
+                    name: name.to_owned(),
+                    input: serde_json::json!({}),
+                }];
+            }
+            assert!(refuse_tool_children(&[&bash]).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_relay_log_keeps_the_newest_lines_and_a_scene_reads_only_what_names_its_stranger() {
+        let mut log = RelayLog::default();
+        let stranger = "1220aaaa".to_owned();
+        // Lines of an actor that was always there fill the log and are never the stranger's.
+        for n in 0..(MAX_RELAY_LINES + 40) {
+            log.push(format!("relay admission refused: 1220bbbb{n} (empty)"));
+        }
+        assert_eq!(log.lines.len(), MAX_RELAY_LINES, "bounded");
+        assert!(
+            log.lines
+                .back()
+                .is_some_and(|line| line.contains("1220bbbb295")),
+            "the newest line is the one kept"
+        );
+        let mark = log.mark();
+        let names = [stranger.clone()];
+        assert_eq!(
+            relay_text(&log, mark, &names),
+            "",
+            "nothing after the mark yet"
+        );
+        assert_eq!(
+            relay_text(&log, 0, &names),
+            "",
+            "an actor's refusal is not the stranger's"
+        );
+        log.push(format!("relay admission refused: {stranger} (empty)"));
+        assert_eq!(
+            relay_text(&log, mark, &names),
+            format!("relay admission refused: {stranger} (empty)")
+        );
+        // The same line before the mark does not count for a scene that began after it.
+        let later = log.mark();
+        assert_eq!(relay_text(&log, later, &names), "");
+        // The bound can drop lines at the front without moving what a mark means.
+        for n in 0..MAX_RELAY_LINES {
+            log.push(format!("relay admission refused: 1220cccc{n} (empty)"));
+        }
+        assert_eq!(relay_text(&log, later, &names), "");
+        assert_eq!(log.since(later).count(), MAX_RELAY_LINES);
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_stops_the_provider_before_the_teardown() {
+        use super::super::provider::ActorScript;
+        let responder = Responder::start(
+            "t",
+            vec![ActorScript {
+                actor: "hq".to_owned(),
+                turns: Vec::new(),
+            }],
+        )
+        .await
+        .expect("a responder");
+        assert!(responder.stopped().is_none());
+        end_provider(&responder, "step 4 of 9: it did not happen\nin time");
+        let stop = responder.stopped().expect("stopped");
+        assert!(matches!(stop.cause, StopCause::Ended { .. }), "{stop}");
+        responder.shutdown().await;
     }
 
     #[tokio::test]

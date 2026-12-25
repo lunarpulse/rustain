@@ -46,7 +46,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::adapters::cli::relay::pair_local;
 use crate::adapters::tui::decision_queue::pair::PairRail;
 use crate::adapters::tui::decision_queue::{self, DecisionItem, DecisionKind, DecisionSubject};
-use crate::adapters::tui::keymap::Context;
+use crate::adapters::tui::keymap::resolve::rows_of;
+use crate::adapters::tui::keymap::table_card::CardCmd;
+use crate::adapters::tui::keymap::table_permission::PermissionCmd;
+use crate::adapters::tui::keymap::{CommandId, Context, Host, Key};
 use crate::adapters::tui::notification_log::LogFacts;
 use crate::adapters::tui::pair_ui;
 use crate::adapters::tui::presentation::Surface;
@@ -79,14 +82,14 @@ pub enum Answer {
 }
 
 impl Answer {
-    /// The key a person presses for this answer.
+    /// The answer in words.
     #[must_use]
-    pub fn key(self) -> char {
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Yes => 'y',
-            Self::No => 'n',
-            Self::Session => 's',
-            Self::Always => 'a',
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Session => "session",
+            Self::Always => "always",
         }
     }
 }
@@ -139,6 +142,22 @@ pub enum Request {
     },
     /// The operator takes the pane's place: the script never decides here again.
     Release,
+}
+
+/// One request line: the caller's own number for it, and the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    pub n: u64,
+    pub request: Request,
+}
+
+/// One reply line: the number of the call it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answered {
+    pub n: u64,
+    pub reply: Reply,
 }
 
 /// What came of a `decide` (or a `release`).
@@ -411,7 +430,7 @@ async fn serve(stream: tokio::net::UnixStream, sender: mpsc::UnboundedSender<Pen
         if !matches!(got, Ok(count) if count > 0) || !line.ends_with('\n') {
             return;
         }
-        let Ok(request) = serde_json::from_str::<Request>(line.trim_end()) else {
+        let Ok(Call { n, request }) = serde_json::from_str::<Call>(line.trim_end()) else {
             return;
         };
         let (reply, answered) = oneshot::channel();
@@ -419,7 +438,7 @@ async fn serve(stream: tokio::net::UnixStream, sender: mpsc::UnboundedSender<Pen
             return;
         }
         let Ok(reply) = answered.await else { return };
-        let Ok(mut text) = serde_json::to_string(&reply) else {
+        let Ok(mut text) = serde_json::to_string(&Answered { n, reply }) else {
             return;
         };
         text.push('\n');
@@ -489,18 +508,63 @@ fn answers_of(item: &DecisionItem) -> Vec<Answer> {
     if item.is_stale() {
         return Vec::new();
     }
-    match (&item.kind, &item.subject) {
+    let candidates: &[Answer] = match (&item.kind, &item.subject) {
         (DecisionKind::Pair, DecisionSubject::Pair(payload)) => match payload.rail {
-            PairRail::Compare => vec![Answer::Yes, Answer::No],
-            PairRail::Waiting => vec![Answer::No],
-            _ => Vec::new(),
+            PairRail::Compare => &[Answer::Yes, Answer::No],
+            PairRail::Waiting => &[Answer::No],
+            _ => &[],
         },
         (DecisionKind::Permission, _) => {
-            vec![Answer::Yes, Answer::Session, Answer::Always, Answer::No]
+            &[Answer::Yes, Answer::Session, Answer::Always, Answer::No]
         }
-        (DecisionKind::Consent, _) => vec![Answer::Yes, Answer::Always, Answer::No],
-        (DecisionKind::PeerMessage, _) => vec![Answer::Yes, Answer::No],
-        _ => Vec::new(),
+        (DecisionKind::Consent, _) => &[Answer::Yes, Answer::Always, Answer::No],
+        (DecisionKind::PeerMessage, _) => &[Answer::Yes, Answer::No],
+        _ => &[],
+    };
+    // An answer is offered only if the card's own registry has a key for it: what is offered
+    // is what a press can do.
+    candidates
+        .iter()
+        .copied()
+        .filter(|answer| key_for(item.kind, *answer).is_some())
+        .collect()
+}
+
+/// The command of the card's registry that `answer` stands for on a card of `kind`.
+fn command_of(kind: DecisionKind, answer: Answer) -> Option<CommandId> {
+    Some(match (kind, answer) {
+        (DecisionKind::Permission, Answer::Yes) => CommandId::Permission(PermissionCmd::AllowOnce),
+        (DecisionKind::Permission, Answer::Session) => {
+            CommandId::Permission(PermissionCmd::AllowSession)
+        }
+        (DecisionKind::Permission, Answer::Always) => {
+            CommandId::Permission(PermissionCmd::AllowAlways)
+        }
+        (DecisionKind::Permission, Answer::No) => CommandId::Permission(PermissionCmd::Deny),
+        (DecisionKind::Consent | DecisionKind::Pair | DecisionKind::PeerMessage, Answer::Yes) => {
+            CommandId::Card(CardCmd::Yes)
+        }
+        (DecisionKind::Consent, Answer::Always) => CommandId::Card(CardCmd::Always),
+        (DecisionKind::Consent | DecisionKind::Pair | DecisionKind::PeerMessage, Answer::No) => {
+            CommandId::Card(CardCmd::No)
+        }
+        _ => return None,
+    })
+}
+
+/// The key the card's own registry row gives `answer`, as the client's key handler receives
+/// it: a printable key of one press. `None` when the card has no such row.
+#[must_use]
+pub fn key_for(kind: DecisionKind, answer: Answer) -> Option<crossterm::event::KeyEvent> {
+    let command = command_of(kind, answer)?;
+    let row = rows_of(kind.context(), Host::Attached)
+        .find(|row| row.command == command && row.keys.len() == 1)?;
+    match row.keys[0] {
+        Key::Char(c) => Some(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(c),
+            crossterm::event::KeyModifiers::NONE,
+        )),
+        _ => None,
     }
 }
 
@@ -544,13 +608,16 @@ pub fn tui_offer(state: &TuiState, facts: &LogFacts) -> (Option<Decision>, usize
     (Some(decision), queued)
 }
 
-/// The key press that stands for `answer`: what the terminal client's own key handler gets.
+/// The key press that stands for `answer` on the card in front now: what the terminal client's
+/// own key handler receives. `None` when no card is in front or its registry has no such row.
 #[must_use]
-pub fn key_event(answer: Answer) -> crossterm::event::KeyEvent {
-    crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Char(answer.key()),
-        crossterm::event::KeyModifiers::NONE,
-    )
+pub fn tui_key(
+    state: &TuiState,
+    facts: &LogFacts,
+    answer: Answer,
+) -> Option<crossterm::event::KeyEvent> {
+    let item = decision_queue::current(state, facts)?;
+    key_for(item.kind, answer)
 }
 
 // ─── the launcher's side ────────────────────────────────────────────────────
@@ -558,7 +625,25 @@ pub fn key_event(answer: Answer) -> crossterm::event::KeyEvent {
 /// The launcher's end of a pane's port.
 #[derive(Clone)]
 pub struct PortClient {
-    stream: Arc<Mutex<UnixStream>>,
+    inner: Arc<Mutex<Line>>,
+}
+
+/// The launcher's end of the socket, and the number of the next call on it.
+struct Line {
+    stream: UnixStream,
+    next: u64,
+}
+
+/// What is said when descriptor [`PORT_FD`] is already open in the launcher.
+pub const DESCRIPTOR_BUSY: &str = "descriptor 63 is open in this process (a shell redirection such \
+    as 63<file does that), and each pane's decision port needs it: close it and run again. \
+    Nothing was started.";
+
+/// Whether descriptor [`PORT_FD`] is free in this process: nothing is open on it.
+#[must_use]
+pub fn descriptor_free() -> bool {
+    // SAFETY: `fcntl(F_GETFD)` only reads the flags of a descriptor, or fails if there is none.
+    unsafe { libc::fcntl(PORT_FD, libc::F_GETFD) < 0 }
 }
 
 /// Make a port: the launcher's end, and the child's end placed on [`PORT_FD`] (close-on-exec
@@ -577,33 +662,52 @@ pub fn launcher_pair() -> std::io::Result<(PortClient, OwnedFd)> {
     // SAFETY: `placed` is a descriptor `fcntl` just made and nothing else owns.
     let placed = unsafe { OwnedFd::from_raw_fd(placed) };
     if placed.as_raw_fd() != PORT_FD {
-        return Err(std::io::Error::other(format!(
-            "descriptor {PORT_FD} is already open in the launcher; a pane needs it"
-        )));
+        return Err(std::io::Error::other(DESCRIPTOR_BUSY));
     }
-    Ok((
-        PortClient {
-            stream: Arc::new(Mutex::new(mine)),
-        },
-        placed,
-    ))
+    Ok((PortClient::over(mine), placed))
 }
 
 impl PortClient {
+    fn over(stream: UnixStream) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Line { stream, next: 1 })),
+        }
+    }
+
+    /// Send one call and read until its own reply. A reply to an earlier call (one that
+    /// arrived after its caller gave up) is read and dropped; it is never taken for this one.
     fn call(&self, request: &Request) -> std::io::Result<Reply> {
-        let stream = self.stream.lock();
+        let mut line = self.inner.lock();
+        let n = line.next;
+        line.next += 1;
+        let stream = &line.stream;
         stream.set_read_timeout(Some(REPLY_BOUND))?;
         stream.set_write_timeout(Some(REPLY_BOUND))?;
-        let mut text = serde_json::to_string(request).map_err(std::io::Error::other)?;
+        let mut text = serde_json::to_string(&Call {
+            n,
+            request: request.clone(),
+        })
+        .map_err(std::io::Error::other)?;
         text.push('\n');
         (&*stream).write_all(text.as_bytes())?;
-        let mut line = String::new();
-        let mut reader = std::io::BufReader::new((&*stream).take(MAX_LINE));
-        reader.read_line(&mut line)?;
-        if !line.ends_with('\n') {
-            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        let mut reader = std::io::BufReader::new(stream);
+        loop {
+            let mut reply = String::new();
+            let mut bounded = (&mut reader).take(MAX_LINE);
+            bounded.read_line(&mut reply)?;
+            if !reply.ends_with('\n') {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let answered: Answered =
+                serde_json::from_str(reply.trim_end()).map_err(std::io::Error::other)?;
+            match answered.n.cmp(&n) {
+                std::cmp::Ordering::Equal => return Ok(answered.reply),
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Greater => {
+                    return Err(std::io::Error::other("the pane answered a call not made"));
+                }
+            }
         }
-        serde_json::from_str(line.trim_end()).map_err(std::io::Error::other)
     }
 
     /// What the pane shows now.
@@ -885,9 +989,7 @@ mod tests {
         let own = libc::pid_t::try_from(std::process::id()).expect("pid");
         let (mine, theirs) = socket_fd();
         let mut port = adopt_fd(true, theirs.into_raw_fd(), own, true).expect("adopted");
-        let client = PortClient {
-            stream: Arc::new(Mutex::new(mine)),
-        };
+        let client = PortClient::over(mine);
         let card = offer(true);
         let shown = card.clone();
         let caller = tokio::task::spawn_blocking(move || {
@@ -905,15 +1007,89 @@ mod tests {
         for _ in 0..4 {
             let pending = port.next().await.expect("a request");
             if let Some(answer) = port.serve(pending, Some(card.clone()), 1) {
-                applied_keys.push(answer.key());
+                applied_keys.push(answer.name());
             }
         }
         let (applied, second, released) = caller.await.expect("client");
         assert_eq!(applied, Outcome::Applied);
         assert_eq!(second, Outcome::Second);
         assert_eq!(released, Outcome::Released);
-        assert_eq!(applied_keys, ['y'], "the answer is applied exactly once");
+        assert_eq!(applied_keys, ["yes"], "the answer is applied exactly once");
         assert!(port.released());
+    }
+
+    fn char_of(key: Option<crossterm::event::KeyEvent>) -> Option<char> {
+        match key?.code {
+            crossterm::event::KeyCode::Char(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_answer_is_the_key_of_the_cards_own_registry_row_and_only_if_it_has_one() {
+        use DecisionKind::{Budget, Consent, Pair, PeerMessage, Permission};
+        let pressed = |kind, answer| char_of(key_for(kind, answer));
+        assert_eq!(pressed(Permission, Answer::Yes), Some('y'));
+        assert_eq!(pressed(Permission, Answer::Session), Some('s'));
+        assert_eq!(pressed(Permission, Answer::Always), Some('a'));
+        assert_eq!(pressed(Permission, Answer::No), Some('n'));
+        assert_eq!(pressed(Consent, Answer::Yes), Some('y'));
+        assert_eq!(pressed(Consent, Answer::Always), Some('a'));
+        assert_eq!(pressed(Pair, Answer::Yes), Some('y'));
+        assert_eq!(pressed(PeerMessage, Answer::No), Some('n'));
+        // The card has no row for it, so it is not offered and nothing is pressed.
+        assert_eq!(pressed(Consent, Answer::Session), None);
+        assert_eq!(pressed(Pair, Answer::Always), None);
+        assert_eq!(pressed(PeerMessage, Answer::Session), None);
+        assert_eq!(
+            pressed(Budget, Answer::Yes),
+            None,
+            "a card that takes no replayed answer"
+        );
+    }
+
+    #[test]
+    fn a_late_reply_is_never_read_as_the_answer_to_the_next_call() {
+        let (mine, theirs) = UnixStream::pair().expect("pair");
+        let client = PortClient::over(mine);
+        let server = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(&theirs);
+            let mut line = String::new();
+            // Call 1: its reply is held back until after call 2 was made.
+            reader.read_line(&mut line).expect("call 1");
+            let first: Call = serde_json::from_str(line.trim_end()).expect("a call");
+            line.clear();
+            reader.read_line(&mut line).expect("call 2");
+            let second: Call = serde_json::from_str(line.trim_end()).expect("a call");
+            let say = |n: u64, outcome: Outcome| {
+                let mut text = serde_json::to_string(&Answered {
+                    n,
+                    reply: Reply::Outcome(outcome),
+                })
+                .expect("json");
+                text.push('\n');
+                (&theirs).write_all(text.as_bytes()).expect("write");
+            };
+            say(first.n, Outcome::Stale);
+            say(second.n, Outcome::Applied);
+            (first.n, second.n)
+        });
+        // The first caller gives up before its reply comes (a bounded wait in real life); here
+        // its socket timeout is shortened by reading nothing: the call is made by hand.
+        {
+            let mut line = client.inner.lock();
+            let n = line.next;
+            line.next += 1;
+            let mut text = serde_json::to_string(&Call {
+                n,
+                request: Request::Release,
+            })
+            .expect("json");
+            text.push('\n');
+            (&line.stream).write_all(text.as_bytes()).expect("write");
+        }
+        assert_eq!(client.release().expect("the second call"), Outcome::Applied);
+        assert_eq!(server.join().expect("server"), (1, 2));
     }
 
     #[tokio::test]

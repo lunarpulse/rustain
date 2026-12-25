@@ -142,7 +142,7 @@ pub async fn try_pack(scene: Option<u8>, mode: TryMode) -> i32 {
                         .map_err(|error| error.to_string())
                 });
             if let Err(error) = planned {
-                eprintln!("{error}. Nothing was started.");
+                warn(&format!("{error}. Nothing was started."));
                 return 2;
             }
             replay(selection).await
@@ -155,18 +155,18 @@ fn live(selection: Selection) -> i32 {
     let pages = match live_pages(selection) {
         Ok(pages) => pages,
         Err(error) => {
-            eprintln!("{error}");
+            warn(&error.to_string());
             return 2;
         }
     };
-    print!("{pages}");
+    say(pages.trim_end_matches('\n'));
     let mut input = std::io::stdin();
     if input.is_terminal() {
         return 0;
     }
     let mut record = String::new();
     if input.read_to_string(&mut record).is_err() {
-        eprintln!("the observer's record could not be read.");
+        warn("the observer's record could not be read.");
         return 2;
     }
     if record.trim().is_empty() {
@@ -174,22 +174,36 @@ fn live(selection: Selection) -> i32 {
     }
     match ux_block(&record) {
         Ok((block, met)) => {
-            print!("\n{block}");
+            say(&format!("\n{}", block.trim_end_matches('\n')));
             i32::from(!met)
         }
         Err(why) => {
-            eprintln!("the observer's record is not valid: {why}");
+            warn(&format!("the observer's record is not valid: {why}"));
             2
         }
     }
 }
 
+/// What is said when nobody could open the windows the run waits for.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+const NO_TERMINAL: &str = "rustain try needs a terminal: it names the windows to open \
+    (`rustain try --hq`, `rustain try --srv`) and waits for them. Run it in one. Nothing was \
+    started.";
+
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 async fn replay(selection: Selection) -> i32 {
+    use std::io::IsTerminal as _;
+    if !(std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal())
+    {
+        warn(NO_TERMINAL);
+        return 2;
+    }
     let binary = match runner::own_binary() {
         Ok(binary) => binary,
         Err(error) => {
-            eprintln!("{error}");
+            warn(&error.to_string());
             return 2;
         }
     };
@@ -203,16 +217,16 @@ async fn replay(selection: Selection) -> i32 {
     };
     match runner::replay(options).await {
         Err(sentence) => {
-            eprintln!("{sentence}");
+            warn(&sentence);
             2
         }
         Ok(ledger) => {
             // The scene lines were said as each scene ended.
             for line in ledger.summary() {
-                println!("{line}");
+                say(&line);
             }
             if let Some(bytes) = size {
-                println!("{}", playbook::size_line(bytes));
+                say(&playbook::size_line(bytes));
             }
             i32::from(!ledger.held())
         }
@@ -222,6 +236,52 @@ async fn replay(selection: Selection) -> i32 {
 #[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
 async fn replay(selection: Selection) -> i32 {
     let _ = selection;
-    eprintln!("{}", RunRefusal::Unsupported.statement());
+    warn(&RunRefusal::Unsupported.statement());
     2
+}
+
+/// Write one line to `out`; a failed write is not an error of the run.
+fn write_line(out: &mut impl std::io::Write, line: &str) {
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Say one line on standard output. A closed terminal or pipe (`rustain try | head -1`) must
+/// never be a panic, which the release profile turns into an abort that leaves the run's
+/// directory behind: the line is simply lost.
+fn say(line: &str) {
+    write_line(&mut std::io::stdout().lock(), line);
+}
+
+/// The same on standard error.
+fn warn(line: &str) {
+    write_line(&mut std::io::stderr().lock(), line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_line;
+
+    /// An output that fails every write, as a closed terminal or a full disk does.
+    struct Dead;
+
+    impl std::io::Write for Dead {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_line_to_a_dead_output_is_lost_and_never_a_panic() {
+        // `println!` would panic here; under the release profile that is an abort which
+        // leaves the run's directory behind.
+        write_line(&mut Dead, "scene 1 pair: held");
+        let mut kept = Vec::new();
+        write_line(&mut kept, "scene 1 pair: held");
+        assert_eq!(kept, b"scene 1 pair: held\n");
+    }
 }

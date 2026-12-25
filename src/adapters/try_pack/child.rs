@@ -98,6 +98,22 @@ pub fn prepare(launcher: libc::pid_t, keep: Keep, terminal: bool) -> std::io::Re
     Ok(())
 }
 
+/// Whether this kernel has what [`prepare`] needs: `close_range` with its close-on-exec flag
+/// (Linux 5.11). Asked of the kernel with a call that closes nothing.
+#[must_use]
+pub fn close_range_supported() -> bool {
+    // SAFETY: closing the range of the one number no process can have open, close-on-exec,
+    // changes no descriptor; an old kernel answers with an error.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            libc::c_long::from(u32::MAX),
+            libc::c_long::from(u32::MAX),
+            libc::c_long::from(libc::CLOSE_RANGE_CLOEXEC),
+        ) == 0
+    }
+}
+
 /// What a child of a run is doing, as far as its parent can tell without reaping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildState {
@@ -174,6 +190,15 @@ pub fn open_ca(ca_path: &Path) -> std::io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_kernel_is_asked_for_close_range_without_closing_anything() {
+        // The probe is the call `prepare` makes; the test host must have it to run the pack at all.
+        assert!(close_range_supported());
+        // Nothing was closed: standard streams and this test's own descriptors are open.
+        // SAFETY: `fcntl(F_GETFD)` only reads flags.
+        assert!(unsafe { libc::fcntl(2, libc::F_GETFD) } >= 0);
+    }
 
     #[test]
     fn kept_descriptors_are_sorted_and_standard_streams_are_refused() {

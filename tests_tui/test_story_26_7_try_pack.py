@@ -60,9 +60,13 @@ def _wait(predicate, what, timeout=120.0):
 
 
 def _start(binary, env, *args):
+    """The launcher as a person starts it: on a terminal (its stdin), its output read here."""
+    master, slave = os.openpty()
     launcher = subprocess.Popen(
-        [str(binary), "try", *args], env=env, stdin=subprocess.DEVNULL,
+        [str(binary), "try", *args], env=env, stdin=slave,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    os.close(slave)
+    launcher.terminal = master
     return launcher
 
 
@@ -94,6 +98,24 @@ def test_a_scene_that_is_not_in_the_pack_is_refused_and_nothing_is_made(world):
     assert done.returncode == 2
     assert done.stdout == ""
     assert done.stderr == "scene 15 is not in the pack. Nothing was started.\n"
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+def test_a_run_with_no_terminal_and_one_with_descriptor_63_open_are_refused_and_make_nothing(world):
+    root, runtime, env = world
+    binary = _binary()
+    done = subprocess.run([str(binary), "try", "--scene", "1"], env=env, text=True,
+                          capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    assert done.returncode == 2 and "needs a terminal" in done.stderr, done
+    assert list(runtime.iterdir()) == []
+    # On a terminal, but with descriptor 63 open (`63<file`): refused before anything is made.
+    shell = pexpect.spawn("/bin/bash", ["-c", f"exec 63</dev/null; exec {binary} try --scene 1"],
+                          env=env, dimensions=(30, 130))
+    shell.expect(pexpect.EOF, timeout=60)
+    shell.close()
+    said = " ".join(shell.before.decode(errors="replace").split())
+    assert shell.exitstatus == 2 and "descriptor 63 is open" in said and "Nothing was started." in said
     assert list(runtime.iterdir()) == []
 
 

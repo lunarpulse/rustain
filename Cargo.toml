@@ -45,7 +45,7 @@ name = "try-replay-harness"
 path = "tests/common/try_replay_harness.rs"
 test = false
 bench = false
-required-features = ["relay-server", "p2p"]
+required-features = ["relay-server", "p2p", "p2p-test-utils"]
 
 # ── Integration test binaries (Grand Plan P0-3) ──────────────────────────────
 # Area binaries consolidate the former per-file roots; see tests/<area>/main.rs.

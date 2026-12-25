@@ -289,7 +289,8 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
             if !value.is_finite() || value < 0.0 {
                 return Err(bad("the time is a number of seconds"));
             }
-            Ok(Duration::from_secs_f64(value))
+            // A value too large for a duration is not a time either.
+            Duration::try_from_secs_f64(value).map_err(|_| bad("the time is too large"))
         };
         match fields.as_slice() {
             ["action", at, side, action, outcome] => {
@@ -636,6 +637,9 @@ mod tests {
             "action\t0\tsrv\tsing\tworked",
             "action\tsoon\tsrv\tcommand\tworked",
             "action\t-1\tsrv\tcommand\tworked",
+            "action\t1e30\tsrv\tcommand\tworked",
+            "answered\t1e300\tt1/m1",
+            "action\tNaN\tsrv\tcommand\tworked",
             "answered\t1",
             "something else",
         ] {

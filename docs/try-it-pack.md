@@ -17,8 +17,9 @@ rustain try                  # every scene, in order
 rustain try --scene 3        # scene 3, and the scenes it needs first, each once
 ```
 
-The command prints how to watch each rustain and **waits until both windows are open**. Open one
-terminal per window:
+The command needs a terminal (it refuses at once, with a sentence, when none of its standard
+streams is one), prints how to watch each rustain and **waits until both windows are open**. Open
+one terminal per window:
 
 ```
 rustain try --hq
@@ -61,8 +62,10 @@ rustains reach the run's own relay and the run's own scripted model on loopback 
 A run killed with `SIGKILL` leaves its `0700` directory (its name says whose it was) and its
 children die with it; nothing cleans old runs up for you.
 
-The run refuses to start as root, and refuses a pack whose scenes could start a tool child (a
-`Bash` turn): such a child is outside the run's teardown.
+The run refuses to start as root, on a kernel older than Linux 5.11, and when descriptor 63 is
+already open in your shell (`63<file`); it refuses a pack whose scenes call a tool that is not
+known to start no process, because a child of such a tool is outside the run's teardown. Each
+refusal is said before anything is made.
 
 ## Live mode: the by-hand journey
 
@@ -91,5 +94,10 @@ correlated answer was never seen.
 
 ## Adding a scene
 
-A scene is a file, never code: add `assets/try-it/control-centre/scenes/NN-slug.json` (see
-`scene-v1.example.json`). `rustain try --scene NN` replays it after its prerequisites.
+A scene is a file: add `assets/try-it/control-centre/scenes/NN-slug.json` (see
+`scene-v1.example.json`). `rustain try --scene NN` replays it after its prerequisites, and the
+runner has no code for any scene by name. Two things a file cannot bring with it: a scene whose
+model reads a file needs that file in `assets/try-it/control-centre/fixtures/srv/` and in the
+runner's fixture list, and a scene may call only tools known to start no process
+(`converse_with_peer`, `Read`, `Write`, `Edit`). The scene vocabulary also has `view_link` and
+`control_link` waits for the room pack; this pack's runner stops with a sentence at one.
