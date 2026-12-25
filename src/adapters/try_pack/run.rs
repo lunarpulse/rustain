@@ -18,18 +18,30 @@
 //! # How it ends
 //!
 //! The run ends by return (`OwnedRun::shutdown` or drop), by error at any step, by a
-//! panic that unwinds, and by SIGINT or SIGTERM, which are observed from the first step
-//! to the last (`Stop`, [`RunRefusal::Interrupted`]). Teardown has one order and one
-//! bound: each live child's process group gets SIGTERM, last started first; whatever is
-//! still there after [`RunSpec::stop_timeout`] gets SIGKILL together with every
-//! descendant of its group; then the relay, publisher and registrar stop; then the one
+//! panic that unwinds, and by SIGINT, SIGTERM, SIGHUP or SIGQUIT, which are observed from
+//! the first step to the last (`Stop`, [`RunRefusal::Interrupted`]). Teardown has one order
+//! and one bound: each live direct child's process group gets SIGTERM, last started first;
+//! whatever is still there after [`RunSpec::stop_timeout`] gets SIGKILL, with the rest of
+//! that child's process group; then the relay, publisher and registrar stop; then the one
 //! directory this run created is removed, by device and inode, never by name. Only
-//! children this run spawned are ever signalled.
+//! children this run spawned are ever signalled, and a child that is already gone never
+//! is. What ends is the direct children and their process groups: a process a daemon
+//! starts in a session of its own (a tool child, an MCP server) is in neither, and is not
+//! covered.
 //!
-//! A child also carries `PR_SET_PDEATHSIG(SIGKILL)`: a launcher that is killed leaves no
-//! running child. A SIGKILLed launcher, or a panic in a build that aborts on panic, leaves
+//! A direct child also carries `PR_SET_PDEATHSIG(SIGKILL)`: a launcher that is killed
+//! leaves no running daemon (and the same gap for sessions of their own). A SIGKILLed
+//! launcher, or a panic in a build that aborts on panic, leaves
 //! its `0700` directory behind on purpose: nothing cleans it up automatically, because
 //! deleting "old runs" by name could touch another run. Its name says whose it was.
+//!
+//! # What a caller must do
+//!
+//! `PDEATHSIG` fires when the thread that forked ends, so [`OwnedRun::start`] must be
+//! awaited on the process's main thread (for example the future given to `block_on` in
+//! `main`), never inside `tokio::spawn`, `spawn_blocking` or a worker that may retire.
+//! On another thread the start fails at "starting the daemon" and everything made is
+//! removed.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -125,15 +137,24 @@ pub enum RunRefusal {
     Spec(String),
     /// The runtime directory cannot be trusted or used.
     Runtime(String),
-    /// A step failed; everything made so far was stopped and removed.
+    /// A step failed; the daemons made so far were stopped and the directory removal
+    /// was tried.
     Failed {
         /// The step that failed.
         step: StartStep,
         /// Why, without secrets.
         cause: String,
+        /// The run's directory, when it could not be removed.
+        left: Option<PathBuf>,
     },
-    /// SIGINT or SIGTERM arrived; everything made so far was stopped and removed.
-    Interrupted(StartStep),
+    /// A stop signal arrived; the daemons made so far were stopped and the directory
+    /// removal was tried.
+    Interrupted {
+        /// The step the run was in.
+        step: StartStep,
+        /// The run's directory, when it could not be removed.
+        left: Option<PathBuf>,
+    },
 }
 
 impl RunRefusal {
@@ -152,17 +173,38 @@ impl RunRefusal {
             Self::Runtime(reason) => {
                 format!("there is no usable runtime directory: {reason}. Nothing was started.")
             }
-            Self::Failed { step, cause } => format!(
-                "the run stopped while {}: {cause}. Everything this run started was stopped and \
-                 removed.",
-                step.describe()
+            Self::Failed { step, cause, left } => format!(
+                "the run stopped while {}: {cause}. {}",
+                step.describe(),
+                cleanup_sentence(left.as_deref())
             ),
-            Self::Interrupted(step) => format!(
-                "the run was interrupted while {}. Everything this run started was stopped and \
-                 removed.",
-                step.describe()
+            Self::Interrupted { step, left } => format!(
+                "the run was interrupted while {}. {}",
+                step.describe(),
+                cleanup_sentence(left.as_deref())
             ),
         }
+    }
+
+    /// The same refusal, with what teardown found: the directory it could not remove.
+    #[must_use]
+    pub fn leaving(self, left: Option<PathBuf>) -> Self {
+        match self {
+            Self::Failed { step, cause, .. } => Self::Failed { step, cause, left },
+            Self::Interrupted { step, .. } => Self::Interrupted { step, left },
+            other => other,
+        }
+    }
+}
+
+/// The one sentence about what is left, said once, after teardown.
+fn cleanup_sentence(left: Option<&std::path::Path>) -> String {
+    match left {
+        None => "Everything this run made was stopped and removed.".to_owned(),
+        Some(dir) => format!(
+            "Its daemons were stopped, but its directory could not be removed and is still at {}.",
+            dir.display()
+        ),
     }
 }
 
@@ -215,8 +257,6 @@ mod live {
     use crate::adapters::relay_admission::safe;
     use crate::domain::services::pairing::{Hex, PublicKey};
 
-    /// The descriptor number a child finds the run's public CA on.
-    const CA_FD: libc::c_int = 9;
     /// Every run directory starts with this, then twelve hexadecimal characters.
     const RUN_PREFIX: &str = "rustain-try-";
     const ID_HEX: usize = 12;
@@ -234,6 +274,7 @@ mod live {
         RunRefusal::Failed {
             step,
             cause: cause.to_string(),
+            left: None,
         }
     }
 
@@ -394,11 +435,25 @@ mod live {
         }
     }
 
+    impl OwnedDir {
+        fn present(&self) -> bool {
+            std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.identity)
+        }
+
+        /// Remove the directory this run made, if it is still that object. The path
+        /// when it is still there afterwards.
+        fn remove(self) -> Option<PathBuf> {
+            if self.present() {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+            self.present().then(|| self.path.clone())
+        }
+    }
+
     impl Drop for OwnedDir {
         fn drop(&mut self) {
-            let same = std::fs::symlink_metadata(&self.path)
-                .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.identity);
-            if same {
+            if self.present() {
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }
@@ -569,21 +624,28 @@ mod live {
         /// in its group (the group id is only used while the leader is not yet reaped,
         /// so it cannot belong to anyone else).
         fn reap(&mut self) -> Option<String> {
-            if self.exit.is_none() && exited_unreaped(self.child.id()) {
+            if self.exit.is_none() && child_state(self.child.id()) != ChildState::Running {
                 self.finish();
             }
             self.exit.clone()
         }
 
-        /// Kill the group and reap the leader.
+        /// Kill the group and reap the leader. A child that is gone (reaped behind this
+        /// run's back, as when `SIGCHLD` is ignored) is never signalled: its number may
+        /// belong to someone else by now.
         fn finish(&mut self) {
-            if self.exit.is_none() {
-                signal_group(self.child.id(), libc::SIGKILL);
-                self.exit = Some(match self.child.wait() {
-                    Ok(status) => status.to_string(),
-                    Err(error) => format!("status unknown: {error}"),
-                });
+            if self.exit.is_some() {
+                return;
             }
+            if child_state(self.child.id()) == ChildState::Gone {
+                self.exit = Some("it was gone before this run read its status".to_owned());
+                return;
+            }
+            signal_group(self.child.id(), libc::SIGKILL);
+            self.exit = Some(match self.child.wait() {
+                Ok(status) => status.to_string(),
+                Err(error) => format!("status unknown: {error}"),
+            });
         }
     }
 
@@ -599,8 +661,18 @@ mod live {
         }
     }
 
-    /// Whether the child has exited, without reaping it.
-    fn exited_unreaped(pid: u32) -> bool {
+    /// What a child of this run is doing, as far as its parent can tell.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ChildState {
+        Running,
+        /// Exited and not yet reaped: its number is still reserved.
+        Exited,
+        /// No such child any more: someone else reaped it.
+        Gone,
+    }
+
+    /// The state of a child, without reaping it.
+    fn child_state(pid: u32) -> ChildState {
         // SAFETY: an all-zero `siginfo_t` is a valid out-parameter.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: `waitid` with `WNOHANG | WNOWAIT` only inspects the child and writes to
@@ -613,16 +685,23 @@ mod live {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
-        // An error (no such child) means there is nothing left to wait for; with
-        // `WNOHANG` and no change of state the kernel leaves `si_signo` zero.
-        status != 0 || info.si_signo != 0
+        // An error (no such child) means it is gone; with `WNOHANG` and no change of
+        // state the kernel leaves `si_signo` zero.
+        if status != 0 {
+            ChildState::Gone
+        } else if info.si_signo != 0 {
+            ChildState::Exited
+        } else {
+            ChildState::Running
+        }
     }
 
-    /// Runs in the forked child, before `exec`: die with the launcher, and put the run's
-    /// public CA on its descriptor.
+    /// Runs in the forked child, before `exec`: die with the launcher, let the run's
+    /// public CA (descriptor `ca_fd`) survive the `exec`, and nothing else the launcher
+    /// holds: every other descriptor above stderr is closed by the `exec`.
     fn prepare_child(launcher: libc::pid_t, ca_fd: libc::c_int) -> std::io::Result<()> {
-        // SAFETY: only async-signal-safe calls (`prctl`, `getppid`, `fcntl`, `dup2`) and
-        // no allocation between `fork` and `exec`.
+        // SAFETY: only async-signal-safe calls (`prctl`, `getppid`, `fcntl`, `syscall`)
+        // and no allocation between `fork` and `exec`.
         unsafe {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -631,36 +710,75 @@ mod live {
             if libc::getppid() != launcher {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
-            if ca_fd == CA_FD {
-                let flags = libc::fcntl(ca_fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(ca_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            } else if libc::dup2(ca_fd, CA_FD) < 0 {
+            let flags = libc::fcntl(ca_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(ca_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let cloexec = libc::c_long::from(libc::CLOSE_RANGE_CLOEXEC);
+            let low: libc::c_long = 3;
+            let high = libc::c_long::from(ca_fd) - 1;
+            let above = libc::c_long::from(ca_fd) + 1;
+            if (high >= low && libc::syscall(libc::SYS_close_range, low, high, cloexec) != 0)
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    above,
+                    libc::c_long::from(u32::MAX),
+                    cloexec,
+                ) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
         }
         Ok(())
     }
 
+    /// Whether this is the process's main thread, which lives as long as the process.
+    fn on_main_thread() -> bool {
+        // SAFETY: `gettid` and `getpid` have no preconditions.
+        unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
+    }
+
+    /// A read-only descriptor of the run's public CA at a number of at least 10, so it
+    /// cannot land on a number the standard library or the launcher already holds; it
+    /// is close-on-exec here and made inheritable only in the child.
+    fn open_ca(ca_path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd as _;
+        let file = std::fs::File::open(ca_path)?;
+        // SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` only reads the descriptor of `file`,
+        // which is open for the whole call.
+        let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a descriptor `fcntl` just made and nothing else owns.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+    }
+
     /// Start one actor's daemon: its own process group, its own environment, the run's
     /// public CA on a read-only descriptor of its own, output in a private file.
     ///
-    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits, so a run is started
-    /// from a runtime thread that lives as long as the run (a worker or the main thread),
-    /// never from the blocking pool.
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that forked exits, so this refuses
+    /// unless it runs on the process's main thread, the one thread that cannot retire.
+    /// A caller awaits [`OwnedRun::start`] on the main thread (the future given to
+    /// `block_on` in `main`), not in `tokio::spawn` or `spawn_blocking`.
     fn spawn_daemon(
         binary: &Path,
         join_dir: &Path,
         ca_path: &Path,
         home: ActorHome,
     ) -> std::io::Result<RunActor> {
+        if !on_main_thread() {
+            return Err(std::io::Error::other(
+                "a run must be started on the main thread: a daemon dies with the thread \
+                 that started it",
+            ));
+        }
         let log = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(home.root.join("daemon.log"))?;
-        let ca = std::fs::File::open(ca_path)?;
+        let ca = open_ca(ca_path)?;
         let ca_fd = ca.as_raw_fd();
         let launcher = libc::pid_t::try_from(std::process::id())
             .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -672,7 +790,7 @@ mod live {
             .arg("--pair-local-run")
             .arg(join_dir)
             .arg("--pair-local-ca-fd")
-            .arg(CA_FD.to_string())
+            .arg(ca_fd.to_string())
             .args(["daemon", "start", "--foreground"])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
@@ -736,11 +854,17 @@ mod live {
         Interrupt,
         /// SIGTERM.
         Terminate,
+        /// SIGHUP: the terminal went away.
+        Hangup,
+        /// SIGQUIT.
+        Quit,
     }
 
     struct Signals {
         interrupt: Signal,
         terminate: Signal,
+        hangup: Signal,
+        quit: Signal,
     }
 
     impl Signals {
@@ -748,6 +872,8 @@ mod live {
             Ok(Self {
                 interrupt: signal(SignalKind::interrupt())?,
                 terminate: signal(SignalKind::terminate())?,
+                hangup: signal(SignalKind::hangup())?,
+                quit: signal(SignalKind::quit())?,
             })
         }
 
@@ -755,6 +881,8 @@ mod live {
             tokio::select! {
                 _ = self.interrupt.recv() => StopSignal::Interrupt,
                 _ = self.terminate.recv() => StopSignal::Terminate,
+                _ = self.hangup.recv() => StopSignal::Hangup,
+                _ = self.quit.recv() => StopSignal::Quit,
             }
         }
     }
@@ -768,14 +896,14 @@ mod live {
     ) -> Result<T, RunRefusal> {
         tokio::select! {
             out = work => Ok(out),
-            _ = signals.next() => Err(RunRefusal::Interrupted(step)),
+            _ = signals.next() => Err(RunRefusal::Interrupted { step, left: None }),
         }
     }
 
     /// Why a running run should stop.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Stop {
-        /// SIGINT or SIGTERM.
+        /// SIGINT, SIGTERM, SIGHUP or SIGQUIT.
         Signal(StopSignal),
         /// An actor's daemon ended on its own.
         ActorExited {
@@ -800,16 +928,15 @@ mod live {
         fn stop_actors(&mut self) {
             // Politely, last started first.
             for actor in self.actors.iter().rev() {
-                if actor.exit.is_none() && !exited_unreaped(actor.pid()) {
+                if actor.exit.is_none() && child_state(actor.pid()) == ChildState::Running {
                     signal_group(actor.pid(), libc::SIGTERM);
                 }
             }
             let deadline = Instant::now() + self.stop_timeout;
             while Instant::now() < deadline
-                && self
-                    .actors
-                    .iter()
-                    .any(|actor| actor.exit.is_none() && !exited_unreaped(actor.pid()))
+                && self.actors.iter().any(|actor| {
+                    actor.exit.is_none() && child_state(actor.pid()) == ChildState::Running
+                })
             {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -820,12 +947,30 @@ mod live {
         }
     }
 
-    impl Drop for Parts {
-        fn drop(&mut self) {
+    impl Parts {
+        /// Stop what the run started, then the relay, then remove the directory. Says
+        /// where the directory still is when it could not be removed.
+        fn teardown(&mut self) -> Option<PathBuf> {
             self.stop_actors();
             drop(self.local.take());
-            drop(self.top.take());
+            self.top.take().and_then(OwnedDir::remove)
         }
+    }
+
+    impl Drop for Parts {
+        fn drop(&mut self) {
+            let _ = self.teardown();
+        }
+    }
+
+    /// What a started run knows about itself.
+    struct Built {
+        run_dir: PathBuf,
+        join_dir: PathBuf,
+        registrar_origin: String,
+        relay_url: String,
+        ca_path: PathBuf,
+        roster_root: PathBuf,
     }
 
     /// A started run: a closed relay and an isolated rustain per actor, all ready.
@@ -838,6 +983,14 @@ mod live {
         relay_url: String,
         ca_path: PathBuf,
         roster_root: PathBuf,
+    }
+
+    /// A relay refusal as a cause: its own closing "Nothing was started." is dropped,
+    /// because the run says what it left, once.
+    fn relay_cause(refusal: &pair_local::LocalRefusal) -> String {
+        let text = refusal.statement();
+        let text = text.strip_suffix(" Nothing was started.").unwrap_or(&text);
+        text.trim_end_matches('.').to_owned()
     }
 
     /// The public identity of the actor the run lets mint.
@@ -866,19 +1019,44 @@ mod live {
             let root = preflight(&spec, &host)?;
             let mut signals =
                 Signals::install().map_err(|error| failed(StartStep::Preflight, error))?;
+            let mut parts = Parts {
+                actors: Vec::new(),
+                local: None,
+                top: None,
+                stop_timeout: spec.stop_timeout,
+            };
+            let built = Self::build(&spec, &root, &mut parts, &mut signals).await;
+            match built {
+                Ok(built) => Ok(Self {
+                    parts,
+                    signals,
+                    run_dir: built.run_dir,
+                    join_dir: built.join_dir,
+                    registrar_origin: built.registrar_origin,
+                    relay_url: built.relay_url,
+                    ca_path: built.ca_path,
+                    roster_root: built.roster_root,
+                }),
+                // Teardown first, so the statement can say what it left.
+                Err(refusal) => Err(refusal.leaving(parts.teardown())),
+            }
+        }
 
+        /// Every step after the preflight, filling `parts` as it goes: whatever it holds
+        /// when this returns an error is torn down by the caller.
+        async fn build(
+            spec: &RunSpec,
+            root: &Path,
+            parts: &mut Parts,
+            signals: &mut Signals,
+        ) -> Result<Built, RunRefusal> {
             let mut id = [0_u8; ID_HEX / 2];
             rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut id)
                 .map_err(|error| failed(StartStep::Directory, error))?;
             let run_dir = root.join(format!("{RUN_PREFIX}{}", hex::encode(id)));
-            let top =
-                OwnedDir::create(&run_dir).map_err(|error| failed(StartStep::Directory, error))?;
-            let mut parts = Parts {
-                actors: Vec::new(),
-                local: None,
-                top: Some(top),
-                stop_timeout: spec.stop_timeout,
-            };
+            parts.top = Some(
+                OwnedDir::create(&run_dir).map_err(|error| failed(StartStep::Directory, error))?,
+            );
 
             let actors_dir = run_dir.join("a");
             private_dir(&actors_dir).map_err(|error| failed(StartStep::Directory, error))?;
@@ -902,9 +1080,9 @@ mod live {
                 run_dir: join_dir.clone(),
                 issuer,
             };
-            let local = guarded(&mut signals, StartStep::Relay, pair_local::start(&args))
+            let local = guarded(signals, StartStep::Relay, pair_local::start(&args))
                 .await?
-                .map_err(|refusal| failed(StartStep::Relay, refusal))?;
+                .map_err(|refusal| failed(StartStep::Relay, relay_cause(&refusal)))?;
             let registrar_origin = local.registrar_origin.clone();
             let relay_url = local.relay_url.clone();
             let ca_path = local.ca_path.clone();
@@ -918,16 +1096,18 @@ mod live {
                 parts.actors.push(actor);
             }
             guarded(
-                &mut signals,
+                signals,
                 StartStep::Daemons,
                 wait_ready(&mut parts.actors, spec.ready_timeout),
             )
             .await?
-            .map_err(|(step, cause)| RunRefusal::Failed { step, cause })?;
+            .map_err(|(step, cause)| RunRefusal::Failed {
+                step,
+                cause,
+                left: None,
+            })?;
 
-            Ok(Self {
-                parts,
-                signals,
+            Ok(Built {
                 run_dir,
                 join_dir,
                 registrar_origin,
@@ -1050,6 +1230,105 @@ mod live {
                 .block_on(OwnedRun::start_on(spec, host))
                 .err()
                 .expect("refused")
+        }
+
+        #[test]
+        fn a_daemon_is_not_started_off_the_main_thread() {
+            let root = root();
+            let actors = root.path().join("a");
+            private_dir(&actors).expect("dir");
+            let home = ActorHome::create(&actors, "hq").expect("home");
+            let base = root.path().to_path_buf();
+            let error = std::thread::spawn(move || {
+                spawn_daemon(Path::new("/bin/true"), &base, &base, home).err()
+            })
+            .join()
+            .expect("thread")
+            .expect("refused");
+            assert!(error.to_string().contains("main thread"), "{error}");
+            assert!(
+                !root.path().join("a/hq/daemon.log").exists(),
+                "nothing was opened before the refusal"
+            );
+        }
+
+        #[test]
+        fn a_child_is_running_then_exited_then_gone_and_gone_is_never_signalled() {
+            let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
+            let pid = child.id();
+            assert_eq!(child_state(pid), ChildState::Running);
+            child.kill().expect("kill");
+            wait_for_exit(pid);
+            assert_eq!(child_state(pid), ChildState::Exited);
+            child.wait().expect("reap");
+            assert_eq!(child_state(pid), ChildState::Gone);
+
+            // An actor whose child was reaped behind the run's back is finished without
+            // a signal and without waiting.
+            let mut quick = Command::new("true").spawn().expect("true");
+            let quick_pid = quick.id();
+            wait_for_exit(quick_pid);
+            let first = quick.wait().expect("reaped elsewhere");
+            assert!(first.success());
+            let root = root();
+            let actors = root.path().join("a");
+            private_dir(&actors).expect("dir");
+            let mut actor = RunActor {
+                home: ActorHome::create(&actors, "hq").expect("home"),
+                child: quick,
+                exit: None,
+            };
+            actor.finish();
+            assert!(
+                actor
+                    .exit
+                    .as_deref()
+                    .is_some_and(|how| how.contains("gone")),
+                "{:?}",
+                actor.exit
+            );
+        }
+
+        fn wait_for_exit(pid: u32) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while child_state(pid) == ChildState::Running {
+                assert!(Instant::now() < deadline, "the child did not exit");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn a_statement_says_once_whether_the_directory_is_gone() {
+            let step = StartStep::Ready("srv".to_owned());
+            let failed = RunRefusal::Failed {
+                step: step.clone(),
+                cause: "its daemon stopped".to_owned(),
+                left: None,
+            };
+            let interrupted = RunRefusal::Interrupted { step, left: None };
+            for refusal in [&failed, &interrupted] {
+                let text = refusal.statement();
+                assert!(text.contains("stopped and removed"), "{text}");
+                assert_eq!(text.matches("removed").count(), 1, "{text}");
+                let kept = refusal
+                    .clone()
+                    .leaving(Some(PathBuf::from("/run/user/1/rustain-try-ab")));
+                let text = kept.statement();
+                assert!(
+                    text.contains(
+                        "could not be removed and is still at /run/user/1/rustain-try-ab"
+                    ),
+                    "{text}"
+                );
+                assert!(!text.contains("stopped and removed"), "{text}");
+                assert_eq!(text.matches("removed").count(), 1, "{text}");
+            }
+            // A relay refusal brings no closing sentence of its own.
+            let cause = relay_cause(&pair_local::LocalRefusal::Io("boom".to_owned()));
+            assert!(
+                !cause.contains("Nothing was started") && cause.ends_with("boom"),
+                "{cause}"
+            );
         }
 
         #[test]

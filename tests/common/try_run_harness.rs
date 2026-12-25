@@ -10,9 +10,13 @@
 //! <workspace>` per actor and `READY`. It then waits for SIGINT, SIGTERM or an actor's
 //! daemon ending, prints `STOPPING <why>`, tears the run down and prints `DONE`.
 //! `TRY_HARNESS_PANIC` makes it panic once ready, to observe teardown by unwinding.
+//! `TRY_HARNESS_IGNORE_SIGCHLD` starts it with SIGCHLD ignored, so the kernel reaps an
+//! actor's daemon behind the run's back. `TRY_HARNESS_LEAK_FILE=<path>` makes it hold that
+//! file open on an inheritable descriptor, as a launcher started with a stray `5<file` does.
 
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod host {
+    use std::os::fd::AsRawFd as _;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::time::Duration;
@@ -20,6 +24,21 @@ mod host {
     use rustain::adapters::try_pack::{OwnedRun, RunRefusal, RunSpec};
 
     pub async fn run() -> ExitCode {
+        if std::env::var_os("TRY_HARNESS_IGNORE_SIGCHLD").is_some() {
+            // SAFETY: `signal` with `SIG_IGN` only sets a disposition.
+            unsafe {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            }
+        }
+        if let Some(path) = std::env::var_os("TRY_HARNESS_LEAK_FILE") {
+            let file = std::fs::File::open(path).expect("the file to leak opens");
+            // SAFETY: `fcntl` on a descriptor `file` holds open; clearing the flags makes
+            // it survive an `exec`.
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0);
+            }
+            std::mem::forget(file);
+        }
         let mut args = std::env::args().skip(1);
         let (Some(binary), Some(root), Some(seconds), Some(issuer)) =
             (args.next(), args.next(), args.next(), args.next())
@@ -45,7 +64,7 @@ mod host {
             Err(refusal) => {
                 println!("REFUSED");
                 eprintln!("{refusal}");
-                return ExitCode::from(if matches!(refusal, RunRefusal::Interrupted(_)) {
+                return ExitCode::from(if matches!(refusal, RunRefusal::Interrupted { .. }) {
                     130
                 } else {
                     2

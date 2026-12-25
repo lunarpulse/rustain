@@ -7,13 +7,24 @@
 //! observed state (a line, a file, a process gone) under a bound.
 //!
 //! In a build without Linux, the relay server and the peer transport the only thing to
-//! prove is the refusal, and that it makes nothing.
+//! prove is the refusal, and that it makes nothing. The harness binary also needs
+//! `p2p-test-utils`, so the real-process tests are built only with it.
 
-#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
 #[path = "common/data_root_parent.rs"]
 mod data_root_parent;
 
-#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "relay-server",
+    feature = "p2p",
+    feature = "p2p-test-utils"
+))]
 mod owned_run {
     use std::collections::{BTreeMap, HashMap};
     use std::io::{BufRead as _, BufReader, Read as _};
@@ -473,9 +484,34 @@ mod owned_run {
     #[test]
     fn two_actors_start_ready_isolated_on_loopback_only_and_stop_on_sigint() {
         let fixture = Fixture::new();
+        // The launcher holds a descriptor it was started with (as `rustain try 5<file`
+        // would): no actor may inherit it.
+        let leaked = fixture.parent.path().join("leaked-descriptor");
+        std::fs::write(&leaked, "not for the actors\n").expect("leaked file");
         let before = fixture.snapshot();
-        let mut launcher = Launcher::start(&fixture, &["hq", "srv"], "srv");
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            RUSTAIN,
+            &["hq", "srv"],
+            "srv",
+            120,
+            &[("TRY_HARNESS_LEAK_FILE", leaked.to_str().expect("utf-8"))],
+        );
         let ready = launcher.ready();
+        let holds = |pid: u32| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .expect("fds")
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|target| target == leaked)
+        };
+        assert!(
+            holds(launcher.pid()),
+            "the instrument: the launcher holds it"
+        );
+        for actor in &ready.actors {
+            assert!(!holds(actor.pid), "{} inherited a descriptor", actor.name);
+        }
 
         // One directory object, 0700, inside the runtime directory and nowhere else.
         assert_eq!(
@@ -816,7 +852,7 @@ mod owned_run {
 
     #[test]
     fn sigint_and_sigterm_during_start_leave_no_process_and_no_directory() {
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
             let fixture = Fixture::new();
             // The second actor's daemon never comes up, so the start is still waiting.
             let (script, markers) =
@@ -858,6 +894,51 @@ mod owned_run {
             assert_gone(&pids);
             assert!(entries(fixture.root()).is_empty());
         }
+    }
+
+    #[test]
+    fn hangup_and_quit_end_a_running_run_like_an_interrupt() {
+        for (signal, name) in [(libc::SIGHUP, "Hangup"), (libc::SIGQUIT, "Quit")] {
+            let fixture = Fixture::new();
+            let mut launcher = Launcher::start(&fixture, &["hq"], "hq");
+            let ready = launcher.ready();
+            launcher.signal(signal);
+            assert!(launcher.until("STOPPING").contains(name));
+            launcher.until("DONE");
+            assert!(launcher.wait().success());
+            assert_gone(&ready.pids());
+            assert!(!ready.run_dir.exists());
+            assert!(entries(fixture.root()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_daemon_reaped_behind_the_runs_back_is_reported_gone_and_never_signalled() {
+        let fixture = Fixture::new();
+        let mut launcher = Launcher::spawn(
+            &fixture,
+            fixture.root(),
+            RUSTAIN,
+            &["hq"],
+            "hq",
+            120,
+            &[("TRY_HARNESS_IGNORE_SIGCHLD", "1")],
+        );
+        let ready = launcher.ready();
+        let pid = libc::pid_t::try_from(ready.actors[0].pid).expect("pid");
+        // SAFETY: signalling the daemon of the run this test started.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        // With SIGCHLD ignored the kernel reaps it at once, so the launcher can only
+        // find it gone: it says so, and ends the rest of the run cleanly.
+        let stopping = launcher.until("STOPPING");
+        assert!(
+            stopping.contains("ActorExited") && stopping.contains("gone before this run read"),
+            "{stopping}"
+        );
+        launcher.until("DONE");
+        assert!(launcher.wait().success());
+        assert_gone(&ready.pids());
+        assert!(!ready.run_dir.exists());
     }
 
     #[test]
