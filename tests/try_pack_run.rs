@@ -16,32 +16,13 @@
     feature = "p2p",
     feature = "p2p-test-utils"
 ))]
-#[path = "common/data_root_parent.rs"]
-mod data_root_parent;
-
-#[cfg(all(
-    target_os = "linux",
-    feature = "relay-server",
-    feature = "p2p",
-    feature = "p2p-test-utils"
-))]
 mod owned_run {
-    use std::collections::{BTreeMap, HashMap};
-    use std::io::{BufRead as _, BufReader, Read as _};
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-    use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
 
-    use super::data_root_parent;
-
-    const RUSTAIN: &str = env!("CARGO_BIN_EXE_rustain");
-    const HARNESS: &str = env!("CARGO_BIN_EXE_try-run-harness");
-    /// Generous: the host is shared and loaded. Every wait ends sooner when its state is
-    /// observed.
-    const BOUND: Duration = Duration::from_secs(120);
+    use crate::data_root_parent;
+    use crate::try_run_support::{Launcher, RUSTAIN, alive, inet_sockets, wait_until};
 
     /// Names, modes and contents of a directory tree.
     type Tree = BTreeMap<PathBuf, (u32, Option<Vec<u8>>)>;
@@ -157,41 +138,6 @@ mod owned_run {
 
     // ─── the launcher, as a process ─────────────────────────────────────────
 
-    struct ActorInfo {
-        name: String,
-        pid: u32,
-        home: PathBuf,
-        data: PathBuf,
-        config: PathBuf,
-        workspace: PathBuf,
-    }
-
-    impl ActorInfo {
-        fn record(&self) -> PathBuf {
-            self.workspace.join(".rustain").join("daemon.pid")
-        }
-    }
-
-    struct Ready {
-        run_dir: PathBuf,
-        registrar: String,
-        relay: String,
-        actors: Vec<ActorInfo>,
-    }
-
-    impl Ready {
-        fn pids(&self) -> Vec<u32> {
-            self.actors.iter().map(|actor| actor.pid).collect()
-        }
-    }
-
-    struct Launcher {
-        child: Child,
-        lines: Receiver<String>,
-        transcript: Vec<String>,
-        stderr: Option<JoinHandle<String>>,
-    }
-
     impl Launcher {
         fn spawn(
             fixture: &Fixture,
@@ -202,165 +148,21 @@ mod owned_run {
             ready_seconds: u64,
             extra_env: &[(&str, &str)],
         ) -> Self {
-            let mut child = Command::new(HARNESS)
-                .env_clear()
-                .envs(fixture.launcher_env())
-                .envs(extra_env.iter().copied())
-                .arg(binary)
-                .arg(root)
-                .arg(ready_seconds.to_string())
-                .arg(issuer)
-                .args(actors)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("the launcher starts");
-            let stdout = child.stdout.take().expect("stdout");
-            let mut stderr = child.stderr.take().expect("stderr");
-            let (sender, lines) = channel();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if sender.send(line).is_err() {
-                        return;
-                    }
-                }
-            });
-            let stderr = std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = stderr.read_to_string(&mut text);
-                text
-            });
-            Self {
-                child,
-                lines,
-                transcript: Vec::new(),
-                stderr: Some(stderr),
-            }
+            let mut env = fixture.launcher_env();
+            env.extend(
+                extra_env
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+            );
+            Self::spawn_with(&env, root, binary, actors, issuer, ready_seconds)
         }
 
         fn start(fixture: &Fixture, actors: &[&str], issuer: &str) -> Self {
             Self::spawn(fixture, fixture.root(), RUSTAIN, actors, issuer, 120, &[])
         }
-
-        fn pid(&self) -> u32 {
-            self.child.id()
-        }
-
-        /// The next line of the launcher's output that starts with `prefix`.
-        fn until(&mut self, prefix: &str) -> String {
-            let deadline = Instant::now() + BOUND;
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                match self.lines.recv_timeout(left) {
-                    Ok(line) => {
-                        self.transcript.push(line.clone());
-                        if line.starts_with(prefix) {
-                            return line;
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        panic!("no `{prefix}` line in time: {:?}", self.transcript)
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        panic!(
-                            "the launcher ended before `{prefix}`: {:?}",
-                            self.transcript
-                        )
-                    }
-                }
-            }
-        }
-
-        fn ready(&mut self) -> Ready {
-            let run = self.until("RUN");
-            let fields: Vec<&str> = run.split('\t').collect();
-            let (run_dir, registrar, relay) = (
-                PathBuf::from(fields[1]),
-                fields[2].to_owned(),
-                fields[3].to_owned(),
-            );
-            let mut actors = Vec::new();
-            loop {
-                let line = self.until("");
-                if line == "READY" {
-                    break;
-                }
-                let fields: Vec<&str> = line.split('\t').collect();
-                assert_eq!(fields[0], "ACTOR", "{line}");
-                actors.push(ActorInfo {
-                    name: fields[1].to_owned(),
-                    pid: fields[2].parse().expect("pid"),
-                    home: PathBuf::from(fields[3]),
-                    data: PathBuf::from(fields[4]),
-                    config: PathBuf::from(fields[5]),
-                    workspace: PathBuf::from(fields[6]),
-                });
-            }
-            Ready {
-                run_dir,
-                registrar,
-                relay,
-                actors,
-            }
-        }
-
-        fn signal(&self, signal: libc::c_int) {
-            let pid = libc::pid_t::try_from(self.pid()).expect("pid");
-            // SAFETY: signalling the launcher this test started and still holds.
-            assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "kill");
-        }
-
-        fn wait(&mut self) -> ExitStatus {
-            let deadline = Instant::now() + BOUND;
-            loop {
-                if let Some(status) = self.child.try_wait().expect("wait") {
-                    return status;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the launcher did not end: {:?}",
-                    self.transcript
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-
-        /// Everything the launcher said on stderr; only after it ended.
-        fn stderr(&mut self) -> String {
-            self.stderr
-                .take()
-                .expect("stderr is read once")
-                .join()
-                .expect("stderr reader")
-        }
-    }
-
-    impl Drop for Launcher {
-        fn drop(&mut self) {
-            // A launcher killed with SIGKILL takes its children with it.
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 
     // ─── observing processes ────────────────────────────────────────────────
-
-    fn alive(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit(')')
-                .next()
-                .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
-        })
-    }
-
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + BOUND;
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 
     fn assert_gone(pids: &[u32]) {
         wait_until("the processes of the run to be gone", || {
@@ -392,77 +194,6 @@ mod owned_run {
             })
             .collect();
         (text, pairs)
-    }
-
-    struct Inet {
-        local: String,
-        remote: String,
-        udp: bool,
-    }
-
-    impl Inet {
-        /// The local port, from `/proc/net`'s `ADDRESS:PORT` with a hexadecimal port.
-        fn local_port(&self) -> u16 {
-            self.local
-                .rsplit(':')
-                .next()
-                .and_then(|port| u16::from_str_radix(port, 16).ok())
-                .expect("a local port")
-        }
-    }
-
-    /// The internet sockets a process holds, by the inode its descriptors name.
-    fn inet_sockets(pid: u32) -> Vec<Inet> {
-        let mut table: HashMap<u64, Inet> = HashMap::new();
-        for name in ["tcp", "tcp6", "udp", "udp6"] {
-            let Ok(text) = std::fs::read_to_string(format!("/proc/net/{name}")) else {
-                continue;
-            };
-            for line in text.lines().skip(1) {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                if fields.len() > 9
-                    && let Ok(inode) = fields[9].parse::<u64>()
-                {
-                    table.insert(
-                        inode,
-                        Inet {
-                            local: fields[1].to_owned(),
-                            remote: fields[2].to_owned(),
-                            udp: name.starts_with("udp"),
-                        },
-                    );
-                }
-            }
-        }
-        let mut held = Vec::new();
-        for entry in std::fs::read_dir(format!("/proc/{pid}/fd")).expect("fds") {
-            let Ok(target) = std::fs::read_link(entry.expect("fd").path()) else {
-                continue;
-            };
-            let target = target.to_string_lossy().into_owned();
-            let inode = target
-                .strip_prefix("socket:[")
-                .and_then(|rest| rest.strip_suffix(']'))
-                .and_then(|inode| inode.parse::<u64>().ok());
-            if let Some(socket) = inode.and_then(|inode| table.remove(&inode)) {
-                held.push(socket);
-            }
-        }
-        held
-    }
-
-    /// `/proc/net` prints addresses as little-endian hexadecimal words.
-    fn loopback(address: &str, remote: bool) -> bool {
-        let ip = address.split(':').next().unwrap_or_default();
-        match ip.len() {
-            8 => ip.ends_with("7F") || (remote && ip == "00000000"),
-            32 => {
-                ip == "00000000000000000000000001000000"
-                    || (ip.starts_with("0000000000000000FFFF0000") && ip.ends_with("7F"))
-                    || (remote && ip.bytes().all(|byte| byte == b'0'))
-            }
-            _ => false,
-        }
     }
 
     fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -617,8 +348,10 @@ mod owned_run {
             held.extend(inet_sockets(actor.pid));
         }
         for socket in &held {
-            assert!(loopback(&socket.local, false), "{}", socket.local);
-            assert!(loopback(&socket.remote, true), "{}", socket.remote);
+            assert!(
+                socket.local_loopback && socket.remote_loopback,
+                "a socket of the run is not on loopback"
+            );
         }
         for origin in [&ready.registrar, &ready.relay] {
             assert!(origin.starts_with("https://127.0.0.1:"), "{origin}");
@@ -708,8 +441,8 @@ mod owned_run {
             run_ports.extend(
                 inet_sockets(pid)
                     .iter()
-                    .filter(|socket| socket.udp)
-                    .map(Inet::local_port),
+                    .filter(|socket| !socket.tcp)
+                    .map(|socket| socket.local_port),
             );
         }
         assert!(!run_ports.is_empty(), "the relay holds a UDP socket");

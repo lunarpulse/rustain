@@ -52,9 +52,10 @@ use crate::adapters::cli::relay::pair_publish::{
 };
 use crate::adapters::cli::relay::pair_register::{Registrar, RegistrarConfig, SocketLink};
 use crate::adapters::pair_rendezvous::{ServerHandle, serve};
-use crate::adapters::pair_tls::{RunAuthority, TlsScope, ca_digest};
+use crate::adapters::pair_tls::{RunAuthority, ServerIdentity, TlsScope, ca_digest};
 use crate::adapters::peer_authority::{BoottimeClock, RegistrarStore};
-use crate::adapters::relay_admission::safe;
+use crate::adapters::relay_admission::{RefusalReporter, safe};
+use crate::adapters::relay_server::ScopedRelay;
 use crate::domain::services::pairing::{Hex, PublicKey};
 
 /// Why a local run, or a participant's join, was refused. Every message says what
@@ -83,6 +84,10 @@ pub enum LocalRefusal {
     Foreign,
     /// A relay or origin other than the run's was asked for.
     OutsideRun(String),
+    /// The relay did not stop as asked; it is not serving.
+    RelayCut(String),
+    /// The relay could not come back on the ports it had.
+    RelayNotRestored,
 }
 
 impl LocalRefusal {
@@ -122,6 +127,11 @@ impl LocalRefusal {
                 "{what} is not part of this local run. A local run talks only to its own \
                  loopback origins."
             ),
+            Self::RelayCut(cause) => format!("the relay did not stop cleanly ({cause})."),
+            Self::RelayNotRestored => "the relay could not come back on the ports it had \
+                (something else holds one, or it could not start), so it stays stopped: a run \
+                never moves its relay to other ports."
+                .to_owned(),
         }
     }
 }
@@ -344,6 +354,12 @@ pub struct LocalRun {
     run_dir: PathBuf,
     identity: (u64, u64),
     relay: Option<iroh_relay::server::Server>,
+    /// The relay's leaf certificate and the three addresses it bound, kept so a restore
+    /// brings back the same relay: same name, same ports, same admission root.
+    relay_leaf: ServerIdentity,
+    relay_plan: ScopedRelay,
+    /// A stop in progress, in a task of its own.
+    stopping: Option<tokio::task::JoinHandle<Result<(), String>>>,
     _registrar: ServerHandle,
     _publisher: SocketHandle,
     control: Option<ControlHandle>,
@@ -366,11 +382,128 @@ impl Drop for ControlHandle {
 }
 
 impl LocalRun {
-    /// The relay, to be awaited by the caller.
+    /// The relay, to be awaited by the caller. `None` while it is cut.
     pub fn relay_mut(&mut self) -> Option<&mut iroh_relay::server::Server> {
         self.relay.as_mut()
     }
+
+    /// Whether the relay is serving. A relay whose supervisor ended on its own is not:
+    /// it is forgotten here, so a restore then really restores.
+    pub async fn relay_running(&mut self) -> bool {
+        let Some(relay) = self.relay.as_mut() else {
+            return false;
+        };
+        if tokio::time::timeout(Duration::ZERO, relay.join())
+            .await
+            .is_ok()
+        {
+            self.relay = None;
+            return false;
+        }
+        true
+    }
+
+    /// Stop the relay: its three listeners close and every session through it ends.
+    /// Nothing else changes: the registrar, the publisher, the control socket, the
+    /// admission file and the leaf certificate stay as they are. Cutting a relay that is
+    /// already cut does nothing.
+    ///
+    /// The stop runs in a task of its own, kept by the run: a caller that drops this
+    /// future (a `select!`, a step timeout) cannot leave the stop half done with the
+    /// clients still connected, and the next cut or restore waits for it to end.
+    pub async fn cut_relay(&mut self) -> Result<(), LocalRefusal> {
+        if let Some(relay) = self.relay.take() {
+            self.stopping = Some(tokio::spawn(async move {
+                relay.shutdown().await.map_err(|error| error.to_string())
+            }));
+        }
+        self.finish_stop().await
+    }
+
+    /// Wait for a stop in progress, for at most [`RELAY_STOP_BOUND`]. A stop that takes
+    /// longer is reported and left running, never aborted.
+    async fn finish_stop(&mut self) -> Result<(), LocalRefusal> {
+        // The handle stays in the run while it is awaited: a caller that drops this
+        // future leaves it there for the next call.
+        let Some(handle) = self.stopping.as_mut() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(RELAY_STOP_BOUND, handle).await {
+            Ok(outcome) => {
+                self.stopping = None;
+                match outcome {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(cause)) => Err(LocalRefusal::RelayCut(cause)),
+                    Err(_) => Err(LocalRefusal::RelayCut(
+                        "its stop task ended abnormally".to_owned(),
+                    )),
+                }
+            }
+            Err(_) => Err(LocalRefusal::RelayCut(
+                "it is still stopping after ten seconds, and the stop is not aborted".to_owned(),
+            )),
+        }
+    }
+
+    /// Bring the relay back: the same leaf certificate, the same admission root and
+    /// reporter, the same three addresses. If any of those addresses can no longer be
+    /// bound the relay stays cut and this says so; it never starts on other ports, and
+    /// restoring a relay that is serving does nothing. Before each attempt all three
+    /// addresses are probed with plain sockets, so a relay never starts on the ports it
+    /// could still bind and then fail on the one it could not.
+    pub async fn restore_relay(&mut self) -> Result<(), LocalRefusal> {
+        if self.relay_running().await {
+            return Ok(());
+        }
+        self.finish_stop().await?;
+        // The listeners of the relay that was just cut may still be closing: an attempt
+        // that fails is tried again for a short, fixed time, on the same addresses,
+        // before it is called lost.
+        let deadline = Instant::now() + RELAY_REBIND_BOUND;
+        let relay = loop {
+            if addresses_free(&self.relay_plan) {
+                let config = self
+                    .relay_leaf
+                    .relay_server_config()
+                    .map_err(|_| LocalRefusal::RelayNotRestored)?;
+                if let Ok(relay) = crate::adapters::relay_server::spawn_scoped_relay_at(
+                    &self.roster_root,
+                    config,
+                    &self.relay_plan,
+                )
+                .await
+                {
+                    break relay;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(LocalRefusal::RelayNotRestored);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if !self.relay_plan.is_bound_by(&relay) {
+            drop(relay);
+            return Err(LocalRefusal::RelayNotRestored);
+        }
+        self.relay = Some(relay);
+        Ok(())
+    }
 }
+
+/// Whether all three addresses of the relay can be bound right now, probed with plain
+/// sockets that are closed again at once.
+fn addresses_free(plan: &ScopedRelay) -> bool {
+    std::net::TcpListener::bind(plan.http).is_ok()
+        && std::net::TcpListener::bind(plan.https).is_ok()
+        && std::net::UdpSocket::bind(plan.quic).is_ok()
+}
+
+/// How long a cut waits for the relay's graceful stop. When it is exceeded the stop is
+/// reported as still running; it is not aborted.
+const RELAY_STOP_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a restore keeps trying its own addresses while the old listeners close.
+const RELAY_REBIND_BOUND: Duration = Duration::from_secs(2);
 
 impl Drop for LocalRun {
     fn drop(&mut self) {
@@ -492,8 +625,23 @@ fn start_control(
     })
 }
 
+/// What else a run may be asked for. The default is what `relay pair-local` runs with.
+#[derive(Clone, Debug, Default)]
+pub struct LocalOptions {
+    /// Where the relay's admission refusals are reported; `None` is the operator's stderr.
+    pub reporter: Option<Arc<RefusalReporter>>,
+}
+
 /// Start a run: files, publisher, registrar, relay, control socket.
 pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
+    start_with(args, &LocalOptions::default()).await
+}
+
+/// [`start`] with `options`.
+pub async fn start_with(
+    args: &LocalArgs,
+    options: &LocalOptions,
+) -> Result<LocalRun, LocalRefusal> {
     let (workspace, state, identity) = prepare(args)?;
     let run_dir = args.run_dir.clone();
     // From here on a failure must take the half-made run with it.
@@ -553,17 +701,25 @@ pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
     )
     .map_err(io)?;
 
-    let relay = crate::adapters::relay_server::spawn_scoped_relay(
+    let reporter = options
+        .reporter
+        .clone()
+        .unwrap_or_else(RefusalReporter::stderr);
+    let relay = crate::adapters::relay_server::spawn_scoped_relay_at(
         &workspace,
         relay_identity
             .relay_server_config()
             .map_err(LocalRefusal::Io)?,
+        &ScopedRelay {
+            reporter: Arc::clone(&reporter),
+            ..ScopedRelay::default()
+        },
     )
     .await
     .map_err(io)?;
-    let relay_addr = relay
-        .https_addr()
+    let relay_plan = ScopedRelay::listening_on(&relay, reporter)
         .ok_or_else(|| LocalRefusal::Io("the relay has no TLS address".to_owned()))?;
+    let relay_addr = relay_plan.https;
     let relay_url = format!("https://127.0.0.1:{}/", relay_addr.port());
 
     let ca_path = run_dir.join("ca.pem");
@@ -590,6 +746,9 @@ pub async fn start(args: &LocalArgs) -> Result<LocalRun, LocalRefusal> {
         run_dir,
         identity,
         relay: Some(relay),
+        relay_leaf: relay_identity,
+        relay_plan,
+        stopping: None,
         _registrar: registrar_handle,
         _publisher: publisher_handle,
         control: Some(control),
@@ -981,6 +1140,231 @@ mod tests {
             .expect("the test must finish in bounded time");
         }
 
+        fn port_of(url: &str) -> u16 {
+            url.trim_end_matches('/')
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse().ok())
+                .expect("a port in the relay URL")
+        }
+
+        async fn eventually(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + wait;
+            while std::time::Instant::now() < deadline {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            done()
+        }
+
+        /// Story 26.7 slice 3: a cut ends the relay and nothing else; a restore brings back
+        /// the same closed relay on the same ports; neither widens who is admitted.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cut_relay_carries_nobody_and_the_restored_one_is_the_same_closed_relay() {
+            tokio::time::timeout(std::time::Duration::from_secs(240), async {
+                let (srv, hq, stranger) = keys();
+                let base = base();
+                let dir = base.path().join("run");
+                let lines = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+                let sink = {
+                    let lines = Arc::clone(&lines);
+                    RefusalReporter::with_sink(Duration::from_millis(50), move |line| {
+                        lines.lock().push(line.to_owned());
+                    })
+                };
+                let mut run = start_with(
+                    &LocalArgs {
+                        run_dir: dir.clone(),
+                        issuer: public_key(&srv),
+                    },
+                    &LocalOptions {
+                        reporter: Some(sink),
+                    },
+                )
+                .await
+                .expect("starts");
+                let scope = activate(&dir, ca_fd(&run.ca_path)).expect("joins");
+                let confined = scope.run_scope();
+                let api = PairApi::new(
+                    Rendezvous::new(&scope.registrar_origin, scope.tls.clone(), true)
+                        .expect("origin"),
+                );
+                drive(&api, &api, &srv, &hq, &[Role::Issuer, Role::Presenter]).expect("pair");
+                let roster = run.roster_root.join(".rustain/p2p.json");
+                let admitted = std::fs::read(&roster).expect("roster");
+                let url = run.relay_url.clone();
+                let port = port_of(&url);
+
+                // Serving: the pair is carried; a third key is refused, and the sink hears it.
+                let (srv_endpoint, hq_endpoint) = (
+                    endpoint(&srv, &confined).await,
+                    endpoint(&hq, &confined).await,
+                );
+                assert!(connects(&srv_endpoint, Duration::from_secs(10)).await);
+                assert!(connects(&hq_endpoint, Duration::from_secs(10)).await);
+                let third = endpoint(&stranger, &confined).await;
+                assert!(!connects(&third, Duration::from_secs(4)).await);
+                let stranger_id =
+                    crate::domain::models::PeerId::from_public_key(&public_key(&stranger).0)
+                        .expect("a peer id");
+                assert!(
+                    eventually(Duration::from_secs(5), || {
+                        lines
+                            .lock()
+                            .iter()
+                            .any(|line| line.contains(stranger_id.as_str()))
+                    })
+                    .await,
+                    "the refusal sink names the third key: {:?}",
+                    lines.lock()
+                );
+
+                // Cut: nobody listens on the relay's port, the sessions end, even an admitted
+                // key cannot start a new one.
+                run.cut_relay().await.expect("cut");
+                assert!(!run.relay_running().await);
+                assert!(
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_err(),
+                    "the relay's port is closed while it is cut"
+                );
+                assert!(
+                    eventually(Duration::from_secs(30), || {
+                        srv_endpoint.connected_home_relay().is_none()
+                            && hq_endpoint.connected_home_relay().is_none()
+                    })
+                    .await,
+                    "the sessions through the relay ended"
+                );
+                let fresh = endpoint(&hq, &confined).await;
+                assert!(!connects(&fresh, Duration::from_secs(4)).await);
+                assert_eq!(std::fs::read(&roster).expect("roster"), admitted);
+
+                // A restore on a port someone else took refuses, says so once, and moves
+                // nothing; the relay stays cut.
+                let holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("the port");
+                assert_eq!(
+                    run.restore_relay().await.err(),
+                    Some(LocalRefusal::RelayNotRestored)
+                );
+                assert!(!run.relay_running().await);
+                drop(holder);
+
+                // The same when only the UDP port is taken: nothing is served on the way,
+                // not even for the moments a relay that binds its TCP ports first would.
+                let udp_holder =
+                    std::net::UdpSocket::bind(("127.0.0.1", run.relay_plan.quic.port()))
+                        .expect("the relay's UDP port");
+                assert_eq!(
+                    run.restore_relay().await.err(),
+                    Some(LocalRefusal::RelayNotRestored)
+                );
+                assert!(!run.relay_running().await);
+                assert!(
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_err(),
+                    "a restore that lost the UDP port served nothing"
+                );
+                drop(udp_holder);
+
+                // Restore: the same URL, the same ports, the same admission, no new pairing.
+                run.restore_relay().await.expect("restore");
+                assert!(run.relay_running().await);
+                assert_eq!(run.relay_url, url);
+                let relay = run.relay_mut().expect("serving");
+                assert_eq!(relay.https_addr().map(|addr| addr.port()), Some(port));
+                assert!(
+                    connects(&fresh, Duration::from_secs(60)).await,
+                    "an admitted key is carried again"
+                );
+                assert!(
+                    connects(&srv_endpoint, Duration::from_secs(60)).await,
+                    "an endpoint that lost its session reconnects by itself"
+                );
+                assert!(connects(&hq_endpoint, Duration::from_secs(60)).await);
+                assert_eq!(
+                    std::fs::read(&roster).expect("roster"),
+                    admitted,
+                    "a cut and a restore never change who is admitted"
+                );
+                let again = endpoint(&stranger, &confined).await;
+                assert!(
+                    !connects(&again, Duration::from_secs(4)).await,
+                    "the restored relay is as closed as before"
+                );
+            })
+            .await
+            .expect("the test must finish in bounded time");
+        }
+
+        /// A cut whose future is dropped after one poll still ends every session: the stop
+        /// runs in a task of its own, and the next cut waits for it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_cut_that_is_dropped_after_one_poll_still_ends_every_session() {
+            tokio::time::timeout(std::time::Duration::from_secs(240), async {
+                let (srv, hq, _) = keys();
+                let base = base();
+                let dir = base.path().join("run");
+                let mut run = start(&LocalArgs {
+                    run_dir: dir.clone(),
+                    issuer: public_key(&srv),
+                })
+                .await
+                .expect("starts");
+                let scope = activate(&dir, ca_fd(&run.ca_path)).expect("joins");
+                let confined = scope.run_scope();
+                let api = PairApi::new(
+                    Rendezvous::new(&scope.registrar_origin, scope.tls.clone(), true)
+                        .expect("origin"),
+                );
+                drive(&api, &api, &srv, &hq, &[Role::Issuer, Role::Presenter]).expect("pair");
+                let port = port_of(&run.relay_url);
+                let (srv_endpoint, hq_endpoint) = (
+                    endpoint(&srv, &confined).await,
+                    endpoint(&hq, &confined).await,
+                );
+                assert!(connects(&srv_endpoint, Duration::from_secs(10)).await);
+                assert!(connects(&hq_endpoint, Duration::from_secs(10)).await);
+
+                {
+                    let cut = run.cut_relay();
+                    tokio::pin!(cut);
+                    // One poll, then the caller has something else to do and drops it.
+                    tokio::select! {
+                        biased;
+                        _ = &mut cut => {}
+                        () = std::future::ready(()) => {}
+                    }
+                }
+                assert!(
+                    eventually(Duration::from_secs(30), || {
+                        srv_endpoint.connected_home_relay().is_none()
+                            && hq_endpoint.connected_home_relay().is_none()
+                    })
+                    .await,
+                    "a dropped cut left the pair connected"
+                );
+                assert!(
+                    tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .is_err()
+                );
+                // The next cut waits for that stop and answers for it; a restore then works.
+                run.cut_relay()
+                    .await
+                    .expect("the stop that was left running");
+                run.restore_relay().await.expect("restore");
+                assert!(connects(&srv_endpoint, Duration::from_secs(60)).await);
+                assert!(connects(&hq_endpoint, Duration::from_secs(60)).await);
+            })
+            .await
+            .expect("the test must finish in bounded time");
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn each_tls_boundary_refuses_an_untrusted_ca_and_a_certificate_for_another_name() {
             tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -1012,23 +1396,25 @@ mod tests {
                 )
                 .expect("pin srv");
                 let authority = RunAuthority::generate().expect("ca");
-                let good = crate::adapters::relay_server::spawn_scoped_relay(
+                let good = crate::adapters::relay_server::spawn_scoped_relay_at(
                     &roster_root,
                     authority
                         .issue(std::net::Ipv4Addr::LOCALHOST.into())
                         .expect("leaf")
                         .relay_server_config()
                         .expect("config"),
+                    &ScopedRelay::default(),
                 )
                 .await
                 .expect("relay with the right name");
-                let wrong_name = crate::adapters::relay_server::spawn_scoped_relay(
+                let wrong_name = crate::adapters::relay_server::spawn_scoped_relay_at(
                     &roster_root,
                     authority
                         .issue(std::net::Ipv4Addr::new(127, 0, 0, 2).into())
                         .expect("leaf")
                         .relay_server_config()
                         .expect("config"),
+                    &ScopedRelay::default(),
                 )
                 .await
                 .expect("relay with another name");

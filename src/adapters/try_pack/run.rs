@@ -65,6 +65,42 @@ pub struct RunSpec {
     pub ready_timeout: Duration,
     /// How long teardown waits for a graceful stop before it kills.
     pub stop_timeout: Duration,
+    /// Where the closed relay reports the keys it refuses; `None` is stderr.
+    pub refusals: Option<RefusalSink>,
+    /// Files written into an actor's workspace before its daemon starts.
+    pub seed: Vec<SeedFile>,
+}
+
+/// Where a run's relay says which key it refused, one detail per second and a count of
+/// the rest. The line carries the refused peer's identifier, never a secret.
+#[derive(Clone)]
+pub struct RefusalSink(std::sync::Arc<dyn Fn(&str) + Send + Sync>);
+
+impl RefusalSink {
+    /// A sink that calls `sink` with each reported line.
+    #[must_use]
+    pub fn new(sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(sink))
+    }
+}
+
+impl std::fmt::Debug for RefusalSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefusalSink")
+    }
+}
+
+/// A file the run puts into an actor's workspace before its daemon starts (a peer
+/// roster that asks for the listener, a profile). The path is relative and has no `..`;
+/// the file is created `0600` and never replaces another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedFile {
+    /// The actor whose workspace gets the file.
+    pub actor: String,
+    /// The path under that workspace.
+    pub path: PathBuf,
+    /// What the file holds.
+    pub contents: String,
 }
 
 impl RunSpec {
@@ -83,6 +119,8 @@ impl RunSpec {
             runtime_root: None,
             ready_timeout: Self::READY_TIMEOUT,
             stop_timeout: Self::STOP_TIMEOUT,
+            refusals: None,
+            seed: Vec::new(),
         }
     }
 }
@@ -252,9 +290,9 @@ mod live {
 
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
-    use super::{RunRefusal, RunSpec, StartStep};
-    use crate::adapters::cli::relay::pair_local::{self, LocalArgs, LocalRun};
-    use crate::adapters::relay_admission::safe;
+    use super::{RefusalSink, RunRefusal, RunSpec, SeedFile, StartStep};
+    use crate::adapters::cli::relay::pair_local::{self, LocalArgs, LocalOptions, LocalRun};
+    use crate::adapters::relay_admission::{RefusalReporter, safe};
     use crate::domain::services::pairing::{Hex, PublicKey};
 
     /// Every run directory starts with this, then twelve hexadecimal characters.
@@ -338,6 +376,17 @@ mod live {
         }
         if spec.ready_timeout.is_zero() || spec.stop_timeout.is_zero() {
             return invalid("the bounds must not be zero");
+        }
+        for file in &spec.seed {
+            let plain = file
+                .path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !spec.actors.contains(&file.actor) || file.path.as_os_str().is_empty() || !plain {
+                return invalid(
+                    "a seed file names an actor of the run and a plain path under its workspace",
+                );
+            }
         }
         Ok(())
     }
@@ -985,6 +1034,45 @@ mod live {
         roster_root: PathBuf,
     }
 
+    /// The relay's reporter, which hands each line to the caller's sink.
+    fn reporter_of(sink: &RefusalSink) -> std::sync::Arc<RefusalReporter> {
+        let sink = std::sync::Arc::clone(&sink.0);
+        RefusalReporter::with_sink(Duration::from_secs(1), move |line| sink(line))
+    }
+
+    /// Put one seed file into an actor's workspace, before its daemon exists.
+    fn write_seed(home: &ActorHome, file: &SeedFile) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let names = file
+            .path
+            .components()
+            .map(|part| match part {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?;
+        let (last, directories) = names.split_last().ok_or_else(invalid)?;
+        let mut path = home.workspace.clone();
+        for directory in directories {
+            path.push(directory);
+            match private_dir(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        path.push(last);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(file.contents.as_bytes())
+    }
+
     /// A relay refusal as a cause: its own closing "Nothing was started." is dropped,
     /// because the run says what it left, once.
     fn relay_cause(refusal: &pair_local::LocalRefusal) -> String {
@@ -1066,6 +1154,12 @@ mod live {
                     .map_err(|error| failed(StartStep::Home(name.clone()), error))?;
                 homes.push(home);
             }
+            for file in &spec.seed {
+                if let Some(home) = homes.iter().find(|home| home.name == file.actor) {
+                    write_seed(home, file)
+                        .map_err(|error| failed(StartStep::Home(file.actor.clone()), error))?;
+                }
+            }
             let issuer_home = homes
                 .iter()
                 .find(|home| home.name == spec.issuer)
@@ -1080,9 +1174,16 @@ mod live {
                 run_dir: join_dir.clone(),
                 issuer,
             };
-            let local = guarded(signals, StartStep::Relay, pair_local::start(&args))
-                .await?
-                .map_err(|refusal| failed(StartStep::Relay, relay_cause(&refusal)))?;
+            let options = LocalOptions {
+                reporter: spec.refusals.as_ref().map(reporter_of),
+            };
+            let local = guarded(
+                signals,
+                StartStep::Relay,
+                pair_local::start_with(&args, &options),
+            )
+            .await?
+            .map_err(|refusal| failed(StartStep::Relay, relay_cause(&refusal)))?;
             let registrar_origin = local.registrar_origin.clone();
             let relay_url = local.relay_url.clone();
             let ca_path = local.ca_path.clone();
@@ -1181,6 +1282,31 @@ mod live {
                     signal = self.signals.next() => return Stop::Signal(signal),
                     () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
+            }
+        }
+
+        /// Cut the closed relay: its listeners close and every session through it ends.
+        /// The actors keep running, and nothing else of the run changes. A relay that is
+        /// already cut stays cut.
+        ///
+        /// # Errors
+        /// The relay did not stop cleanly; it is not serving either way.
+        pub async fn cut_relay(&mut self) -> Result<(), pair_local::LocalRefusal> {
+            match self.parts.local.as_mut() {
+                Some(local) => local.cut_relay().await,
+                None => Ok(()),
+            }
+        }
+
+        /// Bring the relay back: the same certificate, admission and ports. It never
+        /// starts on other ports; if one is lost the relay stays cut and this says so.
+        ///
+        /// # Errors
+        /// The relay could not come back on the ports it had.
+        pub async fn restore_relay(&mut self) -> Result<(), pair_local::LocalRefusal> {
+            match self.parts.local.as_mut() {
+                Some(local) => local.restore_relay().await,
+                None => Ok(()),
             }
         }
 
