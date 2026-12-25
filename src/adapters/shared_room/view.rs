@@ -577,8 +577,11 @@ impl RoomView {
                     return None;
                 };
                 let chat = entry.entry().kind == Kind::Chat;
-                // A refused post is the creator's to see, named by what its author declared.
-                if chat && !(audience == ViewAudience::Writer && projection.creator() == you) {
+                // A refused post is the creator's to see, named by what its author declared, and
+                // its author's own: a member told it was removed learns which of its posts the
+                // room refused.
+                let creators = audience == ViewAudience::Writer && projection.creator() == you;
+                if chat && !creators && entry.entry().author != *you {
                     return None;
                 }
                 let author = chat

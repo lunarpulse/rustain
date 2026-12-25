@@ -977,6 +977,17 @@ pub fn decode_link(hop: &VerifiedHop, local: &PeerId) -> Result<RoomRequest, Lin
     decode_text(text, local)
 }
 
+/// [`decode_link`] on the frame text alone, for a reader that holds no verified hop: the
+/// fixtures of the wire capture decode what a sender wrote and compare it. It decides nothing
+/// about authority, as [`decode_link`] does not.
+///
+/// # Errors
+///
+/// The text breaks any rule of [`decode_link`].
+pub fn decode_link_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
+    decode_text(text, local)
+}
+
 fn decode_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
     if text.len() > MAX_LINK_BODY_BYTES {
         return Err(LinkError::Oversized);
@@ -1284,13 +1295,24 @@ fn seal(
     position: &FeedPosition,
     now_ms: i64,
 ) -> Result<AgentEnvelope<Value>, EncodeError> {
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    seal_with_nonce(signer, room, text, position, now_ms, nonce)
+}
+
+fn seal_with_nonce(
+    signer: &AgentSigner,
+    room: &RoomId,
+    text: String,
+    position: &FeedPosition,
+    now_ms: i64,
+    nonce: [u8; 12],
+) -> Result<AgentEnvelope<Value>, EncodeError> {
     let local = signer.identity().peer_id.as_str();
     let sender = AgentId::from_peer_path(&format!("{local}/{LINK_SENDER_SUFFIX}"))
         .map_err(|_| LinkError::Malformed)?;
     let recipient = AgentId::from_peer_path(&format!("{local}/{LINK_RECIPIENT_SUFFIX}"))
         .map_err(|_| LinkError::Malformed)?;
-    let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
     Ok(signer.sign(
         sender,
         recipient,
@@ -1318,6 +1340,31 @@ pub fn encode_link(
     now_ms: i64,
 ) -> Result<AgentEnvelope<Value>, EncodeError> {
     seal(signer, &request.room, request.to_text()?, position, now_ms)
+}
+
+/// [`encode_link`] with the nonce given instead of drawn. Ed25519 signing is deterministic, so
+/// the same signer, request, position, time and nonce give the same frame byte for byte: the
+/// wire fixtures are captured with it, and a replay protection needs [`encode_link`]'s random
+/// nonce, never this.
+///
+/// # Errors
+///
+/// As [`encode_link`].
+pub fn encode_link_with_nonce(
+    signer: &AgentSigner,
+    request: &RoomRequest,
+    position: &FeedPosition,
+    now_ms: i64,
+    nonce: [u8; 12],
+) -> Result<AgentEnvelope<Value>, EncodeError> {
+    seal_with_nonce(
+        signer,
+        &request.room,
+        request.to_text()?,
+        position,
+        now_ms,
+        nonce,
+    )
 }
 
 #[cfg(test)]

@@ -45,7 +45,6 @@ mod conformance_p2p_transport;
 #[path = "../conformance_p2p_relay_admission.rs"]
 mod conformance_p2p_relay_admission;
 
-mod room_boundary;
 #[cfg(all(
     target_os = "linux",
     feature = "relay-server",
@@ -54,6 +53,7 @@ mod room_boundary;
 ))]
 #[path = "../common/data_root_parent.rs"]
 mod data_root_parent;
+mod room_boundary;
 
 #[cfg(all(
     target_os = "linux",

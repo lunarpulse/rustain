@@ -27,8 +27,8 @@ use tokio::sync::watch;
 use super::act::{InviteDoor, PairedPeers};
 use super::admission::AdmissionCache;
 use super::object::{
-    Actor, Budget, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId, UnsignedEntry,
-    check_label, sign_entry, verify_entry,
+    Actor, Budget, EntryHash, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId,
+    UnsignedEntry, check_label, sign_entry, verify_entry,
 };
 use super::profile::{Kind, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile};
 use super::store::{RoomStore, StoreError};
@@ -251,6 +251,10 @@ pub struct RoomHost {
     /// The user configuration file the rooms switch edits; absent: the operator's default
     /// location.
     pub(super) config_path: OnceLock<PathBuf>,
+    /// Per room, the removed members whose refused statement said they hold entries of their own
+    /// feed this copy does not: the newest head each named. Memory only, at most one row per
+    /// member; what the creator reads as a refused post (`RoomHost::note_refused`).
+    pub(super) refused_posts: Mutex<HashMap<RoomId, HashMap<PeerId, (EntryHash, u64)>>>,
 }
 
 impl RoomHost {
@@ -275,6 +279,7 @@ impl RoomHost {
             invites: watch::channel(0).0,
             record: watch::channel(0).0,
             config_path: OnceLock::new(),
+            refused_posts: Mutex::new(HashMap::new()),
         }
     }
 
