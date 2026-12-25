@@ -368,3 +368,337 @@ pub struct Usage {
     pub input_tokens: u32,
     pub output_tokens: u32,
 }
+
+// ---------------------------------------------------------------------------
+// Version 2: the room pack (ADR-26-7-01, Amendment 2).
+//
+// A second, closed vocabulary beside version 1. The actors are fixed here and never
+// declared by a scene file; the relay is a side that is only observed. Version 1's
+// operations carry over except the two that only guest links need (`view_link`,
+// `control_link`), and a link can only be a pairing link, so `transfer` has one use.
+// The room's own screens add their decision kinds, each typed to an actor and a binding.
+// ---------------------------------------------------------------------------
+
+/// The scene-file version of the room pack.
+pub const ROOM_SCENE_VERSION: u32 = 2;
+/// Every room actor, in the order the pack starts them.
+pub const ROOM_ACTORS: [&str; 4] = ["dev", "test", "docs", "design"];
+/// Every step `side` of the room pack: the four actors and the relay.
+pub const ROOM_SIDES: [&str; 5] = ["dev", "test", "docs", "design", "relay"];
+/// Closed set of key names a room `input` step may press, with the words the playbook
+/// page uses for each.
+///
+/// Navigation and submit keys, plus the keys the room's own screens fix (EXPERIENCE.md,
+/// "Interaction Primitives" and the 28.1 screens). A key that answers an invite or the
+/// rooms switch is never here: those are typed `decide` steps.
+pub const ROOM_KEYS: [(&str, &str); 20] = [
+    ("enter", "Enter"),
+    ("tab", "Tab"),
+    ("shift_tab", "Shift+Tab"),
+    ("up", "Up"),
+    ("down", "Down"),
+    ("left", "Left"),
+    ("right", "Right"),
+    ("page_up", "Page Up"),
+    ("page_down", "Page Down"),
+    ("home", "Home"),
+    ("end", "End"),
+    ("space", "Space"),
+    ("ctrl_x_enter", "^X Enter"),
+    ("ctrl_x_j", "^X j"),
+    ("ctrl_x_o", "^X o"),
+    ("rooms_turn_on", "[t] Turn on"),
+    ("room_new", "[n] New room"),
+    ("room_members", "[m] Members"),
+    ("member_invite", "[i] Invite"),
+    ("share_summary", "[u] Share this summary"),
+];
+/// Every room `await` kind.
+pub const ROOM_AWAIT_KINDS: [&str; 9] = [
+    "visible",
+    "pair_decision",
+    "permission_decision",
+    "pair_link",
+    "ask",
+    "fact",
+    "answered",
+    "room_invite_decision",
+    "rooms_switch_decision",
+];
+/// Every room `input` kind.
+pub const ROOM_INPUT_KINDS: [&str; 3] = ["text", "key", "decide"];
+
+/// One v2 scene file.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomScene {
+    pub version: u32,
+    pub id: u8,
+    pub scene: String,
+    pub requires: Vec<u8>,
+    pub playbook: Playbook,
+    pub steps: Vec<RoomStep>,
+    pub personas: RoomPersonas,
+}
+
+/// The four rustain instances of the room pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomActor {
+    Dev,
+    Test,
+    Docs,
+    Design,
+}
+
+impl RoomActor {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Test => "test",
+            Self::Docs => "docs",
+            Self::Design => "design",
+        }
+    }
+}
+
+/// Who performs a room step: an actor, or the relay (observed only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSide {
+    Dev,
+    Test,
+    Docs,
+    Design,
+    Relay,
+}
+
+impl RoomSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Test => "test",
+            Self::Docs => "docs",
+            Self::Design => "design",
+            Self::Relay => "relay",
+        }
+    }
+
+    /// The actor behind this side; `None` for the relay.
+    #[must_use]
+    pub const fn actor(self) -> Option<RoomActor> {
+        match self {
+            Self::Dev => Some(RoomActor::Dev),
+            Self::Test => Some(RoomActor::Test),
+            Self::Docs => Some(RoomActor::Docs),
+            Self::Design => Some(RoomActor::Design),
+            Self::Relay => None,
+        }
+    }
+}
+
+/// An ordered room step: one side doing exactly one thing.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "RawRoomStep")]
+pub struct RoomStep {
+    pub side: RoomSide,
+    pub operation: RoomOperation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoomStep {
+    side: RoomSide,
+    input: Option<RoomInput>,
+    #[serde(rename = "await")]
+    await_: Option<RoomAwait>,
+    transfer: Option<RoomTransfer>,
+}
+
+impl TryFrom<RawRoomStep> for RoomStep {
+    type Error = String;
+
+    fn try_from(raw: RawRoomStep) -> Result<Self, String> {
+        let operation = match (raw.input, raw.await_, raw.transfer) {
+            (Some(input), None, None) => RoomOperation::Input(input),
+            (None, Some(await_), None) => RoomOperation::Await(await_),
+            (None, None, Some(transfer)) => RoomOperation::Transfer(transfer),
+            (None, None, None) => {
+                return Err(
+                    "a step needs exactly one of input, await, transfer; found none".into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "a step needs exactly one of input, await, transfer; found more than one"
+                        .into(),
+                );
+            }
+        };
+        Ok(Self {
+            side: raw.side,
+            operation,
+        })
+    }
+}
+
+/// The single operation of a room step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RoomOperation {
+    Await(RoomAwait),
+    Input(RoomInput),
+    Transfer(RoomTransfer),
+}
+
+/// Wait for typed state from the step's side; capture under a binding name where the kind says so.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoomAwait {
+    /// Rendered text is on screen.
+    Visible { text: String, timeout_ms: u64 },
+    /// The writer's current pairing decision.
+    PairDecision {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// The writer's current tool-permission decision.
+    PermissionDecision {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// A newly issued pairing link.
+    PairLink {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// The handle of an ask this side submitted.
+    Ask {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// An actual tool result, public to later steps and model turns.
+    Fact {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// The correlated answered receipt of a previously bound ask.
+    Answered {
+        #[serde(rename = "ref")]
+        reference: String,
+        timeout_ms: u64,
+    },
+    /// The writer's current room invite decision.
+    RoomInviteDecision {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+    /// The writer's current "Turn rooms on" decision.
+    RoomsSwitchDecision {
+        #[serde(rename = "as")]
+        binding: String,
+        timeout_ms: u64,
+    },
+}
+
+impl RoomAwait {
+    #[must_use]
+    pub const fn timeout_ms(&self) -> u64 {
+        match self {
+            Self::Visible { timeout_ms, .. }
+            | Self::PairDecision { timeout_ms, .. }
+            | Self::PermissionDecision { timeout_ms, .. }
+            | Self::PairLink { timeout_ms, .. }
+            | Self::Ask { timeout_ms, .. }
+            | Self::Fact { timeout_ms, .. }
+            | Self::Answered { timeout_ms, .. }
+            | Self::RoomInviteDecision { timeout_ms, .. }
+            | Self::RoomsSwitchDecision { timeout_ms, .. } => *timeout_ms,
+        }
+    }
+}
+
+/// Local input into the step's own writer.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoomInput {
+    Text {
+        value: Operand,
+    },
+    Key {
+        value: String,
+    },
+    Decide {
+        #[serde(rename = "ref")]
+        reference: String,
+        choice: RoomChoice,
+    },
+}
+
+/// A decision choice. Each decision type accepts only its own pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomChoice {
+    Confirm,
+    Deny,
+    AllowOnce,
+    Accept,
+    Decline,
+    TurnOn,
+    KeepOff,
+}
+
+impl RoomChoice {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Deny => "deny",
+            Self::AllowOnce => "allow_once",
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::TurnOn => "turn_on",
+            Self::KeepOff => "keep_off",
+        }
+    }
+}
+
+/// Move a live pairing link binding straight into another actor's paste handler.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomTransfer {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub to: RoomActor,
+}
+
+/// Recorded model replies, per actor. `{}` when the scene needs no model work.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomPersonas {
+    pub dev: Option<Persona>,
+    pub test: Option<Persona>,
+    pub docs: Option<Persona>,
+    pub design: Option<Persona>,
+}
+
+impl RoomPersonas {
+    /// The personas present, in actor order.
+    pub fn present(&self) -> impl Iterator<Item = (RoomActor, &Persona)> {
+        [
+            (RoomActor::Dev, &self.dev),
+            (RoomActor::Test, &self.test),
+            (RoomActor::Docs, &self.docs),
+            (RoomActor::Design, &self.design),
+        ]
+        .into_iter()
+        .filter_map(|(actor, persona)| persona.as_ref().map(|persona| (actor, persona)))
+    }
+}

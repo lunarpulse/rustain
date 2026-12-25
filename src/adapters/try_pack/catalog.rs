@@ -201,7 +201,7 @@ impl Catalog {
                             .into_iter()
                             .map(|i| pack_issue(source.file, i)),
                     );
-                    check_file_name(&mut issues, source.file, &scene);
+                    check_file_name(&mut issues, source.file, scene.id, &scene.scene);
                     parsed.push((source.file, scene));
                 }
                 Err(message) => issues.push(PackIssue {
@@ -211,7 +211,16 @@ impl Catalog {
                 }),
             }
         }
-        check_pack(&mut issues, &parsed);
+        let headers: Vec<Header<'_>> = parsed
+            .iter()
+            .map(|(file, scene)| Header {
+                file,
+                id: scene.id,
+                slug: &scene.scene,
+                requires: &scene.requires,
+            })
+            .collect();
+        check_pack(&mut issues, &headers);
         if !issues.is_empty() {
             return Err(PackError { issues });
         }
@@ -264,7 +273,7 @@ impl Catalog {
     }
 }
 
-fn pack_issue(file: &str, issue: Issue) -> PackIssue {
+pub(super) fn pack_issue(file: &str, issue: Issue) -> PackIssue {
     PackIssue {
         file: file.to_owned(),
         at: issue.at,
@@ -272,28 +281,39 @@ fn pack_issue(file: &str, issue: Issue) -> PackIssue {
     }
 }
 
-/// Closed structural parse: one JSON object, a supported version, then the typed model.
 fn parse_scene(json: &str) -> Result<Scene, String> {
+    parse_as(json, SCENE_VERSION, "this binary", strict::check_shapes)
+}
+
+/// Closed structural parse: one JSON object, the one `version` this pack reads, the
+/// `shapes` of its schema, then the typed model `T`. `reader` names who reads that
+/// version, for the refusal of any other.
+pub(super) fn parse_as<T: serde::de::DeserializeOwned>(
+    json: &str,
+    reads: u32,
+    reader: &str,
+    shapes: fn(&serde_json::Value) -> Result<(), String>,
+) -> Result<T, String> {
     let value = strict::parse(json).map_err(|e| format!("not valid JSON: {e}"))?;
     let Some(object) = value.as_object() else {
         return Err("a scene file is exactly one JSON object".to_owned());
     };
     match object.get("version").and_then(serde_json::Value::as_u64) {
-        Some(version) if version == u64::from(SCENE_VERSION) => {}
+        Some(version) if version == u64::from(reads) => {}
         Some(version) => {
             return Err(format!(
-                "unsupported scene version {version}; this binary reads version {SCENE_VERSION}"
+                "unsupported scene version {version}; {reader} reads version {reads}"
             ));
         }
-        None => return Err(format!("`version` must be the number {SCENE_VERSION}")),
+        None => return Err(format!("`version` must be the number {reads}")),
     }
-    strict::check_shapes(&value)?;
+    shapes(&value)?;
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
 /// `NN-slug.json`, with `NN` the scene's number and `slug` its `scene`.
-fn check_file_name(issues: &mut Vec<PackIssue>, file: &str, scene: &Scene) {
-    let expected = format!("{:02}-{}.json", scene.id, scene.scene);
+pub(super) fn check_file_name(issues: &mut Vec<PackIssue>, file: &str, id: u8, slug: &str) {
+    let expected = format!("{id:02}-{slug}.json");
     let well_formed = file
         .strip_suffix(".json")
         .and_then(|stem| stem.split_once('-'))
@@ -309,29 +329,40 @@ fn check_file_name(issues: &mut Vec<PackIssue>, file: &str, scene: &Scene) {
     }
 }
 
-fn check_pack(issues: &mut Vec<PackIssue>, parsed: &[(&str, Scene)]) {
+/// What the pack-level checks read of a scene, whichever version it is.
+pub(super) struct Header<'a> {
+    pub file: &'a str,
+    pub id: u8,
+    pub slug: &'a str,
+    pub requires: &'a [u8],
+}
+
+pub(super) fn check_pack(issues: &mut Vec<PackIssue>, headers: &[Header<'_>]) {
     let mut by_id: BTreeMap<u8, &str> = BTreeMap::new();
     let mut by_slug: BTreeMap<&str, &str> = BTreeMap::new();
-    for (file, scene) in parsed {
-        if let Some(first) = by_id.insert(scene.id, file) {
+    for Header { file, id, slug, .. } in headers {
+        if let Some(first) = by_id.insert(*id, file) {
             issues.push(PackIssue {
                 file: (*file).to_owned(),
                 at: "id".to_owned(),
-                message: format!("scene number {} is also used by {first}", scene.id),
+                message: format!("scene number {id} is also used by {first}"),
             });
         }
-        if let Some(first) = by_slug.insert(scene.scene.as_str(), file) {
+        if let Some(first) = by_slug.insert(slug, file) {
             issues.push(PackIssue {
                 file: (*file).to_owned(),
                 at: "scene".to_owned(),
-                message: format!("slug `{}` is also used by {first}", scene.scene),
+                message: format!("slug `{slug}` is also used by {first}"),
             });
         }
     }
-    for (file, scene) in parsed {
-        for (index, required) in scene.requires.iter().enumerate() {
+    for Header {
+        file, id, requires, ..
+    } in headers
+    {
+        for (index, required) in requires.iter().enumerate() {
             // A requirement that is not lower is already reported by the scene check.
-            if *required < scene.id && !by_id.contains_key(required) {
+            if required < id && !by_id.contains_key(required) {
                 issues.push(PackIssue {
                     file: (*file).to_owned(),
                     at: format!("requires[{index}]"),

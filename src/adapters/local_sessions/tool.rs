@@ -49,8 +49,9 @@ impl SessionTools {
     }
 
     async fn list(&self, tool_use_id: &str, cancel: &CancellationToken) -> ToolResult {
-        let own = Some(self.binding.selector.as_str());
-        let (content, is_error) = match lister::list(&self.binding.base, own, cancel).await {
+        let own = self.binding.selector.get();
+        let listing = lister::list(&self.binding.base, own.as_deref(), cancel).await;
+        let (content, is_error) = match listing {
             Ok(listing) => (lister::render_json(&listing), false),
             // The model gets the reason only: the full refusal names a local path.
             Err(refusal) => (

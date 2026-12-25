@@ -99,6 +99,9 @@ const ALLOWLIST: &[Allow] = &[
     // `Tab` here is a browser-style tab (P2 matches the word), not a key
     ("src/infrastructure/runtime/event_loop.rs", &["Tab save timed out"], OWNER_PERMANENT, "a tab warning, not a key"),
     ("src/adapters/cli/peer/rows.rs", &["         Awaiting your decision.  [y] Confirm and pin", "         Awaiting your decision.  [y] Update the address"], OWNER_PERMANENT, "shared CLI/TUI peer-add card copy: `cli` may not import `tui` (adapter ratchet); the keys are truth-checked against the Confirm rows by K11"),
+    ("src/adapters/try_pack/model.rs", &[
+        "Shift+Tab", "^X Enter", "^X j", "^X o", "[t] Turn on", "[n] New room", "[m] Members", "[i] Invite", "[u] Share this summary",
+    ], OWNER_PERMANENT, "words of the printed room playbook, not live hints: `try_pack` may not import `tui`; story 28.1 S7 checks them against the room rows"),
     ("src/adapters/github_copilot/plan.rs", &["Model availability can depend on your Copilot plan or policy; if a model is refused, choose another with Ctrl+X, M."], OWNER_PERMANENT, "shared CLI/TUI Copilot hint: `github_copilot` may not import `tui` (adapter ratchet); `Ctrl+X, M` is the Model selector (docs/keyboard.md)"),
     // `[x]` / `[ ]` are checkbox markers, not keys
     ("src/adapters/tui/widgets/consolidation_card.rs", &["  [x] "], OWNER_PERMANENT, "checkbox markers, not keys"),
@@ -465,6 +468,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/channel/slack/fixture_tests.rs",
     "src/adapters/channel/slack/tests.rs",
     "src/adapters/cli/init_channel/tests.rs",
+    "src/adapters/conversation/attempts/tests.rs",
     "src/adapters/conversation/local_tests.rs",
     "src/adapters/conversation/scope/tests.rs",
     "src/adapters/daemon/approval_lifecycle_tests.rs",
@@ -479,6 +483,8 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/filesystem/fence_tests.rs",
     "src/adapters/filesystem/scratch_tests.rs",
     "src/adapters/hooks/tests.rs",
+    "src/adapters/local_sessions/exchange_tests.rs",
+    "src/adapters/local_sessions/link_tests.rs",
     "src/adapters/local_sessions/tests.rs",
     "src/adapters/lsp_diagnostics/tests.rs",
     "src/adapters/peer_authority/migration_apply_tests.rs",
