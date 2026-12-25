@@ -2429,7 +2429,7 @@ fn try_room_prints_the_page_and_refuses_everything_else() {
 }
 
 #[test]
-fn the_try_command_takes_scene_and_playbook_only_with_room() {
+fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it() {
     let parse = |args: &[&str]| {
         parse_cli_from(args.iter().copied(), "test")
             .ok()
@@ -2451,9 +2451,20 @@ fn the_try_command_takes_scene_and_playbook_only_with_room() {
             playbook: false
         })
     ));
+    // A scene alone selects a scene of the control-centre pack; whether it exists is the
+    // run's to say (`a_scene_that_is_not_in_the_pack_is_refused_before_anything_is_started`).
+    assert!(matches!(
+        parse(&["rustain", "try", "--scene", "15"]),
+        Some(Command::Try {
+            room: false,
+            scene: Some(15),
+            playbook: false
+        })
+    ));
     for refused in [
-        &["rustain", "try", "--scene", "15"][..],
         &["rustain", "try", "--playbook"][..],
+        &["rustain", "try", "--mode", "live", "--room"][..],
+        &["rustain", "try", "--mode", "fast"][..],
         &["rustain", "try", "--room", "--scene", "300"][..],
         &["rustain", "try", "--room", "--scene", "x"][..],
     ] {
@@ -2463,6 +2474,36 @@ fn the_try_command_takes_scene_and_playbook_only_with_room() {
                 Err(CliParseFailure::Clap(_))
             ),
             "{refused:?} must be a usage error"
+        );
+    }
+}
+
+#[test]
+fn a_scene_that_is_not_in_the_pack_is_refused_before_anything_is_started() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustain"))
+        .args(["try", "--scene", "15"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("RUSTAIN_DATA_DIR", home.path().join("data"))
+        .env("RUSTAIN_CONFIG_DIR", home.path().join("config"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty(), "nothing was printed on stdout");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "scene 15 is not in the pack. Nothing was started.\n"
+    );
+    for dir in [home.path(), runtime.path()] {
+        assert_eq!(
+            std::fs::read_dir(dir).unwrap().count(),
+            0,
+            "nothing was written under {}",
+            dir.display()
         );
     }
 }
@@ -2788,7 +2829,10 @@ fn shipped_conversation_calls_name_actors_and_write_their_keys_sorted() {
             );
         }
     }
-    assert_eq!(calls, 2, "scene 2 has one ask and one reply");
+    assert_eq!(
+        calls, 4,
+        "scene 2 has one ask and one reply, scene 3 two steers"
+    );
 }
 
 #[test]
@@ -2852,4 +2896,70 @@ fn pages_print_the_by_hand_command_of_each_verb_and_other_pages_do_not() {
         );
     }
     assert!(!pair.contains("{{") && !pair.contains("sh -c"), "{pair}");
+}
+
+#[test]
+fn every_invitee_sets_the_own_limit_after_the_invite_shows_and_before_answering_it() {
+    for (id, invitees) in [(9, vec!["test", "docs"]), (15, vec!["design"])] {
+        let scene = shipped_room_scene(id);
+        let steps = scene["steps"].as_array().unwrap();
+        for side in invitees {
+            let shown = steps
+                .iter()
+                .position(|s| s["side"] == side && s["await"]["kind"] == "room_invite_decision")
+                .unwrap();
+            let limit = press_at(&scene, side, "invite_limit").unwrap();
+            let accepted = decide_at(&scene, side, "accept").unwrap();
+            assert!(shown < limit && limit < accepted, "{side} in scene {id}");
+            // The limit is typed and confirmed between the key and the answer.
+            assert_eq!(steps[limit + 1]["input"]["kind"], "text", "{side}");
+            assert_eq!(steps[limit + 2]["input"]["value"], "enter", "{side}");
+        }
+    }
+}
+
+#[test]
+fn a_room_conversation_call_names_another_actor_of_the_room() {
+    let call = |actor: &str, input: Value| {
+        let persona = json!({"turns": [{
+            "expect": "go",
+            "content": [{"type": "tool_use", "name": "converse_with_peer", "input": input}],
+            "stop_reason": "tool_use", "usage": {"input_tokens": 1, "output_tokens": 1}
+        }]});
+        let mut personas = serde_json::Map::new();
+        personas.insert(actor.to_owned(), persona);
+        let steps = json!([visible(actor, "ready")]);
+        let (file, text) = room_file(9, "talk", json!([]), steps, Value::Object(personas));
+        room_load_alone(&file, &text)
+    };
+    call(
+        "dev",
+        json!({"intent": "ask_agent", "peer": "docs", "text": "Hi"}),
+    )
+    .expect("dev may name docs");
+    call(
+        "design",
+        json!({"intent": "reply", "peer": "dev", "text": "Hi"}),
+    )
+    .expect("design may name dev");
+    for (actor, input, needle) in [
+        (
+            "design",
+            json!({"peer": "design", "text": "Hi"}),
+            "`peer` names an actor other than design: one of dev, test, docs, design",
+        ),
+        (
+            "dev",
+            json!({"peer": "agent-1a2b3c4d", "text": "Hi"}),
+            "`peer` names an actor other than dev",
+        ),
+        (
+            "dev",
+            json!({"intent": "reply", "peer": "test", "reply_to": "t-1/m-1", "text": "Hi"}),
+            "`reply_to` is filled in by the replay",
+        ),
+    ] {
+        let error = call(actor, input.clone()).unwrap_err();
+        assert!(error.contains(needle), "{actor} {input}: {error}");
+    }
 }

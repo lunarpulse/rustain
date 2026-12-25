@@ -1988,6 +1988,7 @@ pub(crate) mod tests {
                         &crate::adapters::tui::state::AttachInfo {
                             read_only: self.read_only,
                             channel_count: 1,
+                            ..Default::default()
                         },
                     );
                 })

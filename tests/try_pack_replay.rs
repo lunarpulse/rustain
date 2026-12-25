@@ -1,0 +1,220 @@
+//! Story 26.7 slice 4d: the replay of the control-centre pack, end to end.
+//!
+//! A real launcher (`try-replay-harness`) plays the pack's scenes on two real rustains in
+//! pseudo-terminals with the recorded model replies. This test is what a person is: it opens
+//! the two windows the launcher waits for (a connection to each mirror socket, read-only by
+//! construction) and reads what the launcher says. Nothing is injected anywhere.
+//!
+//! * `plain 1`: scenes 0 and 1 (the prerequisite once), both held, the run's directory gone.
+//! * `cut`: the relay is cut after the pairing, one more ask is made, and for longer than a
+//!   quiet connection lasts and after the restore nothing reaches srv's model; the next ask
+//!   works with all three receipts, and the cut ask has none past its own `queued`.
+//!
+//! One host, one account: this is the replay's witness, never the two-host one.
+
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+mod replay {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use rustain::adapters::try_pack::{MirrorMessage, read_mirror_message};
+
+    /// A window a person looks at: a thread keeps its last screen, so a failure can say
+    /// what each window showed.
+    struct Window {
+        name: &'static str,
+        screen: Arc<Mutex<String>>,
+    }
+
+    fn root() -> tempfile::TempDir {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        tempfile::Builder::new()
+            .prefix("r267-")
+            .tempdir_in(home)
+            .expect("a runtime root outside the temporary directories")
+    }
+
+    fn launcher(root: &Path, mode: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_try-replay-harness"))
+            .arg(env!("CARGO_BIN_EXE_rustain"))
+            .arg(root)
+            .args(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the launcher starts")
+    }
+
+    /// Wait for the window sockets and open them, as `rustain try --hq` and `--srv` do.
+    fn windows(root: &Path) -> Vec<Window> {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let found = |name: &str| -> Option<PathBuf> {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|run| run.path().join("m").join(format!("{name}.sock")))
+                .find(|socket| socket.exists())
+        };
+        let mut open = Vec::new();
+        for name in ["hq", "srv"] {
+            let mut stream = loop {
+                if let Some(socket) = found(name) {
+                    if let Ok(stream) = UnixStream::connect(&socket) {
+                        break stream;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the {name} window never appeared"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let screen = Arc::new(Mutex::new(String::new()));
+            let keep = Arc::clone(&screen);
+            std::thread::spawn(move || {
+                while let Ok(MirrorMessage::Frame(frame)) = read_mirror_message(&mut stream) {
+                    let text: Vec<String> = frame
+                        .lines
+                        .iter()
+                        .map(|line| line.iter().map(|run| run.text.as_str()).collect())
+                        .collect();
+                    *keep.lock().expect("screen") = text.join("\n");
+                }
+            });
+            open.push(Window { name, screen });
+        }
+        open
+    }
+
+    fn finish(mut child: Child, open: &[Window], bound: Duration) -> (i32, String) {
+        let deadline = Instant::now() + bound;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("the replay did not end in time\n{}", shown(open));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        let mut err = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err);
+        }
+        let code = status.code().unwrap_or(-1);
+        if code != 0 {
+            out.push_str(&format!("\n--- stderr ---\n{err}\n{}", shown(open)));
+        }
+        (code, out)
+    }
+
+    /// What each window last showed.
+    fn shown(open: &[Window]) -> String {
+        open.iter()
+            .map(|window| {
+                format!(
+                    "--- {} ---\n{}",
+                    window.name,
+                    window.screen.lock().expect("screen")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn scene_one_replays_after_scene_zero_once_and_the_run_leaves_nothing() {
+        let root = root();
+        let child = launcher(root.path(), &["plain", "1"]);
+        let open = windows(root.path());
+        let (code, out) = finish(child, &open, Duration::from_secs(480));
+        assert_eq!(code, 0, "{out}");
+        let held: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("scene ") && line.contains(": held"))
+            .map(|line| line.split(':').next().unwrap_or_default())
+            .collect();
+        assert_eq!(held, ["scene 0 set-up", "scene 1 pair"], "{out}");
+        assert!(!out.contains("DID NOT HOLD"), "{out}");
+        assert!(out.lines().any(|line| line == "HELD"), "{out}");
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("root").count(),
+            0,
+            "the run's directory was removed"
+        );
+    }
+
+    #[test]
+    fn the_ask_crosses_the_relay_and_the_answer_and_the_steer_come_back() {
+        let root = root();
+        let child = launcher(root.path(), &["plain", "3"]);
+        let open = windows(root.path());
+        let (code, out) = finish(child, &open, Duration::from_secs(600));
+        assert_eq!(code, 0, "{out}");
+        let held: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("scene ") && line.contains(": held"))
+            .map(|line| line.split(':').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "scene 0 set-up",
+                "scene 1 pair",
+                "scene 2 ask",
+                "scene 3 reply-and-steer"
+            ],
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.ends_with("queued yes, admitted yes, answered yes")),
+            "the ask has all three receipts: {out}"
+        );
+    }
+
+    #[test]
+    fn an_ask_made_while_the_relay_is_cut_never_reaches_srv_and_the_next_one_does() {
+        let root = root();
+        let child = launcher(root.path(), &["cut"]);
+        let open = windows(root.path());
+        let (code, out) = finish(child, &open, Duration::from_secs(900));
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 90 cut-ask: held")),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|line| line.contains("scene 2 ask: held")),
+            "{out}"
+        );
+        let asks: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("ask "))
+            .collect();
+        assert!(
+            asks.iter()
+                .any(|line| line.ends_with("queued yes, admitted yes, answered yes")),
+            "the ask after the restore has all three receipts: {out}"
+        );
+        for line in &asks {
+            if !line.ends_with("answered yes") {
+                assert!(
+                    line.contains("admitted no"),
+                    "the cut ask reached srv: {line}"
+                );
+            }
+        }
+    }
+}

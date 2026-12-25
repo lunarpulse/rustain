@@ -6,6 +6,11 @@
 //! said yes; this command never answers for its operator: it needs an interactive
 //! terminal for the question and refuses to start without one.
 //!
+//! The one exception is a try-it run (story 26.7): in a terminal that the run started,
+//! the run's script may answer through its decision port, after the same 500 ms, and the
+//! terminal says REPLAY at the start and at every answer it gave. Nowhere else is there
+//! a way to answer but typing.
+//!
 //! The words printed here are the ones the contract names (`EXPERIENCE.md`,
 //! composition 3): the link block, the words row, and the `[y] Words match   [n]
 //! They differ` question. Every ending prints [`PairEnding::statement`], the same
@@ -83,6 +88,7 @@ mod live {
 
     use super::{NEEDS_TERMINAL, lines_for, link_block};
     use crate::adapters::pair_session::{Command, Session, relay_label};
+    use crate::adapters::run_port::{self, Answer, Decision, Pending, RunPort};
     use crate::domain::models::PairStage;
     use crate::infrastructure::runtime::pair_host::{IpcOwner, issuer_env};
 
@@ -145,8 +151,63 @@ mod live {
         drive(session).await
     }
 
+    /// What the words on screen offer a replayed decision, with the guard a typed line
+    /// meets.
+    fn offer(stage: &PairStage, armed_at: Option<Instant>) -> Option<Decision> {
+        let PairStage::Comparing {
+            words,
+            decision,
+            voted,
+            ..
+        } = stage
+        else {
+            return None;
+        };
+        let armed = armed_at.is_some_and(|armed| Instant::now() >= armed);
+        let answers = if *voted {
+            vec![Answer::No]
+        } else {
+            vec![Answer::Yes, Answer::No]
+        };
+        Some(run_port::pair_decision(words, *decision, armed, answers))
+    }
+
+    /// The operator's answer to the comparison on screen, typed or replayed.
+    fn vote(session: &Session, stage: &PairStage, yes: bool) {
+        match stage {
+            PairStage::Comparing {
+                voted: false,
+                decision,
+                ..
+            } if yes => {
+                session.send(Command::Yes {
+                    decision: *decision,
+                });
+            }
+            PairStage::Comparing { decision, .. } if !yes => {
+                session.send(Command::No {
+                    decision: *decision,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The next request of the run's launcher; never ready without a port.
+    async fn next_request(port: &mut Option<RunPort>) -> Option<Pending> {
+        match port {
+            Some(port) => port.next().await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn drive(session: Session) -> i32 {
         let mut views = session.subscribe();
+        let mut port = run_port::adopt(true);
+        if port.is_some() {
+            println!("REPLAY: this run's script answers for this terminal.");
+            let _ = std::io::stdout().flush();
+        }
         // Lines typed at the terminal, stamped when they arrived.
         let (typed_tx, mut typed) = tokio::sync::mpsc::unbounded_channel::<(Instant, String)>();
         std::thread::spawn(move || {
@@ -191,23 +252,26 @@ mod live {
                     let answer = line.trim().to_lowercase();
                     if live && matches!(view.stage, PairStage::Comparing { .. }) {
                         match answer.as_str() {
-                            "y" | "yes" => {
-                                if let PairStage::Comparing {
-                                    voted: false,
-                                    decision,
-                                    ..
-                                } = view.stage
-                                {
-                                    session.send(Command::Yes { decision });
-                                }
-                            }
-                            "n" | "no" => {
-                                if let PairStage::Comparing { decision, .. } = view.stage {
-                                    session.send(Command::No { decision });
-                                }
-                            }
+                            "y" | "yes" => vote(&session, &view.stage, true),
+                            "n" | "no" => vote(&session, &view.stage, false),
                             _ => {}
                         }
+                    }
+                }
+                request = next_request(&mut port) => {
+                    let Some(request) = request else {
+                        port = None;
+                        continue;
+                    };
+                    let offered = offer(&view.stage, armed_at);
+                    let queued = usize::from(offered.is_some());
+                    let answered = port
+                        .as_mut()
+                        .and_then(|port| port.serve(request, offered, queued));
+                    if let Some(answer) = answered {
+                        println!("REPLAY: the script answered {}.", answer.key());
+                        let _ = std::io::stdout().flush();
+                        vote(&session, &view.stage, answer == Answer::Yes);
                     }
                 }
             }

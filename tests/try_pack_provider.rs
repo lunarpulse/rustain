@@ -9,12 +9,28 @@ use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 
 use rustain::adapters::try_pack::{
-    ActorScript, Catalog, RequestKind, Responder, ScriptStop, Selection, StopCause, Turn,
-    scripts_for_scenes,
+    ActorScript, Catalog, RequestKind, Responder, RoomCatalog, SceneSource, ScriptStop, Selection,
+    StopCause, Turn, scripts_for_room, scripts_for_scenes,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+/// The key each responder listener wants, by address: the tests post as the actor would.
+static KEYS: std::sync::Mutex<Vec<(SocketAddr, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// `Responder::start`, remembering each actor's key for `request`.
+async fn start(scene: &str, scripts: Vec<ActorScript>) -> std::io::Result<Responder> {
+    let actors: Vec<String> = scripts.iter().map(|s| s.actor.clone()).collect();
+    let responder = Responder::start(scene, scripts).await?;
+    let mut keys = KEYS.lock().unwrap();
+    for actor in actors {
+        let addr = responder.addr(&actor).unwrap();
+        let key = responder.key(&actor).unwrap().to_owned();
+        keys.push((addr, key));
+    }
+    Ok(responder)
+}
 
 struct Reply {
     status: u16,
@@ -45,6 +61,18 @@ async fn try_request(
     key: &str,
     body: Option<&[u8]>,
 ) -> std::io::Result<Reply> {
+    let registered = KEYS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(known, _)| *known == addr)
+        .map(|(_, key)| key.clone());
+    // A key given as `!...` is used as written: the tests of a wrong credential.
+    let key = match key.strip_prefix('!') {
+        Some(wrong) => wrong.to_owned(),
+        None => registered.unwrap_or_else(|| key.to_owned()),
+    };
+    let key = key.as_str();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\nx-api-key: {key}\r\n"
@@ -284,7 +312,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
     }));
 
     // The same scene for the responder: the peer is an actor and the reply has no handle.
-    let responder = Responder::start(
+    let responder = start(
         "bytes",
         vec![script(
             "hq",
@@ -368,7 +396,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
     assert!(!a.text().contains("epsilon-secret"), "{}", a.text());
     assert_eq!(responder.served("hq"), 4);
     assert_eq!(
-        responder.stop().map(|stop| stop.cause),
+        responder.stopped().map(|stop| stop.cause),
         Some(StopCause::NoMoreTurns { scripted: 4 })
     );
 }
@@ -379,7 +407,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
 
 #[tokio::test]
 async fn an_unexpected_request_stops_every_actor_and_serves_no_made_up_answer() {
-    let responder = Responder::start(
+    let responder = start(
         "stop",
         vec![
             script("hq", vec![text_turn("alpha", "A")]),
@@ -402,7 +430,7 @@ async fn an_unexpected_request_stops_every_actor_and_serves_no_made_up_answer() 
         "the desync message carries no text of the request: {}",
         wrong.text()
     );
-    let stop = responder.stop().expect("the run stopped");
+    let stop = responder.stopped().expect("the run stopped");
     assert_eq!(
         stop,
         ScriptStop {
@@ -423,13 +451,13 @@ async fn an_unexpected_request_stops_every_actor_and_serves_no_made_up_answer() 
     assert_eq!((responder.served("hq"), responder.served("srv")), (0, 0));
     assert_eq!(responder.remaining("srv"), 1);
     // The first stop is the one that is kept.
-    assert_eq!(responder.stop(), Some(stop));
+    assert_eq!(responder.stopped(), Some(stop));
     assert!(responder.seen().iter().all(|seen| !seen.matched));
 }
 
 #[tokio::test]
 async fn a_turn_is_served_only_when_its_expect_is_in_the_last_user_text() {
-    let responder = Responder::start(
+    let responder = start(
         "expect",
         vec![script(
             "hq",
@@ -451,7 +479,7 @@ async fn a_turn_is_served_only_when_its_expect_is_in_the_last_user_text() {
     assert!(is_desync(&post(hq, "k", &earlier).await));
     assert_eq!(responder.served("hq"), 0);
 
-    let fresh = Responder::start(
+    let fresh = start(
         "expect",
         vec![script(
             "hq",
@@ -469,14 +497,14 @@ async fn a_turn_is_served_only_when_its_expect_is_in_the_last_user_text() {
     assert_eq!(fresh.served("hq"), 2);
     assert!(is_desync(&post(hq, "k", &ask("alpha")).await));
     assert_eq!(
-        fresh.stop().map(|s| s.cause),
+        fresh.stopped().map(|s| s.cause),
         Some(StopCause::NoMoreTurns { scripted: 2 })
     );
 }
 
 #[tokio::test]
 async fn boot_probes_and_the_title_call_consume_no_turn() {
-    let responder = Responder::start("boot", vec![script("hq", vec![text_turn("alpha", "A")])])
+    let responder = start("boot", vec![script("hq", vec![text_turn("alpha", "A")])])
         .await
         .unwrap();
     let hq = responder.addr("hq").unwrap();
@@ -490,7 +518,7 @@ async fn boot_probes_and_the_title_call_consume_no_turn() {
     });
     assert_eq!(post(hq, "k", &title).await.status, 200);
     assert_eq!(responder.served("hq"), 0);
-    assert!(responder.stop().is_none());
+    assert!(responder.stopped().is_none());
     let reply = post(hq, "k", &ask("alpha")).await;
     assert!(!is_desync(&reply));
     assert_eq!(responder.served("hq"), 1);
@@ -553,13 +581,13 @@ async fn a_request_the_anthropic_wire_never_makes_stops_the_run() {
         ),
     ];
     for (method, path, body, status, cause) in cases {
-        let responder = Responder::start("wire", vec![script("hq", vec![text_turn("a", "A")])])
+        let responder = start("wire", vec![script("hq", vec![text_turn("a", "A")])])
             .await
             .unwrap();
         let reply = request(responder.addr("hq").unwrap(), method, path, "k", body).await;
         assert_eq!(reply.status, status, "{method} {path}");
         let stop = responder
-            .stop()
+            .stopped()
             .unwrap_or_else(|| panic!("{method} {path} must stop"));
         assert_eq!(stop.cause, cause, "{method} {path}");
         // Nothing afterwards is served, not even the right request.
@@ -572,7 +600,7 @@ async fn a_request_the_anthropic_wire_never_makes_stops_the_run() {
 
 #[tokio::test]
 async fn a_client_that_leaves_before_its_request_is_whole_is_not_a_request() {
-    let responder = Responder::start("leave", vec![script("hq", vec![text_turn("a", "A")])])
+    let responder = start("leave", vec![script("hq", vec![text_turn("a", "A")])])
         .await
         .unwrap();
     let hq = responder.addr("hq").unwrap();
@@ -585,7 +613,7 @@ async fn a_client_that_leaves_before_its_request_is_whole_is_not_a_request() {
     drop(half);
     let served = post(hq, "k", &ask("a")).await;
     assert!(!is_desync(&served));
-    assert!(responder.stop().is_none());
+    assert!(responder.stopped().is_none());
     assert_eq!(responder.seen().len(), 1);
 }
 
@@ -605,7 +633,7 @@ async fn every_actor_has_its_own_listener_and_cursor_whatever_their_number() {
             )
         })
         .collect();
-    let responder = Responder::start("four", scripts).await.unwrap();
+    let responder = start("four", scripts).await.unwrap();
     let ports: std::collections::BTreeSet<u16> = names
         .iter()
         .map(|name| responder.addr(name).unwrap().port())
@@ -625,13 +653,13 @@ async fn every_actor_has_its_own_listener_and_cursor_whatever_their_number() {
             format!("I am {name}")
         );
     }
-    assert!(responder.stop().is_none());
+    assert!(responder.stopped().is_none());
     assert!(responder.addr("nobody").is_none());
 }
 
 #[tokio::test]
 async fn one_script_per_actor() {
-    let error = Responder::start("dup", vec![script("hq", vec![]), script("hq", vec![])])
+    let error = start("dup", vec![script("hq", vec![]), script("hq", vec![])])
         .await
         .err()
         .expect("two scripts for one actor are refused");
@@ -644,7 +672,7 @@ async fn one_script_per_actor() {
 async fn shutdown_closes_every_listener() {
     let mut open = Vec::new();
     for _ in 0..3 {
-        let responder = Responder::start("bye", vec![script("hq", vec![]), script("srv", vec![])])
+        let responder = start("bye", vec![script("hq", vec![]), script("srv", vec![])])
             .await
             .unwrap();
         let addrs = [
@@ -682,29 +710,29 @@ async fn a_fact_expect_waits_for_the_fact_and_a_missing_one_stops_the_run() {
             )],
         )]
     };
-    let responder = Responder::start("fact", scripted()).await.unwrap();
+    let responder = start("fact", scripted()).await.unwrap();
     let reply = post(responder.addr("srv").unwrap(), "k", &ask("41 GB free")).await;
     assert!(is_desync(&reply));
     assert_eq!(
-        responder.stop().map(|s| s.cause),
+        responder.stopped().map(|s| s.cause),
         Some(StopCause::FactUnbound {
             name: "disk_free".to_owned()
         })
     );
 
-    let responder = Responder::start("fact", scripted()).await.unwrap();
+    let responder = start("fact", scripted()).await.unwrap();
     responder.bindings().bind_fact("disk_free", "");
     assert!(is_desync(
         &post(responder.addr("srv").unwrap(), "k", &ask("anything")).await
     ));
     assert_eq!(
-        responder.stop().map(|s| s.cause),
+        responder.stopped().map(|s| s.cause),
         Some(StopCause::FactEmpty {
             name: "disk_free".to_owned()
         })
     );
 
-    let responder = Responder::start("fact", scripted()).await.unwrap();
+    let responder = start("fact", scripted()).await.unwrap();
     responder.bindings().bind_fact("disk_free", "41 GB free");
     let wrong = post(responder.addr("srv").unwrap(), "k", &ask("90 GB free")).await;
     assert!(is_desync(&wrong));
@@ -712,7 +740,7 @@ async fn a_fact_expect_waits_for_the_fact_and_a_missing_one_stops_the_run() {
     drop(responder);
 
     // The turn is served once the fact is the one the request holds.
-    let responder = Responder::start("fact", scripted()).await.unwrap();
+    let responder = start("fact", scripted()).await.unwrap();
     responder.bindings().bind_fact("disk_free", "41 GB free");
     let right = post(
         responder.addr("srv").unwrap(),
@@ -722,7 +750,7 @@ async fn a_fact_expect_waits_for_the_fact_and_a_missing_one_stops_the_run() {
     .await;
     assert!(!is_desync(&right));
     assert_eq!(responder.served("srv"), 1);
-    assert!(responder.stop().is_none());
+    assert!(responder.stopped().is_none());
 }
 
 #[tokio::test]
@@ -741,12 +769,12 @@ async fn the_peer_is_swapped_for_the_alias_on_the_speakers_roster() {
         ]
     };
     // No alias yet: the run stops and says whose roster lacks which peer.
-    let responder = Responder::start("alias", scripted()).await.unwrap();
+    let responder = start("alias", scripted()).await.unwrap();
     assert!(is_desync(
         &post(responder.addr("hq").unwrap(), "k", &ask("go")).await
     ));
     assert_eq!(
-        responder.stop().map(|s| s.cause),
+        responder.stopped().map(|s| s.cause),
         Some(StopCause::AliasUnknown {
             peer: "srv".to_owned()
         })
@@ -754,7 +782,7 @@ async fn the_peer_is_swapped_for_the_alias_on_the_speakers_roster() {
     assert_eq!(responder.served("hq"), 0);
 
     // An alias another actor's roster holds is not this one's.
-    let responder = Responder::start("alias", scripted()).await.unwrap();
+    let responder = start("alias", scripted()).await.unwrap();
     responder
         .bindings()
         .bind_alias("srv", "hq", "agent-ffffffff");
@@ -762,7 +790,7 @@ async fn the_peer_is_swapped_for_the_alias_on_the_speakers_roster() {
         &post(responder.addr("hq").unwrap(), "k", &ask("go")).await
     ));
 
-    let responder = Responder::start("alias", scripted()).await.unwrap();
+    let responder = start("alias", scripted()).await.unwrap();
     responder
         .bindings()
         .bind_alias("hq", "srv", "agent-1a2b3c4d");
@@ -797,7 +825,7 @@ async fn a_reply_takes_its_handle_from_the_one_open_ask_in_the_request() {
     };
     let note = peer_block("agent-1a2b3c4d", "t-01", "m-09", "text", "Just a note");
     let started = || async {
-        let responder = Responder::start("reply", scripted()).await.unwrap();
+        let responder = start("reply", scripted()).await.unwrap();
         responder
             .bindings()
             .bind_alias("srv", "hq", "agent-1a2b3c4d");
@@ -843,7 +871,7 @@ async fn a_reply_takes_its_handle_from_the_one_open_ask_in_the_request() {
         let reply = post(responder.addr("srv").unwrap(), "k", &ask(&text)).await;
         assert!(is_desync(&reply), "{name}");
         assert_eq!(
-            responder.stop().map(|s| s.cause),
+            responder.stopped().map(|s| s.cause),
             Some(StopCause::ReplyHandle { open }),
             "{name}"
         );
@@ -864,7 +892,7 @@ async fn a_reply_takes_its_handle_from_the_one_open_ask_in_the_request() {
 
 #[tokio::test]
 async fn the_ledger_holds_counts_and_ids_and_never_a_word_of_a_request() {
-    let responder = Responder::start("ledger", vec![script("hq", vec![text_turn("alpha", "A")])])
+    let responder = start("ledger", vec![script("hq", vec![text_turn("alpha", "A")])])
         .await
         .unwrap();
     let hq = responder.addr("hq").unwrap();
@@ -891,7 +919,7 @@ async fn the_ledger_holds_counts_and_ids_and_never_a_word_of_a_request() {
     assert!(seen[0].matched && seen[0].turn == 1);
     assert!(!seen[1].matched && seen[1].turn == 2);
     assert_eq!(seen[0].peer_blocks[0].intent, "reply to m-00");
-    let everything = format!("{seen:?} {:?}", responder.stop());
+    let everything = format!("{seen:?} {:?}", responder.stopped());
     for secret in [
         "SECRET-PROMPT-WORDS",
         "SECRET-BODY-WORDS",
@@ -914,7 +942,7 @@ async fn shipped_scene_2_plays_to_the_end_against_the_responder() {
     let plan = catalog.plan(Selection::Scene(2)).unwrap();
     let scripts = scripts_for_scenes(&plan);
     assert_eq!(scripts.len(), 2);
-    let responder = Responder::start("ask", scripts).await.unwrap();
+    let responder = start("ask", scripts).await.unwrap();
     let (hq, srv) = (
         responder.addr("hq").unwrap(),
         responder.addr("srv").unwrap(),
@@ -971,10 +999,446 @@ async fn shipped_scene_2_plays_to_the_end_against_the_responder() {
     let last = post(hq, "k", &ask(&format!("A peer replied.\n{answer}"))).await;
     assert!(!is_desync(&last), "{}", last.text());
 
-    assert!(responder.stop().is_none(), "{:?}", responder.stop());
+    assert!(responder.stopped().is_none(), "{:?}", responder.stopped());
     assert_eq!((responder.served("hq"), responder.served("srv")), (3, 3));
     assert_eq!(
         (responder.remaining("hq"), responder.remaining("srv")),
         (0, 0)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review 4a/4b: F267AB-1 to F267AB-5.
+// ---------------------------------------------------------------------------------------------
+
+fn reply_turn(peer: &str) -> Turn {
+    tool_turn(
+        json!("go"),
+        "converse_with_peer",
+        json!({"intent": "reply", "peer": peer, "text": "done"}),
+    )
+}
+
+/// A request holding `earlier`, a reply the model already made to `answered`, and a tool result.
+fn ask_after_reply(earlier: &str, alias: &str, answered: &str) -> Value {
+    json!({
+        "model": "m", "max_tokens": 4096, "stream": true,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": earlier}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1",
+                "name": "converse_with_peer",
+                "input": {"intent": "reply", "peer": alias, "reply_to": answered, "text": "x"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": "go on"}]}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn an_ask_is_open_until_a_reply_in_the_request_names_it() {
+    let alias = "agent-1a2b3c4d";
+    let first = peer_block(alias, "t-01", "m-01", "ask to the agent", "First?");
+    let second = peer_block(alias, "t-01", "m-02", "ask to the agent", "Second?");
+    let started = || async {
+        let responder = start("open", vec![script("srv", vec![reply_turn("hq")])])
+            .await
+            .unwrap();
+        responder.bindings().bind_alias("srv", "hq", alias);
+        responder
+    };
+
+    // The first ask was answered; the second is the one open ask.
+    let responder = started().await;
+    let body = ask_after_reply(&format!("{first}\n{second}"), alias, "t-01/m-01");
+    let reply = post(responder.addr("srv").unwrap(), "k", &body).await;
+    assert_eq!(
+        tool_inputs(&reply.text()),
+        [json!({"intent": "reply", "peer": alias, "reply_to": "t-01/m-02", "text": "done"})]
+    );
+
+    // Both answered: nothing is open. Neither answered: two are.
+    let responder = started().await;
+    let both = ask_after_reply(&format!("{first}\n{second}"), alias, "t-01/m-01");
+    let both = {
+        let mut body = both;
+        body["messages"][1]["content"][0]["input"]["reply_to"] = json!("t-01/m-02");
+        body["messages"][1]["content"].as_array_mut().unwrap().push(
+            json!({"type": "tool_use", "id": "t2", "name": "converse_with_peer",
+                "input": {"intent": "reply", "peer": alias, "reply_to": "t-01/m-01", "text": "y"}}),
+        );
+        body
+    };
+    assert!(is_desync(
+        &post(responder.addr("srv").unwrap(), "k", &both).await
+    ));
+    assert_eq!(
+        responder.stopped().map(|s| s.cause),
+        Some(StopCause::ReplyHandle { open: 0 })
+    );
+    let responder = started().await;
+    let neither = ask(&format!("go\n{first}\n{second}"));
+    assert!(is_desync(
+        &post(responder.addr("srv").unwrap(), "k", &neither).await
+    ));
+    assert_eq!(
+        responder.stopped().map(|s| s.cause),
+        Some(StopCause::ReplyHandle { open: 2 })
+    );
+}
+
+#[tokio::test]
+async fn a_reply_answers_the_peer_it_names_and_no_other_among_three_room_actors() {
+    let (test_alias, docs_alias) = ("agent-aaaa0001", "agent-bbbb0002");
+    let from_test = peer_block(test_alias, "t-01", "m-01", "ask to the agent", "Test asks");
+    let from_docs = peer_block(docs_alias, "t-02", "m-02", "ask to the agent", "Docs asks");
+    let started = || async {
+        let responder = start(
+            "room",
+            vec![
+                script("dev", vec![reply_turn("docs")]),
+                script("test", vec![]),
+                script("docs", vec![]),
+            ],
+        )
+        .await
+        .unwrap();
+        let bindings = responder.bindings();
+        bindings.bind_alias("dev", "test", test_alias);
+        bindings.bind_alias("dev", "docs", docs_alias);
+        responder
+    };
+    let dev = |responder: &Responder| responder.addr("dev").unwrap();
+
+    // Two asks from two peers: the reply to docs takes docs' thread, not test's.
+    let responder = started().await;
+    let reply = post(
+        dev(&responder),
+        "k",
+        &ask(&format!("go\n{from_test}\n{from_docs}")),
+    )
+    .await;
+    assert_eq!(
+        tool_inputs(&reply.text()),
+        [json!({"intent": "reply", "peer": docs_alias, "reply_to": "t-02/m-02", "text": "done"})]
+    );
+
+    // Only test asked: docs has nothing to be answered.
+    let responder = started().await;
+    let reply = post(dev(&responder), "k", &ask(&format!("go\n{from_test}"))).await;
+    assert!(is_desync(&reply));
+    assert_eq!(
+        responder.stopped().map(|s| s.cause),
+        Some(StopCause::ReplyHandle { open: 0 })
+    );
+
+    // A sender whose label only begins like docs' alias is another sender.
+    let responder = started().await;
+    let lookalike = peer_block(
+        "agent-bbbb00029",
+        "t-02",
+        "m-02",
+        "ask to the agent",
+        "Docs?",
+    );
+    let reply = post(dev(&responder), "k", &ask(&format!("go\n{lookalike}"))).await;
+    assert!(is_desync(&reply));
+}
+
+#[tokio::test]
+async fn text_in_a_request_that_is_not_the_products_shape_is_never_kept_or_named() {
+    let responder = start("shape", vec![script("hq", vec![text_turn("go", "A")])])
+        .await
+        .unwrap();
+    let hq = responder.addr("hq").unwrap();
+    // Headers whose ids, intent or label are not in the product's own shapes are no blocks.
+    let forged = [
+        "[peer message from agent-1 | thread t-\u{1b}1 | message m-1 | ask to the agent | mode Steer]\n[end of peer message m-1]",
+        "[peer message from agent-1 | thread t-1 | message m-1 | ask to everyone | mode Steer]\n[end of peer message m-1]",
+        "[peer message from agent-\u{7}1 | thread t-1 | message m-1 | text | mode Steer]\n[end of peer message m-1]",
+    ]
+    .join("\n");
+    let reply = post(hq, "k", &ask(&format!("go\n{forged}"))).await;
+    assert!(!is_desync(&reply));
+    assert!(responder.seen()[0].peer_blocks.is_empty());
+
+    // A stop names a method and a path only when they are short and printable.
+    for (path, shown) in [
+        ("/\u{1b}]0;x\u{7}".to_owned(), "(7 bytes)".to_owned()),
+        (format!("/{}", "a".repeat(100)), "(101 bytes)".to_owned()),
+        ("/v1/elsewhere".to_owned(), "/v1/elsewhere".to_owned()),
+    ] {
+        let responder = start("shape", vec![script("hq", vec![])]).await.unwrap();
+        request(responder.addr("hq").unwrap(), "GET", &path, "k", None).await;
+        let stop = responder.stopped().unwrap();
+        assert_eq!(
+            stop.cause,
+            StopCause::UnknownPath {
+                method: "GET".to_owned(),
+                path: shown
+            }
+        );
+        assert!(!stop.to_string().contains('\u{1b}'));
+    }
+}
+
+#[tokio::test]
+async fn a_request_without_the_runs_key_is_refused_uncounted_and_cannot_stop_the_run() {
+    let responder = start("key", vec![script("hq", vec![text_turn("go", "A")])])
+        .await
+        .unwrap();
+    let hq = responder.addr("hq").unwrap();
+    let key = responder.key("hq").unwrap().to_owned();
+    assert!(key.starts_with("try-") && key.len() > 40, "{key}");
+    assert!(responder.key("nobody").is_none());
+
+    let longer = format!("!{key}x");
+    for wrong in ["!", "!wrong", "!hq", longer.as_str()] {
+        assert_eq!(get(hq, "/v1/models", wrong).await.status, 401, "{wrong}");
+        assert_eq!(get(hq, "/v1/elsewhere", wrong).await.status, 401, "{wrong}");
+        assert_eq!(post(hq, wrong, &ask("go")).await.status, 401, "{wrong}");
+    }
+    // Framing no client of this run sends is refused the same way.
+    let mut raw = TcpStream::connect(hq).await.unwrap();
+    raw.write_all(b"garbage\r\n\r\n").await.unwrap();
+    let mut answer = String::new();
+    raw.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.0 400"), "{answer}");
+
+    assert!(responder.seen().is_empty(), "nothing of these was counted");
+    assert!(responder.stopped().is_none());
+    assert_eq!(responder.served("hq"), 0);
+
+    // A bearer token is the other way the client presents it.
+    let mut bearer = TcpStream::connect(hq).await.unwrap();
+    bearer
+        .write_all(
+            format!("GET /v1/models HTTP/1.1\r\nauthorization: Bearer {key}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    bearer.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.0 200"), "{answer}");
+    assert!(!is_desync(&post(hq, &key, &ask("go")).await));
+    assert_eq!(responder.served("hq"), 1);
+}
+
+#[tokio::test]
+async fn each_actor_of_each_run_has_its_own_random_key() {
+    let a = start("keys", vec![script("hq", vec![]), script("srv", vec![])])
+        .await
+        .unwrap();
+    let b = start("keys", vec![script("hq", vec![])]).await.unwrap();
+    let keys = [
+        a.key("hq").unwrap(),
+        a.key("srv").unwrap(),
+        b.key("hq").unwrap(),
+    ];
+    assert_eq!(
+        keys.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        3
+    );
+    // Another actor's key does not open this actor's listener.
+    let wrong = format!("!{}", a.key("srv").unwrap());
+    assert_eq!(
+        get(a.addr("hq").unwrap(), "/v1/models", &wrong)
+            .await
+            .status,
+        401
+    );
+}
+
+#[tokio::test]
+async fn the_ledger_is_bounded_and_the_request_over_the_bound_stops_the_run() {
+    let responder = start("bound", vec![script("hq", vec![])]).await.unwrap();
+    let hq = responder.addr("hq").unwrap();
+    for _ in 0..2048 {
+        assert_eq!(get(hq, "/v1/models", "k").await.status, 200);
+    }
+    assert_eq!(responder.seen().len(), 2048);
+    assert!(responder.stopped().is_none());
+    get(hq, "/v1/models", "k").await;
+    assert_eq!(
+        responder.stopped().map(|s| s.cause),
+        Some(StopCause::LedgerFull)
+    );
+    assert_eq!(
+        responder.seen().len(),
+        2048,
+        "the ledger never grows past its bound"
+    );
+}
+
+#[tokio::test]
+async fn the_runner_can_stop_the_run_and_nothing_is_served_after() {
+    let responder = start("halt", vec![script("hq", vec![text_turn("go", "A")])])
+        .await
+        .unwrap();
+    let hq = responder.addr("hq").unwrap();
+    responder.stop(StopCause::Ended {
+        reason: "a step timed out".to_owned(),
+    });
+    let stop = responder.stopped().unwrap();
+    assert_eq!((stop.actor.as_str(), stop.turn), ("run", 0));
+    assert!(stop.to_string().contains("a step timed out"), "{stop}");
+    assert!(responder.stop_signal().borrow().is_some());
+    assert!(is_desync(&post(hq, "k", &ask("go")).await));
+    assert_eq!(responder.served("hq"), 0);
+    // The first stop is the one kept.
+    responder.stop(StopCause::UnreadableBody);
+    assert_eq!(responder.stopped(), Some(stop));
+}
+
+#[tokio::test]
+async fn concurrent_claims_and_a_stop_leave_no_answer_after_the_stop() {
+    // Many actors ask at once while one asks something unexpected: whatever was served was
+    // served before the stop was set, never after it.
+    let names: Vec<String> = (0..8).map(|i| format!("a{i}")).collect();
+    let scripts = names
+        .iter()
+        .map(|name| script(name, vec![text_turn("go", "A"), text_turn("go", "B")]))
+        .collect();
+    let responder = start("race", scripts).await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, name) in names.iter().enumerate() {
+        let addr = responder.addr(name).unwrap();
+        tasks.spawn(async move {
+            let text = if index == 0 { "unexpected" } else { "go" };
+            post(addr, "k", &ask(text)).await
+        });
+    }
+    let mut served = 0;
+    while let Some(reply) = tasks.join_next().await {
+        if !is_desync(&reply.unwrap()) {
+            served += 1;
+        }
+    }
+    let stop = responder
+        .stopped()
+        .expect("the unexpected request stopped the run");
+    assert_eq!(stop.actor, "a0");
+    let counted: usize = names.iter().map(|name| responder.served(name)).sum();
+    assert_eq!(counted, served);
+    // Everything answered after the stop is refused.
+    for name in &names {
+        assert!(is_desync(
+            &post(responder.addr(name).unwrap(), "k", &ask("go")).await
+        ));
+    }
+    assert_eq!(
+        names.iter().map(|n| responder.served(n)).sum::<usize>(),
+        counted
+    );
+}
+
+#[tokio::test]
+async fn ending_a_scene_drops_its_facts_and_keeps_the_aliases() {
+    let fact_turn = || {
+        turn(
+            json!({"ref": "disk_free"}),
+            json!([{"type": "text", "text": "ok"}]),
+            "end_turn",
+        )
+    };
+    let responder = start("scenes", vec![script("srv", vec![fact_turn()])])
+        .await
+        .unwrap();
+    responder.bindings().bind_fact("disk_free", "41 GB free");
+    responder.bindings().end_scene();
+    // The next scene waits for a fact of the same name: it is not yet bound.
+    assert!(is_desync(
+        &post(responder.addr("srv").unwrap(), "k", &ask("41 GB free")).await
+    ));
+    assert_eq!(
+        responder.stopped().map(|s| s.cause),
+        Some(StopCause::FactUnbound {
+            name: "disk_free".to_owned()
+        })
+    );
+
+    let responder = start(
+        "scenes",
+        vec![script(
+            "srv",
+            vec![tool_turn(
+                json!("go"),
+                "converse_with_peer",
+                json!({"intent": "text", "peer": "hq", "text": "Hi"}),
+            )],
+        )],
+    )
+    .await
+    .unwrap();
+    responder
+        .bindings()
+        .bind_alias("srv", "hq", "agent-1b1b1b1b");
+    responder.bindings().bind_fact("x", "y");
+    responder.bindings().end_scene();
+    let reply = post(responder.addr("srv").unwrap(), "k", &ask("go")).await;
+    assert_eq!(tool_inputs(&reply.text())[0]["peer"], "agent-1b1b1b1b");
+}
+
+#[tokio::test]
+async fn a_room_plan_is_scripted_for_four_actors_and_each_gets_its_own_turns_in_scene_order() {
+    let turn = |expect: &str, text: &str| {
+        json!({"expect": expect, "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}})
+    };
+    let step =
+        json!([{"side": "dev", "await": {"kind": "visible", "text": "Hi", "timeout_ms": 1000}}]);
+    let file = |id: u8, slug: &str, requires: Value, personas: Value| {
+        let text = json!({
+            "version": 2, "id": id, "scene": slug, "requires": requires,
+            "playbook": {"type": "Do it.", "expect": "See it.", "proves": "It works."},
+            "steps": step, "personas": personas,
+        })
+        .to_string();
+        (format!("{id:02}-{slug}.json"), text)
+    };
+    let (f9, t9) = file(
+        9,
+        "first",
+        json!([]),
+        json!({
+            "dev": {"turns": [turn("one", "d1")]}, "docs": {"turns": [turn("two", "o1")]}
+        }),
+    );
+    let (f15, t15) = file(
+        15,
+        "second",
+        json!([9]),
+        json!({
+            "dev": {"turns": [turn("three", "d2")]}, "design": {"turns": [turn("four", "g1")]}
+        }),
+    );
+    let sources = [
+        SceneSource {
+            file: &f9,
+            json: &t9,
+        },
+        SceneSource {
+            file: &f15,
+            json: &t15,
+        },
+    ];
+    let catalog = RoomCatalog::from_sources(&sources).unwrap();
+    let scripts = scripts_for_room(&catalog.plan(Some(15)).unwrap());
+    let shape: Vec<(&str, usize)> = scripts
+        .iter()
+        .map(|s| (s.actor.as_str(), s.turns.len()))
+        .collect();
+    assert_eq!(shape, [("dev", 2), ("test", 0), ("docs", 1), ("design", 1)]);
+
+    let responder = start("room", scripts).await.unwrap();
+    let ports: std::collections::BTreeSet<u16> = ["dev", "test", "docs", "design"]
+        .iter()
+        .map(|a| responder.addr(a).unwrap().port())
+        .collect();
+    assert_eq!(ports.len(), 4);
+    // dev plays scene 9's turn, then scene 15's.
+    for (text, served) in [("one", "d1"), ("three", "d2")] {
+        let reply = post(responder.addr("dev").unwrap(), "k", &ask(text)).await;
+        assert_eq!(events(&reply.text())[2].1["delta"]["text"], served);
+    }
+    assert!(responder.stopped().is_none());
 }

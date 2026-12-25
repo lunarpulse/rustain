@@ -61,6 +61,7 @@
     "test_story_23_8_trace_delegation.py": "native_nightly",
     "test_story_23_8_trace_capture.py": "native_nightly",
     "test_story_26_6_native_peer.py": "native_nightly",
+    "test_story_26_7_try_pack.py": "native_nightly",
     "test_story_4_5_import.py": "core",
     "test_story_5_1_skill_discovery.py": "core",
     "test_story_5_2_skill_activation.py": "core",

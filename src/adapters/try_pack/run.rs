@@ -69,6 +69,59 @@ pub struct RunSpec {
     pub refusals: Option<RefusalSink>,
     /// Files written into an actor's workspace before its daemon starts.
     pub seed: Vec<SeedFile>,
+    /// The model endpoint and key each named actor's processes are given (a run's own
+    /// scripted provider); an actor with no entry has none.
+    pub provider: Vec<ProviderEnv>,
+    /// Files written into every actor's own configuration directory, from the endpoint
+    /// identities of all the actors, before any daemon starts.
+    pub config: Option<ConfigSeed>,
+}
+
+/// The model endpoint and key of one actor of a run. The key is only ever the run's own
+/// random one, and is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderEnv {
+    /// The actor.
+    pub actor: String,
+    /// `ANTHROPIC_BASE_URL`.
+    pub base_url: String,
+    /// `ANTHROPIC_API_KEY`.
+    pub key: String,
+}
+
+impl std::fmt::Debug for ProviderEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEnv")
+            .field("actor", &self.actor)
+            .field("base_url", &self.base_url)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// What an actor's configuration directory is given: `(path under it, contents)`, for the
+/// actor named first, from every actor's `(name, endpoint public key in hex)`.
+type ConfigFiles = dyn Fn(&str, &[(String, String)]) -> Vec<(PathBuf, String)> + Send + Sync;
+
+/// Files for each actor's own configuration directory (a profile that opts in to the peer
+/// conversation, keyed by the peers' identities, which exist before any daemon does).
+#[derive(Clone)]
+pub struct ConfigSeed(std::sync::Arc<ConfigFiles>);
+
+impl ConfigSeed {
+    /// A seed that asks `files` what to write for each actor.
+    #[must_use]
+    pub fn new(
+        files: impl Fn(&str, &[(String, String)]) -> Vec<(PathBuf, String)> + Send + Sync + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(files))
+    }
+}
+
+impl std::fmt::Debug for ConfigSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfigSeed")
+    }
 }
 
 /// Where a run's relay says which key it refused, one detail per second and a count of
@@ -121,8 +174,21 @@ impl RunSpec {
             stop_timeout: Self::STOP_TIMEOUT,
             refusals: None,
             seed: Vec::new(),
+            provider: Vec::new(),
+            config: None,
         }
     }
+}
+
+/// The two variables that point an actor's model at the run's own scripted provider.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+pub(super) fn provider_environment(provider: Option<&ProviderEnv>) -> Vec<(&'static str, String)> {
+    provider.map_or_else(Vec::new, |provider| {
+        vec![
+            ("ANTHROPIC_BASE_URL", provider.base_url.clone()),
+            ("ANTHROPIC_API_KEY", provider.key.clone()),
+        ]
+    })
 }
 
 /// The step a run was in.
@@ -209,7 +275,11 @@ impl RunRefusal {
                 .to_owned(),
             Self::Spec(reason) => format!("the run is not valid: {reason}. Nothing was started."),
             Self::Runtime(reason) => {
-                format!("there is no usable runtime directory: {reason}. Nothing was started.")
+                format!(
+                    "there is no usable runtime directory: {reason}. Set XDG_RUNTIME_DIR to a \
+                     directory you own on a local disk (a login session normally does). Nothing \
+                     was started."
+                )
             }
             Self::Failed { step, cause, left } => format!(
                 "the run stopped while {}: {cause}. {}",
@@ -290,9 +360,14 @@ mod live {
 
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
-    use super::{RefusalSink, RunRefusal, RunSpec, SeedFile, StartStep};
+    use super::{
+        ProviderEnv, RefusalSink, RunRefusal, RunSpec, SeedFile, StartStep, provider_environment,
+    };
     use crate::adapters::cli::relay::pair_local::{self, LocalArgs, LocalOptions, LocalRun};
     use crate::adapters::relay_admission::{RefusalReporter, safe};
+    use crate::adapters::try_pack::child::{
+        ChildState, Keep, child_state, on_main_thread, open_ca, prepare, signal_group,
+    };
     use crate::domain::services::pairing::{Hex, PublicKey};
 
     /// Every run directory starts with this, then twelve hexadecimal characters.
@@ -698,111 +773,6 @@ mod live {
         }
     }
 
-    fn signal_group(pid: u32, signal: libc::c_int) {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return;
-        };
-        // SAFETY: `kill` with a negative pid signals the process group led by that
-        // child, which this run started and has not reaped. The result is ignored: the
-        // group may already be gone.
-        unsafe {
-            libc::kill(-pid, signal);
-        }
-    }
-
-    /// What a child of this run is doing, as far as its parent can tell.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum ChildState {
-        Running,
-        /// Exited and not yet reaped: its number is still reserved.
-        Exited,
-        /// No such child any more: someone else reaped it.
-        Gone,
-    }
-
-    /// The state of a child, without reaping it.
-    fn child_state(pid: u32) -> ChildState {
-        // SAFETY: an all-zero `siginfo_t` is a valid out-parameter.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `waitid` with `WNOHANG | WNOWAIT` only inspects the child and writes to
-        // `info`, which is valid for writes.
-        let status = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        // An error (no such child) means it is gone; with `WNOHANG` and no change of
-        // state the kernel leaves `si_signo` zero.
-        if status != 0 {
-            ChildState::Gone
-        } else if info.si_signo != 0 {
-            ChildState::Exited
-        } else {
-            ChildState::Running
-        }
-    }
-
-    /// Runs in the forked child, before `exec`: die with the launcher, let the run's
-    /// public CA (descriptor `ca_fd`) survive the `exec`, and nothing else the launcher
-    /// holds: every other descriptor above stderr is closed by the `exec`.
-    fn prepare_child(launcher: libc::pid_t, ca_fd: libc::c_int) -> std::io::Result<()> {
-        // SAFETY: only async-signal-safe calls (`prctl`, `getppid`, `fcntl`, `syscall`)
-        // and no allocation between `fork` and `exec`.
-        unsafe {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // The launcher may have died between `fork` and `prctl`.
-            if libc::getppid() != launcher {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            let flags = libc::fcntl(ca_fd, libc::F_GETFD);
-            if flags < 0 || libc::fcntl(ca_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let cloexec = libc::c_long::from(libc::CLOSE_RANGE_CLOEXEC);
-            let low: libc::c_long = 3;
-            let high = libc::c_long::from(ca_fd) - 1;
-            let above = libc::c_long::from(ca_fd) + 1;
-            if (high >= low && libc::syscall(libc::SYS_close_range, low, high, cloexec) != 0)
-                || libc::syscall(
-                    libc::SYS_close_range,
-                    above,
-                    libc::c_long::from(u32::MAX),
-                    cloexec,
-                ) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether this is the process's main thread, which lives as long as the process.
-    fn on_main_thread() -> bool {
-        // SAFETY: `gettid` and `getpid` have no preconditions.
-        unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
-    }
-
-    /// A read-only descriptor of the run's public CA at a number of at least 10, so it
-    /// cannot land on a number the standard library or the launcher already holds; it
-    /// is close-on-exec here and made inheritable only in the child.
-    fn open_ca(ca_path: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd as _;
-        let file = std::fs::File::open(ca_path)?;
-        // SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` only reads the descriptor of `file`,
-        // which is open for the whole call.
-        let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `raw` is a descriptor `fcntl` just made and nothing else owns.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
-    }
-
     /// Start one actor's daemon: its own process group, its own environment, the run's
     /// public CA on a read-only descriptor of its own, output in a private file.
     ///
@@ -815,6 +785,7 @@ mod live {
         join_dir: &Path,
         ca_path: &Path,
         home: ActorHome,
+        provider: Option<&ProviderEnv>,
     ) -> std::io::Result<RunActor> {
         if !on_main_thread() {
             return Err(std::io::Error::other(
@@ -835,6 +806,7 @@ mod live {
         command
             .env_clear()
             .envs(home.environment())
+            .envs(provider_environment(provider))
             .current_dir(&home.workspace)
             .arg("--pair-local-run")
             .arg(join_dir)
@@ -845,10 +817,11 @@ mod live {
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .process_group(0);
-        // SAFETY: the closure calls only `prepare_child`, which is async-signal-safe and
+        let keep = Keep::new(&[ca_fd])?;
+        // SAFETY: the closure calls only `prepare`, which is async-signal-safe and
         // allocation-free; `ca_fd` stays open until after the spawn.
         unsafe {
-            command.pre_exec(move || prepare_child(launcher, ca_fd));
+            command.pre_exec(move || prepare(launcher, keep, false));
         }
         let child = command.spawn()?;
         drop(ca);
@@ -1020,6 +993,7 @@ mod live {
         relay_url: String,
         ca_path: PathBuf,
         roster_root: PathBuf,
+        ids: Vec<(String, String)>,
     }
 
     /// A started run: a closed relay and an isolated rustain per actor, all ready.
@@ -1032,12 +1006,50 @@ mod live {
         relay_url: String,
         ca_path: PathBuf,
         roster_root: PathBuf,
+        binary: PathBuf,
+        ready_timeout: Duration,
+        provider: Vec<ProviderEnv>,
+        ids: Vec<(String, String)>,
     }
 
     /// The relay's reporter, which hands each line to the caller's sink.
     fn reporter_of(sink: &RefusalSink) -> std::sync::Arc<RefusalReporter> {
         let sink = std::sync::Arc::clone(&sink.0);
         RefusalReporter::with_sink(Duration::from_secs(1), move |line| sink(line))
+    }
+
+    /// Write one file under an actor's configuration directory, replacing what the run
+    /// itself put there (the empty `config.toml`) and nothing else.
+    fn write_config(home: &ActorHome, path: &Path, contents: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let names = path
+            .components()
+            .map(|part| match part {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?;
+        let (last, directories) = names.split_last().ok_or_else(invalid)?;
+        let mut target = home.config_dir.clone();
+        for directory in directories {
+            target.push(directory);
+            match private_dir(&target) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        target.push(last);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&target)?
+            .write_all(contents.as_bytes())
     }
 
     /// Put one seed file into an actor's workspace, before its daemon exists.
@@ -1083,11 +1095,16 @@ mod live {
 
     /// The public identity of the actor the run lets mint.
     fn issuer_id(data_dir: &Path) -> Result<PublicKey, String> {
+        endpoint_bytes(data_dir).map(Hex)
+    }
+
+    /// The endpoint public key of the identity under `data_dir`, made if there is none.
+    fn endpoint_bytes(data_dir: &Path) -> Result<[u8; 32], String> {
         let signer = crate::adapters::rap::IdentityKeyStore::new(data_dir)
             .load_or_generate()
             .map_err(|error| error.to_string())?;
         let key = ed25519_dalek::SigningKey::from_bytes(&signer.transport_secret_key_bytes());
-        Ok(Hex(key.verifying_key().to_bytes()))
+        Ok(key.verifying_key().to_bytes())
     }
 
     impl OwnedRun {
@@ -1124,6 +1141,10 @@ mod live {
                     relay_url: built.relay_url,
                     ca_path: built.ca_path,
                     roster_root: built.roster_root,
+                    binary: spec.binary.clone(),
+                    ready_timeout: spec.ready_timeout,
+                    provider: spec.provider.clone(),
+                    ids: built.ids,
                 }),
                 // Teardown first, so the statement can say what it left.
                 Err(refusal) => Err(refusal.leaving(parts.teardown())),
@@ -1160,6 +1181,22 @@ mod live {
                         .map_err(|error| failed(StartStep::Home(file.actor.clone()), error))?;
                 }
             }
+            // Every actor's identity exists before any daemon does, so a profile can name
+            // the others by it.
+            let mut ids = Vec::with_capacity(homes.len());
+            for home in &homes {
+                let key = endpoint_bytes(&home.data_dir)
+                    .map_err(|cause| failed(StartStep::Identity(home.name.clone()), cause))?;
+                ids.push((home.name.clone(), hex::encode(key)));
+            }
+            if let Some(seed) = &spec.config {
+                for home in &homes {
+                    for (path, contents) in (seed.0)(&home.name, &ids) {
+                        write_config(home, &path, &contents)
+                            .map_err(|error| failed(StartStep::Home(home.name.clone()), error))?;
+                    }
+                }
+            }
             let issuer_home = homes
                 .iter()
                 .find(|home| home.name == spec.issuer)
@@ -1192,7 +1229,8 @@ mod live {
 
             for home in homes {
                 let name = home.name.clone();
-                let actor = spawn_daemon(&spec.binary, &join_dir, &ca_path, home)
+                let provider = spec.provider.iter().find(|entry| entry.actor == name);
+                let actor = spawn_daemon(&spec.binary, &join_dir, &ca_path, home, provider)
                     .map_err(|error| failed(StartStep::Start(name), error))?;
                 parts.actors.push(actor);
             }
@@ -1215,7 +1253,67 @@ mod live {
                 relay_url,
                 ca_path,
                 roster_root,
+                ids,
             })
+        }
+
+        /// The endpoint public key of `actor`, in hex: the identity its daemon will use.
+        #[must_use]
+        pub fn endpoint_id(&self, actor: &str) -> Option<&str> {
+            self.ids
+                .iter()
+                .find(|(name, _)| name == actor)
+                .map(|(_, id)| id.as_str())
+        }
+
+        /// Start one more actor after the run is up (an actor that joins late, such as a
+        /// stranger): its own home, `seed` into its workspace, its own daemon joined to the
+        /// run, and ready. Nothing else of the run changes.
+        ///
+        /// # Errors
+        /// The name is not valid or is taken, or a step failed; what this call made is
+        /// stopped, and the run goes on without it.
+        pub async fn add_actor(&mut self, name: &str, seed: &[SeedFile]) -> Result<(), RunRefusal> {
+            let invalid = |reason: &str| Err(RunRefusal::Spec(reason.to_owned()));
+            if !valid_name(name) {
+                return invalid("an actor name is one to eight lowercase letters or digits");
+            }
+            if self.actor(name).is_some() {
+                return invalid("an actor name is used twice");
+            }
+            let plain = |file: &SeedFile| {
+                file.actor == name
+                    && file
+                        .path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            };
+            if !seed.iter().all(plain) {
+                return invalid("a seed file names this actor and a plain path");
+            }
+            let home = ActorHome::create(&self.run_dir.join("a"), name)
+                .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
+            for file in seed {
+                write_seed(&home, file)
+                    .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
+            }
+            let provider = self.provider.iter().find(|entry| entry.actor == name);
+            let actor = spawn_daemon(&self.binary, &self.join_dir, &self.ca_path, home, provider)
+                .map_err(|error| failed(StartStep::Start(name.to_owned()), error))?;
+            let first = self.parts.actors.len();
+            self.parts.actors.push(actor);
+            let waited = wait_ready(&mut self.parts.actors[first..], self.ready_timeout).await;
+            if let Err((step, cause)) = waited {
+                if let Some(mut late) = self.parts.actors.pop() {
+                    late.finish();
+                }
+                return Err(RunRefusal::Failed {
+                    step,
+                    cause,
+                    left: None,
+                });
+            }
+            Ok(())
         }
 
         /// The run's own directory: everything the run made is inside it.
@@ -1366,7 +1464,7 @@ mod live {
             let home = ActorHome::create(&actors, "hq").expect("home");
             let base = root.path().to_path_buf();
             let error = std::thread::spawn(move || {
-                spawn_daemon(Path::new("/bin/true"), &base, &base, home).err()
+                spawn_daemon(Path::new("/bin/true"), &base, &base, home, None).err()
             })
             .join()
             .expect("thread")
