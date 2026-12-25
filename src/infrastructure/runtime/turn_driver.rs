@@ -111,6 +111,14 @@ pub struct TurnViewState<'a> {
     pub session_manager: &'a mut SessionManager,
 }
 
+/// What starts a wake turn instead of an operator turn (see [`LocalTurnDriver::submit_wake`]).
+pub(super) struct WakeStart {
+    /// The turn's origin: the host's, never [`TurnOrigin::Interactive`].
+    pub origin: TurnOrigin,
+    /// The receiving session's hook for exactly this turn.
+    pub hook: Arc<dyn super::tui_turn_lifecycle::ConversationRequestHook>,
+}
+
 /// The host's record of the sessions that own background work in the writable tabs: one
 /// session per tab and conversation (an owner key, its incarnation and its cancellation token),
 /// and the origin of the latest operator-started turn of each conversation.
@@ -140,6 +148,45 @@ impl OwnedSessions {
     /// The origin retained for the latest operator-started turn of `conversation`.
     pub(super) fn origin_of(&self, conversation: &str) -> Option<&WorkOrigin> {
         self.origins.get(conversation)
+    }
+
+    /// The session a tab's background work currently belongs to.
+    pub(super) fn owner_of_tab(&self, tab: TabId) -> Option<&OwnerKey> {
+        self.sessions.get(&tab).map(|session| &session.owner)
+    }
+
+    /// The operator turn of `conversation` ended. Its origin ends with it once a launch
+    /// seeded its lineage: a later start in this conversation, whoever starts it, can never
+    /// run under that origin again, so nothing seeds or renews a lineage by running late.
+    /// An origin nothing seeded stays, for the retry or approval that may still use it.
+    pub(super) fn turn_ended(&mut self, conversation: &str) {
+        if matches!(
+            self.origins.get(conversation),
+            Some(WorkOrigin::Operator(cell)) if cell.get().is_some()
+        ) {
+            self.origins.remove(conversation);
+        }
+    }
+
+    /// The facts for a wake turn the host starts for the group whose lineage is `lineage`.
+    /// A wake is result-driven work: its origin carries that lineage (or none, and then no
+    /// launch of the turn can start), and starting it ends the operator origin it follows.
+    /// `None` when the tab has no session of its own.
+    pub(super) fn wake_scope(
+        &mut self,
+        tab: TabId,
+        conversation: &str,
+        lineage: Option<crate::domain::models::owned_work::LineageSet>,
+    ) -> Option<turn::OwnedTurnScope> {
+        let grant = self.grant.clone()?;
+        self.origins.remove(conversation);
+        let session = self.sessions.get(&tab)?;
+        (session.owner.conversation == conversation).then(|| turn::OwnedTurnScope {
+            owner: session.owner.clone(),
+            grant,
+            session_cancel: session.cancel.clone(),
+            origin: WorkOrigin::Result(lineage),
+        })
     }
 
     /// The owner facts for a turn the host is about to start in the active `tab`, or `None`.
@@ -430,6 +477,34 @@ impl LocalTurnDriver {
         track_child_cleanup: bool,
         owned: Option<turn::OwnedTurnScope>,
     ) {
+        self.submit_inner(sub, view, recording, track_child_cleanup, owned, None)
+            .await;
+    }
+
+    /// Originate the turn that carries a staged wake (Story 27.2): the host's own, never the
+    /// operator's. Its origin is `wake.origin`, its row is the fixed notice with no human
+    /// author, its whole input counts as foreign material, and the receiving session's
+    /// request hook rides every request of it. It starts no recording and no plan task.
+    pub(super) async fn submit_wake(
+        &self,
+        sub: UserSubmission,
+        view: TurnViewState<'_>,
+        owned: Option<turn::OwnedTurnScope>,
+        wake: WakeStart,
+    ) {
+        self.submit_inner(sub, view, None, false, owned, Some(wake))
+            .await;
+    }
+
+    async fn submit_inner(
+        &self,
+        sub: UserSubmission,
+        view: TurnViewState<'_>,
+        recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
+        track_child_cleanup: bool,
+        owned: Option<turn::OwnedTurnScope>,
+        wake: Option<WakeStart>,
+    ) {
         // Per-call inputs.
         let UserSubmission {
             text,
@@ -498,7 +573,12 @@ impl LocalTurnDriver {
             synthetic,
             images: persisted_refs,
             origin: crate::domain::models::ChannelKind::Terminal,
-            authorship: crate::domain::models::Authorship::HumanWritten,
+            // A wake's row says nothing a human wrote.
+            authorship: if wake.is_some() {
+                crate::domain::models::Authorship::Unknown
+            } else {
+                crate::domain::models::Authorship::HumanWritten
+            },
             send_authorization: crate::domain::models::SendAuthorization::Unknown,
             retracted_at_ms: None,
             history_source: Default::default(),
@@ -773,7 +853,8 @@ impl LocalTurnDriver {
         // early-returns when injection is off WITHOUT clearing the cached
         // bundle, so an unguarded read would keep every later turn tainted by
         // a bundle that was never injected into it.
-        let context_tainted = context_taint_for_turn(state);
+        // A wake's input is the foreign material itself: the whole turn is self-originated.
+        let context_tainted = wake.is_some() || context_taint_for_turn(state);
 
         let all_tool_defs = tools.available_tools();
         let persona_prompt = persona.system_prompt(workspace_path);
@@ -1262,6 +1343,10 @@ impl LocalTurnDriver {
         if let Some(turn::HookScope::Active(hooks)) = &hook_scope {
             lifecycle.set_hooks(&conversation.id, producer_id, std::sync::Arc::clone(hooks));
         }
+        let (turn_origin, conversation_hook) = match wake {
+            Some(WakeStart { origin, hook }) => (origin, Some(hook)),
+            None => (TurnOrigin::Interactive, None),
+        };
         let turn = turn::REQUESTED_EFFORT.scope(
             requested,
             turn::DESTINATIONS.scope(
@@ -1294,7 +1379,7 @@ impl LocalTurnDriver {
                                     parent_ctx_tokens,
                                     parent_trace,
                                     session_id,
-                                    TurnOrigin::Interactive,
+                                    turn_origin,
                                     context_tainted,
                                     Some(skill_activator.clone()),
                                     None,
@@ -1307,6 +1392,18 @@ impl LocalTurnDriver {
                 ),
             ),
         );
+        // The receiving session's hook, scoped around this producer task alone; a turn the
+        // operator started has none.
+        let turn = async move {
+            match conversation_hook {
+                Some(hook) => {
+                    super::tui_turn_lifecycle::CONVERSATION
+                        .scope(hook, turn)
+                        .await
+                }
+                None => turn.await,
+            }
+        };
         let handle = if track_child_cleanup {
             let children = crate::adapters::stop_signal::ChildCleanupBarrier::default();
             lifecycle.set_child_cleanup(&conversation.id, producer_id, children.clone());
@@ -1773,6 +1870,66 @@ mod owned_sessions_tests {
             .expect("the replacement opens its own session");
         assert_ne!(fresh.owner.incarnation, scope.owner.incarnation);
         assert!(!fresh.session_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_seeded_operator_origin_ends_with_its_turn_and_a_late_start_gets_no_facts() {
+        let root = CancellationToken::new();
+        let mut sessions = OwnedSessions::new(grant());
+        let first = sessions
+            .scope_for(0, "conv", true, true, &root)
+            .expect("operator turn");
+
+        sessions.turn_ended("conv");
+        assert!(
+            sessions.scope_for(0, "conv", true, false, &root).is_some(),
+            "an origin nothing seeded stays for a retry that may still use it"
+        );
+
+        cell(&first.origin)
+            .set(LineageSet::seed(2))
+            .expect("a launch seeds the cell");
+        sessions.turn_ended("conv");
+        assert!(
+            sessions.origin_of("conv").is_none(),
+            "a seeded origin ends with its turn"
+        );
+        assert!(
+            sessions.scope_for(0, "conv", true, false, &root).is_none(),
+            "a host-started turn after it can neither reuse nor reseed a lineage"
+        );
+    }
+
+    #[test]
+    fn a_wake_turn_runs_result_driven_under_the_lineage_of_its_group_and_ends_the_operator_origin()
+    {
+        let root = CancellationToken::new();
+        let mut sessions = OwnedSessions::new(grant());
+        let operator = sessions
+            .scope_for(0, "conv", true, true, &root)
+            .expect("operator turn");
+
+        let lineage = LineageSet::seed(1);
+        let wake = sessions
+            .wake_scope(0, "conv", Some(lineage.clone()))
+            .expect("the tab has a session");
+        assert_eq!(
+            wake.owner, operator.owner,
+            "the same session owns the woken turn"
+        );
+        match &wake.origin {
+            WorkOrigin::Result(Some(carried)) => {
+                assert_eq!(carried.remaining(), lineage.remaining())
+            }
+            other => panic!("a wake is result-driven with its group's lineage, got {other:?}"),
+        }
+        assert!(sessions.origin_of("conv").is_none());
+        assert!(
+            sessions.wake_scope(0, "another", None).is_none(),
+            "a wake for a conversation the session was not opened for gets no facts"
+        );
+        let unknown = sessions.wake_scope(0, "conv", None).expect("session");
+        assert!(matches!(unknown.origin, WorkOrigin::Result(None)));
     }
 
     #[tokio::test]

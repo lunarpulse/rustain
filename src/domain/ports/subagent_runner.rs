@@ -98,6 +98,10 @@ pub enum BackgroundHost {
     /// This host starts no background work; the reason is what the model is told when it
     /// asks for any (for example `ask` is one-shot, and ACP turns start only from a client prompt).
     Refused(&'static str),
+    /// A child of counted work. It starts no background work, and every plain launch it makes
+    /// spends one unit of the lineage its origin carries (or is refused), so work that began
+    /// from a result cannot grow beyond its allowance through the child's own delegation.
+    Counted(WorkOrigin),
 }
 
 /// What a launch carries to the runner. `Ordinary` is trusted foreground work that no lineage

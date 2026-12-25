@@ -1,4 +1,10 @@
 // ---- Story 26.3: the receiving session's conversation front door -----------------------
+//
+// Story 27.2 (owned groups): a wake is claimed by the triple
+// `(principal, wake_id, incarnation)`. Read it with `ConversationReceiver::staged_wake_claim`,
+// re-check it under a turn lock with `staged_wake_for`, learn the lineage of an owned group
+// staged under exactly that claim with `staged_owned_lineage`, and withdraw exactly that
+// claim with `unstage_claim`. `submit_owned` is the one door an owned group enters by.
 
 use super::policy::{Accept, ConversationPolicy};
 use super::scheduler::RunningTurn;
@@ -7,11 +13,11 @@ use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
     AskAddressee, AskHandle, ConversationItem, Cursor, DecisionError, DecisionOutcome,
     DeliveryIntent, DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, HeldDecision,
-    ItemKey, ItemParts, LastConfirmed, LocalPrincipal, MessageId, Origin, Principal, PrincipalKey,
-    ReadHandle, RefusalReason, SessionIncarnation, ThreadId, VerifiedItem, WatchResult,
-    WriterLease,
+    ItemKey, ItemParts, LastConfirmed, LocalPrincipal, MessageId, NotSentReason, Origin,
+    OwnedGroup, Principal, PrincipalKey, ReadHandle, RefusalReason, SendHandle, SessionIncarnation,
+    ThreadId, VerifiedItem, WatchResult, WriterLease,
 };
-use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant};
+use crate::domain::ports::conversation_delivery::{GrantAuthority, QualifiedGrant, SubmitError};
 pub use crate::domain::services::conversation_mailbox::SessionError;
 use crate::domain::services::conversation_mailbox::{
     Boundary, ConversationMailbox, IngestOutcome, IngestPolicy, Startup, StepToken,
@@ -132,6 +138,8 @@ enum WakeBinding {
 struct Staged {
     injection: ConversationInjection,
     binding: WakeBinding,
+    /// The lineage of the owned group this wake carries; `None` for any other wake.
+    lineage: Option<String>,
 }
 
 /// What one turn is, as the hook serving it sees it: the daemon's turn generation and,
@@ -1204,7 +1212,8 @@ impl ConversationReceiver {
                 }
             }
         }
-        let injection = Self::injection_for(&mut state, &wake.items);
+        let injection = Self::injection_for(&mut state, &wake);
+        let lineage = wake.group.as_ref().map(|group| group.lineage_ref.clone());
         if gated {
             // Bound to this exact replacement from the instant the cancel fired (or, for a
             // fenced schedule, was selected).
@@ -1214,7 +1223,11 @@ impl ConversationReceiver {
                 pending.replacement = injection.id;
             }
         }
-        state.staged = Some(Staged { injection, binding });
+        state.staged = Some(Staged {
+            injection,
+            binding,
+            lineage,
+        });
         out.staged = true;
         out
     }
@@ -1361,6 +1374,123 @@ impl ConversationReceiver {
             .map(|key| key.principal.clone())
     }
 
+    /// The lineage of the owned group staged under exactly this claim, read under the same
+    /// lock as the claim itself. `None` when the claim is stale (another wake, another
+    /// incarnation, a replacement not yet cleaned up) or the wake is not an owned group.
+    #[must_use]
+    pub fn staged_owned_lineage(
+        &self,
+        principal: &PrincipalKey,
+        wake_id: u64,
+        incarnation: SessionIncarnation,
+    ) -> Option<String> {
+        let mut state = self.state.lock();
+        self.drop_stale_staged(&mut state);
+        let staged = state.staged.as_ref()?;
+        (staged.injection.id == wake_id
+            && state.mailbox.incarnation() == incarnation
+            && Self::wake_principal(&state).as_ref() == Some(principal))
+        .then(|| staged.lineage.clone())
+        .flatten()
+    }
+
+    /// Withdraw the wake staged under exactly this claim, refusing its items as never
+    /// dispatched. A wake staged since (or already taken, or of another incarnation) is
+    /// left alone: returns how many items were refused, none for a claim that is gone.
+    pub fn unstage_claim(
+        &self,
+        principal: &PrincipalKey,
+        wake_id: u64,
+        incarnation: SessionIncarnation,
+    ) -> usize {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let mut state = self.state.lock();
+        let ours = state.staged.as_ref().is_some_and(|staged| {
+            staged.injection.id == wake_id
+                && state.mailbox.incarnation() == incarnation
+                && state
+                    .taken
+                    .get(&wake_id)
+                    .and_then(|keys| keys.first())
+                    .is_some_and(|key| key.principal == *principal)
+        });
+        if ours {
+            Self::unstage_locked(&mut state)
+        } else {
+            0
+        }
+    }
+
+    /// The turn port could not start the staged wake because another turn won (typed
+    /// input, say): take the claim back without losing the work. An owned group goes back
+    /// to its place as queued, its wake reservation kept and its horizon still running, and
+    /// starts at the next eligible turn. `false`, with nothing changed, for any other wake
+    /// (a peer's or a session's, which are unstaged as they always were), a claim that is
+    /// gone, or a block already confirmed onto a request.
+    pub fn requeue_claim(
+        &self,
+        principal: &PrincipalKey,
+        wake_id: u64,
+        incarnation: SessionIncarnation,
+    ) -> bool {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let mut state = self.state.lock();
+        let keys = match state.staged.as_ref() {
+            Some(staged)
+                if staged.injection.id == wake_id
+                    && staged.lineage.is_some()
+                    && state.mailbox.incarnation() == incarnation
+                    && !state.confirmed.contains(&wake_id) =>
+            {
+                state.taken.get(&wake_id).cloned().unwrap_or_default()
+            }
+            _ => return false,
+        };
+        if keys.first().is_none_or(|key| key.principal != *principal)
+            || !state.mailbox.requeue_taken(&keys)
+        {
+            return false;
+        }
+        state.staged = None;
+        state.taken.remove(&wake_id);
+        if state.cleanup_pending == Some(wake_id) {
+            state.cleanup_pending = None;
+        }
+        true
+    }
+
+    /// Admit one owned group, or refuse all of it (see
+    /// [`ConversationMailbox::ingest_group`]). The one door an owned group enters by: the
+    /// group must be addressed to exactly the destination `handle` was authorized for and
+    /// to this session's own principal, and its principal must be an owned-child one, which
+    /// no local-session frame can prove. No policy, consent or pairing is consulted: these
+    /// are this session's own children, and the wake meters bound how often they wake it.
+    ///
+    /// # Errors
+    /// [`SubmitError::NotSent`] with `NotAuthorized` when nothing was admitted because the
+    /// handle, the destination or the principal does not authorize it.
+    pub fn submit_owned(
+        &self,
+        handle: &SendHandle,
+        group: OwnedGroup,
+    ) -> Result<crate::domain::models::conversation_delivery::GroupSubmission, SubmitError> {
+        let _wake = Wake(&self.changed, &self.deadlines);
+        let session = self
+            .session
+            .get()
+            .ok_or(SubmitError::NotSent(NotSentReason::NotAuthorized))?;
+        if !handle.authorizes_group(&group)
+            || group.destination.principal != Principal::Local(session.clone())
+            || !group.principal.is_owned()
+            || group.principal.is_session()
+        {
+            return Err(SubmitError::NotSent(NotSentReason::NotAuthorized));
+        }
+        let mut state = self.state.lock();
+        let now = (self.now_ms)();
+        Ok(state.mailbox.ingest_group(group, now))
+    }
+
     /// Whether a wake is staged and free to start a turn of its own.
     #[must_use]
     pub fn wake_staged(&self) -> bool {
@@ -1447,8 +1577,10 @@ impl ConversationReceiver {
 
     fn injection_for(
         state: &mut ReceiverState,
-        items: &[ConversationItem],
+        wake: &crate::domain::services::conversation_mailbox::Wake,
     ) -> ConversationInjection {
+        use crate::domain::services::conversation_mailbox::WakeMember;
+        let items = &wake.items;
         use rand_core::{OsRng, RngCore};
         state.next_take += 1;
         let id = state.next_take;
@@ -1458,13 +1590,20 @@ impl ConversationReceiver {
         OsRng.fill_bytes(&mut nonce);
         let marker = format!("conv.{id}.{}", hex::encode(nonce));
         let mut block = format!("[conversation delivery {marker}]\n");
-        block.push_str(
-            &items
+        let parts: Vec<String> = match &wake.group {
+            // A group reads in declared order: each child's own block, and the host's
+            // own lines for what the supervisor decided, outside every child block.
+            Some(group) => group
+                .layout
                 .iter()
-                .map(ConversationItem::model_block)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        );
+                .filter_map(|member| match member {
+                    WakeMember::Item(at) => items.get(*at).map(ConversationItem::model_block),
+                    WakeMember::Fact(fact) => Some(fact.host_line()),
+                })
+                .collect(),
+            None => items.iter().map(ConversationItem::model_block).collect(),
+        };
+        block.push_str(&parts.join("\n\n"));
         state.taken.insert(id, items.iter().map(key_of).collect());
         ConversationInjection { id, block, marker }
     }
@@ -1680,7 +1819,7 @@ impl ConversationReceiver {
             }
             return None;
         }
-        Some(Self::injection_for(&mut state, &wake.items))
+        Some(Self::injection_for(&mut state, &wake))
     }
 }
 

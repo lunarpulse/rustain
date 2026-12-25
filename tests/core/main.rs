@@ -58,6 +58,9 @@ mod conformance_26_3_slice4_scheduler_tool;
 #[path = "../conformance_26_3_review_point_2.rs"]
 mod conformance_26_3_review_point_2;
 
+#[path = "../conformance_27_2_owned_groups.rs"]
+mod conformance_27_2_owned_groups;
+
 #[path = "../conformance_provider.rs"]
 mod conformance_provider;
 

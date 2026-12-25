@@ -3,7 +3,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use super::owned_tasks::{
-    BackgroundBatch, OwnedTaskPolicy, OwnerTasks, TaskRequest, WakeMode, cancel_and_drain,
+    BackgroundBatch, ExecutionOutcome, MemberKey, OwnedTabHost, OwnedTaskPolicy, OwnerTasks,
+    TaskRequest, WakeMode, cancel_and_drain,
 };
 use crate::domain::models::owned_work::{LineageSet, OwnedRefusal};
 use crate::domain::models::{
@@ -209,6 +210,10 @@ pub(super) struct Terminal {
 }
 
 impl Settlement {
+    pub(super) fn spool(&self) -> Arc<crate::infrastructure::subagent::SubagentSpool> {
+        Arc::clone(&self.spool)
+    }
+
     /// Consume an isolated child's change (story 23.7, AC3) and read its output.
     /// The direct path has no review-artifact store, so an isolated change is
     /// never reported as a plain success: an empty change is an explicit discard;
@@ -571,6 +576,14 @@ impl SubagentProvider {
 
     pub(crate) fn owned_tasks(&self) -> Option<&Arc<OwnerTasks>> {
         self.owned.as_ref()
+    }
+
+    /// The host's door to each tab's delivery path, set once by the interactive event
+    /// loop. Without a policy there is nothing to deliver and the call changes nothing.
+    pub fn set_tab_host(&self, host: Arc<dyn OwnedTabHost>) {
+        if let Some(owned) = &self.owned {
+            owned.set_tab_host(host);
+        }
     }
 
     /// Fence `owner`, cancel every owned child it holds and wait for each to
@@ -1015,12 +1028,20 @@ impl SubagentProvider {
     fn blocking_launch_context(
         call: Option<&OwnedCall>,
     ) -> Result<Option<LaunchContext>, ToolResult> {
-        let Some(call) = call else {
-            return Ok(None);
+        let reserved = match call {
+            Some(call) => call.origin.reserve_launches(1),
+            // A child of counted work carries its origin into the call (never as an
+            // inherited task-local); a call with no origin at all is an ordinary launch.
+            None => match crate::domain::ports::LAUNCH_ORIGIN
+                .try_with(|origin| origin.reserve_launches(1))
+            {
+                Ok(reserved) => reserved,
+                Err(_) => return Ok(None),
+            },
         };
-        match call.origin.reserve_launches(1) {
+        match reserved {
             Ok(mut contexts) => Ok(contexts.pop()),
-            Err(refusal) => Err(refused(format!("Subagent launch refused: {refusal}"))),
+            Err(refusal) => Err(launch_refused(refusal)),
         }
     }
 
@@ -1063,6 +1084,10 @@ impl SubagentProvider {
             WorkOrigin::Result(Some(lineage)) => lineage.clone(),
             WorkOrigin::Result(None) => return Ok(launch_refused(OwnedRefusal::Lineage)),
         };
+        // The owner's results need a way back before anything starts.
+        if let Err(refusal) = owned.ensure_delivery(&call.owner).await {
+            return Ok(launch_refused(refusal));
+        }
 
         let mut prepared = Vec::with_capacity(batch.members.len());
         let mut notes = Vec::with_capacity(batch.members.len());
@@ -1102,7 +1127,7 @@ impl SubagentProvider {
         }
 
         // Slots and work are reserved for the whole batch before the first spawn.
-        let slots = match owned.reserve_slots(call, notes) {
+        let mut slots = match owned.reserve_slots(call, notes) {
             Ok(slots) => slots,
             Err(refusal) => return Ok(launch_refused(refusal)),
         };
@@ -1113,6 +1138,26 @@ impl SubagentProvider {
                 return Ok(launch_refused(refusal));
             }
         };
+        // The declared members are registered, in order, before the first one starts.
+        let descriptions: Vec<&str> = batch
+            .members
+            .iter()
+            .map(|member| member.description.as_str())
+            .collect();
+        let opened = owned.open_batch(&call.owner, batch.wake, &descriptions, lineage.clone());
+        let keys = match opened {
+            Ok(keys) => keys,
+            Err(refusal) => {
+                owned.release_slots(&slots);
+                for permit in permits {
+                    permit.refund_pre_effect();
+                }
+                return Ok(launch_refused(refusal));
+            }
+        };
+        for (slot, key) in slots.iter_mut().zip(&keys) {
+            slot.member = Some(key.clone());
+        }
 
         let mut work: std::collections::VecDeque<_> = prepared
             .into_iter()
@@ -1120,7 +1165,9 @@ impl SubagentProvider {
             .collect();
         let mut started: Vec<(String, &str)> = Vec::new();
         let mut stopped: Option<String> = None;
+        let mut refused_here: Option<MemberKey> = None;
         while let Some(((member, spec, funding), (slot, permit))) = work.pop_front() {
+            let this = slot.member.clone();
             // Cancellation and the grant are rechecked for every slot.
             let recheck = if cancel.is_cancelled() || call.session_cancel.is_cancelled() {
                 Some("cancelled before it started".to_owned())
@@ -1134,6 +1181,7 @@ impl SubagentProvider {
                 permit.refund_pre_effect();
                 owned.release_slots([&slot]);
                 stopped = Some(reason);
+                refused_here = this;
                 break;
             }
             let ctx = LaunchContext::Counted {
@@ -1158,6 +1206,7 @@ impl SubagentProvider {
                 Err(error) => {
                     owned.release_slots([&slot]);
                     stopped = Some(map_subagent_error(error).content);
+                    refused_here = this;
                     break;
                 }
             };
@@ -1166,15 +1215,28 @@ impl SubagentProvider {
                 Err(failure) => {
                     cancel_and_drain(failure.handle).await;
                     stopped = Some(failure.refusal.to_string());
+                    refused_here = this;
                     break;
                 }
             }
         }
-        // A definite refusal before a member's effect gives its unit back.
+        // A definite refusal before a member's effect gives its unit back. Every member that
+        // did not start is told to the owner as a host fact in its declared slot.
         let unstarted = work.len();
+        let mut unlaunched: Vec<MemberKey> = refused_here.into_iter().collect();
         for (_, (slot, permit)) in work {
             permit.refund_pre_effect();
             owned.release_slots([&slot]);
+            unlaunched.extend(slot.member);
+        }
+        let why = stopped.as_deref().unwrap_or("it was not started");
+        for key in unlaunched {
+            owned
+                .finish_member(&key, ExecutionOutcome::Refused(why.to_owned()))
+                .await;
+        }
+        if let Some(first) = keys.first() {
+            owned.seal_batch(first).await;
         }
 
         if started.is_empty() {

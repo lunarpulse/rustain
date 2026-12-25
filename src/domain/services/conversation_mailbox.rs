@@ -22,9 +22,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::domain::models::conversation_delivery::{
     AnswerSettled, AskAddressee, AskHandle, AttemptMilestone, ConversationEvent, ConversationItem,
     Cursor, DecisionError, DecisionOutcome, DeliveryIntent, DeliveryMode, DeliveryReceipt,
-    EventKind, HeldDecision, HeldReason, ItemKey, Principal, PrincipalKey, QuotaScope, ReadHandle,
-    ReadScope, RefusalReason, SessionIncarnation, Snapshot, SnapshotItem, ThreadId, VerifiedItem,
-    WatchRefusal, WatchResult, WriterLease,
+    EventKind, GroupId, GroupMember, GroupOutcome, GroupSubmission, HeldDecision, HeldReason,
+    ItemKey, MessageId, OwnedGroup, Principal, PrincipalKey, QuotaScope, ReadHandle, ReadScope,
+    RefusalReason, SessionIncarnation, Snapshot, SnapshotItem, SupervisorFact, ThreadId,
+    VerifiedItem, WatchRefusal, WatchResult, WriterLease,
 };
 
 /// ADR §4 defaults.
@@ -168,6 +169,24 @@ pub struct Wake {
     pub items: Vec<ConversationItem>,
     /// The exact step to cancel and clean up before the replacement request.
     pub cancel: Option<StepToken>,
+    /// Set when `items` are exactly one owned group, with the host lines of its facts.
+    pub group: Option<GroupWake>,
+}
+
+/// One member of a group wake, in declared order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeMember {
+    /// The item at this index of [`Wake::items`].
+    Item(usize),
+    Fact(SupervisorFact),
+}
+
+/// The group a wake carries: every item and every supervisor fact, in declared order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupWake {
+    pub id: GroupId,
+    pub lineage_ref: String,
+    pub layout: Vec<WakeMember>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +224,9 @@ struct Entry {
     /// The generation this entry was admitted with. Never reused: tells an item from a
     /// later one that was given the same key after the first expired.
     serial: u64,
+    /// The owned group this item belongs to. A group member is held, woken, expired and
+    /// retired with the rest of its group.
+    group: Option<GroupId>,
     bound_step: Option<StepToken>,
     /// A local writer deliberately released it: a human action, not an
     /// automatic activation (it neither spends nor resets a meter).
@@ -401,6 +423,57 @@ impl WakeQuota {
     }
 }
 
+/// One slot of a group, in declared order.
+#[derive(Clone, Debug)]
+enum Slot {
+    Item(ItemKey),
+    Fact(SupervisorFact),
+}
+
+/// What the mailbox keeps of a live owned group.
+struct GroupRec {
+    lineage_ref: String,
+    digest: [u8; 32],
+    layout: Vec<Slot>,
+    /// The items the writer released. A held group starts only when every item is.
+    released: HashSet<ItemKey>,
+    /// Both wake meters were reserved for this group's one wake. A wake that was withdrawn
+    /// before it reached a request keeps that reservation: starting it later charges
+    /// nothing again.
+    charged: bool,
+}
+
+impl GroupRec {
+    fn items(&self) -> Vec<ItemKey> {
+        self.layout
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Item(key) => Some(key.clone()),
+                Slot::Fact(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn group_outcome(receipt: Option<&DeliveryReceipt>) -> GroupOutcome {
+    match receipt {
+        Some(DeliveryReceipt::Held(reason)) => GroupOutcome::Held(reason.clone()),
+        Some(DeliveryReceipt::Refused(reason)) => GroupOutcome::Refused(*reason),
+        _ => GroupOutcome::Queued,
+    }
+}
+
+fn refused_group(id: GroupId, messages: Vec<MessageId>, reason: RefusalReason) -> GroupSubmission {
+    GroupSubmission {
+        group: id,
+        outcome: GroupOutcome::Refused(reason),
+        items: messages
+            .into_iter()
+            .map(|message| (message, DeliveryReceipt::Refused(reason)))
+            .collect(),
+    }
+}
+
 pub struct ConversationMailbox {
     incarnation: SessionIncarnation,
     /// Closed between a session's replacement and its successor: nothing is admitted, and
@@ -408,6 +481,7 @@ pub struct ConversationMailbox {
     open: bool,
     limits: MailboxLimits,
     entries: Vec<Entry>,
+    groups: HashMap<GroupId, GroupRec>,
     tombs: HashMap<ItemKey, Tomb>,
     out_asks: HashMap<AskHandle, OutboundAsk>,
     in_asks: HashMap<AskHandle, InboundAsk>,
@@ -457,6 +531,7 @@ impl ConversationMailbox {
             open: true,
             limits,
             entries: Vec::new(),
+            groups: HashMap::new(),
             tombs: HashMap::new(),
             out_asks: HashMap::new(),
             in_asks: HashMap::new(),
@@ -526,6 +601,7 @@ impl ConversationMailbox {
     }
 
     fn forget_session_state(&mut self) {
+        self.groups.clear();
         self.tombs.clear();
         self.out_asks.clear();
         self.in_asks.clear();
@@ -676,9 +752,46 @@ impl ConversationMailbox {
             .map(|e| e.key.clone())
             .collect();
         for key in &stale {
-            self.retire(key, DeliveryReceipt::Refused(RefusalReason::Expired));
+            self.retire_group(key, DeliveryReceipt::Refused(RefusalReason::Expired));
         }
         stale
+    }
+
+    /// Retire `key`; a member of a group that is not yet handed to a request takes every
+    /// other waiting member with it, each as expired if its own horizon has passed and
+    /// otherwise as retired with its group. A group is never kept in part.
+    fn retire_group(&mut self, key: &ItemKey, receipt: DeliveryReceipt) {
+        let siblings: Vec<ItemKey> = match self.position(key).map(|at| &self.entries[at]) {
+            Some(entry)
+                if entry.state != EntryState::Delivering
+                    && matches!(receipt, DeliveryReceipt::Refused(_)) =>
+            {
+                entry
+                    .group
+                    .as_ref()
+                    .map(|group| {
+                        self.entries
+                            .iter()
+                            .filter(|e| {
+                                e.group.as_ref() == Some(group)
+                                    && e.state != EntryState::Delivering
+                                    && e.key != *key
+                            })
+                            .map(|e| e.key.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        self.retire(key, receipt);
+        for sibling in siblings {
+            let reason = match self.valid_until(&sibling) {
+                Some(until) if until <= self.clock_ms => RefusalReason::Expired,
+                _ => RefusalReason::GroupRetired,
+            };
+            self.retire(&sibling, DeliveryReceipt::Refused(reason));
+        }
     }
 
     fn position(&self, key: &ItemKey) -> Option<usize> {
@@ -744,6 +857,11 @@ impl ConversationMailbox {
     fn retire(&mut self, key: &ItemKey, receipt: DeliveryReceipt) {
         let Some(at) = self.position(key) else { return };
         let entry = self.entries.remove(at);
+        if let Some(group) = &entry.group
+            && !self.entries.iter().any(|e| e.group.as_ref() == Some(group))
+        {
+            self.groups.remove(group);
+        }
         let refused = matches!(receipt, DeliveryReceipt::Refused(_));
         if refused {
             if let Some(ask) = entry.item.ask_handle() {
@@ -926,6 +1044,7 @@ impl ConversationMailbox {
             state,
             generation: version,
             serial: version,
+            group: None,
             bound_step: (item.mode() == DeliveryMode::Interrupt)
                 .then_some(seen.step)
                 .flatten(),
@@ -999,7 +1118,7 @@ impl ConversationMailbox {
             .entries
             .iter()
             .filter(pending)
-            .filter(|e| &e.key.principal == peer && !e.consumed_parent)
+            .filter(|e| &e.key.principal == peer && !e.consumed_parent && e.group.is_none())
             .map(|e| e.key.clone());
         let mut victims = Vec::new();
         while peer_n >= self.limits.peer_pending || total >= self.limits.session_pending {
@@ -1012,6 +1131,294 @@ impl ConversationMailbox {
             return Err(RefusalReason::MailboxFull);
         }
         Ok(victims)
+    }
+
+    // ---- owned groups ------------------------------------------------------------
+
+    /// Admit one owned group, or refuse all of it. Under the caller's one lock: the
+    /// incarnation, the shape (owned principal, owned-child items, no duplicate member),
+    /// every item's horizon, a repeat of the same group, and room for *every* item
+    /// within the batch, per-principal and session pending limits. Nothing is evicted to
+    /// make room and nothing is admitted in part: the group is queued whole, or every
+    /// item is refused for one reason. A group is never merged into another group or
+    /// into a single item.
+    pub fn ingest_group(&mut self, group: OwnedGroup, now_ms: u64) -> GroupSubmission {
+        self.observe_clock(now_ms);
+        self.purge(now_ms);
+        let id = group.id.clone();
+        let messages: Vec<MessageId> = group
+            .items()
+            .map(|verified| verified.item.message().clone())
+            .collect();
+        if !self.open || group.destination.incarnation != self.incarnation {
+            return refused_group(id, messages, RefusalReason::StaleIncarnation);
+        }
+        if group.check().is_err() {
+            return refused_group(id, messages, RefusalReason::NotAdmitted);
+        }
+        if group
+            .items()
+            .any(|verified| now_ms >= verified.valid_until_ms)
+        {
+            return refused_group(id, messages, RefusalReason::Expired);
+        }
+        let digest = group.digest();
+        let principal = PrincipalKey::Local(group.principal.clone());
+        let keys: Vec<ItemKey> = messages
+            .iter()
+            .map(|message| ItemKey {
+                principal: principal.clone(),
+                message: message.clone(),
+            })
+            .collect();
+        let again = |this: &Self| GroupSubmission {
+            group: id.clone(),
+            outcome: group_outcome(keys.first().and_then(|key| this.receipt_of(key)).as_ref()),
+            items: messages
+                .iter()
+                .zip(&keys)
+                .map(|(message, key)| {
+                    (
+                        message.clone(),
+                        this.receipt_of(key).unwrap_or(DeliveryReceipt::Queued),
+                    )
+                })
+                .collect(),
+        };
+        if let Some(live) = self.groups.get(&id) {
+            return if live.digest == digest {
+                again(self)
+            } else {
+                refused_group(
+                    id.clone(),
+                    messages.clone(),
+                    RefusalReason::ConflictingReuse,
+                )
+            };
+        }
+        let prior = |this: &Self, key: &ItemKey| {
+            this.position(key)
+                .map(|at| this.entries[at].digest)
+                .or_else(|| this.tombs.get(key).map(|tomb| tomb.digest))
+        };
+        let known = keys.iter().filter(|key| prior(self, key).is_some()).count();
+        if known > 0 {
+            let same = group
+                .items()
+                .zip(&keys)
+                .all(|(verified, key)| prior(self, key) == Some(verified.item.digest()));
+            return if same && known == keys.len() {
+                again(self)
+            } else {
+                refused_group(
+                    id.clone(),
+                    messages.clone(),
+                    RefusalReason::ConflictingReuse,
+                )
+            };
+        }
+        let count = keys.len();
+        let pending = |e: &&Entry| !matches!(e.state, EntryState::Delivering);
+        let peer_pending = self
+            .entries
+            .iter()
+            .filter(pending)
+            .filter(|e| e.key.principal == principal)
+            .count();
+        let total_pending = self.entries.iter().filter(pending).count();
+        if count > self.limits.max_batch
+            || self.tombs.len().saturating_add(count) > self.limits.max_tombstones
+            || peer_pending.saturating_add(count) > self.limits.peer_pending
+            || total_pending.saturating_add(count) > self.limits.session_pending
+        {
+            return refused_group(id, messages, RefusalReason::MailboxFull);
+        }
+
+        let mut layout = Vec::with_capacity(group.members.len());
+        for member in group.members {
+            match member {
+                GroupMember::Fact(fact) => layout.push(Slot::Fact(fact)),
+                GroupMember::Item(VerifiedItem {
+                    item,
+                    valid_until_ms,
+                }) => {
+                    let key = key_of(&item);
+                    let version = self.next_version();
+                    self.entries.push(Entry {
+                        key: key.clone(),
+                        item: item.clone(),
+                        digest: item.digest(),
+                        state: EntryState::Queued,
+                        generation: version,
+                        serial: version,
+                        group: Some(id.clone()),
+                        bound_step: None,
+                        released: false,
+                        consumed_parent: false,
+                        valid_until_ms,
+                    });
+                    let thread = item.thread().clone();
+                    self.emit(thread.clone(), EventKind::Arrived(Box::new(item)));
+                    self.emit(
+                        thread,
+                        EventKind::Item {
+                            key: key.clone(),
+                            receipt: DeliveryReceipt::Queued,
+                        },
+                    );
+                    layout.push(Slot::Item(key));
+                }
+            }
+        }
+        self.groups.insert(
+            id.clone(),
+            GroupRec {
+                lineage_ref: group.lineage_ref,
+                digest,
+                layout,
+                released: HashSet::new(),
+                charged: false,
+            },
+        );
+        GroupSubmission {
+            group: id,
+            outcome: GroupOutcome::Queued,
+            items: messages
+                .into_iter()
+                .map(|message| (message, DeliveryReceipt::Queued))
+                .collect(),
+        }
+    }
+
+    /// One whole group at its turn: reserve both meters once (a writer's release is a
+    /// human act and spends none) and hand every item over together, or hold every item.
+    fn activate_group(
+        &mut self,
+        id: &GroupId,
+        peer: &PrincipalKey,
+        human: bool,
+        now_ms: u64,
+    ) -> (Vec<NewlyHeld>, Option<Wake>) {
+        let Some(rec) = self.groups.get(id) else {
+            return (Vec::new(), None);
+        };
+        let members = rec.items();
+        let lineage_ref = rec.lineage_ref.clone();
+        let layout = rec.layout.clone();
+        let charged = rec.charged;
+        if !human
+            && !charged
+            && let Err(reason) = self.quota.reserve(peer, now_ms)
+        {
+            let mut held = Vec::with_capacity(members.len());
+            for key in members {
+                let warn = self.quota.warn_once(&reason, peer);
+                self.set_state(&key, EntryState::Held(reason.clone()));
+                self.emit_item_receipt(&key, DeliveryReceipt::Held(reason.clone()));
+                held.push(NewlyHeld {
+                    key,
+                    reason: reason.clone(),
+                    warn,
+                });
+            }
+            return (held, None);
+        }
+        if let Some(rec) = self.groups.get_mut(id) {
+            rec.charged = true;
+        }
+        let mut items = Vec::with_capacity(members.len());
+        for key in &members {
+            items.push(self.set_state(key, EntryState::Delivering).item.clone());
+        }
+        let layout = layout
+            .into_iter()
+            .map(|slot| match slot {
+                Slot::Item(key) => WakeMember::Item(
+                    members
+                        .iter()
+                        .position(|member| *member == key)
+                        .unwrap_or_default(),
+                ),
+                Slot::Fact(fact) => WakeMember::Fact(fact),
+            })
+            .collect();
+        let wake = Wake {
+            items,
+            cancel: None,
+            group: Some(GroupWake {
+                id: id.clone(),
+                lineage_ref,
+                layout,
+            }),
+        };
+        (Vec::new(), Some(wake))
+    }
+
+    /// Take a group's wake back before it reached a request: every member is queued again
+    /// at its place, its reservation kept (the meters stay charged exactly once) and its
+    /// horizon still running. `false`, changing nothing, unless `keys` are exactly the
+    /// members of one group that are all being handed over.
+    pub fn requeue_taken(&mut self, keys: &[ItemKey]) -> bool {
+        let Some(group) = keys
+            .first()
+            .and_then(|key| self.position(key))
+            .and_then(|at| self.entries[at].group.clone())
+        else {
+            return false;
+        };
+        let Some(members) = self.groups.get(&group).map(GroupRec::items) else {
+            return false;
+        };
+        let handed_over = members.len() == keys.len()
+            && members.iter().all(|member| {
+                keys.contains(member)
+                    && self
+                        .position(member)
+                        .is_some_and(|at| self.entries[at].state == EntryState::Delivering)
+            });
+        if !handed_over {
+            return false;
+        }
+        for member in &members {
+            self.set_state(member, EntryState::Queued);
+            self.emit_item_receipt(member, DeliveryReceipt::Queued);
+        }
+        true
+    }
+
+    /// The writer released one held item of a group. The group starts only when every
+    /// item has been released; until then the released item stays held, its version moved
+    /// on so the decision that released it cannot be replayed against it.
+    fn release_group_member(&mut self, key: &ItemKey, group: &GroupId) -> DecisionOutcome {
+        let released = DecisionOutcome::Released { answered: None };
+        let Some(rec) = self.groups.get_mut(group) else {
+            return released;
+        };
+        if !rec.released.insert(key.clone()) {
+            return released;
+        }
+        let members = rec.items();
+        let all = members.iter().all(|member| rec.released.contains(member));
+        if all {
+            for member in &members {
+                let version = self.next_version();
+                if let Some(at) = self.position(member) {
+                    let entry = &mut self.entries[at];
+                    entry.state = EntryState::Queued;
+                    entry.generation = version;
+                    entry.released = true;
+                }
+            }
+            for member in &members {
+                self.emit_item_receipt(member, DeliveryReceipt::Queued);
+            }
+        } else {
+            let version = self.next_version();
+            if let Some(at) = self.position(key) {
+                self.entries[at].generation = version;
+            }
+        }
+        released
     }
 
     // ---- scheduling --------------------------------------------------------------
@@ -1081,6 +1488,18 @@ impl ConversationMailbox {
 
         while let Some(first) = self.entries.iter().find(|e| eligible(e)) {
             let peer = first.key.principal.clone();
+            if let Some(group) = first.group.clone() {
+                // A group is one unit: its own wake, never sharing one with another
+                // group or a single item.
+                let human = first.released;
+                let (held, wake) = self.activate_group(&group, &peer, human, now_ms);
+                out.held.extend(held);
+                if wake.is_some() {
+                    out.wake = wake;
+                    break;
+                }
+                continue;
+            }
             let solo = first.released || first.item.mode() == DeliveryMode::Interrupt;
             let first_key = first.key.clone();
             let human = first.released;
@@ -1096,6 +1515,7 @@ impl ConversationMailbox {
                         eligible(e)
                             && e.key.principal == peer
                             && !e.released
+                            && e.group.is_none()
                             && e.item.mode() != DeliveryMode::Interrupt
                     })
                     .map(|e| e.key.clone())
@@ -1120,7 +1540,11 @@ impl ConversationMailbox {
             for key in group.into_iter().take(self.limits.max_batch) {
                 items.push(self.set_state(&key, EntryState::Delivering).item.clone());
             }
-            out.wake = Some(Wake { items, cancel });
+            out.wake = Some(Wake {
+                items,
+                cancel,
+                group: None,
+            });
             break;
         }
         out
@@ -1206,7 +1630,8 @@ impl ConversationMailbox {
             return Err(DecisionError::StaleGeneration);
         }
         if decision == HeldDecision::Discard {
-            self.retire(
+            // A member of a group takes the rest of its group with it.
+            self.retire_group(
                 key,
                 DeliveryReceipt::Refused(RefusalReason::WriterDiscarded),
             );
@@ -1215,8 +1640,11 @@ impl ConversationMailbox {
         // A release is judged on the authority that still stands: the item's signed
         // validity, and for a reply the exact reservation it holds on its parent.
         if entry.valid_until_ms <= self.clock_ms {
-            self.retire(key, DeliveryReceipt::Refused(RefusalReason::Expired));
+            self.retire_group(key, DeliveryReceipt::Refused(RefusalReason::Expired));
             return Ok(DecisionOutcome::RefusedOnRelease(RefusalReason::Expired));
+        }
+        if let Some(group) = entry.group.clone() {
+            return Ok(self.release_group_member(key, &group));
         }
         if let DeliveryIntent::Reply(parent) = entry.item.intent() {
             let reason = match self.out_asks.get(parent) {
@@ -1485,5 +1913,621 @@ impl ConversationMailbox {
             events,
             next: next(last),
         }
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use crate::domain::models::conversation_delivery::{
+        DestinationBinding, ItemParts, LocalAuthor, LocalPrincipal, Origin,
+    };
+
+    const HORIZON: u64 = 1_000_000;
+
+    fn inc(n: u8) -> SessionIncarnation {
+        SessionIncarnation::from_bytes([n; 16])
+    }
+
+    fn dest(n: u8) -> DestinationBinding {
+        DestinationBinding {
+            principal: Principal::Local(LocalPrincipal::parse("session-me").unwrap()),
+            incarnation: inc(n),
+            grant: None,
+        }
+    }
+
+    fn owned() -> LocalPrincipal {
+        LocalPrincipal::parse("owned-tab1").unwrap()
+    }
+
+    fn msg(text: &str) -> MessageId {
+        MessageId::parse(text).unwrap()
+    }
+
+    fn key(text: &str) -> ItemKey {
+        ItemKey {
+            principal: PrincipalKey::Local(owned()),
+            message: msg(text),
+        }
+    }
+
+    fn child_at(n: u8, message: &str, body: &str, until: u64) -> VerifiedItem {
+        VerifiedItem {
+            item: ConversationItem::new(ItemParts {
+                intent: DeliveryIntent::Text,
+                thread: ThreadId::parse("launch-1").unwrap(),
+                message: msg(message),
+                mode: DeliveryMode::Queue,
+                origin: Origin::local(LocalAuthor::OwnedChild("child-a".into()), owned()),
+                source_incarnation: inc(n),
+                destination: dest(n),
+                body: body.into(),
+            })
+            .unwrap(),
+            valid_until_ms: until,
+        }
+    }
+
+    fn child(message: &str) -> GroupMember {
+        GroupMember::Item(child_at(1, message, "result", HORIZON))
+    }
+
+    fn child_until(message: &str, until: u64) -> GroupMember {
+        GroupMember::Item(child_at(1, message, "result", until))
+    }
+
+    fn refused_fact(member: &str) -> GroupMember {
+        GroupMember::Fact(SupervisorFact::LaunchRefused {
+            member: msg(member),
+            reason: "no allowance".into(),
+        })
+    }
+
+    fn group_at(n: u8, id: &str, members: Vec<GroupMember>) -> OwnedGroup {
+        OwnedGroup {
+            id: GroupId::parse(id).unwrap(),
+            destination: dest(n),
+            principal: owned(),
+            lineage_ref: "lineage-1".into(),
+            members,
+        }
+    }
+
+    fn group(id: &str, members: Vec<GroupMember>) -> OwnedGroup {
+        group_at(1, id, members)
+    }
+
+    fn mailbox(limits: MailboxLimits) -> ConversationMailbox {
+        ConversationMailbox::new(inc(1), limits, Startup::ProvenFresh, 0)
+    }
+
+    fn one_wake(peer_wakes: usize) -> MailboxLimits {
+        MailboxLimits {
+            peer_wakes,
+            ..MailboxLimits::default()
+        }
+    }
+
+    fn messages(wake: &Wake) -> Vec<String> {
+        wake.items
+            .iter()
+            .map(|item| item.message().as_str().to_owned())
+            .collect()
+    }
+
+    /// A single owned-child item, as a caller of the per-item door would send it.
+    fn single(message: &str) -> VerifiedItem {
+        child_at(1, message, "single", HORIZON)
+    }
+
+    fn allow() -> IngestPolicy {
+        IngestPolicy {
+            allow_unsolicited: true,
+            ..IngestPolicy::default()
+        }
+    }
+
+    fn generation(mailbox: &ConversationMailbox, wanted: &ItemKey) -> u64 {
+        let handle = ReadHandle::authorize(ReadScope::Session, mailbox.incarnation());
+        match mailbox.watch(&handle, None) {
+            WatchResult::Reset { snapshot, .. } => {
+                snapshot
+                    .items
+                    .into_iter()
+                    .find(|entry| key_of(&entry.item) == *wanted)
+                    .expect("the item is held")
+                    .generation
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_group_wakes_once_in_declared_order_with_its_facts_and_no_receipt_for_them() {
+        let mut mb = mailbox(MailboxLimits::default());
+        let submitted = mb.ingest_group(
+            group("g1", vec![child("a"), refused_fact("b"), child("c")]),
+            10,
+        );
+        assert_eq!(submitted.outcome, GroupOutcome::Queued);
+        assert_eq!(
+            submitted.items,
+            vec![
+                (msg("a"), DeliveryReceipt::Queued),
+                (msg("c"), DeliveryReceipt::Queued)
+            ],
+            "only the items have receipts"
+        );
+        let wake = mb.activate(Boundary::Idle, 20, false).wake.expect("a wake");
+        assert_eq!(messages(&wake), ["a", "c"]);
+        let layout = wake.group.expect("a group wake").layout;
+        assert_eq!(
+            layout,
+            vec![
+                WakeMember::Item(0),
+                WakeMember::Fact(SupervisorFact::LaunchRefused {
+                    member: msg("b"),
+                    reason: "no allowance".into()
+                }),
+                WakeMember::Item(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_of_many_charges_one_wake_not_one_per_item() {
+        // One wake per principal per window: if each item were charged, the second
+        // group would find the allowance spent after the first.
+        let mut mb = mailbox(one_wake(2));
+        mb.ingest_group(group("g1", vec![child("a"), child("b"), child("c")]), 10);
+        assert!(mb.activate(Boundary::Idle, 20, false).wake.is_some());
+        mb.ingest_group(group("g2", vec![child("d"), child("e")]), 30);
+        assert!(
+            mb.activate(Boundary::Idle, 40, false).wake.is_some(),
+            "two groups, two charges"
+        );
+        mb.ingest_group(group("g3", vec![child("f")]), 50);
+        let third = mb.activate(Boundary::Idle, 60, false);
+        assert!(
+            third.wake.is_none(),
+            "the third group exceeds the limit of two"
+        );
+        assert_eq!(third.held.len(), 1);
+    }
+
+    #[test]
+    fn a_group_over_the_wake_limit_is_held_whole_with_the_limiting_scope() {
+        let mut mb = mailbox(one_wake(1));
+        mb.ingest_group(group("g1", vec![child("a")]), 10);
+        assert!(mb.activate(Boundary::Idle, 20, false).wake.is_some());
+        mb.ingest_group(group("g2", vec![child("b"), child("c")]), 30);
+        let held = mb.activate(Boundary::Idle, 40, false);
+        assert!(held.wake.is_none());
+        assert_eq!(held.held.len(), 2, "every member, not one");
+        for member in ["b", "c"] {
+            assert!(matches!(
+                mb.receipt_of(&key(member)),
+                Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
+                    scope: QuotaScope::Peer,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_group_never_shares_a_wake_with_a_single_item_or_another_group() {
+        let mut mb = mailbox(MailboxLimits::default());
+        mb.ingest(single("s1"), &allow(), 5);
+        mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        mb.ingest(single("s2"), &allow(), 11);
+        mb.ingest_group(group("g2", vec![child("c")]), 12);
+
+        let first = mb.activate(Boundary::Idle, 20, false).wake.expect("wake");
+        assert_eq!(
+            messages(&first),
+            ["s1", "s2"],
+            "singles batch only with singles"
+        );
+        assert!(first.group.is_none());
+        let second = mb.activate(Boundary::Idle, 21, false).wake.expect("wake");
+        assert_eq!(messages(&second), ["a", "b"], "one group, alone");
+        assert_eq!(
+            second.group.expect("group").id,
+            GroupId::parse("g1").unwrap()
+        );
+        let third = mb.activate(Boundary::Idle, 22, false).wake.expect("wake");
+        assert_eq!(messages(&third), ["c"]);
+        assert_eq!(
+            third.group.expect("group").id,
+            GroupId::parse("g2").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_group_refused_for_room_admits_nothing_and_evicts_nothing() {
+        let mut mb = mailbox(MailboxLimits {
+            peer_pending: 3,
+            ..MailboxLimits::default()
+        });
+        mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        let refused = mb.ingest_group(group("g2", vec![child("c"), child("d")]), 11);
+        assert_eq!(
+            refused.outcome,
+            GroupOutcome::Refused(RefusalReason::MailboxFull)
+        );
+        assert!(
+            refused.items.iter().all(
+                |(_, receipt)| *receipt == DeliveryReceipt::Refused(RefusalReason::MailboxFull)
+            )
+        );
+        assert_eq!(mb.receipt_of(&key("c")), None, "no member was admitted");
+        assert_eq!(
+            mb.receipt_of(&key("a")),
+            Some(DeliveryReceipt::Queued),
+            "the group already held was not evicted for it"
+        );
+        let fits = mb.ingest_group(group("g3", vec![child("e")]), 12);
+        assert_eq!(
+            fits.outcome,
+            GroupOutcome::Queued,
+            "room for one more remained"
+        );
+    }
+
+    #[test]
+    fn a_single_arrival_never_evicts_a_member_of_a_group() {
+        let mut mb = mailbox(MailboxLimits {
+            peer_pending: 2,
+            ..MailboxLimits::default()
+        });
+        mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        let outcome = mb.ingest(single("s1"), &allow(), 11);
+        assert_eq!(outcome, IngestOutcome::Refused(RefusalReason::MailboxFull));
+        assert_eq!(mb.receipt_of(&key("a")), Some(DeliveryReceipt::Queued));
+        assert_eq!(mb.receipt_of(&key("b")), Some(DeliveryReceipt::Queued));
+    }
+
+    #[test]
+    fn a_group_larger_than_one_wake_is_refused_whole() {
+        let mut mb = mailbox(MailboxLimits {
+            max_batch: 2,
+            ..MailboxLimits::default()
+        });
+        let refused = mb.ingest_group(group("g1", vec![child("a"), child("b"), child("c")]), 10);
+        assert_eq!(
+            refused.outcome,
+            GroupOutcome::Refused(RefusalReason::MailboxFull)
+        );
+        assert_eq!(mb.receipt_of(&key("a")), None);
+    }
+
+    #[test]
+    fn a_group_for_another_incarnation_or_past_its_horizon_is_refused_whole() {
+        let mut mb = mailbox(MailboxLimits::default());
+        let stale = mb.ingest_group(
+            group_at(
+                9,
+                "g1",
+                vec![GroupMember::Item(child_at(9, "a", "r", HORIZON))],
+            ),
+            10,
+        );
+        assert_eq!(
+            stale.outcome,
+            GroupOutcome::Refused(RefusalReason::StaleIncarnation)
+        );
+        let late = mb.ingest_group(group("g2", vec![child("b"), child_until("c", 10)]), 10);
+        assert_eq!(late.outcome, GroupOutcome::Refused(RefusalReason::Expired));
+        assert_eq!(
+            mb.receipt_of(&key("b")),
+            None,
+            "the live member was not kept"
+        );
+    }
+
+    #[test]
+    fn a_malformed_group_is_refused_whole() {
+        let mut mb = mailbox(MailboxLimits::default());
+        let mut session_principal = group("g1", vec![child("a")]);
+        session_principal.principal = LocalPrincipal::parse("session-x").unwrap();
+        for bad in [session_principal, group("g2", vec![refused_fact("a")])] {
+            assert_eq!(
+                mb.ingest_group(bad, 10).outcome,
+                GroupOutcome::Refused(RefusalReason::NotAdmitted)
+            );
+        }
+        assert_eq!(mb.next_expiry(), None);
+    }
+
+    #[test]
+    fn the_same_group_again_adds_nothing_and_another_content_under_its_id_is_a_conflict() {
+        let mut mb = mailbox(MailboxLimits::default());
+        let first = mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        let again = mb.ingest_group(group("g1", vec![child("a"), child("b")]), 11);
+        assert_eq!(again, first, "the prior receipts stand");
+        assert_eq!(
+            mb.items_of(&PrincipalKey::Local(owned())).len(),
+            2,
+            "no second copy"
+        );
+        let changed = mb.ingest_group(
+            group(
+                "g1",
+                vec![
+                    GroupMember::Item(child_at(1, "a", "other", HORIZON)),
+                    child("b"),
+                ],
+            ),
+            12,
+        );
+        assert_eq!(
+            changed.outcome,
+            GroupOutcome::Refused(RefusalReason::ConflictingReuse)
+        );
+        let reused = mb.ingest_group(
+            group(
+                "g2",
+                vec![GroupMember::Item(child_at(1, "a", "other", HORIZON))],
+            ),
+            13,
+        );
+        assert_eq!(
+            reused.outcome,
+            GroupOutcome::Refused(RefusalReason::ConflictingReuse),
+            "a message id reused for other text in another group"
+        );
+        assert_eq!(mb.receipt_of(&key("a")), Some(DeliveryReceipt::Queued));
+    }
+
+    #[test]
+    fn expiry_retires_the_whole_group_and_the_deadline_sees_it() {
+        let mut mb = mailbox(MailboxLimits::default());
+        mb.ingest_group(
+            group("g1", vec![child_until("a", 100), child_until("b", 5_000)]),
+            10,
+        );
+        assert_eq!(
+            mb.next_expiry(),
+            Some(100),
+            "the earliest member sets the deadline"
+        );
+        let acted = mb.activate(Boundary::StepResult, 100, false);
+        assert_eq!(acted.refused, vec![(key("a"), RefusalReason::Expired)]);
+        assert_eq!(
+            mb.receipt_of(&key("a")),
+            Some(DeliveryReceipt::Refused(RefusalReason::Expired))
+        );
+        assert_eq!(
+            mb.receipt_of(&key("b")),
+            Some(DeliveryReceipt::Refused(RefusalReason::GroupRetired)),
+            "the sibling is retired with its group, not left to wake alone"
+        );
+        assert_eq!(mb.next_expiry(), None);
+        assert!(mb.activate(Boundary::Idle, 101, false).wake.is_none());
+    }
+
+    #[test]
+    fn a_group_handed_to_a_request_is_no_longer_waiting_for_a_deadline() {
+        let mut mb = mailbox(MailboxLimits::default());
+        mb.ingest_group(group("g1", vec![child_until("a", 300), child("b")]), 10);
+        assert!(mb.activate(Boundary::Idle, 20, false).wake.is_some());
+        assert_eq!(mb.next_expiry(), None);
+        // Settling each member settles only that member.
+        mb.settle(&key("a"), DeliveryReceipt::Admitted).unwrap();
+        assert_eq!(mb.receipt_of(&key("a")), Some(DeliveryReceipt::Admitted));
+        assert_eq!(mb.receipt_of(&key("b")), Some(DeliveryReceipt::Queued));
+    }
+
+    fn handed_over(wake: &Wake) -> Vec<ItemKey> {
+        wake.items.iter().map(key_of).collect()
+    }
+
+    #[test]
+    fn a_withdrawn_group_wake_keeps_its_reservation_and_its_horizon() {
+        let mut mb = mailbox(one_wake(1));
+        mb.ingest_group(group("g1", vec![child_until("a", 500), child("b")]), 10);
+        let wake = mb.activate(Boundary::Idle, 20, false).wake.expect("a wake");
+        assert!(mb.requeue_taken(&handed_over(&wake)));
+        for member in ["a", "b"] {
+            assert_eq!(mb.receipt_of(&key(member)), Some(DeliveryReceipt::Queued));
+        }
+        assert_eq!(mb.next_expiry(), Some(500), "the horizon is running again");
+
+        // The one allowance of the window is spent, and starting again charges nothing.
+        let again = mb
+            .activate(Boundary::Idle, 30, false)
+            .wake
+            .expect("the group starts without a second charge");
+        assert_eq!(messages(&again), ["a", "b"]);
+        mb.ingest_group(group("g2", vec![child("c")]), 31);
+        assert!(
+            mb.activate(Boundary::Idle, 32, false).wake.is_none(),
+            "and it was charged once: the next group meets the limit"
+        );
+
+        // Withdrawn again, a lapsed horizon retires the whole group.
+        assert!(mb.requeue_taken(&handed_over(&again)));
+        let late = mb.activate(Boundary::StepResult, 500, false);
+        assert_eq!(late.refused, vec![(key("a"), RefusalReason::Expired)]);
+        assert_eq!(
+            mb.receipt_of(&key("b")),
+            Some(DeliveryReceipt::Refused(RefusalReason::GroupRetired))
+        );
+    }
+
+    #[test]
+    fn only_a_whole_group_that_was_handed_over_can_be_taken_back() {
+        let mut mb = mailbox(MailboxLimits::default());
+        mb.ingest(single("s1"), &allow(), 5);
+        let wake = mb.activate(Boundary::Idle, 6, false).wake.expect("wake");
+        assert!(
+            !mb.requeue_taken(&handed_over(&wake)),
+            "a single item's wake is never requeued"
+        );
+        assert_eq!(mb.receipt_of(&key("s1")), Some(DeliveryReceipt::Queued));
+        assert_eq!(mb.next_expiry(), None, "still handed over, not waiting");
+
+        mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        let wake = mb.activate(Boundary::Idle, 20, false).wake.expect("wake");
+        let keys = handed_over(&wake);
+        assert!(!mb.requeue_taken(&keys[..1]), "not the whole group");
+        mb.settle(&keys[0], DeliveryReceipt::Admitted).unwrap();
+        assert!(!mb.requeue_taken(&keys), "one member already settled");
+        assert_eq!(mb.receipt_of(&keys[1]), Some(DeliveryReceipt::Queued));
+        assert_eq!(
+            mb.next_expiry(),
+            None,
+            "the other member is still handed over"
+        );
+    }
+
+    fn held_pair(mb: &mut ConversationMailbox) {
+        mb.ingest_group(group("g1", vec![child("a")]), 10);
+        assert!(mb.activate(Boundary::Idle, 20, false).wake.is_some());
+        mb.ingest_group(group("g2", vec![child("x"), child("y")]), 30);
+        assert!(mb.activate(Boundary::Idle, 40, false).wake.is_none());
+        mb.set_writer_epoch(Some(1));
+    }
+
+    #[test]
+    fn a_held_group_starts_only_when_every_member_is_released_and_spends_no_wake() {
+        let mut mb = mailbox(one_wake(1));
+        held_pair(&mut mb);
+        let lease = WriterLease::authenticated(1);
+        let first = generation(&mb, &key("x"));
+        assert_eq!(
+            mb.decide_held(&key("x"), first, HeldDecision::Release, &lease, false),
+            Ok(DecisionOutcome::Released { answered: None })
+        );
+        assert!(
+            matches!(mb.receipt_of(&key("x")), Some(DeliveryReceipt::Held(_))),
+            "one released member does not start the group"
+        );
+        assert!(mb.activate(Boundary::Idle, 50, false).wake.is_none());
+        assert_eq!(
+            mb.decide_held(&key("x"), first, HeldDecision::Release, &lease, false),
+            Err(DecisionError::StaleGeneration),
+            "the decision that released it cannot be replayed"
+        );
+
+        let second = generation(&mb, &key("y"));
+        mb.decide_held(&key("y"), second, HeldDecision::Release, &lease, false)
+            .unwrap();
+        for member in ["x", "y"] {
+            assert_eq!(mb.receipt_of(&key(member)), Some(DeliveryReceipt::Queued));
+        }
+        let wake = mb
+            .activate(Boundary::Idle, 60, false)
+            .wake
+            .expect("a released group starts although the automatic allowance is spent");
+        assert_eq!(messages(&wake), ["x", "y"]);
+    }
+
+    #[test]
+    fn discarding_one_member_retires_the_rest_with_their_own_reason_and_frees_the_room() {
+        let mut mb = mailbox(MailboxLimits {
+            peer_wakes: 1,
+            peer_pending: 2,
+            ..MailboxLimits::default()
+        });
+        held_pair(&mut mb);
+        let lease = WriterLease::authenticated(1);
+        let released = generation(&mb, &key("y"));
+        mb.decide_held(&key("y"), released, HeldDecision::Release, &lease, false)
+            .unwrap();
+        let discarded = generation(&mb, &key("x"));
+        assert_eq!(
+            mb.decide_held(&key("x"), discarded, HeldDecision::Discard, &lease, false),
+            Ok(DecisionOutcome::Discarded)
+        );
+        assert_eq!(
+            mb.receipt_of(&key("x")),
+            Some(DeliveryReceipt::Refused(RefusalReason::WriterDiscarded))
+        );
+        assert_eq!(
+            mb.receipt_of(&key("y")),
+            Some(DeliveryReceipt::Refused(RefusalReason::GroupRetired)),
+            "never written down as the writer's discard of this item"
+        );
+        assert!(mb.activate(Boundary::Idle, 50, false).wake.is_none());
+        assert_eq!(
+            mb.decide_held(&key("y"), released, HeldDecision::Release, &lease, false),
+            Err(DecisionError::NoSuchItem),
+            "a stale release finds nothing"
+        );
+        let again = mb.ingest_group(group("g3", vec![child("p"), child("q")]), 60);
+        assert_eq!(
+            again.outcome,
+            GroupOutcome::Queued,
+            "the freed room is reusable"
+        );
+    }
+
+    #[test]
+    fn a_closed_session_retires_a_group_and_its_successor_starts_clean() {
+        let mut mb = mailbox(MailboxLimits::default());
+        mb.ingest_group(group("g1", vec![child("a"), child("b")]), 10);
+        let retired = mb.close(&|_| DeliveryReceipt::Refused(RefusalReason::StaleIncarnation));
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().all(
+            |entry| entry.receipt == DeliveryReceipt::Refused(RefusalReason::StaleIncarnation)
+        ));
+        assert_eq!(
+            mb.ingest_group(group("g2", vec![child("c")]), 11).outcome,
+            GroupOutcome::Refused(RefusalReason::StaleIncarnation),
+            "nothing is admitted while closed"
+        );
+        mb.open(inc(2)).unwrap();
+        let successor = mb.ingest_group(
+            group_at(
+                2,
+                "g1",
+                vec![GroupMember::Item(child_at(2, "a", "again", HORIZON))],
+            ),
+            12,
+        );
+        assert_eq!(
+            successor.outcome,
+            GroupOutcome::Queued,
+            "the old group id and message ids are free again"
+        );
+    }
+
+    #[test]
+    fn an_owned_principal_is_neither_a_session_nor_a_newcomer() {
+        // The shared newcomer allowance is one wake here. If an owned group drew on it,
+        // a first-seen session could no longer wake.
+        let mut mb = mailbox(one_wake(1));
+        mb.ingest_group(group("g1", vec![child("a")]), 10);
+        assert!(mb.activate(Boundary::Idle, 20, false).wake.is_some());
+
+        let session = ConversationItem::new(ItemParts {
+            intent: DeliveryIntent::Text,
+            thread: ThreadId::parse("t").unwrap(),
+            message: msg("s1"),
+            mode: DeliveryMode::Queue,
+            origin: Origin::peer(
+                "peer-b",
+                Principal::Local(LocalPrincipal::parse("session-bbbb").unwrap()),
+            ),
+            source_incarnation: inc(2),
+            destination: dest(1),
+            body: "hello".into(),
+        })
+        .unwrap();
+        mb.ingest(
+            VerifiedItem {
+                item: session,
+                valid_until_ms: HORIZON,
+            },
+            &allow(),
+            30,
+        );
+        assert!(
+            mb.activate(Boundary::Idle, 40, false).wake.is_some(),
+            "the session's own first wake is not spent by the owned group"
+        );
     }
 }

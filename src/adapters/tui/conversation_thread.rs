@@ -500,6 +500,7 @@ fn refusal_words(reason: RefusalReason) -> &'static str {
         RefusalReason::ProviderRefused => "the provider refused the request",
         RefusalReason::NotDispatched => "never reached a model",
         RefusalReason::NotAdmitted => "not admitted",
+        RefusalReason::GroupRetired => "its group was retired before admission",
     }
 }
 

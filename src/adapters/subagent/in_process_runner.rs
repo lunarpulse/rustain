@@ -396,16 +396,17 @@ impl SubagentRunner for InProcessSubagentRunner {
         // Story 27.2: the launch context is single-use and taken before any side
         // effect. A counted launch holds its work unit until the child is spawned;
         // an attachment of another type is refused rather than run unfunded.
-        let (mut launch_unit, owned) = match take_launch() {
-            None | Some(LaunchContext::Ordinary) => (LaunchUnit(None), None),
+        let (mut launch_unit, owned, child_lineage) = match take_launch() {
+            None | Some(LaunchContext::Ordinary) => (LaunchUnit(None), None, None),
             Some(LaunchContext::Counted {
                 permit,
                 attachment,
-                lineage: _,
+                lineage,
             }) => {
                 let unit = LaunchUnit(Some(permit));
+                let lineage = Some(lineage);
                 match attachment {
-                    None => (unit, None),
+                    None => (unit, None, lineage),
                     Some(attachment) => match attachment.downcast::<OwnedLaunch>() {
                         Ok(launch) => {
                             if !matches!(spec.delegation, DelegationProfile::Child) {
@@ -413,7 +414,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                                     "an owned launch funds a leaf child only".into(),
                                 ));
                             }
-                            (unit, Some(*launch))
+                            (unit, Some(*launch), lineage)
                         }
                         Err(_) => {
                             return Err(SubagentError::Internal(
@@ -906,6 +907,7 @@ impl SubagentRunner for InProcessSubagentRunner {
                         trace_for_spawn,
                         child_spend,
                         effort_config_for_spawn,
+                        child_lineage,
                         #[cfg(feature = "session-visit")]
                         visit,
                     ))
@@ -1796,6 +1798,7 @@ async fn run_child(
     trace_recorder: Option<crate::domain::ports::local_trace::TraceRecorder>,
     child_spend: Option<Arc<crate::infrastructure::subagent::ChildSpend>>,
     effort_config: Option<Arc<crate::domain::models::AppConfig>>,
+    child_lineage: Option<crate::domain::models::owned_work::LineageSet>,
     #[cfg(feature = "session-visit")] mut visit: Option<ChildVisit>,
 ) {
     // Story 24.3: when this child exits, in whatever state, it links itself into the work
@@ -3726,9 +3729,19 @@ async fn run_child(
                     crate::domain::models::ProvenanceTag::UserOriginated
                 };
 
+                // A child of counted work spends the lineage's units for anything it
+                // delegates itself; every other child's calls carry no host statement.
+                let task_context = crate::domain::models::TaskCallContext {
+                    background: child_lineage.clone().map(|lineage| {
+                        crate::domain::ports::BackgroundHost::Counted(WorkOrigin::Result(Some(
+                            lineage,
+                        )))
+                    }),
+                    ..Default::default()
+                };
                 let terminal = scheduler
                     .clone()
-                    .schedule_with_provenance_and_restriction(
+                    .schedule_with_provenance_and_restriction_until(
                         source,
                         requests,
                         cancel.clone(),
@@ -3741,6 +3754,9 @@ async fn run_child(
                         agent_restriction.as_ref(),
                         provenance,
                         Some(crate::domain::models::turn::TurnRoute::Subagent),
+                        None,
+                        task_context,
+                        None,
                     )
                     .await;
 

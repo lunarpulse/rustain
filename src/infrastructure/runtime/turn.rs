@@ -1135,10 +1135,12 @@ async fn run_turn_body(
     let mut cursor = 0usize;
     // The host's owner facts for this turn: only a turn the interactive host of a writable tab
     // started under its own origin can describe an owned call.
-    let owned_turn = OWNED_TURN
-        .try_with(Clone::clone)
-        .ok()
-        .filter(|_| matches!(turn_origin, TurnOrigin::Interactive));
+    let owned_turn = OWNED_TURN.try_with(Clone::clone).ok().filter(|_| {
+        matches!(
+            turn_origin,
+            TurnOrigin::Interactive | TurnOrigin::LocalSession { .. }
+        )
+    });
     // What a host that starts no background work tells the model that asks for it.
     let host_refusal: &'static str = if ask_execution.is_some() {
         "ask is one-shot"

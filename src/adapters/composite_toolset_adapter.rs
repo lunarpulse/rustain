@@ -245,21 +245,37 @@ impl CompositeToolsetAdapter {
         .then_some(ctx.conversation_id);
         #[cfg(not(feature = "session-visit"))]
         let visit_root: Option<&str> = None;
-        let call = match ctx.background {
-            Some(crate::domain::ports::BackgroundHost::Owned(call)) => Some(call),
-            Some(crate::domain::ports::BackgroundHost::Refused(reason))
-                if input.get("background").and_then(serde_json::Value::as_bool) == Some(true) =>
-            {
+        let wants_background =
+            input.get("background").and_then(serde_json::Value::as_bool) == Some(true);
+        let (call, counted) = match ctx.background {
+            Some(crate::domain::ports::BackgroundHost::Owned(call)) => (Some(call), None),
+            Some(crate::domain::ports::BackgroundHost::Counted(origin)) if !wants_background => {
+                (None, Some(origin))
+            }
+            Some(crate::domain::ports::BackgroundHost::Counted(_)) => {
+                return Err(ToolError::ExecutionFailed(
+                    "background tasks are not available here: a child of owned work starts none"
+                        .into(),
+                ));
+            }
+            Some(crate::domain::ports::BackgroundHost::Refused(reason)) if wants_background => {
                 return Err(ToolError::ExecutionFailed(format!(
                     "background tasks are not available here: {reason}"
                 )));
             }
-            Some(crate::domain::ports::BackgroundHost::Refused(_)) | None => None,
+            Some(crate::domain::ports::BackgroundHost::Refused(_)) | None => (None, None),
         };
-        provider
-            .invoke_scoped(capability_id, input, cancel, call, visit_root)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
+        let invocation = provider.invoke_scoped(capability_id, input, cancel, call, visit_root);
+        // The counted origin is carried into this one future, never inherited by a task.
+        let result = match counted {
+            Some(origin) => {
+                crate::domain::ports::LAUNCH_ORIGIN
+                    .scope(origin.clone(), invocation)
+                    .await
+            }
+            None => invocation.await,
+        };
+        result.map_err(|e| ToolError::ExecutionFailed(e.to_string()))
     }
 
     /// Story 9.3a — access the capability registry.

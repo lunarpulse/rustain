@@ -4,8 +4,9 @@
 
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::domain::models::conversation_delivery::{
-    ConversationItem, DeliveryIntent, DeliveryMode, DestinationBinding, ItemParts, LocalPrincipal,
-    MessageId, Origin, Principal, SessionIncarnation, ThreadId, VerifiedItem,
+    ConversationItem, DeliveryIntent, DeliveryMode, DestinationBinding, GroupId, GroupMember,
+    ItemParts, LocalPrincipal, MessageId, Origin, OwnedGroup, Principal, SessionIncarnation,
+    ThreadId, VerifiedItem,
 };
 use crate::domain::services::conversation_mailbox::{IngestOutcome, IngestPolicy};
 
@@ -65,4 +66,61 @@ pub(crate) fn inject_local(
             now,
         )
     })
+}
+
+/// The principal every owned child of the test session writes as.
+pub(crate) const OWNED_PRINCIPAL: &str = "owned-tab1";
+
+/// Where an owned group for `session` (the receiver's bound principal) is addressed.
+pub(crate) fn owned_destination(
+    receiver: &ConversationReceiver,
+    session: &str,
+) -> DestinationBinding {
+    DestinationBinding {
+        principal: Principal::Local(LocalPrincipal::parse(session).unwrap()),
+        incarnation: receiver.incarnation(),
+        grant: None,
+    }
+}
+
+/// One owned child's queued result, valid for `lifetime_ms` from now.
+pub(crate) fn owned_member(
+    receiver: &ConversationReceiver,
+    session: &str,
+    message: &str,
+    lifetime_ms: u64,
+) -> GroupMember {
+    use crate::domain::models::conversation_delivery::LocalAuthor;
+    let principal = LocalPrincipal::parse(OWNED_PRINCIPAL).unwrap();
+    let destination = owned_destination(receiver, session);
+    GroupMember::Item(VerifiedItem {
+        item: ConversationItem::new(ItemParts {
+            intent: DeliveryIntent::Text,
+            thread: ThreadId::parse("launch-1").unwrap(),
+            message: MessageId::parse(message).unwrap(),
+            mode: DeliveryMode::Queue,
+            origin: Origin::local(LocalAuthor::OwnedChild("child-a".into()), principal),
+            source_incarnation: destination.incarnation,
+            destination,
+            body: format!("result of {message}"),
+        })
+        .expect("a valid item"),
+        valid_until_ms: receiver.now_ms() + lifetime_ms,
+    })
+}
+
+/// An owned group for `session`, with the members in the order given.
+pub(crate) fn owned_group(
+    receiver: &ConversationReceiver,
+    session: &str,
+    id: &str,
+    members: Vec<GroupMember>,
+) -> OwnedGroup {
+    OwnedGroup {
+        id: GroupId::parse(id).unwrap(),
+        destination: owned_destination(receiver, session),
+        principal: LocalPrincipal::parse(OWNED_PRINCIPAL).unwrap(),
+        lineage_ref: "lineage-1".to_owned(),
+        members,
+    }
 }

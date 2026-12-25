@@ -16,8 +16,16 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod delivery;
+
+pub use delivery::{
+    ExecutionOutcome, LineageLookup, MemberKey, OwnedDelivery, OwnedTabHost, TAIL_BYTES,
+};
+
+use self::delivery::Deliveries;
 use super::subagent_provider::{LedgerNote, Settlement};
-use crate::domain::models::owned_work::OwnedRefusal;
+use crate::domain::models::conversation_delivery::OwnedGroup;
+use crate::domain::models::owned_work::{LineageSet, OwnedRefusal};
 use crate::domain::models::{AgentId, CapabilityTokenId, NodeState, TaskHandle};
 use crate::domain::ports::{OwnedCall, OwnerKey};
 use crate::infrastructure::subagent::owned_funding::{OwnedFunding, SpendSummary};
@@ -178,6 +186,8 @@ pub struct MemberSlot {
     owner: OwnerKey,
     grant: CapabilityTokenId,
     pub(super) note: LedgerNote,
+    /// The declared member this slot starts, once its batch is registered.
+    pub(super) member: Option<MemberKey>,
 }
 
 impl MemberSlot {
@@ -227,6 +237,7 @@ struct Inner {
 pub struct OwnerTasks {
     policy: OwnedTaskPolicy,
     settle: Settlement,
+    deliveries: Arc<Deliveries>,
     inner: parking_lot::Mutex<Inner>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: every critical section is a table step that never awaits; adopt and fence must be one step. Story 27.2.
 }
 
@@ -241,9 +252,54 @@ impl OwnerTasks {
     pub(super) fn new(policy: OwnedTaskPolicy, settle: Settlement) -> Self {
         Self {
             policy,
+            deliveries: Arc::new(Deliveries::new(settle.spool())),
             settle,
             inner: parking_lot::Mutex::new(Inner::default()), // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: see the field above.
         }
+    }
+
+    /// The host's door to each tab's delivery path; the first call wins.
+    pub fn set_tab_host(&self, host: Arc<dyn OwnedTabHost>) {
+        self.deliveries.set_host(host);
+    }
+
+    /// Make sure the owner's results have somewhere to go before anything starts.
+    pub(super) async fn ensure_delivery(&self, owner: &OwnerKey) -> Result<(), OwnedRefusal> {
+        self.deliveries.ensure_sink(owner).await
+    }
+
+    /// Register the declared members of one launch call, in order, before any starts.
+    pub(super) fn open_batch(
+        &self,
+        owner: &OwnerKey,
+        wake: WakeMode,
+        descriptions: &[&str],
+        lineage: LineageSet,
+    ) -> Result<Vec<MemberKey>, OwnedRefusal> {
+        self.deliveries
+            .open_batch(owner, wake, descriptions, lineage)
+    }
+
+    /// Every launch decision of the call is made: release the groups that already ended.
+    pub(super) async fn seal_batch(&self, member: &MemberKey) -> Vec<OwnedGroup> {
+        self.deliveries.seal(member.batch()).await
+    }
+
+    /// Record how one declared member ended. A group the ending completes (a singleton for
+    /// `each`, the whole declared set for `all`) is submitted to the owning tab and returned;
+    /// nothing is submitted while the call is still launching, for an ended session, or when
+    /// every member of a batch was refused. No model is called.
+    pub async fn finish_member(
+        &self,
+        key: &MemberKey,
+        outcome: ExecutionOutcome,
+    ) -> Option<OwnedGroup> {
+        self.deliveries.finish(key, outcome).await
+    }
+
+    /// The lineage a delivered group's `lineage_ref` names, for its owner only.
+    pub fn lineage_for(&self, owner: &OwnerKey, lineage_ref: &str) -> Option<LineageSet> {
+        self.deliveries.lineage_for(owner, lineage_ref)
     }
 
     pub fn policy(&self) -> &OwnedTaskPolicy {
@@ -308,6 +364,7 @@ impl OwnerTasks {
                     owner: call.owner.clone(),
                     grant: call.grant.id,
                     note,
+                    member: None,
                 };
                 inner.entries.insert(
                     slot.handle().as_str().to_owned(),
@@ -362,6 +419,15 @@ impl OwnerTasks {
         }
         let (done_tx, done_rx) = watch::channel(None);
         let cancel = handle.cancel.clone();
+        // The member's author, attempt and output are bound before its child can end.
+        let delivery = slot.member.map(|member| {
+            self.deliveries.bind(
+                &member,
+                slot.namespace.handle().as_str(),
+                slot.namespace.spool_id(),
+            );
+            (Arc::clone(&self.deliveries), member)
+        });
         let task = tokio::spawn(supervise(
             self.settle.clone(),
             handle,
@@ -369,6 +435,7 @@ impl OwnerTasks {
             slot.note,
             slot.namespace.alias().to_owned(),
             done_tx,
+            delivery,
         ));
         if let Some(entry) = inner.entries.get_mut(slot.namespace.handle().as_str()) {
             entry.state = EntryState::Live {
@@ -421,6 +488,8 @@ impl OwnerTasks {
         let victims = {
             let mut inner = self.inner.lock();
             inner.fenced.insert(owner.clone());
+            // A session that is ending receives nothing more.
+            self.deliveries.end_owner(owner);
             let handles: Vec<String> = inner
                 .entries
                 .iter()
@@ -441,6 +510,7 @@ impl OwnerTasks {
         let victims = {
             let mut inner = self.inner.lock();
             inner.closed = true;
+            self.deliveries.end_all();
             inner.entries.drain().map(|(_, entry)| entry).collect()
         };
         drain(victims).await;
@@ -488,6 +558,7 @@ async fn supervise(
     note: LedgerNote,
     alias: String,
     done: watch::Sender<Option<Arc<MemberOutcome>>>,
+    delivery: Option<(Arc<Deliveries>, MemberKey)>,
 ) {
     let mut last_status = None;
     let mut abandoned = false;
@@ -530,13 +601,19 @@ async fn supervise(
         (_, Some(NodeState::Cancelled)) => MemberEnd::Cancelled,
         _ => MemberEnd::Completed,
     };
-    done.send_replace(Some(Arc::new(MemberOutcome {
+    let outcome = Arc::new(MemberOutcome {
         end,
         is_error: terminal.is_error || abandoned,
         content: terminal.content,
         output_unreadable: terminal.output_unreadable,
         spend: funding.summary(&handle.agent_id),
-    })));
+    });
+    done.send_replace(Some(Arc::clone(&outcome)));
+    if let Some((deliveries, key)) = delivery {
+        deliveries
+            .finish(&key, ExecutionOutcome::Finished(outcome))
+            .await;
+    }
 }
 
 #[cfg(test)]
@@ -579,6 +656,8 @@ mod provider_tests {
         Fail(&'static str),
         /// Runs until cancelled; the test drives its status stream.
         Hold,
+        /// The runner refuses the launch before any effect.
+        Refuse,
     }
 
     /// A runner behind the real port: it records what reaches it and plays a child.
@@ -593,6 +672,8 @@ mod provider_tests {
         senders: Mutex<Vec<mpsc::Sender<NodeState>>>,
         /// Fence this owner at the next launch, as a session close would.
         fence_on_launch: Mutex<Option<(Arc<OwnerTasks>, OwnerKey)>>,
+        /// Cancel this token at the next launch, as a closing session does.
+        cancel_on_launch: Mutex<Option<CancellationToken>>,
     }
 
     #[async_trait]
@@ -605,6 +686,9 @@ mod provider_tests {
             agent_id: AgentId,
         ) -> Result<TaskHandle, SubagentError> {
             let n = self.launches.fetch_add(1, Ordering::SeqCst);
+            if matches!(*self.behavior.lock(), Behavior::Refuse) {
+                return Err(SubagentError::Internal("the runner refused".into()));
+            }
             self.prompts.lock().push(spec.prompt.clone());
             let task_id = match take_launch() {
                 Some(LaunchContext::Counted {
@@ -624,6 +708,9 @@ mod provider_tests {
             };
             if let Some((owned, owner)) = self.fence_on_launch.lock().take() {
                 owned.inner.lock().fenced.insert(owner);
+            }
+            if let Some(token) = self.cancel_on_launch.lock().take() {
+                token.cancel();
             }
             let (tx, rx) = mpsc::channel(4);
             self.cancels.lock().push(cancel.clone());
@@ -651,6 +738,7 @@ mod provider_tests {
                         let _ = tx.send(NodeState::Cancelled).await;
                     });
                 }
+                Behavior::Refuse => {}
             }
             Ok(plain_handle(agent_id, task_id, rx, cancel))
         }
@@ -802,6 +890,7 @@ mod provider_tests {
                 cancels: Mutex::new(Vec::new()),
                 senders: Mutex::new(Vec::new()),
                 fence_on_launch: Mutex::new(None),
+                cancel_on_launch: Mutex::new(None),
             });
             let mut provider = SubagentProvider::new(
                 runner.clone(),
@@ -1339,6 +1428,594 @@ mod provider_tests {
         let spent = fx.run("task", Some(&call), input).await;
         assert!(spent.is_error, "the lineage had one unit");
         assert_eq!(fx.launches(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_blocking_task_inside_counted_work_spends_its_lineage() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let origin = WorkOrigin::Result(Some(LineageSet::seed(1)));
+        let input = json!({"description": "d", "prompt": "p"});
+        let first = crate::domain::ports::LAUNCH_ORIGIN
+            .scope(origin.clone(), fx.run("task", None, input.clone()))
+            .await;
+        assert!(!first.is_error, "{}", first.content);
+        let second = crate::domain::ports::LAUNCH_ORIGIN
+            .scope(origin, fx.run("task", None, input.clone()))
+            .await;
+        assert!(second.is_error, "the lineage had one unit");
+        assert_eq!(fx.launches(), 1);
+        // Outside any counted work the same call is the ordinary launch it always was.
+        assert!(!fx.run("task", None, input).await.is_error);
+    }
+
+    // ---- Story 27.2 slice 2 (2B): delivery ----------------------------------------------
+
+    use crate::domain::models::conversation_delivery::{
+        DestinationBinding, GroupMember, GroupOutcome, GroupSubmission, HeldReason, LocalPrincipal,
+        NotSentReason, OwnedGroup, Principal, RefusalReason, SupervisorFact,
+    };
+    use crate::domain::ports::conversation_delivery::SubmitError;
+
+    /// The tab's delivery path: it records groups and notices, and answers as told.
+    struct FakeSink {
+        destination: DestinationBinding,
+        submitted: Mutex<Vec<OwnedGroup>>,
+        notices: Mutex<Vec<String>>,
+        verdict: Mutex<Result<GroupOutcome, SubmitError>>,
+        /// Submissions and notices so far.
+        events: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl FakeSink {
+        fn new(incarnation: u8) -> Arc<Self> {
+            Arc::new(Self {
+                destination: DestinationBinding {
+                    principal: Principal::Local(
+                        LocalPrincipal::parse("session-test").expect("a session principal"),
+                    ),
+                    incarnation: SessionIncarnation::from_bytes([incarnation; 16]),
+                    grant: None,
+                },
+                submitted: Mutex::new(Vec::new()),
+                notices: Mutex::new(Vec::new()),
+                verdict: Mutex::new(Ok(GroupOutcome::Queued)),
+                events: tokio::sync::watch::channel(0).0,
+            })
+        }
+
+        fn answer(&self, verdict: Result<GroupOutcome, SubmitError>) {
+            *self.verdict.lock() = verdict;
+        }
+
+        /// Wait until `count` submissions and notices have happened.
+        async fn events(&self, count: usize) {
+            self.events
+                .subscribe()
+                .wait_for(|seen| *seen >= count)
+                .await
+                .expect("the sink is alive");
+        }
+
+        fn groups(&self) -> Vec<OwnedGroup> {
+            self.submitted.lock().clone()
+        }
+    }
+
+    impl OwnedDelivery for FakeSink {
+        fn destination(&self) -> DestinationBinding {
+            self.destination.clone()
+        }
+        fn horizon_ms(&self) -> u64 {
+            3_600_000
+        }
+        fn submit(&self, group: OwnedGroup) -> Result<GroupSubmission, SubmitError> {
+            let id = group.id.clone();
+            self.submitted.lock().push(group);
+            self.events.send_modify(|seen| *seen += 1);
+            self.verdict.lock().clone().map(|outcome| GroupSubmission {
+                group: id,
+                outcome,
+                items: Vec::new(),
+            })
+        }
+        fn notify(&self, text: String) {
+            self.notices.lock().push(text);
+            self.events.send_modify(|seen| *seen += 1);
+        }
+    }
+
+    /// The host: one sink for every owner, or none.
+    struct FakeHost {
+        sink: Option<Arc<FakeSink>>,
+        asked: AtomicUsize,
+        lookup: Mutex<Option<LineageLookup>>,
+    }
+
+    #[async_trait]
+    impl OwnedTabHost for FakeHost {
+        async fn delivery(
+            &self,
+            _owner: &OwnerKey,
+            lineage: LineageLookup,
+        ) -> Option<Arc<dyn OwnedDelivery>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            *self.lookup.lock() = Some(lineage);
+            self.sink
+                .clone()
+                .map(|sink| -> Arc<dyn OwnedDelivery> { sink })
+        }
+    }
+
+    impl Fixture {
+        fn attach(&self, sink: Option<Arc<FakeSink>>) -> Arc<FakeHost> {
+            let host = Arc::new(FakeHost {
+                sink,
+                asked: AtomicUsize::new(0),
+                lookup: Mutex::new(None),
+            });
+            self.provider.set_tab_host(host.clone());
+            host
+        }
+
+        /// End the child launched at `index`, as a child would: output, then Completed.
+        async fn end_child(&self, index: usize, output: &str) {
+            let spool_id = self.runner.namespaces.lock()[index].spool_id().to_owned();
+            self.runner
+                .spool
+                .append(&spool_id, output.as_bytes())
+                .await
+                .unwrap();
+            let sender = self.runner.senders.lock()[index].clone();
+            sender.send(NodeState::Completed).await.unwrap();
+        }
+    }
+
+    fn outcome(end: MemberEnd, content: &str) -> ExecutionOutcome {
+        ExecutionOutcome::Finished(Arc::new(MemberOutcome {
+            end,
+            is_error: end != MemberEnd::Completed,
+            content: content.into(),
+            output_unreadable: false,
+            spend: SpendSummary {
+                child: "child".into(),
+                attempt: "attempt".into(),
+                tokens: None,
+                cost: None,
+            },
+        }))
+    }
+
+    fn body_of(group: &OwnedGroup, index: usize) -> String {
+        group
+            .items()
+            .nth(index)
+            .expect("an item")
+            .item
+            .body()
+            .to_owned()
+    }
+
+    fn messages(group: &OwnedGroup) -> Vec<String> {
+        group
+            .members
+            .iter()
+            .map(|member| match member {
+                GroupMember::Item(item) => item.item.message().as_str().to_owned(),
+                GroupMember::Fact(fact) => fact.member().as_str().to_owned(),
+            })
+            .collect()
+    }
+
+    /// A tab with a delivery path, and the batch a launch call would have registered.
+    async fn registered(
+        fx: &Fixture,
+        sink: &Arc<FakeSink>,
+        owner: &OwnerKey,
+        wake: WakeMode,
+        count: usize,
+    ) -> Vec<MemberKey> {
+        fx.attach(Some(sink.clone()));
+        fx.owned().ensure_delivery(owner).await.expect("a path");
+        let names: Vec<String> = (0..count).map(|i| format!("task {i}")).collect();
+        let descriptions: Vec<&str> = names.iter().map(String::as_str).collect();
+        fx.owned()
+            .open_batch(owner, wake, &descriptions, LineageSet::seed(4))
+            .expect("a batch")
+    }
+
+    #[tokio::test]
+    async fn each_sends_one_singleton_per_finished_child_in_the_order_they_finish() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 3).await;
+        let owned = fx.owned();
+
+        // Nothing leaves while the call is still launching.
+        assert!(
+            owned
+                .finish_member(&keys[2], outcome(MemberEnd::Completed, ""))
+                .await
+                .is_none()
+        );
+        let at_seal = owned.seal_batch(&keys[0]).await;
+        assert_eq!(
+            at_seal.len(),
+            1,
+            "the child that already ended is released at the seal"
+        );
+        assert_eq!(messages(&at_seal[0]), [messages_of(&keys[2], &at_seal[0])]);
+        let first = owned
+            .finish_member(&keys[0], outcome(MemberEnd::Failed, ""))
+            .await;
+        let second = owned
+            .finish_member(&keys[1], outcome(MemberEnd::Cancelled, ""))
+            .await;
+        let groups = sink.groups();
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|group| group.members.len() == 1));
+        assert_eq!(first.map(|group| group.id), Some(groups[1].id.clone()));
+        assert_eq!(second.map(|group| group.id), Some(groups[2].id.clone()));
+        let ids: std::collections::HashSet<_> = groups.iter().map(|g| g.id.clone()).collect();
+        assert_eq!(ids.len(), 3, "every group has its own id");
+        assert!(body_of(&groups[1], 0).contains("failed"));
+        assert!(body_of(&groups[2], 0).contains("was cancelled"));
+        let principals: std::collections::HashSet<_> =
+            groups.iter().map(|g| g.principal.clone()).collect();
+        assert_eq!(principals.len(), 1);
+        assert!(groups[0].principal.is_owned());
+        // A repeated ending changes nothing.
+        let again = owned
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await;
+        assert!(again.is_none() && sink.groups().len() == 3);
+    }
+
+    /// The message id the declared member at `key` carries, read off a sibling's id.
+    fn messages_of(key: &MemberKey, sibling: &OwnedGroup) -> String {
+        let id = messages(sibling).remove(0);
+        let stem = id.rsplit_once('-').expect("m-<batch>-<index>").0;
+        format!("{stem}-{}", key.index())
+    }
+
+    #[tokio::test]
+    async fn all_sends_one_group_of_the_whole_declared_set_when_the_last_member_ends() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::All, 3).await;
+        let owned = fx.owned();
+        assert!(owned.seal_batch(&keys[0]).await.is_empty());
+        for index in [2, 0] {
+            assert!(
+                owned
+                    .finish_member(&keys[index], outcome(MemberEnd::Completed, ""))
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(
+            sink.groups().is_empty(),
+            "two of three declared members ended"
+        );
+        let group = owned
+            .finish_member(&keys[1], outcome(MemberEnd::Failed, ""))
+            .await
+            .expect("the last member completes the group");
+        assert_eq!(sink.groups().len(), 1);
+        let expected: Vec<String> = keys.iter().map(|key| messages_of(key, &group)).collect();
+        assert_eq!(
+            messages(&group),
+            expected,
+            "declared order, not finishing order"
+        );
+        assert!(body_of(&group, 1).contains("failed"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_rides_in_its_declared_slot_and_never_wakes_alone() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+
+        // each: the fact of the refused member B leaves with A's result.
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 2).await;
+        let owned = fx.owned();
+        owned
+            .finish_member(&keys[1], ExecutionOutcome::Refused("no slot left".into()))
+            .await;
+        owned
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await;
+        assert!(sink.groups().is_empty(), "still launching");
+        let sent = owned.seal_batch(&keys[0]).await;
+        assert_eq!(sent.len(), 1);
+        let members = &sent[0].members;
+        assert!(matches!(members[0], GroupMember::Item(_)));
+        let GroupMember::Fact(SupervisorFact::LaunchRefused { member, reason }) = &members[1]
+        else {
+            panic!("B's refusal is a host fact in its slot");
+        };
+        assert_eq!(member.as_str(), messages_of(&keys[1], &sent[0]));
+        assert_eq!(reason, "no slot left");
+
+        // all: the fact is part of the one group.
+        let keys = registered(&fx, &sink, &owner, WakeMode::All, 2).await;
+        owned.seal_batch(&keys[0]).await;
+        owned
+            .finish_member(&keys[1], ExecutionOutcome::Refused("no slot left".into()))
+            .await;
+        let group = owned
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await
+            .expect("one group");
+        assert!(matches!(group.members[1], GroupMember::Fact(_)));
+
+        // Every member refused: nothing is submitted and nothing is kept.
+        let before = sink.groups().len();
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 2).await;
+        for key in &keys {
+            owned
+                .finish_member(key, ExecutionOutcome::Refused("no".into()))
+                .await;
+        }
+        assert!(owned.seal_batch(&keys[0]).await.is_empty());
+        assert_eq!(sink.groups().len(), before);
+        assert!(sink.notices.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_superseded_member_with_nothing_to_ride_with_is_named_once() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 1).await;
+        fx.owned().seal_batch(&keys[0]).await;
+        fx.owned()
+            .finish_member(&keys[0], ExecutionOutcome::Superseded("claimed".into()))
+            .await;
+        assert!(sink.groups().is_empty());
+        assert_eq!(sink.notices.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_delivery_leaves_the_scoped_read_and_one_named_notice() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        fx.attach(Some(sink.clone()));
+        fx.behave(Behavior::Complete("the child's full answer"));
+        let call = fx.call(1, 1);
+        sink.answer(Ok(GroupOutcome::Refused(RefusalReason::MailboxFull)));
+        let started = fx.run("task", Some(&call), one("a")).await;
+        let handle = handles_in(&started.content).remove(0);
+        sink.events(2).await;
+        let notices = sink.notices.lock().clone();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("queue was full") && notices[0].contains(&handle));
+        let read = fx.read(Some(&call), &handle, None).await;
+        assert_eq!(read.content, "the child's full answer");
+
+        // A submission that could not be sent says why, once.
+        sink.answer(Err(SubmitError::NotSent(NotSentReason::NotAuthorized)));
+        let started = fx.run("task", Some(&call), one("b")).await;
+        let second = handles_in(&started.content).remove(0);
+        sink.events(4).await;
+        let notices = sink.notices.lock().clone();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[1].contains("authorize") && notices[1].contains(&second));
+    }
+
+    #[tokio::test]
+    async fn a_held_or_queued_group_needs_no_notice() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 2).await;
+        fx.owned().seal_batch(&keys[0]).await;
+        fx.owned()
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await;
+        sink.answer(Ok(GroupOutcome::Held(HeldReason::ColdStart)));
+        fx.owned()
+            .finish_member(&keys[1], outcome(MemberEnd::Completed, ""))
+            .await;
+        assert_eq!(sink.groups().len(), 2);
+        assert!(sink.notices.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_result_carries_the_last_8_kib_read_from_the_spool_and_the_handle() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 2).await;
+        let owned = fx.owned();
+        // 30000 bytes of a 3-byte character: the 8192-byte cut falls inside one.
+        let spool = fx.runner.spool.clone();
+        for (index, text) in [(0, "€".repeat(10_000)), (1, "hello".to_owned())] {
+            let spool_id = format!("owned-s-test{index}");
+            spool.append(&spool_id, text.as_bytes()).await.unwrap();
+            owned
+                .deliveries
+                .bind(&keys[index], &format!("owned-h-test{index}"), &spool_id);
+        }
+        owned.seal_batch(&keys[0]).await;
+        owned
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await;
+        owned
+            .finish_member(&keys[1], outcome(MemberEnd::Completed, ""))
+            .await;
+        let groups = sink.groups();
+        let big = body_of(&groups[0], 0);
+        assert!(big.contains("the last 8190 of 30000 bytes"), "{big}");
+        assert!(big.contains("owned-h-test0"));
+        assert!(
+            !big.contains('\u{FFFD}'),
+            "the cut starts on a character boundary"
+        );
+        let (_, tail) = big
+            .split_once("):\n")
+            .expect("the output follows its header");
+        assert_eq!(tail, "€".repeat(2_730));
+        assert!(big.len() < 9 * 1024, "bounded however long the output is");
+        let small = body_of(&groups[1], 0);
+        assert!(small.contains("Output (5 bytes):\nhello"), "{small}");
+    }
+
+    #[tokio::test]
+    async fn one_principal_per_tab_survives_replacement_and_differs_between_tabs() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let mut seen = Vec::new();
+        for owner in [owner(1, 1), owner(1, 2), owner(2, 1)] {
+            let keys = registered(&fx, &sink, &owner, WakeMode::Each, 1).await;
+            fx.owned().seal_batch(&keys[0]).await;
+            let group = fx
+                .owned()
+                .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+                .await
+                .expect("a group");
+            seen.push(group.principal);
+        }
+        assert_eq!(
+            seen[0], seen[1],
+            "a replaced session keeps its tab's principal"
+        );
+        assert_ne!(seen[0], seen[2]);
+        assert!(seen.iter().all(|p| p.is_owned() && !p.is_session()));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_receives_nothing() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let owner = owner(1, 1);
+        let keys = registered(&fx, &sink, &owner, WakeMode::Each, 1).await;
+        fx.owned().seal_batch(&keys[0]).await;
+        fx.owned().shutdown_owner(&owner).await;
+        let late = fx
+            .owned()
+            .finish_member(&keys[0], outcome(MemberEnd::Cancelled, ""))
+            .await;
+        assert!(late.is_none() && sink.groups().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_lineage_of_a_group_is_found_by_its_owner_only() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let (mine, stranger) = (owner(1, 1), owner(2, 1));
+        let keys = registered(&fx, &sink, &mine, WakeMode::Each, 1).await;
+        fx.owned().seal_batch(&keys[0]).await;
+        let group = fx
+            .owned()
+            .finish_member(&keys[0], outcome(MemberEnd::Completed, ""))
+            .await
+            .expect("a group");
+        let found = fx.owned().lineage_for(&mine, &group.lineage_ref);
+        assert_eq!(found.map(|lineage| lineage.remaining()), Some(4));
+        assert!(
+            fx.owned()
+                .lineage_for(&stranger, &group.lineage_ref)
+                .is_none()
+        );
+        assert!(fx.owned().lineage_for(&mine, "l-unknown").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_launch_delivers_each_child_once_through_the_real_provider() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let host = fx.attach(Some(sink.clone()));
+        fx.behave(Behavior::Hold);
+        let call = fx.call(1, 1);
+        let started = fx.run("task", Some(&call), many(2, "each")).await;
+        let handles = handles_in(&started.content);
+        assert_eq!(host.asked.load(Ordering::SeqCst), 1);
+        fx.end_child(1, "second output").await;
+        sink.events(1).await;
+        fx.end_child(0, "first output").await;
+        sink.events(2).await;
+        let groups = sink.groups();
+        assert!(body_of(&groups[0], 0).contains("second output"));
+        assert!(body_of(&groups[0], 0).contains(&handles[1]));
+        assert!(body_of(&groups[1], 0).contains("first output"));
+        assert!(body_of(&groups[1], 0).contains(&handles[0]));
+        assert_eq!(groups[0].principal, groups[1].principal);
+
+        // A second call of the same session does not ask the host again.
+        fx.run("task", Some(&call), one("c")).await;
+        assert_eq!(host.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_member_refused_after_a_sibling_started_is_told_with_the_siblings_result() {
+        for wake in ["each", "all"] {
+            let fx = Fixture::new(Some(POLICY)).await;
+            let sink = FakeSink::new(1);
+            fx.attach(Some(sink.clone()));
+            fx.behave(Behavior::Complete("a's output"));
+            let call = fx.call(1, 1);
+            *fx.runner.cancel_on_launch.lock() = Some(call.session_cancel.clone());
+            let started = fx.run("task", Some(&call), many(2, wake)).await;
+            assert_eq!(handles_in(&started.content).len(), 1, "{}", started.content);
+            sink.events(1).await;
+            let groups = sink.groups();
+            assert_eq!(groups.len(), 1, "{wake}");
+            assert!(matches!(groups[0].members[0], GroupMember::Item(_)));
+            assert!(
+                matches!(
+                    &groups[0].members[1],
+                    GroupMember::Fact(SupervisorFact::LaunchRefused { reason, .. })
+                        if reason.contains("cancelled")
+                ),
+                "{wake}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_whose_every_member_is_refused_wakes_nobody() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        fx.attach(Some(sink.clone()));
+        fx.behave(Behavior::Refuse);
+        let call = fx.call(1, 1);
+        let answer = fx.run("task", Some(&call), many(2, "each")).await;
+        assert!(answer.is_error, "{}", answer.content);
+        assert!(sink.groups().is_empty() && sink.notices.lock().is_empty());
+        assert_eq!(fx.owned().held_by(&call.owner), 0);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_deliver_refuses_the_launch_before_anything_starts() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let host = fx.attach(None);
+        let call = fx.call(1, 1);
+        let answer = fx.run("task", Some(&call), one("a")).await;
+        assert!(answer.is_error, "{}", answer.content);
+        assert_eq!(host.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            (fx.launches(), fx.runner.preflights.load(Ordering::SeqCst)),
+            (0, 0)
+        );
+        assert_eq!(fx.owned().held_by(&call.owner), 0);
+    }
+
+    #[tokio::test]
+    async fn the_lookup_given_to_the_host_resolves_the_lineage_of_a_delivered_group() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        let sink = FakeSink::new(1);
+        let host = fx.attach(Some(sink.clone()));
+        let call = fx.call(1, 1);
+        fx.run("task", Some(&call), one("a")).await;
+        sink.events(1).await;
+        let group = sink.groups().remove(0);
+        let lookup = host.lookup.lock().clone().expect("the host was asked");
+        let lineage = lookup(&group.lineage_ref).expect("the lineage of the call");
+        assert_eq!(lineage.remaining(), POLICY.lineage_work_limit - 1);
+        assert!(lookup("l-unknown").is_none());
     }
 }
 
