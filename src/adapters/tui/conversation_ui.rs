@@ -222,6 +222,8 @@ pub fn set_writer(state: &mut TuiState, writer: bool) {
         }
     } else {
         state.conversation.unavailable = None;
+        // A writer again: the sends are worth asking for once more.
+        state.conversation.sends_off = false;
     }
     state.needs_redraw = true;
 }

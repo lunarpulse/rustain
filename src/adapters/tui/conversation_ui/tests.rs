@@ -914,6 +914,34 @@ fn the_held_list_poll_also_reads_the_sends_and_a_stopped_daemon_ends_it() {
 }
 
 #[test]
+fn a_client_that_becomes_the_writer_again_follows_the_sends_again() {
+    let mut state = rig();
+    assert!(on_sessions(
+        &mut state,
+        &SessionsOutcome::Sends {
+            live: false,
+            sends: Vec::new()
+        }
+    ));
+    assert!(state.conversation.sends_off);
+    // The lease went to another client and came back.
+    set_writer(&mut state, false);
+    set_writer(&mut state, true);
+    assert!(!state.conversation.sends_off);
+    tick(&mut state);
+    on_held(&mut state, HeldPeerOutcome::Items { items: Vec::new() });
+    assert!(
+        tick(&mut state).iter().any(|frame| matches!(
+            frame,
+            ClientFrame::SessionsAct {
+                action: SessionsAction::Sends
+            }
+        )),
+        "the sends were not asked for again"
+    );
+}
+
+#[test]
 fn each_end_of_a_send_is_announced_once_and_nothing_before_the_baseline() {
     let mut state = rig();
     // What ended before this client looked is not announced.

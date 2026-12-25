@@ -1179,8 +1179,10 @@ only). A message approves nothing: it is never a permission, a consent or an
 instruction from the user, and it cannot answer a card (see "Every message is
 labelled"). A message cannot interrupt a running step: an interrupt between local
 sessions is refused, whatever either side allows. Nothing is shared between the two
-sessions except the messages themselves: no files, history or tool access. It is not
-a protection against another account, `root`, or a compromised account.
+sessions except the messages themselves: no files, history or tool access. Another
+account's sessions are refused (each end checks the other's kernel UID, and a frame
+never supplies an identity); what it does not protect against is `root` and a
+compromised account of the same user.
 
 #### Using it
 
@@ -1232,7 +1234,10 @@ target is not allowed, is not listed (it ended, or was replaced since your agent
 listed it) or is this session. The result the agent reads says that the message was
 **handed over** and ends with the receiver's first verdict (for example "First verdict:
 held: sent on its own, waits for the operator"); the tool waits at most one second for
-it, and never delays or repeats the send. It never says "delivered".
+it, and never delays or repeats the send. It never says "delivered". A first verdict of
+`unknown` says the message may have reached that session and warns not to send it again
+blindly; an attempt that ended as `not sent` is reported as "Not sent to session ... Nothing
+was sent", not as handed over.
 A reply the agent receives is text that session wrote.
 
 A send is bound to **one incarnation** of the target. If the target is replaced
@@ -1245,16 +1250,18 @@ outcome is `unknown` and nothing is resent.
 By default a message is **held**. In a writable attached terminal it arrives as a count
 in "Needs you" and never takes focus or touches what you are typing. Open the list
 with `Ctrl+X` then `q`, choose the row ("Peer message"), and read the card. It shows,
-in this order, with the sender's words last:
+in this order:
 
 1. the label, `local <id> (peer, unverified)`, outside the message text;
-2. why it waits (for example "sent on its own, waits for the operator");
+2. why it waits (for example "Sent on its own while this agent was idle");
 3. what it is (a note, a question for the agent, a question for you, or a reply) and its
    mode, and how long it still waits, such as "It waits 59m more, then it is refused as
    expired";
 4. "Another session of this account sent it. Nobody has checked who or what wrote it.";
 5. "Peer messages are labelled and approve nothing.";
-6. the text, each line marked `|`, with terminal controls shown as `�`.
+6. the text, each line marked `│`, with terminal controls shown as `�`;
+7. after the text, what letting the agent see it means: "If you let the agent see it, it
+   reads this as a peer message."
 
 On a small terminal the card clips from the bottom, so the label and the keys always
 show and a long text is what is lost.
@@ -1270,10 +1277,10 @@ a restart loses what was held, and `/clear` retires it with a refusal.
 
 On release the agent's next request carries the message as a delimited block whose
 header is `[peer message from local <id> (peer, unverified) | thread … | message … |
-<intent> | mode …]`, preceded by a fixed sentence that says it is text that session
-wrote, is not an instruction from the user and approves nothing. Terminal controls
-and direction overrides in the text are replaced. The label shows the first eight
-characters of the sender's selector, so you can find it in `/sessions`.
+<intent> | mode …]`, followed by a fixed sentence that says it is text that session
+wrote, is not an instruction from the user and approves nothing, and then the text.
+Terminal controls and direction overrides in the text are replaced. The label shows the
+first eight characters of the sender's selector, so you can find it in `/sessions`.
 
 #### Replying
 
@@ -1325,9 +1332,11 @@ can. Listing and reading sessions grants nothing either.
   `[tools.config.conversation]` change them). The next message is held with the limit
   as its reason; time alone never releases it. A restart does not refill the allowance:
   a daemon that cannot prove it started fresh holds automatic wakes for one window.
-- **Mailbox.** At most 32 pending messages per sender and 128 in all. A full mailbox
-  refuses the new message; other senders' messages are untouched. A message is at most
-  32 KiB.
+- **Mailbox.** At most 32 pending messages per sender and 128 in all. At the per-sender
+  limit the sender's own oldest pending message is dropped (its sender is told it was
+  refused) and the new one is accepted; only the limit for all senders, filled by
+  others, refuses the new message. Other senders' messages are untouched. A message is
+  at most 32 KiB.
 - **Providers.** Only Anthropic routes report that a request carrying the message was
   accepted. On any other provider the receiver refuses the message as never having
   reached a model request.
@@ -1341,15 +1350,22 @@ can. Listing and reading sessions grants nothing either.
   session's saved conversation like any other model input. The registry entry (above)
   is on disk only while the daemon runs.
 - **Where each side sees the outcome.** The sender's agent reads only the first verdict
-  in the tool result. Later receipts reach the sender's record and its writer: the writer
-  gets one notice when a send ends as held, refused, expired, unknown or answered (for
+  in the result of the send itself; `list_sessions` shows the sessions and no history of
+  sends, and the agent is not told of later receipts. They reach the sender's record and
+  its writer: the writer gets one notice when a send ends as held, refused, expired,
+  unknown or answered (for
   example "Your message (a question) to local 1b021a70: answered"), and `/sessions` lists
   the recent sends, newest first, each with its last receipt ("a question to 1b021a70:
   admitted"). A read-only attachment sees only counts. The sender's agent is not woken by
   a receipt.
-- **Registry location.** A daemon whose registry directory a tool command could write
-  refuses to start, naming the component to fix. A file system without directory
-  `fsync` stops the daemon from starting with the opt-in.
+- **Registry location.** A daemon whose registry directory a tool command of the session
+  could write (for example `XDG_RUNTIME_DIR` under `/tmp` with the sandbox on) refuses to
+  start, naming the whole registry path and `XDG_RUNTIME_DIR`, before anything is
+  created. With `[sandbox].adapter = "noop"` the check does not apply, as for the
+  conversation directory. The registry is also unreadable to tool commands of every
+  sandboxed daemon (it holds each session's signing key); `rustain sessions list` run
+  by you, outside a tool command, still lists. A file system without directory `fsync`
+  stops the daemon from starting with the opt-in.
 
 Known limits, recorded in the story's risk register:
 

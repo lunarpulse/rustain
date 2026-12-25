@@ -27,6 +27,10 @@ pub struct HostPaths {
     pub cache_dirs: Vec<PathBuf>,
     /// rustain's credential store: `data_dir()/auth.json`.
     pub credential_files: Vec<PathBuf>,
+    /// Directories no tool command may read that are not credentials: the same-user session
+    /// registry. They are denied like `[sandbox].deny_read` entries, so an unprotectable one
+    /// raises no credential alarm and touches neither the OAuth nor the tool-output checks.
+    pub private_dirs: Vec<PathBuf>,
 }
 
 impl HostPaths {
@@ -96,9 +100,10 @@ impl HostPaths {
         }
         // Story 27.1: the same-user session registry holds every session's signing seed.
         // A tool child that could read one could speak as that session while it lives.
+        let mut private_dirs = Vec::new();
         #[cfg(target_os = "linux")]
         if let Ok(base) = crate::adapters::local_sessions::registry::base_path() {
-            credential_files.push(base);
+            private_dirs.push(base);
         }
         Self {
             home,
@@ -106,6 +111,7 @@ impl HostPaths {
             device_files,
             cache_dirs,
             credential_files,
+            private_dirs,
         }
     }
 }
@@ -1307,11 +1313,13 @@ fn deny_candidates(
     host: &HostPaths,
 ) -> Result<Vec<PathBuf>, String> {
     let credentials = host.credential_files.iter().cloned();
+    let private = host.private_dirs.iter().cloned();
     let configured = config
         .deny_read
         .iter()
         .map(|p| expand(p, workspace, host.home.as_deref()));
     credentials
+        .chain(private)
         .chain(configured)
         .map(|path| physical_path(&path))
         .collect()
@@ -1348,11 +1356,12 @@ fn deny_set(
     let mut unprotected: Vec<PathBuf> = Vec::new();
     let mut credentials_exposed = false;
     let credentials = host.credential_files.iter().map(|p| (p.clone(), true));
+    let private = host.private_dirs.iter().map(|p| (p.clone(), false));
     let configured = config
         .deny_read
         .iter()
         .map(|p| (expand(p, workspace, host.home.as_deref()), false));
-    for (path, credential) in credentials.chain(configured) {
+    for (path, credential) in credentials.chain(private).chain(configured) {
         let path = canonical_or_lexical(&path);
         if writable_roots.iter().any(|root| path.starts_with(root)) {
             credentials_exposed |= credential;
@@ -1744,9 +1753,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_session_registry_is_in_the_tool_child_deny_set() {
+    fn the_session_registry_is_denied_for_reading_but_is_not_a_credential() {
         let base = crate::adapters::local_sessions::registry::base_path().unwrap();
-        assert!(HostPaths::detect().credential_files.contains(&base));
+        let host = HostPaths::detect();
+        assert!(host.private_dirs.contains(&base));
+        assert!(!host.credential_files.contains(&base));
+    }
+
+    /// A registry that cannot be protected (it lies under a writable root) is reported as an
+    /// unprotected path, never as an exposed credential store.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unprotectable_registry_raises_no_credential_alarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let registry = workspace.join("run").join("rustain").join("sessions");
+        let host = HostPaths {
+            private_dirs: vec![registry.clone()],
+            ..HostPaths::default()
+        };
+        let config = crate::domain::models::SandboxConfig::default();
+        let (writable, _) = writable_set(&config, &workspace, &host);
+        let (_, unprotected, credentials_exposed) = deny_set(&config, &workspace, &host, &writable);
+        assert!(unprotected.contains(&canonical_or_lexical(&registry)));
+        assert!(!credentials_exposed);
     }
 
     /// A registry in the account's runtime directory is not tool-writable, so the opt-in
@@ -1961,6 +1992,7 @@ mod tests {
             device_files: vec![PathBuf::from("/dev/null")],
             cache_dirs: vec![home.join(".cache"), home.join(".npm")],
             credential_files: vec![data.join("auth.json")],
+            private_dirs: vec![],
         }
     }
 
@@ -2494,6 +2526,7 @@ mod tests {
                 device_files: vec![PathBuf::from("/dev/null")],
                 cache_dirs: vec![],
                 credential_files: vec![],
+                private_dirs: vec![],
             },
             inject_not_enforced: false,
             macos: Default::default(),
