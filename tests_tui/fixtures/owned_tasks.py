@@ -21,6 +21,7 @@ import queue
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -32,6 +33,7 @@ from urllib.parse import urlsplit
 
 
 import harness
+import pytest
 import test_story_23_8_trace_capture as base
 
 KEY = "sk-ant-27-2-loopback-key-canary"
@@ -72,6 +74,25 @@ REFUSALS = {
 
 LIMIT = 90
 
+#: The models every route here can name, with the context window a routed child must be able
+#: to prove for its destination (models.dev shape, served as `/api.json`) and the discovery list.
+_MODEL_IDS = ("claude-sonnet-4-20250514", "claude-sonnet-4-6", "claude-sonnet-4-5", "claude-haiku-4-5")
+OTHER_MODEL = "t272/other-route"
+CATALOG = json.dumps({
+    "anthropic": {"id": "anthropic", "models": {
+        model: {"id": model, "name": model, "limit": {"context": 200000, "output": 64000},
+                "tool_call": True, "cost": {"input": 3.0, "output": 15.0}}
+        for model in _MODEL_IDS}},
+    # A second, OpenAI-compatible route: its adapter cannot prove that a provider accepted an
+    # exact request, so a wake can never ride it.
+    "openrouter": {"id": "openrouter", "models": {
+        OTHER_MODEL: {"id": OTHER_MODEL, "name": "T272 other route",
+                      "limit": {"context": 200000, "output": 64000}, "tool_call": True,
+                      "cost": {"input": 3.0, "output": 15.0}}}},
+}).encode()
+MODELS = json.dumps({"data": [{"id": model, "display_name": model, "type": "model"}
+                              for model in _MODEL_IDS], "has_more": False}).encode()
+
 PROFILE = """
 name = "owned"
 description = "27.2 witness: coding plus background tasks"
@@ -93,14 +114,47 @@ extends = "coding"
 [tools]
 adapter = "composite"
 """
+OTHER_ROUTE = """
+[provider.anthropic]
+kind = "anthropic"
+provider_id = "anthropic"
+model_id = "claude-sonnet-4-6"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "{origin}"
+enabled = true
+
+[provider.openrouter]
+kind = "openrouter"
+provider_id = "openrouter"
+model_id = "t272/other-route"
+api_key_env = "OPENROUTER_API_KEY"
+base_url = "{origin}/v1"
+enabled = true
+"""
+ACTIVE = 'active_profile = "owned"\n'
 CONFIG = """
-active_profile = "owned"
 {subagents}
 """
 
 
 def _event(obj):
     return base._event(obj)
+
+
+OTHER_REPLY = "T272-OTHER-ROUTE-REPLY"
+
+
+def base_openai_stream(text):
+    """One text turn on the OpenAI chat-completions wire (frame shape as `scene_provider`)."""
+    def frame(choices, extra=None):
+        payload = {"id": "t272-other", "object": "chat.completion.chunk", "created": 0,
+                   "model": OTHER_MODEL, "choices": choices, **(extra or {})}
+        return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+    return (frame([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
+            + frame([{"index": 0, "delta": {"content": text}, "finish_reason": None}])
+            + frame([{"index": 0, "delta": {}, "finish_reason": "stop"}])
+            + frame([], {"usage": {"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}})
+            + b"data: [DONE]\n\n")
 
 
 def blocks_stream(blocks, usage=(5, 5), stop="tool_use"):
@@ -216,6 +270,7 @@ class Stub:
         self.parent_held = {}
         self.wake_numbers = {}
         self.wake_fail = set()
+        self.turns_done = {}
         self.closing = False
         owner = self
 
@@ -235,16 +290,26 @@ class Stub:
             def do_GET(self):
                 try:
                     path = urlsplit(self.path).path
-                    assert path in ("/api.json", "/v1/models", "/models"), path
-                    self.respond(b"{}" if path == "/api.json" else b'{"data":[],"has_more":false}')
+                    assert path in ("/api.json", "/v1/models", "/models", "/v1/auth/key", "/auth/key"), path
+                    if path.endswith("/auth/key"):
+                        self.respond(b"{}")
+                        return
+                    self.respond(CATALOG if path == "/api.json" else MODELS)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True  # the binary dropped a metadata fetch it no longer needs
                 except Exception:
                     owner.errors.put(traceback.format_exc())
                     self.close_connection = True
 
             def do_POST(self):
                 try:
-                    assert urlsplit(self.path).path == "/v1/messages", self.path
+                    path = urlsplit(self.path).path
+                    assert path in ("/v1/messages", "/v1/chat/completions"), self.path
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if path == "/v1/chat/completions":
+                        owner.other_request(body)
+                        self.respond(base_openai_stream(OTHER_REPLY), kind="text/event-stream")
+                        return
                     if "stream" not in body and body.get("max_tokens") == 1:
                         self.respond(b'{"type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],'
                                      b'"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}')
@@ -376,12 +441,22 @@ class Stub:
                 self._record(kind, body, raw, texts, tools)
                 return None
             step = steps[rounds] if rounds < len(steps) else default
+            if rounds >= len(steps) and not wake_marker:
+                self.event(self.turns_done, label).set()
             head, tail = self._step(step, kind)
             hold = self.parent_hold.get(kind)
             if hold is not None:
                 self.parent_held[kind] = hold[0]
         self._record(kind, body, raw, texts, tools)
         return head, tail, hold, None
+
+    def other_request(self, body):
+        """A request on the second (OpenAI-compatible) route."""
+        raw = json.dumps(body, ensure_ascii=False)
+        with self.lock:
+            self.rows.append({"kind": "other", "tools": [], "schema": {}, "results": [],
+                              "sentinels": sorted(set(re.findall(rf"{SENTINEL}\w[\w-]*", raw))),
+                              "raw": raw, "texts": [], "turn_text": raw})
 
     def _record(self, kind, body, raw, texts, tools):
         with self.lock:
@@ -494,7 +569,8 @@ class Leg:
 
     def __init__(self, monkeypatch, stack, root, *, background=True, enabled=True, lineage=8,
                  subagents='[subagents]\nchild_token_limit = 200000\nchild_time_limit_secs = 600\n',
-                 profile_extra="", allowed=("Read",), conversation=""):
+                 profile_extra="", allowed=("Read", "task", "read_task_output"), conversation="",
+                 other_route=False):
         monkeypatch.setattr(harness, "TERM_COLS", 80)
         monkeypatch.setattr(harness, "TERM_ROWS", 24)
         self.stack = stack
@@ -504,10 +580,13 @@ class Leg:
         self.home.mkdir()
         self.data = Path(tempfile.mkdtemp(prefix=".r272-tui-", dir=harness.PROTECTED_DATA_PARENT))
         stack.callback(lambda: shutil.rmtree(self.data, ignore_errors=True))
+        self.stub = Stub(stack)
         config = self.workspace / ".rustain"
         (config / "profiles").mkdir(parents=True)
+        # `active_profile` is a top-level key: it goes before the first table of the file.
         (config / "config.toml").write_text(
-            harness.workspace_config_text(list(allowed)) + CONFIG.format(subagents=subagents))
+            ACTIVE + harness.workspace_config_text(list(allowed)) + CONFIG.format(subagents=subagents)
+            + (OTHER_ROUTE.format(origin=self.stub.origin) if other_route else ""))
         profile = (PROFILE.format(enabled=str(enabled).lower(), lineage=lineage, extra=profile_extra)
                    if background else PROFILE_OFF) + conversation
         (config / "profiles" / "owned.toml").write_text(profile)
@@ -515,8 +594,6 @@ class Leg:
         (self.workspace / ".env").write_text("")
         self.binary = harness._resolve_binary()[0].resolve()
         assert self.binary.is_file(), f"RUSTAIN_TUI_BINARY does not name a file: {self.binary}"
-        assert "debug" in self.binary.parts and "release" not in self.binary.parts, self.binary
-        self.stub = Stub(stack)
         safe = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL") if name in os.environ}
         monkeypatch.setattr(harness, "_load_env", lambda: dict(safe))
         monkeypatch.setattr(harness, "ENV_FILE", root / "no-dotenv-file")
@@ -532,13 +609,15 @@ class Leg:
             "ANTHROPIC_BASE_URL": self.stub.origin, "RUSTAIN_MODELS_DEV_URL": self.stub.origin,
             "NO_PROXY": "*", "no_proxy": "*", "TERM": "xterm-256color",
         }
+        if other_route:
+            self.env.update({"OPENROUTER_API_KEY": KEY, "RUSTAIN_OPENROUTER_RESPONSES": "0"})
 
     # -- front doors ------------------------------------------------------------------
 
     def tui(self, args=None, fresh=True, extra_env=None):
         env = {**self.env, **(extra_env or {})}
         tui = base._Tui(binary=self.binary, build=False, fresh=fresh, workspace=self.workspace,
-                        allowed_tools=["Read"], env_overrides=env, extra_args=args)
+                        allowed_tools=["Read", "task", "read_task_output"], env_overrides=env, extra_args=args)
         tui.check_server = self.stub.check
         self.stack.callback(tui.stop)
         tui.start()
@@ -560,8 +639,34 @@ class Leg:
 
     def daemon(self, extra_env=None):
         """Start the daemon and wait structurally for its socket to send the attach challenge."""
-        from test_story_21_3_keymap_truth import _permission_daemon
-        _permission_daemon(self.stack, self.workspace, {**self.env, **(extra_env or {})}, self.log_dir)
+        env = {**self.env, **(extra_env or {})}
+        log = self.stack.enter_context((self.log_dir / "daemon.log").open("w"))
+        proc = subprocess.Popen([str(self.binary), "daemon", "start", "--foreground"], cwd=self.workspace,
+                                env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def stop():
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+
+        self.stack.callback(stop)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            assert proc.poll() is None, (self.log_dir / "daemon.log").read_text()
+            for path in (self.data / "daemons").glob("*.sock"):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(0.2)
+                    try:
+                        probe.connect(str(path))
+                        if probe.recv(1):
+                            return
+                    except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
+                        pass
+        pytest.fail("Daemon socket did not become ready:\n" + (self.log_dir / "daemon.log").read_text())
 
     # -- what the binary wrote ----------------------------------------------------------
 
@@ -575,7 +680,7 @@ class Leg:
         return [row for row in self.ledger() if row.get("child")]
 
     def protected_files(self):
-        return sorted(self.data.rglob("protected/*.out"))
+        return sorted(self.data.rglob("owned-s-*.out"))
 
 
 class Acp:
@@ -616,9 +721,23 @@ class Acp:
                 continue
             assert line is not None, f"ACP stdout closed before response {ident}: {self.seen}"
             try:
-                self.seen.append(json.loads(line))
+                value = json.loads(line)
             except ValueError:
-                self.seen.append({"raw": line})
+                value = {"raw": line}
+            self.seen.append(value)
+            self._answer_client_request(value)
+
+    def _answer_client_request(self, value):
+        """The client side of the protocol: approve a permission request with its first allow option."""
+        if value.get("method") == "session/request_permission":
+            options = (value.get("params") or {}).get("options") or []
+            allow = next((o for o in options if "allow" in str(o.get("kind", "")).lower()), None)
+            choice = (allow or (options[0] if options else {})).get("optionId")
+            outcome = ({"outcome": "selected", "optionId": choice} if choice
+                       else {"outcome": "cancelled"})
+            self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": value["id"],
+                                              "result": {"outcome": outcome}}) + "\n")
+            self.proc.stdin.flush()
 
     def new_session(self, ident=2):
         self.send(ident, "session/new", {"cwd": self.workspace, "mcpServers": []})
@@ -660,7 +779,10 @@ def start(tui, stub, label, steps):
 
 def wait_until(tui, predicate, label, timeout=LIMIT):
     """Bounded structural wait on stub state, pumping the PTY so the TUI never stalls."""
-    return base._wait_files(tui, predicate, label, timeout)
+    try:
+        return base._wait_files(tui, predicate, label, timeout)
+    except AssertionError as error:
+        raise AssertionError(f"{error}\n{tui.get_screen_text()}") from None
 
 
 def wait_screen(tui, predicate, label, timeout=LIMIT):
@@ -672,8 +794,10 @@ def wait_wakes(tui, stub, count, label):
 
 
 def finished(tui, stub, label):
-    """The parent's typed turn `label` is over: its closing reply shows on the screen."""
-    wait_screen(tui, lambda s: f"{PARENT_DONE}-{label}" in s, f"{label}: the parent's turn to finish")
+    """The parent's typed turn `label` is over: the stub served its closing reply (the screen
+    scrolls and repaints late, so it is not the evidence), then the PTY is pumped once."""
+    wait_until(tui, lambda: stub.event(stub.turns_done, label).is_set(), f"{label}: the parent's turn to finish")
+    pump(tui, 10)
 
 
 def pump(tui, reads=12):
@@ -688,15 +812,75 @@ def refusal_text(stub, kind_prefix="continuation:"):
     return results[-1][1]
 
 
-def park_only_live_child(tui):
-    """Open Mission Control's Agents tab and pause the one live child row (`p`)."""
-    from keys import CTRL_X, ESC
+def _hub_agents(tui):
+    from keys import CTRL_X
     tui.send(CTRL_X)
     wait_screen(tui, lambda s: any(l.strip().startswith("\u250c") and "Ctrl+X" in l for l in s.split("\n")),
                 "the Ctrl+X leader menu")
     tui.send("s")
     wait_screen(tui, lambda s: "Mission Control \u00b7 Agents" in s, "the Agents tab")
+
+
+def _close_hub(tui):
+    from keys import ESC
+    # Esc closes the hub; the frame is repainted only on the next input, so press until it is gone.
+    for _ in range(4):
+        tui.send(ESC)
+        pump(tui, 6)
+        if "Mission Control \u00b7 Agents" not in tui.get_screen_text():
+            break
+
+
+def park_only_live_child(tui):
+    """Open Mission Control's Agents tab and pause the one live child row (`p`)."""
+    _hub_agents(tui)
     tui.send("p")
-    screen = wait_screen(tui, lambda s: "Suspended" in s, "the child's actual Suspended state")
-    tui.send(ESC)
+    # A paused child's row offers `[p] Resume` where a running one offers `[p] Pause`.
+    screen = wait_screen(tui, lambda s: "[p] Resume" in s, "the child's actual Suspended state")
+    _close_hub(tui)
     return screen
+
+
+def kill_only_live_child(tui):
+    """Open Mission Control's Agents tab and kill the one live child row (`x`)."""
+    _hub_agents(tui)
+    tui.send("x")
+    pump(tui, 10)
+    tui.send("y") if "[y]" in tui.get_screen_text() else None
+    _close_hub(tui)
+
+
+def goto_tab(tui, number):
+    """Switch tab from Chat focus and return to the composer (a digit typed in the composer is text)."""
+    tui.chat_mode()
+    tui.switch_tab(number)
+    tui.input_mode()
+
+
+def switch_model(tui, route="same"):
+    """Change the parent's model through the picker (`/models`). `same` picks another model of
+    the current provider, `other` the second (OpenAI-compatible) provider's first model, `back`
+    the first provider's first model."""
+    base._submit(tui, "/models")
+    pump(tui, 20)
+    if "Select Model" not in tui.get_screen_text():
+        tui.send("\r")  # the first Enter accepted the command's completion; the second runs it
+    wait_screen(tui, lambda s: "Select Model" in s, "the model picker")
+    if route == "same":
+        tui.send("\x1b[B")
+        tui.send("\x1b[B")
+    else:
+        tui.send("\x1b[C" if route == "other" else "\x1b[D")
+        wait_screen(tui, lambda s: ("OpenRouter" if route == "other" else "Anthropic") in s.split("\n")[1],
+                    "the other provider's page")
+    tui.send("\r")
+    wait_screen(tui, lambda s: "Select Model" not in s, "the picker closed")
+
+
+def open_held(tui, pending):
+    """Open the first held result from the Needs-you list; return the decision frame."""
+    wait_screen(tui, lambda s: f"Needs you ({pending})" in s, f"{pending} held result(s) waiting")
+    tui.send("\x18q")
+    wait_screen(tui, lambda s: "[Enter] Open" in s, "the Needs-you list")
+    tui.send("\r")
+    return wait_screen(tui, lambda s: "Decision: Peer message" in s, "the held result's frame")

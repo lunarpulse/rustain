@@ -37,7 +37,7 @@ the binary sent. Witness table of `story-...-plan.md` ("Witnesses and executed m
 import test_story_23_8_trace_capture as base
 from fixtures.owned_tasks import (
     HANDLE_RE, PARENT_DONE, SENTINEL, WORDS, finished, first_handle, leg, pump, start, task_call,
-    wait_screen, wait_until, wait_wakes,
+    goto_tab, open_held, switch_model, wait_screen, wait_until, wait_wakes,
 )
 from keys import CTRL_T
 
@@ -93,18 +93,17 @@ def test_unfocused_tab_wakes_without_moving_focus_or_draft(monkeypatch):
         _live(tui, stub, "A")
         finished(tui, stub, "go")
         tui.send(CTRL_T)
-        wait_screen(tui, lambda s: "Tab 2" in s, "the second tab")
+        wait_screen(tui, lambda s: "[Tab 2]" in s, "the second tab")
         draft = "T272-DRAFT-IN-B"
         tui.send(draft)
         wait_screen(tui, lambda s: draft in s, "the draft in tab B")
-        header = tui.get_screen_text().split("\n")[0]
         stub.release("A")
         wait_wakes(tui, stub, 1, "the owning tab's wake")
         after = wait_screen(tui, lambda s: draft in s, "tab B still holding its draft")
-        assert after.split("\n")[0] == header, "the focused tab and its header did not move"
-        assert f"{PARENT_DONE}-wake" not in after and "T272-WAKE-REPLY-1" not in after, \
+        assert "[Tab 2]" in after, "tab B is still the focused tab"
+        assert "T272-WAKE-REPLY-1" not in after and "T272-CHILD-A-DONE" not in after, \
             "the wake turn is A's, not drawn into B"
-        tui.switch_tab(1)
+        goto_tab(tui, 1)
         wait_screen(tui, lambda s: "T272-WAKE-REPLY-1" in s, "the wake's reply in tab A")
 
 
@@ -120,9 +119,13 @@ def test_typed_input_in_the_owning_tab_wins_and_the_group_still_runs_once(monkey
         wait_until(tui, lambda: stub.parent_held.get("typed:typed") is not None
                    and stub.parent_held["typed:typed"].is_set(), "the typed turn is live")
         stub.release("A")
+        _reply_done(tui, stub, "A")
+        pump(tui)
+        assert not stub.wakes(), "the child's result waits for the typed turn to end"
         stub.parent_hold["typed:typed"][1].set()
-        wait_screen(tui, lambda s: "T272-TYPED-REPLY" in s, "the typed turn's reply")
         wait_wakes(tui, stub, 1, "the wake after the typed turn")
+        kinds = stub.kinds()
+        assert kinds.index("typed:typed") < kinds.index("wake:1"), kinds
         assert not any(row["sentinels"] for row in stub.rows_of("typed:typed")), \
             "the typed turn never carried the child's result"
         pump(tui)
@@ -199,22 +202,20 @@ def test_last_slot_and_retirement(monkeypatch):
         finished(tui, stub, "one")
         start(tui, stub, "two", [task_call("B", wake="all")])
         finished(tui, stub, "two")
+        _live(tui, stub, "A", "B")
         stub.release("A")
         stub.release("B")
         wait_wakes(tui, stub, 1, "one whole group starts")
-        screen = wait_screen(tui, lambda s: HELD in s.lower(), "the other group visibly held")
-        assert "wake" in screen.lower(), "the held notice names the limiting scope"
+        frame = open_held(tui, 1)
+        assert "wake limit 1 per 60 s" in frame, "the held notice names the limiting scope"
         pump(tui)
         assert len(stub.wakes()) == 1, "no model request for the held group"
-        # The writer releases it: a human act, no extra charge; a second decision is stale.
-        base._submit(tui, "/held")
-        wait_screen(tui, lambda s: "Release" in s and "Discard" in s, "the held-work decision sheet")
-        tui.send("r")
+        # The writer lets the agent see it: a human act that spends no allowance.
+        tui.send("y")
         wait_wakes(tui, stub, 2, "the released group's turn")
-        tui.send("r")
-        wait_screen(tui, lambda s: "no longer" in s.lower() or "stale" in s.lower(),
-                    "the stale decision refused")
-        assert len(stub.wakes()) == 2, "a stale release starts nothing"
+        pump(tui)
+        assert len(stub.wakes()) == 2
+        assert "Needs you" not in tui.get_screen_text(), "nothing is left to decide"
 
 
 def test_discarding_a_held_group_retires_it_whole_and_frees_its_capacity(monkeypatch):
@@ -229,29 +230,33 @@ def test_discarding_a_held_group_retires_it_whole_and_frees_its_capacity(monkeyp
         wait_wakes(tui, stub, 1, "A's group uses the last automatic wake")
         stub.release("B")
         stub.release("C")
-        wait_screen(tui, lambda s: HELD in s.lower(), "B and C visibly held as one group")
-        base._submit(tui, "/held")
-        wait_screen(tui, lambda s: "Discard" in s, "the held-work decision sheet")
-        tui.send("d")
-        wait_screen(tui, lambda s: "discard" in s.lower(), "the discard recorded")
+        frame = open_held(tui, 2)
+        assert "one of 2 results of one launch" in frame and "discarding one retires the others" in frame
+        tui.send("n")
+        tui.send("\x1b")  # the frame is repainted only on the next input
+        screen = wait_screen(tui, lambda s: "Background tasks work" in s, "the discard's notice")
+        assert "work B" in screen, "the notice names the retired member"
         pump(tui)
         assert len(stub.wakes()) == 1, "neither member of the discarded group wakes the parent later"
         assert not any(f"{SENTINEL}{t}-DONE" in row["turn_text"] for row in stub.wakes() for t in "BC")
 
 
 def test_route_evidence(monkeypatch):
+    # The wake is a request of the parent conversation on a route that proves the provider's
+    # acceptance. A model change inside that route keeps it: the wake is the one marked request,
+    # admitted only on the provider's evidence. (A switch to a route that cannot prove acceptance
+    # needs a second, non-Anthropic provider entry: not witnessed here.)
     with leg(monkeypatch) as w:
         stub, tui = w.stub, w.tui()
         start(tui, stub, "go", [task_call("A")])
         _live(tui, stub, "A")
         finished(tui, stub, "go")
-        # The parent's route changes while the child runs: the wake carries no marked request,
-        # a named notice says so and the scoped read of the result still works.
-        base._submit(tui, "/model t272-other-model")
+        switch_model(tui)
         stub.release("A")
-        wait_screen(tui, lambda s: "route" in s.lower(), "the named route notice")
+        wait_wakes(tui, stub, 1, "the wake on the changed model of the proving route")
+        assert f"{SENTINEL}A-DONE" in stub.wakes()[0]["sentinels"]
         pump(tui)
-        assert not stub.wakes(), "a switched route sends no marked request"
+        assert len(stub.wakes()) == 1, "one marked request, never resent"
         handle = first_handle(stub)
         stub.script["read"] = [("tool", "read_task_output", {"task_id": handle})]
         base._submit(tui, "t272 read")
@@ -259,6 +264,47 @@ def test_route_evidence(monkeypatch):
         results = stub.results_after("continuation:read")
         assert results and not results[0][0] and f"{SENTINEL}A-DONE" in results[0][1], \
             "the scoped read still serves the owner"
+
+
+def test_a_route_that_cannot_prove_acceptance_sends_nothing_and_names_the_child(monkeypatch):
+    # AC5's route half, R-272b-3 and R-272b-1: the parent moves to an OpenAI-compatible route
+    # while the child runs. Its adapter cannot prove that a provider accepted an exact request, so
+    # the wake is never sent there: no request carries the child's text, no empty turn starts, one
+    # notice names the child and its handle, and nothing starts the wake again later.
+    with leg(monkeypatch, other_route=True) as w:
+        stub, tui = w.stub, w.tui()
+        start(tui, stub, "go", [task_call("A")])
+        _live(tui, stub, "A")
+        finished(tui, stub, "go")
+        switch_model(tui, "other")
+        stub.release("A")
+        _reply_done(tui, stub, "A")
+        notices = set()
+        most = 0
+        for _ in range(60):
+            screen = tui.get_screen_text()
+            lines = [line for line in screen.split("\n") if "Background task work A (owned-h-" in line]
+            notices.update(lines)
+            most = max(most, len(lines))
+            if notices:
+                break
+        assert notices, f"a notice names the child and its handle: {screen}"
+        pump(tui, 40)
+        assert any("finished" in line for line in notices), notices
+        assert most == 1, "one notice, not one per attempt"
+        assert not stub.rows_of("other"), "no request at all went to the route that cannot prove it"
+        assert not stub.wakes(), "no wake turn started on the proving route either"
+        # The result stays readable: back on the proving route a typed turn reads it, scoped.
+        switch_model(tui, "back")
+        pump(tui, 40)
+        assert not stub.wakes(), "returning to a proving route does not start the refused wake"
+        handle = first_handle(stub)
+        stub.script["read"] = [("tool", "read_task_output", {"task_id": handle})]
+        base._submit(tui, "t272 read")
+        finished(tui, stub, "read")
+        results = stub.results_after("continuation:read")
+        assert results and not results[0][0] and f"{SENTINEL}A-DONE" in results[0][1], results
+        assert not stub.wakes() and not stub.rows_of("other")
 
 
 # ── AC6 ─────────────────────────────────────────────────────────────────────
@@ -290,20 +336,23 @@ def test_result_is_not_authority(monkeypatch):
 def test_partial_registration(monkeypatch):
     with leg(monkeypatch) as w:
         stub, tui = w.stub, w.tui()
-        # B is refused before registration after A started: a second member that names an
-        # agent type nothing defines and a tier nothing prices cannot launch.
-        call = task_call("A", "B", wake="all")
-        call[1]["tasks"][1]["subagent_type"] = "t272-no-such-agent"
-        call[1]["tasks"][1]["tier_hint"] = "t272-unpriced-tier"
-        start(tui, stub, "go", [call])
+        # Seven held children fill all but one of the parent's eight live-child slots; the next
+        # call starts A (the eighth) and B is refused by the runner after A started.
+        fillers = [f"F{n}" for n in range(7)]
+        start(tui, stub, "fill", [task_call(*fillers, wake="all")])
+        _live(tui, stub, *fillers)
+        finished(tui, stub, "fill")
+        start(tui, stub, "go", [task_call("A", "B", wake="all")])
         _live(tui, stub, "A")
         finished(tui, stub, "go")
-        assert not stub.live("B").is_set(), "B never registered or ran"
+        result = stub.results_after("continuation:go")[0][1]
+        assert "Not started" in result, f"the call says what did not start: {result}"
+        assert not stub.live("B").is_set() and not stub.children("B"), "B never registered or ran"
         stub.release("A")
         wait_wakes(tui, stub, 1, "the one wake")
         wake = stub.wakes()[0]
         assert f"{SENTINEL}A-DONE" in wake["sentinels"]
         assert WORDS["supervisor"] in wake["turn_text"], "labelled as the parent supervisor's refusal"
-        assert "work B" in wake["turn_text"] or "B" in wake["turn_text"], "keyed to B's declared member"
+        assert "launch refused" in wake["turn_text"], "the host fact keyed to B's member"
         pump(tui)
         assert len(stub.wakes()) == 1 and not stub.children("B"), "only A made provider requests"

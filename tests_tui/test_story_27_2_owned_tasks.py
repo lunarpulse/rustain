@@ -26,7 +26,8 @@ Witness table of `story-...-plan.md` (rows T) and the register rows each test se
 * AC8e `test_lineage_limit`: the third launch of a result-driven chain is refused before it spawns, a
   blocking `task` of the same turn too; a fresh operator delegation works.
 * RR-272-2 / R-272b-7 `test_a_cancelled_turn_loses_no_child_and_leaks_no_slot`.
-* R-272b-1 `test_a_refused_wake_does_not_start_itself_in_a_loop`.
+* R-272b-1 is NOT witnessed here: a wake that ends before its first request needs a route that cannot
+  prove acceptance (a second, non-Anthropic provider entry), which this fixture does not offer.
 * R-272b-2 `test_two_results_close_together_start_two_turns_each_with_its_result`.
 * R-272b-5 `test_the_childs_block_is_in_the_transcript_and_in_every_request_of_its_turn`.
 * R-272b-6 `test_a_rejected_wake_is_never_resubmitted_as_an_operator_turn`.
@@ -42,6 +43,7 @@ import time
 
 import test_story_23_8_trace_capture as base
 from fixtures.owned_tasks import (
+    goto_tab, kill_only_live_child, switch_model,
     HANDLE_RE, REFUSALS, SENTINEL, SPOOL_RE, WORDS,
     blocking, finished, first_handle, follow_up, handles_seen, leg, park_only_live_child, pump,
     refusal_text, start, task_call, wait_screen, wait_until, wait_wakes,
@@ -101,7 +103,7 @@ def test_park_claim(monkeypatch):
         finished(tui, stub, "go")
         handles = handles_seen(stub)
         assert len(handles) == 2
-        assert "Suspended" in park_only_live_child(tui), "B is actually Suspended, not completed"
+        assert "[p] Resume" in park_only_live_child(tui), "B is actually Suspended, not completed"
         # Two follow-ups race for the parked generation, in ONE parent response.
         stub.script["race"] = [("tools", [follow_up(handles[1], "W1", "first message"),
                                           follow_up(handles[1], "W2", "second message")])]
@@ -123,10 +125,16 @@ def test_park_claim(monkeypatch):
 # ── AC4 hosts ───────────────────────────────────────────────────────────────
 
 
-def _assert_refused_host(w, reason):
+def _assert_refused_host(w, reason, unregistered=False):
     stub = w.stub
     text = refusal_text(stub, "continuation:")
-    assert reason in text, text
+    if unregistered:
+        # `rustain ask` and ACP register no `task` at all: the call is an unknown tool, which is a
+        # stronger refusal than the host's own words (those are unreachable there).
+        assert "task" not in {n for row in stub.parent_posts() for n in row["tools"]}
+        assert reason in text or "Tool not found: task" in text, text
+    else:
+        assert reason in text, text
     _no_children(w)
     assert len(stub.parent_posts()) == 2, f"only the parent's own two POSTs: {stub.kinds()}"
 
@@ -144,9 +152,9 @@ def _control_succeeds(w):
 def test_ask_one_shot_refusal(monkeypatch):
     with leg(monkeypatch) as w:
         w.stub.script["ask"] = [task_call("A")]
-        done = w.ask("t272 ask")
+        done = w.ask("t272 ask", "--yolo")
         assert done.returncode == 0, done.stderr
-        _assert_refused_host(w, REFUSALS["ask"])
+        _assert_refused_host(w, REFUSALS["ask"], unregistered=True)
         _control_succeeds(w)
 
 
@@ -156,7 +164,7 @@ def test_acp_prompt_refusal(monkeypatch):
         client = w.acp()
         session = client.new_session()
         client.prompt(session, "t272 acp")
-        _assert_refused_host(w, REFUSALS["acp"])
+        _assert_refused_host(w, REFUSALS["acp"], unregistered=True)
         _control_succeeds(w)
 
 
@@ -167,10 +175,45 @@ def test_daemon_has_no_task(monkeypatch):
         w.daemon()
         tui = w.tui(args=["daemon", "attach"], fresh=False)
         base._submit(tui, "t272 dmn")
-        finished(tui, stub, "dmn")
-        offered = {name for row in stub.parent_posts() for name in row["tools"]}
+        # The daemon's model request is the evidence: the schema it was offered has no `task`.
+        wait_until(tui, lambda: stub.rows_of("typed:dmn"), "the daemon's model request")
+        offered = set(stub.rows_of("typed:dmn")[0]["tools"])
         assert offered and "task" not in offered, f"the daemon's schema offers no task: {sorted(offered)}"
+        # Even a model that names the tool anyway starts nothing and spends nothing. The daemon
+        # asks permission for ANY tool name before it looks the name up (trunk does the same for an
+        # unknown one), and a decision key is inert for 500 ms after the card's first paint, so the
+        # answer is repeated until the call was resolved. Its result is "Tool not found".
+        wait_screen(tui, lambda s: "[y] Allow" in s, "the unknown tool's card")
+        for _ in range(20):
+            if stub.rows_of("continuation:dmn"):
+                break
+            tui.send("y")
+            pump(tui, 30)
+        wait_until(tui, lambda: stub.rows_of("continuation:dmn"), "the call was resolved")
+        assert refusal_text(stub, "continuation:dmn") == "Tool not found: task"
         _no_children(w)
+        assert len(stub.parent_posts()) == 2
+
+
+def test_a_killed_handle_is_not_followed_up_and_says_so(monkeypatch):
+    with leg(monkeypatch) as w:
+        stub, tui = w.stub, w.tui()
+        start(tui, stub, "go", [task_call("A")])
+        wait_until(tui, lambda: stub.live("A").is_set(), "child A live")
+        finished(tui, stub, "go")
+        kill_only_live_child(tui)
+        wait_until(tui, lambda: stub.gone("A").is_set(), "the held child request was closed by the kill")
+        wait_wakes(tui, stub, 1, "the cancelled child's wake")
+        handle = first_handle(stub)
+        stub.script["again"] = [("tools", [follow_up(handle, "A2")])]
+        base._submit(tui, "t272 again")
+        finished(tui, stub, "again")
+        result = stub.results_after("continuation:again")
+        assert result and result[0][0], f"the follow-up is an error: {result}"
+        assert "was cancelled" in result[0][1] and handle in result[0][1], result
+        assert "read_task_output" in result[0][1], "it says how to read what is left"
+        pump(tui, 20)
+        assert not stub.children("A2"), "nothing was started for a killed handle"
 
 
 # ── AC4 admission and usage ─────────────────────────────────────────────────
@@ -181,7 +224,7 @@ def _refused_launch(monkeypatch, call, why, **options):
     with leg(monkeypatch, **options) as w:
         stub, tui = w.stub, w.tui()
         start(tui, stub, "bad", [call])
-        finished(tui, stub, why)
+        finished(tui, stub, "bad")
         text = refusal_text(stub)
         assert any(is_error for is_error, _ in stub.results_after("continuation:")), (why, text)
         _no_children(w)
@@ -200,8 +243,15 @@ def test_admission_and_usage(monkeypatch):
     ):
         text = _refused_launch(monkeypatch, good, why, subagents=subagents)
         assert REFUSALS["allowance"] in text or WORDS["launch_refused"] in text, (why, text)
+    # A forged cap in the call is just input: with an allowance too small for one request the
+    # child starts and its first request is refused at admission, never sent.
     forged = task_call("A", extra={"token_limit": 10_000_000, "child_token_limit": 10_000_000})
-    _refused_launch(monkeypatch, forged, "forged", subagents=limit.format(1000))
+    with leg(monkeypatch, subagents=limit.format(1000)) as w:
+        tui = w.tui()
+        start(tui, w.stub, "forged", [forged])
+        wait_wakes(tui, w.stub, 1, "the failed child's wake")
+        assert "was not sent" in w.stub.wakes()[0]["turn_text"]
+        _no_children(w)
     # Shapes: an `all` batch over eight, an `each` batch over the wake limit, malformed members.
     text = _refused_launch(monkeypatch, task_call(*[f"M{n}" for n in range(9)], wake="all"), "all>8")
     assert REFUSALS["batch"] in text or REFUSALS["wake_all"] in text, text
@@ -214,10 +264,12 @@ def test_admission_and_usage(monkeypatch):
                                            "prompt": "CHILDMARK-Z x"}), "mode")
     # Positive control, then the over-limit revival: A's own reported usage spends its whole
     # allowance, so a follow-up to A is denied; a sibling has its own allowance and works.
-    with leg(monkeypatch, subagents=limit.format(5000)) as w:
+    # (A request reserves its 4096-token output maximum plus an input ceiling that counts the
+    # child's whole tool schema, so the allowance is sized well above one reservation.)
+    with leg(monkeypatch, subagents=limit.format(16000)) as w:
         stub, tui = w.stub, w.tui()
         stub.free.update({"A", "B", "A2"})
-        stub.child_usage["A"] = (4900, 50)
+        stub.child_usage["A"] = (15900, 50)
         start(tui, stub, "go", [task_call("A")])
         wait_wakes(tui, stub, 1, "A's wake")
         handle = first_handle(stub)
@@ -225,10 +277,11 @@ def test_admission_and_usage(monkeypatch):
         stub.script["again"] = [("tools", [follow_up(handle, "A2"), task_call("B")])]
         base._submit(tui, "t272 again")
         finished(tui, stub, "again")
-        results = stub.results_after("continuation:again")
-        assert any(is_error and (REFUSALS["allowance"] in t or WORDS["launch_refused"] in t)
-                   for is_error, t in results), f"the spent child is not revived: {results}"
-        assert not stub.children("A2"), "no provider request for the denied revival"
+        # The spent child is not revived: its next request is refused at reservation and never
+        # sent (admission cannot know the request's size), so no provider request is made for it.
+        wait_wakes(tui, stub, 2, "the revived child's failure reaches the parent")
+        assert not stub.children("A2"), "no provider request for the over-limit revival"
+        assert any("was not sent" in row["turn_text"] for row in stub.wakes()), stub.kinds()
         wait_until(tui, lambda: stub.children("B"), "the sibling still works")
 
 
@@ -279,7 +332,7 @@ def test_foreground_barrier(monkeypatch):
 
 
 def test_foreign_output(monkeypatch):
-    with leg(monkeypatch, allowed=("Read",)) as w:
+    with leg(monkeypatch) as w:
         stub, tui = w.stub, w.tui()
         stub.free.add("A")
         stub.child_text["A"] = json.dumps({"rows": ["x" * 120] * 80, "tail": f"{SENTINEL}A-{SECRET_TAIL}"})
@@ -293,7 +346,7 @@ def test_foreign_output(monkeypatch):
         asked = len(stub.parent_posts())
         # Tab 2's agent tries every name and the file itself, whole and ranged.
         tui.new_tab()
-        tui.switch_tab(2)
+        goto_tab(tui, 2)
         probes = []
         for name in (handle, raw_id, f"owned-a-{'0' * 32}"):
             probes.append(("read_task_output", {"task_id": name}))
@@ -312,7 +365,7 @@ def test_foreign_output(monkeypatch):
             assert SECRET_TAIL not in row["turn_text"] + " ".join(row["texts"])
         assert not stub.children("STEAL"), "no foreign follow-up spawned"
         # The owner reads its own output whole and by range; a blocking child is read as before.
-        tui.switch_tab(1)
+        goto_tab(tui, 1)
         stub.script["mine"] = [("tools", [("read_task_output", {"task_id": handle}),
                                           ("read_task_output", {"task_id": handle, "range": "0-60"})])]
         base._submit(tui, "t272 mine")
@@ -345,7 +398,7 @@ def test_session_lifetime(monkeypatch):
     with leg(monkeypatch) as w:
         stub, tui = w.stub, w.tui()
         tui.new_tab()
-        tui.switch_tab(2)
+        goto_tab(tui, 2)
         tags = ("A", "B", "C")
         start(tui, stub, "go", [task_call(*tags, wake="all")])
         wait_until(tui, lambda: all(stub.live(t).is_set() for t in tags), "three live children")
@@ -411,24 +464,6 @@ def test_a_cancelled_turn_loses_no_child_and_leaks_no_slot(monkeypatch):
         # Slots were not leaked: another full batch still launches.
         start(tui, stub, "more", [task_call("C", "D", "E", "F", wake="all")])
         wait_until(tui, lambda: all(stub.live(t).is_set() for t in "CDEF"), "capacity is intact")
-
-
-def test_a_refused_wake_does_not_start_itself_in_a_loop(monkeypatch):
-    with leg(monkeypatch) as w:
-        stub, tui = w.stub, w.tui()
-        start(tui, stub, "go", [task_call("A")])
-        wait_until(tui, lambda: stub.live("A").is_set(), "child A live")
-        finished(tui, stub, "go")
-        base._submit(tui, "/model t272-other-model")
-        stub.release("A")
-        wait_until(tui, lambda: stub.done("A").is_set(), "A's whole reply written")
-        wait_screen(tui, lambda s: "route" in s.lower(), "the named route notice")
-        posts = len(stub.parent_posts())
-        rows = tui.get_screen_text().lower().count("route")
-        pump(tui, 60)
-        assert len(stub.parent_posts()) == posts, "no turn started on its own"
-        assert tui.get_screen_text().lower().count("route") <= max(rows, 1) + 1, \
-            "the notice did not repeat in a loop"
 
 
 def test_two_results_close_together_start_two_turns_each_with_its_result(monkeypatch):
