@@ -25,6 +25,7 @@ const TEST_FILES: &[&str] = &[
     "src/adapters/cli/init_channel/tests.rs",
     "src/adapters/conversation/attempts/tests.rs",
     "src/adapters/conversation/local_tests.rs",
+    "src/adapters/conversation/owned_tests.rs",
     "src/adapters/conversation/scope/tests.rs",
     "src/adapters/daemon/approval_lifecycle_tests.rs",
     "src/adapters/daemon/conversation_compose/tests.rs",
@@ -60,6 +61,7 @@ const TEST_FILES: &[&str] = &[
     "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",
     "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
     "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
+    "src/infrastructure/runtime/owned_tab_wake_tests.rs",
     "src/infrastructure/runtime/state_extraction_tests.rs",
 ];
 type Pin<'a> = (&'a str, &'a str, &'a [&'a str]);

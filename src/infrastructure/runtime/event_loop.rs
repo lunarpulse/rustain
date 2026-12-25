@@ -720,6 +720,8 @@ pub async fn run(
     // The owner facts of every writable tab's background work: one session per tab and
     // conversation, fenced when the tab closes or its conversation is loaded or replaced.
     let mut owned_sessions = super::turn_driver::OwnedSessions::new(owned_grant);
+    let (mut owned_tabs, mut owned_rx) =
+        super::owned_tab::start(&app_state, workspace_path.clone());
 
     macro_rules! submit_turn {
         (@rec $recording:expr, $track_children:expr, $operator:expr; $text:expr, $images:expr, $synthetic:expr, $activation:expr, $agent:expr, $cancel:expr $(,)?) => {
@@ -1174,6 +1176,19 @@ pub async fn run(
                 || get_subagent_provider(&app_state.agent_core),
             )
             .await;
+        owned_tabs.sync(
+            &tab_manager,
+            super::owned_tab::ActiveView {
+                id: tab_manager.active_tab_id(),
+                conversation: &conversation,
+                streaming: &streaming,
+                queue: &turn_queue,
+            },
+            &turn_lifecycle,
+            &mut owned_sessions,
+            (&*plan_runtime, &state),
+        );
+        owned_tabs.surface_held(&mut state);
         #[cfg(feature = "a2a")]
         synchronize_surface(&mut state, &app_state, &tab_manager, &conversation).await;
         // A finished Visit read applies only when no admitted input is waiting (an already-ready
@@ -1206,6 +1221,19 @@ pub async fn run(
             }
         }
         tokio::select! {
+            // A producer's compose request or the scheduler's start of an owned wake.
+            Some(message) = owned_rx.recv() => {
+                owned_tabs.handle(message, super::owned_tab::StartCtx {
+                    tabs: &mut tab_manager, lifecycle: &mut turn_lifecycle, state: &mut state,
+                    conversation: &mut conversation, streaming: &mut streaming,
+                    session_manager: &mut session_manager, turn_queue: &turn_queue,
+                    pending_save: &mut _pending_save, driver: &turn_driver,
+                    skills: &skill_activator, agents: &agent_activator,
+                    session_root: &app_state.session_cancel, sessions: &mut owned_sessions,
+                    plans: &plan_runtime,
+                }).await;
+                state.needs_redraw = true;
+            }
             // Branch 1: Terminal input (crossterm event stream)
             Some(event_result) = next_terminal_event(
                 &mut terminal_events,
@@ -2916,6 +2944,7 @@ pub async fn run(
                                                     let _ = load_active_tab(&tab_manager, &mut conversation, &mut streaming, &mut session_manager, &mut state, &mut turn_queue);
                                                     // Overwrite the fresh conversation with the loaded one
                                                     conversation = loaded_conv;
+                                                    tab_manager.active_tab_mut().fresh_conversation = false;
                                                     hydrate_visit_deadlines!();
                                                     // G1-P4: flip any Running tasks back to Pending — they were in-flight
                                                     // when the session was saved and must not re-enter Running on reload.
@@ -6888,6 +6917,7 @@ pub async fn run(
     owned_sessions
         .close_all(|| get_subagent_provider(&app_state.agent_core))
         .await;
+    owned_tabs.close_all();
 
     // Story 9.1 P-2: Shutdown MCP child processes before terminal teardown
     #[cfg(feature = "mcp")]

@@ -4,7 +4,7 @@
   "scene": "ask",
   "requires": [1],
   "playbook": {
-    "type": "Tell the hq agent to ask srv how much disk space is free. Allow the hq agent to send, allow peer messages from hq on srv, and allow srv to read its fact file.",
+    "type": "Tell the hq agent to ask srv how much disk space is free. Allow the hq agent to send, allow peer messages from hq on srv, allow srv to read its fact file, and allow the answer from srv on hq.",
     "expect": "The answer arrives by itself and the hq agent continues with it.",
     "proves": "A relayed question reaches the srv agent and its answer comes back without a pull."
   },
@@ -19,6 +19,8 @@
     {"side": "srv", "await": {"kind": "permission_decision", "as": "srv_read", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "decide", "ref": "srv_read", "choice": "allow_once"}},
     {"side": "srv", "await": {"kind": "fact", "as": "disk_free", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "consent_decision", "as": "hq_consent", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "decide", "ref": "hq_consent", "choice": "always_allow"}},
     {"side": "hq", "await": {"kind": "answered", "ref": "disk_ask", "timeout_ms": 30000}}
   ],
   "personas": {

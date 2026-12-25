@@ -55,6 +55,18 @@ impl ProtectedNamespace {
         }
     }
 
+    /// The names of the next attempt of the same logical child: the public handle stays,
+    /// so the owner keeps one handle however many attempts there are; the output file and
+    /// the alias are new and unrelated to the old ones.
+    #[must_use]
+    pub fn renewed(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            alias: named(ALIAS_PREFIX),
+            spool_id: named(SPOOL_PREFIX),
+        }
+    }
+
     pub fn handle(&self) -> &ScopedTaskId {
         &self.handle
     }
@@ -108,6 +120,16 @@ mod tests {
         assert!(a.handle().as_str().starts_with(HANDLE_PREFIX));
         assert!(a.alias().starts_with(ALIAS_PREFIX));
         assert!(a.spool_id().starts_with(SPOOL_PREFIX));
+    }
+
+    #[test]
+    fn a_renewed_namespace_keeps_the_handle_and_nothing_else() {
+        let first = ProtectedNamespace::fresh();
+        let next = first.renewed();
+        assert_eq!(next.handle(), first.handle());
+        assert_ne!(next.alias(), first.alias());
+        assert_ne!(next.spool_id(), first.spool_id());
+        assert!(ProtectedNamespace::is_reserved(next.spool_id()));
     }
 
     #[test]

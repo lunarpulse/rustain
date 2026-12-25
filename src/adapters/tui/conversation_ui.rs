@@ -160,6 +160,9 @@ pub struct ConversationUi {
     /// The standalone TUI: it holds no daemon connection (and so no writer lease) until the
     /// operator first opens a conversation.
     local_front: bool,
+    /// Decisions on held results of this session's own background tasks, for the host that
+    /// holds their mailbox: the card's message and whether the writer released it.
+    owned_decisions: VecDeque<(PeerMessagePayload, bool)>,
 }
 
 /// What the writer's front keeps of its agent's sends to paired peers.
@@ -205,6 +208,7 @@ impl Default for ConversationUi {
             stage: None,
             held_wanted: false,
             local_front: false,
+            owned_decisions: VecDeque::new(),
         }
     }
 }
@@ -255,6 +259,12 @@ pub fn set_writer(state: &mut TuiState, writer: bool) {
 /// until the operator opens a conversation.
 pub fn install_local(state: &mut TuiState) {
     state.conversation.local_front = true;
+}
+
+/// The decisions the writer made on held results of this session's own background tasks since
+/// the last call, in order.
+pub fn take_owned_decisions(state: &mut TuiState) -> Vec<(PeerMessagePayload, bool)> {
+    state.conversation.owned_decisions.drain(..).collect()
 }
 
 /// Frames to put on the daemon connection now (at most one: requests are serial).
@@ -476,6 +486,23 @@ fn refuse_send(state: &mut TuiState, refusal: &ComposeRefusal) {
 /// `y` or `n` on a held card: release or discard exactly that message at the generation the
 /// card was prepared against. A second press while the first is unanswered does nothing.
 pub fn decide(state: &mut TuiState, payload: &PeerMessagePayload, release: bool) {
+    // A result of this session's own background task is decided in this process, by the
+    // host that holds its mailbox: there is no daemon, frame or lease to ask.
+    if peer_message::is_owned_peer(&payload.peer) {
+        // The card and its open frame go now, in this key's own redraw: the host applies the
+        // decision at the top of the loop, after this key was painted, and a screen that
+        // waited for that would keep showing a decided card until the next input. If the
+        // decision is then refused as stale, the host brings the card back.
+        peer_message::remove(
+            state,
+            &peer_message::key_of(&payload.peer, &payload.message),
+        );
+        state
+            .conversation
+            .owned_decisions
+            .push_back((payload.clone(), release));
+        return;
+    }
     let ui = &mut state.conversation;
     if !ui.writer {
         notifications::warning(

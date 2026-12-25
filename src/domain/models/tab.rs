@@ -60,6 +60,11 @@ pub struct TabState {
     pub pending_context_carryover: Option<String>,
     pub context_warn_level: crate::adapters::tui::state::ContextWarnLevel,
     pub read_only: bool,
+    /// Whether this tab was created with a new conversation of this process and has not been
+    /// given another one since: the only case in which its first conversation receiver can
+    /// be proven fresh (ADR-27-2-01 Amendment 1, point 7). A tab built from a stored
+    /// conversation, or one a stored conversation was loaded into, is not.
+    pub fresh_conversation: bool,
 }
 
 /// Current unix timestamp in milliseconds.
@@ -144,6 +149,7 @@ impl TabState {
             pending_context_carryover: None,
             context_warn_level: crate::adapters::tui::state::ContextWarnLevel::None,
             read_only: false,
+            fresh_conversation: true,
         }
     }
 
@@ -216,6 +222,7 @@ impl TabState {
             pending_context_carryover: None,
             context_warn_level: crate::adapters::tui::state::ContextWarnLevel::None,
             read_only: false,
+            fresh_conversation: false,
         }
     }
 

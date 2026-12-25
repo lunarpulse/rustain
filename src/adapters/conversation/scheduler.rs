@@ -38,6 +38,17 @@ pub struct RunningTurn {
     pub token: Option<CancellationToken>,
 }
 
+/// What came of asking the port to start the staged wake's turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    Started,
+    /// Another turn won (typed input, say). The wake is not lost: an owned group goes back
+    /// to its place and starts at the next eligible turn.
+    Busy,
+    /// The turn cannot start at all (a closed tab, a replaced session, a port that is gone).
+    Gone,
+}
+
 /// What the scheduler needs from the session that runs turns.
 #[async_trait]
 pub trait ConversationTurnPort: Send + Sync {
@@ -52,6 +63,15 @@ pub trait ConversationTurnPort: Send + Sync {
     /// Start a turn whose only new input is the staged wake. `false` means no turn
     /// started (the wake goes unsent).
     async fn start_turn(&self) -> bool;
+    /// [`Self::start_turn`] with the reason a turn did not start. A port that cannot tell
+    /// busy from gone says gone, as `false` always meant.
+    async fn start_turn_outcome(&self) -> StartOutcome {
+        if self.start_turn().await {
+            StartOutcome::Started
+        } else {
+            StartOutcome::Gone
+        }
+    }
 }
 
 /// What one scheduling run did.
@@ -66,6 +86,8 @@ pub struct Ran {
     /// A cancelled turn did not finish cleaning up in time: the replacement was not
     /// opened and its work was refused as never dispatched.
     pub cleanup_failed: bool,
+    /// An owned group's turn lost to another turn: the group waits, queued, for the next.
+    pub requeued: bool,
 }
 
 pub struct ConversationScheduler {
@@ -181,11 +203,26 @@ impl ConversationScheduler {
         }
         // Staged work needs a turn of its own only when it is a wake and nothing is
         // running to carry it (a steer staged during a busy turn rides that turn).
-        if self.receiver.wake_staged() && self.port.idle() {
-            if self.port.start_turn().await {
-                ran.started = true;
-            } else {
-                self.receiver.unstage();
+        if let Some((principal, wake_id, incarnation)) = self.receiver.staged_wake_claim()
+            && self.port.idle()
+        {
+            // Only the wake this run asked a turn for is withdrawn: one staged since is not
+            // ours.
+            match self.port.start_turn_outcome().await {
+                StartOutcome::Started => ran.started = true,
+                StartOutcome::Busy => {
+                    ran.requeued = self
+                        .receiver
+                        .requeue_claim(&principal, wake_id, incarnation);
+                    if !ran.requeued {
+                        self.receiver
+                            .unstage_claim(&principal, wake_id, incarnation);
+                    }
+                }
+                StartOutcome::Gone => {
+                    self.receiver
+                        .unstage_claim(&principal, wake_id, incarnation);
+                }
             }
         }
         ran
@@ -496,5 +533,148 @@ mod tests {
         rig.pass_to(far_deadline).await;
         rig.until(|| rig.receipt(&far) == Some(DeliveryReceipt::Refused(RefusalReason::Expired)))
             .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_receiver_retires_a_whole_group_at_its_earliest_deadline() {
+        use crate::adapters::conversation::test_support::{
+            OWNED_PRINCIPAL, owned_destination, owned_group, owned_member,
+        };
+        use crate::domain::models::conversation_delivery::SendHandle;
+        const SESSION: &str = "session-aaaa";
+        let rig = Rig::start();
+        let handle = SendHandle::authorize(owned_destination(&rig.receiver, SESSION));
+        let group = owned_group(
+            &rig.receiver,
+            SESSION,
+            "g1",
+            vec![
+                owned_member(&rig.receiver, SESSION, "a", 5_000),
+                owned_member(&rig.receiver, SESSION, "b", 60_000),
+            ],
+        );
+        rig.receiver.submit_owned(&handle, group).unwrap();
+        let key = |message: &str| ItemKey {
+            principal: PrincipalKey::Local(LocalPrincipal::parse(OWNED_PRINCIPAL).unwrap()),
+            message: MessageId::parse(message).unwrap(),
+        };
+        let deadline = rig.deadline();
+        assert_eq!(deadline, START_MS + 5_000, "the earliest member sets it");
+        rig.let_the_timer_run().await;
+
+        rig.pass_to(deadline).await;
+        rig.until(|| {
+            rig.receipt(&key("a")) == Some(DeliveryReceipt::Refused(RefusalReason::Expired))
+        })
+        .await;
+        assert_eq!(
+            rig.receipt(&key("b")),
+            Some(DeliveryReceipt::Refused(RefusalReason::GroupRetired)),
+            "the member that had time left went with its group"
+        );
+        assert_eq!(rig.runs(), 1);
+        assert!(rig.receiver.next_deadline_ms().is_none());
+    }
+
+    /// A port whose turn never starts, for the stated reason.
+    struct Declining(StartOutcome);
+
+    #[async_trait]
+    impl ConversationTurnPort for Declining {
+        fn idle(&self) -> bool {
+            true
+        }
+        async fn running_turn(&self) -> Option<RunningTurn> {
+            None
+        }
+        async fn turn_ended(&self, _: u64) -> bool {
+            true
+        }
+        async fn start_turn(&self) -> bool {
+            false
+        }
+        async fn start_turn_outcome(&self) -> StartOutcome {
+            self.0
+        }
+    }
+
+    /// A session whose scheduler asks `reason`'s port to start the turn of a queued group
+    /// (`owned`) or of a session's single item, then runs once at idle.
+    async fn run_declined(reason: StartOutcome, owned: bool) -> (Ran, Arc<ConversationReceiver>) {
+        use crate::adapters::conversation::test_support::{
+            inject_local, owned_destination, owned_group, owned_member,
+        };
+        use crate::domain::models::conversation_delivery::SendHandle;
+        const SESSION: &str = "session-aaaa";
+        let receiver = Arc::new(ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::disabled(),
+            Startup::ProvenFresh,
+            Arc::new(|| START_MS),
+            Arc::new(NoPairing),
+        ));
+        assert!(receiver.bind_session(LocalPrincipal::parse(SESSION).unwrap()));
+        if owned {
+            let handle = SendHandle::authorize(owned_destination(&receiver, SESSION));
+            let members = vec![
+                owned_member(&receiver, SESSION, "a", 60_000),
+                owned_member(&receiver, SESSION, "b", 60_000),
+            ];
+            let group = owned_group(&receiver, SESSION, "g1", members);
+            receiver.submit_owned(&handle, group).unwrap();
+        } else {
+            inject_local(&receiver, "bb", "session-bbbb", "m1", "hello", true);
+        }
+        let scheduler =
+            ConversationScheduler::new(Arc::clone(&receiver), Arc::new(Declining(reason)));
+        let ran = scheduler.run(Boundary::Idle).await;
+        (ran, receiver)
+    }
+
+    fn owned_receipt(receiver: &ConversationReceiver, message: &str) -> Option<DeliveryReceipt> {
+        use crate::adapters::conversation::test_support::OWNED_PRINCIPAL;
+        let key = ItemKey {
+            principal: PrincipalKey::Local(LocalPrincipal::parse(OWNED_PRINCIPAL).unwrap()),
+            message: MessageId::parse(message).unwrap(),
+        };
+        receiver.with_mailbox(|mailbox| mailbox.receipt_of(&key))
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_puts_an_owned_group_back_and_a_gone_port_refuses_it() {
+        let (busy, receiver) = run_declined(StartOutcome::Busy, true).await;
+        assert!(busy.requeued && !busy.started);
+        assert!(!receiver.wake_staged());
+        for message in ["a", "b"] {
+            assert_eq!(
+                owned_receipt(&receiver, message),
+                Some(DeliveryReceipt::Queued)
+            );
+        }
+
+        let (gone, receiver) = run_declined(StartOutcome::Gone, true).await;
+        assert!(!gone.requeued);
+        for message in ["a", "b"] {
+            assert_eq!(
+                owned_receipt(&receiver, message),
+                Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_port_leaves_a_sessions_item_to_today_s_behaviour() {
+        let (ran, receiver) = run_declined(StartOutcome::Busy, false).await;
+        assert!(!ran.requeued, "only an owned group is requeued");
+        assert!(!receiver.wake_staged(), "the wake was unstaged as before");
+        let key = ItemKey {
+            principal: PrincipalKey::Local(LocalPrincipal::parse("session-bbbb").unwrap()),
+            message: MessageId::parse("m1").unwrap(),
+        };
+        assert_eq!(
+            receiver.with_mailbox(|mailbox| mailbox.receipt_of(&key)),
+            Some(DeliveryReceipt::Refused(RefusalReason::NotDispatched))
+        );
     }
 }

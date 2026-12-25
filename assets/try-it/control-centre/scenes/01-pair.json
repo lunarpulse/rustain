@@ -5,7 +5,7 @@
   "requires": [0],
   "playbook": {
     "type": "On srv ask for a pairing link, paste it at hq, check that both screens show the same three words, and confirm on both.",
-    "expect": "Each side lists the other as reachable and shows one round trip. No file was edited and nothing restarted.",
+    "expect": "hq says it is paired with srv, and srv shows the pairing receipt with one round trip through the relay. No file was edited and nothing restarted.",
     "proves": "Two rustains pair in one exchange through the closed relay."
   },
   "steps": [
@@ -16,7 +16,7 @@
     {"side": "srv", "await": {"kind": "pair_decision", "as": "srv_vote", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "decide", "ref": "hq_vote", "choice": "confirm"}},
     {"side": "srv", "input": {"kind": "decide", "ref": "srv_vote", "choice": "confirm"}},
-    {"side": "hq", "await": {"kind": "visible", "text": "round trip", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Paired with", "timeout_ms": 30000}},
     {"side": "srv", "await": {"kind": "visible", "text": "round trip", "timeout_ms": 30000}}
   ],
   "personas": {}

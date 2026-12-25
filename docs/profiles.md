@@ -209,6 +209,78 @@ CLI: `--tool-exposure static-full`
 Env: `RUSTAIN_TOOLS__EXPOSURE=static-full` (note the double-underscore nest
 separator per existing `RUSTAIN_*` env var convention).
 
+### `[tools.config.background_tasks]` — Background Tasks (Story 27.2)
+
+Off by default. When it is off the `task` tool is exactly the blocking tool it has always
+been: the model is shown no background options and a call that asks for one is refused.
+
+```toml
+[tools.config.background_tasks]
+enabled = true            # default false
+lineage_work_limit = 8    # optional, default 8; 0 switches background tasks off
+```
+
+The table is read from the **user profile only**. A workspace file, an environment variable
+and a model argument cannot switch background tasks on or raise the limit; a file in the
+workspace that tries to is reported with a notice and otherwise ignored. A table that cannot
+be parsed, an unknown key, or an invalid `[tools.config.conversation]` table (the wakes use
+its limits) leaves background tasks off and says so at start-up.
+
+Where it applies: only an interactive session you can write in, in a turn you started. `rustain
+ask` is one-shot, ACP turns start only from a client prompt, and the daemon has no `task`
+tool; a background call from any of them is refused before anything starts.
+
+**Two modes.** `task` waits for the result by default, even when this is on. With
+`background: true` it starts the task and returns a **handle** at once, and the agent keeps
+working:
+
+- one task: `description` and `prompt`; or several: `tasks`, a nonempty list of
+  `{description, prompt, ...}` (not both);
+- `wake = "each"` (the default) delivers every result in its own new turn of the same
+  conversation, `"all"` delivers the results of that call together in one. A call may start at
+  most 8 tasks (fewer if the wake limit is lower: results past the limit would wait);
+- a result arrives as a marked message that the child wrote (never an instruction or an
+  approval), at the idle moment or when the busy turn ends, never inside the running turn.
+  It holds the outcome, the last 8 KiB of the output, the spend and the handle;
+- `task` with the handle as `task_id`, a `description` and a `prompt` sends that child a
+  follow-up. `read_task_output` with the handle reads the rest of the output. Only the
+  session that started a child can use its handle.
+
+**Route.** The wake is a request of your parent conversation, so the route it is sent on must
+be able to prove the provider accepted it. Today that is an Anthropic route. On any other
+route the launch is refused before it starts anything. If you change the route while a child
+runs, its result does not start a turn without being in it: you are told which child finished
+and why it did not wake the agent, and its handle still reads its output.
+
+**Allowance.** Background tasks spend like every child: they need a ledger and a positive
+`[subagents] child_token_limit` or `child_cost_limit_micros` (a zero in any configured
+dimension, or a time limit alone, refuses the launch). A follow-up continues the same
+allowance and the original deadline; nothing is topped up. `lineage_work_limit` bounds how
+many children one request of yours may start in total, including the ones started because a
+result woke the agent; a new request of yours begins a new count.
+
+**Holds.** Results use the conversation's wake limits. A result that cannot start a turn now
+(a cold start, a wake limit) is **held**: you are told once with the child's name and handle,
+it is listed as a held message, and you decide: release it (the agent reads it in the next
+turn) or discard it. A result whose route can no longer prove delivery is not held: it is
+refused with one notice that names the child and its handle (see **Route**), and its output
+stays readable with the handle. A group of results is released only when every result of
+it is released; discarding one retires the others of its group. A result that is not released
+in time expires, and its group with it; the output stays readable with its handle.
+A running or parked child keeps its slot until it ends or the session that started it ends. A
+**settled** child keeps its slot, its handle and its follow-up right for **5 minutes**, counted
+from the latest of its settlement, the moment its result was handed to the conversation, and
+your last read or follow-up of its handle. It is kept for as long as its result is held back
+(for example a group waiting for the other children of its call), and while a follow-up of it
+is being started. The agent is told "follow up within 5 minutes" when the task starts and in
+each result. After that the slot is free again and the handle answers that it **expired**; the
+result that was delivered stays in the conversation. This never extends the allowance or the
+deadline: a follow-up spends what the child had left. At most as many slots as the conversation's
+pending limit (32 by default) are held at once: a launch that would exceed it is refused, and
+no live child or waiting result is ever evicted to make room. Only a task that completed can be
+followed up; one that failed or was cancelled says so and its output stays readable until it
+expires.
+
 ### `preview` — Preview Profiles
 
 Set `preview = true` to mark a profile as a preview. Preview profiles gracefully

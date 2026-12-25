@@ -62,7 +62,7 @@
         "enter", "tab", "shift_tab", "up", "down", "left", "right",
         "page_up", "page_down", "home", "end", "space", "ctrl_x_enter", "ctrl_x_j",
         "ctrl_x_o", "rooms_turn_on", "room_new", "room_members", "member_invite",
-        "share_summary"
+        "invite_limit", "share_summary"
       ]
     },
     "operand": {
