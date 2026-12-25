@@ -228,12 +228,39 @@ impl Drop for Server {
     }
 }
 
-/// A base URL nothing listens on (the port was bound, then released).
+/// A base URL nothing listens on, and that nothing else in this process can come to listen
+/// on: the port is bound but never put into the listening state, and the socket is kept
+/// for the life of the test process. A connection attempt is refused, as at any closed
+/// port. (Releasing the port instead lets a concurrent test's server bind it, and then this
+/// test's request lands on that server: the other test sees an extra request, this one
+/// sees a refusal that is not a connection failure.)
 fn dead_base() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: plain socket(2) and bind(2) calls on a descriptor this function owns; the
+    // address is a fully initialised `sockaddr_in`.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(fd);
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        let mut length = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let bound = libc::bind(
+            fd,
+            std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+            length,
+        );
+        assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+        let named = libc::getsockname(
+            fd,
+            std::ptr::addr_of_mut!(address).cast::<libc::sockaddr>(),
+            &mut length,
+        );
+        assert_eq!(named, 0, "getsockname: {}", std::io::Error::last_os_error());
+        std::mem::forget(socket);
+        format!("http://127.0.0.1:{}", u16::from_be(address.sin_port))
+    }
 }
 
 fn label_of(value: &str) -> &'static str {

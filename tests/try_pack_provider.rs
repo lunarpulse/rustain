@@ -61,10 +61,14 @@ async fn try_request(
     key: &str,
     body: Option<&[u8]>,
 ) -> std::io::Result<Reply> {
+    // The newest registration of an address is the live responder's: the kernel hands a freed
+    // port to a later responder of this process, and the entry of the one that held it before
+    // still stands in the table.
     let registered = KEYS
         .lock()
         .unwrap()
         .iter()
+        .rev()
         .find(|(known, _)| *known == addr)
         .map(|(_, key)| key.clone());
     // A key given as `!...` is used as written: the tests of a wrong credential.
@@ -271,7 +275,21 @@ impl PythonProvider {
         let url = banner
             .strip_prefix("listening http://")
             .unwrap_or_else(|| panic!("the fixture did not start: {banner:?}"));
-        let addr = url.trim().parse().unwrap();
+        let addr: SocketAddr = url.trim().parse().unwrap();
+        // The banner is printed by the fixture; wait, bounded, until its port accepts (a
+        // loaded host can run the first request ahead of the fixture's accept loop), and say
+        // so if the fixture is gone rather than refusing the first request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::net::TcpStream::connect(addr).is_err() {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("the Python fixture exited ({status}) after its banner");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Python fixture never accepted on {addr}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         Self {
             child,
             addr,
@@ -350,7 +368,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
     for path in get_paths {
         let (a, b) = (
             get(ours, path, "hq").await,
-            get(python.addr, path, "hq").await,
+            get(python.addr, path, "!hq").await,
         );
         assert_eq!(
             (a.status, &a.content_type, &a.body),
@@ -376,7 +394,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
     for (name, body) in requests {
         let (a, b) = (
             post(ours, "hq", &body).await,
-            post(python.addr, "hq", &body).await,
+            post(python.addr, "!hq", &body).await,
         );
         assert_eq!(a.status, b.status, "{name}");
         assert_eq!(a.content_type, b.content_type, "{name}");
@@ -390,7 +408,7 @@ async fn the_served_bytes_are_those_of_the_python_fixture() {
     let extra = ask("epsilon-secret");
     let (a, b) = (
         post(ours, "hq", &extra).await,
-        post(python.addr, "hq", &extra).await,
+        post(python.addr, "!hq", &extra).await,
     );
     assert!(is_desync(&a) && is_desync(&b));
     assert!(!a.text().contains("epsilon-secret"), "{}", a.text());

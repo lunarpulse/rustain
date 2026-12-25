@@ -271,6 +271,55 @@ pub struct DaemonTurnRuntime {
     pub mcp_task_runtimes: Vec<Arc<crate::adapters::mcp::task_driver::McpTaskRuntime>>,
 }
 
+/// Presents the peer-display rows of a preloaded conversation as ordinary history to the
+/// synchronous assembler, and puts them back as they were on Drop. Only rows a peer wrote are
+/// presented: a row of a host's own background task (`is_background_result`) is never provider
+/// history.
+struct PeerInputAsHistory<'a> {
+    conversation: &'a mut Conversation,
+    /// `(index, history source, content blocks)` of each row that was changed.
+    changed: Vec<(
+        usize,
+        crate::domain::models::HistorySource,
+        Vec<crate::domain::models::ContentBlockType>,
+    )>,
+}
+
+impl<'a> PeerInputAsHistory<'a> {
+    fn new(conversation: &'a mut Conversation) -> Self {
+        use crate::domain::models::{ContentBlockType, HistorySource};
+        let mut changed = Vec::new();
+        for (index, message) in conversation.messages.iter_mut().enumerate() {
+            if message.is_peer_display() && !message.is_background_result() {
+                changed.push((
+                    index,
+                    message.history_source,
+                    message.content_blocks.clone(),
+                ));
+                message.history_source = HistorySource::Local;
+                message
+                    .content_blocks
+                    .retain(|block| *block != ContentBlockType::PeerText);
+            }
+        }
+        Self {
+            conversation,
+            changed,
+        }
+    }
+}
+
+impl Drop for PeerInputAsHistory<'_> {
+    fn drop(&mut self) {
+        for (index, source, blocks) in std::mem::take(&mut self.changed) {
+            if let Some(message) = self.conversation.messages.get_mut(index) {
+                message.history_source = source;
+                message.content_blocks = blocks;
+            }
+        }
+    }
+}
+
 /// Temporarily presents only local-lineage history to the synchronous assembler.
 /// Removed elements remain owned here and are merged back by one linear pass on Drop.
 struct FilteredConversation<'a> {
@@ -578,7 +627,13 @@ impl DaemonTurnRuntime {
         turn_origin: TurnOrigin,
         turn_cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        let messages = self.assemble_messages(conversation);
+        // A preloaded turn is the answer to the rows it was given (an authorized inbound
+        // peer's question): they are its input, so they reach the provider as history. What a
+        // background task wrote stays out, as everywhere.
+        let messages = {
+            let view = PeerInputAsHistory::new(conversation);
+            self.assemble_messages(view.conversation)
+        };
         self.spawn_turn(
             messages,
             conversation,

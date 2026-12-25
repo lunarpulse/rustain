@@ -943,6 +943,34 @@ mod tests {
         }
     }
 
+    /// A socket file no process listens on, made without ever listening. (Binding a listener
+    /// and dropping it is not the same: a concurrent test that forks holds a copy of the
+    /// descriptor until its `exec`, so for that window the "dead" socket still accepts.)
+    fn leave_a_socket_file_nobody_listens_on(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{FromRawFd, OwnedFd};
+        // SAFETY: socket(2) and bind(2) on a descriptor owned here (closed when `_owned`
+        // drops), with a fully initialised, NUL-terminated `sockaddr_un`.
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket");
+            let _owned = OwnedFd::from_raw_fd(fd);
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = path.as_os_str().as_bytes();
+            assert!(bytes.len() < address.sun_path.len(), "path fits sun_path");
+            for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+                *slot = *byte as libc::c_char;
+            }
+            let bound = libc::bind(
+                fd,
+                std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            assert_eq!(bound, 0, "bind: {}", std::io::Error::last_os_error());
+        }
+    }
+
     #[test]
     fn no_live_run_is_one_sentence_and_a_dead_socket_is_not_a_live_run() {
         let root = socket_dir();
@@ -952,7 +980,7 @@ mod tests {
         let run = root.path().join("rustain-try-0123456789ab");
         std::fs::create_dir_all(run.join("m")).expect("dirs");
         let socket = mirror_socket(&run, "hq");
-        drop(UnixListener::bind(&socket).expect("bind"));
+        leave_a_socket_file_nobody_listens_on(&socket);
         std::fs::set_permissions(&socket, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .expect("mode");
         assert!(find_live(root.path(), "hq").is_err());
