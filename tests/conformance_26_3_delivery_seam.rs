@@ -66,11 +66,13 @@ const ALLOW: IngestPolicy = IngestPolicy {
     allow_unsolicited: true,
     deny: false,
     can_interrupt: false,
+    hold_expected: false,
 };
 const DEFAULT_POLICY: IngestPolicy = IngestPolicy {
     allow_unsolicited: false,
     deny: false,
     can_interrupt: false,
+    hold_expected: false,
 };
 
 fn mailbox() -> ConversationMailbox {
@@ -614,6 +616,7 @@ fn releasing_a_held_interrupt_after_the_step_changed_is_refused() {
         allow_unsolicited: false,
         deny: false,
         can_interrupt: true,
+        hold_expected: false,
     };
     let held = mb.ingest(ok(text(2, "i1", DeliveryMode::Interrupt)), &may, 1);
     assert_eq!(

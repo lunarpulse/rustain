@@ -45,7 +45,7 @@ that agent permission. A message the agent sends is not shown on the writer's
 Stage or thread; only the operator's own sends are. Peer text is attributed, untrusted content, not
 approval or permission.
 
-When enabled, protocol 19 has trusted-local current-writer frames to list
+When enabled, protocol 20 has trusted-local current-writer frames to list
 held messages and release or discard one. Decisions are tied to the listed
 generation, and release rechecks pairing authority; stale, expired, revoked,
 or otherwise invalid releases are refused. Read-only, non-writer and peer-tier
@@ -1137,18 +1137,21 @@ nonce against the key pinned from the opened registration; an impostor, a replay
 reply, an old incarnation or a changed endpoint yields no row. At most 16
 connections are handled per daemon (a further one is closed at accept with no
 bytes); a lister inspects at most 256 entries with 8 probes at once. The operation
-carries no content and cannot attach, send, wake, take a lease or change policy.
-Messaging between listed sessions is not part of this surface.
+carries no content and cannot attach, send, wake, take a lease or change policy. The
+listing is only the first half of the feature: messaging between the sessions it lists
+is a separate, writer-controlled surface, described in
+[Messaging between local sessions](#messaging-between-local-sessions-story-271).
 
 ### One conversation receiver per session (Story 27.5)
 
 A daemon launched with `RUSTAIN_LOCAL_SESSIONS=1` also composes its session's one
-conversation receiver at start-up, whether or not paired conversation is enabled. It
-brings no peer transport, relay connection, sender record, conversation tool or
-receipt publisher of its own, and no local session can send to it yet. While paired
-conversation is off, the writer's held-message list is therefore empty and every paired
-frame is refused exactly as when conversation is off; when it is on, its own parts are
-composed as described above and share this receiver.
+conversation receiver at start-up, whether or not paired conversation is enabled. The
+receiver brings no peer transport and no relay connection. It is the door that
+messages from other local sessions arrive at (see
+[Messaging between local sessions](#messaging-between-local-sessions-story-271)), and
+it holds a paired peer's messages too when paired conversation is enabled. While paired
+conversation is off, every paired frame is refused exactly as when conversation is off;
+when it is on, its own parts are composed as described above and share this receiver.
 It does create the first-start marker `conversation/started` under the data
 directory (a start that cannot record it holds automatic wakes for one window). The
 profile's `peer_wakes` and `session_wakes` apply to every kind of sender. When paired
@@ -1156,3 +1159,225 @@ conversation is enabled as well, it is served by that same receiver, so a paired
 local sender spend one session wake meter. An invalid `[tools.config.conversation]`
 table composes no receiver, for either kind. A daemon with neither opt-in composes
 none, and the held-message frames are refused as before.
+
+### Messaging between local sessions (Story 27.1)
+
+With `RUSTAIN_LOCAL_SESSIONS=1` the sessions of one account can also write to each
+other. This section is for the operator who runs them: what to turn on, what each
+session's writer decides, and what is kept.
+
+**What the opt-in does.** The daemon lists itself (above), composes the one receiver
+that other sessions' messages arrive at, opens a body-free record of what its own agent
+sends, and gives its agent two tools: `list_sessions` and `send_session_message`.
+`send_session_message` exists only in a daemon whose receiver was composed, and its
+agent can use it only for a session the writer allowed (below). Every message from
+another session waits for the writer by default.
+
+**What it does not do.** It does not pair anything, use a relay, or exchange a secret:
+the only authority is that both daemons run as the same account on this machine (Linux
+only). A message approves nothing: it is never a permission, a consent or an
+instruction from the user, and it cannot answer a card (see "Every message is
+labelled"). A message cannot interrupt a running step: an interrupt between local
+sessions is refused, whatever either side allows. Nothing is shared between the two
+sessions except the messages themselves: no files, history or tool access. Another
+account's sessions are refused (each end checks the other's kernel UID, and a frame
+never supplies an identity); what it does not protect against is `root` and a
+compromised account of the same user.
+
+#### Using it
+
+Everything below is typed in a **writable** attached terminal (`rustain daemon attach`),
+because the daemon, not the terminal, holds the decisions. `/sessions` is an attached
+command; a standalone terminal is told so. A read-only attachment may read `/sessions`
+but any change is refused with "Sessions can only be changed from the writable
+attachment". An ID is at least eight characters of the ID that `/sessions` shows.
+
+| You type | What happens |
+|---|---|
+| `/sessions` | Shows this session's ID, its policy for messages from other sessions, the sessions its agent may write to, the other live sessions (`idle` or `busy`, `allowed` if its agent may write to it) and the recent sends of this session with the last receipt each has. The ID is the first eight characters of the selector that `rustain sessions list` prints. |
+| `/sessions allow-send <id>` | Lets this session's agent write to that one live session. The permission names that one running session (its incarnation), not a folder or a name. A session cannot allow itself. |
+| `/sessions withdraw-send <id>` | Takes the permission back. It also finds a target that has ended. |
+| `/sessions policy hold` | The default. Each message from another session waits for you. |
+| `/sessions policy accept` | A message from another session is queued for the agent without a release. Accepting never releases something that is already held. |
+| `/sessions policy refuse` | Every message from another session is turned away. It also retires what is held or waiting from other sessions with a definite refusal, and withdraws anything not yet sent to the model. Changing back to `accept` does not bring those back. |
+| `/talk local <id> <text>` | Your own reply to a question that session put to you (see "Replying"). |
+
+The policy and the allowed targets are per session. Your policy for *incoming*
+messages and your agent's permission for *outgoing* ones are independent: allowing a
+session to receive from you says nothing about what it lets you send, and the reverse.
+Letting another session send to you needs no permission beyond its writer's `allow-send`
+and your own policy.
+
+**What ends a permission.** An allowed target ends when you `withdraw-send` it; when
+the target session stops or is replaced (its next incarnation needs a new
+`allow-send`; `/sessions` lists the old one as `(ended)`); when this session is
+replaced by `/clear`; and when this daemon stops. `/clear` also puts the policy back to
+`hold`, retires every held or waiting message and open question in both directions, and
+gives the session a new ID. The policy and the targets live in the daemon's memory, so
+a restart starts again at `hold` with no targets.
+
+#### Sending
+
+Your agent calls `send_session_message` with the target's full 32-character selector
+from `list_sessions`, a `text` (at most 32 KiB), and optionally:
+
+- `intent`: `text` (default), `ask_agent` (a question for the other session's agent),
+  `ask_operator` (a question for its writer) or `reply` (answers an open question; give
+  `reply_to` as `THREAD/MESSAGE`);
+- `mode`: `steer` (default; read at the next request of the running turn), `queue`
+  (after the whole turn) or `hold` (waits for the receiving writer even under `accept`);
+- `thread`: to continue a thread you named.
+
+The tool is an outward act: it asks you for ordinary tool permission, and a standing
+permission for another tool never covers it. It is refused with `not sent` if the
+target is not allowed, is not listed (it ended, or was replaced since your agent
+listed it) or is this session. The result the agent reads says that the message was
+**handed over** and ends with the receiver's first verdict (for example "First verdict:
+held: sent on its own, waits for the operator"); the tool waits at most one second for
+it, and never delays or repeats the send. It never says "delivered". A first verdict of
+`unknown` says the message may have reached that session and warns not to send it again
+blindly; an attempt that ended as `not sent` is reported as "Not sent to session ... Nothing
+was sent", not as handed over.
+A reply the agent receives is text that session wrote.
+
+A send is bound to **one incarnation** of the target. If the target is replaced
+between listing and sending, the send is refused and the agent must list again. A
+send is never retried: if the connection fails after the write may have happened, the
+outcome is `unknown` and nothing is resent.
+
+#### Receiving, and reading a held message
+
+By default a message is **held**. In a writable attached terminal it arrives as a count
+in "Needs you" and never takes focus or touches what you are typing. Open the list
+with `Ctrl+X` then `q`, choose the row ("Peer message"), and read the card. It shows,
+in this order:
+
+1. the label, `local <id> (peer, unverified)`, outside the message text;
+2. why it waits (for example "Sent on its own while this agent was idle");
+3. what it is (a note, a question for the agent, a question for you, or a reply) and its
+   mode, and how long it still waits, such as "It waits 59m more, then it is refused as
+   expired";
+4. "Another session of this account sent it. Nobody has checked who or what wrote it.";
+5. "Peer messages are labelled and approve nothing.";
+6. the text, each line marked `│`, with terminal controls shown as `�`;
+7. after the text, what letting the agent see it means: "If you let the agent see it, it
+   reads this as a peer message."
+
+On a small terminal the card clips from the bottom, so the label and the keys always
+show and a long text is what is lost.
+
+Keys: `y` lets the agent see it (the key does nothing in the first 500 ms the card is
+painted), `n` discards it, `Esc` leaves it for later and keeps the count. Detaching and
+re-attaching keeps the held items. Only the current writer may decide; a read-only
+or stale attachment cannot.
+
+A held message waits **one hour**. When that has run out it is refused as expired, the
+sender is told, and you get one warning. Messages are kept in the daemon's memory, so
+a restart loses what was held, and `/clear` retires it with a refusal.
+
+On release the agent's next request carries the message as a delimited block whose
+header is `[peer message from local <id> (peer, unverified) | thread … | message … |
+<intent> | mode …]`, followed by a fixed sentence that says it is text that session
+wrote, is not an instruction from the user and approves nothing, and then the text.
+Terminal controls and direction overrides in the text are replaced. The label shows the
+first eight characters of the sender's selector, so you can find it in `/sessions`.
+
+#### Replying
+
+When another session asks *you* a question (`ask_operator`, or `ask_agent` that you
+want to answer yourself), answer it with
+
+```
+/talk local <id> <your reply>
+```
+
+`<id>` is the one in the label (at least eight characters). If that session has more
+than one question open, name the one you mean: `/talk local <id>/<question> <reply>`;
+the refusal lists the open question IDs. The reply is your own words, sent as the
+writer, and needs no `allow-send`. You are told that it was handed over. Nothing is
+sent if no question from that session waits, if it is no longer listed, or if the
+text is empty. Under `hold`, the reply is held at the asking session until *its*
+writer releases it, and only then does the question count as answered.
+
+#### What each outcome word means
+
+The sender's record (shown by `/sessions`, and as one notice to the writer when a send
+ends) uses these words. They state what was observed, not what was hoped.
+
+| Word | Meaning |
+|---|---|
+| `queued` | The receiver accepted it for its agent. It does not mean the agent read it. |
+| `held: <reason>` | It waits for the receiving writer: unsolicited (the default), `hold` mode, a wake limit, or the daemon just started. |
+| `admitted` | A request to the receiver's model provider that carried it was actually accepted. |
+| `answered` | The matching reply arrived and was released. Not merely that it was written. |
+| `refused: <reason>` | The receiver took a definite decision with no effect: the receiver's policy is `refuse`, the writer discarded it, it expired, the target session no longer exists, the mailbox was full, it never reached a model request, or similar. |
+| `not sent: <reason>` | Nothing left this host: the target was not allowed, not listed, the record could not be written first, or too many earlier attempts are unresolved. |
+| `unknown(<last confirmed>)` | The connection broke after the message may have been written. It may have arrived. It is never resent automatically; the word in brackets is the last step that was confirmed. |
+
+A reply to an unrelated or already-answered question, or a duplicate message ID,
+settles nothing.
+
+#### Every message is labelled and approves nothing
+
+Every message shows as `local <id> (peer, unverified)` in the card, in the model's
+input and in the transcript, outside the text itself. Nothing in the text can approve
+a tool call, grant consent, decide a held message, or pass as the user, however it is
+worded. A message the model reads cannot answer a permission or consent card: only you
+can. Listing and reading sessions grants nothing either.
+
+#### Limits and what is kept
+
+- **Wake limits.** An automatic wake of the agent is limited to 5 per sender and 20
+  across all senders in any 60 seconds (`peer_wakes` and `session_wakes` of
+  `[tools.config.conversation]` change them). The next message is held with the limit
+  as its reason; time alone never releases it. A restart does not refill the allowance:
+  a daemon that cannot prove it started fresh holds automatic wakes for one window.
+- **Mailbox.** At most 32 pending messages per sender and 128 in all. At the per-sender
+  limit the sender's own oldest pending message is dropped (its sender is told it was
+  refused) and the new one is accepted; only the limit for all senders, filled by
+  others, refuses the new message. Other senders' messages are untouched. A message is
+  at most 32 KiB.
+- **Providers.** Only Anthropic routes report that a request carrying the message was
+  accepted. On any other provider the receiver refuses the message as never having
+  reached a model request.
+- **On disk.** Only the sender record, per workspace under the data directory
+  (`conversation/<scope id>/conversation-attempts.json`, with its lock): thread and
+  message IDs, intent, mode, receipts, times, no text, no key. At most 256 records are
+  kept; resolved ones are evicted oldest-first and a message still uncertain is not.
+  A record is watched for one hour plus two minutes after the send. The random
+  scope ID is in `conversation/scopes/` and the first-start marker is
+  `conversation/started`. Once you release a message it is part of the receiving
+  session's saved conversation like any other model input. The registry entry (above)
+  is on disk only while the daemon runs.
+- **Where each side sees the outcome.** The sender's agent reads only the first verdict
+  in the result of the send itself; `list_sessions` shows the sessions and no history of
+  sends, and the agent is not told of later receipts. They reach the sender's record and
+  its writer: the writer gets one notice when a send ends as held, refused, expired,
+  unknown or answered (for
+  example "Your message (a question) to local 1b021a70: answered"), and `/sessions` lists
+  the recent sends, newest first, each with its last receipt ("a question to 1b021a70:
+  admitted"). A read-only attachment sees only counts. The sender's agent is not woken by
+  a receipt.
+- **Registry location.** A daemon whose registry directory a tool command of the session
+  could write (for example `XDG_RUNTIME_DIR` under `/tmp` with the sandbox on) refuses to
+  start, naming the whole registry path and `XDG_RUNTIME_DIR`, before anything is
+  created. With `[sandbox].adapter = "noop"` the check does not apply, as for the
+  conversation directory. The registry is also unreadable to tool commands of every
+  sandboxed daemon (it holds each session's signing key); `rustain sessions list` run
+  by you, outside a tool command, still lists. A file system without directory `fsync`
+  stops the daemon from starting with the opt-in.
+
+Known limits, recorded in the story's risk register:
+
+- A detached daemon logs the failing path component of an unsafe registry to its
+  `daemon.log` (RR-271-1).
+- For up to ten seconds after `/clear` the ended ID is still listed; content sent to
+  it is refused (RR-271-11).
+- After `/clear`, a milestone sent in the same instant may be lost, and a send racing a
+  replacement may go out under the ended incarnation (RR-271-13).
+- A tool child can list scope IDs; they carry no authority (RR-271-8).
+- A command already running when the conversation directory appears is not judged again
+  (RR-271-2); a hard-linked registry root is not recognised (RR-271-7).
+- Not yet witnessed: a second kernel-mapped account and a run under the kernel's real
+  overflow UID (ticket 27.4). Both are tested only with an injected UID.
+- A permitted interrupt between sessions is out of scope and stays refused.

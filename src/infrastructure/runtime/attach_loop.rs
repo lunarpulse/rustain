@@ -82,6 +82,11 @@ pub(super) mod attach_keys;
 #[path = "attach_loop/timeline.rs"]
 mod timeline;
 
+// The private proposal frames (consolidation, team send) the attached client raises.
+#[path = "attach_loop/proposal_frames.rs"]
+mod proposal_frames;
+use proposal_frames::{apply_attached_consolidation_frame, apply_attached_proposal_frame};
+
 /// The second [`TurnDriver`] implementation (Story 12.2c, Q3 — shared origination
 /// seam). Where [`LocalTurnDriver`](crate::infrastructure::runtime::turn_driver::LocalTurnDriver)
 /// assembles messages and spawns `run_turn`, `SocketTurnDriver::submit` forwards
@@ -954,6 +959,13 @@ fn attached_effort_command(input: &str) -> bool {
     )
 }
 
+fn attached_sessions_command(input: &str) -> bool {
+    matches!(
+        crate::domain::services::slash_command::parse_slash_command(input),
+        Some(("sessions", _))
+    )
+}
+
 const ATTACHED_ACCOUNT_CHANGE: &str = "Account changes are not available in an attached session. Run `rustain auth accounts`, `rustain auth use <provider> --id <N>` or `rustain auth logout <provider> --id <N>` in a terminal.";
 
 fn attached_account_command(input: &str) -> bool {
@@ -1017,6 +1029,28 @@ fn attached_composer_key_with_team_requests(
                 }
                 crate::adapters::daemon::attach_effort::EffortLine::Refused(text) => {
                     notifications::info(state, NoticeSource::Model, text);
+                }
+            }
+        }
+        // `/sessions [policy …|allow-send <id>|withdraw-send <id>]` (Story 27.1): the daemon
+        // resolves and decides; never a model turn. What it shows is the daemon's answer.
+        KeyCode::Enter if attached_sessions_command(&state.input_buffer) => {
+            let args =
+                crate::domain::services::slash_command::parse_slash_command(&state.input_buffer)
+                    .and_then(|(_, args)| args)
+                    .map(str::to_owned);
+            state.input_buffer.clear();
+            state.cursor_position = 0;
+            state.input_scroll_offset = 0;
+            match crate::adapters::daemon::attach_sessions::sessions_line(
+                args.as_deref(),
+                read_only,
+            ) {
+                crate::adapters::daemon::attach_sessions::SessionsLine::Frame(frame) => {
+                    let _ = frame_tx.send(frame);
+                }
+                crate::adapters::daemon::attach_sessions::SessionsLine::Refused(text) => {
+                    notifications::info(state, NoticeSource::Session, text);
                 }
             }
         }
@@ -1286,97 +1320,6 @@ fn attached_notice_badges(
         tail: attach_keys::status_tail(state),
         effort: None,
     }
-}
-
-fn apply_attached_consolidation_frame(state: &mut TuiState, frame: DaemonFrame, read_only: bool) {
-    if !read_only && let DaemonFrame::ConsolidationProposed { token, proposals } = frame {
-        crate::adapters::tui::decision_queue::raise_attached_consolidation(
-            state,
-            token,
-            proposals.into_iter().map(|pf| (pf.fact, true)).collect(),
-        );
-    }
-}
-
-/// Consume private DTOs explicitly; these never enter the public RawEvent bus.
-fn apply_attached_proposal_frame(
-    state: &mut TuiState,
-    read_only: bool,
-    requests: &mut AttachedTeamRequests,
-    conversation_id: &str,
-    frame: DaemonFrame,
-) {
-    use crate::adapters::daemon::protocol::TeamProposalCloseOutcome;
-    match frame {
-        DaemonFrame::TeamProposal {
-            proposal,
-            recipients,
-            message_type,
-            body,
-        } => {
-            if !read_only {
-                crate::adapters::tui::decision_queue::raise_team_proposal(
-                    state,
-                    Arc::new(crate::domain::models::TeamProposal {
-                        id: proposal,
-                        conversation_id: conversation_id.to_owned(),
-                        recipients,
-                        message_type,
-                        body,
-                    }),
-                    crate::adapters::tui::decision_queue::Responder::Attached,
-                );
-            }
-        }
-        DaemonFrame::TeamProposalClosed { proposal, outcome } => {
-            let queued = state.decisions.items().any(|item| {
-                item.kind == crate::adapters::tui::decision_queue::DecisionKind::TeamProposal
-                    && item.conversation_id.as_deref() == Some(conversation_id)
-                    && item.source == proposal
-                    && item.responder == crate::adapters::tui::decision_queue::Responder::Attached
-            });
-            let sending = matches!(
-                requests.pending.get(&proposal),
-                Some(AttachedTeamRequest::Send { .. })
-            );
-            if !queued && !sending {
-                return;
-            }
-            let busy = matches!(&outcome, TeamProposalCloseOutcome::Refused { reason }
-                if reason == "Not sent yet — this daemon is busy sending. The proposal is still waiting.");
-            if !busy {
-                crate::adapters::tui::decision_queue::withdraw_team_proposal_id(
-                    state,
-                    conversation_id,
-                    &proposal,
-                    matches!(outcome, TeamProposalCloseOutcome::Withdrawn),
-                );
-            }
-            if sending
-                && let Some(AttachedTeamRequest::Send { block_id, .. }) =
-                    requests.pending.remove(&proposal)
-            {
-                state.team_send_blocks.remove(&block_id);
-                state.feedback_blocks.remove(&block_id);
-            }
-            let message = match outcome {
-                TeamProposalCloseOutcome::Dismissed => {
-                    "Proposal dismissed. Nothing was sent.".into()
-                }
-                TeamProposalCloseOutcome::Withdrawn => {
-                    "Proposal withdrawn with the conversation. Nothing was sent.".into()
-                }
-                TeamProposalCloseOutcome::Refused { reason } => reason,
-            };
-            crate::adapters::tui::handlers::team_command::show_team_send(
-                state,
-                "team-proposal-status",
-                message,
-            );
-        }
-        _ => return,
-    }
-    state.needs_redraw = true;
 }
 
 fn enqueue_attached_team_frame(
@@ -2509,6 +2452,20 @@ pub async fn run_attached(
                             notifications::warning(&mut state, NoticeSource::Model, text);
                         } else {
                             notifications::info(&mut state, NoticeSource::Model, text);
+                        }
+                        state.needs_redraw = true;
+                    }
+                    Ok(Some(DaemonFrame::SessionsResult { outcome })) => {
+                        // The sends read this client's own front door asked for is followed
+                        // there; any other answer is the operator's `/sessions`, shown as text.
+                        if !crate::adapters::tui::conversation_ui::on_sessions(&mut state, &outcome) {
+                            let (refused, text) =
+                                crate::adapters::daemon::attach_sessions::outcome_text(&outcome);
+                            if refused {
+                                notifications::warning(&mut state, NoticeSource::Session, text);
+                            } else {
+                                notifications::info(&mut state, NoticeSource::Session, text);
+                            }
                         }
                         state.needs_redraw = true;
                     }

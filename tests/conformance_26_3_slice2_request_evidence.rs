@@ -495,11 +495,11 @@ async fn open_with(
 
 #[tokio::test]
 async fn a_failure_before_any_write_is_its_own_witness() {
-    // A port nothing listens on: the connection is refused, so no byte was written.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // A port that is taken but never listens: the connection is refused, so no byte was
+    // written. Holding it keeps the server of a test beside this one from getting it.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     let sink = RequestEvidence::new("conv.1", |_| {});
     let provider = adapter(&format!("http://127.0.0.1:{port}"));
     assert!(open_with(&provider, &sink, "carries conv.1").await.is_err());
@@ -999,8 +999,8 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
     assert!(rx.schedule(Boundary::StepResult, Some(&running)).staged);
     rx.turn_finished(5);
     let (_, rebound) = rx.staged_wake().expect("now a wake of its own");
-    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound));
-    assert!(!rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound + 1));
+    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound, rx.incarnation()));
+    assert!(!rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound + 1, rx.incarnation()));
     assert!(rx.scoped(operator(6)).take(true).is_none());
     // A stale sample of the finished turn cannot bind new work to it either.
     steer_item(&rx, "s3", "after").await;

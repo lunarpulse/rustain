@@ -203,6 +203,7 @@ impl Env {
         }
 
         let host = HostPaths {
+            private_dirs: vec![],
             home: None,
             temp_dirs: vec![tmp.clone()],
             device_files: vec![PathBuf::from("/dev/null")],

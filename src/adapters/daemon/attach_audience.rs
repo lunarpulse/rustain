@@ -185,6 +185,7 @@ pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
         DaemonFrame::PeerShareResult { .. } => "PeerShareResult",
         DaemonFrame::PeerOwnerResult { .. } => "PeerOwnerResult",
         DaemonFrame::HeldPeerMessages { .. } => "HeldPeerMessages",
+        DaemonFrame::SessionsResult { .. } => "SessionsResult",
         DaemonFrame::PairState { .. } => "PairState",
         DaemonFrame::PairNotice { .. } => "PairNotice",
         DaemonFrame::RecipientActionResult { .. } => "RecipientActionResult",

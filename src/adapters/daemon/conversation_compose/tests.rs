@@ -268,14 +268,14 @@ async fn host_on(
             LocalStart::UnusableMarkerDir => Some(attempts.path().join("missing")),
         };
         if let Some(marker_dir) = marker_dir {
-            assert!(
-                super::super::conversation_receiver::compose_for_local_sessions(
-                    &server,
-                    &profile,
-                    dir.path(),
-                    Some(marker_dir),
-                )
-            );
+            let composed = local_compose(&server, &profile, dir.path(), &marker_dir);
+            match local {
+                // Its marker cannot be made durable: refused, and no receiver is left.
+                LocalStart::UnusableMarkerDir => {
+                    assert!(composed.is_err(), "an unusable marker directory is refused");
+                }
+                _ => assert!(composed.expect("composes"), "local sessions compose"),
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -446,6 +446,7 @@ fn had_no_receiver(server: &Arc<AttachServer>, workspace: &Path) -> bool {
             workspace,
             crate::adapters::conversation::policy::ConversationPolicy::disabled(),
             crate::domain::services::conversation_mailbox::Startup::Continuation,
+            super::super::conversation_receiver::fresh_incarnation(),
         )
     });
     none_before
@@ -901,6 +902,30 @@ async fn local_sessions_and_paired_conversation_share_one_receiver_and_one_wake_
     .expect("bounded");
 }
 
+/// Local sessions' composition on `root`, as the daemon's start-up does it, with a session
+/// principal of its own.
+#[cfg(target_os = "linux")]
+fn local_compose(
+    server: &Arc<AttachServer>,
+    profile: &ProfileSelection,
+    workspace: &Path,
+    root: &Path,
+) -> anyhow::Result<bool> {
+    let session = crate::domain::models::conversation_delivery::LocalPrincipal::parse(format!(
+        "session-{}",
+        "ab".repeat(16)
+    ))
+    .expect("a session principal");
+    super::super::conversation_receiver::compose_for_local_sessions(
+        server,
+        profile,
+        workspace,
+        root,
+        &session,
+        super::super::conversation_receiver::fresh_incarnation(),
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn selection_from(conversation_table: &str) -> ProfileSelection {
     let mut selection = ProfileSelection::default();
@@ -931,14 +956,7 @@ async fn local_sessions_alone_compose_a_receiver_with_the_profiles_wake_limits_a
     let marker = tempfile::tempdir().expect("marker dir");
     let (srv, _bus) = server(dir.path());
     let limits = selection_from("[conversation]\nsession_wakes = 1\n");
-    assert!(
-        super::super::conversation_receiver::compose_for_local_sessions(
-            &srv,
-            &limits,
-            dir.path(),
-            Some(marker.path().to_path_buf()),
-        )
-    );
+    assert!(local_compose(&srv, &limits, dir.path(), marker.path()).expect("composes"));
     let (receiver, _) =
         srv.conversation_session(|| unreachable!("the session was composed at start-up"));
     assert!(
@@ -950,7 +968,13 @@ async fn local_sessions_alone_compose_a_receiver_with_the_profiles_wake_limits_a
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, vec!["started"], "the marker, and no sender record");
+    let mut entries = entries;
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["started"],
+        "the marker, and no scope or sender record: this call opened no scope"
+    );
 
     assert!(matches!(
         inject_local(&receiver, "one", "local-a", "m1", "first", true),
@@ -978,27 +1002,44 @@ async fn local_sessions_alone_compose_a_receiver_with_the_profiles_wake_limits_a
     let (none, _bus) = server(other_dir.path());
     let invalid = selection_from("[conversation]\nbogus = 1\n");
     assert!(
-        !super::super::conversation_receiver::compose_for_local_sessions(
+        !local_compose(
             &none,
             &invalid,
             other_dir.path(),
-            Some(marker.path().join("never")),
+            &marker.path().join("never")
         )
+        .expect("an invalid table is no error, only no conversation")
     );
     assert!(!none.claim_paired_conversation(), "no session exists");
     assert!(!marker.path().join("never").exists());
 }
 
-/// Local sessions composed the receiver but could not write the first-start marker (its
-/// directory was unusable), so the receiver is a continuation. When paired conversation then
-/// joins it, with its sender record open, the marker is written for the next start, and the
-/// running receiver is not made fresh: its first wake still holds for the cold-start window.
+/// Local sessions whose first-start marker cannot be made durable (its directory is
+/// unusable) compose no receiver at all: every fallible marker step is finished before a
+/// receiver is published, so a refusal leaves no receiver, scheduler or surface behind. When
+/// paired conversation then composes, it composes the receiver itself, as a first start.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paired_composition_joining_a_receiver_writes_the_missing_marker_without_freshening_it() {
+async fn a_marker_that_cannot_be_made_durable_leaves_no_receiver_and_paired_then_composes_its_own()
+{
     use crate::adapters::conversation::test_support::inject_local;
-    use crate::domain::models::conversation_delivery::HeldReason;
     use crate::domain::services::conversation_mailbox::Boundary;
+
+    // The refused composition alone: nothing was published.
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = tempfile::tempdir().expect("root");
+    let (refused, _bus) = server(workspace.path());
+    assert!(
+        local_compose(
+            &refused,
+            &selection_from("[conversation]\n"),
+            workspace.path(),
+            &root.path().join("missing"),
+        )
+        .is_err()
+    );
+    assert!(refused.conversation_receiver().is_none());
+    assert!(had_no_receiver(&refused, workspace.path()));
 
     tokio::time::timeout(BOUND, async {
         let srv = host_with(
@@ -1015,22 +1056,371 @@ async fn a_paired_composition_joining_a_receiver_writes_the_missing_marker_witho
         );
         assert!(
             srv._attempts.path().join("started").exists(),
-            "the marker exists for the next start"
+            "the paired composition made the marker"
         );
         let (receiver, _) = srv
             .server
-            .conversation_session(|| unreachable!("composed at start-up"));
+            .conversation_session(|| unreachable!("composed by the paired parts"));
         assert!(matches!(
             inject_local(&receiver, "one", "local-a", "m1", "first", true),
             crate::domain::services::conversation_mailbox::IngestOutcome::Accepted { .. }
         ));
-        let scheduled = receiver.schedule(Boundary::Idle, None);
-        assert!(!scheduled.staged, "still a continuation: no wake yet");
-        assert!(matches!(
-            scheduled.held.first().map(|held| &held.reason),
-            Some(HeldReason::ColdStart)
-        ));
+        assert!(
+            receiver.schedule(Boundary::Idle, None).staged,
+            "a first start: the first wake is not held for a window"
+        );
     })
     .await
     .expect("bounded");
+}
+
+/// One sender record has one tracker. Whichever front door asks first opens the record and
+/// sets the clock; the other joins the same tracker without opening it again, so a horizon
+/// swept by either kind of send ends the other kind's overdue attempt as `unknown` for its
+/// own observer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_and_local_sends_of_one_daemon_share_one_tracker_and_one_horizon_sweep() {
+    use crate::adapters::conversation::attempts::Observed;
+    use crate::domain::models::conversation_delivery::{
+        AttemptId, ConversationItem, DeliveryIntent, DeliveryMode, DestinationBinding, GrantId,
+        ItemParts, LastConfirmed, LocalAuthor, MessageId, Origin, Principal, SessionIncarnation,
+        ThreadId,
+    };
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let record = tempfile::tempdir().expect("record");
+    let (server, _bus) = server(workspace.path());
+    local_compose(
+        &server,
+        &selection_from("[conversation]\n"),
+        workspace.path(),
+        record.path(),
+    )
+    .expect("composes");
+    let clock = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let wall = Arc::clone(&clock);
+    let tracker = server
+        .shared_attempt_tracker(Arc::new(move || wall.load(Ordering::SeqCst)), || {
+            super::super::conversation_receiver::open_store(record.path())
+        })
+        .expect("a session exists")
+        .expect("the record opens");
+    assert!(server.has_attempt_tracker());
+    // The other door joins: nothing is opened again (it could not be: the record has one
+    // owner) and the clock is the first one's.
+    let joined = server
+        .shared_attempt_tracker(Arc::new(|| 0), || -> Result<_, &str> {
+            Err("the sender record must not be opened twice")
+        })
+        .expect("a session exists")
+        .expect("it joins");
+    assert!(Arc::ptr_eq(&tracker, &joined));
+
+    let item = |destination: Principal, grant: Option<GrantId>, message: &str| {
+        ConversationItem::new(ItemParts {
+            intent: DeliveryIntent::Text,
+            thread: ThreadId::parse("t").unwrap(),
+            message: MessageId::parse(message).unwrap(),
+            mode: DeliveryMode::Queue,
+            origin: Origin::local(
+                LocalAuthor::Writer,
+                crate::domain::models::conversation_delivery::LocalPrincipal::parse("host")
+                    .unwrap(),
+            ),
+            source_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            destination: DestinationBinding {
+                principal: destination,
+                incarnation: SessionIncarnation::from_bytes([2; 16]),
+                grant,
+            },
+            body: "x".to_owned(),
+        })
+        .expect("an item")
+    };
+    let paired = item(
+        Principal::Paired {
+            peer: peer(7),
+            pair_generation: 1,
+        },
+        Some(GrantId::parse("g1").unwrap()),
+        "paired-1",
+    );
+    let local = item(
+        Principal::Local(
+            crate::domain::models::conversation_delivery::LocalPrincipal::parse(format!(
+                "session-{}",
+                "cd".repeat(16)
+            ))
+            .unwrap(),
+        ),
+        None,
+        "local-1",
+    );
+    let (paired_attempt, local_attempt) = (
+        AttemptId::parse("a-paired").unwrap(),
+        AttemptId::parse("a-local").unwrap(),
+    );
+    // Each kind begins through the one tracker, as its own link does.
+    tracker
+        .begin(&paired_attempt, &paired, 300_000, || Ok(()))
+        .expect("the paired attempt begins");
+    clock.fetch_add(300_001, Ordering::SeqCst);
+    // The local kind's next send sweeps the paired attempt's passed horizon.
+    tracker
+        .begin(&local_attempt, &local, 3_600_000, || Ok(()))
+        .expect("the local attempt begins");
+    let paired_events = joined
+        .observe(&paired_attempt, 0, Duration::from_millis(1))
+        .await
+        .expect("tracked");
+    assert_eq!(
+        paired_events.events,
+        vec![Observed {
+            receipt: DeliveryReceipt::Unknown(LastConfirmed::Nothing),
+            late: false
+        }]
+    );
+    assert!(paired_events.terminal);
+    // And the other way round: the paired kind's next send sweeps the local attempt.
+    clock.fetch_add(3_600_001, Ordering::SeqCst);
+    let later = item(
+        Principal::Paired {
+            peer: peer(7),
+            pair_generation: 1,
+        },
+        Some(GrantId::parse("g1").unwrap()),
+        "paired-2",
+    );
+    tracker
+        .begin(
+            &AttemptId::parse("a-paired-2").unwrap(),
+            &later,
+            300_000,
+            || Ok(()),
+        )
+        .expect("the next paired attempt begins");
+    let local_events = tracker
+        .observe(&local_attempt, 0, Duration::from_millis(1))
+        .await
+        .expect("tracked");
+    assert_eq!(
+        local_events.events,
+        vec![Observed {
+            receipt: DeliveryReceipt::Unknown(LastConfirmed::Nothing),
+            late: false
+        }]
+    );
+}
+
+/// `RUSTAIN_DATA_DIR` inside the workspace: the conversation root is judged before anything
+/// is created, so a refusal leaves no directory behind. (The default root is resolved by the
+/// pure `paths::conversation_root` and judged by this same function; the environment itself
+/// is not changed here, since tests run in parallel.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_root_a_tool_could_write_is_refused_before_it_is_created() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().join("data").join("conversation");
+    let (guarded, _bus) = server_with(workspace.path(), AppConfig::default());
+    let refused = super::super::conversation_receiver::conversation_root(
+        &guarded,
+        workspace.path(),
+        Some(root.clone()),
+    );
+    let message = format!("{:#}", refused.expect_err("a writable root is refused"));
+    assert!(
+        message.contains("could write the conversation directory"),
+        "{message}"
+    );
+    assert!(!root.exists(), "no directory was created, no mode set");
+    assert!(!workspace.path().join("data").exists());
+
+    let (open, _bus) = server(workspace.path());
+    let created = super::super::conversation_receiver::conversation_root(
+        &open,
+        workspace.path(),
+        Some(root.clone()),
+    )
+    .expect("a sandbox that confines nothing has nothing to protect the root with");
+    assert_eq!(created, root);
+    assert!(root.is_dir());
+}
+
+/// The production start order: local sessions bind first, the paired composition then joins
+/// the session, and local sessions start last. The paired door takes nothing the local
+/// republish needs, so a real `/clear` still lists the successor under a new selector,
+/// marks it as the session's own row, and leaves the old selector reaching nobody. The one
+/// receipt publisher serves both doors.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paired_conversation_composed_before_local_sessions_start_still_republishes_on_clear() {
+    use crate::adapters::daemon::local_sessions::Plan;
+    use crate::adapters::local_sessions::lister;
+
+    tokio::time::timeout(BOUND, async {
+        let workspace = Arc::new(tempfile::tempdir().expect("workspace"));
+        let root = tempfile::tempdir().expect("conversation root");
+        let registry = tempfile::tempdir().expect("registry");
+        let base = registry.path().join("rustain").join("sessions");
+        let (server, _bus) = server(workspace.path());
+        let profile = selection(Some(&peer(9)));
+
+        // 1. Local sessions bind (the receiver and the scope exist).
+        let plan = Plan::new(base.clone());
+        let binding = plan.binding();
+        let bound = plan
+            .bind(
+                &server,
+                &profile,
+                workspace.path(),
+                Some(root.path().to_path_buf()),
+            )
+            .expect("binds");
+        // 2. The paired composition, over the production listener, joins that session.
+        let deps = ConversationDeps {
+            server: server.clone(),
+            selection: profile.clone(),
+            attempts_dir: Some(root.path().to_path_buf()),
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let listener = super::super::compose_p2p_listener(
+            workspace.path(),
+            front_door(),
+            key(1).to_bytes(),
+            shutdown.child_token(),
+            Some(&deps),
+        )
+        .await
+        .expect("the production listener composes");
+        assert!(listener.conversation.is_some(), "paired conversation is on");
+        // 3. Local sessions start, joining the tracker the paired door opened.
+        let tracker = server
+            .shared_attempt_tracker(Arc::new(wall_ms), || -> Result<_, &str> {
+                Err("the record is already open")
+            })
+            .expect("a session exists")
+            .expect("the paired door opened the record");
+        let (sessions, _link) = bound
+            .start(server.clone(), Some(tracker))
+            .expect("the slot for replacement is free: the paired door took none");
+        assert!(server.started_receipt_publisher().is_some());
+
+        let old = binding.selector.get().expect("listed");
+        let (receiver, _) = server.conversation_receiver().expect("composed");
+        assert_eq!(hex::encode(receiver.incarnation().as_bytes()), old);
+
+        server.clear_conversation_for_test().await;
+        sessions.retirements_settled().await;
+
+        let new = binding.selector.get().expect("listed again");
+        assert_ne!(new, old, "the selector changed");
+        assert_eq!(hex::encode(receiver.incarnation().as_bytes()), new);
+        let listing = lister::list(
+            &base,
+            binding.selector.get().as_deref(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("lists");
+        let rows: Vec<_> = listing
+            .rows
+            .iter()
+            .map(|row| (row.selector.clone(), row.is_self))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![(new, true)],
+            "one row, the new one, marked as own"
+        );
+        shutdown.cancel();
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A link where the conversation directory should be is refused, and the directory it points
+/// to is not given a mode: the root is judged on a descriptor opened without following links.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_in_place_of_the_conversation_root_is_refused_and_its_target_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let elsewhere = tempfile::tempdir().expect("target");
+    let data = tempfile::tempdir().expect("data");
+    let root = data.path().join("conversation");
+    std::os::unix::fs::symlink(elsewhere.path(), &root).expect("link");
+    std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("mode");
+    let (server, _bus) = server(workspace.path());
+
+    let refused = super::super::conversation_receiver::conversation_root(
+        &server,
+        workspace.path(),
+        Some(root.clone()),
+    );
+    assert!(refused.is_err(), "a link is not a private directory");
+    let mode = std::fs::metadata(elsewhere.path())
+        .expect("target")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o755, "the target was not given a mode");
+    assert_eq!(
+        std::fs::read_dir(elsewhere.path()).expect("target").count(),
+        0,
+        "nothing was created through the link"
+    );
+}
+
+/// A registry a tool command of this session could write stops the opt-in's start in one
+/// sentence, before anything is created; a registry no tool command can write binds. The
+/// default sandbox confines tool commands to the workspace, temp and cache roots, so a
+/// registry under the workspace is writable and one outside every root is not.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registry_a_tool_command_could_write_stops_local_sessions_before_anything_is_created() {
+    use crate::adapters::daemon::local_sessions::Plan;
+
+    let workspace = tempfile::tempdir().expect("workspace");
+    let conversation = tempfile::tempdir().expect("conversation root");
+    let writable = workspace
+        .path()
+        .join("run")
+        .join("rustain")
+        .join("sessions");
+    let (confined, _bus) = server_with(workspace.path(), AppConfig::default());
+    let refused = Plan::new(writable.clone())
+        .bind(
+            &confined,
+            &ProfileSelection::default(),
+            workspace.path(),
+            Some(conversation.path().to_path_buf()),
+        )
+        .err()
+        .expect("refused");
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("could write the session registry"),
+        "{message}"
+    );
+    assert!(message.contains("XDG_RUNTIME_DIR"), "{message}");
+    assert!(!writable.exists(), "nothing was created");
+    assert!(
+        confined.conversation_receiver().is_none(),
+        "no receiver was composed"
+    );
+
+    // The same registry with the sandbox off confines nothing, so it binds.
+    let (open, _bus) = server(workspace.path());
+    assert!(
+        Plan::new(writable)
+            .bind(
+                &open,
+                &ProfileSelection::default(),
+                workspace.path(),
+                Some(conversation.path().to_path_buf()),
+            )
+            .is_ok()
+    );
 }

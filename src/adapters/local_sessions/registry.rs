@@ -12,13 +12,15 @@
 //!     registration.json        0600, bounded descriptor, published LAST
 //! ```
 //!
-//! The registration descriptor holds no path: only the selector, the pinned
-//! public key and the daemon PID the client compares with the socket's kernel
-//! credentials. It is renamed into place only after the listener can answer.
+//! The registration descriptor (format 2) holds no path: only the selector, the
+//! pinned public key, the daemon PID the client compares with the socket's kernel
+//! credentials and the session's stable scope principal, which only a receiver
+//! reads and no listing shows. It is renamed into place only after the listener
+//! can answer.
 
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, Permissions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -29,9 +31,17 @@ use tokio::net::UnixListener;
 
 use super::fsx::{self, DirPolicy, Refusal};
 use super::{MAX_CANDIDATES, MAX_REGISTRATION_BYTES};
+use crate::domain::models::conversation_delivery::{
+    LocalPrincipal, SESSION_PRINCIPAL_PREFIX, SessionIncarnation,
+};
+
+/// The registration format this build writes and reads. Format 1 carried no
+/// scope; a reader skips it as unrecognized.
+pub const REGISTRATION_FORMAT: u32 = 2;
 
 const REGISTRY_LOCK: &str = ".registry.lock";
-const INCARNATION_PREFIX: &str = "s-";
+/// What an incarnation directory's name begins with, before the selector.
+pub const INCARNATION_PREFIX: &str = "s-";
 const LOCK_FILE: &str = "lock";
 const TOKEN_FILE: &str = "token";
 const SOCKET_FILE: &str = "mesh.sock";
@@ -66,6 +76,23 @@ impl Incarnation {
         }
     }
 
+    /// A fresh signing key under the identity of `session`, so that the selector
+    /// is the 16 bytes of the receiver's incarnation in hex.
+    pub fn for_session(session: SessionIncarnation) -> Self {
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self {
+            id: session.as_bytes(),
+            seed,
+            key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    /// The same identity as the receiver's incarnation type.
+    pub fn session(&self) -> SessionIncarnation {
+        SessionIncarnation::from_bytes(self.id)
+    }
+
     /// The opaque, non-secret selector: 32 lowercase hex characters. A restart
     /// or a conversation replacement is a new incarnation and a new selector.
     pub fn selector(&self) -> String {
@@ -95,6 +122,85 @@ pub struct Record {
     pub public_key: String,
     /// The daemon process the socket's kernel credentials must name.
     pub pid: u32,
+    /// The session's stable scope principal, `session-<32 hex>`. Never listed.
+    pub scope: String,
+}
+
+/// `text` as a session scope principal: `session-` and 32 lowercase hex digits.
+fn scope_principal(text: &str) -> Option<LocalPrincipal> {
+    let digits = text.strip_prefix(SESSION_PRINCIPAL_PREFIX)?;
+    super::wire::decode_hex::<16>(digits)?;
+    LocalPrincipal::parse(text).ok()
+}
+
+/// One registered incarnation, opened and verified through held descriptors:
+/// what both the listing client and a receiving daemon pin before they trust a
+/// connection.
+pub struct Entry {
+    /// The held, verified incarnation directory.
+    pub dir: File,
+    pub selector: String,
+    pub key: VerifyingKey,
+    pub pid: u32,
+    pub scope: LocalPrincipal,
+}
+
+impl Entry {
+    /// The dedicated listener's socket, through the held directory.
+    pub fn socket_path(&self) -> PathBuf {
+        fsx::through(&self.dir, SOCKET_FILE)
+    }
+}
+
+/// Open and verify the incarnation `selector` of the registry `root`: its
+/// directory, registration, token and socket. Selectors that do not name exactly
+/// one such entry are refused; the scope is never a way to pick one.
+pub fn open_entry(root: &File, selector: &str) -> Result<Entry, Refusal> {
+    if super::wire::decode_hex::<16>(selector).is_none() {
+        return Err(Refusal("an unrecognized registration"));
+    }
+    let name = format!("{INCARNATION_PREFIX}{selector}");
+    let dir = fsx::open_dir(&fsx::through(root, &name))?;
+    fsx::check_dir(&dir, DirPolicy::Private)?;
+    let (key, pid, scope) = read_registration(&dir, selector)?;
+    // The token must be a private regular file even though no reader opens it.
+    let token = fsx::open_regular(&fsx::through(&dir, TOKEN_FILE))?;
+    fsx::check_private_file(&token, MAX_REGISTRATION_BYTES)?;
+    fsx::check_socket(&fsx::through(&dir, SOCKET_FILE))?;
+    Ok(Entry {
+        dir,
+        selector: selector.to_owned(),
+        key,
+        pid,
+        scope,
+    })
+}
+
+/// Read and validate `registration.json` from the opened incarnation directory.
+fn read_registration(
+    dir: &File,
+    selector: &str,
+) -> Result<(VerifyingKey, u32, LocalPrincipal), Refusal> {
+    let file = fsx::open_regular(&fsx::through(dir, REGISTRATION_FILE))?;
+    fsx::check_private_file(&file, MAX_REGISTRATION_BYTES)?;
+    let mut body = Vec::new();
+    file.take(MAX_REGISTRATION_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| fsx::IO)?;
+    if body.len() as u64 > MAX_REGISTRATION_BYTES {
+        return Err(Refusal("a file larger than the allowed size"));
+    }
+    let record: Record =
+        serde_json::from_slice(&body).map_err(|_| Refusal("an unreadable registration"))?;
+    let unrecognized = Refusal("an unrecognized registration");
+    if record.v != REGISTRATION_FORMAT || record.pid == 0 || record.selector != selector {
+        return Err(unrecognized);
+    }
+    let scope = scope_principal(&record.scope).ok_or(unrecognized)?;
+    let key = super::wire::decode_hex::<32>(&record.public_key)
+        .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+        .ok_or(unrecognized)?;
+    Ok((key, record.pid, scope))
 }
 
 /// Where the registry lives: `$XDG_RUNTIME_DIR/rustain/sessions`, else a
@@ -519,14 +625,30 @@ impl Publication {
         Ok((publication, listener))
     }
 
+    /// The verified registry root this publication lives in, for a listener that
+    /// opens other sessions' registrations.
+    pub fn registry_root(&self) -> std::io::Result<File> {
+        self.root.try_clone()
+    }
+
     /// Publish the complete descriptor atomically, last, after the listener can
-    /// answer.
-    pub fn publish(&self, incarnation: &Incarnation, pid: u32) -> Result<(), Refusal> {
+    /// answer. `scope` is the session's stable scope principal
+    /// (`session-<32 hex>`); anything else is refused.
+    pub fn publish(
+        &self,
+        incarnation: &Incarnation,
+        pid: u32,
+        scope: &LocalPrincipal,
+    ) -> Result<(), Refusal> {
+        if scope_principal(scope.as_str()).is_none() {
+            return Err(Refusal("an unrecognized scope"));
+        }
         let record = Record {
-            v: super::wire::VERSION,
+            v: REGISTRATION_FORMAT,
             selector: incarnation.selector(),
             public_key: hex::encode(incarnation.public_key().to_bytes()),
             pid,
+            scope: scope.as_str().to_owned(),
         };
         let body = serde_json::to_vec(&record).map_err(|_| Refusal("a filesystem error"))?;
         debug_assert!(body.len() as u64 <= MAX_REGISTRATION_BYTES);
@@ -803,10 +925,11 @@ mod tests {
         let own = Incarnation::new();
         let own_dir = make_crashed(&own);
         let record = Record {
-            v: 1,
+            v: REGISTRATION_FORMAT,
             selector: own.selector(),
             public_key: hex::encode(own.public_key().to_bytes()),
             pid: 1,
+            scope: format!("{SESSION_PRINCIPAL_PREFIX}{}", "ab".repeat(16)),
         };
         std::fs::write(
             own_dir.join(REGISTRATION_TMP),
@@ -843,7 +966,11 @@ mod tests {
             "nothing is listed before publish"
         );
         publication
-            .publish(&incarnation, std::process::id())
+            .publish(
+                &incarnation,
+                std::process::id(),
+                &LocalPrincipal::parse(format!("session-{}", "07".repeat(16))).unwrap(),
+            )
             .unwrap();
         assert!(dir.join(REGISTRATION_FILE).is_file());
         drop(listener);

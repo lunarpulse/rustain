@@ -82,6 +82,30 @@ pub struct IngestPolicy {
     pub deny: bool,
     /// The receiver-owned, default-off `CanInterrupt(peer, session)`.
     pub can_interrupt: bool,
+    /// Hold an expected reply too, reserving its ask until the writer releases it. Set
+    /// only for a local session under hold (ADR-27-1-01 §4); a paired reply is never held
+    /// for being expected.
+    pub hold_expected: bool,
+}
+
+/// Why a closed mailbox could not be opened again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    #[error("the session is already open")]
+    AlreadyOpen,
+    #[error("that incarnation was this session's before; a replacement needs a fresh one")]
+    Reused,
+}
+
+/// An entry the mailbox retired when its session was closed, with the receipt it was
+/// retired under.
+#[derive(Clone, Debug)]
+pub struct RetiredEntry {
+    pub key: ItemKey,
+    /// The serial the entry was admitted with: tells it from a later item of the same key.
+    pub serial: u64,
+    pub item: ConversationItem,
+    pub receipt: DeliveryReceipt,
 }
 
 /// Where the scheduler stands when it asks for work.
@@ -208,7 +232,8 @@ struct OutboundAsk {
     until_ms: u64,
 }
 
-/// An ask addressed to this side, waiting for our reply until `until_ms`.
+/// An ask addressed to this side, waiting for our reply until `until_ms`. A local
+/// session's ask lasts exactly as long as its item; a paired one has its own window.
 struct InboundAsk {
     addressee: AskAddressee,
     until_ms: u64,
@@ -239,6 +264,9 @@ struct WakeQuota {
     blocked_until_ms: u64,
     last_now_ms: u64,
     episodes: HashSet<Option<PrincipalKey>>,
+    /// The shared newcomer meter has limited since it last let a wake through, and said
+    /// so once. One flag for every newcomer: it never grows with the sessions refused.
+    newcomer_warned: bool,
 }
 
 impl WakeQuota {
@@ -258,6 +286,7 @@ impl WakeQuota {
             },
             last_now_ms: now_ms,
             episodes: HashSet::new(),
+            newcomer_warned: false,
         }
     }
 
@@ -333,6 +362,7 @@ impl WakeQuota {
         self.session.push_back(now_ms);
         if newcomer {
             self.newcomers.push_back(now_ms);
+            self.newcomer_warned = false;
         }
         self.peers
             .entry(peer.clone())
@@ -343,13 +373,25 @@ impl WakeQuota {
         Ok(())
     }
 
-    /// True the first time this scope limits in the current episode.
+    /// True the first time this scope limits in the current episode. The shared newcomer
+    /// meter is one scope with one episode, whichever newcomer it refuses, until it lets
+    /// a wake through again.
     fn warn_once(&mut self, reason: &HeldReason, peer: &PrincipalKey) -> bool {
         match reason {
             HeldReason::WakeLimit {
                 scope: QuotaScope::Peer,
                 ..
-            } => self.episodes.insert(Some(peer.clone())),
+            } => {
+                if self
+                    .peers
+                    .get(peer)
+                    .is_some_and(|stamps| stamps.len() >= self.peer_limit)
+                {
+                    self.episodes.insert(Some(peer.clone()))
+                } else {
+                    !std::mem::replace(&mut self.newcomer_warned, true)
+                }
+            }
             HeldReason::WakeLimit {
                 scope: QuotaScope::Session,
                 ..
@@ -361,6 +403,9 @@ impl WakeQuota {
 
 pub struct ConversationMailbox {
     incarnation: SessionIncarnation,
+    /// Closed between a session's replacement and its successor: nothing is admitted, and
+    /// `incarnation` is the dead one.
+    open: bool,
     limits: MailboxLimits,
     entries: Vec<Entry>,
     tombs: HashMap<ItemKey, Tomb>,
@@ -409,6 +454,7 @@ impl ConversationMailbox {
         let quota = WakeQuota::new(&limits, startup, now_ms);
         Self {
             incarnation,
+            open: true,
             limits,
             entries: Vec::new(),
             tombs: HashMap::new(),
@@ -427,9 +473,67 @@ impl ConversationMailbox {
         }
     }
 
+    /// The current incarnation; while closed, the one that ended.
     #[must_use]
     pub fn incarnation(&self) -> SessionIncarnation {
         self.incarnation
+    }
+
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// End this session: stop ingress and retire every entry, each under the receipt
+    /// `receipt_for` names. Asks in both directions, tombstones, the read stream, the
+    /// step and the writer epoch are forgotten. The wake meters, their stamps, the
+    /// newcomer table, the clock and the version counter are kept: replacing a session
+    /// never buys new wakes, and a version is never issued twice.
+    pub fn close(
+        &mut self,
+        receipt_for: &dyn Fn(&ItemKey) -> DeliveryReceipt,
+    ) -> Vec<RetiredEntry> {
+        self.open = false;
+        let retired = std::mem::take(&mut self.entries)
+            .into_iter()
+            .map(|entry| RetiredEntry {
+                receipt: receipt_for(&entry.key),
+                key: entry.key,
+                serial: entry.serial,
+                item: entry.item,
+            })
+            .collect();
+        self.forget_session_state();
+        retired
+    }
+
+    /// Open ingress again under a fresh incarnation.
+    ///
+    /// # Errors
+    /// [`SessionError::AlreadyOpen`] when the session is open;
+    /// [`SessionError::Reused`] when `incarnation` is the one that ended.
+    pub fn open(&mut self, incarnation: SessionIncarnation) -> Result<(), SessionError> {
+        if self.open {
+            return Err(SessionError::AlreadyOpen);
+        }
+        if incarnation == self.incarnation {
+            return Err(SessionError::Reused);
+        }
+        self.forget_session_state();
+        self.incarnation = incarnation;
+        self.open = true;
+        Ok(())
+    }
+
+    fn forget_session_state(&mut self) {
+        self.tombs.clear();
+        self.out_asks.clear();
+        self.in_asks.clear();
+        self.step = None;
+        self.writer_epoch = None;
+        self.events.clear();
+        self.evicted = 0;
+        self.attempts.clear();
     }
 
     /// The next version: unique within this mailbox, never reused.
@@ -479,6 +583,24 @@ impl ConversationMailbox {
         self.position(key).map(|at| self.entries[at].valid_until_ms)
     }
 
+    /// Retire, as expired, the waiting items whose validity has run out at `now_ms`, and
+    /// nothing else: no activation, no wake, no release. Returns them.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<ItemKey> {
+        self.observe_clock(now_ms);
+        self.expire_stale(now_ms)
+    }
+
+    /// When the first item that waits (held or queued, not one already handed to a
+    /// request) runs out of validity. `None` when nothing waits.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|e| e.state != EntryState::Delivering)
+            .map(|e| e.valid_until_ms)
+            .min()
+    }
+
     /// The writer front door installs the authenticated lease epoch; `None`
     /// withdraws it. Decisions recheck it themselves.
     pub fn set_writer_epoch(&mut self, epoch: Option<u64>) {
@@ -496,7 +618,7 @@ impl ConversationMailbox {
     ) -> Result<(), RefusalReason> {
         self.observe_clock(now_ms);
         self.purge(now_ms);
-        if handle.asker_incarnation != self.incarnation {
+        if !self.open || handle.asker_incarnation != self.incarnation {
             return Err(RefusalReason::StaleIncarnation);
         }
         if self.out_asks.len() >= self.limits.max_asks {
@@ -688,7 +810,7 @@ impl ConversationMailbox {
             item,
             valid_until_ms,
         } = verified;
-        if item.destination().incarnation != self.incarnation {
+        if !self.open || item.destination().incarnation != self.incarnation {
             return IngestOutcome::Refused(RefusalReason::StaleIncarnation);
         }
         if now_ms >= valid_until_ms {
@@ -742,7 +864,9 @@ impl ConversationMailbox {
         };
         let hold = if item.mode() == DeliveryMode::Hold {
             Some(HeldReason::ExplicitHold)
-        } else if expected.is_none() && !policy.allow_unsolicited {
+        } else if (expected.is_none() && !policy.allow_unsolicited)
+            || (expected.is_some() && policy.hold_expected)
+        {
             Some(HeldReason::UnsolicitedDefault)
         } else {
             None
@@ -793,7 +917,7 @@ impl ConversationMailbox {
                     InboundAsk {
                         addressee: *addressee,
                         until_ms: if is_session(&key.principal) {
-                            ask_until_ms.max(valid_until_ms)
+                            valid_until_ms
                         } else {
                             ask_until_ms
                         },
@@ -1331,7 +1455,7 @@ impl ConversationMailbox {
     /// borrow, so no event falls between a reset and the delta after it.
     #[must_use]
     pub fn watch(&self, handle: &ReadHandle, cursor: Option<&Cursor>) -> WatchResult {
-        if handle.incarnation != self.incarnation {
+        if !self.open || handle.incarnation != self.incarnation {
             return WatchResult::Refused(WatchRefusal::StaleHandle);
         }
         let last = self.next_seq - 1;

@@ -6,6 +6,7 @@ use std::path::Path;
 /// AC5: Log file path resolves to ~/.rustain/rustain.log.
 // Covers: NFR3 (logging infrastructure)
 #[test]
+#[serial_test::serial]
 fn test_log_file_path() {
     let path = paths::log_file_path().unwrap();
     assert!(
@@ -23,6 +24,7 @@ fn test_log_file_path() {
 /// AC5: Data directory is created when resolving log path.
 // Covers: NFR3 (logging infrastructure)
 #[test]
+#[serial_test::serial]
 fn test_data_dir_created() {
     let dir = paths::data_dir().unwrap();
     assert!(
@@ -37,6 +39,7 @@ fn test_data_dir_created() {
 /// conflict with other tests that also init tracing).
 // Covers: NFR3 (logging infrastructure)
 #[test]
+#[serial_test::serial]
 fn test_log_directory_writable() {
     let dir = paths::data_dir().unwrap();
     let test_file = dir.join("test-write-check.tmp");
