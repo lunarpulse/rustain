@@ -405,7 +405,9 @@ pub fn render(frame: &Frame, rows: usize, cols: usize, label: &str) -> Vec<u8> {
     let mut out = String::from("\x1b[?25l");
     let shown = usize::from(frame.rows).min(rows);
     for (index, line) in frame.lines.iter().take(shown).enumerate() {
-        let _ = write!(out, "\x1b[{};1H", index + 1);
+        // Position, erase, then write: a row that fills the width leaves the cursor on the
+        // last column, and an erase after it would remove that cell.
+        let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[K", index + 1);
         let mut used = 0;
         'line: for run in line {
             sgr(run.style, &mut out);
@@ -418,7 +420,7 @@ pub fn render(frame: &Frame, rows: usize, cols: usize, label: &str) -> Vec<u8> {
                 out.push(ch);
             }
         }
-        out.push_str("\x1b[0m\x1b[K");
+        out.push_str("\x1b[0m");
     }
     for index in shown..rows {
         let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[K", index + 1);
@@ -480,6 +482,8 @@ impl TerminalGuard {
             }
             let original = modes;
             modes.c_lflag &= !(libc::ECHO | libc::ICANON);
+            // Ctrl-Z would stop the viewer with the terminal still changed.
+            modes.c_cc[libc::VSUSP] = 0;
             modes.c_cc[libc::VMIN] = 1;
             modes.c_cc[libc::VTIME] = 0;
             // SAFETY: `modes` is a valid, initialised `termios`.
@@ -524,7 +528,9 @@ fn terminal_size(fd: RawFd) -> (usize, usize) {
 
 // ─── finding and showing a pane ─────────────────────────────────────────────
 
-fn valid_name(name: &str) -> bool {
+/// A pane's name as the viewer accepts it: a lowercase letter, then lowercase letters and
+/// digits, at most eight.
+pub(super) fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     name.len() <= 8
         && chars.next().is_some_and(|first| first.is_ascii_lowercase())
@@ -611,28 +617,40 @@ async fn show(stream: UnixStream, actor: &str, output: RawFd, input: RawFd) -> R
     let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
     let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
     let mut hangup = signal(SignalKind::hangup()).map_err(failed)?;
+    let mut quit = signal(SignalKind::quit()).map_err(failed)?;
     let mut resized = signal(SignalKind::window_change()).map_err(failed)?;
     let label = format!(" read-only view of {actor} - Ctrl-C leaves ");
     let guard = TerminalGuard::enter(output, input).map_err(failed)?;
     let mut last: Option<Frame> = None;
-    let ending = loop {
-        let redraw = tokio::select! {
-            message = read_message_async(&mut stream) => match message {
-                Ok(Message::Frame(frame)) => {
-                    last = Some(frame);
-                    true
+    let paint = |frame: &Frame| {
+        let (rows, cols) = terminal_size(output);
+        write_fd(output, &render(frame, rows, cols, &label));
+    };
+    let ending = 'view: loop {
+        // One read lives across a resize: dropping it would lose the bytes of a message it
+        // had half read, and the next read would start in the middle of a frame.
+        let mut reading = std::pin::pin!(read_message_async(&mut stream));
+        let message = loop {
+            tokio::select! {
+                message = &mut reading => break message,
+                _ = resized.recv() => {
+                    if let Some(frame) = &last {
+                        paint(frame);
+                    }
                 }
-                Ok(Message::Ended) => break "The pane ended.",
-                Err(_) => break "The run closed the pane.",
-            },
-            _ = resized.recv() => true,
-            _ = interrupt.recv() => break "",
-            _ = terminate.recv() => break "",
-            _ = hangup.recv() => break "",
+                _ = interrupt.recv() => break 'view "",
+                _ = terminate.recv() => break 'view "",
+                _ = hangup.recv() => break 'view "",
+                _ = quit.recv() => break 'view "",
+            }
         };
-        if let (true, Some(frame)) = (redraw, &last) {
-            let (rows, cols) = terminal_size(output);
-            write_fd(output, &render(frame, rows, cols, &label));
+        match message {
+            Ok(Message::Frame(frame)) => {
+                paint(&frame);
+                last = Some(frame);
+            }
+            Ok(Message::Ended) => break "The pane ended.",
+            Err(_) => break "The run closed the pane.",
         }
     };
     // The terminal is back as it was before anything is said.
@@ -820,6 +838,16 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_fills_the_width_keeps_its_last_cell_on_the_viewers_terminal() {
+        let mut pane = Screen::new(3, 10);
+        pane.feed(b"0123456789\r\n\x1b[7m status 9\x1b[0m");
+        let mut viewer = Screen::new(3, 10);
+        viewer.feed(&render(&pane.frame(), 3, 10, ""));
+        assert_eq!(viewer.text(), pane.text());
+        assert!(viewer.text().starts_with("0123456789\n"));
+    }
+
+    #[test]
     fn a_frame_is_cropped_to_the_viewers_terminal() {
         let mut screen = Screen::new(5, 20);
         screen.feed(b"0123456789ABCDEFGHIJ");
@@ -872,6 +900,15 @@ mod tests {
         {
             let _guard = TerminalGuard::enter(slave, slave).expect("enter");
             assert_eq!(modes(slave), 0, "no echo, no line editing while viewing");
+            // SAFETY: an all-zero `termios` is a valid out-parameter.
+            let mut viewing: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: `viewing` is valid for writes.
+            assert_eq!(unsafe { libc::tcgetattr(slave, &mut viewing) }, 0);
+            assert_eq!(
+                viewing.c_cc[libc::VSUSP],
+                0,
+                "Ctrl-Z must not stop the viewer"
+            );
             assert!(read_master().contains("\x1b[?1049h"));
             write_fd(master, b"typed ahead");
             eventually("the typed keys to arrive", || waiting(slave) > 0);

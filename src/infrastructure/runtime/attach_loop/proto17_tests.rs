@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        21,
-        "this build declares 21 in its Attach (28.1: the shared-room frames)"
+        23,
+        "this build declares 23 in its Attach (28.8: the room after its creator)"
     );
 }
 

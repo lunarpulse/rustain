@@ -87,8 +87,8 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// does not know them; the exact-match version makes the combination fail at the handshake.
 /// Local IPC only: no peer wire changes.
 /// v23 (Story 28.8): `RoomAction` gains `Appoint`, `Withdraw` and `LeaveForGood`, and
-/// `RoomView` the room's `phase`, the `restored` members, `acting` and a co-operator mark on
-/// each member. A v22 peer on either side fails at the handshake, before any of it. Local
+/// `RoomView` the room's `phase`, the `restored` members, the `standing` and `unreachable`
+/// members of this host's view, and a co-operator mark on each member. A v22 peer on either side fails at the handshake, before any of it. Local
 /// IPC only: no peer wire changes.
 pub const PROTOCOL_VERSION: u32 = 23;
 

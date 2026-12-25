@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::domain::models::AgentId;
 use crate::domain::models::owned_work::LineageSet;
 use crate::infrastructure::subagent::ChildSpend;
+use crate::infrastructure::subagent::park_slot::ParkSlot;
 use crate::infrastructure::subagent::protected_ids::ProtectedNamespace;
 
 /// One logical child's allowance, original deadline and work lineage.
@@ -25,6 +26,26 @@ pub struct OwnedFunding {
 pub struct OwnedLaunch {
     pub funding: OwnedFunding,
     pub namespace: ProtectedNamespace,
+    /// Where a follow-up may claim this child while the operator has it parked. A launch
+    /// with none is a child nothing can claim.
+    pub park: Option<Arc<ParkSlot>>,
+}
+
+impl OwnedLaunch {
+    #[must_use]
+    pub fn new(funding: OwnedFunding, namespace: ProtectedNamespace) -> Self {
+        Self {
+            funding,
+            namespace,
+            park: None,
+        }
+    }
+
+    #[must_use]
+    pub fn parkable(mut self, park: Arc<ParkSlot>) -> Self {
+        self.park = Some(park);
+        self
+    }
 }
 
 /// Whether a reported figure was read from provider usage or is a reservation.

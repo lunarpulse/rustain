@@ -319,6 +319,7 @@ fn words_of_a_row(name: &str) -> Option<String> {
         "room_new" => format!("[{}] New room", key_of(Context::RoomDoor, RoomCmd::New)),
         "room_members" => format!("[{}] Members", key_of(Context::RoomDoor, RoomCmd::Members)),
         "member_invite" => format!("[{}] Invite", key_of(Context::RoomDoor, RoomCmd::Invite)),
+        "invite_limit" => format!("[{}] Limit", key_of(Context::RoomInvite, RoomCmd::Limit)),
         "share_summary" => format!(
             "[{}] Share this summary",
             key_of(Context::RoomDoor, RoomCmd::Share)

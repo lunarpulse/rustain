@@ -45,6 +45,10 @@ use rustain::infrastructure::subagent::{LocalMessageBus, NodeTree};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+// The wire and object capture of Task 0b is a child module, so it shares this file's fixtures.
+#[path = "room_wire.rs"]
+mod room_wire;
+
 const NOW_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -2359,6 +2363,97 @@ async fn leave_reaches_all() {
         start_all(&[&mina, &joon]).await;
         quiesce(&[&kira, &mina, &joon]).await;
         assert!(!is_current(&joon, &room, MINA), "Joon was handed the leave");
+
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remove_reaches_removed() {
+    in_time(async {
+        let kira_disk = Disk::new(KIRA, &[MINA, JOON]);
+        let mina_disk = Disk::new(MINA, &[KIRA]);
+        let joon_disk = Disk::new(JOON, &[KIRA]);
+        let genesis = create_room(&kira_disk.data(), "session-kira", &signer(KIRA), 10);
+        let room = genesis.room_id();
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon")] {
+            admit_via(
+                &kira_disk.data(),
+                &genesis,
+                &signer(KIRA),
+                &signer(seed),
+                name,
+                Some(RELAY),
+            );
+        }
+        replicate(
+            &kira_disk.data(),
+            &mina_disk.data(),
+            "session-mina",
+            &genesis,
+        );
+        replicate(
+            &kira_disk.data(),
+            &joon_disk.data(),
+            "session-joon",
+            &genesis,
+        );
+
+        // Mina's host is away when Kira removes her, through the action the screen uses.
+        let kira = boot(&kira_disk).await;
+        let joon = boot(&joon_disk).await;
+        introduce(&[&kira, &joon]).await;
+        start_all(&[&kira, &joon]).await;
+        quiesce(&[&kira, &joon]).await;
+        // Joon posts while Mina is away, and Kira reads it before the removal: the removal
+        // rests on it.
+        posted(&joon, &room, "session-joon", "J");
+        quiesce(&[&kira, &joon]).await;
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::Remove {
+                    target: peer_of(MINA),
+                },
+            )
+            .expect("Kira removes Mina");
+        quiesce(&[&kira, &joon]).await;
+        assert!(!is_current(&joon, &room, MINA), "Joon learned it");
+
+        // Mina's host comes back: nobody counts it a member, yet Kira hands it the removal.
+        let mina = boot(&mina_disk).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        assert!(is_current(&mina, &room, MINA));
+        kira.clock.advance(Duration::from_secs(61));
+        start_all(&[&mina]).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        assert!(!is_current(&mina, &room, MINA), "Mina's copy is read-only");
+        assert_eq!(
+            chats(&mina, &room),
+            ["J"],
+            "what the removal rests on came with it"
+        );
+        let waiting = mina
+            .host
+            .read_room(&room, |store| store.pending_len())
+            .expect("the room is held");
+        assert_eq!(waiting, 0, "the removal is folded, not parked");
+        assert!(
+            mina.host
+                .apply(
+                    &lease(),
+                    "session-mina",
+                    RoomAction::Post {
+                        text: "too late".to_owned(),
+                    },
+                )
+                .is_err(),
+            "a removed member cannot say anything"
+        );
 
         kira.stop().await;
         mina.stop().await;

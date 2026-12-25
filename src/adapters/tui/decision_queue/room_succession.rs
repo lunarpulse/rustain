@@ -31,7 +31,7 @@ pub(super) fn lines(
     rows.push(String::new());
     rows.push("Successor:".to_owned());
     for (index, option) in succession.options.iter().enumerate() {
-        let cursor = if index == succession.focus { ">" } else { " " };
+        let cursor = if index == succession.cursor { ">" } else { " " };
         let mark = if succession.chosen == Some(index) {
             "(x)"
         } else {

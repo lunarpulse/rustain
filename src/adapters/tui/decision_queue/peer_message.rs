@@ -59,13 +59,30 @@ pub fn show(state: &mut TuiState, detail: String, payload: PeerMessagePayload) -
     raise(state, draft, Arrival::Accumulate)
 }
 
-/// Every queued held-message item's identity, for the sweep after a fresh list.
+/// Whether `peer` (the encoded principal of a held message) is a session's own owned
+/// children. Their cards come from the interactive process itself, not from a daemon's list,
+/// and are decided in it.
+#[must_use]
+pub fn is_owned_peer(peer: &str) -> bool {
+    crate::domain::models::conversation_delivery::PrincipalKey::parse(peer)
+        .is_ok_and(|key| key.is_owned())
+}
+
+/// Every queued held-message item's identity that a daemon's list speaks for, for the sweep
+/// after a fresh list. The cards of owned children are not among them: the daemon never
+/// held them, so its list can neither confirm nor retire one.
 #[must_use]
 pub fn queued_keys(state: &TuiState) -> Vec<DecisionKey> {
     state
         .decisions
         .items()
         .filter(|item| item.kind == DecisionKind::PeerMessage)
+        .filter(|item| {
+            !matches!(
+                &item.subject,
+                super::DecisionSubject::PeerMessage(payload) if is_owned_peer(&payload.peer)
+            )
+        })
         .map(|item| DecisionKey {
             kind: item.kind,
             source: item.source.clone(),

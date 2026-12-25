@@ -13,7 +13,9 @@ pub fn first_kept_message_id(conversation: &Conversation) -> Option<String> {
     let user_msgs: Vec<&ChatMessage> = conversation
         .messages
         .iter()
-        .filter(|m| !m.is_ephemeral_display() && m.role == MessageRole::User)
+        .filter(|m| {
+            !m.is_ephemeral_display() && !m.is_peer_display() && m.role == MessageRole::User
+        })
         .collect();
     if user_msgs.len() >= 2 {
         user_msgs.last().map(|m| m.id.clone())
@@ -43,9 +45,12 @@ pub fn build_compaction_prompt_input(
     }
 
     // Flatten messages before boundary
+    // A peer-display row (a peer's text, what a background task wrote) is neither a boundary
+    // nor summarized: provider history never holds it either, so a summary cannot carry it,
+    // as something the user said or at all, into later operator turns.
     for msg in conversation.messages[..boundary]
         .iter()
-        .filter(|m| !m.is_ephemeral_display())
+        .filter(|m| !m.is_ephemeral_display() && !m.is_peer_display())
     {
         parts.push(flatten_for_compaction(
             msg,
@@ -219,6 +224,105 @@ mod tests {
         assert!(prompt.contains("control"));
         assert!(!prompt.contains("canary"));
         assert!(!prompt.contains("fake user"));
+    }
+
+    fn wake_row(id: &str, text: &str) -> ChatMessage {
+        let mut row = make_msg(id, MessageRole::User, text);
+        row.content_blocks
+            .push(crate::domain::models::ContentBlockType::PeerText);
+        row.history_source = crate::domain::models::HistorySource::PeerDisplay;
+        row.authorship = crate::domain::models::Authorship::Unknown;
+        row
+    }
+
+    /// N-272c-4: what a background task wrote is never a compaction boundary and never a
+    /// "[User]" line of the summary prompt, wherever the wake row sits.
+    #[test]
+    fn a_wake_row_is_never_the_boundary_nor_a_user_line_of_the_summary() {
+        let conversation = Conversation {
+            messages: vec![
+                make_msg("a", MessageRole::User, "first request"),
+                make_msg("r1", MessageRole::Assistant, "started a task"),
+                make_msg("b", MessageRole::User, "second request"),
+                make_msg("r2", MessageRole::Assistant, "waiting"),
+                wake_row("w", "child canary text"),
+            ],
+            ..Default::default()
+        };
+        // The wake row is last: the boundary is still the last typed message.
+        assert_eq!(first_kept_message_id(&conversation).as_deref(), Some("b"));
+        let prompt = build_compaction_prompt_input(&conversation, "b", 10_000);
+        assert!(prompt.contains("first request"));
+        assert!(!prompt.contains("canary"));
+
+        // A wake row before the boundary is left out of the prompt as well.
+        let mut with_earlier = conversation.clone();
+        with_earlier
+            .messages
+            .insert(2, wake_row("w0", "earlier canary"));
+        let prompt = build_compaction_prompt_input(&with_earlier, "b", 10_000);
+        assert!(!prompt.contains("canary"), "{prompt}");
+    }
+
+    /// Only wake rows after the last typed message: compaction still has a boundary among the
+    /// typed rows, and one wake row alone never makes one.
+    #[test]
+    fn only_wake_rows_after_the_last_typed_message_still_compact_as_before() {
+        let conversation = Conversation {
+            messages: vec![
+                make_msg("a", MessageRole::User, "first request"),
+                make_msg("b", MessageRole::User, "second request"),
+                wake_row("w1", "result one"),
+                wake_row("w2", "result two"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(first_kept_message_id(&conversation).as_deref(), Some("b"));
+        let one_typed = Conversation {
+            messages: vec![
+                make_msg("a", MessageRole::User, "only request"),
+                wake_row("w1", "result one"),
+                wake_row("w2", "result two"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            first_kept_message_id(&one_typed),
+            None,
+            "wake rows do not count as turns of history"
+        );
+    }
+
+    /// The summary is applied to the built messages of a session that had wakes: the kept
+    /// row is found among them, so `/compact` shrinks as before.
+    #[test]
+    fn a_session_with_wakes_applies_its_summary() {
+        let mut conversation = Conversation {
+            messages: vec![
+                make_msg("a", MessageRole::User, "first request"),
+                make_msg("r1", MessageRole::Assistant, "ok"),
+                make_msg("b", MessageRole::User, "second request"),
+                wake_row("w", "result canary"),
+            ],
+            ..Default::default()
+        };
+        conversation.compaction = Some(CompactionState {
+            summary: "the summary".into(),
+            first_kept_message_id: first_kept_message_id(&conversation).expect("a boundary"),
+            compacted_at: 0,
+            pre_compaction_tokens: 0,
+        });
+        let mut built = crate::domain::services::message_builder::build_api_messages(&conversation);
+        shape_compacted_messages(&conversation, &mut built);
+        assert_eq!(built.len(), 1, "only the kept turn is left: {built:?}");
+        assert_eq!(built[0].content, "second request");
+        assert!(
+            built[0]
+                .context_prefix
+                .as_deref()
+                .is_some_and(|prefix| prefix.contains("the summary")),
+            "the summary rides the first kept row"
+        );
     }
 
     #[test]

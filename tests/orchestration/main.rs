@@ -79,6 +79,9 @@ mod conformance_sandbox_inheritance;
 #[path = "../conformance_23_1_sandbox_default.rs"]
 mod conformance_23_1_sandbox_default;
 
+#[path = "../conformance_27_2_protected_spool_sandbox.rs"]
+mod conformance_27_2_protected_spool_sandbox;
+
 #[path = "../work_record_24_3_containment.rs"]
 mod work_record_24_3_containment;
 

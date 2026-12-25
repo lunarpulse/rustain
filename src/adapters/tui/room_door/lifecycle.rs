@@ -32,7 +32,7 @@ pub struct SuccessorOption {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Succession {
     pub options: Vec<SuccessorOption>,
-    pub focus: usize,
+    pub cursor: usize,
     pub chosen: Option<usize>,
 }
 
@@ -60,22 +60,22 @@ impl Succession {
         });
         Self {
             options,
-            focus: 0,
+            cursor: 0,
             chosen: None,
         }
     }
 
     pub fn up(&mut self) {
-        self.focus = self.focus.saturating_sub(1);
+        self.cursor = self.cursor.saturating_sub(1);
     }
 
     pub fn down(&mut self) {
-        self.focus = (self.focus + 1).min(self.options.len().saturating_sub(1));
+        self.cursor = (self.cursor + 1).min(self.options.len().saturating_sub(1));
     }
 
     /// Choose the row in focus.
     pub fn choose(&mut self) {
-        self.chosen = Some(self.focus);
+        self.chosen = Some(self.cursor);
     }
 
     /// What was chosen: `Some(None)` is "no successor".

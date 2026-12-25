@@ -37,7 +37,10 @@ use super::object::{
 };
 use super::profile::{Kind, MAX_CHAT_TEXT_LOCAL_BYTES, Profile};
 use super::store::{Batch, Delta, Draft, RoomStore, StoreError};
-use super::view::{CardShares, InviteCard, RoomView, SentInviteView, ViewAudience, alias_in};
+use super::view::{
+    CardShares, EntryKind, InviteCard, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
+    alias_in,
+};
 use super::wire::DeclineReason;
 use super::{InviteBook, ReceivedInvite, ReceivedState, RoomJoin, SentInvite, SentState};
 use crate::adapters::rap::AgentSigner;
@@ -407,7 +410,7 @@ impl RoomHost {
         action: RoomAction,
     ) -> Result<RoomView, RoomRefusal> {
         self.apply_locked(lease, session, action)
-            .map(|view| self.with_sent(view))
+            .map(|view| self.with_refused(self.with_sent(view)))
     }
 
     fn apply_locked(
@@ -629,7 +632,7 @@ impl RoomHost {
                 None => view,
             }
         };
-        Ok(self.with_aliases(self.with_sent(view)))
+        Ok(self.with_aliases(self.with_refused(self.with_sent(view))))
     }
 
     /// Fill each member's alias from the viewer's own pairings, read now: the record never
@@ -702,6 +705,47 @@ impl RoomHost {
                 at_ms: invite.at_ms,
             })
             .collect();
+        view
+    }
+
+    /// The creator's list of refused posts also holds what removed members said they hold:
+    /// their refused statements named entries of their own feed this copy does not have (see
+    /// `note_refused`). One row per member, never an entry of this record.
+    pub(super) fn with_refused(&self, mut view: RoomView) -> RoomView {
+        let creator = view
+            .members
+            .iter()
+            .any(|member| member.creator && member.peer == view.you);
+        if view.audience != ViewAudience::Writer || !creator {
+            return view;
+        }
+        let notes = self
+            .refused_posts
+            .lock()
+            .get(&view.room)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows: Vec<_> = notes.into_iter().collect();
+        rows.sort_by_key(|(_, (entry, seq))| (*seq, *entry));
+        for (peer, (entry, _)) in rows {
+            if view
+                .voids
+                .iter()
+                .any(|held| held.kind == EntryKind::Chat && held.author == peer)
+            {
+                continue;
+            }
+            let member = view.members.iter().find(|member| member.peer == peer);
+            view.voids.push(VoidView {
+                entry,
+                kind: EntryKind::Chat,
+                agent_name: member.map(|member| member.agent_name.clone()),
+                operator_label: member.map(|member| member.operator_label.clone()),
+                author: peer,
+                why: VoidWhy::NotAMember,
+                by: None,
+            });
+        }
         view
     }
 

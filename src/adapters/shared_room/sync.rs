@@ -804,10 +804,10 @@ impl RoomSync {
     }
 
     /// Push this host's last word to `peer`: the entry that ended its membership or closed the
-    /// room (`leave`, `succession` or `archive`) to a member that stays, or the `remove` it
-    /// wrote to the member it removed, with the entries before it the member lacks, as far as
-    /// the member's last statement says. Taken, or refused because the member no longer counts this host in,
-    /// ends the duty; anything else is owed again on the backoff.
+    /// room (`leave`, `succession` or `archive`) to a member that stays, or the `remove` (or the
+    /// withdrawal that restored it) to the member it concerns, with the causes of it the member
+    /// lacks, as far as the member's last statements say. Taken, or refused because the member
+    /// no longer counts this host in, ends the duty; anything else is owed again on the backoff.
     async fn hand_over(self: &Arc<Self>, room: RoomId, peer: PeerId, version: u16, kept: bool) {
         let me = self.local.clone();
         let whom = peer.clone();
@@ -821,22 +821,31 @@ impl RoomSync {
             .flatten();
         let done = match payload {
             None => false,
-            Some(entries) if entries.is_empty() => true,
-            Some(entries) => {
-                let request = RoomRequest {
-                    version,
-                    room,
-                    to: peer.clone(),
-                    op: RoomOp::Push { entries },
-                };
-                let sent = match self.link.route_handover(&request).await {
-                    Ok(route) => self.link.send_handover(&route, request).await,
-                    Err(error) => Err(error),
-                };
-                matches!(
-                    sent,
-                    Ok(RoomReply::Accepted | RoomReply::Refused(LinkRefusal::NotMember))
-                )
+            Some(pushes) => {
+                // Each push in causal order; the duty ends with the last taken, or the member
+                // refusing for good.
+                let mut done = true;
+                for entries in pushes {
+                    let request = RoomRequest {
+                        version,
+                        room,
+                        to: peer.clone(),
+                        op: RoomOp::Push { entries },
+                    };
+                    let sent = match self.link.route_handover(&request).await {
+                        Ok(route) => self.link.send_handover(&route, request).await,
+                        Err(error) => Err(error),
+                    };
+                    match sent {
+                        Ok(RoomReply::Accepted) => {}
+                        Ok(RoomReply::Refused(LinkRefusal::NotMember)) => break,
+                        _ => {
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+                done
             }
         };
         let now = self.link.clock().now();
@@ -1125,6 +1134,16 @@ impl RoomSync {
             Ok(got) => {
                 if got.parked > 0 {
                     self.want(&room, &from);
+                    // The causes of what waits may be held by any member: a pusher that is no
+                    // member any more (one that left) cannot be asked for them.
+                    let mut state = self.state.lock();
+                    if let Some(held) = state.rooms.get_mut(&room) {
+                        for (peer, duties) in &mut held.peers {
+                            if *peer != from {
+                                duties.pull.owed = true;
+                            }
+                        }
+                    }
                 }
                 if got.progress() {
                     // What an attached client shows of the room changed.
@@ -1382,12 +1401,13 @@ fn ends_membership(kind: Kind) -> bool {
 
 /// The entries this host owes `peer` when its last word to the room is the entry that ended its
 /// membership or closed the room (`leave`, `succession` or `archive`: owed to every member that
-/// stays) or a `remove` it wrote (owed to the member it removed, whoever the remover is: the
-/// creator or a co-operator): its feed from after what `peer`'s newest statement says it holds,
-/// up to that entry, the last of them, at most one push of it. Nothing after that entry is ever
-/// sent. Nothing when this host owes `peer` none, or when `peer`'s statement already names the
-/// entry.
-fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectBytes> {
+/// stays), a `remove` it wrote (owed to the member it removed, whoever the remover is) or the
+/// withdrawal that gave a member back after a removal it voided (owed to that member): the
+/// causal past of that entry, and the entry, that `peer`'s newest statements do not say it
+/// holds, in causal order (every cause before its effect, so none waits for another) and in
+/// pushes of one page each. Everything in it was written while `peer` was a member, and
+/// nothing else is ever sent. Nothing when this host owes `peer` none.
+fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<Vec<ObjectBytes>> {
     let projection = store.projected();
     let Some(member) = projection
         .members()
@@ -1396,10 +1416,6 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectByte
         .find(|member| member.peer == *me)
     else {
         return Vec::new();
-    };
-    let key = FeedKey {
-        author: me.clone(),
-        membership: member.membership,
     };
     let removal = projection
         .members()
@@ -1419,46 +1435,87 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectByte
         .and_then(|restored| store.set().get(&restored.withdrawal))
         .filter(|entry| entry.entry().author == *me);
     let ending = match removal.or(restoration) {
-        Some(entry) => entry.entry().seq,
-        None => match store
-            .feed(&key)
-            .filter(|entry| ends_membership(entry.entry().kind))
-            .last()
-        {
-            Some(last) => last.entry().seq,
-            None => return Vec::new(),
-        },
+        Some(entry) => entry,
+        None => {
+            let key = FeedKey {
+                author: me.clone(),
+                membership: member.membership,
+            };
+            match store
+                .feed(&key)
+                .filter(|entry| ends_membership(entry.entry().kind))
+                .last()
+            {
+                Some(last) => last,
+                None => return Vec::new(),
+            }
+        }
     };
-    let stated = store
+    // What `peer` says it holds: the highest position it named of each feed.
+    let mut stated: HashMap<FeedKey, u64> = HashMap::new();
+    for head in store
         .set()
         .heads()
         .filter(|heads| heads.attester() == peer)
         .flat_map(|heads| heads.refs().iter())
-        .filter(|head| head.author == *me && head.membership == member.membership)
-        .map(|head| head.seq)
-        .max();
-    if stated.is_some_and(|seq| seq >= ending) {
+    {
+        let key = FeedKey {
+            author: head.author.clone(),
+            membership: head.membership,
+        };
+        let seq = stated.entry(key).or_insert(head.seq);
+        *seq = (*seq).max(head.seq);
+    }
+    let held_by_peer = |entry: &super::object::VerifiedEntry| {
+        entry.hash() == store.genesis().hash()
+            || stated
+                .get(&entry.feed_key())
+                .is_some_and(|seq| entry.entry().seq <= *seq)
+    };
+    // Post-order walk of the causes the member lacks: each entry after everything it rests on.
+    let mut order: Vec<&super::object::VerifiedEntry> = Vec::new();
+    let mut seen: HashSet<EntryHash> = HashSet::new();
+    let mut stack = vec![(ending, false)];
+    while let Some((entry, expanded)) = stack.pop() {
+        if expanded {
+            order.push(entry);
+            continue;
+        }
+        if !seen.insert(entry.hash()) || (held_by_peer(entry) && entry.hash() != ending.hash()) {
+            continue;
+        }
+        stack.push((entry, true));
+        let causes = entry.entry().prev.iter().chain(entry.entry().deps.iter());
+        for cause in causes {
+            if let Some(held) = store.set().get(cause) {
+                stack.push((held, false));
+            }
+        }
+    }
+    if stated
+        .get(&ending.feed_key())
+        .is_some_and(|seq| ending.entry().seq <= *seq)
+    {
         return Vec::new();
     }
-    let mut chosen: Vec<_> = store
-        .feed_from(&key, stated.map_or(0, |seq| seq.saturating_add(1)))
-        .take_while(|entry| entry.entry().seq <= ending)
-        .collect();
-    // The tail that fits one push: the ending entry is the one entry that must go.
+    let mut pushes: Vec<Vec<ObjectBytes>> = Vec::new();
+    let mut page: Vec<ObjectBytes> = Vec::new();
     let mut bytes = 0;
-    let mut keep = 0;
-    for entry in chosen.iter().rev().take(MAX_PAGE_OBJECTS) {
-        bytes += entry.bytes().len();
-        if bytes > MAX_PAGE_BYTES {
-            break;
+    for entry in order {
+        let Ok(object) = ObjectBytes::entry(entry.bytes().to_vec()) else {
+            continue;
+        };
+        if page.len() == MAX_PAGE_OBJECTS || bytes + entry.bytes().len() > MAX_PAGE_BYTES {
+            pushes.push(std::mem::take(&mut page));
+            bytes = 0;
         }
-        keep += 1;
+        bytes += entry.bytes().len();
+        page.push(object);
     }
-    chosen.drain(..chosen.len() - keep);
-    chosen
-        .iter()
-        .filter_map(|entry| ObjectBytes::entry(entry.bytes().to_vec()).ok())
-        .collect()
+    if !page.is_empty() {
+        pushes.push(page);
+    }
+    pushes
 }
 
 /// What this copy lacks, judged by what `theirs` says its attester holds and by the causes of
