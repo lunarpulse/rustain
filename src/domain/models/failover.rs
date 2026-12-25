@@ -285,6 +285,10 @@ pub enum StopCause {
     Exhausted(SwitchReason),
     /// Provider output or a tool effect already happened in this turn.
     NoReplay(SwitchReason),
+    /// A message from another session or a background task was attached to the failed
+    /// request: it is judged against that destination's evidence once, and no other
+    /// candidate is sent it (or the turn without it).
+    Carried(SwitchReason),
     /// The next candidate cannot safely receive this request.
     Refused(&'static str),
     /// Story 23.7: the child's own allowance (dimension, configured limit)
@@ -345,6 +349,11 @@ pub fn render_stop(
         StopCause::NoReplay(reason) => format!(
             "{at} failed after {} but output or a tool effect already happened in this turn, so \
              no other candidate received it",
+            reason.label()
+        ),
+        StopCause::Carried(reason) => format!(
+            "{at} failed after {} with a message from another session or a background task \
+             attached, so no other candidate received it",
             reason.label()
         ),
         StopCause::Refused(label) => {

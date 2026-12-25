@@ -271,6 +271,25 @@ pub fn on_notice(state: &mut TuiState, waiting: bool) {
     }
 }
 
+/// The comparison on screen: its token and its three words. A run's replayed decision
+/// names exactly this and nothing else.
+#[must_use]
+pub fn comparison_on_screen(state: &TuiState) -> Option<(u64, &[String; 3])> {
+    match state.pair.view.as_ref().map(|view| &view.stage) {
+        Some(PairStage::Comparing {
+            decision, words, ..
+        }) => Some((*decision, words)),
+        _ => None,
+    }
+}
+
+/// Whether the words have been on screen for the 500 ms [`answer`] waits for.
+#[must_use]
+pub fn armed(state: &TuiState) -> bool {
+    let now = state.notifications.now();
+    state.pair.armed_at.is_some_and(|armed| now >= armed)
+}
+
 /// The person's answer to the words. Dropped before the words are armed and
 /// whenever the frame does not offer it.
 pub fn answer(state: &mut TuiState, yes: bool) {

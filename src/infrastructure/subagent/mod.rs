@@ -11,6 +11,7 @@ pub mod node_journal;
 pub mod node_recovery;
 pub mod node_tree;
 pub mod owned_funding;
+pub mod park_slot;
 pub mod protected_ids;
 pub mod registry;
 #[cfg(feature = "session-visit")]

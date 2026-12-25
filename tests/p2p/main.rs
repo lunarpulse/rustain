@@ -63,6 +63,9 @@ mod data_root_parent;
 #[path = "../common/try_run_support.rs"]
 mod try_run_support;
 
+#[path = "../try_pack_replay.rs"]
+mod try_pack_replay;
+
 #[path = "../try_pack_route.rs"]
 mod try_pack_route;
 

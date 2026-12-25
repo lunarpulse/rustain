@@ -301,6 +301,8 @@ verbose output.
 
 ### The J10 scene (eight scripted personas, one host)
 
+Try the control centre and a server agent on one machine, with recorded model replies and nothing of your own touched: `rustain try` (Linux, `relay-server,p2p` build); see [`docs/try-it-pack.md`](docs/try-it-pack.md).
+
 A recorded end-to-end team scene — seven acts and a Resolution across eight real daemons and attached terminals driven by one operator, with a local scripted model — is checked in as a receipt under [`tests_tui/journeys/j10/receipts/`](tests_tui/journeys/j10/receipts/) (the canonical receipt is [`19-26-80x24-20261219T181440917841Z-6189224c3fc84c779ec696525123042c/`](tests_tui/journeys/j10/receipts/19-26-80x24-20261219T181440917841Z-6189224c3fc84c779ec696525123042c/); any later `19-26-80x24-*` directory is a recapture, not the canonical result; open its `index.json` for the per-beat witnesses and the `verdict.unsupported` limits). Replay it with `tests_tui/test_story_19_26_j10_scene.py` against a `--features a2a` build and verify a receipt with `python3 tests_tui/j10_scene_capture.py check <receipt>`; the driver is [`tests_tui/j10_scene_capture.py`](tests_tui/j10_scene_capture.py). It is single-host, trusted-relay evidence for eight scripted personas — not eight independent operators, a two-machine deployment, production security or live-model fidelity. The capture identifies its debug binary by `binary.sha256` and records `binary.checkout_revision` separately. No build revision is attested or claimed. The step-by-step replay, prerequisites and variant status are in the workspace guide `docs/running-multi-node-rustain.md` (outer workspace repository), Part 4 — “the J10 scene”.
 
 ### 📚 Understand Rustain

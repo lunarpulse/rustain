@@ -780,7 +780,11 @@ pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
 
     for (actor, persona) in scene.personas.present() {
         let base = format!("personas.{}", actor.as_str());
-        check_persona(&mut issues, &base, persona, &bindings, None);
+        let speaker = Speaker {
+            actor: actor.as_str(),
+            actors: &ROOM_ACTORS,
+        };
+        check_persona(&mut issues, &base, persona, &bindings, Some(speaker));
     }
     issues
 }

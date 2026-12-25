@@ -135,7 +135,10 @@ pub fn build_api_messages_for(chat_messages: &[ChatMessage], turns: &[Turn]) -> 
         .collect();
 
     for cm in chat_messages {
-        if cm.is_ephemeral_display() {
+        // Display rows (a tab's ephemeral rows, a peer's or an owned child's text kept for the
+        // operator) are never provider history: such text reaches the model only inside the
+        // marked block of the request it was delivered on.
+        if cm.is_ephemeral_display() || cm.is_peer_display() {
             continue;
         }
         if cm.role == MessageRole::Assistant {

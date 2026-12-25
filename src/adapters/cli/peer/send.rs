@@ -149,6 +149,7 @@ fn refusal_words(reason: &RefusalReason) -> &'static str {
         RefusalReason::ProviderRefused => "the model provider refused the request",
         RefusalReason::NotDispatched => "it never reached a model request",
         RefusalReason::NotAdmitted => "the receiving host did not admit the frame",
+        RefusalReason::GroupRetired => "another message of its group was retired first",
     }
 }
 

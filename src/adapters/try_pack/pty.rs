@@ -28,8 +28,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::mirror::{Hub, Mirror, MirrorConfig, mirror_socket};
+use super::child::{ChildState, Keep, child_state, on_main_thread, open_ca, prepare, signal_group};
+use super::mirror::{Hub, Mirror, MirrorConfig, mirror_socket, valid_name};
 use super::run::ActorHome;
+use crate::adapters::run_port::{self, PortClient};
+
+/// How long [`Pane::send_input`] waits for a child that does not read its terminal.
+const INPUT_BOUND: Duration = Duration::from_secs(2);
 
 /// How long a pane's child gets to end after SIGTERM before it is killed.
 const STOP_BOUND: Duration = Duration::from_secs(3);
@@ -64,10 +69,27 @@ pub struct PaneSpec<'a> {
     pub args: &'a [&'a str],
     /// The size of the terminal.
     pub size: PaneSize,
+    /// The pane's own name when the actor has more than one terminal (srv's `pair`, beside
+    /// its writer); the actor's name when `None`. A lowercase letter, then lowercase
+    /// letters and digits, at most eight: it names the pane's mirror socket and its viewer.
+    pub name: Option<&'a str>,
+    /// Variables added to the actor's own environment, such as where its model is.
+    pub extra_env: &'a [(&'a str, &'a str)],
 }
 
 fn io_error(message: &str) -> std::io::Error {
     std::io::Error::other(message.to_owned())
+}
+
+/// The name a pane goes by: its spec's, or its actor's.
+fn pane_name<'a>(home: &'a ActorHome, spec: &PaneSpec<'a>) -> std::io::Result<&'a str> {
+    let name = spec.name.unwrap_or(&home.name);
+    if !valid_name(name) {
+        return Err(io_error(
+            "a pane's name is a lowercase letter, then lowercase letters and digits, at most 8",
+        ));
+    }
+    Ok(name)
 }
 
 // ─── the pseudo-terminal ────────────────────────────────────────────────────
@@ -117,109 +139,6 @@ fn set_size(fd: RawFd, rows: u16, cols: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-// ─── the child ──────────────────────────────────────────────────────────────
-
-/// What a child of a pane is doing, as far as its parent can tell without reaping it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChildState {
-    Running,
-    /// Exited and not yet reaped: its number is still reserved.
-    Exited,
-    /// Someone else reaped it: never signalled.
-    Gone,
-}
-
-fn child_state(pid: u32) -> ChildState {
-    // SAFETY: an all-zero `siginfo_t` is a valid out-parameter.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `waitid` with `WNOHANG | WNOWAIT` only inspects the child and writes to `info`.
-    let status = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if status != 0 {
-        ChildState::Gone
-    } else if info.si_signo != 0 {
-        ChildState::Exited
-    } else {
-        ChildState::Running
-    }
-}
-
-fn signal_group(pid: u32, signal: libc::c_int) {
-    if let Ok(pid) = libc::pid_t::try_from(pid) {
-        // SAFETY: signals the process group of a child this pane started and has not reaped;
-        // the result is ignored because the group may already be gone.
-        unsafe {
-            libc::kill(-pid, signal);
-        }
-    }
-}
-
-/// Whether this is the process's main thread, which lives as long as the process.
-fn on_main_thread() -> bool {
-    // SAFETY: `gettid` and `getpid` have no preconditions.
-    unsafe { libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid()) }
-}
-
-/// Runs in the forked child, before `exec`: a session of its own with the terminal as its
-/// controlling one, death with the launcher, and no descriptor of the launcher's except
-/// `keep` (the run's public CA).
-fn prepare_child(launcher: libc::pid_t, keep: Option<RawFd>) -> std::io::Result<()> {
-    // SAFETY: only async-signal-safe calls and no allocation between `fork` and `exec`.
-    unsafe {
-        if libc::setsid() < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if libc::getppid() != launcher {
-            return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-        }
-        let cloexec = libc::c_long::from(libc::CLOSE_RANGE_CLOEXEC);
-        let last = libc::c_long::from(u32::MAX);
-        let low: libc::c_long = 3;
-        let failed = match keep {
-            Some(fd) => {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let (high, above) = (libc::c_long::from(fd) - 1, libc::c_long::from(fd) + 1);
-                (high >= low && libc::syscall(libc::SYS_close_range, low, high, cloexec) != 0)
-                    || libc::syscall(libc::SYS_close_range, above, last, cloexec) != 0
-            }
-            None => libc::syscall(libc::SYS_close_range, low, last, cloexec) != 0,
-        };
-        if failed {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// A read-only descriptor of the run's public CA at a number of at least 10, close-on-exec
-/// here and made inheritable only in the child.
-fn open_ca(ca_path: &Path) -> std::io::Result<OwnedFd> {
-    let file = std::fs::File::open(ca_path)?;
-    // SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` only reads the descriptor of `file`, which is
-    // open for the whole call.
-    let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `raw` is a descriptor `fcntl` just made and nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
 fn private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
@@ -234,7 +153,9 @@ struct Launch<'a> {
     args: Vec<OsString>,
     cwd: &'a Path,
     env: Vec<(OsString, OsString)>,
-    keep: Option<RawFd>,
+    keep: Keep,
+    /// The launcher's end of the pane's decision port; the child's end is in `keep`.
+    port: Option<PortClient>,
     size: PaneSize,
     socket: &'a Path,
     mirror: MirrorConfig,
@@ -252,6 +173,7 @@ pub struct Pane {
     hub: Arc<Hub>,
     mirror: Option<Mirror>,
     socket: PathBuf,
+    port: Option<PortClient>,
 }
 
 impl Pane {
@@ -261,6 +183,9 @@ impl Pane {
     /// # Errors
     /// The terminal, the child or the mirror could not be made; nothing is left behind.
     pub fn spawn(home: &ActorHome, spec: &PaneSpec<'_>, socket: &Path) -> std::io::Result<Self> {
+        // The port's descriptor first: the CA's number is then chosen around it.
+        let (port, child_port) = run_port::launcher_pair()?;
+        let name = pane_name(home, spec)?;
         let ca = open_ca(spec.ca_path)?;
         let mut args: Vec<OsString> = vec![
             "--pair-local-run".into(),
@@ -277,21 +202,34 @@ impl Pane {
             .filter(|(name, _)| *name != "TERM")
             .map(|(name, value)| (OsString::from(name), value))
             .chain([("TERM".into(), "xterm-256color".into())])
+            .chain(
+                spec.extra_env
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
             .collect();
         launch(
             &Launch {
-                name: &home.name,
+                name,
                 program: spec.binary,
                 args,
                 cwd: &home.workspace,
                 env,
-                keep: Some(ca.as_raw_fd()),
+                keep: Keep::new(&[ca.as_raw_fd(), child_port.as_raw_fd()])?,
+                port: Some(port),
                 size: spec.size,
                 socket,
                 mirror: MirrorConfig::default(),
             },
             false,
         )
+    }
+
+    /// The pane's decision port, from the launcher's side. Present for a pane started
+    /// by [`Pane::spawn`], which is joined to the run.
+    #[must_use]
+    pub fn port(&self) -> Option<&PortClient> {
+        self.port.as_ref()
     }
 
     /// The actor's name.
@@ -326,10 +264,39 @@ impl Pane {
 
     /// Type into the pane: the writer's keys, from the run's runner. A viewer cannot.
     ///
+    /// The write is bounded. A child in raw mode (every TUI) that stops reading fills the
+    /// terminal's input queue, and after [`INPUT_BOUND`] this gives up rather than hold the
+    /// launcher. A child in canonical mode never blocks the writer: the line discipline
+    /// throws away what does not fit a line, and the write is accepted.
+    ///
     /// # Errors
-    /// The terminal could not be written.
+    /// The terminal could not be written, or did not take everything in time.
     pub fn send_input(&self, bytes: &[u8]) -> std::io::Result<()> {
-        (&self.master).write_all(bytes)
+        let deadline = Instant::now() + INPUT_BOUND;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match (&self.master).write(rest) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(count) => rest = &rest[count..],
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    let mut poll = libc::pollfd {
+                        fd: self.master.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let wait = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+                    // SAFETY: `poll` is one valid `pollfd`.
+                    unsafe { libc::poll(&mut poll, 1, wait) };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     /// Resize the terminal; the child is told by the kernel, the mirror by the hub.
@@ -395,6 +362,7 @@ impl Drop for Pane {
 }
 
 fn launch(launch: &Launch<'_>, any_thread: bool) -> std::io::Result<Pane> {
+    // The `keep` descriptors stay open in the caller until this returns.
     if !any_thread && !on_main_thread() {
         return Err(io_error(
             "a pane must be started on the main thread: its child dies with the thread \
@@ -416,10 +384,10 @@ fn launch(launch: &Launch<'_>, any_thread: bool) -> std::io::Result<Pane> {
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave.try_clone()?));
-    // SAFETY: the closure calls only `prepare_child`, which is async-signal-safe and
-    // allocation-free; `keep` stays open until after the spawn.
+    // SAFETY: the closure calls only `prepare`, which is async-signal-safe and
+    // allocation-free; the `keep` descriptors stay open until after the spawn.
     unsafe {
-        command.pre_exec(move || prepare_child(launcher, keep));
+        command.pre_exec(move || prepare(launcher, keep, true));
     }
     let child = command.spawn()?;
     // Only the child holds the slave now, so the terminal reports its end to the reader.
@@ -437,7 +405,18 @@ fn launch(launch: &Launch<'_>, any_thread: bool) -> std::io::Result<Pane> {
         hub: Arc::clone(&hub),
         mirror: Some(mirror),
         socket: launch.socket.to_path_buf(),
+        port: launch.port.clone(),
     };
+    // The terminal is shared with the reader (which polls before it reads) and the runner's
+    // writes are bounded, so neither ever blocks on it.
+    // SAFETY: `fcntl` only reads and sets flags of the descriptor `pane.master` holds.
+    unsafe {
+        let fd = pane.master.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     let reading = pane.master.try_clone()?;
     let feeding = Arc::clone(&hub);
     let stop = Arc::clone(&stopping);
@@ -469,7 +448,11 @@ fn launch(launch: &Launch<'_>, any_thread: bool) -> std::io::Result<Pane> {
                     match reading.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(count) => feeding.feed(&buffer[..count]),
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ) => {}
                         // `EIO`: every slave descriptor is closed, the child has ended.
                         Err(_) => break,
                     }
@@ -510,10 +493,11 @@ impl Panes {
     /// # Errors
     /// The actor already has a pane, or the pane could not be started.
     pub fn spawn(&mut self, home: &ActorHome, spec: &PaneSpec<'_>) -> std::io::Result<&Pane> {
-        if self.get(&home.name).is_some() {
-            return Err(io_error("that actor already has a pane"));
+        let name = pane_name(home, spec)?;
+        if self.get(name).is_some() {
+            return Err(io_error("a pane of that name already exists"));
         }
-        let socket = mirror_socket(&self.run_dir, &home.name);
+        let socket = mirror_socket(&self.run_dir, name);
         self.panes.push(Pane::spawn(home, spec, &socket)?);
         self.panes
             .last()
@@ -574,7 +558,8 @@ mod tests {
                 args: sh(script),
                 cwd: dir,
                 env: env(),
-                keep: None,
+                keep: Keep::new(&[]).expect("no descriptor is always valid"),
+                port: None,
                 size: PaneSize { rows: 10, cols: 40 },
                 socket: &socket,
                 mirror: MirrorConfig::default(),
@@ -627,6 +612,59 @@ mod tests {
             text, "from the writer\n",
             "a viewer's keys reached the pane"
         );
+    }
+
+    #[test]
+    fn typing_into_a_child_that_does_not_read_gives_up_instead_of_holding_the_launcher() {
+        let dir = tempfile::tempdir().expect("dir");
+        // A child in raw mode, as every TUI is, that then never reads: its queue fills. (In
+        // canonical mode the terminal discards the overflow and the write never blocks.)
+        let pane = start(
+            dir.path(),
+            "hq",
+            "stty raw -echo; echo raw-ready; sleep 600",
+        );
+        eventually("the child to be in raw mode", || {
+            pane.screen_text().contains("raw-ready")
+        });
+        let started = Instant::now();
+        let outcome = pane.send_input(&vec![b'x'; 1 << 20]);
+        let error = outcome.expect_err("a terminal that is never read cannot take a megabyte");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < INPUT_BOUND + Duration::from_secs(5),
+            "the write was not bounded"
+        );
+    }
+
+    #[test]
+    fn a_pane_name_is_plain_and_a_second_terminal_of_an_actor_has_its_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let here = dir.path().to_path_buf();
+        let home = ActorHome {
+            name: "srv".to_owned(),
+            root: here.clone(),
+            home: here.clone(),
+            data_dir: here.clone(),
+            config_dir: here.clone(),
+            workspace: here.clone(),
+            tmp_dir: here.clone(),
+            runtime_dir: here,
+        };
+        let spec = |name| PaneSpec {
+            binary: Path::new("/bin/true"),
+            join_dir: dir.path(),
+            ca_path: dir.path(),
+            args: &[],
+            size: PaneSize { rows: 10, cols: 40 },
+            name,
+            extra_env: &[],
+        };
+        assert_eq!(pane_name(&home, &spec(None)).expect("actor"), "srv");
+        assert_eq!(pane_name(&home, &spec(Some("pair"))).expect("own"), "pair");
+        for bad in ["", "../x", "a b", "Pair", "1st", "toolongname"] {
+            assert!(pane_name(&home, &spec(Some(bad))).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -707,7 +745,8 @@ mod tests {
                 args: sh("true"),
                 cwd: dir.path(),
                 env: env(),
-                keep: None,
+                keep: Keep::new(&[]).expect("no descriptor is always valid"),
+                port: None,
                 size: PaneSize { rows: 10, cols: 40 },
                 socket: &socket,
                 mirror: MirrorConfig::default(),
