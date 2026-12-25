@@ -54,6 +54,13 @@ pub(super) enum TurnInput {
     /// turn re-checks, under the turn lock, that exactly that wake is still staged for it,
     /// in the same incarnation: a `/clear` that ran while it waited replaced the session.
     PeerWake(PrincipalKey, u64, SessionIncarnation),
+    /// A message in a shared room named this host's agent (Story 28.2). The turn reads the
+    /// room again, under the turn lock, before anything is taken: what it carries is that
+    /// naming as the room holds it then.
+    RoomNamed {
+        room: crate::adapters::shared_room::RoomId,
+        naming: crate::adapters::shared_room::EntryHash,
+    },
 }
 
 /// The origin of the turn that carries a staged wake: never the operator's. A paired
@@ -711,7 +718,7 @@ impl AttachServer {
         }
     }
 
-    async fn drive_turn_inner(
+    pub(super) async fn drive_turn_inner(
         &self,
         input: TurnInput,
         origin: ChannelKind,
@@ -737,7 +744,8 @@ impl AttachServer {
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
         // A wake turn's token lives in the slot too, so the scheduler (and the writer)
         // can stop it; only an operator turn is steerable.
-        let cancellable = terminal || matches!(input, TurnInput::PeerWake(..));
+        let cancellable =
+            terminal || matches!(input, TurnInput::PeerWake(..) | TurnInput::RoomNamed { .. });
         // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
         // bound to that connection; its outcomes go to that connection's queue and nowhere else.
         let mailbox = match steer_origin.filter(|_| terminal) {
@@ -915,17 +923,22 @@ impl AttachServer {
             generation: generation.0,
             wake_for: match &input {
                 TurnInput::PeerWake(peer, ..) => Some(peer.clone()),
-                TurnInput::User(_) => None,
+                TurnInput::User(_) | TurnInput::RoomNamed { .. } => None,
             },
             wake_id: match &input {
                 TurnInput::PeerWake(_, id, _) => Some(*id),
-                TurnInput::User(_) => None,
+                TurnInput::User(_) | TurnInput::RoomNamed { .. } => None,
             },
         };
-        let hook = self
-            .conversation_session
-            .get()
-            .map(|session| session.receiver.scoped(scope) as Arc<dyn ConversationRequestHook>);
+        // A room's turn carries the room's own hook in the one slot a turn has; it never
+        // also carries the conversation's.
+        let hook = match &input {
+            TurnInput::RoomNamed { room, naming } => self.room_hook(room, naming).await,
+            TurnInput::User(_) | TurnInput::PeerWake(..) => self
+                .conversation_session
+                .get()
+                .map(|session| session.receiver.scoped(scope) as Arc<dyn ConversationRequestHook>),
+        };
         let mut handle = {
             let mut conv = self.conversation.lock().await;
             match input {
@@ -943,7 +956,7 @@ impl AttachServer {
                     )
                     .await
                 }
-                TurnInput::PeerWake(..) => match hook {
+                TurnInput::PeerWake(..) | TurnInput::RoomNamed { .. } => match hook {
                     Some(hook) => rt.drive_wake_turn(
                         &mut conv,
                         &self.domain_tx,

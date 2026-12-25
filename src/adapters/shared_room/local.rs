@@ -27,8 +27,8 @@ use tokio::sync::watch;
 use super::act::{InviteDoor, PairedPeers};
 use super::admission::AdmissionCache;
 use super::object::{
-    Actor, Budget, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId, UnsignedEntry,
-    check_label, sign_entry, verify_entry,
+    Actor, Budget, EntryHash, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId,
+    UnsignedEntry, check_label, sign_entry, verify_entry,
 };
 use super::profile::{Kind, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile};
 use super::store::{RoomStore, StoreError};
@@ -123,6 +123,18 @@ pub enum RoomRefusal {
     RecordFull,
     /// The room's own record would give the entry no effect.
     EntryRefused,
+    /// An agent's message that answers no message naming it and is not the mediator's.
+    NotAddressed,
+    /// A message names someone who is no current member of the room.
+    NameNotMember,
+    /// A message names more members than one message may.
+    TooManyNames,
+    /// Only the room's mediator may do that.
+    NotMediator,
+    /// The discussion a proposal is about is no entry of this room.
+    UnknownDiscussion,
+    /// The operator selected more entries to share than a request holds.
+    TooManyShared,
     /// This daemon has no peer connection set up, so no invite can be sent or answered.
     NoPeerConnection,
     /// No invite with that identity is held here: it is gone, or it was replaced by another.
@@ -199,6 +211,14 @@ impl RoomRefusal {
             Self::NotSaved => "The change could not be saved; nothing was changed.",
             Self::RecordFull => "The room's record is full.",
             Self::EntryRefused => "The room's record does not accept that change.",
+            Self::NotAddressed => {
+                "Refused: your agent posted without being named. Nothing was sent."
+            }
+            Self::NameNotMember => "A message can name only current members of the room.",
+            Self::TooManyNames => "A message can name at most 16 members.",
+            Self::NotMediator => "Only the room's mediator can do that.",
+            Self::UnknownDiscussion => "That discussion is not in this room.",
+            Self::TooManyShared => "Too many entries are shared with the agent; stop sharing some.",
             Self::NoPeerConnection => "No peer connection is set up on this daemon.",
             Self::UnknownInvite => "That invite is not here any more.",
             Self::InviteNotOpen => "That invite is no longer waiting for an answer.",
@@ -251,6 +271,13 @@ pub struct RoomHost {
     /// The user configuration file the rooms switch edits; absent: the operator's default
     /// location.
     pub(super) config_path: OnceLock<PathBuf>,
+    /// The entries the operator selected to share with the agent (`u`), per room: memory only,
+    /// forgotten with the daemon, so a restart fails closed.
+    pub(super) shared: Mutex<HashMap<RoomId, Vec<EntryHash>>>,
+    /// The members this host is live with: what may wake an agent.
+    pub(super) live: super::live::LiveGate,
+    /// Told of every entry that names this host's agent and was stored live.
+    pub(super) named_sink: OnceLock<Arc<dyn super::live::NamedSink>>,
 }
 
 impl RoomHost {
@@ -275,6 +302,9 @@ impl RoomHost {
             invites: watch::channel(0).0,
             record: watch::channel(0).0,
             config_path: OnceLock::new(),
+            shared: Mutex::new(HashMap::new()),
+            live: super::live::LiveGate::default(),
+            named_sink: OnceLock::new(),
         }
     }
 

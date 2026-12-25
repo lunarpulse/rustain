@@ -462,7 +462,8 @@ impl ApprovalRuntime {
             ApprovalSource::ForegroundTurn { .. }
             | ApprovalSource::AcpSession { .. }
             | ApprovalSource::RemotePeer { .. }
-            | ApprovalSource::LocalSession { .. } => {
+            | ApprovalSource::LocalSession { .. }
+            | ApprovalSource::Room { .. } => {
                 // User and peer-originated requests never inherit subagent
                 // auto-approval policy.
             }

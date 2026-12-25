@@ -2150,6 +2150,8 @@ fn posted(host: &Host, room: &RoomId, session: &str, words: &str) -> EntryHash {
             session,
             RoomAction::Post {
                 text: words.to_owned(),
+                names: Vec::new(),
+                reply_to: None,
             },
         )
         .expect("the writer posts");
@@ -2532,6 +2534,8 @@ async fn unknown_kind() {
                 session,
                 RoomAction::Post {
                     text: "hello".to_owned(),
+                    names: Vec::new(),
+                    reply_to: None,
                 },
             )
         };
@@ -3090,7 +3094,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 2);
+        let text = newer_text(&server.id, room, 3);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3101,7 +3105,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 2)],
+            vec![(peer_of(PAT), room, 3)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");

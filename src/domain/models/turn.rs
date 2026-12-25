@@ -52,6 +52,45 @@ use super::conversation::ChatMessage;
 use super::message::MessageRole;
 use super::tools::ToolCallInfo;
 
+/// The identity of a shared room as a turn's origin (Story 28.2): the room's 64
+/// lowercase-hex ID and nothing else. It is no peer ID and no local principal, so it can
+/// match no peer trust rule and no standing grant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RoomPrincipal(String);
+
+impl RoomPrincipal {
+    /// `None` unless `room` is exactly 64 lowercase hexadecimal characters.
+    #[must_use]
+    pub fn new(room: &str) -> Option<Self> {
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        if room.len() == 64 && room.bytes().all(hex) {
+            Some(Self(room.to_owned()))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RoomPrincipal {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value).ok_or("a room principal is 64 lowercase hexadecimal characters")
+    }
+}
+
+impl From<RoomPrincipal> for String {
+    fn from(principal: RoomPrincipal) -> Self {
+        principal.0
+    }
+}
+
 /// Per-turn routing provenance.
 ///
 /// This is intentionally separate from [`NodeOrigin`]: a node's origin is
@@ -72,6 +111,12 @@ pub enum TurnOrigin {
     LocalSession {
         principal: super::conversation_delivery::LocalPrincipal,
     },
+    /// A wake by a message in a shared room that named this host's agent (Story 28.2). It
+    /// carries the room and no peer: every restriction a remote wake gets applies, and
+    /// nothing in the room can answer an approval.
+    Room {
+        principal: RoomPrincipal,
+    },
     Subagent,
     Cron,
     Channel,
@@ -84,6 +129,7 @@ pub enum TurnRoute {
     Acp,
     RemotePeer,
     LocalSession,
+    Room,
     Subagent,
     Cron,
     Channel,
@@ -97,6 +143,7 @@ impl TurnOrigin {
             Self::Acp { .. } => TurnRoute::Acp,
             Self::RemotePeer { .. } => TurnRoute::RemotePeer,
             Self::LocalSession { .. } => TurnRoute::LocalSession,
+            Self::Room { .. } => TurnRoute::Room,
             Self::Subagent => TurnRoute::Subagent,
             Self::Cron => TurnRoute::Cron,
             Self::Channel => TurnRoute::Channel,
@@ -113,7 +160,7 @@ impl TurnOrigin {
             Self::RemotePeer { .. } => super::agent_node::NodeOrigin::Remote,
             // No reader consults this today; `Remote` is the node origin that carries the
             // restrictions of a turn another party started, never `Interactive`.
-            Self::LocalSession { .. } => super::agent_node::NodeOrigin::Remote,
+            Self::LocalSession { .. } | Self::Room { .. } => super::agent_node::NodeOrigin::Remote,
             Self::Subagent => super::agent_node::NodeOrigin::Subagent,
             Self::Cron => super::agent_node::NodeOrigin::Cron,
             Self::Channel => super::agent_node::NodeOrigin::Channel,
@@ -142,6 +189,10 @@ impl TurnOrigin {
                 conversation_id: conversation_id.to_owned(),
                 principal: principal.clone(),
             },
+            Self::Room { principal } => super::tool_call::ApprovalSource::Room {
+                conversation_id: conversation_id.to_owned(),
+                principal: principal.clone(),
+            },
         }
     }
 
@@ -156,7 +207,7 @@ impl TurnOrigin {
     /// (which 17.1b left the peer path routing through — the hole R-D closes).
     pub fn provenance(&self) -> super::taint::ProvenanceTag {
         match self {
-            Self::RemotePeer { .. } | Self::LocalSession { .. } => {
+            Self::RemotePeer { .. } | Self::LocalSession { .. } | Self::Room { .. } => {
                 super::taint::ProvenanceTag::SelfOriginated
             }
             Self::Interactive | Self::Acp { .. } | Self::Subagent | Self::Cron | Self::Channel => {

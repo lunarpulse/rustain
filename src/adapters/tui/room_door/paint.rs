@@ -13,9 +13,9 @@ use super::form::{Field, Form};
 use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
-    EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_MEMBERS, MemberStateView,
-    MemberView, ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience,
-    VoidWhy,
+    EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_CHAT_TEXT_LOCAL_BYTES,
+    MAX_MEMBERS, MemberStateView, MemberView, ReceivedState, RoomView, RoomsLayer, SentInviteView,
+    SentState, ViewAudience, VoidWhy,
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
@@ -83,7 +83,7 @@ pub(super) fn sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usiz
         return form_sheet(form, keys, width, height);
     }
     if let (Some(room), true) = (door_in_room(door), door.enabled()) {
-        return room_sheet(door, room, keys, width);
+        return room_sheet(door, room, keys, width, height);
     }
     door_sheet(door, keys, width, height)
 }
@@ -494,9 +494,24 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
         operator_of(member),
     );
     let mut notes: Vec<String> = Vec::new();
-    if member.creator {
+    if view.version < 2 && member.creator {
+        // A room of the first profile has no mediator entry: its page keeps the old words.
         notes.push("creator, mediator, integrator".to_owned());
-    } else if let Some(by) = &member.introduced_by
+    } else if view.version >= 2 && (member.creator || member.mediator) {
+        let mut roles = Vec::new();
+        if member.creator {
+            roles.push("creator");
+        }
+        if member.mediator {
+            roles.push("mediator");
+        }
+        if member.creator {
+            roles.push("integrator");
+        }
+        notes.push(roles.join(", "));
+    }
+    if !member.creator
+        && let Some(by) = &member.introduced_by
         && !is_you(view, member)
         && *by != view.you
         && let Some(introducer) = view.members.iter().find(|other| other.peer == *by)
@@ -523,7 +538,13 @@ fn my_state(view: &RoomView) -> Option<MemberStateView> {
         .map(|member| member.state)
 }
 
-fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -> Sheet {
+fn room_sheet(
+    door: &RoomDoor,
+    view: &RoomView,
+    keys: &KeyHints,
+    width: usize,
+    height: usize,
+) -> Sheet {
     let current = current_members(view);
     let creator = view.members.iter().find(|member| member.creator);
     let you_create = creator.is_some_and(|member| is_you(view, member));
@@ -609,7 +630,7 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
     }
     body.push(budget_line(view));
     body.extend(events(view, width));
-    let record = room_record::record(view, &door.cursor, width);
+    let record = room_record::record(view, &door.cursor, keys, width);
     let mut focus_end = None;
     if !door.members_open
         && let Some(at) = record.focus
@@ -621,9 +642,24 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
     if !door.writer && door.waiting > 0 {
         body.push(decisions_waiting(door.waiting));
     }
-    let mut foot = vec!["Room text is unverified and approves nothing.".to_owned()];
+    let mut legend = "Room text is unverified and approves nothing.".to_owned();
+    if door.say.writing {
+        // How much of the 4 KiB the draft takes: nothing is cut when it is more.
+        let count = format!("{}/{MAX_CHAT_TEXT_LOCAL_BYTES} B", door.say.draft.len());
+        legend = between(&legend, &count, width);
+    }
+    let mut foot = vec![legend];
+    foot.extend(popup_rows(door, width, height));
     foot.extend(say_rows(door, read_only, width));
-    let rail = if door.say.writing {
+    let rail = if door.say.popup.is_some() {
+        vec![format!(
+            "{} Pick  [{}/{}] Select name  [{}] Close list",
+            keys.rail(RoomCmd::NextField),
+            keys.label_at(RoomCmd::Down, 0),
+            keys.label_at(RoomCmd::Up, 0),
+            keys.label_at(RoomCmd::Close, 1),
+        )]
+    } else if door.say.writing {
         vec![rail(
             keys,
             &[(RoomCmd::Submit, "Send"), (RoomCmd::Close, "Park draft")],
@@ -642,6 +678,41 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
     }
 }
 
+/// The list of members `@` opened, above the Say row: the rows around the highlighted one.
+fn popup_rows(door: &RoomDoor, width: usize, height: usize) -> Vec<String> {
+    let Some(popup) = door.say.popup else {
+        return Vec::new();
+    };
+    let choices = door.choices();
+    let mut rows = Vec::new();
+    rows.extend(wrap(
+        &match door.ambiguous_name() {
+            Some(name) => format!("Two members are named {name}. Pick one."),
+            None => "Name an agent. Only a named agent is woken.".to_owned(),
+        },
+        width,
+    ));
+    if choices.is_empty() {
+        rows.push("  No member matches.".to_owned());
+        return rows;
+    }
+    let shown = if height < 20 { 3 } else { 5 };
+    let cursor = popup.cursor.min(choices.len() - 1);
+    let first = (cursor + 1).saturating_sub(shown);
+    for (index, choice) in choices.iter().enumerate().skip(first).take(shown) {
+        let marker = if index == cursor { "> " } else { "  " };
+        let you = if choice.you { " (you)" } else { "" };
+        rows.push(geom::truncate_to_width(
+            &format!(
+                "{marker}{}  [{}]  {}{you}",
+                choice.name, choice.domain, choice.operator
+            ),
+            width,
+        ));
+    }
+    rows
+}
+
 /// The Say row, or the sentence that says there is none.
 fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
     if read_only {
@@ -654,7 +725,11 @@ fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
     if let Some(error) = &say.error {
         rows.extend(wrap(
-            &format!("Not sent: {error} Your draft is kept."),
+            &if say.verbatim {
+                error.clone()
+            } else {
+                format!("Not sent: {error} Your draft is kept.")
+            },
             width,
         ));
     }
@@ -671,6 +746,8 @@ fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
     } else if say.writing {
         let flat = say.draft.replace('\n', " ");
         format!("Say: {}_", tail(&flat, width.saturating_sub(7)))
+    } else if say.draft.is_empty() && door.names_enabled() {
+        "Say to the room. Name an agent with @ to wake it.".to_owned()
     } else if say.draft.is_empty() {
         "Say to the room.".to_owned()
     } else {
@@ -697,6 +774,19 @@ fn room_rail(
             actions.push((RoomCmd::Submit, "Show or fold"));
         } else if door.cursor.on_post(view) {
             actions.push((RoomCmd::Details, "Details"));
+        }
+    }
+    if !read_only && !door.members_open {
+        let target = door.cursor.share_target(view);
+        if !target.is_empty() {
+            actions.push((
+                RoomCmd::Share,
+                if door.cursor.all_shared(&target) {
+                    "Stop sharing"
+                } else {
+                    "Share with my agent"
+                },
+            ));
         }
     }
     if !read_only {

@@ -7,6 +7,10 @@ pub mod attempts;
 mod local_tests;
 pub mod policy;
 pub mod receiver;
+#[cfg(unix)]
+pub mod room_input;
+#[cfg(all(test, unix))]
+mod room_input_tests;
 pub mod scheduler;
 pub mod scope;
 #[cfg(test)]

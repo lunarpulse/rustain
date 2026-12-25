@@ -16,6 +16,7 @@ use super::super::fold::MAX_STATEMENTS_PER_ATTESTER;
 use super::super::link::{
     Announced, PairedRoutes, RoomOps, RoomRoute, RoomTransport, StoreOps, StoreRoutes,
 };
+use super::super::live::NamedSink;
 use super::super::object::{
     Actor, EntryHash, FeedKey, Hash32, RefusalReason, RefusedBody, VerifiedEntry, verify_entry,
 };
@@ -1587,4 +1588,64 @@ async fn a_removal_reaches_every_member_but_the_removed_one_need_not_know() {
     }
     assert!(!is_current(mina, &room, &joon.peer));
     assert!(!is_current(kira, &room, &joon.peer));
+}
+
+// ── the live gate: what the exchange says of who this host is up to date with ────────────────
+
+struct Silent;
+
+impl NamedSink for Silent {
+    fn named(&self, _room: &RoomId, _naming: &EntryHash, _author: &PeerId) {}
+}
+
+#[tokio::test]
+async fn a_gate_opens_when_the_exchange_leaves_nothing_owed_and_closes_on_a_failed_send() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    assert!(!mina.host.live().is_open(&room, &kira.peer));
+    settle(&[kira, mina, joon]).await;
+    assert!(mina.host.live().is_open(&room, &kira.peer));
+    assert!(mina.host.live().is_open(&room, &joon.peer));
+
+    // A send that fails closes that member's gate, and only that one.
+    rig.net.take_down(&kira.peer);
+    mina.post(&room, "while Kira is away");
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    assert!(!mina.host.live().is_open(&room, &kira.peer));
+    assert!(mina.host.live().is_open(&room, &joon.peer));
+
+    // It opens again when the member has spoken and nothing is owed.
+    rig.net.bring_up(&kira.peer);
+    mina.clock.advance(Duration::from_secs(61));
+    settle(&[mina, kira, joon]).await;
+    assert!(mina.host.live().is_open(&room, &kira.peer));
+}
+
+#[tokio::test]
+async fn a_restart_closes_the_gates_and_a_listening_host_opens_them_by_asking() {
+    let rig = trio();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (rig.kira, rig.mina, rig.joon, rig.room);
+    settle(&[&kira, &mina, &joon]).await;
+    assert!(mina.host.live().is_open(&room, &kira.peer));
+
+    // Nobody has anything to say to the restarted host: a host that listens asks for itself.
+    let mina = mina.restart(&net);
+    assert!(mina.host.bind_named_sink(Arc::new(Silent)));
+    assert!(!mina.host.live().is_open(&room, &kira.peer));
+    mina.sync().start().await;
+    mina.sync().settled().await;
+    settle(&[&kira, &mina, &joon]).await;
+    assert!(mina.host.live().is_open(&room, &kira.peer));
+    assert!(mina.host.live().is_open(&room, &joon.peer));
+
+    // Without a listener nothing is asked for it: the traffic of a host with no agent in the
+    // room is what it was.
+    let joon = joon.restart(&net);
+    let before = net.total("pull");
+    joon.sync().start().await;
+    joon.sync().settled().await;
+    assert_eq!(net.total("pull"), before);
+    assert!(!joon.host.live().is_open(&room, &kira.peer));
 }

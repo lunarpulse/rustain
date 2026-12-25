@@ -12,7 +12,7 @@
 //! refuses it before it asks for a view.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,10 @@ use super::evidence::{RecordOutcome, record_outcome};
 use super::fold::{
     EntryStatus, InviteState, MemberState, Projection, VerifiedSet, VoidReason, fold,
 };
-use super::object::{Actor, Budget, EntryHash, RefusalReason, RoomId, VerifiedEntry};
+use super::object::{
+    Actor, Budget, CloseProposalBody, EntryHash, RefusalReason, RoomId, SummaryBody, VerifiedEntry,
+    WakeBody, WakeClass,
+};
 use super::profile::{Kind, Profile};
 use super::wire::{ChangedTerms, Terms};
 use super::{ReceivedInvite, ReceivedState, SentState};
@@ -62,6 +65,10 @@ pub struct MemberView {
     pub operator_label: String,
     pub own_limit: Budget,
     pub creator: bool,
+    /// This member's agent is the room's mediator (always false in a room whose profile has
+    /// no mediator).
+    #[serde(default)]
+    pub mediator: bool,
     /// The viewer's own pin alias for this member, when the viewer is paired with it. Read from
     /// the roster at view time, never from the record: a member's declared names are its own
     /// claim, the alias is the viewer's (AD-2803). `None` for a member the viewer did not pair
@@ -309,6 +316,24 @@ impl From<RecordOutcome> for OutcomeView {
 pub struct MemberOutcome {
     pub peer: PeerId,
     pub outcome: OutcomeView,
+    /// What that member's own host wrote about waking its agent for this post (AD-2805, the
+    /// wake layer): `Some` only for a member the post names and only once its host wrote a
+    /// `wake` entry. Storage is not waking: this is the member's evidence, never a count.
+    #[serde(default)]
+    pub wake: Option<WakeClass>,
+}
+
+/// What a post in the record is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PostKind {
+    /// A message: an operator's, or an agent's under its member identity.
+    #[default]
+    Chat,
+    /// A mediator's summary of a discussion: not a decision.
+    Summary,
+    /// A mediator's proposal to close a discussion: closes nothing.
+    Proposal,
 }
 
 /// One valid post: who wrote it, as whom, and where each other member's record stands.
@@ -325,6 +350,15 @@ pub struct PostView {
     pub at_ms: u64,
     pub text: String,
     pub outcomes: Vec<MemberOutcome>,
+    /// The members this post names, ascending; empty for an unnamed post and in a room whose
+    /// profile has no addressing.
+    #[serde(default)]
+    pub names: Vec<PeerId>,
+    /// The entry this post answers; for a proposal, the discussion it proposes to close.
+    #[serde(default)]
+    pub reply_to: Option<EntryHash>,
+    #[serde(default)]
+    pub kind: PostKind,
 }
 
 /// The kind of a room entry.
@@ -339,6 +373,10 @@ pub enum EntryKind {
     Terms,
     Refused,
     Chat,
+    Mediator,
+    Summary,
+    CloseProposal,
+    Wake,
 }
 
 impl From<Kind> for EntryKind {
@@ -352,6 +390,10 @@ impl From<Kind> for EntryKind {
             Kind::Terms => Self::Terms,
             Kind::Refused => Self::Refused,
             Kind::Chat => Self::Chat,
+            Kind::Mediator => Self::Mediator,
+            Kind::Summary => Self::Summary,
+            Kind::CloseProposal => Self::CloseProposal,
+            Kind::Wake => Self::Wake,
         }
     }
 }
@@ -380,6 +422,16 @@ pub enum VoidWhy {
     RoomFull,
     /// The room has used every membership it can ever have.
     TooManyMemberships,
+    /// An agent's chat that answers no naming and does not come from the mediator.
+    Unaddressed,
+    /// A `mediator`, `summary` or proposal from someone who may not write it.
+    NotMediator,
+    /// An agent's reply to an entry that is no chat of this room.
+    UnknownReply,
+    /// A proposal about a discussion that is no entry of this room.
+    UnknownDiscussion,
+    /// More `wake` entries about one naming than a member may write.
+    WakeExcess,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -403,6 +455,11 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::AcceptanceMismatch => Self::AcceptanceMismatch,
             VoidReason::RoomFull => Self::RoomFull,
             VoidReason::TooManyMemberships => Self::TooManyMemberships,
+            VoidReason::Unaddressed => Self::Unaddressed,
+            VoidReason::NotMediator => Self::NotMediator,
+            VoidReason::UnknownReply => Self::UnknownReply,
+            VoidReason::UnknownDiscussion => Self::UnknownDiscussion,
+            VoidReason::WakeExcess => Self::WakeExcess,
         }
     }
 }
@@ -448,6 +505,65 @@ pub struct RoomView {
     pub sent: Vec<SentInviteView>,
     pub posts: Vec<PostView>,
     pub voids: Vec<VoidView>,
+    /// Messages by other members that name this host's agent and have no `wake` entry of
+    /// this host: what a returning operator is told it was not woken for. The surface keeps
+    /// only the ones it has not yet shown.
+    #[serde(default)]
+    pub named_away: usize,
+    /// The entries the operator shares with this host's agent (`u`), as this host holds them.
+    /// Memory only on the host, so a client that attaches later learns it here. Filled for the
+    /// writer's view by the host; empty in a projection.
+    #[serde(default)]
+    pub shared: Vec<EntryHash>,
+}
+
+/// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
+fn wake_classes(
+    set: &VerifiedSet,
+    projection: &Projection,
+) -> HashMap<(PeerId, EntryHash), WakeClass> {
+    let mut latest: HashMap<(PeerId, EntryHash), (u64, WakeClass)> = HashMap::new();
+    for entry in set.iter().filter(|entry| entry.entry().kind == Kind::Wake) {
+        if projection.status(&entry.hash()) != Some(EntryStatus::Valid) {
+            continue;
+        }
+        let Ok(body) = WakeBody::from_value(&entry.entry().body) else {
+            continue;
+        };
+        let key = (entry.entry().author.clone(), body.naming);
+        let seq = entry.entry().seq;
+        if latest.get(&key).is_none_or(|(held, _)| *held < seq) {
+            latest.insert(key, (seq, body.class));
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(key, (_, class))| (key, class))
+        .collect()
+}
+
+/// The record outcome (and wake evidence) of every other current member about `entry`.
+fn outcomes_of(
+    projection: &Projection,
+    author: &PeerId,
+    entry: EntryHash,
+    names: &[PeerId],
+    wakes: &HashMap<(PeerId, EntryHash), WakeClass>,
+) -> Vec<MemberOutcome> {
+    projection
+        .members()
+        .iter()
+        .filter(|member| member.state == MemberState::Current)
+        .filter(|member| member.peer != *author)
+        .map(|member| MemberOutcome {
+            peer: member.peer.clone(),
+            outcome: record_outcome(projection, entry, member.peer.clone()).into(),
+            wake: names
+                .contains(&member.peer)
+                .then(|| wakes.get(&(member.peer.clone(), entry)).copied())
+                .flatten(),
+        })
+        .collect()
 }
 
 /// Every entry of `set` in one order that every host computes alike from the same set: causal
@@ -505,6 +621,14 @@ impl RoomView {
         you: &PeerId,
     ) -> Self {
         let (terms, _) = projection.terms();
+        let talk = Profile::for_genesis(projection.version())
+            .is_ok_and(|profile| profile.has(Kind::Mediator));
+        let mediator = talk.then(|| projection.mediator().clone());
+        let wakes = if talk {
+            wake_classes(set, projection)
+        } else {
+            HashMap::new()
+        };
         let members: Vec<MemberView> = projection
             .members()
             .iter()
@@ -515,6 +639,8 @@ impl RoomView {
                 operator_label: member.descriptor.operator_label.clone(),
                 own_limit: member.descriptor.own_limit,
                 creator: member.joined.is_none(),
+                mediator: member.state == MemberState::Current
+                    && mediator.as_ref() == Some(&member.peer),
                 alias: None,
                 state: match member.state {
                     MemberState::Current => MemberStateView::Current,
@@ -536,25 +662,12 @@ impl RoomView {
             })
             .collect();
         let waiting = open.len();
-        let posts: Vec<PostView> = projection
+        let mut posts: Vec<PostView> = projection
             .posts()
             .iter()
             .filter(|post| post.status == EntryStatus::Valid)
             .map(|post| {
                 let author = projection.author_of(post);
-                let outcomes = projection
-                    .members()
-                    .iter()
-                    .filter(|member| member.state == MemberState::Current)
-                    .filter(|member| member.peer != post.author)
-                    .map(|member| {
-                        let outcome = record_outcome(projection, post.entry, member.peer.clone());
-                        MemberOutcome {
-                            peer: member.peer.clone(),
-                            outcome: outcome.into(),
-                        }
-                    })
-                    .collect();
                 PostView {
                     entry: post.entry,
                     author: post.author.clone(),
@@ -563,11 +676,81 @@ impl RoomView {
                     actor: post.actor,
                     at_ms: post.at_ms,
                     text: post.text.clone(),
-                    outcomes,
+                    outcomes: outcomes_of(
+                        projection,
+                        &post.author,
+                        post.entry,
+                        &post.names,
+                        &wakes,
+                    ),
+                    names: post.names.clone(),
+                    reply_to: post.reply_to,
+                    kind: PostKind::Chat,
                 }
             })
             .collect();
-        let mut posts = posts;
+        if talk {
+            // A summary and a proposal are read from the entries themselves: the fold judges
+            // them, the view shows the valid ones beside the messages, labelled as what they are.
+            let held: HashSet<EntryHash> = posts.iter().map(|post| post.entry).collect();
+            for entry in set.iter() {
+                let (kind, text, reply_to) = match entry.entry().kind {
+                    Kind::Summary => match SummaryBody::from_value(&entry.entry().body) {
+                        Ok(body) => (PostKind::Summary, body.text, None),
+                        Err(_) => continue,
+                    },
+                    Kind::CloseProposal => {
+                        match CloseProposalBody::from_value(&entry.entry().body) {
+                            Ok(body) => (
+                                PostKind::Proposal,
+                                body.note.unwrap_or_default(),
+                                Some(body.discussion),
+                            ),
+                            Err(_) => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if held.contains(&entry.hash())
+                    || projection.status(&entry.hash()) != Some(EntryStatus::Valid)
+                {
+                    continue;
+                }
+                let author = projection
+                    .members()
+                    .iter()
+                    .find(|member| member.peer == entry.entry().author);
+                posts.push(PostView {
+                    entry: entry.hash(),
+                    author: entry.entry().author.clone(),
+                    agent_name: author.map(|member| member.descriptor.agent_name.clone()),
+                    operator_label: author.map(|member| member.descriptor.operator_label.clone()),
+                    actor: entry.entry().actor,
+                    at_ms: entry.entry().at_ms,
+                    text,
+                    outcomes: outcomes_of(
+                        projection,
+                        &entry.entry().author,
+                        entry.hash(),
+                        &[],
+                        &wakes,
+                    ),
+                    names: Vec::new(),
+                    reply_to,
+                    kind,
+                });
+            }
+        }
+        let named_away = if talk {
+            posts
+                .iter()
+                .filter(|post| post.kind == PostKind::Chat)
+                .filter(|post| post.author != *you && post.names.contains(you))
+                .filter(|post| !wakes.contains_key(&(you.clone(), post.entry)))
+                .count()
+        } else {
+            0
+        };
         let rank = causal_rank(set);
         posts.sort_by_key(|post| rank.get(&post.entry).copied().unwrap_or(usize::MAX));
         let mut voided: Vec<(u64, VoidView)> = set
@@ -641,6 +824,8 @@ impl RoomView {
             sent: Vec::new(),
             posts,
             voids: voided.into_iter().map(|(_, view)| view).collect(),
+            named_away,
+            shared: Vec::new(),
         }
     }
 

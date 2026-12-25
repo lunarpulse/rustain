@@ -167,7 +167,7 @@ pub(super) struct RoomAsk {
 impl AttachServer {
     /// Give the writer's room frames a room store under `data_dir` (once). Binding creates,
     /// reads and lists nothing; with rooms off a frame is refused before any file is touched.
-    pub fn bind_shared_rooms(&self, data_dir: PathBuf) -> bool {
+    pub fn bind_shared_rooms(self: &Arc<Self>, data_dir: PathBuf) -> bool {
         let host = Arc::new(RoomHost::new(
             data_dir,
             Arc::clone(&self.core.config),
@@ -181,6 +181,7 @@ impl AttachServer {
             return false;
         }
         self.start_invite_pump(&host);
+        self.start_room_wake(&host);
         true
     }
 

@@ -85,6 +85,12 @@ pub enum ApprovalSource {
         conversation_id: String,
         principal: crate::domain::models::conversation_delivery::LocalPrincipal,
     },
+    /// A turn a message in a shared room woke (Story 28.2). It names the room and no peer:
+    /// it carries no policy principal, and nothing a room says can answer its approvals.
+    Room {
+        conversation_id: String,
+        principal: crate::domain::models::turn::RoomPrincipal,
+    },
 }
 
 impl ApprovalSource {
@@ -100,7 +106,10 @@ impl ApprovalSource {
     /// Whether the request came from a turn another party started (a remote peer or a
     /// local session): its history is shown as that party's, never as the operator's.
     pub fn from_other_party(&self) -> bool {
-        matches!(self, Self::RemotePeer { .. } | Self::LocalSession { .. })
+        matches!(
+            self,
+            Self::RemotePeer { .. } | Self::LocalSession { .. } | Self::Room { .. }
+        )
     }
 
     pub fn policy_principal(&self) -> Option<&PolicyPrincipal> {
@@ -124,6 +133,9 @@ impl ApprovalSource {
                 conversation_id, ..
             }
             | ApprovalSource::LocalSession {
+                conversation_id, ..
+            }
+            | ApprovalSource::Room {
                 conversation_id, ..
             } => conversation_id,
             ApprovalSource::BackgroundAgent {
@@ -195,6 +207,17 @@ impl ApprovalSource {
                 crate::domain::models::agent_id::AgentId::from_validated(length_prefixed_scope(&[
                     conversation_id,
                     "local-session",
+                    principal.as_str(),
+                ]))
+            }
+            // Three components with their own tag: no peer's, and no local session's.
+            ApprovalSource::Room {
+                conversation_id,
+                principal,
+            } => {
+                crate::domain::models::agent_id::AgentId::from_validated(length_prefixed_scope(&[
+                    conversation_id,
+                    "room",
                     principal.as_str(),
                 ]))
             }

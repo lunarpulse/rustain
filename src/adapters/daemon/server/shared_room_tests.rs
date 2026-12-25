@@ -627,7 +627,10 @@ async fn create_returns_the_view_and_the_room_survives_a_restart() {
     let view = created(rig.create().await);
     assert_eq!((view.name.as_str(), view.topic.as_str()), (NAME, TOPIC));
     assert_eq!(view.budget, tokens(10_000));
-    assert_eq!(view.version, 1);
+    assert_eq!(
+        view.version, 2,
+        "a new room is created at the highest version"
+    );
     assert_eq!(view.members.len(), 1, "the creator alone");
     let creator = &view.members[0];
     assert!(creator.creator);
@@ -879,6 +882,8 @@ const SECRET: &str = "SECRET-POST-TEXT";
 fn post(text: &str) -> RoomAction {
     RoomAction::Post {
         text: text.to_owned(),
+        names: Vec::new(),
+        reply_to: None,
     }
 }
 
@@ -943,7 +948,7 @@ fn descriptor_of(operator: &str) -> MemberDescriptor {
         operator_label: operator.to_owned(),
         home_relay: None,
         own_limit: tokens(5_000),
-        supported_versions: vec![1],
+        supported_versions: vec![1, 2],
     }
 }
 

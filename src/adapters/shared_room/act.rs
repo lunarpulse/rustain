@@ -11,7 +11,9 @@
 //! a fixed sentence: it never carries the text, the topic or a path.
 //!
 //! The author is always the operator in version 1: `chat` is operator text, recorded and
-//! shown, never delivered to a model and never addressed.
+//! shown, never delivered to a model and never addressed. A room of the talk profile adds
+//! addressing, a mediator and the agent's own words ([`RoomHost::agent_say`]) and wake evidence
+//! ([`RoomHost::record_wake`]).
 //!
 //! Each room is opened once and kept behind one lock in the host. Every write and every read
 //! of a room goes through that copy, so two sessions never hold two writers over one room; a
@@ -32,9 +34,13 @@ use super::local::{
     route_is_priced,
 };
 use super::object::{
-    Actor, Budget, ChatBody, EntryHash, RemoveBody, RoomId, TermsBody, VerifiedEntry, is_plain_chat,
+    Actor, Budget, ChatBody, ChatBodyV2, CloseProposalBody, EntryHash, MediatorBody, RemoveBody,
+    RoomId, SummaryBody, TermsBody, VerifiedEntry, WakeBody, WakeClass, check_label, is_plain_chat,
 };
-use super::profile::{Kind, MAX_CHAT_TEXT_LOCAL_BYTES};
+use super::profile::{
+    Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_COVERS, MAX_NAMES, MAX_NOTE_BYTES, MAX_REASON_BYTES,
+    MAX_SUMMARY_BYTES,
+};
 use super::store::{Batch, Delta, Draft, RoomStore, StoreError};
 use super::view::{CardShares, InviteCard, RoomView, SentInviteView, ViewAudience, alias_in};
 use super::wire::DeclineReason;
@@ -47,8 +53,24 @@ use crate::domain::models::{AppConfig, PeerId};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum RoomAction {
-    /// Post operator text to the record.
-    Post { text: String },
+    /// Post operator text to the record. `names` are the members it names (an agent of a
+    /// named member is woken by its own host, if that host is online); `reply_to` is the entry
+    /// it answers. Both are for a room whose profile has addressing; both empty is an ordinary
+    /// post.
+    Post {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<PeerId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<EntryHash>,
+    },
+    /// Make `member` the room's mediator (the creator only).
+    Mediator { member: PeerId },
+    /// Share `entries` with this host's agent: they ride its next named input, tainted and
+    /// labelled as selected by the operator. Memory only; nothing is written.
+    Share { entries: Vec<EntryHash> },
+    /// Stop sharing: nothing already seen is taken back, nothing new is included.
+    Unshare,
     /// Change the topic and the budget (the creator only).
     Terms { topic: String, budget: Budget },
     /// Leave the room (anyone but the creator).
@@ -59,6 +81,32 @@ pub enum RoomAction {
     /// member's own record outcome. Nothing is written.
     Details { entry: EntryHash },
 }
+
+/// What this host's agent says through its tool (never typed by the operator).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentSay {
+    /// A message: an answer to the message that named the agent, or the mediator's own.
+    Chat {
+        text: String,
+        names: Vec<PeerId>,
+        reply_to: Option<EntryHash>,
+    },
+    /// The mediator's summary of a discussion: not a decision.
+    Summary {
+        text: String,
+        covers: Vec<EntryHash>,
+    },
+    /// The mediator's proposal to close `discussion`: closes nothing.
+    Proposal {
+        discussion: EntryHash,
+        note: Option<String>,
+    },
+}
+
+/// Entries the operator may share with the agent at once.
+pub const MAX_SHARED: usize = 8;
+/// Answers one agent may give to one naming.
+const MAX_ANSWERS_PER_NAMING: usize = 4;
 
 /// One agent paired with this host: its alias here, never an operator name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,15 +282,16 @@ impl From<RoomRefusal> for Act {
 /// The limits that need no file.
 fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefusal> {
     match action {
-        RoomAction::Post { text } => {
-            if text.trim().is_empty() {
-                return Err(RoomRefusal::TextEmpty);
+        RoomAction::Post { text, names, .. } => {
+            check_chat_text(text)?;
+            if names.len() > MAX_NAMES {
+                return Err(RoomRefusal::TooManyNames);
             }
-            if text.len() > MAX_CHAT_TEXT_LOCAL_BYTES {
-                return Err(RoomRefusal::TextTooLong);
-            }
-            if !is_plain_chat(text) {
-                return Err(RoomRefusal::TextNotPlain);
+            Ok(())
+        }
+        RoomAction::Share { entries } => {
+            if entries.len() > MAX_SHARED {
+                return Err(RoomRefusal::TooManyShared);
             }
             Ok(())
         }
@@ -250,8 +299,95 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
             check_topic(topic)?;
             check_terms_budget(budget, config)
         }
-        RoomAction::Leave | RoomAction::Remove { .. } | RoomAction::Details { .. } => Ok(()),
+        RoomAction::Leave
+        | RoomAction::Remove { .. }
+        | RoomAction::Details { .. }
+        | RoomAction::Mediator { .. }
+        | RoomAction::Unshare => Ok(()),
     }
+}
+
+/// The text of a message: not empty, at most 4 KiB, plain (a line break and a tab allowed).
+fn check_chat_text(text: &str) -> Result<(), RoomRefusal> {
+    if text.trim().is_empty() {
+        return Err(RoomRefusal::TextEmpty);
+    }
+    if text.len() > MAX_CHAT_TEXT_LOCAL_BYTES {
+        return Err(RoomRefusal::TextTooLong);
+    }
+    if !is_plain_chat(text) {
+        return Err(RoomRefusal::TextNotPlain);
+    }
+    Ok(())
+}
+
+/// A one-line text of at most `max` bytes (a summary, a note, a wake reason).
+fn check_line(text: &str, max: usize) -> Result<(), RoomRefusal> {
+    if text.trim().is_empty() {
+        return Err(RoomRefusal::TextEmpty);
+    }
+    if text.len() > max {
+        return Err(RoomRefusal::TextTooLong);
+    }
+    if check_label(text, max).is_err() {
+        return Err(RoomRefusal::TextNotPlain);
+    }
+    Ok(())
+}
+
+/// The limits of an agent's words that need no file.
+fn check_say(say: &AgentSay) -> Result<(), RoomRefusal> {
+    match say {
+        AgentSay::Chat { text, names, .. } => {
+            check_chat_text(text)?;
+            if names.len() > MAX_NAMES {
+                return Err(RoomRefusal::TooManyNames);
+            }
+            Ok(())
+        }
+        AgentSay::Summary { text, covers } => {
+            check_line(text, MAX_SUMMARY_BYTES)?;
+            if covers.len() > MAX_COVERS {
+                return Err(RoomRefusal::EntryRefused);
+            }
+            Ok(())
+        }
+        AgentSay::Proposal { note, .. } => note
+            .as_deref()
+            .map_or(Ok(()), |note| check_line(note, MAX_NOTE_BYTES)),
+    }
+}
+
+/// `names` as one message names them: ascending, once each, every one a current member.
+fn named_members(
+    names: &[PeerId],
+    projection: &super::fold::Projection,
+) -> Result<Vec<PeerId>, RoomRefusal> {
+    let mut names = names.to_vec();
+    names.sort();
+    names.dedup();
+    if names.len() > MAX_NAMES {
+        return Err(RoomRefusal::TooManyNames);
+    }
+    if names
+        .iter()
+        .any(|name| projection.current_member(name).is_none())
+    {
+        return Err(RoomRefusal::NameNotMember);
+    }
+    Ok(names)
+}
+
+/// Whether `entry` is a valid message, summary or proposal of the room held in `store`.
+fn is_valid_entry(store: &RoomStore, entry: &EntryHash) -> bool {
+    store.projected().status(entry) == Some(EntryStatus::Valid)
+        && store.set().iter().any(|held| {
+            held.hash() == *entry
+                && matches!(
+                    held.entry().kind,
+                    Kind::Chat | Kind::Summary | Kind::CloseProposal
+                )
+        })
 }
 
 /// Why an existing room could not be opened.
@@ -281,6 +417,10 @@ fn write_refusal(error: StoreError) -> RoomRefusal {
             Void::NotAMember => RoomRefusal::TargetNotMember,
             Void::Removed | Void::Left | Void::NoMembership => RoomRefusal::NotCurrentMember,
             Void::TooManyMemberships => RoomRefusal::RoomLifetimeFull,
+            Void::Unaddressed => RoomRefusal::NotAddressed,
+            Void::NotMediator => RoomRefusal::NotMediator,
+            Void::UnknownReply => RoomRefusal::UnknownEntry,
+            Void::UnknownDiscussion => RoomRefusal::UnknownDiscussion,
             _ => RoomRefusal::EntryRefused,
         },
         StoreError::OutsideRoom | StoreError::BadChain(_) => RoomRefusal::EntryRefused,
@@ -366,7 +506,7 @@ impl RoomHost {
         action: RoomAction,
     ) -> Result<RoomView, RoomRefusal> {
         self.apply_locked(lease, session, action)
-            .map(|view| self.with_sent(view))
+            .map(|view| self.with_shared(self.with_sent(view)))
     }
 
     fn apply_locked(
@@ -388,7 +528,10 @@ impl RoomHost {
             let store = self.open_cached(&mut stores, &room)?;
             match self.act(store, lease, &signer, &action) {
                 Ok(view) => {
-                    if !matches!(action, RoomAction::Details { .. }) {
+                    if !matches!(
+                        action,
+                        RoomAction::Details { .. } | RoomAction::Share { .. } | RoomAction::Unshare
+                    ) {
                         self.admission().invalidate();
                         self.record_changed();
                     }
@@ -431,8 +574,95 @@ impl RoomHost {
             return Err(RoomRefusal::NotCurrentMember.into());
         }
         let creator = projection.creator() == me;
+        let talk = store.profile().has(Kind::Mediator);
+        match action {
+            RoomAction::Share { entries } => {
+                let mut chosen: Vec<EntryHash> = self
+                    .shared
+                    .lock()
+                    .get(store.room())
+                    .cloned()
+                    .unwrap_or_default();
+                for entry in entries {
+                    if !is_valid_entry(store, entry) {
+                        return Err(RoomRefusal::UnknownEntry.into());
+                    }
+                    if !chosen.contains(entry) {
+                        chosen.push(*entry);
+                    }
+                }
+                if chosen.len() > MAX_SHARED {
+                    return Err(RoomRefusal::TooManyShared.into());
+                }
+                self.shared.lock().insert(*store.room(), chosen);
+                return Ok(RoomView::project(
+                    store.set(),
+                    &projection,
+                    ViewAudience::Writer,
+                    me,
+                ));
+            }
+            RoomAction::Unshare => {
+                self.shared.lock().remove(store.room());
+                return Ok(RoomView::project(
+                    store.set(),
+                    &projection,
+                    ViewAudience::Writer,
+                    me,
+                ));
+            }
+            _ => {}
+        }
         let (kind, body): (Kind, Result<Value, _>) = match action {
-            RoomAction::Post { text } => (Kind::Chat, ChatBody { text: text.clone() }.to_value()),
+            RoomAction::Post {
+                text,
+                names,
+                reply_to,
+            } => {
+                if talk {
+                    let names = named_members(names, &projection)?;
+                    if let Some(reply) = reply_to
+                        && !is_valid_entry(store, reply)
+                    {
+                        return Err(RoomRefusal::UnknownEntry.into());
+                    }
+                    (
+                        Kind::Chat,
+                        ChatBodyV2 {
+                            text: text.clone(),
+                            names,
+                            reply_to: *reply_to,
+                        }
+                        .to_value(),
+                    )
+                } else if !names.is_empty() || reply_to.is_some() {
+                    // A room of the first profile has no addressing: nothing is signed.
+                    return Err(RoomRefusal::EntryRefused.into());
+                } else {
+                    (Kind::Chat, ChatBody { text: text.clone() }.to_value())
+                }
+            }
+            RoomAction::Mediator { member } => {
+                if !creator {
+                    return Err(RoomRefusal::NotCreator.into());
+                }
+                if !talk {
+                    return Err(RoomRefusal::EntryRefused.into());
+                }
+                if projection.current_member(member).is_none() {
+                    return Err(RoomRefusal::NameNotMember.into());
+                }
+                (
+                    Kind::Mediator,
+                    MediatorBody {
+                        member: member.clone(),
+                    }
+                    .to_value(),
+                )
+            }
+            RoomAction::Share { .. } | RoomAction::Unshare => {
+                return Err(RoomRefusal::Internal.into());
+            }
             RoomAction::Terms { topic, budget } => {
                 if !creator {
                     return Err(RoomRefusal::NotCreator.into());
@@ -512,7 +742,257 @@ impl RoomHost {
             let store = self.open_cached(&mut stores, &room)?;
             RoomView::project(store.set(), &store.projection(), audience, &me)
         };
-        Ok(self.with_aliases(self.with_sent(view)))
+        Ok(self.with_shared(self.with_aliases(self.with_sent(view))))
+    }
+
+    /// The entries the operator selected to share with the agent in `room`, oldest selection
+    /// first. Memory only: a restarted daemon shares nothing.
+    #[must_use]
+    pub fn shared_for(&self, room: &RoomId) -> Vec<EntryHash> {
+        self.shared.lock().get(room).cloned().unwrap_or_default()
+    }
+
+    /// This host's agent says `say` in the room bound to `session`, under its own member
+    /// identity and as an agent. There is no writer lease: the agent's tool calls this, and the
+    /// host judges everything on its own copy under the store lock: an agent speaks only to
+    /// answer a message that named it, or as the room's mediator, and only the mediator
+    /// summarises, proposes or names. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// The [`RoomRefusal`] that says why nothing was written.
+    pub fn agent_say(&self, session: &str, say: AgentSay) -> Result<EntryHash, RoomRefusal> {
+        if !self.rooms_enabled() {
+            return Err(RoomRefusal::RoomsOff);
+        }
+        check_say(&say)?;
+        if session.is_empty() {
+            return Err(RoomRefusal::NoSession);
+        }
+        let signer = load_signer(self.data_dir())?;
+        let mut stores = self.stores.lock();
+        let room = self.room_of(&stores, session)?;
+        for _ in 0..2 {
+            let store = self.open_cached(&mut stores, &room)?;
+            match self.say(store, &signer, &say) {
+                Ok(entry) => {
+                    self.admission().invalidate();
+                    self.record_changed();
+                    return Ok(entry);
+                }
+                Err(Act::Refused(refusal)) => return Err(refusal),
+                Err(Act::Stale) => {
+                    stores.remove(&room);
+                }
+            }
+        }
+        Err(RoomRefusal::StoreBusy)
+    }
+
+    fn say(
+        &self,
+        store: &mut RoomStore,
+        signer: &AgentSigner,
+        say: &AgentSay,
+    ) -> Result<EntryHash, Act> {
+        let me = &signer.identity().peer_id;
+        let projection = store.projection();
+        if projection.current_member(me).is_none() {
+            return Err(RoomRefusal::NotCurrentMember.into());
+        }
+        if !store.profile().has(Kind::Mediator) {
+            let refusal = match say {
+                AgentSay::Chat { .. } => RoomRefusal::NotAddressed,
+                _ => RoomRefusal::NotMediator,
+            };
+            return Err(refusal.into());
+        }
+        let mediator = projection.mediator() == me;
+        let (kind, body) = match say {
+            AgentSay::Chat {
+                text,
+                names,
+                reply_to,
+            } => {
+                match reply_to {
+                    Some(reply) => {
+                        let named_me = projection.posts().iter().any(|post| {
+                            post.entry == *reply
+                                && post.status == EntryStatus::Valid
+                                && post.author != *me
+                                && post.names.contains(me)
+                        });
+                        let answered = projection
+                            .posts()
+                            .iter()
+                            .filter(|post| {
+                                post.author == *me
+                                    && post.actor == Actor::Agent
+                                    && post.reply_to == Some(*reply)
+                                    && post.status == EntryStatus::Valid
+                            })
+                            .count();
+                        if !is_valid_entry(store, reply) {
+                            return Err(RoomRefusal::UnknownEntry.into());
+                        }
+                        if !(mediator || (named_me && answered < MAX_ANSWERS_PER_NAMING)) {
+                            return Err(RoomRefusal::NotAddressed.into());
+                        }
+                    }
+                    None if !mediator => return Err(RoomRefusal::NotAddressed.into()),
+                    None => {}
+                }
+                if !names.is_empty() && !mediator {
+                    return Err(RoomRefusal::NotMediator.into());
+                }
+                let names = named_members(names, &projection)?;
+                (
+                    Kind::Chat,
+                    ChatBodyV2 {
+                        text: text.clone(),
+                        names,
+                        reply_to: *reply_to,
+                    }
+                    .to_value(),
+                )
+            }
+            AgentSay::Summary { text, covers } => {
+                if !mediator {
+                    return Err(RoomRefusal::NotMediator.into());
+                }
+                if covers.iter().any(|entry| !is_valid_entry(store, entry)) {
+                    return Err(RoomRefusal::UnknownEntry.into());
+                }
+                let mut covers = covers.clone();
+                covers.sort();
+                covers.dedup();
+                (
+                    Kind::Summary,
+                    SummaryBody {
+                        text: text.clone(),
+                        covers,
+                    }
+                    .to_value(),
+                )
+            }
+            AgentSay::Proposal { discussion, note } => {
+                if !mediator {
+                    return Err(RoomRefusal::NotMediator.into());
+                }
+                let known = projection
+                    .posts()
+                    .iter()
+                    .any(|post| post.entry == *discussion && post.status == EntryStatus::Valid);
+                if !known {
+                    return Err(RoomRefusal::UnknownDiscussion.into());
+                }
+                (
+                    Kind::CloseProposal,
+                    CloseProposalBody {
+                        discussion: *discussion,
+                        note: note.clone(),
+                    }
+                    .to_value(),
+                )
+            }
+        };
+        let draft = Draft {
+            actor: Actor::Agent,
+            at_ms: u64::try_from(self.now_ms()).unwrap_or_default(),
+            kind,
+            body: body.map_err(|_| RoomRefusal::Internal)?,
+        };
+        match store.append_local(signer, draft) {
+            Ok(entry) => Ok(entry.hash()),
+            Err(StoreError::Stale) => Err(Act::Stale),
+            Err(error) => Err(write_refusal(error).into()),
+        }
+    }
+
+    /// Record what this host did about a message that named its agent: the evidence the other
+    /// members read as `queued`, `held`, `admitted`, `refused` or `unknown`. There is no
+    /// writer lease: the daemon's wake path calls it. The entry is appended under the store
+    /// lock and announced like any other change, so a head statement carries it. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// The switch is off, the room is not here, this host's agent is not a current member, the
+    /// naming is not a message of the room that names it, or the store refuses the entry.
+    pub fn record_wake(
+        &self,
+        room: &RoomId,
+        naming: &EntryHash,
+        class: WakeClass,
+        reason: Option<&str>,
+    ) -> Result<(), RoomRefusal> {
+        if !self.rooms_enabled() {
+            return Err(RoomRefusal::RoomsOff);
+        }
+        if let Some(reason) = reason {
+            check_line(reason, MAX_REASON_BYTES)?;
+        }
+        let signer = load_signer(self.data_dir())?;
+        let mut stores = self.stores.lock();
+        for _ in 0..2 {
+            let store = self.open_cached(&mut stores, room)?;
+            match self.wake(store, &signer, naming, class, reason) {
+                Ok(()) => {
+                    self.admission().invalidate();
+                    self.record_changed();
+                    return Ok(());
+                }
+                Err(Act::Refused(refusal)) => return Err(refusal),
+                Err(Act::Stale) => {
+                    stores.remove(room);
+                }
+            }
+        }
+        Err(RoomRefusal::StoreBusy)
+    }
+
+    fn wake(
+        &self,
+        store: &mut RoomStore,
+        signer: &AgentSigner,
+        naming: &EntryHash,
+        class: WakeClass,
+        reason: Option<&str>,
+    ) -> Result<(), Act> {
+        let me = &signer.identity().peer_id;
+        let projection = store.projection();
+        if projection.current_member(me).is_none() {
+            return Err(RoomRefusal::NotCurrentMember.into());
+        }
+        if !store.profile().has(Kind::Wake) {
+            return Err(RoomRefusal::EntryRefused.into());
+        }
+        let named = projection.posts().iter().any(|post| {
+            post.entry == *naming
+                && post.status == EntryStatus::Valid
+                && post.author != *me
+                && post.names.contains(me)
+        });
+        if !named {
+            return Err(RoomRefusal::NotAddressed.into());
+        }
+        let body = WakeBody {
+            naming: *naming,
+            class,
+            reason: reason.map(str::to_owned),
+        }
+        .to_value()
+        .map_err(|_| RoomRefusal::Internal)?;
+        let draft = Draft {
+            actor: Actor::Agent,
+            at_ms: u64::try_from(self.now_ms()).unwrap_or_default(),
+            kind: Kind::Wake,
+            body,
+        };
+        match store.append_local(signer, draft) {
+            Ok(_) => Ok(()),
+            Err(StoreError::Stale) => Err(Act::Stale),
+            Err(error) => Err(write_refusal(error).into()),
+        }
     }
 
     /// Fill each member's alias from the viewer's own pairings, read now: the record never
@@ -563,6 +1043,14 @@ impl RoomHost {
     }
 
     /// The pending rows of the invites this host sent from the room of `view`.
+    /// What the operator shares with the agent now: the writer's own state, never an observer's.
+    fn with_shared(&self, mut view: RoomView) -> RoomView {
+        if view.audience == ViewAudience::Writer {
+            view.shared = self.shared_for(&view.room);
+        }
+        view
+    }
+
     fn with_sent(&self, mut view: RoomView) -> RoomView {
         if view.audience != ViewAudience::Writer {
             return view;
@@ -880,24 +1368,31 @@ impl RoomHost {
         if !self.rooms_enabled() {
             return Err(RoomRefusal::RoomsOff);
         }
-        let mut stores = self.stores.lock();
-        for _ in 0..2 {
-            let store = self.open_cached(&mut stores, room)?;
-            match store.ingest(entry.clone()) {
-                Ok(delta) => {
-                    if delta.changed() {
-                        self.admission().invalidate();
-                        self.record_changed();
+        let (delta, named) = {
+            let mut stores = self.stores.lock();
+            let mut done = None;
+            for _ in 0..2 {
+                let store = self.open_cached(&mut stores, room)?;
+                match store.ingest(entry.clone()) {
+                    Ok(delta) => {
+                        if delta.changed() {
+                            self.admission().invalidate();
+                            self.record_changed();
+                        }
+                        let named = self.namings(store, &delta.stored);
+                        done = Some((delta, named));
+                        break;
                     }
-                    return Ok(delta);
+                    Err(StoreError::Stale) => {
+                        stores.remove(room);
+                    }
+                    Err(error) => return Err(write_refusal(error)),
                 }
-                Err(StoreError::Stale) => {
-                    stores.remove(room);
-                }
-                Err(error) => return Err(write_refusal(error)),
             }
-        }
-        Err(RoomRefusal::StoreBusy)
+            done.ok_or(RoomRefusal::StoreBusy)?
+        };
+        self.tell_named(room, named);
+        Ok(delta)
     }
 }
 
@@ -917,29 +1412,36 @@ impl RoomHost {
         if !self.rooms_enabled() {
             return Err(RoomRefusal::RoomsOff);
         }
-        let mut stores = self.stores.lock();
-        for _ in 0..2 {
-            let store = self.open_cached(&mut stores, room)?;
-            match store.ingest_batch(entries) {
-                Ok(batch) => {
-                    if batch.changed() {
+        let (batch, named) = {
+            let mut stores = self.stores.lock();
+            let mut done = None;
+            for _ in 0..2 {
+                let store = self.open_cached(&mut stores, room)?;
+                match store.ingest_batch(entries) {
+                    Ok(batch) => {
+                        if batch.changed() {
+                            self.admission().invalidate();
+                            self.record_changed();
+                        }
+                        let named = self.namings(store, &batch.stored);
+                        done = Some((batch, named));
+                        break;
+                    }
+                    Err(StoreError::Stale) => {
+                        stores.remove(room);
+                    }
+                    Err(error) => {
+                        // What was stored before the refusal is real: tell the others.
                         self.admission().invalidate();
                         self.record_changed();
+                        return Err(write_refusal(error));
                     }
-                    return Ok(batch);
-                }
-                Err(StoreError::Stale) => {
-                    stores.remove(room);
-                }
-                Err(error) => {
-                    // What was stored before the refusal is real: tell the others.
-                    self.admission().invalidate();
-                    self.record_changed();
-                    return Err(write_refusal(error));
                 }
             }
-        }
-        Err(RoomRefusal::StoreBusy)
+            done.ok_or(RoomRefusal::StoreBusy)?
+        };
+        self.tell_named(room, named);
+        Ok(batch)
     }
 }
 
@@ -962,6 +1464,8 @@ mod act_tests {
             check_action(
                 &RoomAction::Post {
                     text: text.to_owned(),
+                    names: Vec::new(),
+                    reply_to: None,
                 },
                 &config,
             )
