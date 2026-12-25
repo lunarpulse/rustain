@@ -20,7 +20,6 @@ use crate::domain::models::{
 use crate::domain::ports::{CommandCeilings, ToolSetPort};
 
 use super::SessionsBinding;
-use super::link::{RecentSend, SendKind};
 use super::lister;
 use super::send_tool::{SEND_SESSION_MESSAGE_TOOL_NAME, SendSessionMessage};
 
@@ -39,9 +38,7 @@ impl SessionTools {
             name: LIST_SESSIONS_TOOL_NAME.to_owned(),
             description: "List the live rustain sessions of this account on this machine. \
                 Each row has an opaque selector and a busy or idle state; your own row is \
-                marked. Read-only: it shows no names, folders or history and sends nothing. \
-                After the rows it lists your own newest sends (at most eight: target, \
-                thread, message and last receipt, never the text)."
+                marked. Read-only: it shows no names, folders or history and sends nothing."
                 .to_owned(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -56,14 +53,7 @@ impl SessionTools {
         let own = self.binding.selector.get();
         let listing = lister::list(&self.binding.base, own.as_deref(), cancel).await;
         let (content, is_error) = match listing {
-            Ok(listing) => (
-                format!(
-                    "{}{}",
-                    lister::render_json(&listing),
-                    render_recent(&self.binding.send.recent_sends())
-                ),
-                false,
-            ),
+            Ok(listing) => (lister::render_json(&listing), false),
             // The model gets the reason only: the full refusal names a local path.
             Err(refusal) => (
                 format!("sessions are unavailable: {}", refusal.reason),
@@ -77,31 +67,6 @@ impl SessionTools {
             images: Vec::new(),
         }
     }
-}
-
-/// This session's own newest sends as text after the listing: the display ID of the target,
-/// the thread and message, and the last receipt in fixed words. No body. Empty when there is
-/// nothing to show.
-fn render_recent(sends: &[RecentSend]) -> String {
-    if sends.is_empty() {
-        return String::new();
-    }
-    let mut text = String::from("\n\nYour recent sends, newest first:");
-    for send in sends {
-        let kind = match send.kind {
-            SendKind::Text => "text",
-            SendKind::Ask => "ask",
-            SendKind::Reply => "reply",
-        };
-        text.push_str(&format!(
-            "\n- to {} ({kind}) thread {} message {}: {}",
-            send.target,
-            send.thread.as_str(),
-            send.message.as_str(),
-            send.words()
-        ));
-    }
-    text
 }
 
 fn is_ours(tool_name: &str) -> bool {
