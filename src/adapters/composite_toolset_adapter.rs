@@ -96,6 +96,7 @@ pub struct CompositeToolsetAdapter {
     /// sender is bound (slice 6): while empty it is absent from the catalogue and a
     /// call to it is refused as an unknown tool.
     conversation_tool: std::sync::OnceLock<Arc<crate::adapters::rap::ConversationTool>>,
+    room_tool: std::sync::OnceLock<Arc<crate::adapters::shared_room::RoomTool>>,
 }
 
 /// What a turn's host lets one `tool` call do about background work (Story 27.2): the owner
@@ -210,6 +211,7 @@ impl CompositeToolsetAdapter {
             #[cfg(feature = "a2a")]
             team_proposal_tool: std::sync::OnceLock::new(),
             conversation_tool: std::sync::OnceLock::new(),
+            room_tool: std::sync::OnceLock::new(),
         }
     }
 
@@ -217,6 +219,11 @@ impl CompositeToolsetAdapter {
     /// default composition calls it, so by default the model never sees the tool.
     pub fn set_conversation_tool(&self, tool: Arc<crate::adapters::rap::ConversationTool>) -> bool {
         self.conversation_tool.set(tool).is_ok()
+    }
+
+    /// Advertise and serve `room_say` (Story 28.2). Once.
+    pub fn set_room_tool(&self, tool: Arc<crate::adapters::shared_room::RoomTool>) -> bool {
+        self.room_tool.set(tool).is_ok()
     }
 
     /// The subagent provider and capability id when `tool_name` names a
@@ -784,6 +791,9 @@ impl ToolSetPort for CompositeToolsetAdapter {
         if self.conversation_tool.get().is_some() {
             out.push(crate::adapters::rap::ConversationTool::definition());
         }
+        if self.room_tool.get().is_some() {
+            out.push(crate::adapters::shared_room::RoomTool::definition());
+        }
 
         // Story 10.7 — include subagent capabilities from the registry snapshot.
         // The registry holds capabilities discovered from all providers; subagent
@@ -1100,6 +1110,19 @@ impl ToolSetPort for CompositeToolsetAdapter {
         {
             let _ = (cancel, progress_tx);
             return tool.execute(tool_use_id, input).await;
+        }
+        if tool_name == crate::adapters::shared_room::ROOM_TOOL_NAME
+            && let Some(tool) = self.room_tool.get()
+        {
+            let _ = (cancel, progress_tx);
+            return tool
+                .execute(
+                    tool_use_id,
+                    input,
+                    invocation.route,
+                    invocation.conversation_id,
+                )
+                .await;
         }
         if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME {
             return self

@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::profile::{
-    Kind, MAX_CHAT_TEXT_WIRE_BYTES, MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
+    Kind, MAX_CHAT_TEXT_WIRE_BYTES, MAX_COVERS, MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_NAMES,
+    MAX_NOTE_BYTES, MAX_REASON_BYTES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
 };
 use crate::adapters::cli::session::work_record::is_display_control;
 use crate::adapters::rap::AgentSigner;
@@ -742,6 +743,169 @@ impl ChatBody {
     pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
         let parsed: Self = parse_body(body, "not a chat body")?;
         check_chat_text(&parsed.text)?;
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `chat` in a profile with addressing: the text, who it names, and the entry it
+/// answers. Always all three fields, so one message has one encoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBodyV2 {
+    pub text: String,
+    /// The members whose agents the message names: ascending, no duplicate, at most
+    /// [`MAX_NAMES`].
+    pub names: Vec<PeerId>,
+    pub reply_to: Option<EntryHash>,
+}
+
+impl ChatBodyV2 {
+    /// # Errors
+    ///
+    /// The body is not exactly `{text, names, reply_to}`, the text is empty or above the wire
+    /// bound, or `names` is not a short, strictly ascending list.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a chat body")?;
+        check_chat_text(&parsed.text)?;
+        if parsed.names.len() > MAX_NAMES || !parsed.names.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid("names", "not a short strictly ascending list"));
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `mediator`: the member whose agent is the room's mediator from here on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediatorBody {
+    pub member: PeerId,
+}
+
+impl MediatorBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{member}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a mediator body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `summary`: a one-line account of a discussion and the messages it covers. It
+/// decides nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryBody {
+    pub text: String,
+    /// Ascending, no duplicate, at most [`MAX_COVERS`].
+    pub covers: Vec<EntryHash>,
+}
+
+impl SummaryBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{text, covers}`, the text breaks the label rule or
+    /// [`MAX_SUMMARY_BYTES`], or `covers` is not a short, strictly ascending list.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a summary body")?;
+        label("text", &parsed.text, MAX_SUMMARY_BYTES, false)?;
+        if parsed.covers.len() > MAX_COVERS
+            || !parsed.covers.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid("covers", "not a short strictly ascending list"));
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `close_proposal`: the mediator proposes that a discussion be closed. It closes
+/// nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloseProposalBody {
+    pub discussion: EntryHash,
+    pub note: Option<String>,
+}
+
+impl CloseProposalBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{discussion, note}`, or the note breaks the label rule or
+    /// [`MAX_NOTE_BYTES`].
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a close proposal body")?;
+        if let Some(note) = &parsed.note {
+            label("note", note, MAX_NOTE_BYTES, false)?;
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// What became of a naming on the woken host: the closed set of a `wake` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeClass {
+    Queued,
+    Held,
+    Admitted,
+    Refused,
+    Unknown,
+}
+
+/// The body of a `wake`: evidence the woken host writes about one naming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeBody {
+    pub naming: EntryHash,
+    pub class: WakeClass,
+    pub reason: Option<String>,
+}
+
+impl WakeBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{naming, class, reason}`, or the reason breaks the label rule
+    /// or [`MAX_REASON_BYTES`].
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a wake body")?;
+        if let Some(reason) = &parsed.reason {
+            label("reason", reason, MAX_REASON_BYTES, false)?;
+        }
         Ok(parsed)
     }
 

@@ -1048,6 +1048,8 @@ async fn a_page_of_history_that_answers_a_pull_this_host_sent_is_stored() {
             "session-kira",
             RoomAction::Post {
                 text: "after the join".to_owned(),
+                names: Vec::new(),
+                reply_to: None,
             },
         )
         .expect("the creator posts");
@@ -1596,6 +1598,8 @@ async fn the_invite_frame_carries_no_record_and_the_invitee_holds_none_before_th
                 "session-kira",
                 RoomAction::Post {
                     text: text.to_owned(),
+                    names: Vec::new(),
+                    reply_to: None,
                 },
             )
             .expect("the creator posts");
@@ -2313,8 +2317,8 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
 
     assert_eq!(
-        hint(text_of(&to, &room, 2, &["invite"])).map(|found| (found.room, found.version)),
-        Some((room, 2))
+        hint(text_of(&to, &room, 3, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 3))
     );
     assert_eq!(
         hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),
@@ -2323,17 +2327,22 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     );
     assert_eq!(hint(text_of(&to, &room, 1, &["invite"])), None, "supported");
     assert_eq!(
-        hint(text_of(&to, &room, 2, &["pull"])),
+        hint(text_of(&to, &room, 2, &["invite"])),
+        None,
+        "supported too"
+    );
+    assert_eq!(
+        hint(text_of(&to, &room, 3, &["pull"])),
         None,
         "not an invite"
     );
-    assert_eq!(hint(text_of(&to, &room, 2, &["invite", "pull"])), None);
+    assert_eq!(hint(text_of(&to, &room, 3, &["invite", "pull"])), None);
     assert_eq!(
-        hint(text_of(&peer(&kira), &room, 2, &["invite"])),
+        hint(text_of(&peer(&kira), &room, 3, &["invite"])),
         None,
         "for another host"
     );
-    let extra = text_of(&to, &room, 2, &["invite"]).replacen('{', r#"{"extra":1,"#, 1);
+    let extra = text_of(&to, &room, 3, &["invite"]).replacen('{', r#"{"extra":1,"#, 1);
     assert_eq!(
         hint(extra),
         None,

@@ -520,13 +520,14 @@ impl ToolScheduler {
 
                 let (approval_id, rx) = self
                     .approval_runtime
-                    .request(
+                    .request_tainted(
                         source.clone(),
                         req.tool_name.clone(),
                         req.input.clone(),
                         risk,
                         server_id.as_deref(),
                         path_hint.as_deref(),
+                        provenance == crate::domain::models::ProvenanceTag::SelfOriginated,
                     )
                     .await;
 

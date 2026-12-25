@@ -753,6 +753,9 @@ fn build_body(
         DecisionSubject::RoomConfirm(payload) => {
             decision_queue::room::confirm_lines(payload, width, theme)
         }
+        DecisionSubject::RoomProposal(payload) => {
+            decision_queue::room_proposal::lines(payload, width, theme)
+        }
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
         }
@@ -1122,6 +1125,7 @@ fn crumb_source(item: &DecisionItem) -> &str {
             | DecisionKind::RoomsOff
             | DecisionKind::RoomLeave
             | DecisionKind::RoomRemove
+            | DecisionKind::RoomProposal
     ) {
         return "";
     }
@@ -1651,6 +1655,9 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         )),
         DecisionSubject::RoomConfirm(payload) => {
             plain(&decision_queue::room::confirm_lines(payload, 200, theme))
+        }
+        DecisionSubject::RoomProposal(payload) => {
+            plain(&decision_queue::room_proposal::lines(payload, 200, theme))
         }
     }
 }

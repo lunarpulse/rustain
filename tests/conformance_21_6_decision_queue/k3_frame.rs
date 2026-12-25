@@ -10,9 +10,9 @@ use std::time::Duration;
 use ratatui::layout::Rect;
 use rustain::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
 use rustain::adapters::shared_room::{
-    Budget, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryHash,
-    InviteCard, MemberStateView, MemberView, ReceivedState, RoomId, RoomRefusal, RoomView,
-    RoomsLayer, RoomsSwitch, ViewAudience,
+    Actor, Budget, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryHash,
+    InviteCard, MemberStateView, MemberView, PostKind, PostView, ReceivedState, RoomId,
+    RoomRefusal, RoomView, RoomsLayer, RoomsSwitch, ViewAudience,
 };
 use rustain::adapters::tui::app::{InputAction, handle_input};
 use rustain::adapters::tui::decision_queue::{
@@ -200,6 +200,33 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
             state.rooms.on_key(RoomCmd::Remove);
             decision_queue::room::pump(state);
         }
+        DecisionKind::RoomProposal => {
+            // Dev opened a discussion; the mediator proposes closing it: dev's host is asked.
+            in_a_room_with(state, 1, |room| {
+                room.version = 2;
+                let post = |n: u8, author: u8, kind: PostKind| PostView {
+                    entry: hash(n),
+                    author: peer(author),
+                    agent_name: None,
+                    operator_label: None,
+                    actor: Actor::Agent,
+                    at_ms: 1_766_664_000_000 + u64::from(n) * 60_000,
+                    text: "what should the option be called?".to_owned(),
+                    outcomes: Vec::new(),
+                    names: Vec::new(),
+                    reply_to: None,
+                    kind,
+                };
+                let mut proposal = post(2, 2, PostKind::Proposal);
+                proposal.reply_to = Some(hash(1));
+                room.posts = vec![post(1, 1, PostKind::Chat), proposal];
+            });
+            decision_queue::room::pump(state);
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room_proposal::proposal_key(&hash(2))
+            ));
+        }
         DecisionKind::RoomInvite => {
             state.rooms.apply(&DaemonFrame::RoomInvites {
                 cards: vec![invite_card()],
@@ -213,6 +240,10 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
         }
     }
     assert!(presentation::consistent(state));
+}
+
+fn hash(n: u8) -> EntryHash {
+    EntryHash::parse(&format!("{n:02x}").repeat(32)).expect("a hash")
 }
 
 fn peer(n: u8) -> PeerId {
@@ -245,42 +276,52 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
+        mediator: false,
     }
 }
 
 /// The door open on a room of three, seen as member `you`.
 fn in_a_room(state: &mut TuiState, you: u8) {
+    in_a_room_with(state, you, |_| {});
+}
+
+fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomView)) {
     rooms_on(state);
+    let mut view = RoomView {
+        room: RoomId::parse(&"ab".repeat(32)).unwrap(),
+        you: peer(you),
+        name: "auth-flow".to_owned(),
+        topic: "Add a --retries option".to_owned(),
+        version: 1,
+        budget: Budget {
+            tokens: Some(200_000),
+            cost_micros: None,
+        },
+        audience: ViewAudience::Writer,
+        members: vec![
+            member(1, "dev", "Kira", true),
+            member(2, "test", "Mina", false),
+            member(3, "docs", "Joon", false),
+        ],
+        invites: Vec::new(),
+        waiting: 0,
+        sent: Vec::new(),
+        posts: Vec::new(),
+        voids: Vec::new(),
+        named_away: 0,
+        named: Vec::new(),
+        shared: Vec::new(),
+    };
+    tweak(&mut view);
     state.rooms.apply(&DaemonFrame::RoomResult {
         outcome: RoomOutcome::View {
-            view: Box::new(RoomView {
-                room: RoomId::parse(&"ab".repeat(32)).unwrap(),
-                you: peer(you),
-                name: "auth-flow".to_owned(),
-                topic: "Add a --retries option".to_owned(),
-                version: 1,
-                budget: Budget {
-                    tokens: Some(200_000),
-                    cost_micros: None,
-                },
-                audience: ViewAudience::Writer,
-                members: vec![
-                    member(1, "dev", "Kira", true),
-                    member(2, "test", "Mina", false),
-                    member(3, "docs", "Joon", false),
-                ],
-                invites: Vec::new(),
-                waiting: 0,
-                sent: Vec::new(),
-                posts: Vec::new(),
-                voids: Vec::new(),
-            }),
+            view: Box::new(view),
         },
     });
     state.rooms.on_key(RoomCmd::Open);
 }
 
-const ALL: [DecisionKind; 11] = [
+const ALL: [DecisionKind; 12] = [
     DecisionKind::Recovery,
     DecisionKind::Carryover,
     DecisionKind::Budget,
@@ -291,6 +332,7 @@ const ALL: [DecisionKind; 11] = [
     DecisionKind::RoomsOff,
     DecisionKind::RoomLeave,
     DecisionKind::RoomRemove,
+    DecisionKind::RoomProposal,
     DecisionKind::RoomInvite,
 ];
 

@@ -76,6 +76,7 @@ use crate::adapters::conversation::receiver::SenderConsent;
 pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id};
 mod reply_acts;
 mod retro_share;
+mod room_wake;
 mod shared_room;
 use rap_inbound::DaemonPeerConsumer;
 mod team;
@@ -13387,7 +13388,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 21);
+                assert_eq!(daemon, 22);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }

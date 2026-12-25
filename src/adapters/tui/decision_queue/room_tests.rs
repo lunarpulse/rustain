@@ -726,6 +726,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
+        mediator: false,
     }
 }
 
@@ -751,6 +752,9 @@ fn room_of(you: u8) -> RoomView {
         sent: Vec::new(),
         posts: Vec::new(),
         voids: Vec::new(),
+        named_away: 0,
+        named: Vec::new(),
+        shared: Vec::new(),
     }
 }
 
@@ -1127,4 +1131,115 @@ fn a_join_refused_for_the_lifetime_cap_does_not_say_the_room_is_full() {
         .expect("a toast says it");
     assert!(said.contains("every membership it can ever have"), "{said}");
     assert!(!said.contains("16 members"), "{said}");
+}
+
+// ── Story 28.2: a mediator's proposal to close a discussion ──────────────────────────────
+
+fn talk_post(
+    n: u8,
+    author: u8,
+    text: &str,
+    kind: crate::adapters::shared_room::PostKind,
+) -> crate::adapters::shared_room::PostView {
+    crate::adapters::shared_room::PostView {
+        entry: hash(n),
+        author: peer(author),
+        agent_name: None,
+        operator_label: None,
+        actor: crate::adapters::shared_room::Actor::Agent,
+        at_ms: 1_766_664_000_000 + u64::from(n) * 60_000,
+        text: text.to_owned(),
+        outcomes: Vec::new(),
+        names: Vec::new(),
+        reply_to: None,
+        kind,
+    }
+}
+
+/// A room of the second profile where peer 1 opened a discussion and peer 2 proposes closing it.
+fn proposal_room(you: u8) -> RoomView {
+    use crate::adapters::shared_room::PostKind;
+    let mut room = room_of(you);
+    room.version = 2;
+    let mut opening = talk_post(1, 1, "what should the option be called?", PostKind::Chat);
+    opening.names = vec![peer(2)];
+    let mut proposal = talk_post(2, 2, "Both positions are posted.", PostKind::Proposal);
+    proposal.reply_to = Some(hash(1));
+    room.posts = vec![opening, proposal];
+    room
+}
+
+fn with_view(state: &mut TuiState, view: RoomView) {
+    state.rooms.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::View {
+            view: Box::new(view),
+        },
+    });
+    room::pump(state);
+}
+
+#[test]
+fn a_proposal_is_a_card_on_the_openers_host_only_and_it_can_only_wait() {
+    // The opener's writer: counted, not focused, one toast.
+    let (mut state, clock) = in_a_room(1);
+    with_view(&mut state, proposal_room(1));
+    let key = crate::adapters::tui::decision_queue::room_proposal::proposal_key(&hash(2));
+    assert!(state.decisions.contains_key(&key), "the opener is asked");
+    assert!(state.modal_stack.is_empty(), "nothing took the focus");
+    assert!(
+        state.notifications.records().any(
+            |record| format!("{record:?}").contains("proposes closing a discussion you opened")
+        ),
+    );
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    clock.advance(INERT_AFTER_PAINT);
+    for (width, height) in SIZES {
+        let shown = squash(&pages(&mut state, width, height));
+        for sentence in [
+            "as mediator recommends closing this discussion:",
+            "Both positions are posted.",
+            "A mediator's proposal closes nothing by itself.",
+            "[Esc] Later",
+        ] {
+            assert!(
+                shown.contains(sentence),
+                "{width}x{height} lacks {sentence:?}:\n{shown}"
+            );
+        }
+    }
+    // Only Later: y and n decide nothing and send nothing.
+    assert!(press(&mut state, PaneKey::Char('y')).is_empty());
+    assert!(press(&mut state, PaneKey::Char('n')).is_empty());
+    assert!(state.decisions.contains_key(&key), "still waiting");
+
+    // The mediator's own host and a third member are not asked.
+    for you in [2, 3] {
+        let (mut other, _clock) = in_a_room(you);
+        with_view(&mut other, proposal_room(you));
+        assert!(
+            !other.decisions.contains_key(&key),
+            "member {you} was asked about a discussion it did not open"
+        );
+    }
+}
+
+#[test]
+fn a_watcher_is_not_asked_and_a_withdrawn_proposal_takes_its_card_away() {
+    let (mut watcher, _clock) = in_a_room(1);
+    watcher.rooms.set_writer(false);
+    with_view(&mut watcher, proposal_room(1));
+    let key = crate::adapters::tui::decision_queue::room_proposal::proposal_key(&hash(2));
+    assert!(!watcher.decisions.contains_key(&key));
+
+    let (mut state, _clock) = in_a_room(1);
+    with_view(&mut state, proposal_room(1));
+    assert!(state.decisions.contains_key(&key));
+    let mut gone = proposal_room(1);
+    gone.posts.pop();
+    with_view(&mut state, gone);
+    assert!(
+        !state.decisions.contains_key(&key),
+        "the proposal is no longer there"
+    );
 }

@@ -991,7 +991,7 @@ Also inherits: Decisions.
 | `r` | Write to the room in the Say draft, which is kept apart from the composer; Enter sends it, Esc parks it | attached | portable |  |
 | `L` | Leave the room after a confirmation; a creator cannot leave in this version | attached | portable |  |
 | `x` | Remove the selected member after a confirmation (the creator only) | attached | portable |  |
-| `u` | Share the catch-up summary with your agent (not available in this version) | attached | portable | Sharing the catch-up summary with your agent comes with agent messages. Nothing is shared in this version, and nothing reached your agent. |
+| `u` | Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share | attached | portable |  |
 | `W` | Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm | attached | portable |  |
 | `Up` | Select the previous entry, member or picker row | attached | portable |  |
 | `k` | Select the previous entry, member or picker row | attached | portable |  |
@@ -1006,11 +1006,11 @@ Also inherits: Decisions.
 | Keys | Does | Hosts | Reach | Notes |
 |---|---|---|---|---|
 | `Ctrl+C` | Leave the form without creating a room | attached | portable |  |
-| `Esc` | Leave the form without creating a room; in the Say field, park the draft | attached | portable |  |
-| `Tab` | Move to the next field of the form | attached | portable |  |
+| `Esc` | Leave the form without creating a room; in the Say field, close the name list, then park the draft | attached | portable |  |
+| `Tab` | Move to the next field of the form; in the Say field, pick the highlighted name from the list opened by @ | attached | portable |  |
 | `Shift+Tab` | Move to the previous field of the form | attached | portable |  |
-| `Up` | Focus the previous agent in the picker | attached | portable |  |
-| `Down` | Focus the next agent in the picker | attached | portable |  |
+| `Up` | Focus the previous agent in the picker; in the Say name list, the previous name | attached | portable |  |
+| `Down` | Focus the next agent in the picker; in the Say name list, the next name | attached | portable |  |
 | `Space` | Pick or unpick the focused agent; in a text field a space is typed | attached | portable |  |
 | `Enter` | Create the room and invite the picked agents; in the Say field, send the message | attached | portable |  |
 | `Backspace` | Delete the last character of the focused field | attached | portable |  |

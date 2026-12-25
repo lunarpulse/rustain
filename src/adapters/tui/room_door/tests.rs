@@ -53,6 +53,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
+        mediator: false,
     }
 }
 
@@ -71,6 +72,9 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         sent: Vec::new(),
         posts: Vec::new(),
         voids: Vec::new(),
+        named_away: 0,
+        named: Vec::new(),
+        shared: Vec::new(),
     }
 }
 
@@ -865,7 +869,9 @@ fn a_refused_write_turns_the_writer_into_an_observer() {
 
 // ── Story 28.1, slice 8: the record, Say, leaving and removing ─────────────────────────────
 
-use crate::adapters::shared_room::{Actor, MemberOutcome, OutcomeView, PostView, RoomAction};
+use crate::adapters::shared_room::{
+    Actor, MemberOutcome, OutcomeView, PostKind, PostView, RoomAction, WakeClass,
+};
 
 /// 2025-12-25 12:00:00 UTC.
 const NOON: u64 = 1_766_664_000_000;
@@ -880,6 +886,9 @@ fn post(n: u8, author: u8, minute: u64, text: &str) -> PostView {
         at_ms: NOON + minute * 60_000,
         text: text.to_owned(),
         outcomes: Vec::new(),
+        names: Vec::new(),
+        reply_to: None,
+        kind: PostKind::Chat,
     }
 }
 
@@ -1017,10 +1026,12 @@ fn the_outcomes_under_my_post_name_each_member_and_are_never_a_count() {
         MemberOutcome {
             peer: peer(2),
             outcome: OutcomeView::Stored,
+            wake: None,
         },
         MemberOutcome {
             peer: peer(3),
             outcome: OutcomeView::Pending,
+            wake: None,
         },
     ];
     let room = with_posts(three(1), vec![mine]);
@@ -1036,10 +1047,12 @@ fn details_stay_on_the_same_post_when_the_record_grows_or_a_late_one_arrives_abo
         MemberOutcome {
             peer: peer(2),
             outcome: OutcomeView::Stored,
+            wake: None,
         },
         MemberOutcome {
             peer: peer(3),
             outcome: OutcomeView::Pending,
+            wake: None,
         },
     ];
     let room = with_posts(three(1), vec![first.clone(), post(2, 2, 11, "later")]);
@@ -1160,7 +1173,7 @@ fn posts_in(frames: &[ClientFrame]) -> Vec<String> {
         .iter()
         .filter_map(|frame| match frame {
             ClientFrame::RoomAct {
-                action: RoomAction::Post { text },
+                action: RoomAction::Post { text, .. },
             } => Some(text.clone()),
             _ => None,
         })
@@ -1566,6 +1579,7 @@ fn a_post_taller_than_the_body_starts_on_the_first_row_and_says_what_is_below() 
     mine.outcomes = vec![MemberOutcome {
         peer: peer(2),
         outcome: OutcomeView::Stored,
+        wake: None,
     }];
     let door = looked_door(with_posts(three(1), vec![mine]));
     let shown = rows(&door, 60, 16);
@@ -1622,6 +1636,7 @@ fn an_operator_name_cannot_pose_as_the_hosts_tags_or_forge_the_outcome_line() {
     mine.outcomes = vec![MemberOutcome {
         peer: peer(3),
         outcome: OutcomeView::Pending,
+        wake: None,
     }];
     room.posts = vec![post(2, 1, 4, "hi"), mine];
     let door = looked_door(room);
@@ -1828,4 +1843,468 @@ fn an_observers_open_door_reads_the_room_again_when_the_host_says_it_changed() {
     none.take_outbox();
     none.apply(&DaemonFrame::RoomInviteNotice { waiting: 0 });
     assert!(none.take_outbox().is_empty());
+}
+
+// ── Story 28.2: naming in Say, what reached whom, summaries, proposals, catch-up ──────────
+
+/// A room of the second profile: its posts can name agents.
+fn talk_room(you: u8) -> RoomView {
+    let mut room = three(you);
+    room.version = 2;
+    room.members[0].mediator = true;
+    room
+}
+
+fn talk_door(you: u8) -> RoomDoor {
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(talk_room(you)));
+    door.expect.clear();
+    door
+}
+
+fn named_posts(frames: &[ClientFrame]) -> Vec<(String, Vec<PeerId>)> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            ClientFrame::RoomAct {
+                action: RoomAction::Post { text, names, .. },
+            } => Some((text.clone(), names.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn at_opens_the_list_tab_picks_and_the_post_names_the_picked_member() {
+    let mut door = talk_door(1);
+    assert_says(
+        &door,
+        &["Say to the room. Name an agent with @ to wake it."],
+    );
+    door.on_key(RoomCmd::Say);
+    type_in(&mut door, "ask ");
+    door.on_key(RoomCmd::Char('@'));
+    for (width, height) in SIZES {
+        let shown = squash(&text(&door, width, height));
+        assert!(
+            shown.contains("Name an agent."),
+            "{width}x{height}:\n{shown}"
+        );
+        assert!(shown.contains("> dev"), "{width}x{height}:\n{shown}");
+    }
+    type_in(&mut door, "te");
+    door.on_key(RoomCmd::NextField);
+    assert!(door.say.popup.is_none());
+    assert_eq!(door.say.draft, "ask @test ");
+    type_in(&mut door, "how does 0 behave");
+    let sent = door.on_key(RoomCmd::Submit);
+    assert_eq!(
+        named_posts(&sent),
+        [("ask @test how does 0 behave".to_owned(), vec![peer(2)])]
+    );
+}
+
+#[test]
+fn a_name_deleted_from_the_text_is_not_a_name_of_the_post() {
+    let mut door = talk_door(1);
+    door.on_key(RoomCmd::Say);
+    door.on_key(RoomCmd::Char('@'));
+    type_in(&mut door, "docs");
+    door.on_key(RoomCmd::NextField);
+    for _ in 0.."@docs ".len() {
+        door.on_key(RoomCmd::Backspace);
+    }
+    type_in(&mut door, "never mind");
+    let sent = door.on_key(RoomCmd::Submit);
+    assert_eq!(named_posts(&sent), [("never mind".to_owned(), Vec::new())]);
+}
+
+#[test]
+fn two_members_with_one_name_need_an_explicit_pick() {
+    let mut room = talk_room(1);
+    room.members[2].agent_name = "test".to_owned();
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
+    door.expect.clear();
+    door.on_key(RoomCmd::Say);
+    door.on_key(RoomCmd::Char('@'));
+    type_in(&mut door, "test");
+    assert_says_tall(&door, &["Two members are named test. Pick one."]);
+    // Nothing resolves by itself: the second row is picked by moving to it.
+    door.on_key(RoomCmd::Down);
+    door.on_key(RoomCmd::NextField);
+    let sent = door.on_key(RoomCmd::Submit);
+    assert_eq!(named_posts(&sent)[0].1, vec![peer(3)]);
+}
+
+#[test]
+fn a_room_of_the_first_profile_has_no_name_list() {
+    let mut door = say_door();
+    door.on_key(RoomCmd::Say);
+    door.on_key(RoomCmd::Char('@'));
+    assert!(door.say.popup.is_none());
+    assert_says(&door, &["Say: @_"]);
+    assert_silent(&door, &["Name an agent"]);
+    type_in(&mut door, "hi");
+    let sent = door.on_key(RoomCmd::Submit);
+    assert_eq!(named_posts(&sent), [("@hi".to_owned(), Vec::new())]);
+}
+
+#[test]
+fn escape_closes_the_list_first_and_the_draft_second() {
+    let mut door = talk_door(1);
+    door.on_key(RoomCmd::Say);
+    door.on_key(RoomCmd::Char('@'));
+    door.on_key(RoomCmd::Close);
+    assert!(door.say.popup.is_none());
+    assert_eq!(door.pane(), Some(RoomPane::Form), "the draft is still open");
+    door.on_key(RoomCmd::Close);
+    assert_eq!(door.pane(), Some(RoomPane::Door));
+}
+
+#[test]
+fn the_byte_count_is_shown_and_one_byte_more_is_refused_without_a_cut() {
+    let mut door = say_door();
+    door.on_key(RoomCmd::Say);
+    for _ in 0..4096 {
+        door.on_key(RoomCmd::Char('x'));
+    }
+    assert_eq!(door.say.draft.len(), 4096);
+    assert_says(&door, &["4096/4096 B"]);
+    door.on_key(RoomCmd::Char('x'));
+    assert_eq!(
+        door.say.draft.len(),
+        4096,
+        "the byte is not taken, and nothing is cut"
+    );
+    assert_says_tall(
+        &door,
+        &[
+            "Too long for chat (4.0 KB, limit 4 KB). Shorten it, or have your agent post it as a contribution.",
+        ],
+    );
+    let sent = door.on_key(RoomCmd::Submit);
+    assert_eq!(
+        named_posts(&sent)[0].0.len(),
+        4096,
+        "4096 bytes are sent whole"
+    );
+}
+
+#[test]
+fn an_unnamed_agent_refusal_is_the_hosts_own_sentence_and_the_draft_and_names_come_back() {
+    let mut door = talk_door(1);
+    door.on_key(RoomCmd::Say);
+    door.on_key(RoomCmd::Char('@'));
+    type_in(&mut door, "test");
+    door.on_key(RoomCmd::NextField);
+    type_in(&mut door, "hello");
+    door.on_key(RoomCmd::Submit);
+    door.apply(&DaemonFrame::RoomResult {
+        outcome: RoomOutcome::Refused {
+            reason: RoomRefusal::NotAddressed,
+        },
+    });
+    assert_says_tall(
+        &door,
+        &["Refused: your agent posted without being named. Nothing was sent."],
+    );
+    assert_silent(&door, &["Not sent: Refused"]);
+    assert_eq!(door.say.draft, "@test hello");
+    assert_eq!(door.say.named.len(), 1, "the name comes back with the text");
+}
+
+fn wake_outcome(peer_n: u8, wake: Option<WakeClass>, outcome: OutcomeView) -> MemberOutcome {
+    MemberOutcome {
+        peer: peer(peer_n),
+        outcome,
+        wake,
+    }
+}
+
+#[test]
+fn a_named_post_shows_who_it_reached_in_two_layers_never_as_a_count() {
+    let mut mine = post(1, 1, 7, "how should 0 behave?");
+    mine.names = vec![peer(2)];
+    mine.outcomes = vec![
+        wake_outcome(2, Some(WakeClass::Admitted), OutcomeView::Stored),
+        wake_outcome(3, None, OutcomeView::Stored),
+    ];
+    let mut door = looked_door(with_posts(talk_room(1), vec![mine]));
+    for (width, height) in SIZES {
+        let shown = rows(&door, width, height);
+        let header = shown.iter().find(|row| is_header(row)).expect("a header");
+        assert!(header.contains("12:07  dev (you) -> @test"), "{header}");
+    }
+    assert_says(&door, &["test admitted | docs stored"]);
+    door.on_key(RoomCmd::Details);
+    // The details of one post are longer than a 60x24 body: the widest size shows them all.
+    says_at(
+        &door,
+        &SIZES[2..],
+        &[
+            "reached: test. Only a named agent's model reads a message.",
+            "model input:",
+            "test admitted: its model took this message into a request.",
+            "stored on each member's machine:",
+            "docs stored: on that member's machine. Not read.",
+        ],
+    );
+    assert_silent(&door, &["reached: no model", "2 of", "1/2"]);
+}
+
+#[test]
+fn every_wake_class_has_its_own_words_and_an_unnamed_post_reaches_no_model() {
+    for (class, words) in [
+        (
+            WakeClass::Queued,
+            "queued: waits for its agent's turn. Not read yet.",
+        ),
+        (WakeClass::Held, "held: its host keeps it back. Not read."),
+        (
+            WakeClass::Refused,
+            "refused: its host did not pass it to the model.",
+        ),
+        (
+            WakeClass::Unknown,
+            "unknown: the request was cut. It may or may not have been read.",
+        ),
+    ] {
+        let mut mine = post(1, 1, 7, "hello");
+        mine.names = vec![peer(2)];
+        mine.outcomes = vec![wake_outcome(2, Some(class), OutcomeView::Stored)];
+        let mut door = looked_door(with_posts(talk_room(1), vec![mine]));
+        door.on_key(RoomCmd::Details);
+        says_at(&door, &SIZES[2..], &[words]);
+    }
+    let mut named = post(1, 1, 7, "hello");
+    named.names = vec![peer(2)];
+    named.outcomes = vec![wake_outcome(2, None, OutcomeView::Pending)];
+    let mut door = looked_door(with_posts(talk_room(1), vec![named]));
+    door.on_key(RoomCmd::Details);
+    says_at(
+        &door,
+        &SIZES[2..],
+        &["no word yet: its host has not said what it did with this."],
+    );
+
+    let unnamed = looked_door(with_posts(talk_room(1), vec![post(2, 1, 8, "plain")]));
+    let mut unnamed = unnamed;
+    unnamed.on_key(RoomCmd::Details);
+    assert_says_tall(
+        &unnamed,
+        &["reached: no model. A post is kept in the record only."],
+    );
+}
+
+fn summary_post(n: u8, author: u8, minute: u64) -> PostView {
+    let mut summary = post(
+        n,
+        author,
+        minute,
+        "dev proposes --retries; design prefers --retry-count.",
+    );
+    summary.kind = PostKind::Summary;
+    summary.actor = Actor::Agent;
+    summary
+}
+
+#[test]
+fn a_summary_says_it_is_the_mediators_and_not_a_decision() {
+    let door = looked_door(with_posts(talk_room(2), vec![summary_post(1, 1, 31)]));
+    assert_says(
+        &door,
+        &["12:31 dev (Kira, creator) as mediator: summary (not a decision)"],
+    );
+    // An agent speaking unnamed as the mediator says so; a named answer does not.
+    let mut spoke = post(2, 1, 40, "both agree the default stays 3");
+    spoke.actor = Actor::Agent;
+    let door = looked_door(with_posts(talk_room(2), vec![spoke]));
+    assert_says_tall(&door, &["12:40 dev (Kira, creator) as mediator -> room"]);
+    let mut answered = post(3, 2, 41, "treat 0 as no retry");
+    answered.actor = Actor::Agent;
+    answered.names = vec![peer(1)];
+    let door = looked_door(with_posts(talk_room(1), vec![answered]));
+    assert_silent(&door, &["as mediator"]);
+}
+
+#[test]
+fn a_proposal_is_labelled_and_closes_nothing() {
+    let mut opening = post(1, 2, 20, "what should the option be called?");
+    opening.names = vec![peer(1)];
+    let mut proposal = post(2, 1, 40, "Both positions are posted.");
+    proposal.kind = PostKind::Proposal;
+    proposal.actor = Actor::Agent;
+    proposal.reply_to = Some(hash(1));
+    let door = looked_door(with_posts(talk_room(2), vec![opening, proposal]));
+    assert_says_tall(
+        &door,
+        &[
+            "12:40 dev (Kira, creator) as mediator: proposes closing the discussion of 12:20",
+            "This is a recommendation only. It closes nothing.",
+        ],
+    );
+}
+
+/// A client that starts after the absence has looked at nothing: its first look is the whole
+/// catch-up, and the line is there on it. Only what it has not been told of counts afterwards.
+#[test]
+fn the_catch_up_line_shows_on_the_first_look_of_a_client_and_counts_only_what_is_unseen() {
+    let mut room = with_posts(
+        talk_room(2),
+        vec![post(1, 1, 1, "one"), post(2, 1, 2, "two")],
+    );
+    room.named = vec![hash(1), hash(2)];
+    room.named_away = 2;
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room.clone()));
+    assert_says_tall(
+        &door,
+        &["test was named in 2 messages while you were away. Your agent was not woken."],
+    );
+    // Left and looked at again with one more: only the new one is told.
+    door.on_key(RoomCmd::Close);
+    room.posts.push(post(3, 1, 3, "three"));
+    room.named = vec![hash(1), hash(2), hash(3)];
+    room.named_away = 3;
+    push_view(&mut door, room);
+    door.on_key(RoomCmd::Open);
+    assert_says_tall(
+        &door,
+        &["test was named in 1 message while you were away. Your agent was not woken."],
+    );
+}
+
+#[test]
+fn the_catch_up_card_says_how_often_the_agent_was_named_while_away_and_not_woken() {
+    let mut room = with_posts(talk_room(2), vec![post(1, 1, 1, "one")]);
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room.clone()));
+    door.on_key(RoomCmd::Close);
+    room.posts.push(post(2, 1, 9, "two"));
+    room.named = vec![hash(2)];
+    room.named_away = 1;
+    push_view(&mut door, room.clone());
+    door.on_key(RoomCmd::Open);
+    assert_says_tall(
+        &door,
+        &["test was named in 1 message while you were away. Your agent was not woken."],
+    );
+    room.named = vec![hash(2), hash(3), hash(4)];
+    room.named_away = 3;
+    push_view(&mut door, room);
+    assert_says_tall(
+        &door,
+        &["test was named in 3 messages while you were away. Your agent was not woken."],
+    );
+    // Folded to one line, the sentence is still there; nobody was named: no sentence.
+    let quiet = with_posts(talk_room(2), vec![post(1, 1, 1, "one")]);
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(quiet.clone()));
+    door.on_key(RoomCmd::Close);
+    let mut later = quiet;
+    later.posts.push(post(2, 1, 9, "two"));
+    push_view(&mut door, later);
+    door.on_key(RoomCmd::Open);
+    assert_silent(&door, &["was not woken"]);
+}
+
+#[test]
+fn u_shares_the_selected_summary_once_and_a_second_press_stops_sharing() {
+    let room = with_posts(talk_room(2), vec![summary_post(1, 1, 31)]);
+    let mut door = looked_door(room.clone());
+    door.expect.clear();
+    assert_says_tall(&door, &["[u] Share with my agent"]);
+    let sent = door.on_key(RoomCmd::Share);
+    assert_eq!(
+        wire(&sent),
+        wire(&[ClientFrame::RoomAct {
+            action: RoomAction::Share {
+                entries: vec![hash(1)]
+            }
+        }])
+    );
+    // Until the host answers, nothing is said to be shared.
+    assert_silent(&door, &["Stop sharing"]);
+    // The host's answer carries what it holds.
+    push_view(
+        &mut door,
+        RoomView {
+            shared: vec![hash(1)],
+            ..room.clone()
+        },
+    );
+    assert_says_tall(&door, &["[u] Stop sharing", "Shared. Your agent reads it"]);
+    let stop = door.on_key(RoomCmd::Share);
+    assert_eq!(
+        wire(&stop),
+        wire(&[ClientFrame::RoomAct {
+            action: RoomAction::Unshare
+        }])
+    );
+}
+
+/// A client that attaches after a restart learns what the host holds from the view, so `[u]`
+/// does not offer to share what is shared already.
+#[test]
+fn a_view_that_says_what_is_shared_makes_u_stop_sharing_after_a_reattach() {
+    let room = RoomView {
+        shared: vec![hash(1)],
+        ..with_posts(talk_room(2), vec![summary_post(1, 1, 31)])
+    };
+    let mut door = looked_door(room.clone());
+    door.expect.clear();
+    push_view(&mut door, room);
+    assert_says_tall(&door, &["[u] Stop sharing"]);
+    assert_silent(&door, &["[u] Share with my agent"]);
+}
+
+/// A name that was deleted from the text is not kept alive by another name that begins with it.
+#[test]
+fn a_deleted_name_is_not_kept_alive_by_a_longer_one() {
+    use super::say::mentions;
+    assert!(mentions("ask @test now", "test"));
+    assert!(mentions("ask @test", "test"));
+    assert!(mentions("@test\nnow", "test"));
+    assert!(mentions("ask @test, is it green?", "test"));
+    assert!(mentions("(@test)", "test"));
+    assert!(!mentions("ask @test_2", "test"));
+    assert!(!mentions("ask @test-b", "test"));
+    assert!(!mentions("ask @test2 now", "test"));
+    assert!(!mentions("ask @test2", "test"));
+    assert!(mentions("@test2 and @test", "test"));
+}
+
+#[test]
+fn u_on_something_that_is_not_a_summary_shares_nothing_and_says_so() {
+    let mut door = looked_door(with_posts(talk_room(2), vec![post(1, 1, 1, "chat")]));
+    assert!(door.on_key(RoomCmd::Share).is_empty());
+    assert_says_tall(&door, &["Nothing to share here."]);
+    assert_silent(&door, &["Share with my agent"]);
+    // A watcher cannot share.
+    let mut watcher = looked_door(with_posts(talk_room(2), vec![summary_post(1, 1, 31)]));
+    watcher.set_writer(false);
+    assert!(watcher.on_key(RoomCmd::Share).is_empty());
+    assert_silent(&watcher, &["Share with my agent"]);
+}
+
+#[test]
+fn the_catch_up_card_offers_to_share_the_summary_and_the_members_block_names_the_mediator() {
+    let room = with_posts(talk_room(2), vec![summary_post(1, 1, 31)]);
+    let door = door_with(switch(true, RoomsLayer::User), in_room(room));
+    assert_says_tall(
+        &door,
+        &["Your agent gets only what names it. [u] Share this summary with it"],
+    );
+    let mut members = door;
+    members.on_key(RoomCmd::Members);
+    assert_says_tall(&members, &["creator, mediator, integrator"]);
+    // A room of the first profile keeps the words it always had.
+    let mut old = door_with(switch(true, RoomsLayer::User), in_room(three(2)));
+    old.on_key(RoomCmd::Members);
+    assert_says_tall(&old, &["creator, mediator, integrator"]);
+    // A mediator that is not the creator carries the word alone.
+    let mut moved = talk_room(2);
+    moved.members[0].mediator = false;
+    moved.members[1].mediator = true;
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(moved));
+    door.on_key(RoomCmd::Members);
+    assert_says_tall(&door, &["creator, integrator"]);
+    let shown = squash(&text(&door, 120, 30));
+    assert!(shown.contains("mediator"), "{shown}");
 }

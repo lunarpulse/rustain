@@ -1271,10 +1271,13 @@ mod tests {
                     Some(LocalRefusal::RelayNotRestored)
                 );
                 assert!(!run.relay_running().await);
+                // A test running beside this one may be handed the freed port for a
+                // moment; a relay would keep it.
                 assert!(
-                    tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .is_err(),
+                    eventually(Duration::from_secs(30), || {
+                        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    })
+                    .await,
                     "a restore that lost the UDP port served nothing"
                 );
                 drop(udp_holder);

@@ -13,9 +13,10 @@
 //! a card that folds or a record that grows leaves them on the same entry.
 
 use crate::adapters::shared_room::{
-    EntryHash, EntryKind, MemberStateView, MemberView, OutcomeView, PostView, RefusalReason,
-    RoomView, VoidWhy,
+    Actor, EntryHash, EntryKind, MemberOutcome, MemberStateView, MemberView, OutcomeView, PostKind,
+    PostView, RefusalReason, RoomView, VoidWhy, WakeClass,
 };
+use crate::adapters::tui::keymap::{KeyHints, RoomCmd};
 use crate::adapters::tui::text_geometry as geom;
 use crate::domain::models::PeerId;
 
@@ -49,6 +50,10 @@ pub struct RoomCursor {
     at: usize,
     details: Vec<EntryHash>,
     card_open: Option<bool>,
+    /// The summaries the reader shared with its agent (`u`), as the host last confirmed.
+    shared: Vec<EntryHash>,
+    /// The namings of this host's agent the reader has been told of and left behind.
+    seen_named: Vec<EntryHash>,
     /// The posts the reader had in front of it when it last left the room; `None` before the
     /// first look.
     looked: Option<Vec<EntryHash>>,
@@ -204,10 +209,46 @@ impl RoomCursor {
         matches!(self.current(view), Some(EntryKey::Card))
     }
 
+    /// The summaries `u` would share now: the selected summary, or every summary of the room
+    /// when the catch-up card is selected. Empty when there is nothing to share here.
+    #[must_use]
+    pub fn share_target(&self, view: &RoomView) -> Vec<EntryHash> {
+        match self.current(view) {
+            Some(EntryKey::Card) => summaries_of(view),
+            Some(EntryKey::Post(entry)) => summaries_of(view)
+                .into_iter()
+                .filter(|each| *each == entry)
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether every summary of `target` is already shared.
+    #[must_use]
+    pub fn all_shared(&self, target: &[EntryHash]) -> bool {
+        !target.is_empty() && target.iter().all(|entry| self.shared.contains(entry))
+    }
+
+    /// The host confirmed what is shared with the agent now.
+    pub fn set_shared(&mut self, entries: Vec<EntryHash>) {
+        self.shared = entries;
+    }
+
     /// The reader leaves the room: what is in the record now is no longer new.
     pub fn looked_now(&mut self, view: &RoomView) {
         self.looked = Some(view.posts.iter().map(|post| post.entry).collect());
+        self.seen_named = view.named.clone();
         self.card_open = None;
+    }
+
+    /// How many messages that named this host's agent, and woke it nothing, the reader has not
+    /// been told of yet: every one at the first look of a client run, then only the new.
+    #[must_use]
+    pub fn named_unseen(&self, view: &RoomView) -> usize {
+        view.named
+            .iter()
+            .filter(|entry| !self.seen_named.contains(entry))
+            .count()
     }
 
     /// How many posts arrived since the reader last looked.
@@ -274,6 +315,38 @@ fn body_lines(text: &str) -> Vec<String> {
                 .collect()
         })
         .collect()
+}
+
+/// What one member's host said of a post I wrote: the wake class when its agent was named
+/// (the model-input layer), else the record outcome (the storage layer).
+fn outcome_word(each: &MemberOutcome) -> String {
+    each.wake
+        .as_ref()
+        .map_or_else(|| word_of(&each.outcome), |wake| wake_word(wake).to_owned())
+}
+
+fn wake_word(class: &WakeClass) -> &'static str {
+    match class {
+        WakeClass::Queued => "queued",
+        WakeClass::Held => "held",
+        WakeClass::Admitted => "admitted",
+        WakeClass::Refused => "refused",
+        WakeClass::Unknown => "unknown",
+    }
+}
+
+/// What a wake class means, in a Details row: never more than the member's host said.
+fn wake_sentence(class: Option<&WakeClass>) -> &'static str {
+    match class {
+        Some(WakeClass::Queued) => "queued: waits for its agent's turn. Not read yet.",
+        Some(WakeClass::Held) => "held: its host keeps it back. Not read.",
+        Some(WakeClass::Admitted) => "admitted: its model took this message into a request.",
+        Some(WakeClass::Refused) => "refused: its host did not pass it to the model.",
+        Some(WakeClass::Unknown) => {
+            "unknown: the request was cut. It may or may not have been read."
+        }
+        None => "no word yet: its host has not said what it did with this.",
+    }
 }
 
 fn word_of(outcome: &OutcomeView) -> String {
@@ -349,6 +422,96 @@ pub(crate) fn label_of(view: &RoomView, post: &PostView) -> String {
     format!("{name} ({})", tags.join(", "))
 }
 
+/// The mediator's summaries in the record: what `u` can share.
+fn summaries_of(view: &RoomView) -> Vec<EntryHash> {
+    view.posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Summary)
+        .map(|post| post.entry)
+        .collect()
+}
+
+/// Whether the post was made under the mediator's power: an agent speaking, as the mediator,
+/// without being named.
+fn as_mediator(view: &RoomView, post: &PostView) -> bool {
+    match post.kind {
+        PostKind::Summary | PostKind::Proposal => true,
+        PostKind::Chat => {
+            post.actor == Actor::Agent
+                && post.names.is_empty()
+                && find(view, &post.author).is_some_and(|member| member.mediator)
+        }
+    }
+}
+
+/// Who a post is for: the agents it names, or the whole room.
+fn target_of(view: &RoomView, post: &PostView) -> String {
+    if post.names.is_empty() {
+        return "-> room".to_owned();
+    }
+    let names: Vec<String> = post
+        .names
+        .iter()
+        .map(|peer| format!("@{}", name_of(view, peer)))
+        .collect();
+    format!("-> {}", names.join(", "))
+}
+
+/// What follows the time on a post's header row: who, under which power, and for whom or what.
+fn header_words(view: &RoomView, post: &PostView, offset_secs: i32) -> String {
+    let label = label_of(view, post);
+    match post.kind {
+        PostKind::Chat if as_mediator(view, post) => {
+            format!("{label} as mediator {}", target_of(view, post))
+        }
+        PostKind::Chat => format!("{label} {}", target_of(view, post)),
+        PostKind::Summary => format!("{label} as mediator: summary (not a decision)"),
+        PostKind::Proposal => {
+            let what = post
+                .reply_to
+                .and_then(|entry| view.posts.iter().find(|held| held.entry == entry))
+                .map_or_else(
+                    || "the discussion".to_owned(),
+                    |held| {
+                        format!(
+                            "the discussion of {}",
+                            date_and_time(held.at_ms, offset_secs).1
+                        )
+                    },
+                );
+            format!("{label} as mediator: proposes closing {what}")
+        }
+    }
+}
+
+/// The first post of the discussion a proposal is about: the root of its reply chain, walked at
+/// most as long as the record.
+#[must_use]
+pub fn discussion_root<'a>(view: &'a RoomView, proposal: &PostView) -> Option<&'a PostView> {
+    let mut root = None;
+    let mut at = proposal.reply_to;
+    for _ in 0..=view.posts.len() {
+        let Some(entry) = at else { break };
+        let Some(held) = view.posts.iter().find(|held| held.entry == entry) else {
+            break;
+        };
+        root = Some(held);
+        at = held.reply_to;
+    }
+    root
+}
+
+/// The proposals whose discussion this viewer opened: the ones that become a Needs-you card on
+/// this host and on no other.
+#[must_use]
+pub fn proposals_for_me(view: &RoomView) -> Vec<&PostView> {
+    view.posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Proposal)
+        .filter(|post| discussion_root(view, post).is_some_and(|root| root.author == view.you))
+        .collect()
+}
+
 /// Why the host gave a post no effect, in the creator's words.
 fn own_void_words(why: VoidWhy) -> &'static str {
     match why {
@@ -394,15 +557,42 @@ fn outcomes(view: &RoomView, post: &PostView) -> Option<String> {
     let parts: Vec<String> = post
         .outcomes
         .iter()
-        .map(|each| format!("{} {}", name_of(view, &each.peer), word_of(&each.outcome)))
+        .map(|each| format!("{} {}", name_of(view, &each.peer), outcome_word(each)))
         .collect();
     Some(parts.join(" | "))
 }
 
 /// The second lines of an open post.
 fn details(view: &RoomView, post: &PostView) -> Vec<String> {
-    let mut rows = vec!["reached: no model. A post is kept in the record only.".to_owned()];
+    let named = !post.names.is_empty();
+    let mut rows = if named {
+        let names: Vec<String> = post.names.iter().map(|peer| name_of(view, peer)).collect();
+        vec![format!(
+            "reached: {}. Only a named agent's model reads a message.",
+            names.join(", ")
+        )]
+    } else {
+        vec!["reached: no model. A post is kept in the record only.".to_owned()]
+    };
     if post.author == view.you {
+        if named {
+            // Two layers, never one number: what each model was given, and what each machine
+            // stored.
+            rows.push("model input:".to_owned());
+            for peer in &post.names {
+                let wake = post
+                    .outcomes
+                    .iter()
+                    .find(|each| each.peer == *peer)
+                    .and_then(|each| each.wake.as_ref());
+                rows.push(format!(
+                    "  {}  {}",
+                    name_of(view, peer),
+                    wake_sentence(wake)
+                ));
+            }
+            rows.push("stored on each member's machine:".to_owned());
+        }
         for each in &post.outcomes {
             let what = match &each.outcome {
                 OutcomeView::Stored => "stored: on that member's machine. Not read.".to_owned(),
@@ -420,6 +610,12 @@ fn details(view: &RoomView, post: &PostView) -> Vec<String> {
             "Written by {}, as its own machine says. Declared names are not verified.",
             label_of(view, post)
         ));
+        if named {
+            rows.push(
+                "Whether a named agent read it is that member's own record, not shown here."
+                    .to_owned(),
+            );
+        }
     }
     rows.push(format!("entry {}", &post.entry.to_hex()[..8]));
     rows
@@ -428,7 +624,7 @@ fn details(view: &RoomView, post: &PostView) -> Vec<String> {
 /// The record at `width` cells: the card, the posts in time order with their day lines, and
 /// the row where the selected entry's header is.
 #[must_use]
-pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
+pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usize) -> Record {
     let mut rows: Vec<String> = Vec::new();
     let mut focus = None;
     let mut end = None;
@@ -453,6 +649,16 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
             Catch::Away { fresh } => format!("{fresh} new since you looked."),
         };
         rows.push(format!("{}{head}", marker(&EntryKey::Card)));
+        // Under the fold, folded or not: what arrived naming this agent while the reader was
+        // away, and that none of it woke the agent.
+        let named = cursor.named_unseen(view);
+        if named > 0 {
+            let who = find(view, &view.you).map_or_else(|| "your agent".to_owned(), member_name);
+            rows.push(format!(
+                "  {who} was named in {named} {} while you were away. Your agent was not woken.",
+                if named == 1 { "message" } else { "messages" }
+            ));
+        }
         if open {
             let ordered = RoomCursor::ordered(view);
             let counted: Vec<&PostView> = match (catch, &cursor.looked) {
@@ -476,7 +682,15 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
                     if count == 1 { "entry" } else { "entries" }
                 ));
             }
-            rows.push("  Your agent gets only what names it.".to_owned());
+            let summaries = summaries_of(view);
+            let share = if summaries.is_empty() {
+                String::new()
+            } else if cursor.all_shared(&summaries) {
+                format!(" Shared. {} Stop sharing", keys.rail(RoomCmd::Share))
+            } else {
+                format!(" {} Share this summary with it", keys.rail(RoomCmd::Share))
+            };
+            rows.push(format!("  Your agent gets only what names it.{share}"));
         }
         if selected == Some(EntryKey::Card) {
             end = Some(rows.len() - 1);
@@ -515,9 +729,9 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
         }
         let (_, time) = date_and_time(post.at_ms, cursor.offset_secs);
         rows.push(format!(
-            "{}{time}  {} -> room",
+            "{}{time}  {}",
             marker(&key),
-            label_of(view, post)
+            header_words(view, post, cursor.offset_secs)
         ));
         let open = cursor.details.contains(&post.entry);
         let lines = body_lines(&post.text);
@@ -544,6 +758,9 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
             } else {
                 format!("  │ … {cut} more rows. Details shows them.")
             });
+        }
+        if post.kind == PostKind::Proposal {
+            rows.push("  This is a recommendation only. It closes nothing.".to_owned());
         }
         if let Some(line) = outcomes(view, post) {
             rows.push(format!("  {line}"));

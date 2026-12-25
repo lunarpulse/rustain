@@ -7,8 +7,9 @@
 //! projection.
 
 use super::object::{
-    Actor, ChatBody, GenesisBody, InviteBody, JoinBody, ObjectError, RefusedBody, RemoveBody,
-    TermsBody, UnsignedEntry, check_leave_body, invalid,
+    Actor, ChatBody, ChatBodyV2, CloseProposalBody, GenesisBody, InviteBody, JoinBody,
+    MediatorBody, ObjectError, RefusedBody, RemoveBody, SummaryBody, TermsBody, UnsignedEntry,
+    WakeBody, check_leave_body, invalid,
 };
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -54,6 +55,16 @@ pub const MAX_MEMBERS: usize = 16;
 /// described by one statement and its catch-up would lose the feeds it cut. The 65th join is
 /// invalid; a room that has used them all is replaced by a new room.
 pub const MAX_MEMBERSHIPS: usize = 64;
+/// Members one chat may name.
+pub const MAX_NAMES: usize = 16;
+/// A summary's text, in bytes.
+pub const MAX_SUMMARY_BYTES: usize = 240;
+/// Messages one summary may cover.
+pub const MAX_COVERS: usize = 16;
+/// A close proposal's note, in bytes.
+pub const MAX_NOTE_BYTES: usize = 100;
+/// A wake entry's reason, in bytes.
+pub const MAX_REASON_BYTES: usize = 64;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -70,6 +81,10 @@ pub enum Kind {
     Terms,
     Refused,
     Chat,
+    Mediator,
+    Summary,
+    CloseProposal,
+    Wake,
 }
 
 impl Kind {
@@ -79,7 +94,13 @@ impl Kind {
     pub const fn is_authority(self) -> bool {
         matches!(
             self,
-            Self::Genesis | Self::Invite | Self::Join | Self::Leave | Self::Remove | Self::Terms
+            Self::Genesis
+                | Self::Invite
+                | Self::Join
+                | Self::Leave
+                | Self::Remove
+                | Self::Terms
+                | Self::Mediator
         )
     }
 
@@ -95,6 +116,10 @@ impl Kind {
             Self::Terms => "terms",
             Self::Refused => "refused",
             Self::Chat => "chat",
+            Self::Mediator => "mediator",
+            Self::Summary => "summary",
+            Self::CloseProposal => "close_proposal",
+            Self::Wake => "wake",
         }
     }
 }
@@ -111,6 +136,24 @@ const V1_KINDS: &[Kind] = &[
     Kind::Chat,
 ];
 
+/// Version 2 (Story 28.2): version 1 and a `chat` that names members and answers a message, the
+/// creator's `mediator`, the mediator's `summary` and `close_proposal`, and the woken host's
+/// `wake` evidence.
+const V2_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -120,7 +163,7 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 1;
+    pub const HIGHEST_VERSION: u16 = 2;
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -133,8 +176,18 @@ impl Profile {
                 version,
                 kinds: V1_KINDS,
             }),
+            2 => Ok(Self {
+                version,
+                kinds: V2_KINDS,
+            }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
+    }
+
+    /// Whether this profile has `kind`.
+    #[must_use]
+    pub fn has(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
     }
 
     #[must_use]
@@ -246,11 +299,32 @@ impl Profile {
             Kind::Refused => {
                 RefusedBody::from_value(body)?;
             }
+            Kind::Chat if self.has(Kind::Mediator) => {
+                ChatBodyV2::from_value(body)?;
+            }
             Kind::Chat => {
                 if entry.actor != Actor::Operator {
                     return Err(invalid("actor", "chat is written by the operator"));
                 }
                 ChatBody::from_value(body)?;
+            }
+            Kind::Mediator => {
+                if entry.actor != Actor::Operator {
+                    return Err(invalid("actor", "a mediator is named by the operator"));
+                }
+                MediatorBody::from_value(body)?;
+            }
+            Kind::Summary => {
+                SummaryBody::from_value(body)?;
+            }
+            Kind::CloseProposal => {
+                CloseProposalBody::from_value(body)?;
+            }
+            Kind::Wake => {
+                if entry.actor != Actor::Agent {
+                    return Err(invalid("actor", "wake evidence is written by the agent"));
+                }
+                WakeBody::from_value(body)?;
             }
         }
         Ok(())

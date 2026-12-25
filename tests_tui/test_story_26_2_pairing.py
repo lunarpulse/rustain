@@ -144,7 +144,10 @@ def _frame(tui, width, height, rail):
 class Scenario:
     """The whole local ceremony, with the evidence it leaves."""
 
-    def __init__(self, binary: Path, evidence: Path, root: Path, monkeypatch, width: int, height: int):
+    def __init__(self, binary: Path, evidence: Path, root: Path, monkeypatch, width: int, height: int,
+                 scene: dict | None = None):
+        # `scene`: the provider scene the worlds talk to; by default no persona has a turn.
+        self.scene_doc = scene
         self.binary, self.evidence, self.root = binary, evidence, root
         self.width, self.height = width, height
         monkeypatch.setattr(harness, "TERM_COLS", width)
@@ -155,7 +158,7 @@ class Scenario:
     def __enter__(self):
         evidence, root = self.evidence, self.root
         scene = evidence / "scene.json"
-        scene.write_text(json.dumps({"scene": "26-2", "personas": {
+        scene.write_text(json.dumps(self.scene_doc or {"scene": "26-2", "personas": {
             "srv": {"turns": []}, "hq": {"turns": []}}}) + "\n")
         self.stub = self.stack.enter_context(SceneStub(scene, evidence / "requests.jsonl"))
         self.joined = _joined_wrapper(evidence, self.binary)

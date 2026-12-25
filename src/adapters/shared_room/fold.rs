@@ -21,6 +21,8 @@
 //!    three causal cases of AD-2802: in the past of the invalidating entry it stays valid,
 //!    concurrent with it it is void, after it it is void because the membership ended. A
 //!    rejoin is a new join and so a new feed; it never revives the old one.
+//! 5. **Talk.** In a profile with addressing, who may speak, the mediator, summaries, close
+//!    proposals and wake evidence are judged last (see `fold_talk.rs`); a version 1 room has none.
 //!
 //! Version 1 has one authority holder, the creator, so strata 2 and 3 are empty. `refused`
 //! entries are collected as evidence and never feed back into any of the steps above.
@@ -32,12 +34,16 @@ use thiserror::Error;
 
 use super::evidence::{Evidence, Link, VerifiedHeads};
 use super::object::{
-    Actor, ChatBody, EntryHash, FeedKey, GenesisBody, Hash32, InviteBody, JoinBody,
-    MemberDescriptor, RefusalReason, RefusedBody, RemoveBody, RoomId, Terms, TermsBody,
-    VerifiedEntry,
+    Actor, ChatBody, ChatBodyV2, CloseProposalBody, EntryHash, FeedKey, GenesisBody, Hash32,
+    InviteBody, JoinBody, MediatorBody, MemberDescriptor, RefusalReason, RefusedBody, RemoveBody,
+    RoomId, SummaryBody, Terms, TermsBody, VerifiedEntry, WakeBody,
 };
 use super::profile::{Kind, Profile};
 use crate::domain::models::PeerId;
+
+#[path = "fold_talk.rs"]
+mod talk;
+pub use talk::{CloseProposal, Summary, Wake};
 
 /// Why an object cannot join a [`VerifiedSet`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -260,6 +266,16 @@ pub enum VoidReason {
     InviteUsed,
     /// The acceptance is not by the invited key.
     AcceptanceMismatch,
+    /// An agent's chat that answers no naming of its author and does not come from the mediator.
+    Unaddressed,
+    /// A `summary` or a `close_proposal` from anyone but the mediator its past knows.
+    NotMediator,
+    /// An answer or a wake that names no valid chat in its author's past.
+    UnknownReply,
+    /// A close proposal that names no valid chat in its author's past.
+    UnknownDiscussion,
+    /// A fourth `wake` of one author for one naming.
+    WakeExcess,
     /// Accepting would add a member beyond the room's limit.
     RoomFull,
     /// The room has already had as many memberships as one head statement can name
@@ -358,6 +374,10 @@ pub struct Post {
     /// The author's wall clock: display only.
     pub at_ms: u64,
     pub text: String,
+    /// The members the message names; empty for a version 1 chat.
+    pub names: Vec<PeerId>,
+    /// The message this one answers; `None` for a version 1 chat.
+    pub reply_to: Option<EntryHash>,
     pub status: EntryStatus,
 }
 
@@ -396,6 +416,7 @@ pub struct Projection {
     excluded: Vec<EntryHash>,
     statuses: BTreeMap<EntryHash, EntryStatus>,
     evidence: Evidence,
+    talk: talk::Talk,
 }
 
 impl Projection {
@@ -508,10 +529,15 @@ enum Body {
     Terms(TermsBody),
     Refused(RefusedBody),
     Chat(ChatBody),
+    ChatTalk(ChatBodyV2),
+    Mediator(MediatorBody),
+    Summary(SummaryBody),
+    Proposal(CloseProposalBody),
+    Wake(WakeBody),
 }
 
 impl Body {
-    fn parse(entry: &VerifiedEntry) -> Option<Self> {
+    fn parse(entry: &VerifiedEntry, profile: Profile) -> Option<Self> {
         let body = &entry.entry().body;
         match entry.entry().kind {
             Kind::Genesis => Some(Self::Genesis),
@@ -521,7 +547,14 @@ impl Body {
             Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
             Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
             Kind::Refused => RefusedBody::from_value(body).ok().map(Self::Refused),
+            Kind::Chat if profile.has(Kind::Mediator) => {
+                ChatBodyV2::from_value(body).ok().map(Self::ChatTalk)
+            }
             Kind::Chat => ChatBody::from_value(body).ok().map(Self::Chat),
+            Kind::Mediator => MediatorBody::from_value(body).ok().map(Self::Mediator),
+            Kind::Summary => SummaryBody::from_value(body).ok().map(Self::Summary),
+            Kind::CloseProposal => CloseProposalBody::from_value(body).ok().map(Self::Proposal),
+            Kind::Wake => WakeBody::from_value(body).ok().map(Self::Wake),
         }
     }
 
@@ -529,7 +562,7 @@ impl Body {
     fn is_authority(&self) -> bool {
         matches!(
             self,
-            Self::Invite(_) | Self::Join(_) | Self::Remove(_) | Self::Terms(_)
+            Self::Invite(_) | Self::Join(_) | Self::Remove(_) | Self::Terms(_) | Self::Mediator(_)
         )
     }
 }
@@ -584,7 +617,7 @@ impl<'a> Graph<'a> {
             let head = entry.entry();
             let known = head.kind == Kind::Genesis
                 || (head.v == profile.version() && profile.kinds().contains(&head.kind));
-            let Some(body) = known.then(|| Body::parse(entry)).flatten() else {
+            let Some(body) = known.then(|| Body::parse(entry, profile)).flatten() else {
                 excluded.push(entry.hash());
                 continue;
             };
@@ -924,7 +957,21 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
         }
         let hash = graph.hash(node);
         match &graph.nodes[node].body {
-            Body::Genesis | Body::Chat(_) | Body::Refused(_) => {}
+            Body::Genesis
+            | Body::Chat(_)
+            | Body::ChatTalk(_)
+            | Body::Summary(_)
+            | Body::Proposal(_)
+            | Body::Wake(_)
+            | Body::Refused(_) => {}
+            Body::Mediator(chosen) => {
+                if creator
+                    .active_member(&graph, &chosen.member, node)
+                    .is_none()
+                {
+                    verdict[node] = void(VoidReason::NotAMember, None);
+                }
+            }
             Body::Leave => verdict[node] = void(VoidReason::CreatorLeave, None),
             Body::Terms(change) => {
                 let next = Terms {
@@ -1050,6 +1097,15 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
         }
     }
 
+    // Talk: who may speak, the mediator, summaries, proposals and wake evidence.
+    let mut talk = talk::judge(
+        &graph,
+        profile,
+        &creator.members,
+        &creator.peer,
+        &mut verdict,
+    );
+
     // Outputs, in room order.
     // The last creator seq the fold judged: entries from a creator fork on are void and free
     // nothing.
@@ -1100,6 +1156,8 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
             }
         })
         .collect();
+
+    talk.settle(&members);
 
     let mut refusals = Vec::new();
     let mut refused: BTreeMap<(EntryHash, PeerId), (RefusalReason, EntryHash)> = BTreeMap::new();
@@ -1160,7 +1218,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
     let mut posts = Vec::new();
     for &node in &graph.order {
         let this = &graph.nodes[node];
-        if let Body::Chat(chat) = &this.body {
+        if let Some((text, names, reply_to)) = talk::chat_parts(&this.body) {
             let head = this.entry.entry();
             posts.push(Post {
                 entry: this.hash,
@@ -1170,7 +1228,9 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
                 seq: this.seq,
                 actor: head.actor,
                 at_ms: head.at_ms,
-                text: chat.text.clone(),
+                text: text.to_owned(),
+                names: names.to_vec(),
+                reply_to,
                 status: verdict[node],
             });
         }
@@ -1212,6 +1272,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
         excluded: graph.excluded,
         statuses,
         evidence,
+        talk,
     }
 }
 
