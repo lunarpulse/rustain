@@ -62,8 +62,22 @@ fn clock() -> Arc<dyn Clock> {
     Arc::new(SystemClock::default())
 }
 
-/// What `startup` does: open the workspace journal, then admit.
+/// Start an authority whose predecessor is gone. A child that a sibling test forks at this
+/// instant inherits the predecessor's lock until it execs, which reads as `Busy`: that
+/// window is waited out, and a real holder still answers `Busy` in the end.
 async fn start(world: &World) -> (AuthorityAdmission, Arc<NodeJournal>) {
+    for _ in 0..100 {
+        let started = start_once(world).await;
+        if started.0.status != AdmissionStatus::Refused(AdmissionRefusal::Busy) {
+            return started;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    start_once(world).await
+}
+
+/// What `startup` does: open the workspace journal, then admit.
+async fn start_once(world: &World) -> (AuthorityAdmission, Arc<NodeJournal>) {
     let journal = Arc::new(NodeJournal::open_workspace(&world.workspace).await.unwrap());
     let admission =
         admit_workspace_authority(&world.workspace, &world.data_dir, journal.clone(), clock())
@@ -316,7 +330,7 @@ async fn k6_a_second_live_process_over_the_same_workspace_is_refused() {
     let (first, _journal) = start(&world).await;
     assert_eq!(first.status, AdmissionStatus::FirstInitialization);
 
-    let (second, _journal) = start(&world).await;
+    let (second, _journal) = start_once(&world).await;
 
     assert_eq!(
         second.status,

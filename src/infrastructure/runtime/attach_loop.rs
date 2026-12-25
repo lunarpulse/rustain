@@ -80,6 +80,10 @@ pub(super) mod attach_keys;
 #[path = "attach_room.rs"]
 pub(super) mod attach_room;
 
+// Story 26.7: the decision port a try-it run answers through; inert in every other client.
+#[path = "attach_replay.rs"]
+mod attach_replay;
+
 // Story 22.0c: ordered typed rows from the daemon's retained arrival order.
 #[path = "attach_loop/timeline.rs"]
 mod timeline;
@@ -2191,9 +2195,11 @@ pub async fn run_attached(
     tool_inputs.carry_over(&adopted_ids);
     let clock = Arc::new(SystemClock::default());
     let mut permission_mode = snapshot.permission_mode;
+    let mut replay = attach_replay::Replay::adopt(!read_only);
     let attach_info = AttachInfo {
         read_only,
         channel_count: snapshot.channels.len(),
+        replay: replay.active(),
     };
     let mut session_manager = SessionManager::new(SessionState::Empty);
     let mut lifecycle =
@@ -2331,6 +2337,39 @@ pub async fn run_attached(
         // stays cancel-safe because the frame decoder keeps its partial bytes.
         let wake = tokio::select! {
             () = super::terminal_status_bridge::sigterm(&mut sigterm) => break Ok(()),
+            request = replay.next() => {
+                // A run's decision: judged against the card on screen now, applied as the
+                // key a person would press, through the same key handler.
+                let Some(request) = request else {
+                    replay.closed();
+                    continue;
+                };
+                let facts = attach_keys::log_facts(&conversation.id);
+                if let Some(key) = replay.serve(request, &state, &facts) {
+                    let mut key_ctx = attach_keys::KeyCtx {
+                        workspace,
+                        read_only,
+                        state: &mut state,
+                        conversation,
+                        streaming,
+                        frame_tx: &frame_tx,
+                        team_requests: &mut attached_team_requests,
+                        tab: &mut tab_render_state,
+                        view,
+                        interrupt: &attached_interrupt,
+                        driver: &driver,
+                        lifecycle: &mut lifecycle,
+                        session_manager: &mut session_manager,
+                        log_service: &log_service,
+                        chrome: &mut attached_chrome,
+                    };
+                    match attach_keys::handle_attached_key(&mut key_ctx, key).await {
+                        attach_keys::KeyFlow::Continue => {}
+                        attach_keys::KeyFlow::Detach | attach_keys::KeyFlow::Quit => break Ok(()),
+                    }
+                }
+                continue;
+            }
             wake = next_wake(events.next(), tick.tick(), &mut frames, &mut read_half) => wake,
         };
         match wake {
@@ -7173,6 +7212,7 @@ mod tests {
                     &crate::adapters::tui::state::AttachInfo {
                         read_only: false,
                         channel_count: 1,
+                        ..Default::default()
                     },
                 );
             })
@@ -9504,6 +9544,7 @@ mod tests {
                     &crate::adapters::tui::state::AttachInfo {
                         read_only: false,
                         channel_count: 1,
+                        ..Default::default()
                     },
                 );
             })

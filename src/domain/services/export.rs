@@ -47,6 +47,7 @@ pub fn render_conversation_markdown(
     // Display-only rows (a cancelled turn kept for the Stage) never leave the tab.
     for msg in conv.messages.iter().filter(|m| !m.is_ephemeral_display()) {
         let role = match msg.role {
+            MessageRole::User if msg.is_background_result() => "Background task result",
             MessageRole::User => "User",
             MessageRole::Assistant => "Assistant",
             MessageRole::System => "System",
@@ -334,6 +335,27 @@ mod tests {
             plan_slug: None,
             extra: serde_json::Map::new(),
         }
+    }
+
+    /// What a background task wrote is exported under its own name, never as "User".
+    #[test]
+    fn a_background_result_row_is_exported_under_its_own_name() {
+        let mut result = msg(MessageRole::User, "what the task wrote", 1_700_000_010);
+        result
+            .content_blocks
+            .push(crate::domain::models::ContentBlockType::PeerText);
+        result.authorship = crate::domain::models::Authorship::Unknown;
+        let c = conv(
+            "T",
+            vec![msg(MessageRole::User, "typed", 1_700_000_001), result],
+        );
+        let out = render_conversation_markdown(&c, &meta(2), 1_700_000_123);
+        assert!(out.contains("## Background task result ("), "{out}");
+        assert_eq!(
+            out.matches("## User (").count(),
+            1,
+            "only the typed row: {out}"
+        );
     }
 
     #[test]

@@ -1141,6 +1141,20 @@ impl ForkJoinExecutor {
             return Err(OrchestrationError::NestedRerunUnsupported);
         }
 
+        // A rerun of a spoke of counted work is that work again: it spends one unit of the
+        // wave's lineage before anything is minted, or is refused. Whatever is left unused
+        // when this returns goes back.
+        let mut rerun_scope = ReservedScopes(match &prev.launch_origin {
+            Some(origin) => match origin.reserve_launches(1) {
+                Ok(scopes) => scopes.into_iter().map(Some).collect(),
+                Err(refusal) => {
+                    self.release_rerun_reservation(slot).await;
+                    return Err(OrchestrationError::SpawnRefused(refusal.to_string()));
+                }
+            },
+            None => vec![None],
+        });
+
         // Mint a fresh gate token for the rerun spoke.
         let fresh_scope = AgentId::new();
         let gate_caps = CapabilitySet::from_flags(&[CapabilityFlag::Spawn]);
@@ -1194,22 +1208,27 @@ impl ForkJoinExecutor {
                 .map_or_else(AgentId::root, |handle| handle.agent_id.clone())
                 .as_str()
         );
+        let dispatch = dispatch_one(
+            &self.runner,
+            &self.authority,
+            &spec,
+            gate_token,
+            cancel,
+            prev.parent.as_deref(),
+            &prev.coordinator_id,
+            rerun_counter,
+            self.spoke_router.as_ref(),
+            prev.session_id.as_deref(),
+        );
+        let scope = rerun_scope.0.pop().flatten();
+        let dispatch = async move {
+            match scope {
+                Some(scope) => scope_launch(scope, dispatch).await,
+                None => dispatch.await,
+            }
+        };
         let launched = crate::domain::ports::LAUNCH_PARENT
-            .scope(
-                launch_parent,
-                dispatch_one(
-                    &self.runner,
-                    &self.authority,
-                    &spec,
-                    gate_token,
-                    cancel,
-                    prev.parent.as_deref(),
-                    &prev.coordinator_id,
-                    rerun_counter,
-                    self.spoke_router.as_ref(),
-                    prev.session_id.as_deref(),
-                ),
-            )
+            .scope(launch_parent, dispatch)
             .await;
 
         let mut handle = match launched {
@@ -1411,6 +1430,7 @@ impl ForkJoinExecutor {
                     patch_by_agent: next_patches,
                     slots: next_slots,
                     session_id: prev.session_id.clone(),
+                    launch_origin: prev.launch_origin.clone(),
                     parent: prev.parent.clone(),
                     coordinator_id: prev.coordinator_id.clone(),
                     resolve_count: AtomicUsize::new(0),
@@ -1517,6 +1537,9 @@ pub struct ForkJoinRun {
     pub(crate) generation: u64,
     /// Owning session of this wave, for routed rerun launches.
     pub(crate) session_id: Option<String>,
+    /// The origin the wave's spokes were counted under, if the wave carried one. A rerun
+    /// of one of its spokes is the same work and is counted the same way.
+    pub(crate) launch_origin: Option<crate::domain::ports::WorkOrigin>,
 }
 
 impl std::fmt::Debug for ForkJoinRun {
@@ -2835,6 +2858,7 @@ impl WaveCtx {
                 patch_by_agent,
                 slots,
                 session_id: ctx.session_id.clone(),
+                launch_origin,
                 parent,
                 coordinator_id: wave_nonce,
                 resolve_count: AtomicUsize::new(0),
@@ -3581,6 +3605,59 @@ mod tests {
             "every spoke's launch scope holds its own permit, though each runs in a spawned task"
         );
         assert_eq!(lineage.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_a_result_driven_spoke_spends_one_unit_of_its_wave_lineage() {
+        use crate::domain::models::owned_work::LineageSet;
+        use crate::domain::ports::{LAUNCH_ORIGIN, Orchestrator, WorkOrigin};
+        use std::sync::atomic::Ordering::SeqCst;
+        let lineage = LineageSet::seed(2);
+        let runner = Arc::new(ScopeRecordingRunner::default());
+        let exe = build_exe_with(runner.clone());
+        LAUNCH_ORIGIN
+            .scope(
+                WorkOrigin::Result(Some(lineage.clone())),
+                exe.run_wave(leaf_wave(&["a"]), CancellationToken::new(), None),
+            )
+            .await
+            .expect("the wave fits its lineage");
+        assert_eq!(lineage.remaining(), 1);
+
+        exe.rerun_spoke(0, CancellationToken::new())
+            .await
+            .expect("the rerun spends the last unit");
+        assert_eq!(lineage.remaining(), 0);
+        assert_eq!(runner.counted.load(SeqCst), 2, "the rerun launches counted");
+
+        let spent = exe.rerun_spoke(0, CancellationToken::new()).await;
+        assert!(
+            matches!(spent, Err(OrchestrationError::SpawnRefused(_))),
+            "a rerun cannot renew the lineage"
+        );
+        assert_eq!(
+            runner.launches.load(SeqCst),
+            2,
+            "the refused rerun launched nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_ordinary_operator_work_is_not_counted() {
+        use crate::domain::ports::Orchestrator;
+        use std::sync::atomic::Ordering::SeqCst;
+        let runner = Arc::new(ScopeRecordingRunner::default());
+        let exe = build_exe_with(runner.clone());
+        exe.run_wave(leaf_wave(&["a"]), CancellationToken::new(), None)
+            .await
+            .expect("an ordinary wave");
+        exe.rerun_spoke(0, CancellationToken::new())
+            .await
+            .expect("an ordinary rerun");
+        assert_eq!(
+            (runner.launches.load(SeqCst), runner.counted.load(SeqCst)),
+            (2, 0)
+        );
     }
 
     /// A runner whose every launched child emits a Completed terminal with a

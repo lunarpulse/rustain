@@ -18,6 +18,19 @@ use unicode_width::UnicodeWidthChar as _;
 /// The largest screen a pane may have, in either direction.
 pub const MAX_DIMENSION: usize = 500;
 
+/// The most cells a pane may have, rows times columns. A frame with a style on every cell
+/// takes about sixteen bytes a cell, so this keeps the worst frame under
+/// [`MAX_FRAME_BYTES`].
+pub const MAX_CELLS: usize = 1 << 16;
+
+/// `rows` by `cols`, each clamped to `2..=`[`MAX_DIMENSION`], the columns further to what
+/// [`MAX_CELLS`] allows for that many rows.
+fn bounded(rows: usize, cols: usize) -> (usize, usize) {
+    let rows = rows.clamp(2, MAX_DIMENSION);
+    let cols = cols.clamp(2, MAX_DIMENSION).min(MAX_CELLS / rows).max(2);
+    (rows, cols)
+}
+
 /// A colour: the terminal's own default, one of 256 palette entries, or a true colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
@@ -120,11 +133,11 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// A blank screen of `rows` by `cols` (each clamped to `2..=`[`MAX_DIMENSION`]).
+    /// A blank screen of `rows` by `cols` (each clamped to `2..=`[`MAX_DIMENSION`], and
+    /// their product to [`MAX_CELLS`]).
     #[must_use]
     pub fn new(rows: usize, cols: usize) -> Self {
-        let rows = rows.clamp(2, MAX_DIMENSION);
-        let cols = cols.clamp(2, MAX_DIMENSION);
+        let (rows, cols) = bounded(rows, cols);
         Self {
             rows,
             cols,
@@ -164,16 +177,16 @@ impl Screen {
 
     /// Change the size, keeping what fits of both screens. The scroll region is reset.
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        let rows = rows.clamp(2, MAX_DIMENSION);
-        let cols = cols.clamp(2, MAX_DIMENSION);
+        let (rows, cols) = bounded(rows, cols);
         let carry = |old: &[Cell], old_rows: usize, old_cols: usize| {
             let mut grid = vec![Cell::BLANK; rows * cols];
             for row in 0..rows.min(old_rows) {
                 for col in 0..cols.min(old_cols) {
                     grid[row * cols + col] = old[row * old_cols + col];
                 }
-                // A wide character cut in half leaves nothing of itself behind.
-                if cols < old_cols && grid[row * cols + cols - 1].tail {
+                // A wide character cut in half (its head is the last column kept, its
+                // tail the first one dropped) leaves nothing of itself behind.
+                if cols < old_cols && old[row * old_cols + cols].tail {
                     grid[row * cols + cols - 1] = Cell::BLANK;
                 }
             }
@@ -896,6 +909,7 @@ impl Frame {
         let cursor_visible = reader.u8()? != 0;
         if !(2..=MAX_DIMENSION as u16).contains(&rows)
             || !(2..=MAX_DIMENSION as u16).contains(&cols)
+            || usize::from(rows) * usize::from(cols) > MAX_CELLS
         {
             return None;
         }
@@ -952,6 +966,34 @@ mod tests {
         assert_eq!(moved.text(), "Jello\n\n  x\n");
         let erased = screen(2, 8, "abcdefgh\x1b[1;4H\x1b[K");
         assert_eq!(erased.text(), "abc\n\n");
+    }
+
+    #[test]
+    fn a_shrink_keeps_a_whole_wide_character_and_blanks_a_cut_one() {
+        let mut whole = screen(2, 6, "ab世cd");
+        whole.resize(2, 4);
+        assert_eq!(whole.text(), "ab世\n\n");
+        let mut cut = screen(2, 6, "abc世d");
+        cut.resize(2, 4);
+        assert_eq!(
+            cut.text(),
+            "abc\n\n",
+            "no half of the wide character is left"
+        );
+    }
+
+    #[test]
+    fn a_screen_is_bounded_by_its_cells_so_its_worst_frame_fits_a_message() {
+        let screen = Screen::new(MAX_DIMENSION, MAX_DIMENSION);
+        assert!(screen.rows() * screen.cols() <= MAX_CELLS);
+        let mut shrunk = Screen::new(30, 130);
+        shrunk.resize(MAX_DIMENSION, MAX_DIMENSION);
+        assert!(shrunk.rows() * shrunk.cols() <= MAX_CELLS);
+        let mut styled = Screen::new(MAX_DIMENSION, MAX_DIMENSION);
+        for _ in 0..styled.rows() * styled.cols() {
+            styled.feed(b"\x1b[1;38;2;200;201;202;48;2;1;2;3mx\x1b[0;4;31;42my");
+        }
+        assert!(styled.frame().encode().len() <= MAX_FRAME_BYTES);
     }
 
     #[test]

@@ -140,6 +140,15 @@ pub fn render(
                 theme.typography.meta.fg(theme.colors.fg_muted),
             ));
         }
+        // Story 26.7: a replayed decision is never taken for a person's.
+        if info.replay {
+            left_spans.push(Span::styled(
+                " REPLAY".to_string(),
+                Style::default()
+                    .fg(theme.colors.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
     }
 
     if let Some(breadcrumb) = drill_down_breadcrumb {
@@ -2259,6 +2268,56 @@ mod tests {
         assert!(row.contains(" │ Normal │ Ready"), "{row}");
         assert!(row.trim_end().ends_with("log: 7"), "{row}");
         assert!(!row.contains("^X menu"), "{row}");
+    }
+
+    #[test]
+    fn a_replayed_pane_says_replay_next_to_its_attachment_and_a_person_s_does_not() {
+        let draw = |replay: bool| {
+            let info = crate::adapters::tui::state::AttachInfo {
+                replay,
+                ..Default::default()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        frame.area(),
+                        "(daemon)",
+                        None,
+                        &StatusState::Idle,
+                        &Theme::dark(),
+                        0,
+                        &[],
+                        0,
+                        20,
+                        PermissionMode::Normal,
+                        None,
+                        0,
+                        false,
+                        None,
+                        false,
+                        true,
+                        0,
+                        None,
+                        0,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        false,
+                        Some(&info),
+                        LogAwareness::Unseen(0),
+                        NoticeBadges::default(),
+                    );
+                })
+                .unwrap();
+            row_text(terminal.backend().buffer())
+        };
+        assert!(draw(true).contains("attached REPLAY"), "{}", draw(true));
+        assert!(!draw(false).contains("REPLAY"), "{}", draw(false));
     }
 
     #[test]

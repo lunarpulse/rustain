@@ -831,9 +831,15 @@ impl IrohPeerTransport {
                 // Relay only: a joined run has no IP socket at all, so every path is
                 // the run's own relay (the one-host witness cannot quietly become a
                 // direct loopback path and still claim a relayed round trip).
+                // The captive-portal check would send `GET http://127.0.0.1/generate_204`
+                // to whatever listens on port 80 of this host: a joined endpoint makes no
+                // request outside its run (story 26.7, F267C-5).
+                let mut net_report = ::iroh::endpoint::NetReportConfig::minimal();
+                net_report.https_probes = true;
                 builder
                     .ca_tls_config(scope.ca.clone())
                     .clear_ip_transports()
+                    .net_report_config(net_report)
             }
         };
         if !direct_paths {

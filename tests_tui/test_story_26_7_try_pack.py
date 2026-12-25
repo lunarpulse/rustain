@@ -1,0 +1,228 @@
+"""Story 26.7 slice 4d: `rustain try` through the real front door.
+
+Everything here is the shipped binary: the launcher starts a closed relay and two isolated
+rustains, each in a pseudo-terminal of its own; the witness opens the windows the command
+names (`try --hq`, `try --srv`) in two more pseudo-terminals, as a person would, and reads what
+the command says. The model replies are the pack's recorded ones; no provider, key or account
+is involved.
+
+This is a **one-host replay**. It is not the two-host, NAT or installed-units evidence, and its
+times say nothing about how long first contact takes by hand (that is `try --mode live`).
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pexpect
+import pytest
+
+MARK = pytest.mark.p2p_binary
+
+
+def _binary() -> Path:
+    path = Path(os.environ["RUSTAIN_TUI_BINARY"]).resolve()
+    assert path.is_file(), path
+    assert "release" not in path.parts, "this witness needs a debug relay-server,p2p binary"
+    return path
+
+
+@pytest.fixture
+def world():
+    """A runtime root and a home of their own: nothing of the operator's is read or written."""
+    with tempfile.TemporaryDirectory(prefix="r267-", dir=os.path.expanduser("~")) as directory:
+        root = Path(directory)
+        runtime = root / "run"
+        runtime.mkdir(mode=0o700)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(root / "home"),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "RUSTAIN_DATA_DIR": str(root / "data"),
+            "RUSTAIN_CONFIG_DIR": str(root / "config"),
+            "TERM": "xterm-256color",
+        }
+        (root / "home").mkdir()
+        yield root, runtime, env
+
+
+def _wait(predicate, what, timeout=120.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _start(binary, env, *args):
+    """The launcher as a person starts it: on a terminal (its stdin), its output read here."""
+    master, slave = os.openpty()
+    launcher = subprocess.Popen(
+        [str(binary), "try", *args], env=env, stdin=slave,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    os.close(slave)
+    launcher.terminal = master
+    return launcher
+
+
+def _finish(launcher, timeout):
+    """The launcher's output once it ends; if it does not, what it had said by then."""
+    try:
+        return launcher.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        launcher.kill()
+        out, err = launcher.communicate()
+        pytest.fail(f"the launcher did not end in {timeout} s\n{out}\n{err}")
+
+
+def _windows(binary, env, runtime):
+    """Open the two windows the command names, each in a terminal of its own."""
+    _wait(lambda: any(runtime.glob("rustain-try-*/m/hq.sock")), "the hq window's socket", 120)
+    views = []
+    for flag in ("--hq", "--srv"):
+        _wait(lambda f=flag: any(runtime.glob(f"rustain-try-*/m/{f[2:]}.sock")), f"{flag} socket")
+        views.append(pexpect.spawn(str(binary), ["try", flag], env=env, dimensions=(30, 130)))
+    return views
+
+
+@MARK
+def test_a_scene_that_is_not_in_the_pack_is_refused_and_nothing_is_made(world):
+    root, runtime, env = world
+    done = subprocess.run([str(_binary()), "try", "--scene", "15"], env=env, text=True,
+                          capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    assert done.returncode == 2
+    assert done.stdout == ""
+    assert done.stderr == "scene 15 is not in the pack. Nothing was started.\n"
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+def test_a_run_with_no_terminal_and_one_with_descriptor_63_open_are_refused_and_make_nothing(world):
+    root, runtime, env = world
+    binary = _binary()
+    done = subprocess.run([str(binary), "try", "--scene", "1"], env=env, text=True,
+                          capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    assert done.returncode == 2 and "needs a terminal" in done.stderr, done
+    assert list(runtime.iterdir()) == []
+    # On a terminal, but with descriptor 63 open (`63<file`): refused before anything is made.
+    shell = pexpect.spawn("/bin/bash", ["-c", f"exec 63</dev/null; exec {binary} try --scene 1"],
+                          env=env, dimensions=(30, 130))
+    shell.expect(pexpect.EOF, timeout=60)
+    shell.close()
+    said = " ".join(shell.before.decode(errors="replace").split())
+    assert shell.exitstatus == 2 and "descriptor 63 is open" in said and "Nothing was started." in said
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_the_pair_scene_replays_with_both_windows_open_and_ends_clean(world):
+    """AC1/AC4: `try --scene 1` plays scene 0 (the prerequisite, once) and scene 1 after it;
+    both windows say REPLAY; the run says one line per scene, exits 0, and removes its
+    directory."""
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env, "--scene", "1")
+    views = []
+    try:
+        views = _windows(binary, env, runtime)
+        for view in views:
+            view.expect("REPLAY", timeout=120)
+        out, err = _finish(launcher, 480)
+    finally:
+        for view in views:
+            view.close(force=True)
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode == 0, (out, err)
+    lines = out.splitlines()
+    held = [line for line in lines if line.startswith("scene ") and ": held" in line]
+    assert [line.split(":")[0] for line in held] == ["scene 0 set-up", "scene 1 pair"], out
+    assert not any("DID NOT HOLD" in line for line in lines)
+    assert "not a setup benchmark" in out
+    assert list(runtime.iterdir()) == [], "the run's directory was removed"
+
+
+@MARK
+@pytest.mark.timeout(1200)
+def test_every_scene_replays_in_order_and_the_run_ends_clean(world):
+    """AC1/AC5: `rustain try` plays scenes 0, 1, 2, 3, 7 and 8, one line each, exit 0."""
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env)
+    views = []
+    try:
+        views = _windows(binary, env, runtime)
+        out, err = _finish(launcher, 1000)
+    finally:
+        for view in views:
+            view.close(force=True)
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode == 0, (out, err)
+    held = [line.split(":")[0] for line in out.splitlines()
+            if line.startswith("scene ") and ": held" in line]
+    assert held == ["scene 0 set-up", "scene 1 pair", "scene 2 ask", "scene 3 reply-and-steer",
+                    "scene 7 stranger", "scene 8 end-access"], out
+    assert "queued yes, admitted yes, answered yes" in out
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGHUP], ids=["ctrl-c", "hangup"])
+def test_an_interrupted_run_ends_clean_and_does_not_hold(world, sig):
+    """Ctrl-C and a hangup stop the children, say the run ended early, exit non-zero and leave
+    nothing of the run behind."""
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env, "--scene", "1")
+    try:
+        _wait(lambda: any(runtime.glob("rustain-try-*/m/hq.sock")), "the run to be up", 120)
+        launcher.send_signal(sig)
+        out, err = _finish(launcher, 60)
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode not in (0, None)
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+@pytest.mark.timeout(300)
+def test_a_killed_viewer_does_not_end_the_run(world):
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env, "--scene", "0")
+    views = []
+    try:
+        views = _windows(binary, env, runtime)
+        views[0].expect("REPLAY", timeout=120)
+        views[0].kill(signal.SIGKILL)
+        out, err = _finish(launcher, 240)
+    finally:
+        for view in views:
+            view.close(force=True)
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode == 0, (out, err)
+    assert "scene 0 set-up: held" in out
+
+
+@MARK
+def test_the_live_mode_prints_the_pages_and_measures_an_observers_record(world):
+    root, runtime, env = world
+    binary = _binary()
+    record = ("action\t0\tsrv\tcommand\tworked\naction\t4\thq\tpaste\tworked\n"
+              "asked\tt1/m1\nanswered\t90\tt1/m1\n")
+    done = subprocess.run([str(binary), "try", "--mode", "live"], env=env, text=True,
+                          input=record, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "starts nothing and spends nothing" in done.stdout
+    assert "result:      met" in done.stdout
+    assert list(runtime.iterdir()) == []

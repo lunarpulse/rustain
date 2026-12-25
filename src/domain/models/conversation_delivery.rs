@@ -69,15 +69,26 @@ name_type!(/** A thread the conversation runs in. */ ThreadId);
 name_type!(/** One message; unique per sending principal. */ MessageId);
 name_type!(/** One sender-side dispatch attempt. */ AttemptId);
 name_type!(/** A same-user session or owned-child family (no pairing generation). */ LocalPrincipal);
+name_type!(/** One complete group of owned-child results: admitted, held and woken as a whole. */ GroupId);
 /// What an encoded session principal begins with: `session-<scope id>`. An owned child
 /// (27.2) is a local principal too, but never has this prefix.
 pub const SESSION_PRINCIPAL_PREFIX: &str = "session-";
+
+/// What the one principal of a session's owned children begins with: `owned-<tab nonce>`.
+pub const OWNED_PRINCIPAL_PREFIX: &str = "owned-";
 
 impl LocalPrincipal {
     /// Whether this names another same-user session rather than an owned child.
     #[must_use]
     pub fn is_session(&self) -> bool {
         self.0.starts_with(SESSION_PRINCIPAL_PREFIX)
+    }
+
+    /// Whether this is the principal of a session's own owned children. Never a session:
+    /// no local-session adapter can prove one, so no frame can name it.
+    #[must_use]
+    pub fn is_owned(&self) -> bool {
+        self.0.starts_with(OWNED_PRINCIPAL_PREFIX)
     }
 }
 
@@ -174,6 +185,12 @@ impl PrincipalKey {
                 .map(Self::Peer)
                 .map_err(|_| PrincipalKeyError),
         }
+    }
+
+    /// Whether this is the principal of a session's owned children.
+    #[must_use]
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Local(local) if local.is_owned())
     }
 
     /// A word for the kind, for messages.
@@ -420,6 +437,10 @@ pub enum RefusalReason {
     /// decision (fresh admission denied). That proves no effect, and nothing about
     /// *why*: it is not a revocation.
     NotAdmitted,
+    /// One member of an owned group could not be admitted, woken or kept, so every
+    /// other member was retired with it before admission. Never a writer's discard of
+    /// this item.
+    GroupRetired,
 }
 
 /// Proof that content never left the sender.
@@ -918,6 +939,13 @@ impl SendHandle {
     pub fn authorizes(&self, item: &ConversationItem) -> bool {
         item.destination == self.destination
     }
+
+    /// Whether this handle may submit `group`: the group is addressed to exactly the
+    /// destination it was authorized for.
+    #[must_use]
+    pub fn authorizes_group(&self, group: &OwnedGroup) -> bool {
+        group.destination == self.destination
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1079,6 +1107,232 @@ pub enum DecisionError {
     BadSettlement,
 }
 
+// ---- Story 27.2: owned groups ---------------------------------------------------------
+
+/// What a group may name at most: a sanity bound, not the wake limit (the mailbox's own
+/// batch limit decides what one wake carries).
+pub const MAX_GROUP_MEMBERS: usize = 64;
+
+/// A line the supervisor itself writes into a group, beside the child results and
+/// outside every child block. It is no item: it has no receipt, no author and no body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupervisorFact {
+    /// The declared member's launch was refused before it registered.
+    LaunchRefused { member: MessageId, reason: String },
+    /// The declared member was parked and a follow-up claimed it, so it will not finish
+    /// as a result of this group.
+    SupersededWhileParked { member: MessageId, reason: String },
+    /// How the declared member's child ended (its handle, outcome and spend), written by the
+    /// host. It stands in the member's slot just before the child's own block, so the block
+    /// holds nothing but what the child wrote.
+    ChildResult { member: MessageId, text: String },
+}
+
+fn host_text(raw: &str, limit: usize) -> String {
+    raw.chars()
+        .take(limit)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+impl SupervisorFact {
+    /// The declared member this fact is about.
+    #[must_use]
+    pub fn member(&self) -> &MessageId {
+        match self {
+            Self::LaunchRefused { member, .. }
+            | Self::SupersededWhileParked { member, .. }
+            | Self::ChildResult { member, .. } => member,
+        }
+    }
+
+    /// The line the model reads. Written by the host: the member is a validated name and
+    /// the reason is stripped of controls and bounded, so it cannot pose as anything else.
+    #[must_use]
+    pub fn host_line(&self) -> String {
+        let (what, reason, limit) = match self {
+            Self::LaunchRefused { reason, .. } => ("launch refused", reason, 200),
+            Self::SupersededWhileParked { reason, .. } => ("superseded while parked", reason, 200),
+            Self::ChildResult { text, .. } => ("task result", text, 600),
+        };
+        format!(
+            "[parent supervisor | member {} | {} | written by the host, not by a child]\n{}",
+            self.member().as_str(),
+            what,
+            host_text(reason, limit)
+        )
+    }
+
+    fn digest_field(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+/// One member of an owned group, in declared order.
+#[derive(Clone, Debug)]
+pub enum GroupMember {
+    Item(VerifiedItem),
+    Fact(SupervisorFact),
+}
+
+/// Why a group is not well formed. A malformed group is never admitted in part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum GroupError {
+    #[error("a group carries at least one item")]
+    NoItems,
+    #[error("a group names too many members")]
+    TooManyMembers,
+    #[error("the group principal is not an owned-child principal")]
+    NotOwnedPrincipal,
+    #[error("a group is addressed to the session itself")]
+    BadDestination,
+    #[error("an item is not an owned child's queued text for this destination")]
+    ForeignItem,
+    #[error("two members name the same message")]
+    DuplicateMember,
+}
+
+/// The results of one launch call, delivered as one unit: held, queued, woken, expired
+/// and retired together, never mixed with another group or a single item.
+#[derive(Clone, Debug)]
+pub struct OwnedGroup {
+    pub id: GroupId,
+    pub destination: DestinationBinding,
+    /// The one principal of the parent session's owned children, `owned-<tab nonce>`.
+    pub principal: LocalPrincipal,
+    /// Names the delegation lineage the group belongs to, for the producer's records.
+    pub lineage_ref: String,
+    pub members: Vec<GroupMember>,
+}
+
+impl OwnedGroup {
+    /// # Errors
+    /// [`GroupError`] when the group is not well formed.
+    pub fn new(
+        id: GroupId,
+        destination: DestinationBinding,
+        principal: LocalPrincipal,
+        lineage_ref: String,
+        members: Vec<GroupMember>,
+    ) -> Result<Self, GroupError> {
+        let group = Self {
+            id,
+            destination,
+            principal,
+            lineage_ref,
+            members,
+        };
+        group.check()?;
+        Ok(group)
+    }
+
+    /// The items, in declared order.
+    pub fn items(&self) -> impl Iterator<Item = &VerifiedItem> {
+        self.members.iter().filter_map(|member| match member {
+            GroupMember::Item(item) => Some(item),
+            GroupMember::Fact(_) => None,
+        })
+    }
+
+    /// The same shape the constructor demands. The mailbox runs it again, so a group
+    /// built by hand through the public fields is judged exactly like a constructed one.
+    ///
+    /// # Errors
+    /// [`GroupError`] naming the first defect found.
+    pub fn check(&self) -> Result<(), GroupError> {
+        if self.members.len() > MAX_GROUP_MEMBERS {
+            return Err(GroupError::TooManyMembers);
+        }
+        if !self.principal.is_owned() || self.principal.is_session() {
+            return Err(GroupError::NotOwnedPrincipal);
+        }
+        if !matches!(self.destination.principal, Principal::Local(_)) {
+            return Err(GroupError::BadDestination);
+        }
+        let mut messages = std::collections::HashSet::new();
+        let mut facts = std::collections::HashSet::new();
+        let mut items = 0_usize;
+        for member in &self.members {
+            match member {
+                GroupMember::Item(verified) => {
+                    items += 1;
+                    let item = &verified.item;
+                    let own = matches!(
+                        item.origin(),
+                        Origin::Local { author: LocalAuthor::OwnedChild(_), principal }
+                            if *principal == self.principal
+                    );
+                    if !own
+                        || item.destination() != &self.destination
+                        || item.source_incarnation() != self.destination.incarnation
+                        || item.mode() != DeliveryMode::Queue
+                        || !matches!(item.intent(), DeliveryIntent::Text)
+                    {
+                        return Err(GroupError::ForeignItem);
+                    }
+                    if !messages.insert(item.message().clone()) {
+                        return Err(GroupError::DuplicateMember);
+                    }
+                }
+                GroupMember::Fact(fact) => {
+                    if !facts.insert(fact.member().clone()) {
+                        return Err(GroupError::DuplicateMember);
+                    }
+                }
+            }
+        }
+        if items == 0 {
+            return Err(GroupError::NoItems);
+        }
+        Ok(())
+    }
+
+    /// A digest over everything the group signs, so a reused group ID with other content
+    /// is a conflict, not a duplicate. A horizon is not content.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        };
+        field(self.id.as_str().as_bytes());
+        field(self.principal.as_str().as_bytes());
+        field(format!("{:?}", self.destination).as_bytes());
+        field(self.lineage_ref.as_bytes());
+        for member in &self.members {
+            match member {
+                GroupMember::Item(verified) => {
+                    field(b"item");
+                    field(&verified.item.digest());
+                }
+                GroupMember::Fact(fact) => {
+                    field(b"fact");
+                    field(fact.digest_field().as_bytes());
+                }
+            }
+        }
+        hash.finalize().into()
+    }
+}
+
+/// What became of a whole group at admission: always one outcome for every item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupOutcome {
+    Queued,
+    Held(HeldReason),
+    Refused(RefusalReason),
+}
+
+/// The outcome of submitting a group, with each item's own receipt (all alike).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSubmission {
+    pub group: GroupId,
+    pub outcome: GroupOutcome,
+    /// Every item of the group in declared order: its message and its receipt.
+    pub items: Vec<(MessageId, DeliveryReceipt)>,
+}
+
 #[cfg(test)]
 mod principal_key_tests {
     use super::*;
@@ -1148,5 +1402,140 @@ mod principal_key_tests {
                 "{text:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod owned_group_tests {
+    use super::*;
+
+    fn inc() -> SessionIncarnation {
+        SessionIncarnation::from_bytes([1; 16])
+    }
+
+    fn dest() -> DestinationBinding {
+        DestinationBinding {
+            principal: Principal::Local(LocalPrincipal::parse("session-me").unwrap()),
+            incarnation: inc(),
+            grant: None,
+        }
+    }
+
+    fn owned() -> LocalPrincipal {
+        LocalPrincipal::parse("owned-tab1").unwrap()
+    }
+
+    fn item_with(author: LocalAuthor, mode: DeliveryMode, message: &str) -> GroupMember {
+        GroupMember::Item(VerifiedItem {
+            item: ConversationItem::new(ItemParts {
+                intent: DeliveryIntent::Text,
+                thread: ThreadId::parse("t").unwrap(),
+                message: MessageId::parse(message).unwrap(),
+                mode,
+                origin: Origin::local(author, owned()),
+                source_incarnation: inc(),
+                destination: dest(),
+                body: "result".into(),
+            })
+            .unwrap(),
+            valid_until_ms: 1_000,
+        })
+    }
+
+    fn child(message: &str) -> GroupMember {
+        item_with(
+            LocalAuthor::OwnedChild("kid".into()),
+            DeliveryMode::Queue,
+            message,
+        )
+    }
+
+    fn build(
+        principal: LocalPrincipal,
+        members: Vec<GroupMember>,
+    ) -> Result<OwnedGroup, GroupError> {
+        OwnedGroup::new(
+            GroupId::parse("g").unwrap(),
+            dest(),
+            principal,
+            "lineage".into(),
+            members,
+        )
+    }
+
+    #[test]
+    fn only_owned_child_queued_text_for_the_group_destination_makes_a_group() {
+        assert!(build(owned(), vec![child("a"), child("b")]).is_ok());
+        assert_eq!(build(owned(), Vec::new()).err(), Some(GroupError::NoItems));
+        assert_eq!(
+            build(owned(), vec![child("a"), child("a")]).err(),
+            Some(GroupError::DuplicateMember)
+        );
+        // A group claiming a session's principal can never be an owned group.
+        assert_eq!(
+            build(
+                LocalPrincipal::parse("session-x").unwrap(),
+                vec![child("a")]
+            )
+            .err(),
+            Some(GroupError::NotOwnedPrincipal)
+        );
+        // The author, the mode and the principal on every item are checked, not trusted.
+        for foreign in [
+            item_with(LocalAuthor::Agent, DeliveryMode::Queue, "a"),
+            item_with(LocalAuthor::Writer, DeliveryMode::Queue, "a"),
+            item_with(
+                LocalAuthor::OwnedChild("kid".into()),
+                DeliveryMode::Interrupt,
+                "a",
+            ),
+            item_with(
+                LocalAuthor::OwnedChild("kid".into()),
+                DeliveryMode::Steer,
+                "a",
+            ),
+        ] {
+            assert_eq!(
+                build(owned(), vec![foreign]).err(),
+                Some(GroupError::ForeignItem)
+            );
+        }
+    }
+
+    #[test]
+    fn a_fact_is_a_host_line_that_cannot_pose_as_a_child_block() {
+        let fact = SupervisorFact::LaunchRefused {
+            member: MessageId::parse("m1").unwrap(),
+            reason: "no\nallowance\u{1b}[31m".into(),
+        };
+        let line = fact.host_line();
+        assert!(line.starts_with("[parent supervisor | member m1 | launch refused"));
+        assert!(!line.contains('\u{1b}'));
+        assert_eq!(line.lines().count(), 2, "the reason cannot add a row");
+        assert!(!line.contains("[peer message from"));
+
+        let only_facts = build(owned(), vec![GroupMember::Fact(fact.clone())]);
+        assert_eq!(only_facts.err(), Some(GroupError::NoItems));
+        let twice = build(
+            owned(),
+            vec![
+                child("a"),
+                GroupMember::Fact(fact.clone()),
+                GroupMember::Fact(fact),
+            ],
+        );
+        assert_eq!(twice.err(), Some(GroupError::DuplicateMember));
+    }
+
+    #[test]
+    fn the_digest_names_content_and_order_and_ignores_the_horizon() {
+        let base = build(owned(), vec![child("a"), child("b")]).unwrap();
+        let swapped = build(owned(), vec![child("b"), child("a")]).unwrap();
+        assert_ne!(base.digest(), swapped.digest());
+        let mut later = base.clone();
+        if let GroupMember::Item(item) = &mut later.members[0] {
+            item.valid_until_ms += 5;
+        }
+        assert_eq!(base.digest(), later.digest());
     }
 }

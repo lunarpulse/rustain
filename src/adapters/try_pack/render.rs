@@ -52,6 +52,25 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// The page for scene `id` as someone follows it by hand with their own provider: what to
+    /// do, what to see, what it proves and the by-hand commands. The recorded replies are a
+    /// replay's and are not on it.
+    ///
+    /// # Errors
+    /// The scene is not in the pack.
+    pub fn render_live_page(&self, id: u8) -> Result<String, UnknownScene> {
+        let scene = self.get(id).ok_or(UnknownScene(id))?;
+        let mut page = String::new();
+        let _ = writeln!(page, "Scene {} \u{b7} {}", scene.id, scene.scene);
+        section(&mut page, "What to do", &scene.playbook.instruction);
+        section(&mut page, "What you should see", &scene.playbook.expect);
+        section(&mut page, "What it proves", &scene.playbook.proves);
+        render_commands(&mut page, scene);
+        Ok(page)
+    }
+}
+
 /// The by-hand command of each `command` step, in step order (ADR-26-7-01, Amendment 3).
 /// A scene with no command step prints nothing here.
 fn render_commands(page: &mut String, scene: &Scene) {

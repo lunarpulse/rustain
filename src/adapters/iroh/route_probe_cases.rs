@@ -336,6 +336,35 @@ fn a_run_admits_only_its_own_relay_and_loopback_sockets() {
     }
 }
 
+/// Story 26.7 (M2): a joined run binds with its own relay or not at all.
+#[tokio::test]
+async fn a_run_binds_with_its_own_relay_only() {
+    let scope = RunScope {
+        relay_url: "https://127.0.0.1:4433/".to_owned(),
+        ca: ::iroh::tls::CaTlsConfig::default(),
+    };
+    let configured = |urls: &[&str]| RelayMode::Configured {
+        urls: urls.iter().map(|url| (*url).to_owned()).collect(),
+    };
+    let own = scope.relay_url.clone();
+    for refused in [
+        RelayMode::Disabled,
+        RelayMode::N0Default,
+        configured(&["https://127.0.0.1:4434/"]),
+        configured(&[&own, "https://127.0.0.1:4434/"]),
+    ] {
+        let bound =
+            IrohPeerTransport::bind_in_run(secret(1), HashMap::new(), &refused, &scope).await;
+        assert!(
+            matches!(bound, Err(PeerTransportError::Address(_))),
+            "{refused:?}"
+        );
+    }
+    IrohPeerTransport::bind_in_run(secret(1), HashMap::new(), &configured(&[&own]), &scope)
+        .await
+        .expect("the run's own relay");
+}
+
 /// SEC-B-10: probe work is bounded before the roster is read.
 #[tokio::test]
 async fn a_responder_over_its_budget_sheds_before_reading_the_roster() {

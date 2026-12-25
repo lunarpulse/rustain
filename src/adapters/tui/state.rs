@@ -47,6 +47,9 @@ pub struct AttachInfo {
     pub read_only: bool,
     /// Channels the daemon reports connected (for the `attached` summary chip).
     pub channel_count: usize,
+    /// A try-it run's script answers this client's decisions (story 26.7): the status bar
+    /// says REPLAY for the whole life of the client.
+    pub replay: bool,
 }
 
 /// Story 19.16g — the passive transparency-log reminder rendered at the right

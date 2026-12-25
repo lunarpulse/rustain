@@ -97,10 +97,11 @@ const ALLOWLIST: &[Allow] = &[
     ("src/domain/services/approval_presentation.rs", &["… more not shown — [r] Review first"], OWNER_PERMANENT, "domain `MORE_MARKER` (TM-09 T5), truth-checked by the card tests against the `r` row"),
     ("src/domain/services/team_policy.rs", &["Standing trust is granted from a sender's consent card ([a] Always allow)"], OWNER_PERMANENT, "standing-trust doctrine text, truth-checked against the consent card"),
     // the printed room playbook names keys in words; `k13_rooms` checks every word against the room rows
-    ("src/adapters/try_pack/model.rs", &["Shift+Tab", "^X Enter", "^X j", "^X o", "[t] Turn on", "[n] New room", "[m] Members", "[i] Invite", "[u] Share this summary"], OWNER_PERMANENT, "the room playbook's `ROOM_KEYS` words: a printed page, not a key handler; `k13_rooms` pins each word to its registry row"),
+    ("src/adapters/try_pack/model.rs", &["Shift+Tab", "^X Enter", "^X j", "^X o", "[t] Turn on", "[n] New room", "[m] Members", "[i] Invite", "[l] Limit", "[u] Share this summary"], OWNER_PERMANENT, "the room playbook's `ROOM_KEYS` words: a printed page, not a key handler; `k13_rooms` pins each word to its registry row"),
     // `Tab` here is a browser-style tab (P2 matches the word), not a key
     ("src/infrastructure/runtime/event_loop.rs", &["Tab save timed out"], OWNER_PERMANENT, "a tab warning, not a key"),
     ("src/adapters/cli/peer/rows.rs", &["         Awaiting your decision.  [y] Confirm and pin", "         Awaiting your decision.  [y] Update the address"], OWNER_PERMANENT, "shared CLI/TUI peer-add card copy: `cli` may not import `tui` (adapter ratchet); the keys are truth-checked against the Confirm rows by K11"),
+    ("src/adapters/try_pack/runner.rs", &["[Enter] Open"], OWNER_PERMANENT, "text the pack's runner looks for on a real screen, not a hint it shows: `try_pack` may not import `tui`; the terminal journey of story 26.7 fails when the hub's words change"),
     ("src/adapters/github_copilot/plan.rs", &["Model availability can depend on your Copilot plan or policy; if a model is refused, choose another with Ctrl+X, M."], OWNER_PERMANENT, "shared CLI/TUI Copilot hint: `github_copilot` may not import `tui` (adapter ratchet); `Ctrl+X, M` is the Model selector (docs/keyboard.md)"),
     // `[x]` / `[ ]` are checkbox markers, not keys
     ("src/adapters/tui/widgets/consolidation_card.rs", &["  [x] "], OWNER_PERMANENT, "checkbox markers, not keys"),
@@ -469,6 +470,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/adapters/cli/init_channel/tests.rs",
     "src/adapters/conversation/attempts/tests.rs",
     "src/adapters/conversation/local_tests.rs",
+    "src/adapters/conversation/owned_tests.rs",
     "src/adapters/conversation/scope/tests.rs",
     "src/adapters/daemon/approval_lifecycle_tests.rs",
     "src/adapters/daemon/conversation_compose/tests.rs",
@@ -517,6 +519,7 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
     "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
     "src/infrastructure/runtime/attach_room_tests.rs",
+    "src/infrastructure/runtime/owned_tab_wake_tests.rs",
     "src/infrastructure/runtime/state_extraction_tests.rs",
 ];
 
