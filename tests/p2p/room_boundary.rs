@@ -1700,6 +1700,7 @@ async fn boot(disk: &Disk) -> Host {
     );
     let store_ops = StoreOps::new(Arc::clone(&host), link).with_join(Arc::clone(&join));
     let sync = Arc::clone(store_ops.sync());
+    assert!(host.bind_presence(Arc::clone(sync.presence())));
     let ops: Arc<dyn RoomOps> = Arc::new(store_ops);
     let (handler, delivered, domain) = front_door();
     let ingress = Arc::new(
@@ -3121,4 +3122,881 @@ async fn newer_version() {
         server.stop().await;
     })
     .await;
+}
+
+// ── Story 28.8: the room outlives its creator ─────────────────────────────────────────────────
+//
+// Rooms of version 3 over real iroh QUIC between real hosts (a room host, a join half, a sync
+// half and an ingress each), written to disk by the real store. Every row of the witness ledger
+// that names `net/` is here; the screens are the terminal witnesses'.
+
+mod outlives {
+    use super::*;
+    use rustain::adapters::shared_room::{
+        Phase, Profile, Projection, Role, VerifiedSet, Void, fold,
+    };
+
+    const V3: u16 = 3;
+    const PEARL: u8 = 33;
+    const OTHER: u8 = 99;
+    /// What a room of the co-operator profile says of one entry.
+    type Statuses = Vec<(String, Option<EntryStatus>)>;
+
+    fn descriptor3(name: &str) -> MemberDescriptor {
+        MemberDescriptor {
+            supported_versions: vec![1, V3],
+            ..descriptor(name)
+        }
+    }
+
+    /// A room of version 3 of `creator`, created in `data` and bound to `session`.
+    fn create3(data: &Path, session: &str, creator: &AgentSigner, at_ms: u64) -> VerifiedEntry {
+        let body = GenesisBody {
+            name: "Docs room".to_owned(),
+            topic: "ship the docs".to_owned(),
+            budget: Budget {
+                tokens: Some(100_000),
+                cost_micros: None,
+            },
+            creator: descriptor3("creator"),
+        }
+        .to_value()
+        .expect("genesis body");
+        let signed = sign_entry(
+            creator,
+            UnsignedEntry {
+                v: V3,
+                room: None,
+                author: creator.identity().peer_id.clone(),
+                membership: None,
+                seq: 0,
+                prev: None,
+                deps: Vec::new(),
+                actor: Actor::Operator,
+                at_ms,
+                kind: Kind::Genesis,
+                body,
+            },
+        )
+        .expect("genesis signs");
+        let genesis = verify_entry(signed.as_bytes()).expect("genesis verifies");
+        RoomStore::create(data, session, &genesis).expect("room is created");
+        genesis
+    }
+
+    /// The creator invites `member` by the relay the others reach it by; it accepts; the creator
+    /// appends the join.
+    fn admit3(
+        data: &Path,
+        genesis: &VerifiedEntry,
+        creator: &AgentSigner,
+        member: &AgentSigner,
+        name: &str,
+    ) {
+        let terms = GenesisBody::from_value(&genesis.entry().body, V3)
+            .expect("genesis body reads")
+            .terms();
+        let mut store = open(data, genesis);
+        let invite = store
+            .append_local(
+                creator,
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 5,
+                    kind: Kind::Invite,
+                    body: InviteBody {
+                        invitee: member.identity().peer_id.clone(),
+                        invitee_key: URL_SAFE_NO_PAD.encode(&member.identity().public_key),
+                        invitee_relay: Some(RELAY.to_owned()),
+                        terms_digest: terms.digest(),
+                        issued_ms: 5,
+                    }
+                    .to_value()
+                    .expect("invite body"),
+                },
+            )
+            .expect("invite is stored");
+        let acceptance = sign_acceptance(
+            member,
+            V3,
+            UnsignedAcceptance {
+                invite: invite.hash(),
+                terms_digest: terms.digest(),
+                descriptor: descriptor3(name),
+            },
+        )
+        .expect("acceptance signs");
+        store
+            .append_local(
+                creator,
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 6,
+                    kind: Kind::Join,
+                    body: JoinBody { acceptance }.to_value().expect("join body"),
+                },
+            )
+            .expect("join is stored");
+    }
+
+    /// `who` writes one entry of `kind` into its own feed on `data`, behind its host's back.
+    fn write3(
+        data: &Path,
+        genesis: &VerifiedEntry,
+        who: &AgentSigner,
+        kind: Kind,
+        body: serde_json::Value,
+    ) -> VerifiedEntry {
+        open(data, genesis)
+            .append_local(
+                who,
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 20,
+                    kind,
+                    body,
+                },
+            )
+            .expect("the entry is written")
+    }
+
+    fn member_body(who: u8) -> serde_json::Value {
+        serde_json::json!({ "member": peer_of(who) })
+    }
+
+    /// A room of Kira (creator), Mina and Joon, each member holding a replica.
+    struct Three {
+        kira: Disk,
+        mina: Disk,
+        joon: Disk,
+        genesis: VerifiedEntry,
+        room: RoomId,
+    }
+
+    fn three() -> Three {
+        three_pairing_mina(&[KIRA])
+    }
+
+    /// As [`three`], with Mina paired with `mina_pairs`.
+    fn three_pairing_mina(mina_pairs: &[u8]) -> Three {
+        let kira = Disk::new(KIRA, &[MINA, JOON]);
+        let mina = Disk::new(MINA, mina_pairs);
+        let joon = Disk::new(JOON, &[KIRA]);
+        let genesis = create3(&kira.data(), "session-kira", &signer(KIRA), 10);
+        for (seed, name) in [(MINA, "Mina"), (JOON, "Joon")] {
+            admit3(&kira.data(), &genesis, &signer(KIRA), &signer(seed), name);
+        }
+        Three {
+            room: genesis.room_id(),
+            kira,
+            mina,
+            joon,
+            genesis,
+        }
+    }
+
+    impl Three {
+        /// Everyone holds the room as it was admitted.
+        fn replicate(&self) {
+            replicate(
+                &self.kira.data(),
+                &self.mina.data(),
+                "session-mina",
+                &self.genesis,
+            );
+            replicate(
+                &self.kira.data(),
+                &self.joon.data(),
+                "session-joon",
+                &self.genesis,
+            );
+        }
+    }
+
+    fn creator_of(host: &Host, room: &RoomId) -> PeerId {
+        host.host
+            .read_room(room, |store| store.projected().creator().clone())
+            .expect("the room is held")
+    }
+
+    fn projection_of<R>(host: &Host, room: &RoomId, read: impl FnOnce(&Projection) -> R) -> R {
+        host.host
+            .read_room(room, |store| read(store.projected()))
+            .expect("the room is held")
+    }
+
+    fn status_of_post(host: &Host, room: &RoomId, words: &str) -> Option<EntryStatus> {
+        projection_of(host, room, |projection| {
+            projection
+                .posts()
+                .iter()
+                .find(|post| post.text == words)
+                .map(|post| post.status)
+        })
+    }
+
+    /// What every host's record says about the room's people and posts, to be compared.
+    fn record_of(host: &Host, room: &RoomId) -> (Vec<(PeerId, MemberState)>, Statuses, Phase) {
+        projection_of(host, room, |projection| {
+            (
+                projection
+                    .members()
+                    .iter()
+                    .map(|member| (member.peer.clone(), member.state))
+                    .collect(),
+                projection
+                    .posts()
+                    .iter()
+                    .map(|post| (post.text.clone(), Some(post.status)))
+                    .collect(),
+                projection.phase(),
+            )
+        })
+    }
+
+    // ── A-10 · a succession reaches every host ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn succession_reaches_every_host() {
+        in_time(async {
+            let rig = three();
+            rig.replicate();
+            let kira = boot(&rig.kira).await;
+            let mina = boot(&rig.mina).await;
+            introduce(&[&kira, &mina]).await;
+            start_all(&[&kira, &mina]).await;
+            quiesce(&[&kira, &mina]).await;
+
+            // A successor must be a current member.
+            let stranger = kira.host.apply(
+                &lease(),
+                "session-kira",
+                RoomAction::LeaveForGood {
+                    successor: Some(peer_of(OTHER)),
+                },
+            );
+            assert_eq!(stranger.unwrap_err(), RoomRefusal::NotSuccessor);
+
+            // Kira leaves for good, naming Mina, and her daemon is stopped at once.
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::LeaveForGood {
+                        successor: Some(peer_of(MINA)),
+                    },
+                )
+                .expect("the creator names a successor");
+            let stale = kira.host.apply(
+                &lease(),
+                "session-kira",
+                RoomAction::Terms {
+                    topic: "still mine".to_owned(),
+                    budget: tokens(1),
+                },
+            );
+            assert!(stale.is_err(), "the former creator's action is refused");
+            pass(&kira, &[&kira, &mina]).await;
+            kira.stop().await;
+
+            // Joon's host starts afterwards and learns it from Mina.
+            let joon = boot(&rig.joon).await;
+            introduce(&[&mina, &joon]).await;
+            mina.clock.advance(Duration::from_secs(61));
+            start_all(&[&joon]).await;
+            quiesce(&[&mina, &joon]).await;
+            for host in [&mina, &joon] {
+                assert_eq!(creator_of(host, &rig.room), peer_of(MINA));
+                assert!(!is_current(host, &rig.room, KIRA), "the founder left");
+            }
+
+            // The successor appoints with no acceptance, and the others see it.
+            mina.host
+                .apply(
+                    &lease(),
+                    "session-mina",
+                    RoomAction::Appoint {
+                        member: peer_of(JOON),
+                    },
+                )
+                .expect("the new creator appoints");
+            quiesce(&[&mina, &joon]).await;
+            let role = projection_of(&joon, &rig.room, |p| p.role_of(&peer_of(JOON)));
+            assert_eq!(role, Some(Role::CoOperator));
+            mina.stop().await;
+            joon.stop().await;
+        })
+        .await;
+    }
+
+    // ── A-12, A-13 · the archive, in either order ──────────────────────────────────────────
+
+    /// Kira archives the room while Joon, who has not heard, posts. The two reach the others in
+    /// the order `kira_first` says. What every host ends with is returned.
+    async fn archive_run(kira_first: bool) -> Vec<(Statuses, Phase)> {
+        let rig = three();
+        rig.replicate();
+        {
+            let kira = boot(&rig.kira).await;
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::LeaveForGood { successor: None },
+                )
+                .expect("the creator archives the room");
+            kira.stop().await;
+        }
+        {
+            let joon = boot(&rig.joon).await;
+            posted(&joon, &rig.room, "session-joon", "unaware");
+            joon.stop().await;
+        }
+        let mina = boot(&rig.mina).await;
+        let (first, second) = if kira_first {
+            (&rig.kira, &rig.joon)
+        } else {
+            (&rig.joon, &rig.kira)
+        };
+        let early = boot(first).await;
+        introduce(&[&mina, &early]).await;
+        start_all(&[&mina, &early]).await;
+        quiesce(&[&mina, &early]).await;
+        let late = boot(second).await;
+        introduce(&[&mina, &early, &late]).await;
+        for host in [&mina, &early] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        start_all(&[&late]).await;
+        quiesce(&[&mina, &early, &late]).await;
+        let mut seen = Vec::new();
+        for host in [&mina, &early, &late] {
+            let (_, statuses, phase) = record_of(host, &rig.room);
+            seen.push((statuses, phase));
+        }
+        for host in [&mina, &early, &late] {
+            assert_eq!(
+                status_of_post(host, &rig.room, "unaware"),
+                Some(EntryStatus::Void(Void {
+                    reason: rustain::adapters::shared_room::VoidReason::Archived,
+                    by: status_by(host, &rig.room, "unaware"),
+                })),
+                "refused because of the archive, whatever arrived first"
+            );
+        }
+        mina.stop().await;
+        early.stop().await;
+        late.stop().await;
+        seen
+    }
+
+    fn status_by(host: &Host, room: &RoomId, words: &str) -> Option<EntryHash> {
+        match status_of_post(host, room, words) {
+            Some(EntryStatus::Void(found)) => found.by,
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_race_both_orders() {
+        in_time(async {
+            let kira_first = archive_run(true).await;
+            let joon_first = archive_run(false).await;
+            for held in kira_first.iter().chain(&joon_first) {
+                assert!(matches!(held.1, Phase::Archived { .. }));
+            }
+            // The two worlds differ in who held what first; the record they end with is one.
+            assert_eq!(kira_first[0].0, joon_first[0].0);
+            assert_eq!(kira_first[0], kira_first[1]);
+            assert_eq!(kira_first[1], kira_first[2]);
+            assert_eq!(joon_first[0], joon_first[2]);
+        })
+        .await;
+    }
+
+    // ── A-6, A-7 · a removal voided by a concurrent withdrawal, in either order ────────────
+
+    async fn restored_run(kira_first: bool) -> Vec<(Vec<(PeerId, MemberState)>, usize)> {
+        let rig = three();
+        let appoint = write3(
+            &rig.kira.data(),
+            &rig.genesis,
+            &signer(KIRA),
+            Kind::CoopAppoint,
+            member_body(MINA),
+        );
+        rig.replicate();
+        // Concurrently: Kira withdraws Mina; Mina, who has not heard, removes Joon. Each acts
+        // through the host's own action, which names the causes its entry has seen.
+        {
+            let kira = boot(&rig.kira).await;
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::Withdraw {
+                        member: peer_of(MINA),
+                    },
+                )
+                .expect("the creator withdraws the role");
+            kira.stop().await;
+        }
+        {
+            let mina = boot(&rig.mina).await;
+            mina.host
+                .apply(
+                    &lease(),
+                    "session-mina",
+                    RoomAction::Remove {
+                        target: peer_of(JOON),
+                    },
+                )
+                .expect("a co-operator removes a member");
+            mina.stop().await;
+        }
+        let _ = appoint;
+        let kira = boot(&rig.kira).await;
+        let mina = boot(&rig.mina).await;
+        let joon = boot(&rig.joon).await;
+        let (first, second): (&Host, &Host) = if kira_first {
+            (&kira, &joon)
+        } else {
+            (&joon, &kira)
+        };
+        introduce(&[&mina, first]).await;
+        start_all(&[&mina, first]).await;
+        quiesce(&[&mina, first]).await;
+        introduce(&[&kira, &mina, &joon]).await;
+        for host in [&mina, first] {
+            host.clock.advance(Duration::from_secs(61));
+        }
+        start_all(&[second]).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        let mut seen = Vec::new();
+        for host in [&kira, &mina, &joon] {
+            let (members, _, _) = record_of(host, &rig.room);
+            let restored = projection_of(host, &rig.room, |p| p.restorations().len());
+            seen.push((members, restored));
+        }
+        kira.stop().await;
+        mina.stop().await;
+        joon.stop().await;
+        seen
+    }
+
+    #[tokio::test]
+    async fn restored_both_orders() {
+        in_time(async {
+            let a = restored_run(true).await;
+            let b = restored_run(false).await;
+            for held in a.iter().chain(&b) {
+                assert_eq!(held.1, 1, "Joon is given back, with its reason");
+                let joon = held
+                    .0
+                    .iter()
+                    .find(|(peer, _)| *peer == peer_of(JOON))
+                    .expect("Joon is on the roster");
+                assert_eq!(joon.1, MemberState::Current, "Joon is a member again");
+            }
+            for world in [&a, &b] {
+                assert_eq!(world[0], world[1], "every host holds one record");
+                assert_eq!(world[1], world[2]);
+            }
+            assert_eq!(a[0], b[0], "whichever arrived first");
+        })
+        .await;
+    }
+
+    // ── A-4 · nobody removes the creator ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn coop_removes_creator_refused() {
+        in_time(async {
+            let rig = three();
+            let appoint = write3(
+                &rig.kira.data(),
+                &rig.genesis,
+                &signer(KIRA),
+                Kind::CoopAppoint,
+                member_body(MINA),
+            );
+            rig.replicate();
+            // Mina's host refuses to write it; a forged entry is signed by hand, on her feed.
+            let refused = open(&rig.mina.data(), &rig.genesis).append_local(
+                &signer(MINA),
+                Draft {
+                    actor: Actor::Operator,
+                    at_ms: 20,
+                    kind: Kind::Remove,
+                    body: serde_json::json!({ "target": peer_of(KIRA) }),
+                },
+            );
+            assert!(refused.is_err(), "the acting host judges its own copy");
+            let join = open(&rig.mina.data(), &rig.genesis)
+                .projected()
+                .current_member(&peer_of(MINA))
+                .and_then(|member| member.joined)
+                .expect("Mina's join");
+            let mut deps = vec![join, appoint.hash()];
+            deps.sort();
+            let forged = sign_entry(
+                &signer(MINA),
+                UnsignedEntry {
+                    v: V3,
+                    room: Some(rig.room),
+                    author: peer_of(MINA),
+                    membership: Some(*join.as_hash()),
+                    seq: 0,
+                    prev: None,
+                    deps,
+                    actor: Actor::Operator,
+                    at_ms: 21,
+                    kind: Kind::Remove,
+                    body: RemoveBody {
+                        target: peer_of(KIRA),
+                    }
+                    .to_value()
+                    .expect("remove body"),
+                },
+            )
+            .expect("the forged entry is signed");
+            let forged = verify_entry(forged.as_bytes()).expect("it is a valid object");
+
+            let kira = boot(&rig.kira).await;
+            let mina = boot(&rig.mina).await;
+            let joon = boot(&rig.joon).await;
+            introduce(&[&kira, &mina, &joon]).await;
+            for host in [&kira, &mina, &joon] {
+                host.host
+                    .ingest(&rig.room, forged.clone())
+                    .expect("any member's entry is stored; the fold judges it");
+            }
+            start_all(&[&kira, &mina, &joon]).await;
+            quiesce(&[&kira, &mina, &joon]).await;
+            for host in [&kira, &mina, &joon] {
+                assert_eq!(creator_of(host, &rig.room), peer_of(KIRA));
+                assert!(is_current(host, &rig.room, KIRA), "Kira is still a member");
+                let status = host
+                    .host
+                    .read_room(&rig.room, |store| store.projected().status(&forged.hash()))
+                    .expect("the room is held");
+                assert!(
+                    matches!(status, Some(EntryStatus::Void(_))),
+                    "every host judges the removal void: {status:?}"
+                );
+            }
+            kira.stop().await;
+            mina.stop().await;
+            joon.stop().await;
+        })
+        .await;
+    }
+
+    // ── A-3 · a co-operator's removal reaches the removed member and the creator ───────────
+
+    #[tokio::test]
+    async fn coop_remove_next_frame() {
+        in_time(async {
+            let rig = three();
+            write3(
+                &rig.kira.data(),
+                &rig.genesis,
+                &signer(KIRA),
+                Kind::CoopAppoint,
+                member_body(MINA),
+            );
+            rig.replicate();
+            let kira = boot(&rig.kira).await;
+            let mina = boot(&rig.mina).await;
+            let joon = boot(&rig.joon).await;
+            introduce(&[&kira, &mina, &joon]).await;
+            start_all(&[&kira, &mina, &joon]).await;
+            quiesce(&[&kira, &mina, &joon]).await;
+
+            let before = posted(&joon, &rig.room, "session-joon", "before");
+            quiesce(&[&kira, &mina, &joon]).await;
+            mina.host
+                .apply(
+                    &lease(),
+                    "session-mina",
+                    RoomAction::Remove {
+                        target: peer_of(JOON),
+                    },
+                )
+                .expect("a co-operator removes a member");
+            for host in [&kira, &mina, &joon] {
+                host.clock.advance(Duration::from_secs(61));
+            }
+            quiesce(&[&mina, &kira, &joon]).await;
+
+            for host in [&kira, &mina, &joon] {
+                assert!(!is_current(host, &rig.room, JOON), "removed on every host");
+            }
+            assert_eq!(
+                status_of_post(&kira, &rig.room, "before"),
+                Some(EntryStatus::Valid),
+                "earlier history stays"
+            );
+            let _ = before;
+            // Joon's host knows it is out: its next post is refused where it is written.
+            let again = joon.host.apply(
+                &lease(),
+                "session-joon",
+                RoomAction::Post {
+                    text: "after".to_owned(),
+                },
+            );
+            assert!(again.is_err());
+            kira.stop().await;
+            mina.stop().await;
+            joon.stop().await;
+        })
+        .await;
+    }
+
+    // ── A-5 · an invite of a withdrawn co-operator never becomes a join ────────────────────
+
+    #[tokio::test]
+    async fn withdrawn_invite_no_join() {
+        in_time(async {
+            let (rig, pearl_disk) = with_pearl();
+            let kira = boot(&rig.kira).await;
+            let mina = boot(&rig.mina).await;
+            let pearl = boot(&pearl_disk).await;
+            introduce(&[&kira, &mina, &pearl]).await;
+            start_all(&[&kira, &mina]).await;
+            quiesce(&[&kira, &mina]).await;
+
+            // Mina, a co-operator, invites Pearl; the invite is open on Pearl's host.
+            let invite = mina
+                .join
+                .offer(&rig.room, &peer_of(PEARL))
+                .await
+                .expect("a co-operator invites");
+            settle(&[&mina, &pearl, &kira]).await;
+            assert_eq!(pearl.received(&invite), ReceivedState::Open);
+
+            // The creator withdraws Mina; Mina's host hears of it; then Pearl accepts.
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::Withdraw {
+                        member: peer_of(MINA),
+                    },
+                )
+                .expect("the creator withdraws the role");
+            quiesce(&[&kira, &mina]).await;
+            pearl
+                .join
+                .accept(&invite, "session-pearl", tokens(1_000))
+                .await
+                .expect("Pearl answers the card");
+            settle(&[&pearl, &mina, &kira]).await;
+
+            assert_eq!(
+                pearl.received(&invite),
+                ReceivedState::Refused(InviteRefusal::NotAuthority),
+                "Mina's host reads the role now, not the one it invited under"
+            );
+            assert!(
+                pearl.host.read_room(&rig.room, |_| ()).is_err(),
+                "Pearl holds nothing of the room"
+            );
+            assert_eq!(mina.members(&rig.room), 3, "no join was appended");
+            assert_eq!(kira.members(&rig.room), 3);
+            let kinds = |host: &Host| {
+                host.host
+                    .read_room(&rig.room, |store| {
+                        store
+                            .set()
+                            .iter()
+                            .filter(|entry| entry.entry().kind == Kind::Join)
+                            .count()
+                    })
+                    .expect("the room is held")
+            };
+            assert_eq!(kinds(&mina), 2, "Mina's and Joon's, and no third");
+            kira.stop().await;
+            mina.stop().await;
+            pearl.stop().await;
+        })
+        .await;
+    }
+
+    /// Pearl, paired with Mina only, beside the three: Mina is a co-operator everywhere.
+    fn with_pearl() -> (Three, Disk) {
+        let rig = three_pairing_mina(&[KIRA, PEARL]);
+        write3(
+            &rig.kira.data(),
+            &rig.genesis,
+            &signer(KIRA),
+            Kind::CoopAppoint,
+            member_body(MINA),
+        );
+        rig.replicate();
+        (rig, Disk::new(PEARL, &[MINA]))
+    }
+
+    // ── A-2 · a co-operator's invite joins with the creator away ───────────────────────────
+
+    #[tokio::test]
+    async fn coop_invite_joins_without_creator() {
+        in_time(async {
+            let (rig, pearl_disk) = with_pearl();
+            let mina = boot(&rig.mina).await;
+            let joon = boot(&rig.joon).await;
+            let pearl = boot(&pearl_disk).await;
+            introduce(&[&mina, &joon, &pearl]).await;
+            start_all(&[&mina]).await;
+
+            // The creator is away, and Mina's probes of it fail until its sync half reads it as
+            // not reachable from here: the band is the surface's, the judgment stays the
+            // record's.
+            for _ in 0..4 {
+                mina.clock.advance(Duration::from_secs(61));
+                pass(&mina, &[&mina]).await;
+            }
+            let band = mina
+                .host
+                .read_room(&rig.room, |store| {
+                    rustain::adapters::shared_room::standing(
+                        store.projected(),
+                        &mina.id,
+                        mina.sync.presence(),
+                        rustain::domain::clock::Clock::now(&*mina.clock),
+                    )
+                })
+                .expect("the room is held");
+            assert_eq!(
+                band,
+                rustain::adapters::shared_room::Standing::Acting,
+                "Mina reads the creator as away, so the room shows her acting"
+            );
+
+            let invite = mina
+                .join
+                .offer(&rig.room, &peer_of(PEARL))
+                .await
+                .expect("a co-operator invites");
+            settle(&[&mina, &pearl]).await;
+            assert_eq!(pearl.received(&invite), ReceivedState::Open);
+            pearl
+                .join
+                .accept(&invite, "session-pearl", tokens(1_000))
+                .await
+                .expect("Pearl answers the card");
+            settle(&[&pearl, &mina]).await;
+            mina.join.tick().await;
+            settle(&[&pearl, &mina]).await;
+
+            assert_eq!(pearl.received(&invite), ReceivedState::Joined);
+            assert_eq!(mina.members(&rig.room), 4, "Mina confirmed it, alone");
+            assert!(is_current(&pearl, &rig.room, PEARL));
+            let author = pearl
+                .host
+                .read_room(&rig.room, |store| {
+                    store
+                        .set()
+                        .iter()
+                        .find(|entry| {
+                            entry.entry().kind == Kind::Join
+                                && entry.entry().author == peer_of(MINA)
+                        })
+                        .map(|entry| entry.entry().author.clone())
+                })
+                .expect("the room is held");
+            assert_eq!(author, Some(peer_of(MINA)), "the join is Mina's entry");
+            mina.stop().await;
+            pearl.stop().await;
+            joon.stop().await;
+        })
+        .await;
+    }
+
+    // ── A-12 · an archive voids the open invite on both ends ───────────────────────────────
+
+    #[tokio::test]
+    async fn archive_voids_invite() {
+        in_time(async {
+            let (rig, pearl_disk) = with_pearl();
+            let kira = boot(&rig.kira).await;
+            let mina = boot(&rig.mina).await;
+            let pearl = boot(&pearl_disk).await;
+            introduce(&[&kira, &mina, &pearl]).await;
+            start_all(&[&kira, &mina]).await;
+            quiesce(&[&kira, &mina]).await;
+            let invite = mina
+                .join
+                .offer(&rig.room, &peer_of(PEARL))
+                .await
+                .expect("a co-operator invites");
+            settle(&[&mina, &pearl, &kira]).await;
+            assert_eq!(pearl.received(&invite), ReceivedState::Open);
+
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::LeaveForGood { successor: None },
+                )
+                .expect("the creator archives the room");
+            quiesce(&[&kira, &mina]).await;
+            mina.join.tick().await;
+            settle(&[&mina, &pearl, &kira]).await;
+            assert_eq!(
+                mina.sent(&rig.room, &invite),
+                SentState::Voided(InviteVoid::Archived)
+            );
+            assert_eq!(
+                pearl.received(&invite),
+                ReceivedState::Voided(InviteVoid::Archived)
+            );
+
+            // A late answer joins nothing.
+            let late = pearl
+                .join
+                .accept(&invite, "session-pearl", tokens(1_000))
+                .await;
+            settle(&[&pearl, &mina, &kira]).await;
+            assert!(late.is_err() || pearl.received(&invite) != ReceivedState::Joined);
+            assert!(pearl.host.read_room(&rig.room, |_| ()).is_err());
+            assert_eq!(mina.members(&rig.room), 3);
+            // The copies are read-only: nobody posts or invites.
+            for host in [&kira, &mina] {
+                let session = if host.id == kira.id {
+                    "session-kira"
+                } else {
+                    "session-mina"
+                };
+                assert!(
+                    host.host
+                        .apply(
+                            &lease(),
+                            session,
+                            RoomAction::Post {
+                                text: "late".to_owned()
+                            }
+                        )
+                        .is_err()
+                );
+                assert!(host.join.offer(&rig.room, &peer_of(PEARL)).await.is_err());
+            }
+            kira.stop().await;
+            mina.stop().await;
+            pearl.stop().await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
+        assert_eq!(Profile::HIGHEST_VERSION, V3);
+        let profile = Profile::for_genesis(V3).expect("version 3");
+        assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
+        let _ = (
+            fold as fn(&VerifiedSet, Profile) -> Projection,
+            Role::Member,
+        );
+    }
 }

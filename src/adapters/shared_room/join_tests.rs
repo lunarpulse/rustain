@@ -2901,3 +2901,24 @@ async fn a_decline_nobody_takes_is_given_up_at_the_cards_own_deadline() {
 
     assert_eq!(net.count(&kira.peer, "answer"), after, "no more tries");
 }
+
+#[test]
+fn the_new_void_reasons_of_the_record_refuse_a_join_with_the_words_the_closed_sets_have() {
+    // A co-operator withdrawn, or a creator succeeded, is a join whose author lacked the role.
+    assert_eq!(
+        void_refusal(VoidReason::CoopWithdrawn),
+        Some(JoinRefusal::NotAuthority)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::Succeeded),
+        Some(JoinRefusal::NotAuthority)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::Archived),
+        Some(JoinRefusal::Archived)
+    );
+    assert_eq!(void_refusal(VoidReason::NotSuccessor), None);
+    // The refusals of an archived or ended room are told, never signed into a closed record.
+    assert_eq!(refusal_reason(JoinRefusal::Archived), None);
+    assert_eq!(refusal_reason(JoinRefusal::Ended), None);
+}

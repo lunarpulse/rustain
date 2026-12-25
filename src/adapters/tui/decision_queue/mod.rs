@@ -31,11 +31,14 @@ mod recipient;
 pub mod reply;
 mod retract;
 pub mod room;
+mod room_succession;
 mod skill_trust;
 mod ticket;
 
 #[cfg(test)]
 mod cards_tests;
+#[cfg(test)]
+mod room_succession_tests;
 #[cfg(test)]
 mod room_tests;
 

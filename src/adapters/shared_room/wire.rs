@@ -41,7 +41,7 @@ use thiserror::Error;
 
 use super::object::{Budget, EntryHash, FeedKey, Hash32, MAX_LABEL_BYTES, RoomId, check_label};
 use super::profile::{
-    MAX_DEPS, MAX_ENTRY_BYTES, MAX_FEED_ENTRIES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
+    Kind, MAX_DEPS, MAX_ENTRY_BYTES, MAX_FEED_ENTRIES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
 };
 use crate::adapters::rap::{AgentSigner, VerifyError};
 use crate::domain::models::{
@@ -359,6 +359,9 @@ pub struct Invite {
 pub enum VoidReason {
     TermsChanged,
     Archived,
+    /// No member remains. Only a room whose profile has an archive says it; a frame of another
+    /// room version that carries it is malformed.
+    Ended,
 }
 
 /// The invitee's reply to an invite.
@@ -862,7 +865,13 @@ fn decode_join_result(mut args: Fields<'_>) -> Result<RoomOp, LinkError> {
     Ok(RoomOp::JoinResult { invite, outcome })
 }
 
-fn decode_op(raw: &RawValue, room: &RoomId) -> Result<RoomOp, LinkError> {
+/// Whether rooms of `version` can be archived and so ended: the profiles that may say
+/// `ended` in an invite void.
+fn knows_archive(version: u16) -> bool {
+    Profile::for_genesis(version).is_ok_and(|profile| profile.has(Kind::Archive))
+}
+
+fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, LinkError> {
     let mut named = parse_fields(raw.get())?;
     let (name, args) = match named.items.len() {
         0 => return Err(LinkError::NoOperation),
@@ -881,6 +890,7 @@ fn decode_op(raw: &RawValue, room: &RoomId) -> Result<RoomOp, LinkError> {
             let reason = match token(args.take("reason")?)? {
                 "terms_changed" => VoidReason::TermsChanged,
                 "archived" => VoidReason::Archived,
+                "ended" if knows_archive(version) => VoidReason::Ended,
                 _ => return Err(LinkError::Malformed),
             };
             let mut changed = ChangedTerms::default();
@@ -1000,7 +1010,7 @@ fn decode_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
         version,
         room,
         to,
-        op: decode_op(op, &room)?,
+        op: decode_op(op, &room, version)?,
     })
 }
 
@@ -1132,6 +1142,7 @@ impl RoomOp {
                     json!(match reason {
                         VoidReason::TermsChanged => "terms_changed",
                         VoidReason::Archived => "archived",
+                        VoidReason::Ended => "ended",
                     }),
                 );
                 if !changed.is_empty() {

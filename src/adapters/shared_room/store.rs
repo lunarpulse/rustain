@@ -1032,16 +1032,19 @@ impl RoomStore {
     ) -> Result<VerifiedEntry, StoreError> {
         let _guard = self.begin()?;
         let author = signer.identity().peer_id.clone();
-        let (membership, join) = if author == self.genesis.entry().author {
-            (*self.room.as_hash(), None)
-        } else {
-            let member = self
-                .projected()
-                .current_member(&author)
-                .ok_or(StoreError::NotMember)?;
-            let join = member.joined.ok_or(StoreError::NotMember)?;
-            (*join.as_hash(), Some(join))
-        };
+        // The founder writes its own feed while its membership stands. After a `succession`, or
+        // a `leave` of an archived room, only a join it is invited to again gives it a feed.
+        let (membership, join) =
+            if author == self.genesis.entry().author && self.projected().creator_feed_open() {
+                (*self.room.as_hash(), None)
+            } else {
+                let member = self
+                    .projected()
+                    .current_member(&author)
+                    .ok_or(StoreError::NotMember)?;
+                let join = member.joined.ok_or(StoreError::NotMember)?;
+                (*join.as_hash(), Some(join))
+            };
         let key = FeedKey {
             author: author.clone(),
             membership,

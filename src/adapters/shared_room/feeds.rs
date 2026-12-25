@@ -20,7 +20,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::fold::{SetError, VerifiedSet};
-use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
+use super::object::{
+    CoopBody, EntryHash, FeedKey, JoinBody, RoomId, SuccessionBody, VerifiedEntry,
+};
 use super::profile::{
     FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_DEPS, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
     MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_PENDING_PER_AUTHOR, MAX_ROOM_BYTES,
@@ -108,8 +110,12 @@ pub(super) struct Feeds {
     pending_bytes: u64,
     per_feed: BTreeMap<FeedKey, Count>,
     total: Count,
-    /// The creator and every key a join on the creator's feed names: who may attest heads.
+    /// The creator and every key a join by an issuer names: who may attest heads.
     peers: BTreeSet<PeerId>,
+    /// Who may be the author of a join, structurally: the genesis author, the targets of held
+    /// `coop_appoint` and the successors of held `succession` entries an issuer wrote. Holding
+    /// the role is the fold's question; this only decides whose joins can start a feed.
+    issuers: BTreeSet<PeerId>,
 }
 
 impl Feeds {
@@ -130,6 +136,7 @@ impl Feeds {
         );
         let mut peers = BTreeSet::new();
         peers.insert(genesis.entry().author.clone());
+        let issuers = peers.clone();
         Ok(Self {
             limits,
             room: genesis.room_id(),
@@ -146,6 +153,7 @@ impl Feeds {
                 bytes: size,
             },
             peers,
+            issuers,
         })
     }
 
@@ -281,13 +289,13 @@ impl Feeds {
             }
         }
         if head.seq == 0 && head.kind != Kind::Genesis {
-            // A feed starts at a join of the creator's feed that names its author. While that
-            // join is not held the entry waits like for any missing cause.
+            // A feed starts at a join by an issuer that names its author. While that join is not
+            // held the entry waits like for any missing cause.
             match self.backed(&key) {
                 None => waiting = true,
                 Some(false) => {
                     return Err(StoreError::BadChain(
-                        "a feed starts at a join of the creator's feed that names its author",
+                        "a feed starts at a join by an issuer that names its author",
                     ));
                 }
                 Some(true) => {}
@@ -309,12 +317,12 @@ impl Feeds {
     }
 
     /// Whether the feed `key` stands on a join: `None` while the join its membership names is
-    /// not held, `Some(true)` for a `join` of the creator's feed that names the feed's author.
+    /// not held, `Some(true)` for a `join` by an issuer that names the feed's author.
     fn backed(&self, key: &FeedKey) -> Option<bool> {
         let join = self.set.get(&EntryHash::from_hash(key.membership))?;
         Some(
             join.entry().kind == Kind::Join
-                && join.feed_key() == self.creator
+                && self.issuers.contains(&join.entry().author)
                 && JoinBody::from_verified(&join.entry().body)
                     .is_ok_and(|body| body.acceptance.joiner == key.author),
         )
@@ -358,7 +366,14 @@ impl Feeds {
         Ok(())
     }
 
-    /// The entries some pending entry of the creator's feed waits on, and what those wait on in
+    /// Whether `entry` is an authority entry of an issuer: the creator's feed, or another
+    /// issuer's own authority kinds.
+    fn issuer_authority(&self, entry: &VerifiedEntry) -> bool {
+        entry.feed_key() == self.creator
+            || (self.issuers.contains(&entry.entry().author) && entry.entry().kind.is_authority())
+    }
+
+    /// The entries some pending authority entry of an issuer waits on, and what those wait on in
     /// turn: the causal dependencies that share the authority reserve.
     fn needed(&self) -> BTreeSet<EntryHash> {
         let mut needed = BTreeSet::new();
@@ -366,7 +381,7 @@ impl Feeds {
         while grew {
             grew = false;
             for (hash, entry) in &self.pending {
-                if entry.feed_key() == self.creator || needed.contains(hash) {
+                if self.issuer_authority(entry) || needed.contains(hash) {
                     let head = entry.entry();
                     for cause in head.prev.iter().chain(head.deps.iter()) {
                         grew |= needed.insert(*cause);
@@ -390,12 +405,12 @@ impl Feeds {
             && !self.pending.values().any(|other| leaves(other))
     }
 
-    /// Whether `entry` may use the reserve: it is on the creator's feed, it is the first
-    /// `leave` of a feed that stands on a join, or a pending creator entry waits on it. No
-    /// member can use up the room of a removal.
+    /// Whether `entry` may use the reserve: it is on the creator's feed, it is an authority kind
+    /// of an issuer, it is the first `leave` of a feed that stands on a join, or a pending
+    /// authority entry waits on it. No member can use up the room of a removal.
     fn claims_reserve(&self, entry: &VerifiedEntry) -> bool {
         let key = entry.feed_key();
-        if key == self.creator {
+        if self.issuer_authority(entry) {
             return true;
         }
         if entry.entry().kind == Kind::Leave
@@ -472,7 +487,6 @@ impl Feeds {
     pub(super) fn commit(&mut self, entry: VerifiedEntry, place: Place) -> Result<(), StoreError> {
         self.check(&entry)?;
         let key = entry.feed_key();
-        let on_creator_feed = key == self.creator;
         let hash = entry.hash();
         let size = line_size(&entry);
         let count = self.per_feed.entry(key.clone()).or_default();
@@ -486,11 +500,27 @@ impl Feeds {
                 self.off_chain.insert(hash);
             }
         }
-        if on_creator_feed
+        let by_issuer = self.issuers.contains(&entry.entry().author);
+        if by_issuer
             && entry.entry().kind == Kind::Join
             && let Ok(join) = JoinBody::from_verified(&entry.entry().body)
         {
             self.peers.insert(join.acceptance.joiner);
+        }
+        if by_issuer {
+            match entry.entry().kind {
+                Kind::CoopAppoint => {
+                    if let Ok(body) = CoopBody::from_value(&entry.entry().body) {
+                        self.issuers.insert(body.member);
+                    }
+                }
+                Kind::Succession => {
+                    if let Ok(body) = SuccessionBody::from_value(&entry.entry().body) {
+                        self.issuers.insert(body.successor);
+                    }
+                }
+                _ => {}
+            }
         }
         self.set
             .insert(entry)

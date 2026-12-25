@@ -61,7 +61,7 @@ use tokio_util::task::TaskTracker;
 
 use super::admission::{PermitScope, RoomPermit};
 use super::binding::{bound_room, check_session, scan};
-use super::fold::{EntryStatus, InviteState, MemberState, VerifiedSet, VoidReason, fold};
+use super::fold::{EntryStatus, InviteState, MemberState, Phase, VerifiedSet, VoidReason, fold};
 use super::invites::{
     BookError, Deadline, InviteBook, InviteRefusal, InviteVoid, Lapse, MAX_SENT, ReceivedState,
     SentState, StoredAnswer, StoredReceived, StoredRoster, StoredSent, StoredTerms,
@@ -485,6 +485,28 @@ fn proof_page(
     ))
 }
 
+/// How the card names the inviter: the creator's own declaration when the creator invites, and,
+/// when a co-operator does, the labels its roster line carries (the roster is display text, as
+/// the declaration is) over the creator's remaining declaration.
+fn inviter_of(
+    creator: &MemberDescriptor,
+    genesis: &VerifiedEntry,
+    from: &PeerId,
+    invite: &Invite,
+) -> MemberDescriptor {
+    if genesis.entry().author == *from {
+        return creator.clone();
+    }
+    match invite.roster.iter().find(|line| line.peer == *from) {
+        Some(line) => MemberDescriptor {
+            agent_name: line.agent_name.clone(),
+            operator_label: line.operator_label.clone(),
+            ..creator.clone()
+        },
+        None => creator.clone(),
+    }
+}
+
 /// The `invite` frame of the invite entry `invite` of this copy.
 fn invite_request(store: &RoomStore, invite: &EntryHash) -> Option<RoomRequest> {
     let entry = store.set().get(invite)?;
@@ -541,7 +563,10 @@ fn void_refusal(reason: VoidReason) -> Option<JoinRefusal> {
         VoidReason::TermsChanged(_) => Some(JoinRefusal::TermsChanged),
         VoidReason::RoomFull => Some(JoinRefusal::RoomFull),
         VoidReason::TooManyMemberships => Some(JoinRefusal::TooManyMemberships),
-        VoidReason::NotAuthority => Some(JoinRefusal::NotAuthority),
+        VoidReason::NotAuthority | VoidReason::CoopWithdrawn | VoidReason::Succeeded => {
+            Some(JoinRefusal::NotAuthority)
+        }
+        VoidReason::Archived => Some(JoinRefusal::Archived),
         _ => None,
     }
 }
@@ -684,7 +709,8 @@ impl RoomJoin {
     ///
     /// # Errors
     ///
-    /// Rooms are off, this host is not the room's creator or no current member, the target is
+    /// Rooms are off, this host is not the room's creator (or, in a room that has them, a
+    /// co-operator) or no current member, the room is archived or ended, the target is
     /// no current pairing or a member already, no place may be free, the book is full, the
     /// room is past what an invite can prove, or the invitee's host has rooms off.
     pub async fn offer(
@@ -734,8 +760,18 @@ impl RoomJoin {
                 if projection.current_member(&me).is_none() {
                     return Ok(Err(RoomRefusal::NotCurrentMember));
                 }
-                if projection.creator() != &me {
-                    return Ok(Err(RoomRefusal::NotCreator));
+                match projection.phase() {
+                    Phase::Active => {}
+                    Phase::Archived { .. } => return Ok(Err(RoomRefusal::RoomArchived)),
+                    Phase::Ended => return Ok(Err(RoomRefusal::RoomEnded)),
+                }
+                if !projection.may_invite_or_remove(&me) {
+                    // A room that has co-operators says so; the others keep their words.
+                    return Ok(Err(if store.profile().has(Kind::CoopAppoint) {
+                        RoomRefusal::NotCreatorOrCoop
+                    } else {
+                        RoomRefusal::NotCreator
+                    }));
                 }
                 if projection.current_member(to).is_some() {
                     return Ok(Err(RoomRefusal::AlreadyMember));
@@ -878,6 +914,7 @@ impl RoomJoin {
                 SentState::Voided(reason) => Decided::Refused(match reason {
                     InviteVoid::TermsChanged => JoinRefusal::TermsChanged,
                     InviteVoid::Archived => JoinRefusal::Archived,
+                    InviteVoid::Ended => JoinRefusal::Ended,
                 }),
                 SentState::Refused(reason) => Decided::Refused(reason.into()),
                 SentState::Expired => Decided::Refused(JoinRefusal::Expired),
@@ -982,7 +1019,16 @@ impl RoomJoin {
             if expired {
                 return self.refuse(store, invite, JoinRefusal::Expired, wall);
             }
-            if projection.current_member(&me).is_none() || projection.creator() != &me {
+            // The record's role of this host is read now, not when the invite was issued: a
+            // co-operator withdrawn since cannot confirm its own invite.
+            match projection.phase() {
+                Phase::Active => {}
+                Phase::Archived { .. } => {
+                    return self.refuse(store, invite, JoinRefusal::Archived, wall);
+                }
+                Phase::Ended => return self.refuse(store, invite, JoinRefusal::Ended, wall),
+            }
+            if projection.current_member(&me).is_none() || !projection.may_invite_or_remove(&me) {
                 return self.refuse(store, invite, JoinRefusal::NotAuthority, wall);
             }
             if acceptance.terms_digest != projection.terms().0.digest() {
@@ -1212,7 +1258,7 @@ impl RoomJoin {
             operator_label: operator,
             home_relay: None,
             own_limit,
-            supported_versions: (1..=Profile::HIGHEST_VERSION).collect(),
+            supported_versions: Profile::SUPPORTED.to_vec(),
         };
         let acceptance = sign_acceptance(
             &self.signer,
@@ -1458,11 +1504,14 @@ impl RoomJoin {
         if signed.kind != Kind::Invite
             || signed.room != Some(*room)
             || signed.v != version
-            || signed.author != genesis.entry().author
             || signed.author != *from
         {
             return Err(LinkRefusal::Malformed);
         }
+        // The creator signs the invite of a room of the first profile; a room with
+        // co-operators has invites of theirs too. Whether the signer held the authority is not
+        // for the invitee to judge: it reads nothing of the record before a valid join, and the
+        // join it gets carries the proof of the role, judged then.
         let body = InviteBody::from_value(&signed.body).map_err(malformed)?;
         let identity = self.signer.identity();
         if body.invitee != identity.peer_id || body.invitee_key != b64(&identity.public_key) {
@@ -1497,7 +1546,7 @@ impl RoomJoin {
                 topic: terms.topic,
                 budget: terms.budget,
             },
-            inviter: creation.creator,
+            inviter: inviter_of(&creation.creator, &genesis, from, invite),
             roster: invite
                 .roster
                 .iter()
@@ -2322,6 +2371,14 @@ impl RoomJoin {
                         changed |= self.set_sent(&sent.hash, SentState::Joined { join }, true);
                     } else if sent.deadline.expired(&now) {
                         changed |= self.set_sent(&sent.hash, SentState::Expired, true);
+                    } else if let Some(ended) = self.phase_void(sent) {
+                        // The room was archived or has no member left: the invite cannot
+                        // become a join, and the invitee is told which.
+                        let void = SentState::Voided(ended);
+                        if self.void_row(&sent.hash, void, ChangedTerms::default()) {
+                            changed = true;
+                            jobs.push(Job::Void(sent.hash));
+                        }
                     } else if let Some(moved) = self.terms_moved(sent) {
                         let void = SentState::Voided(InviteVoid::TermsChanged);
                         if self.void_row(&sent.hash, void, moved) {
@@ -2422,6 +2479,19 @@ impl RoomJoin {
                 held.changed = changed;
             })
             .unwrap_or(false)
+    }
+
+    /// Why `sent` can no longer become a join because of the room's phase, if it cannot. Always
+    /// `None` for a room of a profile that has no archive.
+    fn phase_void(&self, sent: &StoredSent) -> Option<InviteVoid> {
+        self.host
+            .read_room(&sent.room, |store| match store.projected().phase() {
+                Phase::Active => None,
+                Phase::Archived { .. } => Some(InviteVoid::Archived),
+                Phase::Ended => Some(InviteVoid::Ended),
+            })
+            .ok()
+            .flatten()
     }
 
     /// Which terms are no longer the ones `sent` was issued on, if any are. A change of the

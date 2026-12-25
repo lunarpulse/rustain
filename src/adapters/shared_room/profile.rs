@@ -7,8 +7,8 @@
 //! projection.
 
 use super::object::{
-    Actor, ChatBody, GenesisBody, InviteBody, JoinBody, ObjectError, RefusedBody, RemoveBody,
-    TermsBody, UnsignedEntry, check_leave_body, invalid,
+    Actor, ArchiveBody, ChatBody, CoopBody, GenesisBody, InviteBody, JoinBody, ObjectError,
+    RefusedBody, RemoveBody, SuccessionBody, TermsBody, UnsignedEntry, check_leave_body, invalid,
 };
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -70,6 +70,14 @@ pub enum Kind {
     Terms,
     Refused,
     Chat,
+    /// Profile 3: the creator makes a member a co-operator.
+    CoopAppoint,
+    /// Profile 3: the creator takes a co-operator's role back.
+    CoopWithdraw,
+    /// Profile 3: the creator hands the room to a current member and leaves.
+    Succession,
+    /// Profile 3: the creator ends the room's activity.
+    Archive,
 }
 
 impl Kind {
@@ -79,7 +87,16 @@ impl Kind {
     pub const fn is_authority(self) -> bool {
         matches!(
             self,
-            Self::Genesis | Self::Invite | Self::Join | Self::Leave | Self::Remove | Self::Terms
+            Self::Genesis
+                | Self::Invite
+                | Self::Join
+                | Self::Leave
+                | Self::Remove
+                | Self::Terms
+                | Self::CoopAppoint
+                | Self::CoopWithdraw
+                | Self::Succession
+                | Self::Archive
         )
     }
 
@@ -95,6 +112,10 @@ impl Kind {
             Self::Terms => "terms",
             Self::Refused => "refused",
             Self::Chat => "chat",
+            Self::CoopAppoint => "coop_appoint",
+            Self::CoopWithdraw => "coop_withdraw",
+            Self::Succession => "succession",
+            Self::Archive => "archive",
         }
     }
 }
@@ -111,6 +132,24 @@ const V1_KINDS: &[Kind] = &[
     Kind::Chat,
 ];
 
+/// Profile 3 (Story 28.8): everything of version 1, and the room outliving its creator.
+/// Profile 2 (Story 28.2) extends `chat` and adds kinds of its own; the profile that carries
+/// both is assembled when the two stories meet.
+const V3_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -120,7 +159,11 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 1;
+    pub const HIGHEST_VERSION: u16 = 3;
+
+    /// Every version this host implements, ascending: what a member declares it can serve.
+    /// Version 2 (Story 28.2) joins the list when that story's profile does.
+    pub const SUPPORTED: &'static [u16] = &[1, 3];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -132,6 +175,10 @@ impl Profile {
             1 => Ok(Self {
                 version,
                 kinds: V1_KINDS,
+            }),
+            3 => Ok(Self {
+                version,
+                kinds: V3_KINDS,
             }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
@@ -152,6 +199,12 @@ impl Profile {
     #[must_use]
     pub fn max_members(&self) -> usize {
         MAX_MEMBERS
+    }
+
+    /// Whether `kind` is one of this profile's.
+    #[must_use]
+    pub fn has(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
     }
 
     /// The kinds of this profile, and no others.
@@ -252,7 +305,31 @@ impl Profile {
                 }
                 ChatBody::from_value(body)?;
             }
+            Kind::CoopAppoint | Kind::CoopWithdraw => {
+                operator_only(entry)?;
+                CoopBody::from_value(body)?;
+            }
+            Kind::Succession => {
+                operator_only(entry)?;
+                SuccessionBody::from_value(body)?;
+            }
+            Kind::Archive => {
+                operator_only(entry)?;
+                ArchiveBody::from_value(body)?;
+            }
         }
         Ok(())
+    }
+}
+
+/// The authority kinds of profile 3 are written by the operator, never by the agent.
+fn operator_only(entry: &UnsignedEntry) -> Result<(), ObjectError> {
+    if entry.actor == Actor::Operator {
+        Ok(())
+    } else {
+        Err(invalid(
+            "actor",
+            "an authority entry is written by the operator",
+        ))
     }
 }

@@ -128,8 +128,9 @@ pub struct RouteAsk {
     /// The invite an invite, void, answer or join-result frame is about; `None` for any other
     /// frame.
     pub invite: Option<EntryHash>,
-    /// The frame is a push: the one frame a member that left may still send, to hand over its
-    /// `leave`.
+    /// The frame is the hand-over push: the one frame a member that left may still send, to
+    /// hand over its `leave` (or the `succession` that ended its membership), and the one a
+    /// host may send a member it removed, to hand over the `remove`.
     pub handover: bool,
 }
 
@@ -148,7 +149,7 @@ impl RouteAsk {
             room: request.room,
             to: request.to.clone(),
             invite,
-            handover: matches!(request.op, RoomOp::Push { .. }),
+            handover: false,
         }
     }
 }
@@ -357,12 +358,32 @@ impl RoomLink {
     ///
     /// Rooms are off, or the room, the members or the route do not allow it.
     pub async fn route(&self, request: &RoomRequest) -> Result<RoomRoute, SendError> {
+        self.route_as(request, false).await
+    }
+
+    /// The route of a hand-over: the push of the entry that ends this host's membership (its
+    /// `leave` or `succession`) or of the `remove` it wrote, which a host may send when it is no
+    /// member, or to a member it removed.
+    pub(super) async fn route_handover(
+        &self,
+        request: &RoomRequest,
+    ) -> Result<RoomRoute, SendError> {
+        self.route_as(request, matches!(request.op, RoomOp::Push { .. }))
+            .await
+    }
+
+    async fn route_as(
+        &self,
+        request: &RoomRequest,
+        handover: bool,
+    ) -> Result<RoomRoute, SendError> {
         if !(self.enabled)() {
             return Err(SendError::RoomsOff);
         }
         let routes = Arc::clone(&self.routes);
         let local = self.local.clone();
-        let ask = RouteAsk::of(request);
+        let mut ask = RouteAsk::of(request);
+        ask.handover = handover;
         tokio::task::spawn_blocking(move || routes.route(&ask, &local))
             .await
             .map_err(|_| SendError::StoreUnavailable)?
@@ -387,7 +408,23 @@ impl RoomLink {
         if matches!(request.op, RoomOp::Entries { .. }) {
             return self.send_page(route, request).await;
         }
-        self.deliver(route, request).await
+        self.deliver(route, request, false).await
+    }
+
+    /// Send the push [`Self::route_handover`] routed.
+    ///
+    /// # Errors
+    ///
+    /// See [`SendError`].
+    pub(super) async fn send_handover(
+        &self,
+        route: &RoomRoute,
+        request: RoomRequest,
+    ) -> Result<RoomReply, SendError> {
+        if request.to != route.peer || !matches!(request.op, RoomOp::Push { .. }) {
+            return Err(SendError::StaleRoute);
+        }
+        self.deliver(route, request, true).await
     }
 
     /// Send a page of history. At most one page goes to each (room, asker) at a time: a page
@@ -413,7 +450,7 @@ impl RoomLink {
             pages.insert(key.clone(), PageSlot::default());
         }
         let mut claim = Claim::new(&self.pages, key.clone());
-        let mut sent = self.deliver(route, request).await;
+        let mut sent = self.deliver(route, request, false).await;
         loop {
             let next = {
                 let mut pages = self.pages.lock();
@@ -428,7 +465,7 @@ impl RoomLink {
                 }
             };
             sent = match self.route(&next).await {
-                Ok(route) => self.deliver(&route, next).await,
+                Ok(route) => self.deliver(&route, next, false).await,
                 Err(error) => Err(error),
             };
         }
@@ -439,8 +476,9 @@ impl RoomLink {
         &self,
         route: &RoomRoute,
         request: RoomRequest,
+        handover: bool,
     ) -> Result<RoomReply, SendError> {
-        if self.route(&request).await? != *route {
+        if self.route_as(&request, handover).await? != *route {
             return Err(SendError::StaleRoute);
         }
         let lane = self.lane(route.peer());
@@ -691,7 +729,25 @@ fn resolve(
             return Err(SendError::NotMember);
         }
     }
-    let (key, relay) = if let Some(member) = projection.current_member(&ask.to) {
+    // A member this host removed is still owed the `remove` and what leads to it.
+    let target = projection.current_member(&ask.to).or_else(|| {
+        if !ask.handover {
+            return None;
+        }
+        projection
+            .members()
+            .iter()
+            .rev()
+            .find(|member| member.peer == ask.to)
+            .filter(|member| match member.state {
+                MemberState::Removed { entry } => store
+                    .set()
+                    .get(&entry)
+                    .is_some_and(|held| held.entry().author == *local),
+                _ => false,
+            })
+    });
+    let (key, relay) = if let Some(member) = target {
         let (key, recorded) = recorded(store, member).ok_or(SendError::NoRoute)?;
         (key, paired.or(recorded))
     } else {

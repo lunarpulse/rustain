@@ -665,7 +665,9 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::Pair(payload) => pair_rail(payload.rail),
             DecisionSubject::PeerMessage(_) => peer_message_rail(),
             DecisionSubject::RoomsOn(_) => super::room::rooms_on_rail(),
-            DecisionSubject::RoomConfirm(_) => item.kind.rail(),
+            DecisionSubject::RoomConfirm(payload) => {
+                super::room::confirm_rail_of(payload, item.kind)
+            }
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind

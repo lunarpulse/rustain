@@ -728,6 +728,74 @@ impl RefusedBody {
     }
 }
 
+/// The body of `coop_appoint` and `coop_withdraw` (profile 3): the member whose co-operator
+/// role the creator grants or takes back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoopBody {
+    pub member: PeerId,
+}
+
+impl CoopBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{member}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a co-operator body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of `succession` (profile 3): the current member who becomes the creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessionBody {
+    pub successor: PeerId,
+}
+
+impl SuccessionBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{successor}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a succession body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of `archive` (profile 3): exactly `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveBody {}
+
+impl ArchiveBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "an archive has no fields")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
 /// The body of a v1 `chat`: text only. No addressing, no model delivery, no wake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

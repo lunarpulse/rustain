@@ -245,6 +245,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
+        coop: false,
     }
 }
 
@@ -274,6 +275,10 @@ fn in_a_room(state: &mut TuiState, you: u8) {
                 sent: Vec::new(),
                 posts: Vec::new(),
                 voids: Vec::new(),
+                phase: Default::default(),
+                restored: Vec::new(),
+                standing: Default::default(),
+                unreachable: Vec::new(),
             }),
         },
     });

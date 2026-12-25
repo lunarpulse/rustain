@@ -13,8 +13,8 @@
 //! a card that folds or a record that grows leaves them on the same entry.
 
 use crate::adapters::shared_room::{
-    EntryHash, EntryKind, MemberStateView, MemberView, OutcomeView, PostView, RefusalReason,
-    RoomView, VoidWhy,
+    EntryHash, EntryKind, MemberStateView, MemberView, OutcomeView, PhaseView, PostView,
+    RefusalReason, RoomView, VoidWhy,
 };
 use crate::adapters::tui::text_geometry as geom;
 use crate::domain::models::PeerId;
@@ -336,6 +336,8 @@ pub(crate) fn label_of(view: &RoomView, post: &PostView) -> String {
     let mut tags = vec![declared(&member.operator_label)];
     if member.creator {
         tags.push("creator".to_owned());
+    } else if member.coop {
+        tags.push("co-operator".to_owned());
     } else if member
         .introduced_by
         .as_ref()
@@ -356,6 +358,9 @@ fn void_words(why: VoidWhy) -> &'static str {
         VoidWhy::Removed => "its sender was removed",
         VoidWhy::Left => "its sender had left",
         VoidWhy::Equivocated => "its sender signed two branches",
+        VoidWhy::CoopWithdrawn => "its sender's role as co-operator was withdrawn",
+        VoidWhy::Succeeded => "its sender no longer holds that authority",
+        VoidWhy::Archived => "because of the archive",
         _ => "not accepted",
     }
 }
@@ -553,7 +558,8 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, width: usize) -> Record {
     let creator = view
         .members
         .iter()
-        .any(|member| member.creator && member.peer == view.you);
+        .any(|member| (member.creator || member.coop) && member.peer == view.you)
+        || !matches!(view.phase, PhaseView::Active);
     if creator {
         for void in view
             .voids

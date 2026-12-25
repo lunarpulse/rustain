@@ -123,7 +123,7 @@ def room_of_three(run, with_observers=True):
         settled_invite(writers[who], 24)
         accept(writers[who], limit)
     for who in (MINA, JOON):
-        _wait(lambda who=who: row_with(writers[KIRA], DECLARED[who][1]), f"{who} joined", 60)
+        _wait(lambda who=who: row_with(writers[KIRA], f"[{DECLARED[who][2]}]"), f"{who} joined", 60)
     return writers, observers
 
 
@@ -163,15 +163,8 @@ def test_three_join(monkeypatch, short_root, width, height):
                     [run.alias(MINA), run.alias(JOON)])
         assert "Create and invite 2" in flat(_screen_of(kira))
         submit_form(kira)
-        if roomy:
-            refused = seen(kira, "Your own limit needs tokens or money.", "the own-limit refusal")
-            assert "Room > New room" in refused and "Room > auth-flow" not in refused
-        else:
-            # The refusal line is above the fold with the picker focused: the witness is that
-            # nothing was created and the form still holds what was typed.
-            time.sleep(2.5)
-            screen = flat(_screen_of(kira))
-            assert "Room > auth-flow" not in screen and "Create and invite 2" in screen, screen
+        refused = seen(kira, "Your own limit needs tokens or money.", "the own-limit refusal")
+        assert "Room > auth-flow" not in refused and "Create and invite 2" in flat(refused)
         kira.send(SHIFT_TAB)  # from the picker back to the tokens of the own limit
         type_into(kira, "50k")
         submit_form(kira)
@@ -208,7 +201,10 @@ def test_three_join(monkeypatch, short_root, width, height):
         accept(mina, "30k")
         assert "Inspector: Room" not in _screen_of(mina), "accepting leaves the Stage alone"
         assert "draft for mina" in flat(_screen_of(mina)), "the draft survived the arrival"
-        seen(kira, "mina-agent", "Mina's join on Kira's screen")
+        if roomy:
+            _wait(lambda: row_with(kira, f"[{DECLARED[MINA][2]}]"), "Mina's join on Kira's screen", 60)
+        else:  # the members block is taller than 16 rows; the chip line says it
+            absent(kira, f"{run.alias(MINA)} (invited)", "Mina's join on Kira's screen", 60)
 
         settled_invite(joon, height)
         accept(joon, "20k")
@@ -220,15 +216,15 @@ def test_three_join(monkeypatch, short_root, width, height):
             if not roomy:
                 continue  # the block is taller than 16 rows; its rows scroll out of sight
             _wait(lambda who=who: all(
-                row_with(writers[who], agent) for _, agent, _ in DECLARED.values()),
+                row_with(writers[who], f"[{domain}]") for _, _, domain in DECLARED.values()),
                 f"{who}'s list of three", 60)
             rows = "\n".join(members_rows(writers[who]))
             for operator, agent, domain in DECLARED.values():
-                assert agent in rows and operator in rows, (who, rows)
+                assert f"[{domain}]" in rows and operator in rows, (who, rows)
         for who in (KIRA, MINA, JOON):
             observer = observers[who]
-            reopen_door(observer)
-            assert f"Room > {ROOM}" in flat(_screen_of(observer))
+            ensure_door(observer)
+            seen(observer, f"Room > {ROOM}", f"the room on {who}'s observer without reopening")
             observer_is_inert(observer)
 
 
@@ -452,13 +448,13 @@ def test_price(monkeypatch, short_root, budget, joins):
                 time.sleep(0.7)
             assert "Decision: Room invite" in flat(_screen_of(mina)), "y decided a blocked card"
             time.sleep(1.0)
-            assert not row_with(kira, "mina-agent"), "Mina joined a money budget"
+            assert not row_with(kira, f"[{DECLARED[MINA][2]}]"), "Mina joined a money budget"
             waiting = row_with(kira, "invited, waiting")
             assert waiting and run.alias(MINA) in waiting, waiting
             # A money limit is refused on the card too; a token limit is no way around it.
             return
         accept(mina, "30k")
-        _wait(lambda: row_with(kira, "mina-agent"), "Mina's join", 60)
+        _wait(lambda: row_with(kira, f"[{DECLARED[MINA][2]}]"), "Mina's join", 60)
 
 
 # ── R1: leave; R2: the record, its labels and its audiences ──────────────────────────────────
@@ -487,12 +483,16 @@ def test_leave(monkeypatch, short_root):
         writers, observers = room_of_three(run)
         kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
 
-        # No creator vote and no creator leave: `L` on Kira's own door opens no confirmation.
+        # A creator of a room that has succession is asked whom to leave it to, and `n` stays:
+        # nothing is written. (Story 28.8: before it, `L` opened nothing.)
         ensure_door(kira)
         kira.send("L")
-        time.sleep(0.9)
+        asked = seen(kira, "Decision:", "the creator's successor question")
+        assert "Leave auth-flow for good?" in flat(asked), asked
+        time.sleep(0.8)
+        _press_until(kira, "n", lambda screen: "Decision:" not in screen, "the stay")
         after = flat(_screen_of(kira))
-        assert "Decision:" not in after and f"Room > {ROOM}" in after, after
+        assert f"Room > {ROOM}" in after, after
         assert row_with(kira, "kira-agent") and "left the room" not in "\n".join(members_rows(kira))
         kira.send("x")  # the selected row is hers
         time.sleep(0.9)
@@ -507,7 +507,7 @@ def test_leave(monkeypatch, short_root):
         _press_until(mina, "y", lambda s: "Decision:" not in s, "the confirmed leave")
         fresh_row(kira, "left the room", "Kira's list shows the leave")
         assert "Decision:" not in flat(_screen_of(kira)), "Kira had no vote to cast"
-        copy = flat(_screen_of(ensure_door(mina)))
+        copy = flat(ensure_door(mina))
         assert f"Room > {ROOM}" in copy, "the read-only copy stays"
         assert "Left: you left this room. This copy is read-only." in copy, copy
         assert "left the room" in "\n".join(members_rows(mina))
@@ -580,6 +580,88 @@ def test_a_text_of_another_member_is_data_and_each_audience_reads_its_own(monkey
         before = selected_body()
         assert before, _screen_of(joon)
         say(kira, "a later entry")
-        seen(kira, "a later entry", "Kira's own later entry", 30)
-        seen(joon, "a later entry", "the later entry")
+        # The box shows what fits; the count of the folded run says the entry arrived.
+        seen(kira, "(you): 3 entries", "Kira's own later entry", 30)
+        seen(joon, "Kira, creator): 3 entries", "the later entry", 60)
         assert selected_body() == before, (before, _screen_of(joon))
+
+
+def open_remove_card(kira, who):
+    """Select `who` in Kira's members block and press `x`; the card names the member."""
+    ensure_door(kira)
+    members_rows(kira)
+    marker = f"[{DECLARED[who][2]}]"
+    for _ in range(4):
+        selected = next((row for row in members_rows(kira) if row.startswith("> ")), "")
+        if marker in selected:
+            break
+        kira.send("j")
+        time.sleep(0.3)
+    assert marker in selected, selected
+    kira.send("x")
+    card = flat(seen(kira, "Decision:", "the remove card"))
+    assert re.search(rf"Remove \S+ \({DECLARED[who][0]}", card), card
+    assert "from auth-flow?" in card and "[y] Remove" in card and "[n] Keep" in card, card
+    return card
+
+
+@MARK
+def test_remove(monkeypatch, short_root):
+    """Kira removes Mina with the card; Joon sees it; Mina's copy is read-only; a post of
+    Mina's that crossed the removal is refused by Kira's host, and Kira reads it."""
+    with scenario(monkeypatch, short_root, "remove") as run:
+        writers, observers = room_of_three(run)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+        card = open_remove_card(kira, MINA)
+
+        # Mina has a draft open when the removal is confirmed; her Enter follows at once.
+        ensure_door(mina)
+        mina.send("r")
+        time.sleep(0.3)
+        type_into(mina, "from the removed member")
+        time.sleep(0.8)
+        kira.send("y")
+        mina.send(ENTER)
+        absent(kira, "Decision:", "the card closed")
+
+        fresh_row(kira, "removed from the room", "Kira's list shows the removal")
+        row = fresh_row(joon, "removed from the room", "Joon sees the removal")
+        assert "mina-agent" in row, row
+        copy = flat(_wait(lambda: _screen_of(mina) if "Removed:" in flat(_screen_of(mina)) else None,
+                          "Mina's read-only copy", 60))
+        assert "Removed: Kira removed your agent. This copy is read-only." in copy, copy
+        assert "[r] Say" not in copy
+        # If the post got out before the removal reached Mina, Kira's host refused it.
+        if "Not sent" not in copy:
+            ensure_door(kira)
+            _wait(lambda: re.search(r"A post from .* was refused: not a member\.",
+                                    flat(_screen_of(kira))),
+                  "Kira reads the refusal of the post", 60)
+        assert run.peers_of(JOON) == [run.alias(KIRA)]
+
+
+@MARK
+def test_a_member_away_when_removed_finds_a_read_only_copy(monkeypatch, short_root):
+    """Mina's daemon is stopped, Joon posts, Kira removes Mina; when Mina's daemon starts again
+    her copy is read-only and the session is free."""
+    import os
+    import signal
+    with scenario(monkeypatch, short_root, "remove-away") as run:
+        writers, _ = room_of_three(run, with_observers=False)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+        mina.stop()
+        os.killpg(run.hq.daemon.pid, signal.SIGTERM)
+        run.hq.daemon.wait(timeout=60)
+        ensure_door(joon)
+        say(joon, "posted while Mina was away")
+        open_remove_card(kira, MINA)
+        time.sleep(0.8)
+        _press_until(kira, "y", lambda s: "Decision:" not in s, "the removal confirmed")
+        fresh_row(kira, "removed from the room", "Kira's list shows the removal")
+        run._daemon(run.hq)
+        mina = run.front(MINA)
+        open_door(mina)
+        copy = flat(_wait(lambda: _screen_of(mina) if "Removed:" in flat(_screen_of(mina)) else None,
+                          "Mina's read-only copy after her daemon came back", 120))
+        assert "Removed: Kira removed your agent. This copy is read-only." in copy, copy
+        assert "[r] Say" not in copy and "[L] Leave" not in copy, copy

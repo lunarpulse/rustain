@@ -12,28 +12,29 @@
 //!    entries of every feed lie in its causal past. "E is in X's past" is then one comparison.
 //! 2. **Equivocation.** Two entries with one feed and one `seq` are a fork. From the lowest fork
 //!    `seq` of a feed, every entry of that feed is void.
-//! 3. **Stratum 1, the creator's feed.** It is linear, so the fold walks it in `seq` order with a
-//!    running state: the terms, the invites, the memberships. `terms` voids every open invite;
-//!    a `join` is valid only for an open invite, with an acceptance that saw the current terms
-//!    and with room for one more member; a `remove` ends the membership of a current member;
-//!    removal of the creator and a creator `leave` are void.
-//! 4. **Stratum 4, member feeds.** An entry of a member is judged against stratum 1 with the
-//!    three causal cases of AD-2802: in the past of the invalidating entry it stays valid,
+//! 3. **Strata 1 to 3, the authority walk** ([`super::fold_authority`]). In version 1 the
+//!    creator's feed is linear, so the walk is that feed in `seq` order with a running state:
+//!    the terms, the invites, the memberships. `terms` voids every open invite; a `join` is
+//!    valid only for an open invite, with an acceptance that saw the current terms and with
+//!    room for one more member; a `remove` ends the membership of a current member; removal of
+//!    the creator and a creator `leave` are void. A profile with co-operators, succession and
+//!    archive walks every authority entry in room order against the roles its causal past held.
+//! 4. **Stratum 4, member feeds.** An entry of a member is judged against the strata above with
+//!    the three causal cases of AD-2802: in the past of the invalidating entry it stays valid,
 //!    concurrent with it it is void, after it it is void because the membership ended. A
 //!    rejoin is a new join and so a new feed; it never revives the old one.
 //!
-//! Version 1 has one authority holder, the creator, so strata 2 and 3 are empty. `refused`
-//! entries are collected as evidence and never feed back into any of the steps above.
+//! `refused` entries are collected as evidence and never feed back into any of the steps above.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
 use super::evidence::{Evidence, Link, VerifiedHeads};
+use super::fold_authority::{self as authority, Effect, InviteSlot, Walked};
+use super::fold_graph::{Body, Graph};
 use super::object::{
-    Actor, ChatBody, EntryHash, FeedKey, GenesisBody, Hash32, InviteBody, JoinBody,
-    MemberDescriptor, RefusalReason, RefusedBody, RemoveBody, RoomId, Terms, TermsBody,
+    Actor, EntryHash, GenesisBody, Hash32, MemberDescriptor, RefusalReason, RoomId, Terms,
     VerifiedEntry,
 };
 use super::profile::{Kind, Profile};
@@ -58,9 +59,9 @@ pub const MAX_STATEMENTS_PER_ATTESTER: usize = 4;
 #[derive(Clone, Debug)]
 pub struct VerifiedSet {
     room: RoomId,
-    genesis: VerifiedEntry,
-    terms: Terms,
-    creator: MemberDescriptor,
+    pub(super) genesis: VerifiedEntry,
+    pub(super) terms: Terms,
+    pub(super) creator: MemberDescriptor,
     entries: BTreeMap<EntryHash, VerifiedEntry>,
     heads: BTreeMap<PeerId, Vec<VerifiedHeads>>,
 }
@@ -265,6 +266,14 @@ pub enum VoidReason {
     /// The room has already had as many memberships as one head statement can name
     /// (`MAX_MEMBERSHIPS`), whoever of them is still in it.
     TooManyMemberships,
+    /// A co-operator's entry that the withdrawal of the role precedes or is concurrent with.
+    CoopWithdrawn,
+    /// A creator-only entry of a former creator, after its `succession` or concurrent with it.
+    Succeeded,
+    /// An entry that the `archive` precedes or is concurrent with.
+    Archived,
+    /// A `succession` that names the creator itself or someone who is not a current member.
+    NotSuccessor,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.
@@ -281,18 +290,18 @@ pub enum EntryStatus {
     Void(Void),
 }
 
-fn void(reason: VoidReason, by: Option<EntryHash>) -> EntryStatus {
+pub(super) fn void(reason: VoidReason, by: Option<EntryHash>) -> EntryStatus {
     EntryStatus::Void(Void { reason, by })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberState {
     Current,
-    /// Ended by the member's own `leave`.
+    /// Ended by the member's own `leave`, or, for a creator, by its `succession`.
     Left {
         entry: EntryHash,
     },
-    /// Ended by the creator's `remove`.
+    /// Ended by a creator's or co-operator's `remove`.
     Removed {
         entry: EntryHash,
     },
@@ -380,12 +389,60 @@ pub struct Equivocation {
     pub entries: [EntryHash; 2],
 }
 
+/// What a current member may do in the room (AD-2802).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Holds the creator's authority: the founder, or the successor of a valid `succession`.
+    Creator,
+    /// Appointed by the creator; may invite and remove, and nothing else.
+    CoOperator,
+    Member,
+}
+
+/// Where the room stands in its life (E28-FR-04, FR-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Active,
+    /// The creator archived the room; the read-only copies remain.
+    Archived {
+        entry: EntryHash,
+    },
+    /// No member holds a place any more.
+    Ended,
+}
+
+/// A member a removal voided: the remover's role was withdrawn at the same time (AD-2802).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restoration {
+    pub member: PeerId,
+    /// The removal that is void.
+    pub removal: EntryHash,
+    pub removed_by: PeerId,
+    /// The `coop_withdraw` that voided it.
+    pub withdrawal: EntryHash,
+}
+
+/// A valid appointment or withdrawal of a co-operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleChange {
+    pub entry: EntryHash,
+    pub by: PeerId,
+    pub member: PeerId,
+    /// `true` for `coop_appoint`, `false` for `coop_withdraw`.
+    pub appointed: bool,
+}
+
 /// The room as every host holding the same entries sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Projection {
     room: RoomId,
     version: u16,
     creator: PeerId,
+    /// Co-operators, each with the membership they were appointed to.
+    coops: BTreeMap<PeerId, Hash32>,
+    archive: Option<EntryHash>,
+    role_changes: Vec<RoleChange>,
+    restorations: Vec<Restoration>,
     terms: Terms,
     terms_entry: EntryHash,
     members: Vec<Member>,
@@ -409,9 +466,69 @@ impl Projection {
         self.version
     }
 
+    /// Who holds the creator's authority: the founder until a valid `succession`, then each
+    /// successor.
     #[must_use]
     pub fn creator(&self) -> &PeerId {
         &self.creator
+    }
+
+    /// What `peer` is in the room; `None` unless it is a current member.
+    #[must_use]
+    pub fn role_of(&self, peer: &PeerId) -> Option<Role> {
+        let member = self.current_member(peer)?;
+        Some(if *peer == self.creator {
+            Role::Creator
+        } else if self.coops.get(peer) == Some(&member.membership) {
+            Role::CoOperator
+        } else {
+            Role::Member
+        })
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        if self.places_held() == 0 {
+            Phase::Ended
+        } else if let Some(entry) = self.archive {
+            Phase::Archived { entry }
+        } else {
+            Phase::Active
+        }
+    }
+
+    /// Whether `peer` is a current member of a room that is still active.
+    #[must_use]
+    pub fn acts(&self, peer: &PeerId) -> bool {
+        self.current_member(peer).is_some() && self.phase() == Phase::Active
+    }
+
+    /// Whether `peer` acts and holds the creator's or a co-operator's authority.
+    #[must_use]
+    pub fn may_invite_or_remove(&self, peer: &PeerId) -> bool {
+        self.acts(peer) && matches!(self.role_of(peer), Some(Role::Creator | Role::CoOperator))
+    }
+
+    /// Whether the founder's own feed still takes entries: its membership has not ended.
+    /// The founder's membership ends with its `succession` or its `leave` of an archived room;
+    /// from then on a founder who is invited again writes on a new feed.
+    #[must_use]
+    pub fn creator_feed_open(&self) -> bool {
+        self.members
+            .first()
+            .is_some_and(|founder| founder.state == MemberState::Current)
+    }
+
+    /// The members a void removal gives back, in room order.
+    #[must_use]
+    pub fn restorations(&self) -> &[Restoration] {
+        &self.restorations
+    }
+
+    /// Every valid appointment and withdrawal, in the order of the chain.
+    #[must_use]
+    pub fn role_changes(&self) -> &[RoleChange] {
+        &self.role_changes
     }
 
     /// The terms in force, and the entry that set them (the genesis until a `terms` entry).
@@ -497,387 +614,25 @@ impl Projection {
     }
 }
 
-// ── the graph ────────────────────────────────────────────────────────────────────────────────
-
-enum Body {
-    Genesis,
-    Invite(InviteBody),
-    Join(JoinBody),
-    Leave,
-    Remove(RemoveBody),
-    Terms(TermsBody),
-    Refused(RefusedBody),
-    Chat(ChatBody),
-}
-
-impl Body {
-    fn parse(entry: &VerifiedEntry) -> Option<Self> {
-        let body = &entry.entry().body;
-        match entry.entry().kind {
-            Kind::Genesis => Some(Self::Genesis),
-            Kind::Invite => InviteBody::from_value(body).ok().map(Self::Invite),
-            Kind::Join => JoinBody::from_verified(body).ok().map(Self::Join),
-            Kind::Leave => Some(Self::Leave),
-            Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
-            Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
-            Kind::Refused => RefusedBody::from_value(body).ok().map(Self::Refused),
-            Kind::Chat => ChatBody::from_value(body).ok().map(Self::Chat),
-        }
-    }
-
-    /// Whether the entry claims authority only the creator holds in version 1.
-    fn is_authority(&self) -> bool {
-        matches!(
-            self,
-            Self::Invite(_) | Self::Join(_) | Self::Remove(_) | Self::Terms(_)
-        )
-    }
-}
-
-struct Node<'a> {
-    entry: &'a VerifiedEntry,
-    hash: EntryHash,
-    seq: u64,
-    feed: usize,
-    body: Body,
-}
-
-/// The creator's feed is always feed 0.
-const CREATOR_FEED: usize = 0;
-
-/// The projected entries with their causal structure.
-struct Graph<'a> {
-    nodes: Vec<Node<'a>>,
-    feeds: Vec<FeedKey>,
-    feed_ids: BTreeMap<FeedKey, usize>,
-    by_hash: BTreeMap<EntryHash, usize>,
-    /// Node indexes of the projected entries in room order: causal, ties by hash.
-    order: Vec<usize>,
-    /// Position of each node in `order`; `None` for one that is not projected.
-    pos: Vec<Option<usize>>,
-    /// The lowest `seq` of a creator entry that has the node in its causal past, if any. Every
-    /// causal question the fold asks is about a creator entry, so this one integer per entry
-    /// answers all of them.
-    reach: Vec<Option<u64>>,
-    /// The lowest `seq` at which each feed forked, and the two entries that prove it.
-    fork: Vec<Option<(u64, [EntryHash; 2])>>,
-    /// The earliest `leave` of each member feed, on any branch: the entry a state names.
-    first_leave: Vec<Option<(u64, usize)>>,
-    /// The lowest `reach` over every projected `leave` of each member feed: the first creator
-    /// entry that has any of them in its past.
-    leave_reach: Vec<Option<u64>>,
-    /// Whether a member feed has a `leave` below its fork (or no fork): one every creator
-    /// entry written from a copy that holds it cites, because `deps` name the chain's head.
-    ordinary_leave: Vec<bool>,
-    excluded: Vec<EntryHash>,
-}
-
-impl<'a> Graph<'a> {
-    fn build(set: &'a VerifiedSet, profile: Profile) -> Self {
-        let mut nodes: Vec<Node<'a>> = Vec::new();
-        let mut by_hash = BTreeMap::new();
-        let mut feeds = vec![set.genesis.feed_key()];
-        let mut feed_ids = BTreeMap::new();
-        feed_ids.insert(set.genesis.feed_key(), CREATOR_FEED);
-        let mut excluded = Vec::new();
-        for entry in set.iter() {
-            let head = entry.entry();
-            let known = head.kind == Kind::Genesis
-                || (head.v == profile.version() && profile.kinds().contains(&head.kind));
-            let Some(body) = known.then(|| Body::parse(entry)).flatten() else {
-                excluded.push(entry.hash());
-                continue;
-            };
-            let key = entry.feed_key();
-            let feed = match feed_ids.get(&key) {
-                Some(&feed) => feed,
-                None => {
-                    let feed = feeds.len();
-                    feeds.push(key.clone());
-                    feed_ids.insert(key, feed);
-                    feed
-                }
-            };
-            by_hash.insert(entry.hash(), nodes.len());
-            nodes.push(Node {
-                entry,
-                hash: entry.hash(),
-                seq: head.seq,
-                feed,
-                body,
-            });
-        }
-
-        // Resolve causes. A cause that is missing, excluded, or not what the entry says it is
-        // (another feed for `prev`, the same feed for a dependency) leaves the entry out.
-        let count = nodes.len();
-        let mut sound = vec![true; count];
-        let mut prev: Vec<Option<usize>> = vec![None; count];
-        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); count];
-        for (index, node) in nodes.iter().enumerate() {
-            let head = node.entry.entry();
-            if let Some(cause) = &head.prev {
-                match by_hash.get(cause) {
-                    Some(&found)
-                        if nodes[found].feed == node.feed && nodes[found].seq + 1 == node.seq =>
-                    {
-                        prev[index] = Some(found);
-                    }
-                    _ => sound[index] = false,
-                }
-            }
-            for cause in &head.deps {
-                match by_hash.get(cause) {
-                    Some(&found) if nodes[found].feed != node.feed => deps[index].push(found),
-                    _ => sound[index] = false,
-                }
-            }
-        }
-
-        // Room order: Kahn's algorithm, always taking the ready entry with the lowest hash.
-        let mut waiting = vec![0usize; count];
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
-        for index in 0..count {
-            if !sound[index] {
-                continue;
-            }
-            for &cause in prev[index].iter().chain(deps[index].iter()) {
-                waiting[index] += 1;
-                children[cause].push(index);
-            }
-        }
-        let mut ready = BinaryHeap::new();
-        for index in 0..count {
-            if sound[index] && waiting[index] == 0 {
-                ready.push(Reverse((nodes[index].hash, index)));
-            }
-        }
-        let mut order = Vec::with_capacity(count);
-        let mut pos = vec![None; count];
-        while let Some(Reverse((_, index))) = ready.pop() {
-            pos[index] = Some(order.len());
-            order.push(index);
-            for &child in &children[index] {
-                waiting[child] -= 1;
-                if waiting[child] == 0 {
-                    ready.push(Reverse((nodes[child].hash, child)));
-                }
-            }
-        }
-        for (index, node) in nodes.iter().enumerate() {
-            if pos[index].is_none() {
-                excluded.push(node.hash);
-            }
-        }
-        excluded.sort();
-
-        // The first creator entry that sees each entry, found by walking room order backwards:
-        // every effect is done before its causes.
-        let mut reach: Vec<Option<u64>> = vec![None; count];
-        for &index in order.iter().rev() {
-            if nodes[index].feed == CREATOR_FEED {
-                let own = nodes[index].seq;
-                reach[index] = Some(reach[index].map_or(own, |known| known.min(own)));
-            }
-            if let Some(seen) = reach[index] {
-                for &cause in prev[index].iter().chain(deps[index].iter()) {
-                    reach[cause] = Some(reach[cause].map_or(seen, |known| known.min(seen)));
-                }
-            }
-        }
-        let width = feeds.len();
-
-        // Forks: two projected entries in one slot. The lowest slot of a feed is where it
-        // forked; the two lowest hashes there are the proof.
-        let mut slots: Vec<(usize, u64, EntryHash)> = order
-            .iter()
-            .map(|&index| (nodes[index].feed, nodes[index].seq, nodes[index].hash))
-            .collect();
-        slots.sort();
-        let mut fork: Vec<Option<(u64, [EntryHash; 2])>> = vec![None; width];
-        for pair in slots.windows(2) {
-            let (first, second) = (&pair[0], &pair[1]);
-            if first.0 == second.0 && first.1 == second.1 && fork[first.0].is_none() {
-                fork[first.0] = Some((first.1, [first.2, second.2]));
-            }
-        }
-
-        // A projected `leave` ends the membership on whichever branch of a fork it stands: the
-        // earliest by `seq`, then by hash. A member never comes back by equivocating.
-        let mut first_leave: Vec<Option<(u64, usize)>> = vec![None; width];
-        let mut leave_reach: Vec<Option<u64>> = vec![None; width];
-        let mut ordinary_leave = vec![false; width];
-        for &index in &order {
-            let node = &nodes[index];
-            if matches!(node.body, Body::Leave) && node.feed != CREATOR_FEED {
-                if let Some(first) = reach[index] {
-                    let known = leave_reach[node.feed];
-                    leave_reach[node.feed] = Some(known.map_or(first, |held| held.min(first)));
-                }
-                if fork[node.feed].is_none_or(|(at, _)| node.seq < at) {
-                    ordinary_leave[node.feed] = true;
-                }
-                let better = first_leave[node.feed]
-                    .is_none_or(|(seq, held)| (node.seq, node.hash) < (seq, nodes[held].hash));
-                if better {
-                    first_leave[node.feed] = Some((node.seq, index));
-                }
-            }
-        }
-
-        Self {
-            nodes,
-            feeds,
-            feed_ids,
-            by_hash,
-            order,
-            pos,
-            reach,
-            fork,
-            first_leave,
-            leave_reach,
-            ordinary_leave,
-            excluded,
-        }
-    }
-
-    /// Whether `node` is in the causal past of the creator's entry of `creator_seq`.
-    fn seen_by(&self, node: usize, creator_seq: u64) -> bool {
-        self.reach[node].is_some_and(|first| first <= creator_seq)
-    }
-
-    /// The other entry of the fork that voids `node`, when its feed forked at or before it.
-    fn forked(&self, node: usize) -> Option<EntryHash> {
-        let node = &self.nodes[node];
-        let (at, proof) = self.fork[node.feed]?;
-        (node.seq >= at).then(|| {
-            if proof[0] == node.hash {
-                proof[1]
-            } else {
-                proof[0]
-            }
-        })
-    }
-
-    fn hash(&self, node: usize) -> EntryHash {
-        self.nodes[node].hash
-    }
-}
-
 // ── the fold ─────────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy)]
-enum InviteSlot {
-    Open,
-    Joined(usize),
-    Void(Void),
-}
-
-struct InviteRec {
-    node: usize,
-    slot: InviteSlot,
-}
-
-struct MemberRec {
-    peer: PeerId,
-    /// The join entry; `None` for the creator.
-    join: Option<usize>,
-    feed: Option<usize>,
-    descriptor: MemberDescriptor,
-    invite: Option<usize>,
-    removed: Option<usize>,
-}
-
-impl MemberRec {
-    /// Whether the membership still stands at creator entry `at`: not removed before it in the
-    /// creator's feed and no `leave` of its own in `at`'s causal past.
-    fn active(&self, graph: &Graph<'_>, at: usize) -> bool {
-        if self.removed.is_some() {
-            return false;
-        }
-        // Any projected leave of the feed in the past ends it, whichever branch it stands on:
-        // a creator entry's past never grows, so a back-dated leave on a branch can neither
-        // take a freed place back nor void a join that filled it.
-        let left = self
-            .feed
-            .and_then(|feed| graph.leave_reach[feed])
-            .is_some_and(|first| first <= graph.nodes[at].seq);
-        !left
-    }
-}
-
-/// The creator's running state while its feed is walked in order.
-struct Creator {
-    peer: PeerId,
-    terms: Terms,
-    terms_entry: EntryHash,
-    last_change: TermsChange,
-    members: Vec<MemberRec>,
-    invites: Vec<InviteRec>,
-    invite_of: BTreeMap<EntryHash, usize>,
-}
-
-impl Creator {
-    fn active_member(&self, graph: &Graph<'_>, peer: &PeerId, at: usize) -> Option<usize> {
-        self.members
-            .iter()
-            .position(|member| member.peer == *peer && member.active(graph, at))
-    }
-
-    fn judge_join(
-        &self,
-        graph: &Graph<'_>,
-        profile: Profile,
-        join: &JoinBody,
-        at: usize,
-    ) -> Result<usize, Void> {
-        let acceptance = &join.acceptance;
-        let fail = |reason, by| Err(Void { reason, by });
-        let Some(&slot) = self.invite_of.get(&acceptance.invite) else {
-            return fail(VoidReason::UnknownInvite, None);
-        };
-        let record = &self.invites[slot];
-        match record.slot {
-            InviteSlot::Joined(first) => {
-                return fail(VoidReason::InviteUsed, Some(graph.hash(first)));
-            }
-            InviteSlot::Void(found) => return Err(found),
-            InviteSlot::Open => {}
-        }
-        let Body::Invite(invite) = &graph.nodes[record.node].body else {
-            return fail(VoidReason::UnknownInvite, None);
-        };
-        if acceptance.terms_digest != invite.terms_digest {
-            return fail(
-                VoidReason::TermsChanged(self.last_change),
-                Some(self.terms_entry),
-            );
-        }
-        if acceptance.joiner != invite.invitee || acceptance.key != invite.invitee_key {
-            return fail(
-                VoidReason::AcceptanceMismatch,
-                Some(graph.hash(record.node)),
-            );
-        }
-        if self.active_member(graph, &acceptance.joiner, at).is_some() {
-            return fail(VoidReason::AlreadyMember, None);
-        }
-        // Every membership the creator's feed admitted before this join is in its past, so the
-        // count is the same on every host in every order.
-        if self.members.len() >= profile.max_memberships() {
-            return fail(VoidReason::TooManyMemberships, None);
-        }
-        let current = self
-            .members
-            .iter()
-            .filter(|member| member.active(graph, at))
-            .count();
-        if current >= profile.max_members() {
-            return fail(VoidReason::RoomFull, None);
-        }
-        Ok(slot)
-    }
-}
+/// How many times the authority walk runs for one fold at most.
+///
+/// A walk that finds entries an invalidator concurrent with them voids runs again with those
+/// entries voided. Every rerun adds at least one entry to the voided set: what [`violations`]
+/// finds are entries the last walk judged valid, and an entry already in the set is void in
+/// every later walk, so the two never overlap. The measure is the number of entries the walk
+/// judges, and the loop would reach a fixpoint within that many reruns. The bound cuts it
+/// short, so that a hostile set cannot make a fold cost more than a fixed number of walks.
+///
+/// Where the bound is reached the fold stops with what the last walk judged. That is still a
+/// pure function of the set: the walk visits entries in the canonical room order, the voided
+/// set is built from it, and nothing depends on arrival order, so two hosts that hold the same
+/// set agree whatever it takes to fold it. A host that holds a different set may differ; that
+/// is no divergence, only the catch-up not yet done. Honest rooms need one to three walks.
+///
+/// [`violations`]: authority::violations
+const MAX_WALKS: usize = 16;
 
 /// The projection of `set` under `profile`.
 ///
@@ -886,192 +641,76 @@ impl Creator {
 /// documentation.
 #[must_use]
 pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
-    let graph = Graph::build(set, profile);
-    let count = graph.nodes.len();
-    let mut verdict = vec![EntryStatus::Valid; count];
+    fold_with(set, profile, MAX_WALKS).0
+}
 
-    // Equivocation first: a forked feed has no valid entry from its fork on.
-    for &node in &graph.order {
-        if let Some(other) = graph.forked(node) {
-            verdict[node] = void(VoidReason::Equivocated, Some(other));
-        }
-    }
+/// [`fold`] with the bound on walks given, and how many walks it took: the tests prove the
+/// bound changes no host's agreement with another.
+#[must_use]
+pub(super) fn fold_with(
+    set: &VerifiedSet,
+    profile: Profile,
+    max_walks: usize,
+) -> (Projection, usize) {
+    // A profile with co-operators has more than one authority holder; version 1 has the creator.
+    let multi = profile.has(Kind::CoopAppoint);
+    let graph = Graph::build(set, profile, multi);
 
-    // Stratum 1: the creator's feed, in sequence order.
-    let genesis = &set.genesis;
-    let mut creator = Creator {
-        peer: genesis.entry().author.clone(),
-        terms: set.terms.clone(),
-        terms_entry: genesis.hash(),
-        last_change: TermsChange {
-            topic: false,
-            budget: false,
-        },
-        members: vec![MemberRec {
-            peer: genesis.entry().author.clone(),
-            join: None,
-            feed: Some(CREATOR_FEED),
-            descriptor: set.creator.clone(),
-            invite: None,
-            removed: None,
-        }],
-        invites: Vec::new(),
-        invite_of: BTreeMap::new(),
-    };
-    for &node in &graph.order {
-        if graph.nodes[node].feed != CREATOR_FEED || matches!(verdict[node], EntryStatus::Void(_)) {
-            continue;
-        }
-        let hash = graph.hash(node);
-        match &graph.nodes[node].body {
-            Body::Genesis | Body::Chat(_) | Body::Refused(_) => {}
-            Body::Leave => verdict[node] = void(VoidReason::CreatorLeave, None),
-            Body::Terms(change) => {
-                let next = Terms {
-                    name: creator.terms.name.clone(),
-                    topic: change.topic.clone(),
-                    budget: change.budget,
-                };
-                if next.digest() != creator.terms.digest() {
-                    let changed = TermsChange {
-                        topic: next.topic != creator.terms.topic,
-                        budget: next.budget != creator.terms.budget,
-                    };
-                    for invite in &mut creator.invites {
-                        if matches!(invite.slot, InviteSlot::Open) {
-                            invite.slot = InviteSlot::Void(Void {
-                                reason: VoidReason::TermsChanged(changed),
-                                by: Some(hash),
-                            });
-                        }
-                    }
-                    creator.terms = next;
-                    creator.terms_entry = hash;
-                    creator.last_change = changed;
-                }
+    // Stratum 1 to 3: the authority entries, walked in room order. An entry concurrent with an
+    // invalidator that came later in the walk is found afterwards and the walk runs again.
+    let mut forced: BTreeMap<usize, Void> = BTreeMap::new();
+    let mut walked = authority::walk(set, &graph, profile, multi, &forced);
+    let mut walks = 1;
+    if multi {
+        while walks < max_walks {
+            let found = authority::violations(&graph, &walked);
+            if found.is_empty() {
+                break;
             }
-            Body::Invite(invite) => {
-                if invite.terms_digest != creator.terms.digest() {
-                    verdict[node] = void(
-                        VoidReason::TermsChanged(creator.last_change),
-                        Some(creator.terms_entry),
-                    );
-                } else if invite.invitee == creator.peer
-                    || creator
-                        .active_member(&graph, &invite.invitee, node)
-                        .is_some()
-                {
-                    verdict[node] = void(VoidReason::AlreadyMember, None);
-                } else {
-                    creator.invite_of.insert(hash, creator.invites.len());
-                    creator.invites.push(InviteRec {
-                        node,
-                        slot: InviteSlot::Open,
-                    });
-                }
-            }
-            Body::Join(join) => match creator.judge_join(&graph, profile, join, node) {
-                Ok(slot) => {
-                    creator.invites[slot].slot = InviteSlot::Joined(node);
-                    let acceptance = &join.acceptance;
-                    // A join spends the consent: the joiner's other open invites are void.
-                    for (other, record) in creator.invites.iter_mut().enumerate() {
-                        let theirs = matches!(
-                            &graph.nodes[record.node].body,
-                            Body::Invite(body) if body.invitee == acceptance.joiner
-                        );
-                        if other != slot && theirs && matches!(record.slot, InviteSlot::Open) {
-                            record.slot = InviteSlot::Void(Void {
-                                reason: VoidReason::AlreadyMember,
-                                by: Some(hash),
-                            });
-                        }
-                    }
-                    let feed = graph
-                        .feed_ids
-                        .get(&FeedKey::member(acceptance.joiner.clone(), &hash))
-                        .copied();
-                    creator.members.push(MemberRec {
-                        peer: acceptance.joiner.clone(),
-                        join: Some(node),
-                        feed,
-                        descriptor: acceptance.descriptor.clone(),
-                        invite: Some(creator.invites[slot].node),
-                        removed: None,
-                    });
-                }
-                Err(found) => verdict[node] = EntryStatus::Void(found),
-            },
-            Body::Remove(remove) => {
-                if remove.target == creator.peer {
-                    verdict[node] = void(VoidReason::CreatorTarget, None);
-                } else if let Some(member) = creator.active_member(&graph, &remove.target, node) {
-                    creator.members[member].removed = Some(node);
-                } else {
-                    verdict[node] = void(VoidReason::NotAMember, None);
-                }
-            }
+            forced.extend(found);
+            walked = authority::walk(set, &graph, profile, multi, &forced);
+            walks += 1;
         }
     }
 
-    // Stratum 4: member feeds, judged against the creator's.
-    let mut member_of_feed: Vec<Option<usize>> = vec![None; graph.feeds.len()];
-    for (index, member) in creator.members.iter().enumerate() {
-        if let Some(feed) = member.feed {
-            member_of_feed[feed] = Some(index);
-        }
-    }
-    for &node in &graph.order {
-        let this = &graph.nodes[node];
-        if this.feed == CREATOR_FEED || matches!(verdict[node], EntryStatus::Void(_)) {
-            continue;
-        }
-        let Some(member) = member_of_feed[this.feed] else {
-            verdict[node] = void(
-                VoidReason::NoMembership,
-                Some(EntryHash::from_hash(graph.feeds[this.feed].membership)),
-            );
-            continue;
-        };
-        if this.body.is_authority() {
-            verdict[node] = void(VoidReason::NotAuthority, None);
-            continue;
-        }
-        if let Some(removal) = creator.members[member].removed {
-            if !graph.seen_by(node, graph.nodes[removal].seq) {
-                verdict[node] = void(VoidReason::Removed, Some(graph.hash(removal)));
-                continue;
-            }
-        }
-        if let Some((leave_seq, leave)) = graph.first_leave[this.feed] {
-            if this.seq > leave_seq {
-                verdict[node] = void(VoidReason::Left, Some(graph.hash(leave)));
-            }
-        }
-    }
+    // Stratum 4: member entries, judged against the memberships the walk built.
+    let member_of_feed = authority::judge_members(&graph, &mut walked, multi);
+    let Walked {
+        verdict,
+        walk,
+        leaves,
+        ..
+    } = walked;
 
     // Outputs, in room order.
-    // The last creator seq the fold judged: entries from a creator fork on are void and free
-    // nothing.
-    let horizon = graph.fork[CREATOR_FEED].map_or(u64::MAX, |(at, _)| at.saturating_sub(1));
-    let members: Vec<Member> = creator
+    // The last entry of each authority feed the fold judged: entries from a fork on are void and
+    // free nothing.
+    let horizon = |feed: usize| graph.fork[feed].map_or(u64::MAX, |(at, _)| at.saturating_sub(1));
+    let members: Vec<Member> = walk
         .members
         .iter()
         .map(|record| {
-            // One rule for the place: it is free once the creator removed the member, or some
-            // leave of the member is in a valid creator entry's past, or the member's chain
-            // holds a leave that the next creator entry will cite. A leave that only stands on a
-            // fork branch nobody cites holds it.
-            let holds_place = record.removed.is_none()
+            // One rule for the place: it is free once a valid entry removed the member or
+            // succeeded it, or some leave of the member is in a valid authority entry's past, or
+            // the member's chain holds a leave that the next authority entry will cite. A leave
+            // that only stands on a fork branch nobody cites holds it.
+            let holds_place = record.removed.is_empty()
+                && record.ended_by.is_none()
                 && !record.feed.is_some_and(|feed| {
-                    graph.ordinary_leave[feed]
-                        || graph.leave_reach[feed].is_some_and(|first| first <= horizon)
+                    leaves.ordinary[feed]
+                        || leaves.leave_reach[feed]
+                            .iter()
+                            .any(|(&authority, &first)| first <= horizon(authority))
                 });
-            let state = if let Some(removal) = record.removed {
+            let state = if let Some(&removal) = record.removed.first() {
                 MemberState::Removed {
                     entry: graph.hash(removal),
                 }
-            } else if let Some((_, leave)) = record.feed.and_then(|feed| graph.first_leave[feed]) {
+            } else if let Some(ended) = record.ended_by {
+                MemberState::Left {
+                    entry: graph.hash(ended),
+                }
+            } else if let Some((_, leave)) = record.feed.and_then(|feed| leaves.first_leave[feed]) {
                 MemberState::Left {
                     entry: graph.hash(leave),
                 }
@@ -1121,7 +760,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
     }
 
     let mut invite_slot: BTreeMap<usize, usize> = BTreeMap::new();
-    for (slot, record) in creator.invites.iter().enumerate() {
+    for (slot, record) in walk.invites.iter().enumerate() {
         invite_slot.insert(record.node, slot);
     }
     let mut invites = Vec::new();
@@ -1131,9 +770,7 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
         };
         let hash = graph.hash(node);
         let inviter = graph.nodes[node].entry.entry().author.clone();
-        let slot = invite_slot
-            .get(&node)
-            .map(|&slot| creator.invites[slot].slot);
+        let slot = invite_slot.get(&node).map(|&slot| walk.invites[slot].slot);
         let state = match (verdict[node], slot) {
             (EntryStatus::Void(found), _) | (_, Some(InviteSlot::Void(found))) => {
                 InviteState::Void(found)
@@ -1198,21 +835,72 @@ pub fn fold(set: &VerifiedSet, profile: Profile) -> Projection {
 
     let evidence = evidence_of(set, &graph, &members, refused);
 
-    Projection {
-        room: *set.room(),
-        version: profile.version(),
-        creator: creator.peer,
-        terms: creator.terms,
-        terms_entry: creator.terms_entry,
-        members,
-        invites,
-        posts,
-        refusals,
-        equivocations,
-        excluded: graph.excluded,
-        statuses,
-        evidence,
-    }
+    let roles = walk.latest();
+    let role_changes = walk
+        .chain
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let appointed = match step.effect {
+                Effect::Appoint => true,
+                Effect::Withdraw => false,
+                _ => return None,
+            };
+            Some(RoleChange {
+                entry: graph.hash(step.node),
+                by: graph.nodes[step.node].entry.entry().author.clone(),
+                member: step.member.clone()?,
+                appointed,
+            })
+        })
+        .collect();
+    // A removal voided because its author's role was withdrawn at the same time gives the
+    // member back, unless something else ended the membership.
+    let restorations = graph
+        .order
+        .iter()
+        .filter_map(|&node| {
+            let found = forced.get(&node)?;
+            if found.reason != VoidReason::CoopWithdrawn {
+                return None;
+            }
+            let Body::Remove(body) = &graph.nodes[node].body else {
+                return None;
+            };
+            let member = members.iter().find(|member| {
+                member.peer == body.target && member.state == MemberState::Current
+            })?;
+            Some(Restoration {
+                member: member.peer.clone(),
+                removal: graph.hash(node),
+                removed_by: graph.nodes[node].entry.entry().author.clone(),
+                withdrawal: found.by?,
+            })
+        })
+        .collect();
+
+    (
+        Projection {
+            room: *set.room(),
+            version: profile.version(),
+            creator: roles.creator.clone(),
+            coops: roles.coops.clone(),
+            archive: walk.archive.map(|node| graph.hash(node)),
+            role_changes,
+            restorations,
+            terms: walk.terms,
+            terms_entry: walk.terms_entry,
+            members,
+            invites,
+            posts,
+            refusals,
+            equivocations,
+            excluded: graph.excluded,
+            statuses,
+            evidence,
+        },
+        walks,
+    )
 }
 
 /// The record layer's inputs (AD-2805): the chain of every projected entry, the valid head

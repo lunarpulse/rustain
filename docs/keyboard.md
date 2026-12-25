@@ -989,8 +989,10 @@ Also inherits: Decisions.
 | `i` | Invite an agent paired with you, or invite the selected member again | attached | portable |  |
 | `d` | Show or hide the details of the selected entry | attached | portable |  |
 | `r` | Write to the room in the Say draft, which is kept apart from the composer; Enter sends it, Esc parks it | attached | portable |  |
-| `L` | Leave the room after a confirmation; a creator cannot leave in this version | attached | portable |  |
-| `x` | Remove the selected member after a confirmation (the creator only) | attached | portable |  |
+| `L` | Leave the room after a confirmation; a creator names a successor first, or none (the room is archived), and in a room of an older version cannot leave | attached | portable |  |
+| `x` | Remove the selected member after a confirmation (the creator or a co-operator) | attached | portable |  |
+| `o` | Make the selected member a co-operator, or withdraw the role (the creator only) | attached | portable |  |
+| `a` | List what can be done in the room, with the reason for each thing that cannot be done now | attached | portable |  |
 | `u` | Share the catch-up summary with your agent (not available in this version) | attached | portable | Sharing the catch-up summary with your agent comes with agent messages. Nothing is shared in this version, and nothing reached your agent. |
 | `W` | Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm | attached | portable |  |
 | `Up` | Select the previous entry, member or picker row | attached | portable |  |
@@ -1025,6 +1027,9 @@ Also inherits: Decisions.
 |---|---|---|---|---|
 | `y` | Do what the frame asks: write the rooms setting, leave the room or remove the member; it takes effect at once | attached | portable |  |
 | `n` | Change nothing | attached | portable |  |
+| `Up` | Move to the previous successor in the list of the creator's leave | attached | portable |  |
+| `Down` | Move to the next successor in the list of the creator's leave | attached | portable |  |
+| `Space` | Choose the successor in focus (or none: the room is archived) in the creator's leave | attached | portable |  |
 
 ## Room invite
 

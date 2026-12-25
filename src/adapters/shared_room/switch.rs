@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::fold::MemberState;
+use super::fold::{MemberState, Phase};
 use super::local::{RoomHost, RoomRefusal, load_signer};
 use super::object::RoomId;
 use super::setting::{SettingRefusal, set_rooms};
@@ -146,10 +146,12 @@ impl RoomHost {
             judge(&entry.path(), &meta, true).map_err(unreadable)?;
             let store = RoomStore::open_verified(self.data_dir(), &room).map_err(unreadable)?;
             let projection = store.projected();
-            let member = projection
-                .members()
-                .iter()
-                .any(|member| member.peer == me && member.state == MemberState::Current);
+            // An archived or ended room holds no session and does not keep rooms on.
+            let member = matches!(projection.phase(), Phase::Active)
+                && projection
+                    .members()
+                    .iter()
+                    .any(|member| member.peer == me && member.state == MemberState::Current);
             if member {
                 found.push(RoomMembership {
                     room,

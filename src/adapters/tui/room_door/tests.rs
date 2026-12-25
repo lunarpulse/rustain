@@ -13,8 +13,8 @@ use crate::adapters::daemon::protocol::{
 };
 use crate::adapters::shared_room::{
     CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryKind, InviteDecline,
-    InviteRefusal, InviteVoid, MAX_MEMBERS, MemberStateView, MemberView, PairedPeer, RoomId,
-    SentInviteView, SentState, ViewAudience, VoidView, VoidWhy,
+    InviteRefusal, InviteVoid, MAX_MEMBERS, MemberStateView, MemberView, PairedPeer, PhaseView,
+    RoomId, SentInviteView, SentState, Standing, ViewAudience, VoidView, VoidWhy,
 };
 use crate::domain::clock::MockClock;
 
@@ -50,6 +50,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         operator_label: operator.to_owned(),
         own_limit: tokens_budget(60_000),
         creator,
+        coop: false,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
@@ -71,6 +72,10 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         sent: Vec::new(),
         posts: Vec::new(),
         voids: Vec::new(),
+        phase: PhaseView::Active,
+        restored: Vec::new(),
+        standing: Standing::Normal,
+        unreachable: Vec::new(),
     }
 }
 

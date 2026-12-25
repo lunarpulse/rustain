@@ -14,7 +14,7 @@ use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
 use crate::adapters::rap::{AgentSigner, IdentityKeyStore};
 use crate::adapters::shared_room::{
     Actor, Budget, Draft, EntryKind, GenesisBody, InviteBody, JoinBody, Kind, LeaseProbe,
-    MemberDescriptor, MemberStateView, NewRoom, OutcomeView, RoomAction, RoomHost, RoomId,
+    MemberDescriptor, MemberStateView, NewRoom, OutcomeView, Profile, RoomAction, RoomHost, RoomId,
     RoomRefusal, RoomStore, RoomView, UnsignedAcceptance, UnsignedEntry, VerifiedEntry,
     ViewAudience, VoidWhy, bound_room, operator_label, sign_acceptance, sign_entry, verify_entry,
 };
@@ -627,7 +627,11 @@ async fn create_returns_the_view_and_the_room_survives_a_restart() {
     let view = created(rig.create().await);
     assert_eq!((view.name.as_str(), view.topic.as_str()), (NAME, TOPIC));
     assert_eq!(view.budget, tokens(10_000));
-    assert_eq!(view.version, 1);
+    assert_eq!(
+        view.version,
+        Profile::HIGHEST_VERSION,
+        "a new room is of the newest profile"
+    );
     assert_eq!(view.members.len(), 1, "the creator alone");
     let creator = &view.members[0];
     assert!(creator.creator);
@@ -943,7 +947,7 @@ fn descriptor_of(operator: &str) -> MemberDescriptor {
         operator_label: operator.to_owned(),
         home_relay: None,
         own_limit: tokens(5_000),
-        supported_versions: vec![1],
+        supported_versions: Profile::SUPPORTED.to_vec(),
     }
 }
 
@@ -1351,7 +1355,8 @@ async fn a_member_cannot_change_terms_or_remove_and_a_leaver_reads_only() {
         target: creator.identity().peer_id.clone(),
     };
     let outcome = rig.act(remove).await;
-    assert_eq!(refusal_of_room(&outcome), RoomRefusal::NotCreator);
+    // Removal is the creator's and a co-operator's now (28.8): a plain member is told so.
+    assert_eq!(refusal_of_room(&outcome), RoomRefusal::NotCreatorOrCoop);
 
     let view = viewed(rig.act(post("from Mina")).await);
     let [mine] = view.posts.as_slice() else {
@@ -1674,7 +1679,7 @@ mod invites {
                 operator_label: SECRET_LABEL.to_owned(),
                 home_relay: None,
                 own_limit: tokens(1),
-                supported_versions: vec![1],
+                supported_versions: Profile::SUPPORTED.to_vec(),
             },
             roster: vec![
                 RosterLine {

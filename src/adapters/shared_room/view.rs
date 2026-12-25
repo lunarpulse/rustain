@@ -13,15 +13,17 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::act::PairedPeer;
 use super::evidence::{RecordOutcome, record_outcome};
 use super::fold::{
-    EntryStatus, InviteState, MemberState, Projection, VerifiedSet, VoidReason, fold,
+    EntryStatus, InviteState, MemberState, Phase, Projection, Role, VerifiedSet, VoidReason, fold,
 };
 use super::object::{Actor, Budget, EntryHash, RefusalReason, RoomId, VerifiedEntry};
+use super::presence::{Presence, Standing, standing, unreachable_members};
 use super::profile::{Kind, Profile};
 use super::wire::{ChangedTerms, Terms};
 use super::{ReceivedInvite, ReceivedState, SentState};
@@ -61,7 +63,11 @@ pub struct MemberView {
     pub domain: String,
     pub operator_label: String,
     pub own_limit: Budget,
+    /// Holds creator authority now: the genesis author until a succession, then the successor.
     pub creator: bool,
+    /// Holds the co-operator role now.
+    #[serde(default)]
+    pub coop: bool,
     /// The viewer's own pin alias for this member, when the viewer is paired with it. Read from
     /// the roster at view time, never from the record: a member's declared names are its own
     /// claim, the alias is the viewer's (AD-2803). `None` for a member the viewer did not pair
@@ -71,6 +77,40 @@ pub struct MemberView {
     pub state: MemberStateView,
     /// Who invited this member ("introduced by"); the creator has none.
     pub introduced_by: Option<PeerId>,
+}
+
+/// Where the room stands as a whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PhaseView {
+    #[default]
+    Active,
+    /// The creator left with no successor: the copy is read-only.
+    Archived { entry: EntryHash },
+    /// No member holds a place.
+    Ended,
+}
+
+impl From<Phase> for PhaseView {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Active => Self::Active,
+            Phase::Archived { entry } => Self::Archived { entry },
+            Phase::Ended => Self::Ended,
+        }
+    }
+}
+
+/// A removal that stands void because the co-operator that signed it was withdrawn at the same
+/// time: the member is back (the `Restored` line).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredView {
+    pub member: PeerId,
+    pub removal: EntryHash,
+    pub removed_by: PeerId,
+    /// The withdrawal that voided the removal.
+    pub withdrawal: EntryHash,
 }
 
 /// An invite that is still open.
@@ -339,6 +379,10 @@ pub enum EntryKind {
     Terms,
     Refused,
     Chat,
+    CoopAppoint,
+    CoopWithdraw,
+    Succession,
+    Archive,
 }
 
 impl From<Kind> for EntryKind {
@@ -352,6 +396,10 @@ impl From<Kind> for EntryKind {
             Kind::Terms => Self::Terms,
             Kind::Refused => Self::Refused,
             Kind::Chat => Self::Chat,
+            Kind::CoopAppoint => Self::CoopAppoint,
+            Kind::CoopWithdraw => Self::CoopWithdraw,
+            Kind::Succession => Self::Succession,
+            Kind::Archive => Self::Archive,
         }
     }
 }
@@ -380,6 +428,14 @@ pub enum VoidWhy {
     RoomFull,
     /// The room has used every membership it can ever have.
     TooManyMemberships,
+    /// The co-operator's role was withdrawn before, or at the same time as, the entry.
+    CoopWithdrawn,
+    /// The author's authority passed to a successor before, or at the same time as, the entry.
+    Succeeded,
+    /// The room was archived before, or at the same time as, the entry.
+    Archived,
+    /// The successor named is not a current member.
+    NotSuccessor,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -403,6 +459,10 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::AcceptanceMismatch => Self::AcceptanceMismatch,
             VoidReason::RoomFull => Self::RoomFull,
             VoidReason::TooManyMemberships => Self::TooManyMemberships,
+            VoidReason::CoopWithdrawn => Self::CoopWithdrawn,
+            VoidReason::Succeeded => Self::Succeeded,
+            VoidReason::Archived => Self::Archived,
+            VoidReason::NotSuccessor => Self::NotSuccessor,
         }
     }
 }
@@ -448,6 +508,19 @@ pub struct RoomView {
     pub sent: Vec<SentInviteView>,
     pub posts: Vec<PostView>,
     pub voids: Vec<VoidView>,
+    /// Whether the room is active, archived or ended.
+    #[serde(default)]
+    pub phase: PhaseView,
+    /// Members whose removal was voided by a concurrent withdrawal.
+    #[serde(default)]
+    pub restored: Vec<RestoredView>,
+    /// The room's attendance as this host sees it: normal, acting for an absent creator, or
+    /// unattended. Local observation only (see `presence`); never part of the record.
+    #[serde(default)]
+    pub standing: Standing,
+    /// The current members this host cannot reach now; empty until it has watched them fail.
+    #[serde(default)]
+    pub unreachable: Vec<PeerId>,
 }
 
 /// Every entry of `set` in one order that every host computes alike from the same set: causal
@@ -514,7 +587,8 @@ impl RoomView {
                 domain: member.descriptor.domain.clone(),
                 operator_label: member.descriptor.operator_label.clone(),
                 own_limit: member.descriptor.own_limit,
-                creator: member.joined.is_none(),
+                creator: member.peer == *projection.creator(),
+                coop: matches!(projection.role_of(&member.peer), Some(Role::CoOperator)),
                 alias: None,
                 state: match member.state {
                     MemberState::Current => MemberStateView::Current,
@@ -641,7 +715,34 @@ impl RoomView {
             sent: Vec::new(),
             posts,
             voids: voided.into_iter().map(|(_, view)| view).collect(),
+            phase: projection.phase().into(),
+            restored: projection
+                .restorations()
+                .iter()
+                .map(|restored| RestoredView {
+                    member: restored.member.clone(),
+                    removal: restored.removal,
+                    removed_by: restored.removed_by.clone(),
+                    withdrawal: restored.withdrawal,
+                })
+                .collect(),
+            standing: Standing::Normal,
+            unreachable: Vec::new(),
         }
+    }
+
+    /// This view with what `presence` observed at `now`: the band and the members that cannot
+    /// be reached. A room of a profile without co-operators keeps `Normal` and none.
+    #[must_use]
+    pub fn with_presence(
+        mut self,
+        projection: &Projection,
+        presence: &Presence,
+        now: Instant,
+    ) -> Self {
+        self.standing = standing(projection, &self.you, presence, now);
+        self.unreachable = unreachable_members(projection, &self.you, presence, now);
+        self
     }
 
     /// The view of a room that holds its genesis alone: the creator, no post.

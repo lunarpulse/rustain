@@ -47,7 +47,10 @@
 //! record watch (an entry was written or stored here), the wake of an inbound member frame
 //! (a statement or page that needs work, or a member that was heard and may be sent to now) and
 //! the due time of a retry that is **owed**: a statement not yet taken by a member, or a pull
-//! whose page has not come. With nothing owed it has no timer at all. At start it looks once at
+//! whose page has not come. With nothing owed it has no timer at all, except in a room whose
+//! profile has co-operators: there the creator and the co-operators that were not heard for
+//! [`PROBE_INTERVAL`] are sent this host's statement, so an absent one is seen to be absent
+//! (see `presence`). At start it looks once at
 //! every room on disk; with rooms off it does nothing, and the first record change or inbound
 //! frame after the switch is turned on wakes it.
 
@@ -63,9 +66,10 @@ use tokio_util::task::TaskTracker;
 use super::admission::RoomAuthority;
 use super::evidence::{HeadRef, VerifiedHeads, sign_heads, verify_heads};
 use super::fold::MemberState;
-use super::link::{Announced, Backoff, RoomLink, SEND_WAIT, ingest_all, serve_page};
+use super::link::{Announced, Backoff, RoomLink, SEND_WAIT, SendError, ingest_all, serve_page};
 use super::local::RoomHost;
 use super::object::{EntryHash, FeedKey, RoomId};
+use super::presence::{PROBE_INTERVAL, Presence, Reach, authority_holders};
 use super::profile::Kind;
 use super::store::{ROOMS_DIR, RoomStore};
 use super::wire::{
@@ -131,12 +135,16 @@ struct Peer {
     /// A page answered the last pull and moved nothing: the hashes of causes nobody sends were
     /// asked of this member and are not asked again until it says more.
     hashes_spent: bool,
-    /// This host left the room: its `leave`, and the entries before it the member lacks, are
-    /// owed to the member until it takes them.
+    /// This host left the room (by `leave`, `succession` or `archive`): that entry, and the
+    /// entries before it the member lacks, are owed to the member until it takes them.
     handover: Duty,
+    /// When this host last asked the member something only to see whether it is there: the
+    /// probe of an authority holder that was not heard for [`PROBE_INTERVAL`].
+    probed: Option<Instant>,
 }
 
-/// How long after its `leave` a host keeps trying to hand it over: the card's own day.
+/// How long after its last entry (`leave`, `succession` or `archive`) a host keeps trying to
+/// hand it over: the card's own day.
 const HANDOVER_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Whether a refusal is the member's last word: it does not count this host a member, or the
@@ -162,8 +170,15 @@ struct Room {
     forks: HashMap<EntryHash, Vec<ObjectBytes>>,
     /// The members each fork's proof was pushed to: once.
     shown: HashSet<(EntryHash, PeerId)>,
-    /// This host left and is handing its `leave` over: set when the debts were first written.
+    /// This host left and is handing its last entry over: set when the debts were first written.
     handing_over: bool,
+    /// The members this host removed, each owed this host's feed up to the `remove`: they are
+    /// no members, so nothing else is sent them. Written from the record, so it survives a
+    /// restart.
+    removed: HashMap<PeerId, Duty>,
+    /// The creator and co-operators of the room other than this host, while it is a current
+    /// member of an active room whose profile has them: whom to probe when they go unheard.
+    authority: Vec<PeerId>,
 }
 
 #[derive(Default)]
@@ -176,8 +191,11 @@ enum Job {
     Pull(RoomId, PeerId, u16),
     /// The two entries of a fork, pushed to a member that does not name them.
     Evidence(RoomId, PeerId, u16, EntryHash, Vec<ObjectBytes>),
-    /// This host's own `leave`, pushed to a member that was current when it left.
-    Handover(RoomId, PeerId, u16),
+    /// This host's own last entry (`leave`, `succession` or `archive`), pushed to a member that
+    /// was current when it left.
+    /// The last flag says the debt is the one kept for a removed or restored member, not the
+    /// one every current member is owed.
+    Handover(RoomId, PeerId, u16, bool),
 }
 
 fn earlier(soonest: &mut Option<Instant>, at: Instant) {
@@ -190,6 +208,8 @@ pub struct RoomSync {
     link: Arc<RoomLink>,
     local: PeerId,
     state: Mutex<State>,
+    /// What this host has observed of each member's reach; read by surfaces only.
+    presence: Arc<Presence>,
     /// Whether the last pass saw rooms on: the edges of the switch are what start and end the
     /// exchange.
     running: AtomicBool,
@@ -207,9 +227,54 @@ impl RoomSync {
             host,
             link,
             state: Mutex::new(State::default()),
+            presence: Arc::new(Presence::new()),
             wake: watch::channel(0).0,
             tasks: TaskTracker::new(),
         })
+    }
+
+    /// What this host has observed of the members' reach: for the surfaces that show it.
+    #[must_use]
+    pub fn presence(&self) -> &Arc<Presence> {
+        &self.presence
+    }
+
+    /// Record what a send to `peer` shows of its reach: an answer, a refusal or a page that
+    /// came back proves it is there; a transport that failed, a wait that ran out or no answer
+    /// at all is a failed probe. Anything that never left this host says nothing.
+    fn observe<T>(&self, room: &RoomId, peer: &PeerId, sent: &Result<T, SendError>) {
+        match sent {
+            Ok(_) | Err(SendError::NotTaken(_) | SendError::BadAnswer) => {
+                self.note(room, peer, Presence::heard);
+            }
+            Err(SendError::Transport(_) | SendError::TimedOut | SendError::Unanswered) => {
+                self.note(room, peer, Presence::failed);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Record one observation of `peer`. A change from reachable-or-unknown to unreachable, or
+    /// back, is what can move a room's standing, so it wakes the open doors once: the same
+    /// generation every other change of the room bumps, and no timer.
+    fn note(
+        &self,
+        room: &RoomId,
+        peer: &PeerId,
+        observation: fn(&Presence, &RoomId, &PeerId, Instant),
+    ) {
+        let now = self.link.clock().now();
+        let away = || {
+            matches!(
+                self.presence.reach(room, peer, now),
+                Reach::Unreachable { .. }
+            )
+        };
+        let before = away();
+        observation(&self.presence, room, peer, now);
+        if before != away() {
+            self.host.invites_changed();
+        }
     }
 
     fn nudge(&self) {
@@ -292,6 +357,7 @@ impl RoomSync {
     fn halt(&self) {
         self.running.store(false, Ordering::Release);
         self.state.lock().rooms.clear();
+        self.presence.clear();
     }
 
     /// The loop: start, then wake on a record change, an inbound member frame or the due time
@@ -348,8 +414,24 @@ impl RoomSync {
         let now = self.link.clock().now();
         let mut soonest = None;
         let state = self.state.lock();
-        for room in state.rooms.values() {
+        for (id, room) in &state.rooms {
+            // The probe of an authority holder is the one timer an idle room keeps.
+            if room.statement.is_some() {
+                for holder in &room.authority {
+                    if let Some(duties) = room.peers.get(holder) {
+                        earlier(&mut soonest, self.probe_due(id, holder, duties.probed, now));
+                    }
+                }
+            }
             let mut open = false;
+            for duties in room.removed.values() {
+                if duties.owed
+                    && !duties.inflight
+                    && let Some(next) = duties.next
+                {
+                    earlier(&mut soonest, next);
+                }
+            }
             for peer in room.peers.values() {
                 if peer.announce.owed
                     && !peer.announce.inflight
@@ -385,6 +467,22 @@ impl RoomSync {
         soonest.map(|at| at.saturating_duration_since(now))
     }
 
+    /// When the authority holder `peer` is next to be asked whether it is there: a probe
+    /// interval after it was last heard or last asked, at once if neither ever happened.
+    fn probe_due(
+        &self,
+        room: &RoomId,
+        peer: &PeerId,
+        probed: Option<Instant>,
+        now: Instant,
+    ) -> Instant {
+        [probed, self.presence.last_heard(room, peer)]
+            .into_iter()
+            .flatten()
+            .max()
+            .map_or(now, |at| at + PROBE_INTERVAL)
+    }
+
     // ── this host's own statement ────────────────────────────────────────────────────────────
 
     /// Bring this host's statement of `room` up to date, and the list of members it is owed to.
@@ -395,17 +493,45 @@ impl RoomSync {
         let read = self.host.with_room_mut(room, |store| {
             let projection = store.projected();
             let current = projection.current_member(&me).is_some();
+            // When this host's own membership ended by its own last act (`leave`, `succession`
+            // or `archive`): the debt of handing that entry over starts then.
             let left_at = projection
                 .members()
                 .iter()
                 .rev()
                 .find(|member| member.peer == me)
-                .and_then(|member| match member.state {
-                    MemberState::Left { entry } => {
-                        store.set().get(&entry).map(|held| held.entry().at_ms)
+                .and_then(|member| {
+                    let key = FeedKey {
+                        author: me.clone(),
+                        membership: member.membership,
+                    };
+                    store
+                        .feed(&key)
+                        .filter(|entry| ends_membership(entry.entry().kind))
+                        .last()
+                        .map(|entry| entry.entry().at_ms)
+                });
+            // The members this host removed, with the time of the `remove`: each is owed it.
+            let removed: Vec<(PeerId, u64)> = projection
+                .members()
+                .iter()
+                .filter_map(|member| match member.state {
+                    MemberState::Removed { entry } => {
+                        let held = store.set().get(&entry)?;
+                        (held.entry().author == me)
+                            .then(|| (member.peer.clone(), held.entry().at_ms))
                     }
                     _ => None,
-                });
+                })
+                .chain(projection.restorations().iter().filter_map(|restored| {
+                    // A member the record gives back after a removal a withdrawal voided: the
+                    // host that wrote the withdrawal owes it that entry, since the member's
+                    // own copy shows it removed and asks nobody for anything.
+                    let held = store.set().get(&restored.withdrawal)?;
+                    (held.entry().author == me)
+                        .then(|| (restored.member.clone(), held.entry().at_ms))
+                }))
+                .collect();
             let members: Vec<PeerId> = projection
                 .members()
                 .iter()
@@ -419,9 +545,11 @@ impl RoomSync {
                 projection.version(),
                 fork_pairs(store),
                 left_at,
+                authority_holders(projection, &me),
+                removed,
             ))
         });
-        let Ok((current, members, refs, version, forks, left_at)) = read else {
+        let Ok((current, members, refs, version, forks, left_at, holders, removed)) = read else {
             return;
         };
         let now_ms = u64::try_from(self.host.now_ms()).unwrap_or_default();
@@ -430,11 +558,40 @@ impl RoomSync {
             let held = state.rooms.entry(*room).or_default();
             held.version = version;
             held.forks = forks;
+            held.authority = if current { holders } else { Vec::new() };
+            // What this host owes a member it removed lives for the day of the card, and is
+            // found again in the record after a restart.
+            held.removed.retain(|peer, _| {
+                removed.iter().any(|(gone, at)| {
+                    gone == peer && now_ms < at.saturating_add(HANDOVER_WINDOW_MS)
+                })
+            });
+            for (gone, at) in &removed {
+                if now_ms < at.saturating_add(HANDOVER_WINDOW_MS) {
+                    held.removed.entry(gone.clone()).or_insert_with(|| Duty {
+                        owed: true,
+                        ..Duty::default()
+                    });
+                }
+            }
             if current {
-                held.handing_over = false;
                 held.peers.retain(|peer, _| members.contains(peer));
                 for member in &members {
                     held.peers.entry(member.clone()).or_default();
+                }
+                // A creator that archived the room is still a member, but its last word is
+                // said: like a `leave`, the `archive` is owed to everyone until each has it, in
+                // case this host stops at once.
+                if left_at.is_some_and(|at| now_ms < at.saturating_add(HANDOVER_WINDOW_MS)) {
+                    for member in &members {
+                        let duties = held.peers.entry(member.clone()).or_default();
+                        if !held.handing_over {
+                            duties.handover.owed = true;
+                        }
+                    }
+                    held.handing_over = true;
+                } else {
+                    held.handing_over = false;
                 }
             } else if left_at.is_some_and(|at| now_ms < at.saturating_add(HANDOVER_WINDOW_MS)) {
                 // This host left: it attests nothing and asks nothing, and owes its `leave` to
@@ -501,7 +658,22 @@ impl RoomSync {
                     forks,
                     shown,
                     handing_over: _,
+                    removed,
+                    authority,
                 } = held;
+                // An authority holder that was not heard for a while is asked something, so a
+                // creator that went away is seen to be away. The probe is an announce of this
+                // host's own statement: what the member answers, or fails to, is the sighting.
+                if statement.is_some() {
+                    for holder in authority.iter() {
+                        if let Some(duties) = peers.get_mut(holder)
+                            && self.probe_due(room, holder, duties.probed, now) <= now
+                        {
+                            duties.probed = Some(now);
+                            duties.announce.owed = true;
+                        }
+                    }
+                }
                 // The proof of a fork goes once to every member that does not name it, so a
                 // fork that lands on one host is known to all of them.
                 for (off_chain, entries) in forks.iter() {
@@ -539,11 +711,18 @@ impl RoomSync {
                             .asked
                             .is_some_and(|asked| now.saturating_duration_since(asked) < PAGE_WAIT)
                 });
+                for (peer, duties) in removed.iter_mut() {
+                    if duties.due(now) {
+                        duties.owed = false;
+                        duties.inflight = true;
+                        jobs.push(Job::Handover(*room, peer.clone(), *version, true));
+                    }
+                }
                 for (peer, duties) in peers.iter_mut() {
                     if duties.handover.due(now) {
                         duties.handover.owed = false;
                         duties.handover.inflight = true;
-                        jobs.push(Job::Handover(*room, peer.clone(), *version));
+                        jobs.push(Job::Handover(*room, peer.clone(), *version, false));
                     }
                     if statement.is_some() && duties.announce.due(now) {
                         duties.announce.owed = false;
@@ -578,8 +757,8 @@ impl RoomSync {
                 match job {
                     Job::Announce(room, peer, version) => this.announce(room, peer, version).await,
                     Job::Pull(room, peer, version) => this.pull(room, peer, version).await,
-                    Job::Handover(room, peer, version) => {
-                        this.hand_over(room, peer, version).await;
+                    Job::Handover(room, peer, version, kept) => {
+                        this.hand_over(room, peer, version, kept).await;
                     }
                     // A proof that could not be sent is owed again on the member's statement
                     // backoff, not by a pass of its own.
@@ -624,10 +803,12 @@ impl RoomSync {
         }
     }
 
-    /// Push this host's `leave` to `peer`, with the entries before it the member lacks, as far
-    /// as the member's last statement says. Taken, or refused because the member no longer
-    /// counts this host in, ends the duty; anything else is owed again on the backoff.
-    async fn hand_over(self: &Arc<Self>, room: RoomId, peer: PeerId, version: u16) {
+    /// Push this host's last word to `peer`: the entry that ended its membership or closed the
+    /// room (`leave`, `succession` or `archive`) to a member that stays, or the `remove` it
+    /// wrote to the member it removed, with the entries before it the member lacks, as far as
+    /// the member's last statement says. Taken, or refused because the member no longer counts this host in,
+    /// ends the duty; anything else is owed again on the backoff.
+    async fn hand_over(self: &Arc<Self>, room: RoomId, peer: PeerId, version: u16, kept: bool) {
         let me = self.local.clone();
         let whom = peer.clone();
         let payload = self
@@ -648,8 +829,8 @@ impl RoomSync {
                     to: peer.clone(),
                     op: RoomOp::Push { entries },
                 };
-                let sent = match self.link.route(&request).await {
-                    Ok(route) => self.link.send(&route, request).await,
+                let sent = match self.link.route_handover(&request).await {
+                    Ok(route) => self.link.send_handover(&route, request).await,
                     Err(error) => Err(error),
                 };
                 matches!(
@@ -660,17 +841,20 @@ impl RoomSync {
         };
         let now = self.link.clock().now();
         let mut state = self.state.lock();
-        if let Some(duties) = state
-            .rooms
-            .get_mut(&room)
-            .and_then(|held| held.peers.get_mut(&peer))
-        {
-            duties.handover.inflight = false;
-            if done {
-                duties.handover.owed = false;
-                duties.handover.succeeded();
+        if let Some(held) = state.rooms.get_mut(&room) {
+            let duties = if kept {
+                held.removed.get_mut(&peer)
             } else {
-                duties.handover.failed(now);
+                held.peers.get_mut(&peer).map(|member| &mut member.handover)
+            };
+            if let Some(duties) = duties {
+                duties.inflight = false;
+                if done {
+                    duties.owed = false;
+                    duties.succeeded();
+                } else {
+                    duties.failed(now);
+                }
             }
         }
     }
@@ -686,11 +870,15 @@ impl RoomSync {
         let taken = match statement {
             None => false,
             // Taken, or refused for good. A refusal for a reason of the moment is owed again.
-            Some(bytes) => match self.link.announce_heads(room, version, &peer, bytes).await {
-                Ok(Announced::Sent(RoomReply::Refused(class))) => final_refusal(class),
-                Ok(_) => true,
-                Err(_) => false,
-            },
+            Some(bytes) => {
+                let sent = self.link.announce_heads(room, version, &peer, bytes).await;
+                self.observe(&room, &peer, &sent);
+                match sent {
+                    Ok(Announced::Sent(RoomReply::Refused(class))) => final_refusal(class),
+                    Ok(_) => true,
+                    Err(_) => false,
+                }
+            }
         };
         let now = self.link.clock().now();
         let mut state = self.state.lock();
@@ -745,6 +933,7 @@ impl RoomSync {
             Ok(route) => self.link.send(&route, request).await,
             Err(error) => Err(error),
         };
+        self.observe(&room, &peer, &sent);
         let now = self.link.clock().now();
         self.settle_pull(&room, &peer, |duties| match sent {
             Ok(RoomReply::Accepted) => {
@@ -792,6 +981,7 @@ impl RoomSync {
     /// A frame from member `peer` arrived: it is reachable now, so what waited on a backoff
     /// for it is due.
     pub(super) fn heard(&self, room: &RoomId, peer: &PeerId) {
+        self.note(room, peer, Presence::heard);
         let woke = {
             let mut state = self.state.lock();
             let Some(duties) = state
@@ -1182,9 +1372,21 @@ fn locator_of(store: &RoomStore, key: &FeedKey, tip: Option<u64>) -> Vec<EntryHa
     found
 }
 
-/// The entries this host owes `peer` after its own `leave`: its feed from after what `peer`'s
-/// newest statement says it holds, up to the `leave`, the last of them, at most one push of it.
-/// Nothing when this host has not left, or when `peer`'s statement already names the `leave`.
+/// Whether an entry of this kind, written by a host, ends that host's membership: its own
+/// `leave`, the creator's `succession` (the former creator leaves) and its `archive` (the room
+/// is closed and the creator goes). The author of such an entry is no member to pull from
+/// afterwards, so the entry is pushed to everyone (see [`handover_for`]).
+fn ends_membership(kind: Kind) -> bool {
+    matches!(kind, Kind::Leave | Kind::Succession | Kind::Archive)
+}
+
+/// The entries this host owes `peer` when its last word to the room is the entry that ended its
+/// membership or closed the room (`leave`, `succession` or `archive`: owed to every member that
+/// stays) or a `remove` it wrote (owed to the member it removed, whoever the remover is: the
+/// creator or a co-operator): its feed from after what `peer`'s newest statement says it holds,
+/// up to that entry, the last of them, at most one push of it. Nothing after that entry is ever
+/// sent. Nothing when this host owes `peer` none, or when `peer`'s statement already names the
+/// entry.
 fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectBytes> {
     let projection = store.projected();
     let Some(member) = projection
@@ -1199,12 +1401,34 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectByte
         author: me.clone(),
         membership: member.membership,
     };
-    let Some(last) = store.feed(&key).last() else {
-        return Vec::new();
+    let removal = projection
+        .members()
+        .iter()
+        .rev()
+        .find(|held| held.peer == *peer)
+        .and_then(|held| match held.state {
+            MemberState::Removed { entry } => store.set().get(&entry),
+            _ => None,
+        })
+        .filter(|entry| entry.entry().author == *me);
+    // The withdrawal that gave `peer` back after a removal it voided, when this host wrote it.
+    let restoration = projection
+        .restorations()
+        .iter()
+        .find(|restored| restored.member == *peer)
+        .and_then(|restored| store.set().get(&restored.withdrawal))
+        .filter(|entry| entry.entry().author == *me);
+    let ending = match removal.or(restoration) {
+        Some(entry) => entry.entry().seq,
+        None => match store
+            .feed(&key)
+            .filter(|entry| ends_membership(entry.entry().kind))
+            .last()
+        {
+            Some(last) => last.entry().seq,
+            None => return Vec::new(),
+        },
     };
-    if last.entry().kind != Kind::Leave {
-        return Vec::new();
-    }
     let stated = store
         .set()
         .heads()
@@ -1213,13 +1437,14 @@ fn handover_for(store: &RoomStore, me: &PeerId, peer: &PeerId) -> Vec<ObjectByte
         .filter(|head| head.author == *me && head.membership == member.membership)
         .map(|head| head.seq)
         .max();
-    if stated.is_some_and(|seq| seq >= last.entry().seq) {
+    if stated.is_some_and(|seq| seq >= ending) {
         return Vec::new();
     }
     let mut chosen: Vec<_> = store
         .feed_from(&key, stated.map_or(0, |seq| seq.saturating_add(1)))
+        .take_while(|entry| entry.entry().seq <= ending)
         .collect();
-    // The tail that fits one push: the `leave` is the one entry that must go.
+    // The tail that fits one push: the ending entry is the one entry that must go.
     let mut bytes = 0;
     let mut keep = 0;
     for entry in chosen.iter().rev().take(MAX_PAGE_OBJECTS) {

@@ -122,9 +122,9 @@ fn the_room_keys_conflict_with_nothing() {
 #[test]
 fn the_row_counts_are_pinned() {
     let count = |context: Context| table().iter().filter(|row| row.context == context).count();
-    assert_eq!(count(Context::RoomDoor), 20);
+    assert_eq!(count(Context::RoomDoor), 22);
     assert_eq!(count(Context::RoomForm), 11);
-    assert_eq!(count(Context::RoomsOn), 2);
+    assert_eq!(count(Context::RoomsOn), 5);
     assert_eq!(count(Context::RoomInvite), 3);
 }
 
@@ -156,6 +156,8 @@ fn has_no_row_of_its_own(cmd: RoomCmd) -> bool {
         | RoomCmd::Leave
         | RoomCmd::Remove
         | RoomCmd::Share
+        | RoomCmd::Coop
+        | RoomCmd::Actions
         | RoomCmd::Backspace => false,
     }
 }
@@ -188,6 +190,8 @@ fn every_command_has_a_row_or_a_named_reason_not_to() {
         RoomCmd::Leave,
         RoomCmd::Remove,
         RoomCmd::Share,
+        RoomCmd::Coop,
+        RoomCmd::Actions,
         RoomCmd::Backspace,
     ] {
         let has_row = table()
@@ -215,6 +219,7 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         RoomCmd::Say,
         RoomCmd::Leave,
         RoomCmd::Remove,
+        RoomCmd::Coop,
         RoomCmd::Submit,
     ];
     let writer = AvailCtx::attached(80, false);

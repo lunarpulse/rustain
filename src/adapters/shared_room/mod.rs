@@ -21,10 +21,18 @@
 
 mod act;
 mod admission;
+#[cfg(test)]
+mod authority_fold_tests;
+#[cfg(test)]
+mod authority_perm_tests;
+#[cfg(test)]
+mod authority_tests;
 mod binding;
 mod evidence;
 mod feeds;
 mod fold;
+mod fold_authority;
+mod fold_graph;
 #[cfg(test)]
 mod fold_tests;
 mod invites;
@@ -32,6 +40,7 @@ mod join;
 mod link;
 mod local;
 mod object;
+mod presence;
 mod profile;
 mod setting;
 mod store;
@@ -53,8 +62,9 @@ pub use evidence::{
     sign_heads, verify_heads,
 };
 pub use fold::{
-    EntryStatus, Equivocation, Invite, InviteState, Member, MemberState, Post, Projection, Refusal,
-    SetError, TermsChange, VerifiedSet, Void, VoidReason, fold,
+    EntryStatus, Equivocation, Invite, InviteState, Member, MemberState, Phase, Post, Projection,
+    Refusal, Restoration, Role, RoleChange, SetError, TermsChange, VerifiedSet, Void, VoidReason,
+    fold,
 };
 pub use invites::{
     BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
@@ -68,10 +78,15 @@ pub use link::{
 };
 pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal, operator_label};
 pub use object::{
-    Actor, Budget, ChatBody, EntryHash, FeedKey, GenesisBody, Hash32, InviteBody, JoinBody,
-    MAX_LABEL_BYTES, MemberDescriptor, ObjectError, RefusalReason, RefusedBody, RemoveBody, RoomId,
-    SignedAcceptance, SignedEntry, Terms, TermsBody, UnsignedAcceptance, UnsignedEntry,
-    VerifiedEntry, check_label, check_leave_body, sign_acceptance, sign_entry, verify_entry,
+    Actor, ArchiveBody, Budget, ChatBody, CoopBody, EntryHash, FeedKey, GenesisBody, Hash32,
+    InviteBody, JoinBody, MAX_LABEL_BYTES, MemberDescriptor, ObjectError, RefusalReason,
+    RefusedBody, RemoveBody, RoomId, SignedAcceptance, SignedEntry, SuccessionBody, Terms,
+    TermsBody, UnsignedAcceptance, UnsignedEntry, VerifiedEntry, check_label, check_leave_body,
+    sign_acceptance, sign_entry, verify_entry,
+};
+pub use presence::{
+    FAILED_PROBES_TO_FLIP, PROBE_INTERVAL, Presence, Reach, Standing, authority_holders,
+    has_attendance, standing, standing_for, unreachable_members,
 };
 pub use profile::{
     Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_CHAT_TEXT_WIRE_BYTES, MAX_DEPS, MAX_ENTRY_BYTES,
@@ -84,7 +99,7 @@ pub use switch::{RoomMembership, RoomsLayer, RoomsSwitch, SwitchAction, SwitchRe
 pub use sync::{MAX_ROUNDS, RoomSync};
 pub use view::{
     CardBlock, CardInviter, CardMember, CardShares, DeclaredLabels, EntryKind, INVITE_LIFETIME_MS,
-    InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PostView,
-    RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
+    InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PhaseView,
+    PostView, RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
 pub use wire::ChangedTerms;

@@ -10,12 +10,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 
 use super::form::{Field, Form};
+use super::lifecycle;
 use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
     EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_MEMBERS, MemberStateView,
-    MemberView, ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience,
-    VoidWhy,
+    MemberView, PhaseView, ReceivedState, RoomView, RoomsLayer, SentInviteView, SentState,
+    ViewAudience, VoidWhy,
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
@@ -83,6 +84,9 @@ pub(super) fn sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usiz
         return form_sheet(form, keys, width, height);
     }
     if let (Some(room), true) = (door_in_room(door), door.enabled()) {
+        if let Some(selected) = door.actions {
+            return door.actions_sheet(room, keys, width, selected);
+        }
         return room_sheet(door, room, keys, width);
     }
     door_sheet(door, keys, width, height)
@@ -95,7 +99,7 @@ fn door_in_room(door: &RoomDoor) -> Option<&RoomView> {
     }
 }
 
-fn rail(keys: &KeyHints, items: &[(RoomCmd, &str)]) -> String {
+pub(super) fn rail(keys: &KeyHints, items: &[(RoomCmd, &str)]) -> String {
     items
         .iter()
         .map(|(cmd, label)| format!("{} {label}", keys.rail(*cmd)))
@@ -344,11 +348,11 @@ fn waiting_sheet(
     }
 }
 
-fn name_of(member: &MemberView) -> String {
+pub(super) fn name_of(member: &MemberView) -> String {
     room_record::member_name(member)
 }
 
-fn operator_of(member: &MemberView) -> String {
+pub(super) fn operator_of(member: &MemberView) -> String {
     room_record::declared(&member.operator_label)
 }
 
@@ -443,6 +447,8 @@ fn chips(view: &RoomView) -> String {
         let mut chip = name_of(member);
         if is_you(view, member) {
             chip.push_str(" (you)");
+        } else if lifecycle::unreachable(view, member) {
+            chip.push_str(" (not reachable)");
         } else if member
             .introduced_by
             .as_ref()
@@ -496,12 +502,17 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
     let mut notes: Vec<String> = Vec::new();
     if member.creator {
         notes.push("creator, mediator, integrator".to_owned());
+    } else if let Some(role) = lifecycle::role_note(member) {
+        notes.push(role.to_owned());
     } else if let Some(by) = &member.introduced_by
         && !is_you(view, member)
         && *by != view.you
         && let Some(introducer) = view.members.iter().find(|other| other.peer == *by)
     {
         notes.push(format!("introduced by {}", operator_of(introducer)));
+    }
+    if lifecycle::unreachable(view, member) {
+        notes.push("not reachable from here".to_owned());
     }
     match member.state {
         MemberStateView::Current => {}
@@ -530,16 +541,31 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
     let mine = my_state(view);
     let former = matches!(mine, Some(MemberStateView::Left | MemberStateView::Removed));
     // A copy that was left or removed, and a client that only watches, read and act on nothing.
-    let read_only = former || !door.writer || view.audience == ViewAudience::Observer;
+    let read_only = former
+        || !door.writer
+        || view.audience == ViewAudience::Observer
+        || !lifecycle::active(view);
     let created = match mine {
         Some(MemberStateView::Removed) => "removed".to_owned(),
         Some(MemberStateView::Left) => "left".to_owned(),
-        _ if you_create => "you created it".to_owned(),
-        _ => creator.map_or_else(String::new, |member| {
+        // The first membership is the one that made the room, whoever holds the creator's
+        // authority now.
+        _ if you_create
+            && view
+                .members
+                .first()
+                .is_some_and(|member| is_you(view, member)) =>
+        {
+            "you created it".to_owned()
+        }
+        _ if you_create => "you are the creator".to_owned(),
+        _ => view.members.first().map_or_else(String::new, |member| {
             format!("{} created it", operator_of(member))
         }),
     };
-    let right = if current.len() > 1 && !former {
+    let right = if let Some(word) = lifecycle::closed_word(view) {
+        word.to_owned()
+    } else if current.len() > 1 && !former {
         format!("{} | {created}", plural(current.len(), "member", "members"))
     } else {
         created
@@ -555,7 +581,12 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
         keys.rail(RoomCmd::Members),
         if door.members_open { "Fold" } else { "Members" }
     );
-    head.push(between(&chips(view), &fold, width));
+    let chips = if matches!(view.phase, PhaseView::Ended) {
+        "No members remain.".to_owned()
+    } else {
+        chips(view)
+    };
+    head.push(between(&chips, &fold, width));
     match mine {
         Some(MemberStateView::Removed) => head.extend(wrap(
             &format!(
@@ -570,6 +601,7 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
         )),
         _ => {}
     }
+    head.extend(lifecycle::band_rows(view, width));
     if current.len() >= MAX_MEMBERS {
         head.extend(wrap(
             &format!(
@@ -629,7 +661,7 @@ fn room_sheet(door: &RoomDoor, view: &RoomView, keys: &KeyHints, width: usize) -
             &[(RoomCmd::Submit, "Send"), (RoomCmd::Close, "Park draft")],
         )]
     } else {
-        room_rail(door, view, keys, read_only, you_create)
+        room_rail(door, view, keys, read_only)
     };
     Sheet {
         title: "Room",
@@ -684,13 +716,7 @@ fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
 }
 
 /// The two rail rows of the room: what the selected row can do now, then how to move.
-fn room_rail(
-    door: &RoomDoor,
-    view: &RoomView,
-    keys: &KeyHints,
-    read_only: bool,
-    you_create: bool,
-) -> Vec<String> {
+fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool) -> Vec<String> {
     let mut actions: Vec<(RoomCmd, &str)> = Vec::new();
     if !door.members_open {
         if door.cursor.on_card(view) {
@@ -706,9 +732,15 @@ fn room_rail(
         if invite_again(view, door.selected).is_some() {
             actions.push((RoomCmd::Invite, "Invite again"));
         }
-        if you_create && removable(view, door.selected).is_some() {
+        if lifecycle::manager(view) && removable(view, door.selected).is_some() {
             actions.push((RoomCmd::Remove, "Remove"));
         }
+        if let Some(label) = lifecycle::coop_label(view, door.selected) {
+            actions.push((RoomCmd::Coop, label));
+        }
+    }
+    if !read_only {
+        actions.push((RoomCmd::Actions, "Actions"));
     }
     actions.push((
         RoomCmd::Members,
@@ -718,7 +750,7 @@ fn room_rail(
             "Members"
         },
     ));
-    if !read_only {
+    if door.can_leave() {
         actions.push((RoomCmd::Leave, "Leave"));
     }
     let mut second = format!(

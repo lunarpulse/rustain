@@ -26,15 +26,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::binding::bound_room;
-use super::fold::EntryStatus;
+use super::fold::{EntryStatus, Phase, Projection, Role};
 use super::local::{
     RoomHost, RoomRefusal, check_terms_budget, check_topic, load_signer, operator_label,
     route_is_priced,
 };
 use super::object::{
-    Actor, Budget, ChatBody, EntryHash, RemoveBody, RoomId, TermsBody, VerifiedEntry, is_plain_chat,
+    Actor, Budget, ChatBody, CoopBody, EntryHash, RemoveBody, RoomId, SuccessionBody, TermsBody,
+    VerifiedEntry, is_plain_chat,
 };
-use super::profile::{Kind, MAX_CHAT_TEXT_LOCAL_BYTES};
+use super::profile::{Kind, MAX_CHAT_TEXT_LOCAL_BYTES, Profile};
 use super::store::{Batch, Delta, Draft, RoomStore, StoreError};
 use super::view::{CardShares, InviteCard, RoomView, SentInviteView, ViewAudience, alias_in};
 use super::wire::DeclineReason;
@@ -51,10 +52,17 @@ pub enum RoomAction {
     Post { text: String },
     /// Change the topic and the budget (the creator only).
     Terms { topic: String, budget: Budget },
-    /// Leave the room (anyone but the creator).
+    /// Leave the room (anyone but the creator). A member may also leave an archived room.
     Leave,
-    /// End `target`'s membership (the creator only; never the creator).
+    /// End `target`'s membership (the creator or a co-operator; never the creator).
     Remove { target: PeerId },
+    /// Make a current member a co-operator (the creator only).
+    Appoint { member: PeerId },
+    /// End a co-operator's role (the creator only).
+    Withdraw { member: PeerId },
+    /// The creator leaves for good: the successor takes over at once, or with none the room is
+    /// archived. A creator's plain `Leave` stays refused.
+    LeaveForGood { successor: Option<PeerId> },
     /// Open the details of one post: the answer is the room view, where the post carries each
     /// member's own record outcome. Nothing is written.
     Details { entry: EntryHash },
@@ -250,7 +258,37 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
             check_topic(topic)?;
             check_terms_budget(budget, config)
         }
-        RoomAction::Leave | RoomAction::Remove { .. } | RoomAction::Details { .. } => Ok(()),
+        RoomAction::Leave
+        | RoomAction::Remove { .. }
+        | RoomAction::Appoint { .. }
+        | RoomAction::Withdraw { .. }
+        | RoomAction::LeaveForGood { .. }
+        | RoomAction::Details { .. } => Ok(()),
+    }
+}
+
+/// Why `me` may not invite or remove: a co-operator whose role was withdrawn is told so, anyone
+/// else is told who may.
+fn authority_refusal(projection: &Projection, me: &PeerId) -> RoomRefusal {
+    let withdrawn = projection
+        .role_changes()
+        .iter()
+        .rev()
+        .find(|change| change.member == *me)
+        .is_some_and(|change| !change.appointed);
+    if withdrawn {
+        RoomRefusal::NoLongerCoop
+    } else {
+        RoomRefusal::NotCreatorOrCoop
+    }
+}
+
+/// Why `me`, a current member, may not act in a room that is not active.
+fn phase_refusal(projection: &Projection) -> Option<RoomRefusal> {
+    match projection.phase() {
+        Phase::Active => None,
+        Phase::Archived { .. } => Some(RoomRefusal::RoomArchived),
+        Phase::Ended => Some(RoomRefusal::RoomEnded),
     }
 }
 
@@ -278,6 +316,9 @@ fn write_refusal(error: StoreError) -> RoomRefusal {
             Void::CreatorTarget => RoomRefusal::CreatorCannotBeRemoved,
             Void::CreatorLeave => RoomRefusal::CreatorCannotLeave,
             Void::NotAuthority => RoomRefusal::NotCreator,
+            Void::CoopWithdrawn => RoomRefusal::NoLongerCoop,
+            Void::Archived => RoomRefusal::RoomArchived,
+            Void::NotSuccessor => RoomRefusal::NotSuccessor,
             Void::NotAMember => RoomRefusal::TargetNotMember,
             Void::Removed | Void::Left | Void::NoMembership => RoomRefusal::NotCurrentMember,
             Void::TooManyMemberships => RoomRefusal::RoomLifetimeFull,
@@ -427,10 +468,19 @@ impl RoomHost {
                 me,
             ));
         }
+        if matches!(projection.phase(), Phase::Ended) {
+            return Err(RoomRefusal::RoomEnded.into());
+        }
         if projection.current_member(me).is_none() {
             return Err(RoomRefusal::NotCurrentMember.into());
         }
-        let creator = projection.creator() == me;
+        // An archived room takes a member's leave and nothing else (O-2).
+        if !matches!(action, RoomAction::Leave)
+            && let Some(refusal) = phase_refusal(&projection)
+        {
+            return Err(refusal.into());
+        }
+        let creator = matches!(projection.role_of(me), Some(Role::Creator));
         let (kind, body): (Kind, Result<Value, _>) = match action {
             RoomAction::Post { text } => (Kind::Chat, ChatBody { text: text.clone() }.to_value()),
             RoomAction::Terms { topic, budget } => {
@@ -452,9 +502,63 @@ impl RoomHost {
                 }
                 (Kind::Leave, Ok(json!({})))
             }
-            RoomAction::Remove { target } => {
+            RoomAction::Appoint { member } => {
                 if !creator {
                     return Err(RoomRefusal::NotCreator.into());
+                }
+                match projection.role_of(member) {
+                    None => return Err(RoomRefusal::TargetNotMember.into()),
+                    Some(Role::Member) => {}
+                    Some(_) => return Err(RoomRefusal::AlreadyCoop.into()),
+                }
+                (
+                    Kind::CoopAppoint,
+                    CoopBody {
+                        member: member.clone(),
+                    }
+                    .to_value(),
+                )
+            }
+            RoomAction::Withdraw { member } => {
+                if !creator {
+                    return Err(RoomRefusal::NotCreator.into());
+                }
+                match projection.role_of(member) {
+                    None => return Err(RoomRefusal::TargetNotMember.into()),
+                    Some(Role::CoOperator) => {}
+                    Some(_) => return Err(RoomRefusal::NotCoop.into()),
+                }
+                (
+                    Kind::CoopWithdraw,
+                    CoopBody {
+                        member: member.clone(),
+                    }
+                    .to_value(),
+                )
+            }
+            RoomAction::LeaveForGood { successor } => {
+                if !creator {
+                    return Err(RoomRefusal::NotCreator.into());
+                }
+                match successor {
+                    Some(successor) => {
+                        if successor == me || projection.role_of(successor).is_none() {
+                            return Err(RoomRefusal::NotSuccessor.into());
+                        }
+                        (
+                            Kind::Succession,
+                            SuccessionBody {
+                                successor: successor.clone(),
+                            }
+                            .to_value(),
+                        )
+                    }
+                    None => (Kind::Archive, Ok(json!({}))),
+                }
+            }
+            RoomAction::Remove { target } => {
+                if !projection.may_invite_or_remove(me) {
+                    return Err(authority_refusal(&projection, me).into());
                 }
                 if target == projection.creator() {
                     return Err(RoomRefusal::CreatorCannotBeRemoved.into());
@@ -473,6 +577,14 @@ impl RoomHost {
             RoomAction::Details { .. } => return Err(RoomRefusal::Internal.into()),
         };
         let body = body.map_err(|_| RoomRefusal::Internal)?;
+        // A room of an older profile has no such kind: nothing is signed for it.
+        if matches!(
+            kind,
+            Kind::CoopAppoint | Kind::CoopWithdraw | Kind::Succession | Kind::Archive
+        ) && !Profile::for_genesis(projection.version()).is_ok_and(|profile| profile.has(kind))
+        {
+            return Err(RoomRefusal::EntryRefused.into());
+        }
         // The last word: a switch turned off, or a writer replaced, while the entry was being
         // judged changes nothing.
         self.check_open(lease)?;
@@ -510,7 +622,12 @@ impl RoomHost {
             let mut stores = self.stores.lock();
             let room = self.room_of(&stores, session)?;
             let store = self.open_cached(&mut stores, &room)?;
-            RoomView::project(store.set(), &store.projection(), audience, &me)
+            let projection = store.projection();
+            let view = RoomView::project(store.set(), &projection, audience, &me);
+            match self.presence.get() {
+                Some(presence) => view.with_presence(&projection, presence, self.mono_now()),
+                None => view,
+            }
         };
         Ok(self.with_aliases(self.with_sent(view)))
     }
@@ -615,10 +732,9 @@ impl RoomHost {
             }
         };
         let me = load_signer(self.data_dir())?.identity().peer_id.clone();
+        // A member of an archived or ended room acts for no one: its session is free (O-3).
         let former = self
-            .read_room(&kept, |store| {
-                store.projected().current_member(&me).is_none()
-            })
+            .read_room(&kept, |store| !store.projected().acts(&me))
             .unwrap_or(false);
         Ok(!former)
     }
@@ -673,8 +789,11 @@ impl RoomHost {
         if projection.current_member(me).is_none() {
             return Err(RoomRefusal::NotCurrentMember);
         }
-        if projection.creator() != me {
-            return Err(RoomRefusal::NotCreator);
+        if let Some(refusal) = phase_refusal(&projection) {
+            return Err(refusal);
+        }
+        if !projection.may_invite_or_remove(me) {
+            return Err(authority_refusal(&projection, me));
         }
         if projection.current_member(peer).is_some() {
             return Err(RoomRefusal::AlreadyMember);

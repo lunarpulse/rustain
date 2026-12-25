@@ -1,0 +1,360 @@
+//! The causal graph of the projected entries (AD-2801), the structure the fold judges on.
+//!
+//! [`Graph::build`] takes the entries a [`VerifiedSet`] holds, leaves out the ones the profile
+//! does not know or whose causal past is not all held, puts the rest in one total room order that
+//! extends causality (ties by entry hash), and answers the one causal question every rule asks:
+//! "is entry X in the causal past of entry Y?" ([`Graph::seen_by`]). The answer comes from a
+//! `reach` table per authority feed: the lowest `seq` of that feed's entries that have the entry
+//! in their past. Version 1 has one authority feed, the creator's; a profile with co-operators
+//! and succession has one per feed that can carry an authority entry.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+use super::fold::VerifiedSet;
+use super::object::{
+    ChatBody, CoopBody, EntryHash, FeedKey, InviteBody, JoinBody, RefusedBody, RemoveBody,
+    SuccessionBody, TermsBody, VerifiedEntry,
+};
+use super::profile::{Kind, Profile};
+
+/// What a projected entry says, read once.
+pub(super) enum Body {
+    Genesis,
+    Invite(InviteBody),
+    Join(JoinBody),
+    Leave,
+    Remove(RemoveBody),
+    Terms(TermsBody),
+    Refused(RefusedBody),
+    Chat(ChatBody),
+    CoopAppoint(CoopBody),
+    CoopWithdraw(CoopBody),
+    Succession(SuccessionBody),
+    Archive,
+}
+
+impl Body {
+    pub(super) fn parse(entry: &VerifiedEntry) -> Option<Self> {
+        let body = &entry.entry().body;
+        match entry.entry().kind {
+            Kind::Genesis => Some(Self::Genesis),
+            Kind::Invite => InviteBody::from_value(body).ok().map(Self::Invite),
+            Kind::Join => JoinBody::from_verified(body).ok().map(Self::Join),
+            Kind::Leave => Some(Self::Leave),
+            Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
+            Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
+            Kind::Refused => RefusedBody::from_value(body).ok().map(Self::Refused),
+            Kind::Chat => ChatBody::from_value(body).ok().map(Self::Chat),
+            Kind::CoopAppoint => CoopBody::from_value(body).ok().map(Self::CoopAppoint),
+            Kind::CoopWithdraw => CoopBody::from_value(body).ok().map(Self::CoopWithdraw),
+            Kind::Succession => SuccessionBody::from_value(body).ok().map(Self::Succession),
+            Kind::Archive => Some(Self::Archive),
+        }
+    }
+
+    /// Whether the entry claims authority: it is judged against the authority holders, and a
+    /// member without that authority has it void.
+    pub(super) fn is_authority(&self) -> bool {
+        matches!(
+            self,
+            Self::Invite(_)
+                | Self::Join(_)
+                | Self::Remove(_)
+                | Self::Terms(_)
+                | Self::CoopAppoint(_)
+                | Self::CoopWithdraw(_)
+                | Self::Succession(_)
+                | Self::Archive
+        )
+    }
+}
+
+pub(super) struct Node<'a> {
+    pub(super) entry: &'a VerifiedEntry,
+    pub(super) hash: EntryHash,
+    pub(super) seq: u64,
+    pub(super) feed: usize,
+    pub(super) body: Body,
+}
+
+/// The founding creator's feed is always feed 0.
+pub(super) const CREATOR_FEED: usize = 0;
+
+/// The projected entries with their causal structure.
+pub(super) struct Graph<'a> {
+    pub(super) nodes: Vec<Node<'a>>,
+    pub(super) feeds: Vec<FeedKey>,
+    pub(super) feed_ids: BTreeMap<FeedKey, usize>,
+    pub(super) by_hash: BTreeMap<EntryHash, usize>,
+    /// Node indexes of the projected entries in room order: causal, ties by hash.
+    pub(super) order: Vec<usize>,
+    /// Position of each node in `order`; `None` for one that is not projected.
+    pub(super) pos: Vec<Option<usize>>,
+    /// For each authority feed: the lowest `seq` of that feed's entries that have the node in
+    /// their causal past, if any. Every causal question the fold asks is about an entry of an
+    /// authority feed, so one integer per entry and feed answers all of them.
+    pub(super) reach: BTreeMap<usize, Vec<Option<u64>>>,
+    /// The lowest `seq` at which each feed forked, and the two entries that prove it.
+    pub(super) fork: Vec<Option<(u64, [EntryHash; 2])>>,
+    /// The projected `leave` entries of member feeds, in room order.
+    pub(super) leaves: Vec<usize>,
+    pub(super) excluded: Vec<EntryHash>,
+}
+
+impl<'a> Graph<'a> {
+    /// `multi` is whether the profile has more than one authority holder: then every feed that
+    /// carries an authority entry gets a `reach` table, not the creator's alone.
+    pub(super) fn build(set: &'a VerifiedSet, profile: Profile, multi: bool) -> Self {
+        let mut nodes: Vec<Node<'a>> = Vec::new();
+        let mut by_hash = BTreeMap::new();
+        let mut feeds = vec![set.genesis.feed_key()];
+        let mut feed_ids = BTreeMap::new();
+        feed_ids.insert(set.genesis.feed_key(), CREATOR_FEED);
+        let mut excluded = Vec::new();
+        for entry in set.iter() {
+            let head = entry.entry();
+            let known = head.kind == Kind::Genesis
+                || (head.v == profile.version() && profile.kinds().contains(&head.kind));
+            let Some(body) = known.then(|| Body::parse(entry)).flatten() else {
+                excluded.push(entry.hash());
+                continue;
+            };
+            let key = entry.feed_key();
+            let feed = match feed_ids.get(&key) {
+                Some(&feed) => feed,
+                None => {
+                    let feed = feeds.len();
+                    feeds.push(key.clone());
+                    feed_ids.insert(key, feed);
+                    feed
+                }
+            };
+            by_hash.insert(entry.hash(), nodes.len());
+            nodes.push(Node {
+                entry,
+                hash: entry.hash(),
+                seq: head.seq,
+                feed,
+                body,
+            });
+        }
+
+        // Resolve causes. A cause that is missing, excluded, or not what the entry says it is
+        // (another feed for `prev`, the same feed for a dependency) leaves the entry out.
+        let count = nodes.len();
+        let mut sound = vec![true; count];
+        let mut prev: Vec<Option<usize>> = vec![None; count];
+        let mut deps: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for (index, node) in nodes.iter().enumerate() {
+            let head = node.entry.entry();
+            if let Some(cause) = &head.prev {
+                match by_hash.get(cause) {
+                    Some(&found)
+                        if nodes[found].feed == node.feed && nodes[found].seq + 1 == node.seq =>
+                    {
+                        prev[index] = Some(found);
+                    }
+                    _ => sound[index] = false,
+                }
+            }
+            for cause in &head.deps {
+                match by_hash.get(cause) {
+                    Some(&found) if nodes[found].feed != node.feed => deps[index].push(found),
+                    _ => sound[index] = false,
+                }
+            }
+        }
+
+        // Room order: Kahn's algorithm, always taking the ready entry with the lowest hash.
+        let mut waiting = vec![0usize; count];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for index in 0..count {
+            if !sound[index] {
+                continue;
+            }
+            for &cause in prev[index].iter().chain(deps[index].iter()) {
+                waiting[index] += 1;
+                children[cause].push(index);
+            }
+        }
+        let mut ready = BinaryHeap::new();
+        for index in 0..count {
+            if sound[index] && waiting[index] == 0 {
+                ready.push(Reverse((nodes[index].hash, index)));
+            }
+        }
+        let mut order = Vec::with_capacity(count);
+        let mut pos = vec![None; count];
+        while let Some(Reverse((_, index))) = ready.pop() {
+            pos[index] = Some(order.len());
+            order.push(index);
+            for &child in &children[index] {
+                waiting[child] -= 1;
+                if waiting[child] == 0 {
+                    ready.push(Reverse((nodes[child].hash, child)));
+                }
+            }
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            if pos[index].is_none() {
+                excluded.push(node.hash);
+            }
+        }
+        excluded.sort();
+
+        // The first entry of each authority feed that sees each entry, found by walking room
+        // order backwards: every effect is done before its causes.
+        let mut authority_feeds = BTreeSet::new();
+        authority_feeds.insert(CREATOR_FEED);
+        if multi {
+            for node in &nodes {
+                if node.body.is_authority() {
+                    authority_feeds.insert(node.feed);
+                }
+            }
+        }
+        let mut reach = BTreeMap::new();
+        for &feed in &authority_feeds {
+            reach.insert(feed, reach_of(feed, &nodes, &order, &prev, &deps));
+        }
+        let width = feeds.len();
+
+        // Forks: two projected entries in one slot. The lowest slot of a feed is where it
+        // forked; the two lowest hashes there are the proof.
+        let mut slots: Vec<(usize, u64, EntryHash)> = order
+            .iter()
+            .map(|&index| (nodes[index].feed, nodes[index].seq, nodes[index].hash))
+            .collect();
+        slots.sort();
+        let mut fork: Vec<Option<(u64, [EntryHash; 2])>> = vec![None; width];
+        for pair in slots.windows(2) {
+            let (first, second) = (&pair[0], &pair[1]);
+            if first.0 == second.0 && first.1 == second.1 && fork[first.0].is_none() {
+                fork[first.0] = Some((first.1, [first.2, second.2]));
+            }
+        }
+
+        let leaves = order
+            .iter()
+            .copied()
+            .filter(|&index| {
+                matches!(nodes[index].body, Body::Leave) && nodes[index].feed != CREATOR_FEED
+            })
+            .collect();
+
+        Self {
+            nodes,
+            feeds,
+            feed_ids,
+            by_hash,
+            order,
+            pos,
+            reach,
+            fork,
+            leaves,
+            excluded,
+        }
+    }
+
+    /// Whether `node` is in the causal past of `at`, `at` itself included. `at` is an entry of
+    /// an authority feed.
+    pub(super) fn seen_by(&self, node: usize, at: usize) -> bool {
+        let head = &self.nodes[at];
+        self.reach
+            .get(&head.feed)
+            .and_then(|reach| reach[node])
+            .is_some_and(|first| first <= head.seq)
+    }
+
+    /// The other entry of the fork that voids `node`, when its feed forked at or before it.
+    pub(super) fn forked(&self, node: usize) -> Option<EntryHash> {
+        let node = &self.nodes[node];
+        let (at, proof) = self.fork[node.feed]?;
+        (node.seq >= at).then(|| {
+            if proof[0] == node.hash {
+                proof[1]
+            } else {
+                proof[0]
+            }
+        })
+    }
+
+    pub(super) fn hash(&self, node: usize) -> EntryHash {
+        self.nodes[node].hash
+    }
+}
+
+/// For every projected node, the lowest `seq` of an entry of `feed` that has it in its past
+/// (an entry has itself in its past).
+fn reach_of(
+    feed: usize,
+    nodes: &[Node<'_>],
+    order: &[usize],
+    prev: &[Option<usize>],
+    deps: &[Vec<usize>],
+) -> Vec<Option<u64>> {
+    let mut reach: Vec<Option<u64>> = vec![None; nodes.len()];
+    for &index in order.iter().rev() {
+        if nodes[index].feed == feed {
+            let own = nodes[index].seq;
+            reach[index] = Some(reach[index].map_or(own, |known| known.min(own)));
+        }
+        if let Some(seen) = reach[index] {
+            for &cause in prev[index].iter().chain(deps[index].iter()) {
+                reach[cause] = Some(reach[cause].map_or(seen, |known| known.min(seen)));
+            }
+        }
+    }
+    reach
+}
+
+/// What the `leave` entries say about each member feed. Built per fold run, because a `leave`
+/// the creator guard voids ends nothing.
+pub(super) struct LeaveIndex {
+    /// The earliest `leave` of each member feed, on any branch: the entry a state names.
+    pub(super) first_leave: Vec<Option<(u64, usize)>>,
+    /// For each member feed and authority feed: the lowest `reach` over every `leave` of the
+    /// member feed, the first entry of the authority feed that has any of them in its past.
+    pub(super) leave_reach: Vec<BTreeMap<usize, u64>>,
+    /// Whether a member feed has a `leave` below its fork (or no fork): one every authority
+    /// entry written from a copy that holds it cites, because `deps` name the chain's head.
+    pub(super) ordinary: Vec<bool>,
+}
+
+impl LeaveIndex {
+    /// A projected `leave` ends the membership on whichever branch of a fork it stands: the
+    /// earliest by `seq`, then by hash. A member never comes back by equivocating. The leaves in
+    /// `ignored` do not count.
+    pub(super) fn build(graph: &Graph<'_>, ignored: &BTreeSet<usize>) -> Self {
+        let width = graph.feeds.len();
+        let mut first_leave: Vec<Option<(u64, usize)>> = vec![None; width];
+        let mut leave_reach: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); width];
+        let mut ordinary = vec![false; width];
+        for &index in &graph.leaves {
+            if ignored.contains(&index) {
+                continue;
+            }
+            let node = &graph.nodes[index];
+            for (&authority, reach) in &graph.reach {
+                if let Some(first) = reach[index] {
+                    let held = leave_reach[node.feed].entry(authority).or_insert(first);
+                    *held = (*held).min(first);
+                }
+            }
+            if graph.fork[node.feed].is_none_or(|(at, _)| node.seq < at) {
+                ordinary[node.feed] = true;
+            }
+            let better = first_leave[node.feed]
+                .is_none_or(|(seq, held)| (node.seq, node.hash) < (seq, graph.nodes[held].hash));
+            if better {
+                first_leave[node.feed] = Some((node.seq, index));
+            }
+        }
+        Self {
+            first_leave,
+            leave_reach,
+            ordinary,
+        }
+    }
+}

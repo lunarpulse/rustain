@@ -299,10 +299,18 @@ fn member_scope(
     request: &RoomRequest,
 ) -> Result<PermitScope, LinkRefusal> {
     let (version, sender_in, host_in) = source.with_room(&request.room, |projection| {
+        // A push is stored and judged, never served: a host whose own copy shows it out of the
+        // room still takes it from a current member, since that is how a removal a withdrawal
+        // voided reaches the member it gives back. Nothing else is told or asked of it.
+        let host_known = matches!(request.op, RoomOp::Push { .. })
+            && projection
+                .members()
+                .iter()
+                .any(|member| member.peer == request.to);
         (
             projection.version(),
             projection.current_member(sender).is_some(),
-            projection.current_member(&request.to).is_some(),
+            host_known || projection.current_member(&request.to).is_some(),
         )
     })?;
     // Standing first: a sender that is not a member is told nothing about the room's version.
