@@ -662,14 +662,46 @@ pub(super) fn fold_with(
     let mut walked = authority::walk(set, &graph, profile, multi, &forced);
     let mut walks = 1;
     if multi {
-        while walks < max_walks {
-            let found = authority::violations(&graph, &walked);
-            if found.is_empty() {
+        loop {
+            // A void entry that a removal gave is only as sound as the removal: one a later walk
+            // finds void no longer voids anything.
+            let stale: Vec<usize> = forced
+                .iter()
+                .filter(|(_, found)| {
+                    found.reason == VoidReason::Removed
+                        && found
+                            .by
+                            .and_then(|hash| graph.by_hash.get(&hash))
+                            .is_none_or(|removal| !walked.walk.removals.contains(removal))
+                })
+                .map(|(&node, _)| node)
+                .collect();
+            let found = if stale.is_empty() {
+                authority::violations(&graph, &walked)
+            } else {
+                BTreeMap::new()
+            };
+            if stale.is_empty() && found.is_empty() {
                 break;
+            }
+            let exhausted = walks >= max_walks;
+            if exhausted && found.is_empty() {
+                break;
+            }
+            for node in stale {
+                forced.remove(&node);
             }
             forced.extend(found);
             walked = authority::walk(set, &graph, profile, multi, &forced);
             walks += 1;
+            if exhausted {
+                // The bound is reached: what the last walk still finds is voided, in this one
+                // more walk, and nothing more is asked. Only a hostile set gets here.
+                tracing::warn!(
+                    "a shared room needed more than {max_walks} walks of its authority entries"
+                );
+                break;
+            }
         }
     }
 

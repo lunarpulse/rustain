@@ -834,6 +834,12 @@ impl RoomStore {
             .get_or_init(|| fold(self.feeds.set(), self.profile))
     }
 
+    /// How many feeds this copy stores: a test hook for the bound on feeds.
+    #[cfg(test)]
+    pub(super) fn feed_count(&self) -> usize {
+        self.feeds.keys().count()
+    }
+
     /// Whether the fold is cached: a test hook for "a repeat does not drop it".
     #[cfg(test)]
     pub(super) fn is_folded(&self) -> bool {

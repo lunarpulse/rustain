@@ -485,6 +485,14 @@ fn proof_page(
     ))
 }
 
+/// Whether `inviter` may have signed the invite of a room of `version` whose creator signed the
+/// genesis: in a profile with one authority holder only the creator, otherwise the role's proof
+/// is the join the invitee gets.
+pub(super) fn inviter_may_sign(version: u16, inviter: &PeerId, creator: &PeerId) -> bool {
+    Profile::for_genesis(version).is_ok_and(|profile| profile.has(Kind::CoopAppoint))
+        || inviter == creator
+}
+
 /// How the card names the inviter: the creator's own declaration when the creator invites, and,
 /// when a co-operator does, the labels its roster line carries (the roster is display text, as
 /// the declaration is) over the creator's remaining declaration.
@@ -1508,10 +1516,13 @@ impl RoomJoin {
         {
             return Err(LinkRefusal::Malformed);
         }
-        // The creator signs the invite of a room of the first profile; a room with
-        // co-operators has invites of theirs too. Whether the signer held the authority is not
-        // for the invitee to judge: it reads nothing of the record before a valid join, and the
-        // join it gets carries the proof of the role, judged then.
+        // The creator signs the invite of a room of a profile with one authority holder. A room
+        // with co-operators has invites of theirs too; whether the signer held the authority is
+        // not for the invitee to judge: it reads nothing of the record before a valid join, and
+        // the join it gets carries the proof of the role, judged then.
+        if !inviter_may_sign(version, &signed.author, &genesis.entry().author) {
+            return Err(LinkRefusal::Malformed);
+        }
         let body = InviteBody::from_value(&signed.body).map_err(malformed)?;
         let identity = self.signer.identity();
         if body.invitee != identity.peer_id || body.invitee_key != b64(&identity.public_key) {

@@ -22,6 +22,8 @@
 mod act;
 mod admission;
 #[cfg(test)]
+mod authority_fix_tests;
+#[cfg(test)]
 mod authority_fold_tests;
 #[cfg(test)]
 mod authority_perm_tests;

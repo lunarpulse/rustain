@@ -272,7 +272,13 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
 
 /// Why `me` may not invite or remove: a co-operator whose role was withdrawn is told so, anyone
 /// else is told who may.
-fn authority_refusal(projection: &Projection, me: &PeerId) -> RoomRefusal {
+pub(super) fn authority_refusal(projection: &Projection, me: &PeerId) -> RoomRefusal {
+    // A room without co-operators has one authority holder, and says so as it always did.
+    if !Profile::for_genesis(projection.version())
+        .is_ok_and(|profile| profile.has(Kind::CoopAppoint))
+    {
+        return RoomRefusal::NotCreator;
+    }
     let withdrawn = projection
         .role_changes()
         .iter()
@@ -284,6 +290,13 @@ fn authority_refusal(projection: &Projection, me: &PeerId) -> RoomRefusal {
     } else {
         RoomRefusal::NotCreatorOrCoop
     }
+}
+
+/// Why a member may not leave: the creator does not, until the room is archived. Then the
+/// creator leaves like anyone, and that is how a room ends.
+pub(super) fn leave_refusal(projection: &Projection, creator: bool) -> Option<RoomRefusal> {
+    (creator && !matches!(projection.phase(), Phase::Archived { .. }))
+        .then_some(RoomRefusal::CreatorCannotLeave)
 }
 
 /// Why `me`, a current member, may not act in a room that is not active.
@@ -500,8 +513,8 @@ impl RoomHost {
                 )
             }
             RoomAction::Leave => {
-                if creator {
-                    return Err(RoomRefusal::CreatorCannotLeave.into());
+                if let Some(refusal) = leave_refusal(&projection, creator) {
+                    return Err(refusal.into());
                 }
                 (Kind::Leave, Ok(json!({})))
             }

@@ -264,6 +264,11 @@ impl Walk {
             .get(author)
             .is_some_and(|membership| *membership == graph.feeds[this.feed].membership);
         if is_creator || (is_coop && !creator_only) {
+            // The founder's own feed takes authority entries only while its membership stands.
+            if this.feed == CREATOR_FEED && !self.members[0].active(graph, leaves, node) {
+                let by = self.members[0].ended_by.map(|ended| graph.hash(ended));
+                return Some(void(VoidReason::Left, by));
+            }
             return None;
         }
         Some(
@@ -361,9 +366,14 @@ pub(super) fn walk(
     let count = graph.nodes.len();
     let mut verdict = vec![EntryStatus::Valid; count];
 
-    // Equivocation first: a forked feed has no valid entry from its fork on.
+    // Equivocation first: a forked feed has no valid entry from its fork on. With several
+    // authority holders an authority entry that another author's authority entry has in its
+    // causal past survives the fork; `violations` voids the ones nobody built on.
     for &node in &graph.order {
         if let Some(other) = graph.forked(node) {
+            if multi && graph.nodes[node].body.is_authority() {
+                continue;
+            }
             verdict[node] = void(VoidReason::Equivocated, Some(other));
         }
     }
@@ -631,13 +641,60 @@ pub(super) fn walk(
 /// The entries a walk judged valid that an invalidator voids, though the invalidator came
 /// later in room order than the entry: concurrent with it, so not in its causal past.
 ///
-/// Invalidators of the chain (a withdrawal, an archive, a terms change for a join) are applied
-/// first. Only when none is left are removals applied to co-operator invites and joins, because
-/// a removal is itself void when its author's role was withdrawn concurrently.
+/// In this order, and only the first group that finds anything is returned, because a later
+/// group judges against what the earlier ones settle:
+///
+/// 1. a fork: an authority entry at or after its feed's fork that no valid authority entry of
+///    another author has in its causal past (a fork never undoes what others built on);
+/// 2. invalidators of the chain: a withdrawal, an archive, a terms change for a join, and a
+///    `succession` that names the author of a concurrent `remove` or `leave`;
+/// 3. removals applied to the entries of their target that they do not have in their past: to
+///    co-operator invites and joins, and, when the removal is the creator's, to removals too
+///    (co-operator removals do not void each other). A removal is itself void when its author's
+///    role was withdrawn concurrently, which group 2 settles first.
 #[must_use]
 pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, Void> {
     let walk = &walked.walk;
     let mut found = BTreeMap::new();
+
+    // 1. Forks.
+    let mut last_valid: BTreeMap<usize, u64> = BTreeMap::new();
+    for &node in &graph.order {
+        let this = &graph.nodes[node];
+        if walked.walked[node] && matches!(walked.verdict[node], EntryStatus::Valid) {
+            let last = last_valid.entry(this.feed).or_insert(this.seq);
+            *last = (*last).max(this.seq);
+        }
+    }
+    for &node in &graph.order {
+        let this = &graph.nodes[node];
+        let Some(other) = graph.forked(node) else {
+            continue;
+        };
+        if !this.body.is_authority() || !matches!(walked.verdict[node], EntryStatus::Valid) {
+            continue;
+        }
+        let author = &this.entry.entry().author;
+        let built_on = graph.reach.iter().any(|(&feed, table)| {
+            graph.feeds[feed].author != *author
+                && table[node]
+                    .is_some_and(|first| last_valid.get(&feed).is_some_and(|&last| last >= first))
+        });
+        if !built_on {
+            found.insert(
+                node,
+                Void {
+                    reason: VoidReason::Equivocated,
+                    by: Some(other),
+                },
+            );
+        }
+    }
+    if !found.is_empty() {
+        return found;
+    }
+
+    // 2. The chain.
     for &node in &graph.order {
         if !matches!(walked.verdict[node], EntryStatus::Valid) {
             continue;
@@ -659,13 +716,7 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
             continue;
         }
         let author = &this.entry.entry().author;
-        let start = graph
-            .chain_pos(&walk.chain, node)
-            .map_or(0, |position| position + 1);
-        let end = graph
-            .reach(&walk.chain, node)
-            .unwrap_or(walk.chain.steps.len());
-        for step in walk.chain.steps.get(start..end).unwrap_or_default() {
+        for step in concurrent_steps(graph, walk, node) {
             let reason = match step.effect {
                 Effect::Withdraw if step.member.as_ref() == Some(author) => {
                     Some(VoidReason::CoopWithdrawn)
@@ -674,6 +725,9 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
                     Some(VoidReason::TermsChanged(change))
                 }
                 Effect::Archive => Some(VoidReason::Archived),
+                Effect::Succession if matches!(&this.body, Body::Remove(body) if Some(&body.target) == step.member.as_ref()) => {
+                    Some(VoidReason::CreatorTarget)
+                }
                 _ => None,
             };
             if let Some(reason) = reason {
@@ -688,23 +742,62 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
             }
         }
     }
+    // A member who becomes the creator at a `succession` cannot have left at the same time.
+    for &node in &graph.leaves {
+        if !matches!(walked.verdict[node], EntryStatus::Valid) {
+            continue;
+        }
+        let author = &graph.nodes[node].entry.entry().author;
+        let named = concurrent_steps(graph, walk, node).iter().find(|step| {
+            matches!(step.effect, Effect::Succession) && step.member.as_ref() == Some(author)
+        });
+        if let Some(step) = named {
+            found.insert(
+                node,
+                Void {
+                    reason: VoidReason::CreatorLeave,
+                    by: Some(graph.hash(step.node)),
+                },
+            );
+        }
+    }
     if !found.is_empty() {
         return found;
     }
+
+    // 3. Removals.
+    let mut by_target: BTreeMap<&PeerId, Vec<usize>> = BTreeMap::new();
+    for &removal in &walk.removals {
+        if let Body::Remove(body) = &graph.nodes[removal].body {
+            by_target.entry(&body.target).or_default().push(removal);
+        }
+    }
+    let by_creator: BTreeSet<usize> = walk
+        .removals
+        .iter()
+        .copied()
+        .filter(|&removal| {
+            let at = graph.chain_pos(&walk.chain, removal);
+            walk.state(at).creator == graph.nodes[removal].entry.entry().author
+        })
+        .collect();
     for &node in &graph.order {
         let this = &graph.nodes[node];
         if !matches!(walked.verdict[node], EntryStatus::Valid)
             || !walked.walked[node]
-            || !matches!(this.body, Body::Invite(_) | Body::Join(_))
+            || !matches!(this.body, Body::Invite(_) | Body::Join(_) | Body::Remove(_))
         {
             continue;
         }
-        let author = &this.entry.entry().author;
-        for &removal in &walk.removals {
-            let Body::Remove(body) = &graph.nodes[removal].body else {
+        let Some(hits) = by_target.get(&this.entry.entry().author) else {
+            continue;
+        };
+        let is_removal = matches!(this.body, Body::Remove(_));
+        for &removal in hits {
+            if removal == node || (is_removal && !by_creator.contains(&removal)) {
                 continue;
-            };
-            if body.target == *author && !graph.seen_by(node, removal) {
+            }
+            if !graph.seen_by(node, removal) {
                 found.insert(
                     node,
                     Void {
@@ -717,6 +810,18 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
         }
     }
     found
+}
+
+/// The steps of the chain concurrent with `node`: after the last it has in its past, up to the
+/// first that has it in theirs.
+fn concurrent_steps<'w>(graph: &Graph<'_>, walk: &'w Walk, node: usize) -> &'w [Step] {
+    let start = graph
+        .chain_pos(&walk.chain, node)
+        .map_or(0, |position| position + 1);
+    let end = graph
+        .reach(&walk.chain, node)
+        .unwrap_or(walk.chain.steps.len());
+    walk.chain.steps.get(start..end).unwrap_or_default()
 }
 
 /// Stratum 4: judge every entry the walk did not, against the memberships it built. Returns the

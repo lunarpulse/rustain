@@ -107,7 +107,8 @@ fn the_chain_names_the_last_step_an_entry_saw_and_the_first_that_saw_it() {
 /// set needs two reruns, one for each kind of invalidator (a withdrawal first, then a removal
 /// of an author), so it exercises the loop's bound: every arrival order folds to one projection
 /// at every bound, the reruns matter (a lower bound gives another result), and the projection
-/// stops changing at the number of walks it took.
+/// stops changing one walk below the number of walks it took (at the bound the fold voids what
+/// the last walk still finds).
 #[test]
 fn a_set_that_forces_several_reruns_folds_alike_in_every_order_and_at_every_bound() {
     use super::fold::fold_with;
@@ -177,7 +178,9 @@ fn a_set_that_forces_several_reruns_folds_alike_in_every_order_and_at_every_boun
             }
         }
         let held = first.expect("at least one order");
-        if bound >= walks {
+        // At the bound the fold voids what its last walk still finds, so a bound one walk
+        // short already settles.
+        if bound + 1 >= walks {
             assert_eq!(held, settled, "the fold stops changing at {walks} walks");
         } else {
             assert_ne!(held, settled, "a bound of {bound} cuts the reruns short");

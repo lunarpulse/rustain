@@ -1355,8 +1355,7 @@ async fn a_member_cannot_change_terms_or_remove_and_a_leaver_reads_only() {
         target: creator.identity().peer_id.clone(),
     };
     let outcome = rig.act(remove).await;
-    // Removal is the creator's and a co-operator's now (28.8): a plain member is told so.
-    assert_eq!(refusal_of_room(&outcome), RoomRefusal::NotCreatorOrCoop);
+    assert_eq!(refusal_of_room(&outcome), RoomRefusal::NotCreator);
 
     let view = viewed(rig.act(post("from Mina")).await);
     let [mine] = view.posts.as_slice() else {

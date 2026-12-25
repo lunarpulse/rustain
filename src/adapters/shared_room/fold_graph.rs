@@ -209,7 +209,9 @@ impl<'a> Graph<'a> {
         authority_feeds.insert(CREATOR_FEED);
         if multi {
             for node in &nodes {
-                if node.body.is_authority() {
+                // A feed that holds a `leave` needs the table too: whether the leave is the
+                // creator's is judged at its own position.
+                if node.body.is_authority() || matches!(node.body, Body::Leave) {
                     authority_feeds.insert(node.feed);
                 }
             }
