@@ -51,7 +51,7 @@ pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
 /// about its being on disk. An existing `dir` is judged on a descriptor opened without
 /// following a link, so nothing else is ever given its mode.
 #[cfg(unix)]
-fn create_private_chain(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_chain(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -96,15 +96,8 @@ fn sync_chain(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_chain(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_chain(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
-}
-
-/// The sender attempt-store directory, created owner-only on first use.
-pub fn conversation_attempts_dir() -> Result<PathBuf> {
-    let dir = conversation_root()?;
-    create_private_chain(&dir)?;
-    Ok(dir)
 }
 
 /// Resolve the `~/.rustain/` data directory, creating it if it doesn't exist.
@@ -542,30 +535,6 @@ mod create_private_chain_tests {
 mod startup_panic_path_tests {
     use super::*;
     use serial_test::serial;
-
-    #[cfg(unix)]
-    #[test]
-    #[serial(rustain_data_dir)]
-    fn a_missing_data_directory_chain_is_created_with_the_last_directory_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = tempfile::tempdir().unwrap();
-        let data = base.path().join("not").join("yet").join("data");
-        // SAFETY: serialized on the data-dir variable, as the neighbouring test.
-        unsafe {
-            std::env::set_var("RUSTAIN_DATA_DIR", &data);
-        }
-        let dir = conversation_attempts_dir();
-        unsafe {
-            std::env::remove_var("RUSTAIN_DATA_DIR");
-        }
-        let dir = dir.unwrap();
-        assert_eq!(dir, data.join("conversation"));
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
-        assert!(data.is_dir());
-    }
 
     #[test]
     #[serial(rustain_data_dir)]

@@ -25,7 +25,7 @@
 //! [`ConversationHost`] refuses every conversation frame, and the daemon composes
 //! none until slice 6.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -34,13 +34,15 @@ use async_trait::async_trait;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, oneshot};
 
 use super::wire::{AgentSigner, entry_hash};
+use crate::adapters::conversation::attempts::{AttemptTracker, ReceiptClaim};
+pub use crate::adapters::conversation::attempts::{Observation, Observed};
 use crate::domain::models::conversation_delivery::{
-    AskAddressee, AskHandle, AttemptId, AttemptRecord, ConversationItem, Cursor, DeliveryIntent,
-    DeliveryMode, DeliveryReceipt, DestinationBinding, GrantId, ItemParts, LastConfirmed,
-    LocalAuthor, LocalPrincipal, MessageId, NotSentReason, Origin, Principal, ReadHandle,
+    AskAddressee, AskHandle, AttemptId, ConversationItem, Cursor, DeliveryIntent, DeliveryMode,
+    DeliveryReceipt, DestinationBinding, GrantId, ItemParts, LastConfirmed, LocalAuthor,
+    LocalPrincipal, MessageId, NotSentReason, Origin, Principal, PrincipalKey, ReadHandle,
     RefusalReason, SendHandle, SessionIncarnation, ThreadId, WatchResult,
 };
 use crate::domain::models::{
@@ -48,7 +50,7 @@ use crate::domain::models::{
     FrameVerdict, MAX_FRAME_ANSWER_BYTES, MessageKind, PeerId,
 };
 use crate::domain::ports::conversation_delivery::{
-    AttemptStore, AttemptUpdate, ConversationDelivery, SubmitError,
+    AttemptStore, ConversationDelivery, SubmitError,
 };
 use crate::domain::ports::{PeerTransport, PeerTransportError};
 
@@ -60,7 +62,7 @@ pub const FRAME_TTL_MS: i64 = 60_000;
 pub const OBSERVE_HORIZON_MS: u64 = 300_000;
 /// Attempts this process keeps observable; a live uncertainty is never evicted
 /// before its observation horizon.
-const MAX_TRACKED: usize = 256;
+const MAX_TRACKED: usize = crate::adapters::conversation::attempts::MAX_TRACKED_ATTEMPTS;
 /// Content frames of one peer being decided at once (an open consent card included).
 /// Past this the frame is refused as unavailable before any card or mailbox effect.
 const MAX_CONTENT_IN_FLIGHT_PER_PEER: usize = 4;
@@ -337,31 +339,6 @@ pub fn decision_pending_from_verdict(outcome: FrameOutcome, answer: Option<&str>
 
 // ---- sender ----------------------------------------------------------------------------
 
-/// One observable step of one attempt. Body-free.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Observed {
-    pub receipt: DeliveryReceipt,
-    /// Authenticated evidence that arrived after the attempt turned `unknown`; it
-    /// never rewrites the unknown.
-    pub late: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Observation {
-    pub events: Vec<Observed>,
-    /// Pass this as `after` to receive only newer events.
-    pub next: usize,
-    /// True once no later non-late receipt can follow (refused, not sent,
-    /// answered, or unknown).
-    pub terminal: bool,
-    /// The receiver said this attempt is parked on its writer's open consent card
-    /// (a typed `pending`, carried beside the negative `unavailable`). The receipt
-    /// stays `unknown(last_confirmed)`; this is why. It clears when authenticated
-    /// evidence arrives, and is never persisted (a restart forgets it).
-    #[serde(default)]
-    pub decision_pending: bool,
-}
-
 /// What `submit_request` needs from a caller that holds the operator's authority.
 #[derive(Clone, Debug)]
 pub struct SendRequest {
@@ -385,31 +362,6 @@ struct Lane {
     position: FeedPosition,
 }
 
-struct Tracked {
-    peer: PeerId,
-    /// `None` for an attempt recovered from the store: history only. Its session is
-    /// gone, so no fresh evidence can ever match it.
-    source: Option<SessionIncarnation>,
-    destination: SessionIncarnation,
-    thread: ThreadId,
-    message: MessageId,
-    /// The ask this attempt answers, so the host retires exactly that marker once the
-    /// asker accepts the reply.
-    replies_to: Option<AskHandle>,
-    /// The receiver's grant this attempt was sent under; a receipt must echo it.
-    grant: Option<GrantId>,
-    events: Vec<Observed>,
-    terminal: bool,
-    /// See [`Observation::decision_pending`].
-    decision_pending: bool,
-}
-
-#[derive(Default)]
-struct Attempts {
-    by_id: HashMap<AttemptId, Tracked>,
-    order: VecDeque<AttemptId>,
-}
-
 /// The sending half: negotiation, durable intent, one signed write, and the
 /// mapping of everything the receiver says back onto the seven receipts.
 pub struct ConversationLink {
@@ -417,13 +369,10 @@ pub struct ConversationLink {
     transport: Arc<dyn PeerTransport>,
     signer: AgentSigner,
     host: Arc<dyn ConversationHost>,
-    store: Arc<dyn AttemptStore>,
     wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     lanes: parking_lot::Mutex<HashMap<PeerId, Arc<Mutex<Lane>>>>,
-    attempts: parking_lot::Mutex<Attempts>,
-    changed: Notify,
+    attempts: Arc<AttemptTracker>,
     counter: AtomicU64,
-    max_tracked: usize,
 }
 
 fn random_id(prefix: &str) -> String {
@@ -454,81 +403,36 @@ impl ConversationLink {
         wall_ms: impl Fn() -> i64 + Send + Sync + 'static,
         max_tracked: usize,
     ) -> Arc<Self> {
-        let link = Arc::new_cyclic(|me| Self {
+        let wall_ms: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(wall_ms);
+        let accepted = Arc::clone(&host);
+        let attempts = Arc::new(AttemptTracker::new(
+            store,
+            Arc::clone(&wall_ms),
+            Arc::new(move |ask: &AskHandle| accepted.reply_accepted(ask)),
+            max_tracked,
+        ));
+        Self::with_tracker(transport, signer, host, wall_ms, attempts)
+    }
+
+    /// The link over a ready tracker. A daemon's paired and local links share one
+    /// tracker, because one sender record has one owner and one horizon sweep.
+    pub fn with_tracker(
+        transport: Arc<dyn PeerTransport>,
+        signer: AgentSigner,
+        host: Arc<dyn ConversationHost>,
+        wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+        attempts: Arc<AttemptTracker>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
             me: me.clone(),
             transport,
             signer,
             host,
-            store,
-            wall_ms: Arc::new(wall_ms),
+            attempts,
+            wall_ms,
             lanes: parking_lot::Mutex::new(HashMap::new()),
-            attempts: parking_lot::Mutex::new(Attempts::default()),
-            changed: Notify::new(),
             counter: AtomicU64::new(0),
-            max_tracked: max_tracked.max(1),
-        });
-        link.recover_tracking();
-        link
-    }
-
-    /// Project what the durable store recovered into this process's observable
-    /// tracking: the newest attempts that fit, as read-only history. A recovered
-    /// attempt has no session of ours any more, so it never matches new evidence.
-    fn recover_tracking(&self) {
-        let mut records = self.store.records();
-        let skip = records.len().saturating_sub(self.max_tracked);
-        let mut attempts = self.attempts.lock();
-        for record in records.drain(skip..) {
-            let Principal::Paired { peer, .. } = &record.destination.principal else {
-                continue;
-            };
-            let mut events = Vec::new();
-            if let Some(receipt) = record.receipt.clone() {
-                events.push(Observed {
-                    receipt,
-                    late: false,
-                });
-            }
-            if let Some(receipt) = record.late.clone() {
-                events.push(Observed {
-                    receipt,
-                    late: true,
-                });
-            }
-            let terminal = record.receipt.as_ref().is_some_and(|r| r.is_terminal());
-            attempts.order.push_back(record.id.clone());
-            attempts.by_id.insert(
-                record.id.clone(),
-                Tracked {
-                    peer: peer.clone(),
-                    source: None,
-                    destination: record.destination.incarnation,
-                    thread: record.thread.clone(),
-                    message: record.message.clone(),
-                    replies_to: None,
-                    grant: record.destination.grant.clone(),
-                    events,
-                    terminal,
-                    decision_pending: false,
-                },
-            );
-        }
-    }
-
-    /// End the observation of every attempt whose horizon has passed without a final
-    /// receipt: it becomes `unknown(last_confirmed)` (never resent), which frees its
-    /// tracking slot, and no later evidence is taken for it.
-    fn sweep(&self, now_unix: u64) {
-        for record in self.store.records() {
-            let open = record.receipt.as_ref().is_none_or(|r| !r.is_terminal());
-            if open && now_unix >= record.observe_until_unix_ms {
-                // The observation ended: nothing is parked any more, only unknown.
-                if let Some(tracked) = self.attempts.lock().by_id.get_mut(&record.id) {
-                    tracked.decision_pending = false;
-                }
-                self.finish(&record.id, DeliveryReceipt::Unknown(LastConfirmed::Nothing));
-            }
-        }
+        })
     }
 
     #[must_use]
@@ -719,67 +623,17 @@ impl ConversationLink {
             return Err(not_sent(NotSentReason::NotAuthorized));
         }
         let content = self.content_of(&peer, &item).map_err(not_sent)?;
-        let now_unix = u64::try_from((self.wall_ms)()).unwrap_or(0);
-        self.sweep(now_unix);
         let attempt =
             AttemptId::parse(random_id("a-")).map_err(|_| not_sent(NotSentReason::Preflight))?;
-        let record = AttemptRecord::begin(
-            attempt.clone(),
-            &item,
-            now_unix,
-            now_unix.saturating_add(OBSERVE_HORIZON_MS),
-        );
-        {
-            let mut attempts = self.attempts.lock();
-            while attempts.by_id.len() >= self.max_tracked {
-                // Tracking follows the durable horizon: an attempt is dropped once it
-                // is resolved or its observation window has closed, never while it is
-                // a live uncertainty (a queued send or an `unknown` that may still
-                // hear late evidence).
-                let Some(victim) = attempts.order.iter().position(|id| {
-                    self.store
-                        .get(id)
-                        .is_none_or(|record| !record.is_live_uncertainty(now_unix))
-                }) else {
-                    return Err(not_sent(NotSentReason::StoreFull));
-                };
-                if let Some(id) = attempts.order.remove(victim) {
-                    attempts.by_id.remove(&id);
-                }
-            }
-        }
-        // The durable, body-free intent goes down before the first possible write.
-        self.store
-            .begin(&record, now_unix)
-            .map_err(|error| not_sent(error.not_sent()))?;
-        if let Some(ask) = item.ask_handle() {
-            if self.host.register_ask(ask, OBSERVE_HORIZON_MS).is_err() {
-                self.finish(&attempt, DeliveryReceipt::NotSent(NotSentReason::Preflight));
-                return Err(not_sent(NotSentReason::Preflight));
-            }
-        }
-        {
-            let mut attempts = self.attempts.lock();
-            attempts.order.push_back(attempt.clone());
-            attempts.by_id.insert(
-                attempt.clone(),
-                Tracked {
-                    peer: peer.clone(),
-                    source: Some(item.source_incarnation()),
-                    destination: item.destination().incarnation,
-                    thread: item.thread().clone(),
-                    message: item.message().clone(),
-                    replies_to: match item.intent() {
-                        DeliveryIntent::Reply(parent) => Some(parent.clone()),
-                        _ => None,
-                    },
-                    grant: item.destination().grant.clone(),
-                    events: Vec::new(),
-                    terminal: false,
-                    decision_pending: false,
-                },
-            );
-        }
+        self.attempts
+            .begin(&attempt, &item, OBSERVE_HORIZON_MS, || {
+                item.ask_handle().map_or(Ok(()), |ask| {
+                    self.host
+                        .register_ask(ask, OBSERVE_HORIZON_MS)
+                        .map_err(|_| NotSentReason::Preflight)
+                })
+            })
+            .map_err(not_sent)?;
         let link = self
             .me
             .upgrade()
@@ -852,71 +706,6 @@ impl ConversationLink {
         })
     }
 
-    /// Record this side's own conclusion about an attempt (a verdict, a failure, the
-    /// end of its observation): durable first, then observable.
-    fn finish(&self, attempt: &AttemptId, receipt: DeliveryReceipt) {
-        if let Ok(stored) = self.store.update(attempt, AttemptUpdate::Receipt(receipt)) {
-            self.publish(attempt, stored.receipt, false);
-        }
-    }
-
-    /// Authenticated evidence about an attempt. One ordered path: the store
-    /// classifies it against the record's current state under its own
-    /// serialization, and only an effective change (a first, stronger milestone) is
-    /// published, as what was *stored*. A repeat, weaker evidence or anything after
-    /// a final receipt is refused and changes, persists and notifies nothing.
-    fn evidence(&self, attempt: &AttemptId, evidence: DeliveryReceipt) -> bool {
-        // No event cap: the record admits only strictly stronger milestones (rank
-        // rises; the one same-rank step is held -> queued) and one final outcome, so
-        // an attempt's events are bounded by that order and a flood is all no-ops.
-        let Ok(stored) = self
-            .store
-            .update(attempt, AttemptUpdate::Evidence(evidence))
-        else {
-            return false;
-        };
-        // Evidence is the decision: it is no longer parked.
-        if let Some(tracked) = self.attempts.lock().by_id.get_mut(attempt) {
-            tracked.decision_pending = false;
-        }
-        if matches!(stored.receipt, Some(DeliveryReceipt::Unknown(_))) {
-            self.publish(attempt, stored.late, true);
-        } else {
-            self.publish(attempt, stored.receipt, false);
-        }
-        true
-    }
-
-    /// Make a stored change observable. A late event never clears the attempt's
-    /// terminal state.
-    fn publish(&self, attempt: &AttemptId, receipt: Option<DeliveryReceipt>, late: bool) {
-        let Some(receipt) = receipt else { return };
-        let mut replies_to = None;
-        {
-            let mut attempts = self.attempts.lock();
-            if let Some(tracked) = attempts.by_id.get_mut(attempt) {
-                if !late {
-                    tracked.terminal =
-                        receipt.is_terminal() || matches!(receipt, DeliveryReceipt::Unknown(_));
-                }
-                if matches!(
-                    receipt,
-                    DeliveryReceipt::Queued
-                        | DeliveryReceipt::Admitted
-                        | DeliveryReceipt::Answered(_)
-                ) {
-                    replies_to = tracked.replies_to.clone();
-                }
-                tracked.events.push(Observed { receipt, late });
-            }
-        }
-        // The asker accepted our reply: only that ask's waiting marker is retired.
-        if let Some(ask) = replies_to {
-            self.host.reply_accepted(&ask);
-        }
-        self.changed.notify_waiters();
-    }
-
     async fn dispatch(
         self: Arc<Self>,
         attempt: AttemptId,
@@ -931,7 +720,7 @@ impl ConversationLink {
         // nothing has left this host, so a refusal here is `not sent`.
         if !self.send_authority_holds(&peer, pair_generation).await {
             drop(lane);
-            self.finish(
+            self.attempts.finish(
                 &attempt,
                 DeliveryReceipt::NotSent(NotSentReason::NotAuthorized),
             );
@@ -944,9 +733,7 @@ impl ConversationLink {
         let receipt = match result {
             Ok(verdict) => {
                 if decision_pending_from_verdict(verdict.outcome(), verdict.answer()) {
-                    if let Some(tracked) = self.attempts.lock().by_id.get_mut(&attempt) {
-                        tracked.decision_pending = true;
-                    }
+                    self.attempts.mark_decision_pending(&attempt);
                 }
                 proof_from_verdict(verdict.outcome(), verdict.answer(), LastConfirmed::Nothing)
             }
@@ -956,7 +743,7 @@ impl ConversationLink {
             Err(PeerTransportError::Send(_)) => DeliveryReceipt::Unknown(LastConfirmed::Nothing),
             Err(_) => DeliveryReceipt::NotSent(NotSentReason::Preflight),
         };
-        self.finish(&attempt, receipt);
+        self.attempts.finish(&attempt, receipt);
     }
 
     /// Follow one attempt: events after `after`, waiting up to `wait` for news.
@@ -968,36 +755,7 @@ impl ConversationLink {
         after: usize,
         wait: Duration,
     ) -> Option<Observation> {
-        let deadline = tokio::time::Instant::now() + wait;
-        self.sweep(u64::try_from((self.wall_ms)()).unwrap_or(0));
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let attempts = self.attempts.lock();
-                let tracked = attempts.by_id.get(attempt)?;
-                if tracked.events.len() > after {
-                    return Some(Observation {
-                        events: tracked.events[after.min(tracked.events.len())..].to_vec(),
-                        next: tracked.events.len(),
-                        terminal: tracked.terminal,
-                        decision_pending: tracked.decision_pending,
-                    });
-                }
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                self.sweep(u64::try_from((self.wall_ms)()).unwrap_or(0));
-                let attempts = self.attempts.lock();
-                let tracked = attempts.by_id.get(attempt)?;
-                return Some(Observation {
-                    events: tracked.events[after.min(tracked.events.len())..].to_vec(),
-                    next: tracked.events.len(),
-                    terminal: tracked.terminal,
-                    decision_pending: tracked.decision_pending,
-                });
-            }
-        }
+        self.attempts.observe(attempt, after, wait).await
     }
 
     /// The 26.2 revoke event for `peer` reached this session: nothing pending from
@@ -1012,76 +770,26 @@ impl ConversationLink {
         self.host.reply_wanted()
     }
 
-    fn attempt_for(
-        &self,
-        peer: &PeerId,
-        thread: &ThreadId,
-        message: &MessageId,
-    ) -> Option<AttemptId> {
-        let attempts = self.attempts.lock();
-        attempts
-            .order
-            .iter()
-            .rev()
-            .find(|id| {
-                attempts.by_id.get(*id).is_some_and(|t| {
-                    &t.peer == peer && &t.thread == thread && &t.message == message
-                })
-            })
-            .cloned()
-    }
-
     /// Apply authenticated evidence from `peer` about one of our messages. It
     /// must name a message this session sent to that peer, under both
-    /// incarnations; anything else changes nothing. A receipt before the attempt
-    /// is `unknown` advances it; after, it is recorded as late and never rewrites
-    /// the unknown.
+    /// incarnations and the grant; anything else changes nothing. A receipt
+    /// before the attempt is `unknown` advances it; after, it is recorded as late
+    /// and never rewrites the unknown.
     pub fn apply_receipt(&self, peer: &PeerId, body: &ReceiptBody) -> bool {
         if body.v != WIRE_VERSION || body.to != self.local_peer().as_str() {
             return false;
         }
-        let evidence = match &body.receipt {
-            // What the receiver reports about its own mailbox. `admitted` here is the
-            // receiver's claim, not evidence the sender could verify.
-            DeliveryReceipt::Queued
-            | DeliveryReceipt::Held(_)
-            | DeliveryReceipt::Admitted
-            | DeliveryReceipt::Refused(_) => body.receipt.clone(),
-            // `answered` is this side's own conclusion, minted only from a reply its
-            // own mailbox matched to the ask (`note_local`); a peer cannot assert it.
-            // `not sent` and `unknown` are likewise conclusions only the sender draws.
-            DeliveryReceipt::Answered(_)
-            | DeliveryReceipt::NotSent(_)
-            | DeliveryReceipt::Unknown(_) => return false,
-        };
-        let Some(attempt) = self.attempt_for(peer, &body.thread, &body.message) else {
-            return false;
-        };
-        {
-            let attempts = self.attempts.lock();
-            let Some(tracked) = attempts.by_id.get(&attempt) else {
-                return false;
-            };
-            if tracked.source != Some(body.to_incarnation)
-                || tracked.destination != body.from_incarnation
-                || tracked.grant.as_ref() != Some(&body.grant)
-            {
-                return false;
-            }
-        }
-        let now_unix = u64::try_from((self.wall_ms)()).unwrap_or(0);
-        // Evidence after the observation horizon is refused; the horizon itself ends
-        // the observation as `unknown(last_confirmed)`.
-        let expired = self
-            .store
-            .get(&attempt)
-            .is_none_or(|record| now_unix >= record.observe_until_unix_ms);
-        if expired {
-            self.sweep(now_unix);
-            return false;
-        }
-        self.evidence(&attempt, evidence);
-        true
+        self.attempts.apply_receipt(
+            &PrincipalKey::Peer(peer.clone()),
+            &ReceiptClaim {
+                thread: &body.thread,
+                message: &body.message,
+                from_incarnation: body.from_incarnation,
+                to_incarnation: body.to_incarnation,
+                grant: Some(&body.grant),
+                receipt: &body.receipt,
+            },
+        )
     }
 
     /// Record something this host itself established about a message it sent (a
@@ -1093,19 +801,8 @@ impl ConversationLink {
         message: &MessageId,
         receipt: DeliveryReceipt,
     ) {
-        let Some(attempt) = self.attempt_for(peer, thread, message) else {
-            return;
-        };
-        // A recovered attempt is history only: its session is gone.
-        let live = self
-            .attempts
-            .lock()
-            .by_id
-            .get(&attempt)
-            .is_some_and(|tracked| tracked.source.is_some());
-        if live {
-            self.evidence(&attempt, receipt);
-        }
+        self.attempts
+            .note_local(&PrincipalKey::Peer(peer.clone()), thread, message, receipt);
     }
 
     /// Send one receipt about a message `peer` sent us (body-free; it receives no

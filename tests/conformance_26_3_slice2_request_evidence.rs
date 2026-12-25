@@ -999,8 +999,8 @@ async fn a_staged_wake_is_claimed_only_by_its_own_wake_turn_and_a_steer_only_by_
     assert!(rx.schedule(Boundary::StepResult, Some(&running)).staged);
     rx.turn_finished(5);
     let (_, rebound) = rx.staged_wake().expect("now a wake of its own");
-    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound));
-    assert!(!rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound + 1));
+    assert!(rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound, rx.incarnation()));
+    assert!(!rx.staged_wake_for(&PrincipalKey::Peer(pid(1)), rebound + 1, rx.incarnation()));
     assert!(rx.scoped(operator(6)).take(true).is_none());
     // A stale sample of the finished turn cannot bind new work to it either.
     steer_item(&rx, "s3", "after").await;

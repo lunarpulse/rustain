@@ -272,6 +272,7 @@ impl ConversationPolicy {
             allow_unsolicited: rule.accept == Accept::Allow,
             deny: false,
             can_interrupt: self.can_interrupt(&PrincipalKey::Peer(peer.clone())),
+            hold_expected: false,
         })
     }
 
