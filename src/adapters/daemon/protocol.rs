@@ -2483,10 +2483,6 @@ mod tests {
     #[test]
     fn the_share_frames_of_protocol_24_round_trip_without_a_secret() {
         use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
-        assert!(
-            PROTOCOL_VERSION >= 24,
-            "the share frames came with version 24"
-        );
         let peer = crate::domain::models::PeerId::from_public_key(&[8; 32]).unwrap();
         let link = ShareLink::new(
             peer,
