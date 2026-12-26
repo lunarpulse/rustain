@@ -155,15 +155,27 @@ fn holds_in_past(
     !ended && !left
 }
 
-/// For every entry, how many entries of each feed lie in its causal past, itself included.
+/// For every entry, how many entries of each *asked-about* feed lie in its causal past, itself
+/// included. The judge asks only about entries of the creator's feed and of the feeds of
+/// memberships the walk admitted, so those are the columns: a held join of a feed nobody was
+/// admitted into costs nothing, however many a member writes.
 struct Clocks {
+    /// The column of each feed of the graph; `None` for a feed nothing is asked about.
+    column: Vec<Option<usize>>,
     width: usize,
     rows: Vec<u32>,
 }
 
 impl Clocks {
-    fn build(graph: &Graph<'_>) -> Self {
-        let width = graph.feeds.len();
+    fn build(graph: &Graph<'_>, asked: impl IntoIterator<Item = usize>) -> Self {
+        let mut column = vec![None; graph.feeds.len()];
+        let mut width = 0;
+        for feed in std::iter::once(0).chain(asked) {
+            if let Some(slot @ None) = column.get_mut(feed) {
+                *slot = Some(width);
+                width += 1;
+            }
+        }
         let mut rows = vec![0u32; graph.nodes.len() * width];
         for &node in &graph.order {
             let head = graph.nodes[node].entry.entry();
@@ -171,23 +183,39 @@ impl Clocks {
                 let Some(&from) = graph.by_hash.get(cause) else {
                     continue;
                 };
-                for feed in 0..width {
-                    let seen = rows[from * width + feed];
-                    let slot = &mut rows[node * width + feed];
+                for col in 0..width {
+                    let seen = rows[from * width + col];
+                    let slot = &mut rows[node * width + col];
                     *slot = (*slot).max(seen);
                 }
             }
-            let own = u32::try_from(graph.nodes[node].seq + 1).unwrap_or(u32::MAX);
-            let slot = &mut rows[node * width + graph.nodes[node].feed];
-            *slot = (*slot).max(own);
+            if let Some(col) = column[graph.nodes[node].feed] {
+                let own = u32::try_from(graph.nodes[node].seq + 1).unwrap_or(u32::MAX);
+                let slot = &mut rows[node * width + col];
+                *slot = (*slot).max(own);
+            }
         }
-        Self { width, rows }
+        Self {
+            column,
+            width,
+            rows,
+        }
     }
 
-    /// Whether `target` is in the causal past of `of`, `of` itself excluded.
+    /// Whether `target` is in the causal past of `of`, `of` itself excluded. `target` is in an
+    /// asked-about feed: the judge asks of nothing else.
     fn sees(&self, graph: &Graph<'_>, of: usize, target: usize) -> bool {
         let wanted = &graph.nodes[target];
-        of != target && u64::from(self.rows[of * self.width + wanted.feed]) > wanted.seq
+        let Some(col) = self.column[wanted.feed] else {
+            return false;
+        };
+        of != target && u64::from(self.rows[of * self.width + col]) > wanted.seq
+    }
+
+    /// How many feeds the table has a column for.
+    #[cfg(test)]
+    fn width(&self) -> usize {
+        self.width
     }
 }
 
@@ -246,16 +274,17 @@ pub(super) fn judge(
         return talk;
     }
 
-    let clocks = Clocks::build(graph);
+    let clocks = Clocks::build(graph, walk.members.iter().filter_map(|record| record.feed));
     // The mediator an entry's causal past knows: the member of the last `mediator` entry in it
     // if that member still held a place there, else the creator the entry was written under.
     let mediator_in_past = |verdict: &[EntryStatus], node: usize| -> PeerId {
-        let past = walk
-            .chain
-            .steps
-            .partition_point(|step| clocks.sees(graph, node, step.node));
-        let creator = &walk.state(past.checked_sub(1)).creator;
-        let Some(&(_, member)) = mediations.iter().rfind(|&&(step, _)| step < past) else {
+        let creator = &walk.state(graph.chain_pos(&walk.chain, node)).creator;
+        // The last `mediator` step in the past, by what the entry sees and not by position: with
+        // two sealed branches the chain has no prefix to search.
+        let Some(&(_, member)) = mediations
+            .iter()
+            .rfind(|&&(step, _)| graph.seen_by(walk.chain.steps[step].node, node))
+        else {
             return creator.clone();
         };
         let record = &walk.members[member];
@@ -390,4 +419,56 @@ fn opener_of(graph: &Graph<'_>, verdict: &[EntryStatus], chat: usize) -> PeerId 
         current = next;
     }
     graph.nodes[current].entry.entry().author.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::Clocks;
+    use crate::adapters::shared_room::authority_tests::{Feed, Room3, V3, admit};
+    use crate::adapters::shared_room::fold_authority::walk;
+    use crate::adapters::shared_room::fold_graph::Graph;
+    use crate::adapters::shared_room::object::VerifiedEntry;
+    use crate::adapters::shared_room::profile::Profile;
+    use crate::adapters::shared_room::tests::{set_of, signer};
+
+    /// A member who writes a join and a first entry for every key she can make backs hundreds of
+    /// feeds that no membership was admitted into. The judge's clock table has a column for the
+    /// creator's feed and the admitted memberships' feeds only, so those feeds cost it nothing.
+    #[test]
+    fn the_clock_table_has_a_column_for_admitted_feeds_only() {
+        const JUNK: u8 = 200;
+        let mut room = Room3::new();
+        let (mut mina, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
+        let appoint = room.kira.appoint(&[], &mina.peer());
+        let withdraw = room.kira.withdraw(&[], &mina.peer());
+        let terms = room.terms.clone();
+        let mut all: Vec<VerifiedEntry> =
+            vec![mina_invite, mina_join, appoint.clone(), withdraw.clone()];
+        for seed in 0..JUNK {
+            let junk = signer(20 + seed);
+            let (invite, join) = admit(&terms, &mut mina, &[&appoint, &withdraw], &junk, "Nobody");
+            let first = Feed::member(junk, &join).say(&[], "let me in");
+            all.extend([invite, join, first]);
+        }
+        let refs: Vec<&VerifiedEntry> = all.iter().collect();
+        let set = set_of(&room.genesis, &refs);
+        let profile = Profile::for_genesis(V3).expect("profile 3");
+        let graph = Graph::build(&set, profile);
+        let walked = walk(&set, &graph, profile, true, &BTreeMap::new());
+        let clocks = Clocks::build(
+            &graph,
+            walked.walk.members.iter().filter_map(|record| record.feed),
+        );
+        assert!(
+            graph.feeds.len() > usize::from(JUNK),
+            "the junk feeds are in the graph"
+        );
+        assert!(
+            clocks.width() <= 3,
+            "{} columns for {JUNK} junk feeds",
+            clocks.width()
+        );
+    }
 }
