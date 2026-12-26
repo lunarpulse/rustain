@@ -15,6 +15,7 @@
 //! [`crate::adapters::tui::decision_queue::room`] raises them from this state and answers
 //! through it.
 
+pub mod decide_paint;
 mod form;
 mod lifecycle;
 #[cfg(test)]

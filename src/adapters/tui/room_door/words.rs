@@ -113,6 +113,21 @@ pub(crate) fn tokens(count: u64) -> String {
     }
 }
 
+/// A size as the decision frames say it: whole kilobytes, rounded up, at least `1 KB`.
+pub(crate) fn kilobytes(bytes: u64) -> String {
+    format!("{} KB", bytes.div_ceil(1024).max(1))
+}
+
+/// `text` on one row of at most `width` cells: longer text ends in an ellipsis.
+pub(crate) fn fit(text: &str, width: usize) -> String {
+    if geom::cells(text) <= width {
+        return text.to_owned();
+    }
+    let mut cut = geom::clip(text, width.saturating_sub(1)).to_owned();
+    cut.push('…');
+    cut
+}
+
 /// `$6.00 and 200k tokens`, `$6.00` or `200k tokens`.
 pub(crate) fn budget_words(budget: &Budget) -> String {
     match (budget.cost_micros, budget.tokens) {
