@@ -281,9 +281,17 @@ mod tests {
             .write(true)
             .open(data.path().join("shared-rooms").join(".bindings.lock"))
             .expect("the binding lock file exists");
+        // A child that another test forked in this process may hold the lock's descriptor
+        // until it execs, so the premise is taken with patience.
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(20);
         // SAFETY: `held` owns a valid descriptor for the whole call.
-        let locked = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(locked, 0, "premise: this test holds the binding lock");
+        while unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            assert!(
+                std::time::Instant::now() < patience,
+                "premise: this test holds the binding lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         let deps = RoomsDeps { host };
         let composed = tokio::time::timeout(
