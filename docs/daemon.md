@@ -782,8 +782,15 @@ the reader shows `held`, never success, and an interrupt is accepted only where 
 interrupt rule allows it (otherwise the receipt says it is not permitted). The receipt
 follows the send in the receipt's words. `x` then `y` stops the one turn the agent is running
 when `x` was pressed: a confirmation that arrives after that turn ended stops nothing, and a stop
-never starts a turn or wakes the model. A view link is refused both, in words, on the reader
-and again at the server. The reader is the attached writer's alone; the standalone TUI
+never starts a turn or wakes the model. A view link is refused both, in words, on the reader,
+and a forged Stop from a view link is refused at the server too; a Say is an ordinary paired
+message, so the server treats it as it treats any paired host's. A Say and a Stop that did not
+happen are said in words on the reader (a refused Say gives its words back, and only the newest
+Say's receipt is shown); while the reader is not live or loading, `s`, `x` and `y` answer
+`Input is off.` and a running turn is no longer shown. A Say followed by a Stop can end the
+agent's step even where `can_interrupt` is refused: each half is allowed on its own. A stop
+from a link is never silent on the server: its writer is told which host's link stopped the
+turn, and the log says so. The reader is the attached writer's alone; the standalone TUI
 answers `Watching needs the daemon: attach with rustain daemon attach.`
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.

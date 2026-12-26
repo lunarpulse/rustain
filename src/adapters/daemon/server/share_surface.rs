@@ -67,6 +67,7 @@ pub trait ShareControl: Send + Sync {
         &self,
         text: &PrivateText,
         mode: DeliveryMode,
+        say: u32,
         lease_generation: u64,
     ) -> ShareOutcome;
     /// Stop the turn `turn` of the watched agent, if the open reader's link grants control.
@@ -148,8 +149,8 @@ impl AttachServer {
                 Some(control) => control.close(conn_id).await,
                 None => ShareOutcome::Done,
             },
-            ShareAction::Send { text, mode } => match control {
-                Some(control) => control.say(&text, mode, conn_id).await,
+            ShareAction::Send { text, mode, say } => match control {
+                Some(control) => control.say(&text, mode, say, conn_id).await,
                 None => refused(SHARING_OFF),
             },
             ShareAction::Stop { turn } => match control {

@@ -1501,6 +1501,9 @@ pub enum ShareAction {
     Send {
         text: crate::adapters::share::PrivateText,
         mode: crate::domain::models::conversation_delivery::DeliveryMode,
+        /// The reader's number of this Say: every later word about it carries it, so a
+        /// receipt of an earlier Say is never shown as the last one's.
+        say: u32,
     },
     /// Stop the turn the reader observed, and only that one.
     Stop { turn: u64 },
@@ -1665,9 +1668,25 @@ pub enum ReaderEvent {
     },
     /// What became of this reader's own Say, in the receipt's words.
     Said {
+        say: u32,
         words: String,
         state: SendState,
     },
+    /// A Say or a Stop of this reader did not happen, and why: nothing was sent, or nothing
+    /// came back that proves it was.
+    NotDone {
+        act: ReaderAct,
+        reason: String,
+    },
+}
+
+/// Which act of the reader a [`ReaderEvent::NotDone`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReaderAct {
+    /// The Say with this number.
+    Say(u32),
+    Stop,
 }
 
 /// One message this session's agent sent to a paired peer, body-free: no text, no thread,

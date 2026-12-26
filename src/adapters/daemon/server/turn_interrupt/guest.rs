@@ -24,6 +24,15 @@ impl AttachServer {
         self.registry.lock().await.interrupt_for_guest(generation)
     }
 
+    /// Tell the writers a link of `host` stopped the agent's running turn.
+    pub(in crate::adapters::daemon) async fn notify_guest_stop(&self, host: &str) {
+        self.notify_local_completion(
+            crate::domain::models::NoticeLevel::Advisory,
+            format!("{host}'s link stopped the agent's turn."),
+        )
+        .await;
+    }
+
     /// Begin a turn as the turn driver does, for a test that holds it open.
     #[cfg(test)]
     pub(in crate::adapters::daemon) async fn begin_turn_for_test(

@@ -49,7 +49,7 @@ impl ShareLane {
             signer,
             transport,
             wall_ms,
-            lanes: parking_lot::Mutex::new(HashMap::new()),
+            lanes,
         }
     }
 

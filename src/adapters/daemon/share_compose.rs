@@ -437,6 +437,9 @@ impl Inner {
             if !on {
                 return (refused(SHARING_OFF), ended);
             }
+            if dialogs {
+                return (refused(NO_DIALOGS), ended);
+            }
             let audience = match resolve_audience(rows, audience.as_deref()) {
                 Ok(peer) => peer,
                 Err(reason) => return (refused(&reason), ended),
@@ -532,12 +535,18 @@ impl ShareControl for ShareHost {
         self.inner.close_reader(conn)
     }
 
-    async fn say(&self, text: &PrivateText, mode: DeliveryMode, conn: u64) -> ShareOutcome {
-        self.inner.say(text, mode, conn).await
+    async fn say(
+        &self,
+        text: &PrivateText,
+        mode: DeliveryMode,
+        say: u32,
+        conn: u64,
+    ) -> ShareOutcome {
+        self.inner.say(text, mode, say, conn)
     }
 
     async fn stop(&self, turn: u64, conn: u64) -> ShareOutcome {
-        self.inner.stop_turn(turn, conn).await
+        self.inner.stop_turn(turn, conn)
     }
 
     async fn on_event(&self, event: &RawEvent) {

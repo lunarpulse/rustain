@@ -557,7 +557,7 @@ async fn the_say_field_types_pastes_and_sends_one_frame_with_the_chosen_delivery
     assert_eq!(rig.key(Key::Enter).await, KeyFlow::Continue);
     assert!(matches!(
         acts(rig.frames()).as_slice(),
-        [ShareAction::Send { text, mode: DeliveryMode::Queue }] if text.expose() == "hi there now"
+        [ShareAction::Send { text, mode: DeliveryMode::Queue, .. }] if text.expose() == "hi there now"
     ));
     assert!(rig.frames().is_empty());
     assert_eq!(
@@ -635,6 +635,11 @@ async fn a_view_link_answers_s_and_x_in_words() {
             role: Role::View,
             dialogs: false,
         }),
+    );
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::State(ReaderState::Live)),
     );
     rig.ch('s').await;
     rig.ch('x').await;

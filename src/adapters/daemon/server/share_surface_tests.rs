@@ -69,7 +69,7 @@ impl ShareControl for Recorder {
         self.pass()
     }
 
-    async fn say(&self, _: &PrivateText, _: DeliveryMode, _: u64) -> ShareOutcome {
+    async fn say(&self, _: &PrivateText, _: DeliveryMode, _: u32, _: u64) -> ShareOutcome {
         self.pass()
     }
 
@@ -171,6 +171,7 @@ fn served() -> Vec<ShareAction> {
         ShareAction::Send {
             text: PrivateText::new("hello"),
             mode: DeliveryMode::Steer,
+            say: 1,
         },
         ShareAction::Stop { turn: 1 },
     ]

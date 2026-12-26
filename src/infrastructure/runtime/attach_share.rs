@@ -99,6 +99,13 @@ pub(crate) fn apply(
     {
         changed |= state.share_reader.on_status(reader.as_ref());
     }
+    // An act of the reader the daemon refused before it handed it on has no event to say so.
+    if let DaemonFrame::ShareResult {
+        outcome: ShareOutcome::Refused { reason },
+    } = frame
+    {
+        changed |= state.share_reader.on_refused(reason);
+    }
     if changed {
         state.needs_redraw = true;
     }

@@ -646,6 +646,52 @@ impl Holder {
         })
     }
 
+    /// The turn the watched agent is running now, or none.
+    ///
+    /// # Errors
+    /// The refusal word the issuer is answered with.
+    pub fn apply_turn(&mut self, body: &TurnBody) -> Result<Step, ShareRefusal> {
+        self.owns(body.link)?;
+        if matches!(self.phase, Phase::Failed(_)) {
+            return Err(ShareRefusal::NotPermitted);
+        }
+        self.turn = body.generation;
+        // The issuer says it with the claim's answer still on its way: it is kept, and shown
+        // once the grant is, so the reader never shows a turn before what the link may do.
+        let events = if self.facts.is_some() {
+            vec![ReaderEvent::Turn {
+                generation: body.generation,
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(Step { events, send: None })
+    }
+
+    /// The stop of `turn`, to send. Only a control link stops anything, only the turn the
+    /// issuer last named is stopped (a confirmation of an older one stops nothing), and only
+    /// while the reader is following the session.
+    ///
+    /// # Errors
+    /// Why nothing is to be sent.
+    pub fn stop(&mut self, turn: u64) -> Result<ShareOp, StopRefused> {
+        if self.facts.is_none_or(|facts| facts.role != Role::Control) {
+            return Err(StopRefused::ViewOnly);
+        }
+        if !self.is_following() {
+            return Err(StopRefused::Detached);
+        }
+        if self.turn != Some(turn) {
+            return Err(StopRefused::Finished);
+        }
+        Ok(ShareOp::Stop(StopBody {
+            link: self.link,
+            proof: self.proof.clone(),
+            generation: self.generation,
+            turn,
+        }))
+    }
+
     /// The issuer ended the grant. Final: the proof is destroyed and the link opens nothing.
     ///
     /// # Errors

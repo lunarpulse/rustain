@@ -263,6 +263,10 @@ def test_x_then_y_stops_exactly_the_running_turn_and_nothing_starts_after_it(
         _wait(lambda: watch.looking(lambda: "The agent is running a turn." not in _flat(watch.hq)),
               "the turn over on hq's reader", 60)
         (evidence / "hq.stopped.screen.txt").write_text(_screen_of(watch.hq))
+        # A stop from another machine is never silent on srv: its writer is told which host.
+        told = _says(watch.srv, "link stopped the agent's turn",
+                     "srv's writer told of the stop", 60)
+        (evidence / "srv.stop-notice.screen.txt").write_text(told)
         calls = _model_calls(evidence, "srv")
         time.sleep(15.0)
         assert not (run.srv.ws / MARKER).exists(), "the stopped step ran to completion"
@@ -309,6 +313,15 @@ def test_revoking_a_control_link_ends_the_reader_and_the_old_link_opens_nothing(
         watch.srv.send("x")
         ended = _says(watch.hq, "Ended: the host revoked this link.", "hq's reader ended", 90)
         (evidence / "hq.ended.screen.txt").write_text(ended)
+        # An ended reader takes no Say and no Stop: the keys answer for themselves, nothing is
+        # handed over, and the turn is not shown as running.
+        for key in ("s", "x"):
+            watch.hq.send(key)
+            off = _says(watch.hq, "Input is off.", f"{key} refused on an ended reader", 30)
+            assert "handed over" not in _flat_of(off) and "Say (" not in _flat_of(off)
+            (evidence / f"hq.ended-{key}.screen.txt").write_text(off)
+        time.sleep(1.0)
+        assert "handed over" not in _flat(watch.hq)
         watch.hq.send("\x1b")
         time.sleep(0.5)
         _paste(watch.hq, watch.link)

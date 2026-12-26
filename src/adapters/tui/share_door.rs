@@ -203,7 +203,8 @@ impl ShareDoor {
         if role == Role::Control && !std::mem::replace(&mut self.control_armed, true) {
             self.note = Some(format!(
                 "Control link: whoever holds it can say things to this session's agent and \
-                 stop its current turn until you revoke it. Press {} again to mint it.",
+                 stop its turn until you revoke it. Press {} again to mint it. A Say then a \
+                 Stop can end your agent's step even where you refuse interrupts.",
                 rail_key(Context::ShareDoor, ShareCmd::MintControl)
             ));
             return;
@@ -346,7 +347,8 @@ impl ShareDoor {
             .filter(|f| f.enabled && !f.roles.is_empty() && self.minted.is_none())
         {
             rows.extend(wrap(DISCLOSURE, width));
-            if facts.roles.contains(&Role::Control) {
+            // The note of a control link's first press already says it, and says more.
+            if facts.roles.contains(&Role::Control) && !self.control_armed {
                 rows.extend(wrap(DISCLOSURE_CONTROL, width));
             }
         }
@@ -943,6 +945,12 @@ mod tests {
         );
         let shown = screen(&door, 80, 24).join(" ");
         assert!(shown.contains("whoever holds it can say things"), "{shown}");
+        assert!(
+            shown.contains(
+                "A Say then a Stop can end your agent's step even where you refuse interrupts"
+            ),
+            "{shown}"
+        );
         assert!(shown.contains("Press w again to mint it"), "{shown}");
         // Another key between the presses withdraws the consent.
         press(&mut door, ShareCmd::Up);

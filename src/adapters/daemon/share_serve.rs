@@ -54,7 +54,7 @@ enum Judged {
     Resumed(Admitted, Cursor),
     Pulled(Cursor, LinkId),
     /// A stop of this turn, from a link that may stop.
-    Stop(u64),
+    Stop(u64, String),
 }
 
 fn facts(admitted: &Admitted) -> GrantFacts {
@@ -77,7 +77,7 @@ impl Inner {
     pub(super) async fn serve(self: &Arc<Self>, from: &PeerId, op: ShareOp) -> ShareReply {
         let (inner, who) = (Arc::clone(self), from.clone());
         let judged = self
-            .with(vec![from.clone()], move |issuer, now, _| {
+            .with(vec![from.clone()], move |issuer, now, rows| {
                 let (on, mut ended) = inner.live(issuer);
                 if !on {
                     return (Judged::Done(ShareReply::Refused(ShareRefusal::Off)), ended);
@@ -101,7 +101,17 @@ impl Inner {
                     // A stop is the holder's, judged as the holder's and only for a link with
                     // control; a decision is not served yet.
                     ShareOp::Stop(body) => {
-                        not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
+                        match issuer.check(&who, &body.link, &body.proof, body.generation) {
+                            Ok(admitted) if admitted.role == Role::Control => {
+                                let host = rows
+                                    .iter()
+                                    .find(|row| row.peer == who)
+                                    .map_or_else(|| who.to_string(), |row| row.alias.clone());
+                                Judged::Stop(body.turn, host)
+                            }
+                            Ok(_) => Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted)),
+                            Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
+                        }
                     }
                     ShareOp::Decide(body) => {
                         not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
@@ -145,7 +155,7 @@ impl Inner {
                     ShareReply::Refused(ShareRefusal::Overflow)
                 }
             }
-            Some(Judged::Stop(turn)) => self.stop_guest_turn(turn).await,
+            Some(Judged::Stop(turn, host)) => self.stop_guest_turn(turn, &host).await,
             Some(Judged::Resumed(admitted, cursor)) => {
                 match self.advance(from, admitted.link, cursor, true).await {
                     Ok(()) => {
@@ -199,6 +209,67 @@ impl Inner {
             self.send_turns(vec![(from.clone(), link)]);
         }
         true
+    }
+
+    /// Stop the turn a control link named, if it is still the one running.
+    async fn stop_guest_turn(&self, turn: u64, host: &str) -> ShareReply {
+        let Some(server) = self.server() else {
+            return ShareReply::Refused(ShareRefusal::Off);
+        };
+        match server.interrupt_for_guest(TurnGeneration(turn)).await {
+            InterruptOutcome::Interrupted => {
+                // A stop from another machine is never silent: the operator is told, and the
+                // log says which host's link stopped which turn.
+                tracing::info!(host, turn, "a share link stopped the agent's running turn");
+                server.notify_guest_stop(host).await;
+                ShareReply::Accepted
+            }
+            InterruptOutcome::Refused {
+                reason:
+                    InterruptRefusal::Stale
+                    | InterruptRefusal::NoActiveTurn
+                    | InterruptRefusal::AlreadyInterrupted,
+            } => ShareReply::Refused(ShareRefusal::Stale),
+            InterruptOutcome::Refused { .. } => ShareReply::Refused(ShareRefusal::NotPermitted),
+        }
+    }
+
+    /// The turn a stop can name changed: remember it, and tell every control link served.
+    pub(super) async fn turn_changed(self: &Arc<Self>, generation: Option<u64>) {
+        *self.turn.lock() = generation;
+        let owed: Vec<(PeerId, LinkId)> = {
+            let mut serving = self.serving.lock().await;
+            // A grant that has ended is not told of a turn, whatever it has not been pruned
+            // for yet.
+            self.prune(&mut serving);
+            serving
+                .holders
+                .iter()
+                .filter(|(_, held)| held.role == Role::Control)
+                .map(|(link, held)| (held.peer.clone(), *link))
+                .collect()
+        };
+        self.send_turns(owed);
+    }
+
+    /// Tell each of these holders the turn a stop can name. Each frame carries the value as it
+    /// is when it is sent, so frames that overtake one another still end on the latest.
+    fn send_turns(self: &Arc<Self>, to: Vec<(PeerId, LinkId)>) {
+        if to.is_empty() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for (peer, link) in to {
+                    let generation = *inner.turn.lock();
+                    let _ = inner
+                        .lane
+                        .deliver(&peer, ShareOp::Turn(TurnBody { link, generation }))
+                        .await;
+                }
+            });
+        }
     }
 
     /// Serve the item `cursor` asks for, in a task of its own.

@@ -30,7 +30,8 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, ReaderEvent, ReaderRow, ReaderState, SendState, ShareAction,
+    ClientFrame, DaemonFrame, ReaderAct, ReaderEvent, ReaderRow, ReaderState, SendState,
+    ShareAction,
 };
 use crate::adapters::share::{EndReason, Role};
 use crate::adapters::tui::keymap::model::Context;
@@ -52,6 +53,8 @@ pub const VIEW_ONLY_TYPING: &str = "This link is view only: typing sends nothing
 /// Said when a control key is pressed on a link that cannot steer.
 pub const VIEW_ONLY_KEY: &str =
     "This link is view only: it cannot say anything to the session or stop it.";
+/// Said by a key that acts on a session the reader is not following.
+pub const INPUT_OFF: &str = "Input is off.";
 /// Said while a Say has been handed over and no receipt has come back.
 pub const SAY_HANDED_OVER: &str = "handed over; a receipt follows. This is not delivery.";
 /// Said first when the row set does not reach back to the start.
@@ -86,7 +89,11 @@ pub struct SessionReader {
     delivery: Option<DeliveryMode>,
     /// The turn a first stop press named; the confirmation stops this one and no other.
     stop_armed: Option<u64>,
-    /// What became of the last Say, in the receipt's words.
+    /// The number of the newest Say sent, and its words, kept until a receipt or a refusal
+    /// says what became of it (a refused Say gives its draft back).
+    say_no: u32,
+    sent: Option<String>,
+    /// What became of the newest Say, in the receipt's words.
     said: Option<(String, SendState)>,
     /// A sentence of the reader's own: what a key could not do and why.
     local_note: Option<String>,
@@ -157,7 +164,10 @@ impl SessionReader {
             };
         }
         match event {
-            ReaderEvent::State(state) => self.state = Some(state.clone()),
+            ReaderEvent::State(state) => {
+                self.state = Some(state.clone());
+                self.on_state_change();
+            }
             ReaderEvent::Rows {
                 reset,
                 omitted_before,
@@ -187,14 +197,84 @@ impl SessionReader {
                     self.local_note = Some("That turn is over. Nothing was stopped.".to_owned());
                 }
             }
-            ReaderEvent::Said { words, state } => {
+            // Only the newest Say is shown: a receipt of an earlier one is not its answer.
+            ReaderEvent::Said { say, words, state } => {
+                if *say != self.say_no {
+                    return false;
+                }
                 self.said = Some((inert(words, 200), *state));
+                if !matches!(state, SendState::Pending) {
+                    self.sent = None;
+                }
             }
+            ReaderEvent::NotDone { act, reason } => self.on_not_done(*act, reason),
             // Offers belong to the slice that serves dialogs; a control link without the
             // option is sent none.
             ReaderEvent::Offer(_) | ReaderEvent::OfferClosed { .. } => return false,
         }
         true
+    }
+
+    /// A break or an end leaves nothing to stop and nothing to say to.
+    fn on_state_change(&mut self) {
+        if self.following() {
+            return;
+        }
+        self.turn = None;
+        self.stop_armed = None;
+        if let Some(draft) = self.saying.take() {
+            self.parked = draft;
+        }
+    }
+
+    /// An act of this reader did not happen: say why, and give a Say's words back.
+    fn on_not_done(&mut self, act: ReaderAct, reason: &str) {
+        let reason = inert(reason, 200);
+        match act {
+            ReaderAct::Say(number) if number == self.say_no => {
+                self.said = None;
+                if let Some(words) = self.sent.take()
+                    && self.saying.is_none()
+                {
+                    if self.following() {
+                        self.saying = Some(words);
+                    } else {
+                        self.parked = words;
+                    }
+                }
+                self.local_note = Some(format!("Your message was not sent: {reason}"));
+            }
+            ReaderAct::Say(_) => {
+                self.local_note = Some(format!("An earlier message was not sent: {reason}"));
+            }
+            ReaderAct::Stop => {
+                self.stop_armed = None;
+                self.local_note = Some(reason);
+            }
+        }
+    }
+
+    /// The daemon refused an act of this reader before it was handed on (the writer's lease,
+    /// no reader to tell): what was waiting on an answer is not going to get one.
+    pub fn on_refused(&mut self, reason: &str) -> bool {
+        if !self.open {
+            return false;
+        }
+        let number = self.say_no;
+        if self.sent.is_some() {
+            self.on_not_done(ReaderAct::Say(number), reason);
+        } else {
+            self.local_note = Some(inert(reason, 200));
+        }
+        true
+    }
+
+    /// Whether the issuer is serving this reader: the only time what it sends can reach anything.
+    fn following(&self) -> bool {
+        matches!(
+            self.state,
+            Some(ReaderState::Live | ReaderState::Loading { .. })
+        )
     }
 
     fn on_rows(&mut self, reset: bool, omitted_before: bool, rows: &[ReaderRow]) {
@@ -270,10 +350,13 @@ impl SessionReader {
             self.local_note = Some("There is nothing to send.".to_owned());
             return;
         }
+        self.say_no = self.say_no.wrapping_add(1);
         self.outbox.push(act(ShareAction::Send {
-            text: crate::adapters::share::PrivateText::new(draft),
+            text: crate::adapters::share::PrivateText::new(draft.clone()),
             mode: self.delivery(),
+            say: self.say_no,
         }));
+        self.sent = Some(draft);
         self.said = Some((SAY_HANDED_OVER.to_owned(), SendState::Pending));
     }
 
@@ -314,6 +397,16 @@ impl SessionReader {
         }
         let page_back = |scroll: usize, by: usize, max: usize| (scroll + by).min(max);
         let max = self.max_scroll.get();
+        // The keys that act on the watched session answer for themselves when it is not being
+        // followed: nothing they could send would reach it.
+        if matches!(
+            cmd,
+            ReaderCmd::Say | ReaderCmd::Stop | ReaderCmd::ConfirmStop | ReaderCmd::SaySend
+        ) && !self.following()
+        {
+            self.local_note = Some(INPUT_OFF.to_owned());
+            return;
+        }
         match cmd {
             // `Esc` on a stop confirmation keeps the turn; it does not close the reader.
             ReaderCmd::Close if armed => {}
@@ -1072,6 +1165,7 @@ mod tests {
     #[test]
     fn a_view_link_refuses_say_and_stop_in_words_and_sends_nothing() {
         let mut reader = opened();
+        live(&mut reader);
         reader.apply(&event(ReaderEvent::Turn {
             generation: Some(3),
         }));
@@ -1099,7 +1193,7 @@ mod tests {
         let sent = actions(&mut reader);
         assert!(matches!(
             sent.as_slice(),
-            [ShareAction::Send { text, mode: DeliveryMode::Queue }] if text.expose() == "check the build"
+            [ShareAction::Send { text, mode: DeliveryMode::Queue, say: 1 }] if text.expose() == "check the build"
         ));
         assert!(!reader.is_saying());
         assert!(text(&reader).contains("Your last message: handed over"));
@@ -1158,7 +1252,9 @@ mod tests {
     #[test]
     fn a_receipt_is_shown_in_the_words_it_came_with_and_held_is_not_success() {
         let mut reader = controlling(None);
+        say(&mut reader, "one");
         reader.apply(&event(ReaderEvent::Said {
+            say: 1,
             words: "held: waits for the operator".to_owned(),
             state: SendState::Held,
         }));
@@ -1169,12 +1265,124 @@ mod tests {
         );
         assert!(!shown.contains("delivered") && !shown.contains("answered"));
         reader.apply(&event(ReaderEvent::Said {
+            say: 1,
             words: "queued\u{1b}[2J".to_owned(),
             state: SendState::Queued,
         }));
         let shown = text(&reader);
         assert!(shown.contains("Your last message: queued"));
         assert!(!shown.contains('\u{1b}'));
+    }
+
+    fn say(reader: &mut SessionReader, words: &str) {
+        press(reader, ReaderCmd::Say);
+        type_into_say(reader, words);
+        press(reader, ReaderCmd::SaySend);
+        reader.take_outbox();
+    }
+
+    #[test]
+    fn a_receipt_of_an_earlier_say_is_never_shown_as_the_last_ones() {
+        let mut reader = controlling(None);
+        say(&mut reader, "first");
+        say(&mut reader, "second");
+        reader.apply(&event(ReaderEvent::Said {
+            say: 2,
+            words: "refused: interrupt is not permitted for this peer".to_owned(),
+            state: SendState::Refused,
+        }));
+        assert!(
+            !reader.apply(&event(ReaderEvent::Said {
+                say: 1,
+                words: "admitted".to_owned(),
+                state: SendState::Admitted,
+            })),
+            "an earlier message's receipt changes nothing shown"
+        );
+        let shown = text(&reader);
+        assert!(
+            shown.contains("Your last message: refused: interrupt"),
+            "{shown}"
+        );
+        assert!(!shown.contains("admitted"), "{shown}");
+    }
+
+    #[test]
+    fn a_say_that_did_not_happen_shows_its_reason_and_gives_the_words_back() {
+        let mut reader = controlling(None);
+        say(&mut reader, "check the build");
+        assert!(text(&reader).contains("Your last message: handed over"));
+        reader.apply(&event(ReaderEvent::NotDone {
+            act: ReaderAct::Say(1),
+            reason: "not sent: no route".to_owned(),
+        }));
+        let shown = text(&reader);
+        assert!(!shown.contains("handed over"), "{shown}");
+        assert!(shown.contains("not sent: no route"), "{shown}");
+        assert!(reader.is_saying(), "the field is open again");
+        assert!(shown.contains("check the build"), "with its words: {shown}");
+    }
+
+    #[test]
+    fn a_stop_that_did_not_happen_shows_its_reason() {
+        let mut reader = controlling(Some(7));
+        press(&mut reader, ReaderCmd::Stop);
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        reader.take_outbox();
+        reader.apply(&event(ReaderEvent::NotDone {
+            act: ReaderAct::Stop,
+            reason: "srv did not answer. The stop may not have happened.".to_owned(),
+        }));
+        assert!(text(&reader).contains("The stop may not have happened."));
+    }
+
+    #[test]
+    fn a_refusal_before_the_act_was_handed_on_is_shown_like_any_other() {
+        let mut reader = controlling(None);
+        say(&mut reader, "words");
+        assert!(reader.on_refused("Read-only: writer permission lost."));
+        let shown = text(&reader);
+        assert!(shown.contains("writer permission lost"), "{shown}");
+        assert!(!shown.contains("handed over"), "{shown}");
+    }
+
+    #[test]
+    fn keys_that_act_on_the_session_say_input_is_off_unless_it_is_followed() {
+        for over in [
+            ReaderState::Ended {
+                why: crate::adapters::share::EndReason::LinkRevoked,
+            },
+            ReaderState::Disconnected,
+            ReaderState::Failed {
+                cause: "x".to_owned(),
+            },
+        ] {
+            let mut reader = controlling(Some(7));
+            reader.apply(&event(ReaderEvent::State(over.clone())));
+            let shown = text(&reader);
+            assert!(
+                !shown.contains("The agent is running a turn."),
+                "a turn does not outlive the link: {shown}"
+            );
+            for cmd in [
+                ReaderCmd::Say,
+                ReaderCmd::Stop,
+                ReaderCmd::ConfirmStop,
+                ReaderCmd::SaySend,
+            ] {
+                press(&mut reader, cmd);
+                assert!(text(&reader).contains(INPUT_OFF), "{over:?} {cmd:?}");
+                assert!(!reader.is_saying());
+                assert!(reader.take_outbox().is_empty(), "{over:?} {cmd:?}");
+            }
+        }
+        // Loading still takes them.
+        let mut reader = controlling(None);
+        reader.apply(&event(ReaderEvent::State(ReaderState::Loading {
+            received: 1,
+        })));
+        press(&mut reader, ReaderCmd::Say);
+        assert!(reader.is_saying());
     }
 
     #[test]

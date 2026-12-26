@@ -555,6 +555,28 @@ impl ConversationLink {
         Ok(verdict)
     }
 
+    /// [`Self::send_frame`], again at the position the receiver names whenever it refused this
+    /// one as a feed-position mismatch: another kind of frame on the same feed (a share frame,
+    /// a room frame) moved it, possibly again between the refusal and the retry. The refusal is
+    /// made before any ingest, so a later send is the first, not a repeat; the guidance is
+    /// followed at most [`GUIDED_RETRIES`] times.
+    async fn send_guided(
+        &self,
+        lane: &mut FeedPosition,
+        peer: &PeerId,
+        frame: &Frame,
+    ) -> Result<FrameVerdict, PeerTransportError> {
+        let mut verdict = self.send_frame(lane, peer, frame).await?;
+        for _ in 0..GUIDED_RETRIES {
+            let Some(next) = verdict.guided_retry(lane) else {
+                break;
+            };
+            *lane = next;
+            verdict = self.send_frame(lane, peer, frame).await?;
+        }
+        Ok(verdict)
+    }
+
     /// The content-free exchange that obtains the receiver's current incarnation
     /// (ADR §2). Any failure, including a legacy peer that cannot decode the frame
     /// or a host with conversation off, is a refusal *before* any content exists.

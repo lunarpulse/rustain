@@ -16,7 +16,7 @@ use super::*;
 use crate::adapters::conversation::policy::ConversationPolicy;
 use crate::adapters::conversation::receiver::monotonic_ms;
 use crate::adapters::daemon::protocol::{AttachMode, ConnectionTier};
-use crate::adapters::daemon::protocol::{DaemonFrame, ReaderState};
+use crate::adapters::daemon::protocol::{DaemonFrame, ReaderAct, ReaderState};
 use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
 use crate::adapters::rap::{Observation, Observed};
 use crate::adapters::share::door::read_share;
@@ -89,6 +89,8 @@ struct Net {
     doors: Mutex<HashMap<PeerId, Arc<dyn ShareDoor>>>,
     /// Frames sent to this host fail, as a partition one way would.
     cut_to: Mutex<Option<PeerId>>,
+    /// Every frame handed to a door, with the host it was for.
+    sent: Mutex<Vec<(PeerId, ShareOp)>>,
 }
 
 struct Wire {
@@ -118,6 +120,7 @@ impl PeerTransport for Wire {
         let (Some(door), Ok(frame)) = (door, read_share(&envelope, to)) else {
             return Err(PeerTransportError::Closed);
         };
+        self.net.sent.lock().push((to.clone(), frame.op.clone()));
         let reply = door.handle(&self.me, frame).await;
         Ok(FrameVerdict::accepted(PathObservation::Direct).with_answer(reply.token()))
     }
@@ -795,6 +798,17 @@ impl Pair {
         }
     }
 
+    /// The next refusal of an act of the reader.
+    async fn not_done(&mut self) -> (ReaderAct, String) {
+        let events = self
+            .until(|event| matches!(event, ReaderEvent::NotDone { .. }))
+            .await;
+        match events.last() {
+            Some(ReaderEvent::NotDone { act, reason }) => (*act, reason.clone()),
+            other => panic!("expected NotDone, got {other:?}"),
+        }
+    }
+
     async fn nothing_more(&mut self) {
         let waited = tokio::time::timeout(Duration::from_millis(400), self.events.recv()).await;
         if let Ok(Some(DaemonFrame::ShareReader { event })) = waited {
@@ -1196,11 +1210,13 @@ async fn a_stop_with_sharing_off_stops_nothing() {
     assert!(!token.is_cancelled());
 }
 
-fn said(events: &[ReaderEvent]) -> Vec<(String, crate::adapters::daemon::protocol::SendState)> {
+fn said(
+    events: &[ReaderEvent],
+) -> Vec<(u32, String, crate::adapters::daemon::protocol::SendState)> {
     events
         .iter()
         .filter_map(|event| match event {
-            ReaderEvent::Said { words, state } => Some((words.clone(), *state)),
+            ReaderEvent::Said { say, words, state } => Some((*say, words.clone(), *state)),
             _ => None,
         })
         .collect()
@@ -1261,17 +1277,19 @@ async fn a_control_reader_is_told_its_role_and_follows_the_running_turn() {
     );
 
     assert_eq!(pair.hq.host.stop(turn.0, WRITER).await, ShareOutcome::Done);
-    assert!(cancel.is_cancelled(), "srv's turn was stopped");
+    tokio::time::timeout(Duration::from_secs(10), cancel.cancelled())
+        .await
+        .expect("srv's turn was stopped");
 
     pair.srv.server.end_turn_for_test(turn).await;
     let ended = pair
         .until(|event| matches!(event, ReaderEvent::Turn { generation: None }))
         .await;
     assert!(!ended.is_empty());
-    // The turn is over: stopping it again is refused here, before anything is sent.
-    let ShareOutcome::Refused { reason } = pair.hq.host.stop(turn.0, WRITER).await else {
-        panic!("a finished turn is not stopped");
-    };
+    // The turn is over: stopping it again is refused on the reader, before anything is sent.
+    assert_eq!(pair.hq.host.stop(turn.0, WRITER).await, ShareOutcome::Done);
+    let (act, reason) = pair.not_done().await;
+    assert_eq!(act, ReaderAct::Stop);
     assert!(reason.contains("no longer running"), "{reason}");
 }
 
@@ -1288,9 +1306,9 @@ async fn a_view_reader_has_no_stop_and_hears_of_no_turn() {
     let cancel = CancellationToken::new();
     let turn = pair.srv.server.begin_turn_for_test(&cancel).await;
     pair.nothing_more().await;
-    let ShareOutcome::Refused { reason } = pair.hq.host.stop(turn.0, WRITER).await else {
-        panic!("a view link does not stop");
-    };
+    assert_eq!(pair.hq.host.stop(turn.0, WRITER).await, ShareOutcome::Done);
+    let (act, reason) = pair.not_done().await;
+    assert_eq!(act, ReaderAct::Stop);
     assert!(reason.contains("view-only"), "{reason}");
     assert!(!cancel.is_cancelled());
 }
@@ -1350,28 +1368,41 @@ async fn a_say_is_a_paired_message_to_srv_and_a_held_one_reads_as_held() {
     pair.open_as(Role::Control).await;
     pair.until(is_live).await;
 
-    for mode in [
+    for (number, mode) in [
         DeliveryMode::Steer,
         DeliveryMode::Queue,
         DeliveryMode::Interrupt,
-    ] {
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(mode, number)| (number, mode))
+    {
         assert_eq!(
             pair.hq
                 .host
-                .say(&PrivateText::new("look again"), mode, WRITER)
+                .say(&PrivateText::new("look again"), mode, number, WRITER)
                 .await,
             ShareOutcome::Done,
             "{mode:?}"
         );
+        // One at a time: the thread the first opens is the one the next continues.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while say.submitted.lock().len() < number as usize {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the say was submitted");
     }
     let told = pair
         .until(|event| matches!(event, ReaderEvent::Said { .. }))
         .await;
     let words = said(&told);
     assert_eq!(words.len(), 1);
-    assert!(words[0].0.starts_with("held"), "{:?}", words[0]);
+    assert!((1..=3).contains(&words[0].0), "the number of its say");
+    assert!(words[0].1.starts_with("held"), "{:?}", words[0]);
     assert_eq!(
-        words[0].1,
+        words[0].2,
         crate::adapters::daemon::protocol::SendState::Held
     );
 
@@ -1402,49 +1433,57 @@ async fn nothing_is_said_without_control_without_words_or_as_a_hold() {
     let mut pair = pair_with(control()).await;
     let say = Arc::new(FakeSay::default());
     pair.hq.inner().say.set(say.clone()).ok().unwrap();
-    // No reader yet.
+    // No reader yet: there is no one to tell.
     assert!(matches!(
         pair.hq
             .host
-            .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, 1, WRITER)
             .await,
         ShareOutcome::Refused { .. }
     ));
     pair.open_as(Role::View).await;
     pair.until(is_live).await;
-    let ShareOutcome::Refused { reason } = pair
-        .hq
-        .host
-        .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
-        .await
-    else {
-        panic!("a view link does not say");
-    };
+    assert_eq!(
+        pair.hq
+            .host
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, 1, WRITER)
+            .await,
+        ShareOutcome::Done
+    );
+    let (act, reason) = pair.not_done().await;
+    assert_eq!(act, ReaderAct::Say(1));
     assert!(reason.contains("view-only"), "{reason}");
     assert!(say.submitted.lock().is_empty());
     pair.hq.host.close(WRITER).await;
 
     pair.open_as(Role::Control).await;
     pair.until(is_live).await;
-    for (text, mode) in [
-        ("", DeliveryMode::Steer),
-        ("hi", DeliveryMode::Hold),
-        ("hi", DeliveryMode::Steer),
-    ] {
-        let outcome = pair
-            .hq
-            .host
-            .say(&PrivateText::new(text), mode, WRITER)
-            .await;
-        if text == "hi" && mode == DeliveryMode::Steer {
-            assert_eq!(outcome, ShareOutcome::Done);
-        } else {
-            assert!(
-                matches!(outcome, ShareOutcome::Refused { .. }),
-                "{text:?} {mode:?}"
-            );
-        }
+    for (number, (text, mode)) in (2..).zip([("", DeliveryMode::Steer), ("hi", DeliveryMode::Hold)])
+    {
+        assert_eq!(
+            pair.hq
+                .host
+                .say(&PrivateText::new(text), mode, number, WRITER)
+                .await,
+            ShareOutcome::Done
+        );
+        let (act, _) = pair.not_done().await;
+        assert_eq!(act, ReaderAct::Say(number), "{text:?} {mode:?}");
     }
+    assert_eq!(
+        pair.hq
+            .host
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, 4, WRITER)
+            .await,
+        ShareOutcome::Done
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while say.submitted.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the honest say was submitted");
     assert_eq!(
         say.submitted.lock().len(),
         1,
@@ -1455,9 +1494,82 @@ async fn nothing_is_said_without_control_without_words_or_as_a_hold() {
     assert!(matches!(
         pair.hq
             .host
-            .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, 5, WRITER)
             .await,
         ShareOutcome::Refused { .. }
     ));
     assert_eq!(say.submitted.lock().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_has_ended_is_told_of_no_turn() {
+    let mut pair = pair_with(control()).await;
+    let (minted, _) = pair.open_as(Role::Control).await;
+    pair.until(is_live).await;
+    let outcome = pair.srv.host.revoke(&minted.id.display_id(), WRITER).await;
+    assert!(
+        matches!(outcome, ShareOutcome::Revoked { .. }),
+        "{outcome:?}"
+    );
+    pair.until(|event| matches!(event, ReaderEvent::State(ReaderState::Ended { .. })))
+        .await;
+    let turns = |pair: &Pair| {
+        pair.net
+            .sent
+            .lock()
+            .iter()
+            .filter(|(_, op)| matches!(op, ShareOp::Turn(_)))
+            .count()
+    };
+    let before = turns(&pair);
+    let cancel = CancellationToken::new();
+    pair.srv.server.begin_turn_for_test(&cancel).await;
+    pair.nothing_more().await;
+    assert_eq!(
+        turns(&pair),
+        before,
+        "a frame crossed to a holder whose grant ended"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_from_another_host_is_told_to_srvs_writers() {
+    let mut pair = pair_with(control()).await;
+    let mut writer = pair
+        .srv
+        .server
+        .attach_for_test(7, AttachMode::ReadWrite, ConnectionTier::TrustedLocal)
+        .await;
+    pair.open_as(Role::Control).await;
+    pair.until(is_live).await;
+    let cancel = CancellationToken::new();
+    let turn = pair.srv.server.begin_turn_for_test(&cancel).await;
+    pair.until(|event| {
+        matches!(
+            event,
+            ReaderEvent::Turn {
+                generation: Some(_)
+            }
+        )
+    })
+    .await;
+    assert_eq!(pair.hq.host.stop(turn.0, WRITER).await, ShareOutcome::Done);
+    tokio::time::timeout(Duration::from_secs(10), cancel.cancelled())
+        .await
+        .expect("the turn was stopped");
+    let told = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match writer.recv().await {
+                Some(DaemonFrame::Event(RawEvent {
+                    kind: RawEventKind::SystemNotice { message, .. },
+                    ..
+                })) if message.contains("link stopped the agent's turn") => return message,
+                Some(_) => {}
+                None => panic!("the writer's connection closed"),
+            }
+        }
+    })
+    .await
+    .expect("srv's writer is told");
+    assert!(told.contains("host-"), "it names the host: {told}");
 }
