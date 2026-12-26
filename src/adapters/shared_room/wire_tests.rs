@@ -745,7 +745,7 @@ fn an_unsupported_version_is_its_own_refusal() {
         .to_string()
     };
     assert_eq!(fixture.decode(&at(json!(1))), Err(LinkError::UnknownField));
-    for unsupported in [json!(2), json!(0), json!(65_536), json!(u64::MAX)] {
+    for unsupported in [json!(5), json!(0), json!(65_536), json!(u64::MAX)] {
         assert_eq!(
             fixture.decode(&at(unsupported)),
             Err(LinkError::UnsupportedVersion)
@@ -762,7 +762,7 @@ fn an_unsupported_version_is_its_own_refusal() {
     );
 
     let mut request = fixture.request(fixture.every_operation().remove(1));
-    request.version = 2;
+    request.version = 5;
     assert!(matches!(
         encode_link(&fixture.sender, &request, &FeedPosition::start(), NOW_MS),
         Err(EncodeError::Link(LinkError::UnsupportedVersion))
@@ -893,7 +893,7 @@ fn a_future_version_for_another_host_is_not_for_this_host() {
     let fixture = Fixture::new();
     let other = signer(3).identity().peer_id.clone();
     let future = json!({
-        "v": 2,
+        "v": 5,
         "room": fixture.room,
         "to": other,
         "op": {"from_the_future": {}}

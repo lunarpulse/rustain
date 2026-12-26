@@ -12,14 +12,42 @@
 //! the others see); only the card's `y` sends the frame.
 
 use super::lifecycle::{self, Succession};
+use super::words::too_long_words;
 use super::{Notice, Room, RoomDoor, paint};
 use crate::adapters::daemon::protocol::ClientFrame;
 use crate::adapters::shared_room::{
-    MAX_CHAT_TEXT_LOCAL_BYTES, MemberStateView, RoomAction, RoomRefusal, RoomView,
+    EntryHash, MAX_CHAT_TEXT_LOCAL_BYTES, MemberStateView, RoomAction, RoomRefusal, RoomView,
 };
 use crate::adapters::tui::keymap::RoomCmd;
-use crate::adapters::tui::room_record::Move;
+use crate::adapters::tui::room_record::{self, Move};
 use crate::domain::models::PeerId;
+
+/// At most this many agents are named in one post.
+pub(super) const MAX_NAMES: usize = 16;
+
+/// A member the operator named in the draft: the peer, and the label typed after the `@`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Named {
+    pub peer: PeerId,
+    pub label: String,
+}
+
+/// The open list of members: where its `@` is in the draft, and the highlighted row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Popup {
+    pub at: usize,
+    pub cursor: usize,
+}
+
+/// One row of the list: a current member, as this viewer reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Choice {
+    pub peer: PeerId,
+    pub name: String,
+    pub domain: String,
+    pub operator: String,
+    pub you: bool,
+}
 
 /// The operator's text for the room, apart from the composer's.
 #[derive(Debug, Default)]
@@ -31,6 +59,12 @@ pub(super) struct Say {
     pub sending: Option<String>,
     /// Why the last post was refused, until the next one is typed.
     pub error: Option<String>,
+    /// The error is a host-written sentence of its own, shown as it is.
+    pub verbatim: bool,
+    /// The agents named in the draft so far.
+    pub named: Vec<Named>,
+    /// The list of members `@` opened.
+    pub popup: Option<Popup>,
 }
 
 /// What a room answer the host owes the door is the answer to.
@@ -38,12 +72,19 @@ pub(super) struct Say {
 pub(super) enum Expect {
     /// A read of the room.
     Read,
-    /// This post.
-    Post(String),
+    /// This post, and the agents it named.
+    Post {
+        text: String,
+        named: Vec<Named>,
+    },
     Leave,
     Remove,
     /// An appointment or the withdrawal of a co-operator.
     Coop,
+    /// Share these summaries with the agent (empty: stop sharing).
+    Share {
+        entries: Vec<EntryHash>,
+    },
 }
 
 /// A change the operator asked for that waits for its confirmation card.
@@ -101,6 +142,54 @@ impl RoomDoor {
         self.outbox.push(ClientFrame::RoomAct { action });
     }
 
+    /// Whether a post of this room can name agents: the room's profile has the `names` body.
+    pub(super) fn names_enabled(&self) -> bool {
+        self.view().is_some_and(RoomView::talks)
+    }
+
+    /// The members the open list offers: the current ones whose name or domain holds what was
+    /// typed after the `@`, in the room's order.
+    pub(super) fn choices(&self) -> Vec<Choice> {
+        let (Some(view), Some(popup)) = (self.view(), self.say.popup) else {
+            return Vec::new();
+        };
+        let typed = self
+            .say
+            .draft
+            .get(popup.at + 1..)
+            .unwrap_or_default()
+            .to_lowercase();
+        view.members
+            .iter()
+            .filter(|member| member.state == MemberStateView::Current)
+            .map(|member| Choice {
+                peer: member.peer.clone(),
+                name: room_record::member_name(member),
+                domain: room_record::declared(&member.domain),
+                operator: room_record::declared(&member.operator_label),
+                you: member.peer == view.you,
+            })
+            .filter(|choice| {
+                typed.is_empty()
+                    || choice.name.to_lowercase().contains(&typed)
+                    || choice.domain.to_lowercase().contains(&typed)
+            })
+            .collect()
+    }
+
+    /// The name two or more of the listed members share: the operator must pick one.
+    pub(super) fn ambiguous_name(&self) -> Option<String> {
+        let choices = self.choices();
+        choices.iter().find_map(|choice| {
+            (choices
+                .iter()
+                .filter(|other| other.name == choice.name)
+                .count()
+                > 1)
+            .then(|| choice.name.clone())
+        })
+    }
+
     /// `r`: open the Say field on the draft there is.
     pub(super) fn start_say(&mut self) {
         if self.acts() {
@@ -114,24 +203,106 @@ impl RoomDoor {
 
     /// One key while the Say field is open.
     pub(super) fn say_key(&mut self, cmd: RoomCmd) {
+        let listing = self.say.popup.is_some();
         match cmd {
-            // Park the draft: it stays, the field closes.
+            // The open list closes first; then the draft is parked: it stays, the field closes.
+            RoomCmd::Close if listing => self.say.popup = None,
             RoomCmd::Close => self.say.writing = false,
             RoomCmd::Char(c) => self.type_say(c),
             RoomCmd::Toggle => self.type_say(' '),
             RoomCmd::Backspace => {
                 self.say.draft.pop();
+                if let Some(popup) = self.say.popup
+                    && self.say.draft.len() <= popup.at
+                {
+                    self.say.popup = None;
+                }
             }
+            RoomCmd::Up if listing => self.move_pick(false),
+            RoomCmd::Down if listing => self.move_pick(true),
+            RoomCmd::NextField if listing => self.pick_name(),
+            // With names to pick, Enter picks; with none listed it sends.
+            RoomCmd::Submit if listing && !self.choices().is_empty() => self.pick_name(),
             RoomCmd::Submit => self.send_say(),
             _ => {}
         }
     }
 
-    fn type_say(&mut self, c: char) {
-        if !c.is_control() && self.say.draft.len() + c.len_utf8() <= MAX_CHAT_TEXT_LOCAL_BYTES {
-            self.say.draft.push(c);
-            self.say.error = None;
+    fn move_pick(&mut self, forward: bool) {
+        let last = self.choices().len().saturating_sub(1);
+        if let Some(popup) = &mut self.say.popup {
+            popup.cursor = if forward {
+                (popup.cursor + 1).min(last)
+            } else {
+                popup.cursor.saturating_sub(1)
+            };
         }
+    }
+
+    /// Tab: the highlighted member becomes `@name` in the draft and a name of the post.
+    fn pick_name(&mut self) {
+        let Some(popup) = self.say.popup else { return };
+        let choices = self.choices();
+        let Some(choice) = choices.get(popup.cursor.min(choices.len().saturating_sub(1))) else {
+            return;
+        };
+        let already = self.say.named.iter().any(|named| named.peer == choice.peer);
+        if !already && self.say.named.len() >= MAX_NAMES {
+            self.say.error = Some(format!("Name at most {MAX_NAMES} agents in one message."));
+            self.say.verbatim = true;
+            self.say.popup = None;
+            return;
+        }
+        let label = choice.name.clone();
+        let peer = choice.peer.clone();
+        let mention = format!("@{label} ");
+        let size = popup.at + mention.len();
+        if size > MAX_CHAT_TEXT_LOCAL_BYTES {
+            self.say.error = Some(too_long_words(size));
+            self.say.verbatim = true;
+            self.say.popup = None;
+            return;
+        }
+        self.say.draft.truncate(popup.at);
+        self.say.draft.push_str(&mention);
+        if !already {
+            self.say.named.push(Named { peer, label });
+        }
+        self.say.popup = None;
+        self.say.error = None;
+    }
+
+    fn type_say(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        let size = self.say.draft.len() + c.len_utf8();
+        if size > MAX_CHAT_TEXT_LOCAL_BYTES {
+            // Nothing is cut: the byte that does not fit is not taken, and the way out is told.
+            self.say.error = Some(too_long_words(size));
+            self.say.verbatim = true;
+            return;
+        }
+        self.say.error = None;
+        self.say.verbatim = false;
+        if c.is_whitespace() {
+            self.say.popup = None;
+        } else if c == '@'
+            && self.say.popup.is_none()
+            && self.names_enabled()
+            && self
+                .say
+                .draft
+                .chars()
+                .last()
+                .is_none_or(|next| !(next.is_alphanumeric() || next == '-' || next == '_'))
+        {
+            self.say.popup = Some(Popup {
+                at: self.say.draft.len(),
+                cursor: 0,
+            });
+        }
+        self.say.draft.push(c);
     }
 
     /// Send the draft once. An empty draft sends nothing and says so; a post already on its way
@@ -150,13 +321,32 @@ impl RoomDoor {
             return;
         }
         let text = std::mem::take(&mut self.say.draft);
+        // Only the names still written in the text are sent; the rest were deleted from it.
+        let named: Vec<Named> = std::mem::take(&mut self.say.named)
+            .into_iter()
+            .filter(|named| mentions(&text, &named.label))
+            .collect();
         self.say.writing = false;
+        self.say.popup = None;
         self.say.sending = Some(text.clone());
-        self.act(RoomAction::Post { text: text.clone() }, Expect::Post(text));
+        let names = named.iter().map(|named| named.peer.clone()).collect();
+        self.act(
+            RoomAction::Post {
+                text: text.clone(),
+                names,
+                reply_to: None,
+            },
+            Expect::Post { text, named },
+        );
     }
 
     /// The answer to the post that was in flight.
-    pub(super) fn post_answered(&mut self, text: &str, refused: Option<RoomRefusal>) {
+    pub(super) fn post_answered(
+        &mut self,
+        text: &str,
+        named: &[Named],
+        refused: Option<RoomRefusal>,
+    ) {
         self.say.sending = None;
         let Some(reason) = refused else {
             self.say.error = None;
@@ -169,7 +359,10 @@ impl RoomDoor {
         } else {
             format!("{text}\n{typed}")
         };
+        self.say.named = named.to_vec();
         self.say.error = Some(reason.words().to_owned());
+        // The host's own sentence for a post that named nobody reads as it is.
+        self.say.verbatim = reason == RoomRefusal::NotAddressed;
     }
 
     /// `L`: ask before leaving. A creator of a room that knows succession names a successor
@@ -314,9 +507,53 @@ impl RoomDoor {
         }
     }
 
-    /// What the host answered to a leave or a removal this door asked for.
+    /// `u`: share the selected summary with the agent, or stop sharing what is shared. What
+    /// the agent reads is only what names it and what is shared here; nothing is sent to it now.
+    pub(super) fn share_key(&mut self) {
+        if !self.acts() {
+            return self.say_refusal();
+        }
+        let Room::In(view) = &self.room else {
+            return self.say_refusal();
+        };
+        let target = self.cursor.share_target(view);
+        if target.is_empty() {
+            self.notice = Some(Notice::Plain(
+                "Nothing to share here. Select a summary, or the catch-up card when the room has one."
+                    .to_owned(),
+            ));
+        } else if self.cursor.all_shared(&target) {
+            self.act(
+                RoomAction::Unshare,
+                Expect::Share {
+                    entries: Vec::new(),
+                },
+            );
+        } else {
+            self.act(
+                RoomAction::Share {
+                    entries: target.clone(),
+                },
+                Expect::Share { entries: target },
+            );
+        }
+    }
+
+    /// What the host answered to a leave, a removal or a share this door asked for.
     pub(super) fn act_answered(&mut self, expected: &Expect, refused: Option<RoomRefusal>) {
         match (expected, refused) {
+            (Expect::Share { entries }, None) => {
+                self.cursor.set_shared(entries.clone());
+                self.notice = Some(Notice::Plain(if entries.is_empty() {
+                    "Stopped sharing. Your agent reads only what names it.".to_owned()
+                } else {
+                    "Shared. Your agent reads it with the next message that names it. Nothing was sent to it now."
+                        .to_owned()
+                }));
+            }
+            (Expect::Share { .. }, Some(reason)) => {
+                self.notice = Some(Notice::Refused(reason));
+            }
             (Expect::Leave, Some(RoomRefusal::CreatorCannotLeave)) => {
                 self.notice = Some(Notice::CreatorLeave);
             }
@@ -326,4 +563,17 @@ impl RoomDoor {
             _ => {}
         }
     }
+}
+
+/// Whether `text` still holds `@label` as a whole word: what follows it is the end or a character
+/// that is not a letter, a digit, `-` or `_`, so `@test2` does not keep `@test` named and
+/// `@test,` does.
+pub(super) fn mentions(text: &str, label: &str) -> bool {
+    let mention = format!("@{label}");
+    text.match_indices(&mention).any(|(at, _)| {
+        text[at + mention.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !(next.is_alphanumeric() || next == '-' || next == '_'))
+    })
 }

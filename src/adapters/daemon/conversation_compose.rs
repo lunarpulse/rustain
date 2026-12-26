@@ -105,6 +105,11 @@ pub(super) fn compose(
     let loaded = ConversationPolicy::load_selection(&deps.selection, workspace);
     for notice in &loaded.notices {
         tracing::warn!("{notice}");
+        // A permission written while the key was inert must reach the person at the keyboard,
+        // not only the log (the count of peers, never a peer's name).
+        if notice == crate::adapters::conversation::policy::INTERRUPT_PERMITTED {
+            deps.server.queue_writer_notice(notice);
+        }
     }
     if !loaded.policy.enabled() {
         return None;
@@ -202,6 +207,13 @@ pub(super) fn compose(
         Arc::new(WorkspacePeerDirectory::new(workspace)),
     ));
     deps.server.bind_conversation_tool(tool);
+    let sends_link = Arc::downgrade(&link);
+    deps.server.bind_agent_sends(Arc::new(move || {
+        sends_link
+            .upgrade()
+            .map(|link| link.recent_agent_sends(crate::adapters::rap::MAX_AGENT_SENDS))
+            .unwrap_or_default()
+    }));
     // A released reply tells the asking side's own record `answered`.
     let answered_link = Arc::downgrade(&link);
     deps.server

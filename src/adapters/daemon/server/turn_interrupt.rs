@@ -54,6 +54,13 @@ pub(super) enum TurnInput {
     /// turn re-checks, under the turn lock, that exactly that wake is still staged for it,
     /// in the same incarnation: a `/clear` that ran while it waited replaced the session.
     PeerWake(PrincipalKey, u64, SessionIncarnation),
+    /// A message in a shared room named this host's agent (Story 28.2). The turn reads the
+    /// room again, under the turn lock, before anything is taken: what it carries is that
+    /// naming as the room holds it then.
+    RoomNamed {
+        room: crate::adapters::shared_room::RoomId,
+        naming: crate::adapters::shared_room::EntryHash,
+    },
 }
 
 /// The origin of the turn that carries a staged wake: never the operator's. A paired
@@ -692,7 +699,22 @@ impl AttachServer {
         self.unproved_cleanup.lock().contains(&generation)
     }
 
-    fn note_unproved_cleanup(&self, generation: u64) {
+    /// Wait until the turn of `generation` has ended, then say whether its cleanup was clean:
+    /// the generation's own end, not the turn lock another waiting turn may take first.
+    pub(super) async fn generation_cleanup_proved(&self, generation: u64) -> bool {
+        let mut ended = self.generation_ended.subscribe();
+        if ended.wait_for(|done| *done >= generation).await.is_err() {
+            return false;
+        }
+        !self.cleanup_unproved(generation)
+    }
+
+    pub(super) fn note_generation_ended(&self, generation: u64) {
+        self.generation_ended
+            .send_modify(|done| *done = (*done).max(generation));
+    }
+
+    pub(super) fn note_unproved_cleanup(&self, generation: u64) {
         let mut unproved = self.unproved_cleanup.lock();
         unproved.insert(generation);
         while unproved.len() > 16 {
@@ -711,7 +733,47 @@ impl AttachServer {
         }
     }
 
-    async fn drive_turn_inner(
+    /// Why the daily money cap forbids another turn, when it does. Channel turns and room
+    /// turns, whose text no operator typed, stop here; an unreadable ledger stops them too.
+    pub(super) async fn daily_budget_refusal(
+        &self,
+        rt: &crate::adapters::daemon::runtime::DaemonTurnRuntime,
+    ) -> Option<String> {
+        let config = rt.app_config.load_full();
+        if !config.budget.daily_limit_usd.is_some_and(f64::is_finite) {
+            return None;
+        }
+        match rt
+            .usage_ledger
+            .read_since(
+                crate::infrastructure::clock_util::today_start_unix_ms(),
+                // A corrupt row must not disappear under a money cap (Story 23.6 AC7): a strict
+                // read fails, and the existing unreadable-ledger refusal applies.
+                crate::domain::ports::LedgerReadMode::Strict {
+                    end_unix_ms: i64::MAX,
+                },
+            )
+            .await
+        {
+            Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
+                .map(|stop| {
+                    if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {
+                        "Daily budget cannot be checked: some of today's usage is unpriced or unverified. Add the missing [pricing] entries.".to_string()
+                    } else {
+                        format!(
+                            "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
+                            stop.limit_usd, stop.spent_usd
+                        )
+                    }
+                }),
+            Err(error) => {
+                tracing::warn!(%error, "daemon: usage ledger unreadable");
+                Some("Daily budget cannot be checked: usage ledger unreadable.".to_string())
+            }
+        }
+    }
+
+    pub(super) async fn drive_turn_inner(
         &self,
         input: TurnInput,
         origin: ChannelKind,
@@ -737,7 +799,8 @@ impl AttachServer {
             origin == ChannelKind::Terminal && matches!(turn_origin, TurnOrigin::Interactive);
         // A wake turn's token lives in the slot too, so the scheduler (and the writer)
         // can stop it; only an operator turn is steerable.
-        let cancellable = terminal || matches!(input, TurnInput::PeerWake(..));
+        let cancellable =
+            terminal || matches!(input, TurnInput::PeerWake(..) | TurnInput::RoomNamed { .. });
         // Story 23.9: a terminal turn started by a connection gets one steering mailbox,
         // bound to that connection; its outcomes go to that connection's queue and nowhere else.
         let mailbox = match steer_origin.filter(|_| terminal) {
@@ -782,6 +845,11 @@ impl AttachServer {
                 .lock()
                 .await
                 .begin_turn(cancellable.then_some(&cancel)),
+        };
+        // Whatever way this turn ends, its generation is then reported ended.
+        let _ended = GenerationEnd {
+            server: self,
+            generation: generation.0,
         };
         let steering = mailbox.map(|(_, mailbox)| mailbox);
         let channel_turn = matches!(turn_origin, TurnOrigin::Channel);
@@ -877,35 +945,12 @@ impl AttachServer {
                 return Err(e.to_string());
             }
         };
-        if matches!(turn_origin, TurnOrigin::Channel) {
-            let config = rt.app_config.load_full();
-            if config.budget.daily_limit_usd.is_some_and(f64::is_finite) {
-                let refusal = match rt.usage_ledger.read_since(
-                    crate::infrastructure::clock_util::today_start_unix_ms(),
-                    // A corrupt row must not disappear under a money cap (Story 23.6 AC7):
-                // a strict read fails, and the existing unreadable-ledger refusal applies.
-                crate::domain::ports::LedgerReadMode::Strict { end_unix_ms: i64::MAX },
-                ).await {
-                    Ok(entries) => crate::domain::services::budget_gate::daily_budget_stop(&entries, &config)
-                        .map(|stop| if stop.unpriced_rows > 0 || stop.unverified_rows > 0 {
-                            "Daily budget cannot be checked: some of today's usage is unpriced or unverified. Add the missing [pricing] entries.".to_string()
-                        } else {
-                            format!(
-                                "Daily budget of ${:.2} reached (${:.2} spent today). Raise [budget] daily_limit_usd or wait until tomorrow.",
-                                stop.limit_usd, stop.spent_usd
-                            )
-                        }),
-                    Err(error) => {
-                        tracing::warn!(%error, "daemon: channel usage ledger unreadable");
-                        Some("Daily budget cannot be checked: usage ledger unreadable.".to_string())
-                    }
-                };
-                if let Some(refusal) = refusal {
-                    self.resolve_pending_channel_response(&refusal).await;
-                    self.settle_turn_state().await;
-                    return Ok(false);
-                }
-            }
+        if matches!(turn_origin, TurnOrigin::Channel)
+            && let Some(refusal) = self.daily_budget_refusal(&rt).await
+        {
+            self.resolve_pending_channel_response(&refusal).await;
+            self.settle_turn_state().await;
+            return Ok(false);
         }
         self.ensure_approval_gate(rt.approval.clone()).await;
 
@@ -915,17 +960,22 @@ impl AttachServer {
             generation: generation.0,
             wake_for: match &input {
                 TurnInput::PeerWake(peer, ..) => Some(peer.clone()),
-                TurnInput::User(_) => None,
+                TurnInput::User(_) | TurnInput::RoomNamed { .. } => None,
             },
             wake_id: match &input {
                 TurnInput::PeerWake(_, id, _) => Some(*id),
-                TurnInput::User(_) => None,
+                TurnInput::User(_) | TurnInput::RoomNamed { .. } => None,
             },
         };
-        let hook = self
-            .conversation_session
-            .get()
-            .map(|session| session.receiver.scoped(scope) as Arc<dyn ConversationRequestHook>);
+        // A room's turn carries the room's own hook in the one slot a turn has; it never
+        // also carries the conversation's.
+        let hook = match &input {
+            TurnInput::RoomNamed { room, naming } => self.room_hook(room, naming).await,
+            TurnInput::User(_) | TurnInput::PeerWake(..) => self
+                .conversation_session
+                .get()
+                .map(|session| session.receiver.scoped(scope) as Arc<dyn ConversationRequestHook>),
+        };
         let mut handle = {
             let mut conv = self.conversation.lock().await;
             match input {
@@ -943,7 +993,7 @@ impl AttachServer {
                     )
                     .await
                 }
-                TurnInput::PeerWake(..) => match hook {
+                TurnInput::PeerWake(..) | TurnInput::RoomNamed { .. } => match hook {
                     Some(hook) => rt.drive_wake_turn(
                         &mut conv,
                         &self.domain_tx,
@@ -981,6 +1031,13 @@ impl AttachServer {
                         let message = format!("{} hook check(s) could not be proved stopped; the stop is not clean.", unsettled.outstanding);
                         #[rustfmt::skip]
                         let _ = self.domain_tx.send(AppEvent::SystemNotice { conversation_id: None, level: crate::domain::models::NoticeLevel::Error, message }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 23.2b 2br AC6 — the interrupt owner reports that a hook tree could not be proved stopped
+                    }
+                    // The commands the aborted turn started: every process group is ended
+                    // and waited for; one that survives is unproved cleanup as well.
+                    let survivors = rt.tools.settle_commands().await;
+                    if survivors > 0 {
+                        self.note_unproved_cleanup(generation.0);
+                        tracing::warn!(survivors, "a cancelled command's process group could not be proved gone");
                     }
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
@@ -1101,3 +1158,15 @@ impl AttachServer {
 
 #[cfg(test)]
 mod tests;
+
+/// Reports a turn's generation ended when the turn's driver ends, on every path.
+struct GenerationEnd<'a> {
+    server: &'a AttachServer,
+    generation: u64,
+}
+
+impl Drop for GenerationEnd<'_> {
+    fn drop(&mut self) {
+        self.server.note_generation_ended(self.generation);
+    }
+}

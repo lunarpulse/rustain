@@ -883,6 +883,8 @@ const SECRET: &str = "SECRET-POST-TEXT";
 fn post(text: &str) -> RoomAction {
     RoomAction::Post {
         text: text.to_owned(),
+        names: Vec::new(),
+        reply_to: None,
     }
 }
 

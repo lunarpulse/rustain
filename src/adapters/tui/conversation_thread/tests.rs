@@ -469,7 +469,7 @@ fn receipts_are_worded_only_as_far_as_they_prove() {
     for idle in [false, true] {
         assert_eq!(
             delivery_caveat("srv", DeliveryMode::Interrupt, idle),
-            "srv refuses it: no peer can stop a step in this build (srv's policy decides)"
+            "srv stops its running step only if its profile allows it (srv's policy decides)"
         );
     }
     assert!(

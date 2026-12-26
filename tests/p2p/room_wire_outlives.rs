@@ -1,42 +1,60 @@
-//! Story 28.8, A9: the room after its creator (profile version 3), captured once and pinned.
+//! Story 28.8, A9: the room after its creator (profile version 3) and the talking room that
+//! outlives its creator (version 4), captured once and pinned.
 //!
-//! `tests/fixtures/room_wire/outlives-v3/` is the version 3 counterpart of `v1/`, in a directory
-//! of its own: the guard of `v<N>/` expects the six files of a captured version 1 and its
-//! eight frame kinds. It holds, from fixed seeds and a fixed clock:
+//! `tests/fixtures/room_wire/outlives-v3/` and `merged-v4/` are the counterparts of `v1/` in
+//! directories of their own: the guard of `v<N>/` expects the six files of a captured version 1
+//! and its eight frame kinds. Each holds, from fixed seeds and a fixed clock:
 //!
-//! - `manifest.json`, `genesis.json`, `entries.json`: as in `v1/`, for a room of version 3 with
-//!   an appointment, a delegated invite and join, a delegated removal, a withdrawal, a second
-//!   appointment, a succession and an archive;
-//! - `projection.json`: what those entries fold to, with the role of each member and the phase;
+//! - `manifest.json`, `genesis.json`, `entries.json`: as in `v1/`, for a room with an
+//!   appointment, a delegated invite and join, a delegated removal, a withdrawal, a second
+//!   appointment, a succession and an archive (version 4 adds a named mediator, a message that
+//!   names a member, the wake evidence of that member's host, the summary of the mediator the
+//!   creator named, and the new creator naming herself);
+//! - `projection.json`: what those entries fold to, with the role of each member and the phase
+//!   (and, with talk, the mediator and the summaries);
 //! - `orders.json`: the two pairs that race (a withdrawal against the removal its co-operator
 //!   made, an archive against a post), each folded in both arrival orders to one projection;
-//! - `frames.json`: the frames this profile adds or uses differently (the hand-over of an
-//!   appointment, a withdrawal, a delegated removal, a succession and an archive, a delegated
-//!   invite, and the invite voids), sent over real iroh QUIC with what the receiver decoded.
+//! - `frames.json`: the frames these profiles add or use differently, sent over real iroh QUIC
+//!   with what the receiver decoded.
 //!
-//! The capture is a deliberate act (`scripts/capture-room-wire-outlives.sh`); the ordinary test
-//! `outlives_wire_fixtures_hold` reads the directory and proves today's code decodes,
-//! re-encodes and folds what is there to the same bytes and the same projections.
+//! The capture is a deliberate act (`scripts/capture-room-wire-outlives.sh`); the ordinary tests
+//! `outlives_wire_fixtures_hold` and `merged_wire_fixtures_hold` read the directories and prove
+//! today's code decodes, re-encodes and folds what is there to the same bytes and the same
+//! projections.
 
-use rustain::adapters::shared_room::{ArchiveBody, CoopBody, Phase, Role, SuccessionBody};
+use rustain::adapters::shared_room::{
+    ArchiveBody, ChatBodyV2, CoopBody, MediatorBody, Phase, Role, SuccessionBody, SummaryBody,
+    WakeBody, WakeClass,
+};
 
 use super::*;
 
-const DIR: &str = "outlives-v3";
-const V3: u16 = 3;
-
-fn dir_of(root: &Path) -> PathBuf {
-    root.join(DIR)
+/// One captured profile: its directory and its room protocol version.
+#[derive(Clone, Copy)]
+struct Edition {
+    dir: &'static str,
+    version: u16,
 }
 
-fn descriptor3(role: &str) -> MemberDescriptor {
+/// The room that outlives its creator.
+const OUTLIVES: Edition = Edition {
+    dir: "outlives-v3",
+    version: 3,
+};
+/// The talking room that outlives its creator: both stories' kinds in one room.
+const MERGED: Edition = Edition {
+    dir: "merged-v4",
+    version: 4,
+};
+
+fn descriptor_at(role: &str, version: u16) -> MemberDescriptor {
     MemberDescriptor {
-        supported_versions: vec![1, V3],
+        supported_versions: vec![1, version],
         ..descriptor(role)
     }
 }
 
-fn create3(data: &Path, session: &str, creator: &AgentSigner) -> VerifiedEntry {
+fn create_at(data: &Path, session: &str, creator: &AgentSigner, version: u16) -> VerifiedEntry {
     let body = GenesisBody {
         name: "Docs room".to_owned(),
         topic: "ship the docs".to_owned(),
@@ -44,14 +62,14 @@ fn create3(data: &Path, session: &str, creator: &AgentSigner) -> VerifiedEntry {
             tokens: Some(100_000),
             cost_micros: None,
         },
-        creator: descriptor3("kira"),
+        creator: descriptor_at("kira", version),
     }
     .to_value()
     .expect("genesis body");
     let signed = sign_entry(
         creator,
         UnsignedEntry {
-            v: V3,
+            v: version,
             room: None,
             author: creator.identity().peer_id.clone(),
             membership: None,
@@ -70,11 +88,12 @@ fn create3(data: &Path, session: &str, creator: &AgentSigner) -> VerifiedEntry {
     genesis
 }
 
-fn put(
+fn put_as(
     store: &mut RoomStore,
     who: &'static str,
     label: &str,
     at_ms: u64,
+    actor: Actor,
     kind: Kind,
     body: Value,
 ) -> Labeled {
@@ -82,7 +101,7 @@ fn put(
         .append_local(
             &role_signer(who),
             Draft {
-                actor: Actor::Operator,
+                actor,
                 at_ms,
                 kind,
                 body,
@@ -96,6 +115,17 @@ fn put(
     }
 }
 
+fn put(
+    store: &mut RoomStore,
+    who: &'static str,
+    label: &str,
+    at_ms: u64,
+    kind: Kind,
+    body: Value,
+) -> Labeled {
+    put_as(store, who, label, at_ms, Actor::Operator, kind, body)
+}
+
 fn coop_body(role: &str) -> Value {
     CoopBody {
         member: role_peer(role),
@@ -104,149 +134,236 @@ fn coop_body(role: &str) -> Value {
     .expect("co-operator body")
 }
 
-/// `inviter` invites `role` and appends the join the invitee's acceptance asks for.
-fn admit(
-    store: &mut RoomStore,
-    terms: &rustain::adapters::shared_room::Terms,
-    inviter: &'static str,
-    role: &'static str,
-    clock: &mut impl FnMut() -> u64,
-    out: &mut Vec<Labeled>,
-    label: &str,
-) {
-    let member = role_signer(role);
-    let invite = put(
-        store,
-        inviter,
-        &format!("invite.{label}"),
-        clock(),
-        Kind::Invite,
-        InviteBody {
-            invitee: member.identity().peer_id.clone(),
-            invitee_key: URL_SAFE_NO_PAD.encode(&member.identity().public_key),
-            invitee_relay: None,
-            terms_digest: terms.digest(),
-            issued_ms: BASE_MS,
+/// An operator's chat in a room of `version`: with addressing it carries the members it names.
+fn chat_body_with(version: u16, words: &str, mut names: Vec<PeerId>) -> Value {
+    names.sort();
+    if version >= 4 {
+        ChatBodyV2 {
+            text: words.to_owned(),
+            names,
+            reply_to: None,
         }
         .to_value()
-        .expect("invite body"),
-    );
-    let acceptance = sign_acceptance(
-        &member,
-        V3,
-        UnsignedAcceptance {
-            invite: invite.entry.hash(),
-            terms_digest: terms.digest(),
-            descriptor: descriptor3(role),
-        },
-    )
-    .expect("acceptance signs");
-    out.push(invite);
-    out.push(put(
-        store,
-        inviter,
-        &format!("join.{label}"),
-        clock(),
-        Kind::Join,
-        JoinBody { acceptance }.to_value().expect("join body"),
-    ));
+    } else {
+        ChatBody {
+            text: words.to_owned(),
+        }
+        .to_value()
+    }
+    .expect("chat body")
+}
+
+fn chat_body_at(version: u16, words: &str) -> Value {
+    chat_body_with(version, words, Vec::new())
+}
+
+/// The scene being written: the real store, one entry a second, what was written so far.
+struct Scene {
+    store: RoomStore,
+    terms: rustain::adapters::shared_room::Terms,
+    version: u16,
+    tick: u64,
+    out: Vec<Labeled>,
+}
+
+impl Scene {
+    fn at(&mut self) -> u64 {
+        self.tick += 1;
+        BASE_MS + self.tick * 1_000
+    }
+
+    fn write(&mut self, who: &'static str, label: &str, actor: Actor, kind: Kind, body: Value) {
+        let at_ms = self.at();
+        let entry = put_as(&mut self.store, who, label, at_ms, actor, kind, body);
+        self.out.push(entry);
+    }
+
+    fn hash(&self, label: &str) -> EntryHash {
+        labelled(&self.out, label).hash()
+    }
+
+    /// `inviter` invites `role` and appends the join the invitee's acceptance asks for.
+    fn admit(&mut self, inviter: &'static str, role: &'static str, label: &str) {
+        let member = role_signer(role);
+        self.write(
+            inviter,
+            &format!("invite.{label}"),
+            Actor::Operator,
+            Kind::Invite,
+            InviteBody {
+                invitee: member.identity().peer_id.clone(),
+                invitee_key: URL_SAFE_NO_PAD.encode(&member.identity().public_key),
+                invitee_relay: None,
+                terms_digest: self.terms.digest(),
+                issued_ms: BASE_MS,
+            }
+            .to_value()
+            .expect("invite body"),
+        );
+        let acceptance = sign_acceptance(
+            &member,
+            self.version,
+            UnsignedAcceptance {
+                invite: self.hash(&format!("invite.{label}")),
+                terms_digest: self.terms.digest(),
+                descriptor: descriptor_at(role, self.version),
+            },
+        )
+        .expect("acceptance signs");
+        self.write(
+            inviter,
+            &format!("join.{label}"),
+            Actor::Operator,
+            Kind::Join,
+            JoinBody { acceptance }.to_value().expect("join body"),
+        );
+    }
+
+    /// Whether the room's profile has addressing.
+    fn talks(&self) -> bool {
+        self.version >= 4
+    }
+
+    fn chat(&mut self, who: &'static str, label: &str, words: &str, names: &[&str]) {
+        let names: Vec<PeerId> = names.iter().map(|name| role_peer(name)).collect();
+        let body = chat_body_with(self.version, words, names);
+        self.write(who, label, Actor::Operator, Kind::Chat, body);
+    }
 }
 
 /// Kira's room; Mina, Joon and Sam join; Kira appoints Mina; Mina invites Pearl and admits her
 /// and removes Sam; Kira withdraws Mina and appoints her again; Kira leaves for Mina; Mina
-/// archives the room. Entries are written through the real store, one second apart.
-fn build_scene(data: &Path) -> Vec<Labeled> {
+/// archives the room. In a room that talks, Kira also names Joon the mediator, Joon names Mina
+/// in a message, Mina's agent writes the evidence of its wake, and after the succession the
+/// mediator Kira named summarises and the new creator names herself. Entries are written
+/// through the real store, one second apart.
+fn build_scene(data: &Path, version: u16) -> Vec<Labeled> {
     let kira = role_signer("kira");
-    let mut tick = 0_u64;
-    let mut next = || {
-        tick += 1;
-        BASE_MS + tick * 1_000
-    };
-    let genesis = create3(data, "scene", &kira);
-    let terms = GenesisBody::from_value(&genesis.entry().body, V3)
+    let genesis = create_at(data, "scene", &kira, version);
+    let terms = GenesisBody::from_value(&genesis.entry().body, version)
         .expect("genesis body reads")
         .terms();
-    let mut store = open(data, &genesis);
-    let mut out = vec![Labeled {
-        label: "genesis".to_owned(),
-        role: "kira",
-        entry: genesis,
-    }];
+    let store = open(data, &genesis);
+    let mut scene = Scene {
+        store,
+        terms,
+        version,
+        tick: 0,
+        out: vec![Labeled {
+            label: "genesis".to_owned(),
+            role: "kira",
+            entry: genesis,
+        }],
+    };
     for role in ["mina", "joon", "sam"] {
-        admit(&mut store, &terms, "kira", role, &mut next, &mut out, role);
+        scene.admit("kira", role, role);
     }
-    out.push(put(
-        &mut store,
+    scene.write(
         "kira",
         "appoint.mina",
-        next(),
+        Actor::Operator,
         Kind::CoopAppoint,
         coop_body("mina"),
-    ));
-    admit(
-        &mut store, &terms, "mina", "pearl", &mut next, &mut out, "pearl",
     );
-    out.push(put(
-        &mut store,
-        "joon",
-        "chat.joon",
-        next(),
-        Kind::Chat,
-        ChatBody {
-            text: "reading it now".to_owned(),
-        }
-        .to_value()
-        .expect("chat body"),
-    ));
-    out.push(put(
-        &mut store,
+    scene.admit("mina", "pearl", "pearl");
+    scene.chat("joon", "chat.joon", "reading it now", &[]);
+    scene.write(
         "mina",
         "remove.sam",
-        next(),
+        Actor::Operator,
         Kind::Remove,
         RemoveBody {
             target: role_peer("sam"),
         }
         .to_value()
         .expect("remove body"),
-    ));
-    out.push(put(
-        &mut store,
+    );
+    scene.write(
         "kira",
         "withdraw.mina",
-        next(),
+        Actor::Operator,
         Kind::CoopWithdraw,
         coop_body("mina"),
-    ));
-    out.push(put(
-        &mut store,
+    );
+    scene.write(
         "kira",
         "appoint.mina.again",
-        next(),
+        Actor::Operator,
         Kind::CoopAppoint,
         coop_body("mina"),
-    ));
-    out.push(put(
-        &mut store,
+    );
+    if scene.talks() {
+        scene.write(
+            "kira",
+            "mediator.joon",
+            Actor::Operator,
+            Kind::Mediator,
+            MediatorBody {
+                member: role_peer("joon"),
+            }
+            .to_value()
+            .expect("mediator body"),
+        );
+        scene.chat("joon", "chat.names.mina", "@mina is it green?", &["mina"]);
+        let naming = scene.hash("chat.names.mina");
+        scene.write(
+            "mina",
+            "wake.mina",
+            Actor::Agent,
+            Kind::Wake,
+            WakeBody {
+                naming,
+                class: WakeClass::Admitted,
+                reason: None,
+            }
+            .to_value()
+            .expect("wake body"),
+        );
+    }
+    scene.write(
         "kira",
         "succession.mina",
-        next(),
+        Actor::Operator,
         Kind::Succession,
         SuccessionBody {
             successor: role_peer("mina"),
         }
         .to_value()
         .expect("succession body"),
-    ));
-    out.push(put(
-        &mut store,
+    );
+    if scene.talks() {
+        scene.write(
+            "joon",
+            "summary.joon",
+            Actor::Agent,
+            Kind::Summary,
+            SummaryBody {
+                text: "green, ship it".to_owned(),
+                covers: Vec::new(),
+            }
+            .to_value()
+            .expect("summary body"),
+        );
+        scene.write(
+            "mina",
+            "mediator.mina",
+            Actor::Operator,
+            Kind::Mediator,
+            MediatorBody {
+                member: role_peer("mina"),
+            }
+            .to_value()
+            .expect("mediator body"),
+        );
+    }
+    scene.write(
         "mina",
         "archive",
-        next(),
+        Actor::Operator,
         Kind::Archive,
         ArchiveBody::default().to_value().expect("archive body"),
-    ));
-    out
+    );
+    scene.out
 }
 
 // ── the two races, each folded in both arrival orders ─────────────────────────────────────────
@@ -342,11 +459,7 @@ fn races(scene: &[Labeled], base: &Path) -> Vec<Race> {
         "chat.joon.unaware",
         BASE_MS + 100_000,
         Kind::Chat,
-        ChatBody {
-            text: "I have not heard".to_owned(),
-        }
-        .to_value()
-        .expect("chat body"),
+        chat_body_at(scene[0].entry.entry().v, "I have not heard"),
     );
     out.push(Race {
         name: "archive_against_post",
@@ -390,6 +503,19 @@ fn summary3(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
         .collect();
     value["roles"] = json!(roles);
     value["phase"] = json!(phase_word(projection.phase()));
+    if Profile::for_genesis(projection.version()).is_ok_and(|profile| profile.has(Kind::Mediator)) {
+        value["mediator"] = json!(role_of(projection.mediator()));
+        value["summaries"] = json!(
+            projection
+                .summaries()
+                .iter()
+                .map(|summary| json!({
+                    "author": role_of(&summary.author),
+                    "text": summary.text,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     value["restorations"] = json!(
         projection
             .restorations()
@@ -403,14 +529,14 @@ fn summary3(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
     value
 }
 
-fn fold3(entries: &[VerifiedEntry]) -> Projection {
+fn fold_at(version: u16, entries: &[VerifiedEntry]) -> Projection {
     fold(
         &set_from(entries),
-        Profile::for_genesis(V3).expect("version 3"),
+        Profile::for_genesis(version).expect("an implemented version"),
     )
 }
 
-fn orders_fixture(races: &[Race]) -> Value {
+fn orders_fixture(version: u16, races: &[Race]) -> Value {
     let list: Vec<Value> = races
         .iter()
         .map(|race| {
@@ -422,7 +548,7 @@ fn orders_fixture(races: &[Race]) -> Value {
             let arrive = |order: [&Labeled; 2]| {
                 let mut all = prefix.clone();
                 all.extend(order.iter().map(|item| item.entry.clone()));
-                summary3(&fold3(&all), &labels)
+                summary3(&fold_at(version, &all), &labels)
             };
             let one = arrive([&race.first, &race.second]);
             let other = arrive([&race.second, &race.first]);
@@ -457,14 +583,14 @@ fn orders_fixture(races: &[Race]) -> Value {
 
 // ── the frames ────────────────────────────────────────────────────────────────────────────────
 
-fn specs(scene: &[Labeled]) -> Vec<Spec> {
+fn specs(version: u16, scene: &[Labeled]) -> Vec<Spec> {
     let room = scene[0].entry.room_id();
     let genesis = &scene[0].entry;
-    let terms = GenesisBody::from_value(&genesis.entry().body, V3)
+    let terms = GenesisBody::from_value(&genesis.entry().body, version)
         .expect("genesis body reads")
         .terms();
     let to = |role: &str, op: RoomOp| RoomRequest {
-        version: V3,
+        version,
         room,
         to: role_peer(role),
         op,
@@ -472,7 +598,7 @@ fn specs(scene: &[Labeled]) -> Vec<Spec> {
     let push = |label: &str| RoomOp::Push {
         entries: vec![bytes_of(labelled(scene, label))],
     };
-    vec![
+    let mut list = vec![
         Spec {
             name: "room.push.appoint",
             op: "push",
@@ -560,7 +686,33 @@ fn specs(scene: &[Labeled]) -> Vec<Spec> {
                 },
             ),
         },
-    ]
+    ];
+    if version >= 4 {
+        list.extend([
+            Spec {
+                name: "room.push.mediator",
+                op: "push",
+                sender: "kira",
+                receiver: "mina",
+                request: to("mina", push("mediator.joon")),
+            },
+            Spec {
+                name: "room.push.summary",
+                op: "push",
+                sender: "joon",
+                receiver: "mina",
+                request: to("mina", push("summary.joon")),
+            },
+            Spec {
+                name: "room.push.wake",
+                op: "push",
+                sender: "mina",
+                receiver: "joon",
+                request: to("joon", push("wake.mina")),
+            },
+        ]);
+    }
+    list
 }
 
 /// Every spec sent over real iroh QUIC to a receiver bound for the room, in order.
@@ -642,9 +794,12 @@ async fn capture_specs(specs: Vec<Spec>) -> Value {
     Value::Array(records)
 }
 
-fn manifest3() -> Value {
-    let mut value = manifest(V3);
-    value["what"] = json!("room protocol capture of the room after its creator (Story 28.8, A9)");
+fn manifest_of(ed: Edition) -> Value {
+    let mut value = manifest(ed.version);
+    value["what"] = json!(match ed.version {
+        3 => "room protocol capture of the room after its creator (Story 28.8, A9)",
+        _ => "room protocol capture of the talking room that outlives its creator",
+    });
     value["files"] = json!([
         "genesis.json",
         "entries.json",
@@ -655,14 +810,12 @@ fn manifest3() -> Value {
     value
 }
 
-fn projection3(scene: &[Labeled]) -> Value {
+fn projection_of_scene(version: u16, scene: &[Labeled]) -> Value {
     let entries: Vec<VerifiedEntry> = scene.iter().map(|item| item.entry.clone()).collect();
-    summary3(&fold3(&entries), &labels_of(scene))
+    summary3(&fold_at(version, &entries), &labels_of(scene))
 }
 
-#[tokio::test]
-#[ignore = "a deliberate capture: scripts/capture-room-wire-outlives.sh sets RUSTAIN_CAPTURE_ROOM_WIRE"]
-async fn capture_outlives_wire() {
+async fn capture(ed: Edition) {
     let out = PathBuf::from(
         std::env::var(CAPTURE_ENV)
             .unwrap_or_else(|_| panic!("set {CAPTURE_ENV} to the output directory")),
@@ -671,24 +824,40 @@ async fn capture_outlives_wire() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).expect("data directory");
-    let scene = build_scene(&data);
+    let scene = build_scene(&data, ed.version);
     let races = races(&scene, tmp.path());
-    write_json(&out, "manifest.json", &manifest3());
+    write_json(&out, "manifest.json", &manifest_of(ed));
     write_json(&out, "genesis.json", &genesis_vector(&scene));
     write_json(&out, "entries.json", &entries_fixture(&scene));
-    write_json(&out, "projection.json", &projection3(&scene));
-    write_json(&out, "orders.json", &orders_fixture(&races));
+    write_json(
+        &out,
+        "projection.json",
+        &projection_of_scene(ed.version, &scene),
+    );
+    write_json(&out, "orders.json", &orders_fixture(ed.version, &races));
     write_json(
         &out,
         "frames.json",
-        &in_time(capture_specs(specs(&scene))).await,
+        &in_time(capture_specs(specs(ed.version, &scene))).await,
     );
+}
+
+#[tokio::test]
+#[ignore = "a deliberate capture: scripts/capture-room-wire-outlives.sh sets RUSTAIN_CAPTURE_ROOM_WIRE"]
+async fn capture_outlives_wire() {
+    capture(OUTLIVES).await;
+}
+
+#[tokio::test]
+#[ignore = "a deliberate capture: scripts/capture-room-wire-outlives.sh sets RUSTAIN_CAPTURE_ROOM_WIRE"]
+async fn capture_merged_wire() {
+    capture(MERGED).await;
 }
 
 // ── the check ─────────────────────────────────────────────────────────────────────────────────
 
 /// Every kind of the profile is in the scene, and every entry verifies to the pinned bytes.
-fn check_entries3(dir: &Path) -> Vec<VerifiedEntry> {
+fn check_entries3(dir: &Path, ed: Edition) -> Vec<VerifiedEntry> {
     let fixture = read_json(dir, "entries.json");
     let mut kinds = std::collections::BTreeSet::new();
     let mut verified = Vec::new();
@@ -711,29 +880,35 @@ fn check_entries3(dir: &Path) -> Vec<VerifiedEntry> {
             role_of(&entry.entry().author),
             item["author"].as_str().expect("a")
         );
-        assert_eq!(entry.entry().v, V3, "{label}");
+        assert_eq!(entry.entry().v, ed.version, "{label}");
         kinds.insert(kind_name(&entry));
         verified.push(entry);
     }
+    let mut expected = vec![
+        "archive",
+        "chat",
+        "coopappoint",
+        "coopwithdraw",
+        "genesis",
+        "invite",
+        "join",
+        "remove",
+        "succession",
+    ];
+    if ed.version >= 4 {
+        expected.extend(["mediator", "summary", "wake"]);
+        expected.sort_unstable();
+    }
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
-        [
-            "archive",
-            "chat",
-            "coopappoint",
-            "coopwithdraw",
-            "genesis",
-            "invite",
-            "join",
-            "remove",
-            "succession"
-        ],
-        "every entry kind this story adds to version 3 has a fixture"
+        expected,
+        "every entry kind of version {} has a fixture",
+        ed.version
     );
     verified
 }
 
-fn check_orders(dir: &Path) {
+fn check_orders(dir: &Path, version: u16) {
     let fixture = read_json(dir, "orders.json");
     let races = fixture["races"].as_array().expect("races");
     assert_eq!(races.len(), 2, "both races are captured");
@@ -771,7 +946,7 @@ fn check_orders(dir: &Path) {
             let mut all = verified.clone();
             all.extend(order.iter().map(|at| concurrent[*at].clone()));
             assert_eq!(
-                summary3(&fold3(&all), &labels),
+                summary3(&fold_at(version, &all), &labels),
                 race["projection"],
                 "{name}: arrival order {order:?} folds to the pinned projection"
             );
@@ -779,7 +954,7 @@ fn check_orders(dir: &Path) {
     }
 }
 
-fn check_projection3(dir: &Path, entries: &[VerifiedEntry]) {
+fn check_projection3(dir: &Path, version: u16, entries: &[VerifiedEntry]) {
     let fixture = read_json(dir, "entries.json");
     let labels: Vec<(String, EntryHash)> = fixture["entries"]
         .as_array()
@@ -795,7 +970,7 @@ fn check_projection3(dir: &Path, entries: &[VerifiedEntry]) {
         .collect();
     let expected = read_json(dir, "projection.json");
     assert_eq!(
-        summary3(&fold3(entries), &labels),
+        summary3(&fold_at(version, entries), &labels),
         expected,
         "the entries fold to the pinned projection"
     );
@@ -804,23 +979,23 @@ fn check_projection3(dir: &Path, entries: &[VerifiedEntry]) {
     let mut reversed = vec![entries[0].clone()];
     reversed.extend(entries[1..].iter().rev().cloned());
     assert_eq!(
-        summary3(&fold3(&reversed), &labels),
+        summary3(&fold_at(version, &reversed), &labels),
         expected,
         "the arrival order changed the projection"
     );
 }
 
-#[test]
-fn outlives_wire_fixtures_hold() {
-    let dir = dir_of(&fixtures_root());
+fn hold(ed: Edition, frames: &[&str]) {
+    let dir = fixtures_root().join(ed.dir);
     let version = check_manifest(&dir);
-    assert_eq!(version, V3);
+    assert_eq!(version, ed.version);
     check_genesis(&dir, version);
-    let entries = check_entries3(&dir);
-    check_projection3(&dir, &entries);
-    check_orders(&dir);
-    assert!(
-        check_frames(&dir, "frames.json") >= 8,
+    let entries = check_entries3(&dir, ed);
+    check_projection3(&dir, version, &entries);
+    check_orders(&dir, version);
+    assert_eq!(
+        check_frames(&dir, "frames.json"),
+        frames.len(),
         "every frame is captured"
     );
     let names: Vec<String> = read_json(&dir, "frames.json")
@@ -829,9 +1004,14 @@ fn outlives_wire_fixtures_hold() {
         .iter()
         .map(|frame| frame["name"].as_str().expect("name").to_owned())
         .collect();
-    assert_eq!(
-        names,
-        [
+    assert_eq!(names, frames);
+}
+
+#[test]
+fn outlives_wire_fixtures_hold() {
+    hold(
+        OUTLIVES,
+        &[
             "room.push.appoint",
             "room.invite.delegated",
             "room.push.remove.delegated",
@@ -839,7 +1019,27 @@ fn outlives_wire_fixtures_hold() {
             "room.push.succession",
             "room.push.archive",
             "room.invite_void.archived",
-            "room.invite_void.ended"
-        ]
+            "room.invite_void.ended",
+        ],
+    );
+}
+
+#[test]
+fn merged_wire_fixtures_hold() {
+    hold(
+        MERGED,
+        &[
+            "room.push.appoint",
+            "room.invite.delegated",
+            "room.push.remove.delegated",
+            "room.push.withdraw",
+            "room.push.succession",
+            "room.push.archive",
+            "room.invite_void.archived",
+            "room.invite_void.ended",
+            "room.push.mediator",
+            "room.push.summary",
+            "room.push.wake",
+        ],
     );
 }

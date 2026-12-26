@@ -141,6 +141,8 @@ struct Peer {
     /// When this host last asked the member something only to see whether it is there: the
     /// probe of an authority holder that was not heard for [`PROBE_INTERVAL`].
     probed: Option<Instant>,
+    /// A probing pull was owed to this member, because no exchange has opened its live gate.
+    gate_probed: bool,
 }
 
 /// How long after its last entry (`leave`, `succession` or `archive`) a host keeps trying to
@@ -308,6 +310,9 @@ impl RoomSync {
             return;
         }
         self.running.store(true, Ordering::Release);
+        // Nothing stored from here on wakes anybody until the exchange with its author has
+        // brought this host up to date.
+        self.host.live().close_all();
         let rooms = self
             .blocking(|this| stored_rooms(&this.host))
             .await
@@ -356,6 +361,7 @@ impl RoomSync {
     /// is forgotten, so a late page is refused.
     fn halt(&self) {
         self.running.store(false, Ordering::Release);
+        self.host.live().close_all();
         self.state.lock().rooms.clear();
         self.presence.clear();
     }
@@ -577,7 +583,17 @@ impl RoomSync {
             if current {
                 held.peers.retain(|peer, _| members.contains(peer));
                 for member in &members {
-                    held.peers.entry(member.clone()).or_default();
+                    let duties = held.peers.entry(member.clone()).or_default();
+                    // A host whose agent listens must find out, with each member, that it
+                    // is up to date before what the member says may wake the agent: a
+                    // member that has nothing new to say would never open its gate.
+                    if self.host.listening()
+                        && !duties.gate_probed
+                        && !self.host.live().is_open(room, member)
+                    {
+                        duties.gate_probed = true;
+                        duties.pull.owed = true;
+                    }
                 }
                 // A creator that archived the room is still a member, but its last word is
                 // said: like a `leave`, the `archive` is owed to everyone until each has it, in
@@ -694,13 +710,14 @@ impl RoomSync {
                 }
                 // A pull whose page never came (lost, dropped or replaced on its way) is asked
                 // again after the member's backoff: the wait is a failure like any other.
-                for duties in peers.values_mut() {
+                for (peer, duties) in peers.iter_mut() {
                     let lost = duties
                         .asked
                         .is_some_and(|asked| now.saturating_duration_since(asked) >= PAGE_WAIT);
                     if lost && !duties.pull.inflight {
                         duties.asked = None;
                         duties.pull.failed(now);
+                        self.host.live().close(room, peer);
                     }
                 }
                 // One catch-up at a time per room: the pages of two members would carry the
@@ -901,6 +918,7 @@ impl RoomSync {
                 duties.announce.succeeded();
             } else {
                 duties.announce.failed(now);
+                self.host.live().close(&room, &peer);
             }
         }
     }
@@ -915,10 +933,17 @@ impl RoomSync {
             .map_or((None, true), |duties| {
                 (duties.theirs.clone(), !duties.hashes_spent)
             });
+        let probing = peer.clone();
         let wanted = self
             .blocking(move |this| {
                 this.host
-                    .read_room(&room, |store| plan(store, theirs.as_ref(), with_hashes))
+                    .read_room(&room, |store| {
+                        plan(store, theirs.as_ref(), with_hashes).or_else(|| {
+                            (this.host.listening() && !this.host.live().is_open(&room, &probing))
+                                .then(|| probe(store, &probing))
+                                .flatten()
+                        })
+                    })
                     .ok()
                     .flatten()
             })
@@ -962,12 +987,14 @@ impl RoomSync {
                     duties.pull.owed = false;
                 } else {
                     duties.pull.failed(now);
+                    self.host.live().close(&room, &peer);
                 }
             }
             Err(_) => {
                 duties.pull.failed(now);
                 duties.asked = None;
                 duties.unreachable = true;
+                self.host.live().close(&room, &peer);
             }
         });
     }
@@ -1108,6 +1135,11 @@ impl RoomSync {
         if behind && heads.attester() == from {
             duties.announce.owed = true;
         }
+        // A statement that names nothing this host lacks, with no pull owed to the member or
+        // going: this host is live with it.
+        if !lacking && !duties.pull.owed && !duties.pull.inflight && duties.asked.is_none() {
+            self.host.live().open(room, from);
+        }
         if duties
             .theirs
             .as_ref()
@@ -1221,6 +1253,9 @@ impl RoomSync {
                     duties.hashes_spent = false;
                     duties.pull.owed = behind && duties.rounds < MAX_ROUNDS;
                     duties.pull.succeeded();
+                    if !duties.pull.owed {
+                        self.host.live().open(&room, &from);
+                    }
                 } else if behind {
                     // The causes nobody sends were asked once: from here on chains only.
                     duties.hashes_spent = true;
@@ -1229,9 +1264,11 @@ impl RoomSync {
                     // another member is still a source meanwhile. A quiet member sends no
                     // further statement, so the gap must not be forgotten.
                     duties.pull.failed(now);
+                    self.host.live().close(&room, &from);
                 } else {
                     duties.pull.owed = false;
                     duties.pull.succeeded();
+                    self.host.live().open(&room, &from);
                 }
             }
         }
@@ -1293,6 +1330,31 @@ impl RoomSync {
         });
         RoomReply::Accepted
     }
+}
+
+/// The pull that asks `member` for what follows its own feed here: nothing is lacking, and the
+/// exchange is what opens the live gate.
+fn probe(store: &RoomStore, member: &PeerId) -> Option<Pull> {
+    let projection = store.projected();
+    let held = projection.current_member(member)?;
+    let key = FeedKey {
+        author: member.clone(),
+        membership: held.membership,
+    };
+    let next = store
+        .feed(&key)
+        .last()
+        .map_or(0, |entry| entry.entry().seq.saturating_add(1));
+    Some(Pull {
+        feeds: vec![FeedWant {
+            feed: key,
+            from_seq: next,
+            locator: Vec::new(),
+        }],
+        hashes: Vec::new(),
+        max_objects: u16::try_from(MAX_PAGE_OBJECTS).unwrap_or(u16::MAX),
+        max_bytes: u32::try_from(MAX_PAGE_BYTES).unwrap_or(u32::MAX),
+    })
 }
 
 /// The first pair of entries that proves each fork of `store`, by the hash of the entry off the

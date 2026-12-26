@@ -46,7 +46,7 @@ use crate::adapters::shared_room::{
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::{RoomCmd, RoomPane};
-use crate::adapters::tui::room_record::{Move, RoomCursor};
+use crate::adapters::tui::room_record::{self, Move, RoomCursor};
 use crate::domain::clock::{Clock, SystemClock};
 use crate::domain::models::PeerId;
 
@@ -98,6 +98,19 @@ enum Pending {
     Invite(String),
     /// An answer to this received invite.
     Answer(EntryHash),
+}
+
+/// A mediator's proposal to close a discussion this operator opened, as the record says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalFacts {
+    /// The entry that holds the proposal.
+    pub entry: EntryHash,
+    /// The mediator, as the record labels it.
+    pub mediator: String,
+    /// Its words, made safe to show.
+    pub text: String,
+    /// The time the discussion began, on this operator's clock.
+    pub opened: String,
 }
 
 /// A line the host shows once, as a toast.
@@ -297,6 +310,29 @@ impl RoomDoor {
     #[must_use]
     pub fn switch(&self) -> Option<&RoomsSwitch> {
         self.switch.as_ref()
+    }
+
+    /// The proposals to close a discussion this operator opened. None for a client that cannot
+    /// act: only the opener's writer is asked.
+    #[must_use]
+    pub(crate) fn proposals(&self) -> Vec<ProposalFacts> {
+        let Room::In(view) = &self.room else {
+            return Vec::new();
+        };
+        if !self.can_act() {
+            return Vec::new();
+        }
+        room_record::proposals_for_me(view)
+            .into_iter()
+            .map(|post| ProposalFacts {
+                entry: post.entry,
+                mediator: room_record::label_of(view, post),
+                text: words::inert(&post.text, 240),
+                opened: room_record::discussion_root(view, post)
+                    .map(|root| self.cursor.time_of(root.at_ms))
+                    .unwrap_or_default(),
+            })
+            .collect()
     }
 
     /// The name of the room this session is in, as its record declares it.
@@ -509,7 +545,7 @@ impl RoomDoor {
             RoomOutcome::Refused { reason } => Some(*reason),
         };
         match &expected {
-            Expect::Post(text) => self.post_answered(text, refused),
+            Expect::Post { text, named } => self.post_answered(text, named, refused),
             other => self.act_answered(other, refused),
         }
         match outcome {
@@ -517,6 +553,7 @@ impl RoomDoor {
                 self.clamp_selection(view);
                 self.succeeded(view);
                 self.room = Room::In(view.clone());
+                self.cursor.set_shared(view.shared.clone());
             }
             // An act that was refused leaves the room as it was: the refusal is not a fact
             // about the room.
@@ -564,6 +601,7 @@ impl RoomDoor {
             CreateRoomOutcome::Created { view } => {
                 self.clamp_selection(view);
                 self.room = Room::In(view.clone());
+                self.cursor.set_shared(view.shared.clone());
                 let paired = self
                     .form
                     .as_ref()
@@ -610,6 +648,7 @@ impl RoomDoor {
                 }
                 self.clamp_selection(view);
                 self.room = Room::In(view.clone());
+                self.cursor.set_shared(view.shared.clone());
             }
             InviteOutcome::Cards { cards } => {
                 self.attach_lists = self.attach_lists.saturating_sub(1);
@@ -829,6 +868,7 @@ impl RoomDoor {
             RoomCmd::Leave => self.ask_leave(),
             RoomCmd::Remove => self.ask_remove(),
             RoomCmd::Details => self.toggle_details(),
+            RoomCmd::Share => self.share_key(),
             RoomCmd::Submit => self.open_selected(),
             RoomCmd::Invite if self.manage_notice().is_some() && self.members_open => {
                 self.notice = self.manage_notice();

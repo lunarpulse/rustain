@@ -7,7 +7,7 @@ use rustain::adapters::try_pack::ROOM_KEYS;
 use rustain::adapters::tui::keymap::model::shipped_graph;
 use rustain::adapters::tui::keymap::table::LeaderCmd;
 use rustain::adapters::tui::keymap::table_overlay::OverlayCmd;
-use rustain::adapters::tui::keymap::table_room::{READ_ONLY, SHARE_LATER};
+use rustain::adapters::tui::keymap::table_room::READ_ONLY;
 use rustain::adapters::tui::keymap::{
     AvailCtx, Availability, Binding, CommandId, Context, Host, Key, KeyHints, LeaderStep, Resolved,
     RoomCmd, leader_step, resolve, table, validate,
@@ -220,6 +220,7 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         RoomCmd::Leave,
         RoomCmd::Remove,
         RoomCmd::Coop,
+        RoomCmd::Share,
         RoomCmd::Submit,
     ];
     let writer = AvailCtx::attached(80, false);
@@ -231,16 +232,6 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         let CommandId::Room(cmd) = row.command else {
             continue;
         };
-        if cmd == RoomCmd::Share {
-            // Nothing is shared with the agent in this version: dead for everyone, with the why.
-            for ctx in [&writer, &watcher] {
-                assert_eq!(
-                    row.availability(ctx),
-                    Availability::Unavailable(SHARE_LATER)
-                );
-            }
-            continue;
-        }
         assert_eq!(
             row.availability(&writer),
             Availability::Available,

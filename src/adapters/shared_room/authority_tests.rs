@@ -27,11 +27,16 @@ pub(super) fn descriptor3(operator: &str) -> MemberDescriptor {
         // A relay, as a real member declares one: the other members route to it.
         home_relay: Some("https://relay.example".to_owned()),
         own_limit: tokens(5_000),
-        supported_versions: vec![1, V3],
+        supported_versions: Profile::SUPPORTED.to_vec(),
     }
 }
 
 pub(super) fn genesis3(author: &AgentSigner, at_ms: u64) -> VerifiedEntry {
+    genesis_at(author, at_ms, V3)
+}
+
+/// The genesis of a room of `version`.
+pub(super) fn genesis_at(author: &AgentSigner, at_ms: u64, version: u16) -> VerifiedEntry {
     let body = GenesisBody {
         name: "Docs room".to_owned(),
         topic: "ship the docs".to_owned(),
@@ -41,7 +46,7 @@ pub(super) fn genesis3(author: &AgentSigner, at_ms: u64) -> VerifiedEntry {
     let signed = sign_entry(
         author,
         UnsignedEntry {
-            v: V3,
+            v: version,
             room: None,
             author: author.identity().peer_id.clone(),
             membership: None,
@@ -65,6 +70,7 @@ pub(super) struct Feed {
     key: FeedKey,
     join: Option<EntryHash>,
     last: Option<VerifiedEntry>,
+    version: u16,
 }
 
 impl Feed {
@@ -75,6 +81,7 @@ impl Feed {
             key: genesis.feed_key(),
             join: None,
             last: Some(genesis.clone()),
+            version: genesis.entry().v,
         }
     }
 
@@ -86,6 +93,7 @@ impl Feed {
             key,
             join: Some(join.hash()),
             last: None,
+            version: join.entry().v,
         }
     }
 
@@ -116,7 +124,7 @@ impl Feed {
         let signed = sign_entry(
             &self.signer,
             UnsignedEntry {
-                v: V3,
+                v: self.version,
                 room: Some(self.room),
                 author: self.peer(),
                 membership: Some(self.key.membership),
@@ -218,7 +226,7 @@ pub(super) fn admit(
     let invite = by.push(deps, Kind::Invite, invite_body(who, terms));
     let accepted = sign_acceptance(
         who,
-        V3,
+        by.version,
         UnsignedAcceptance {
             invite: invite.hash(),
             terms_digest: terms.digest(),
@@ -239,9 +247,14 @@ pub(super) struct Room3 {
 
 impl Room3 {
     pub(super) fn new() -> Self {
+        Self::at(V3)
+    }
+
+    /// A room of `version`, which has co-operators.
+    pub(super) fn at(version: u16) -> Self {
         let kira = signer(1);
-        let root = genesis3(&kira, 10);
-        let terms = GenesisBody::from_value(&root.entry().body, V3)
+        let root = genesis_at(&kira, 10, version);
+        let terms = GenesisBody::from_value(&root.entry().body, version)
             .expect("genesis body reads")
             .terms();
         Self {

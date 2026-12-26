@@ -1667,6 +1667,7 @@ mod turn_tests {
                     id,
                     block: block.to_owned(),
                     marker: "conv.1.test".to_owned(),
+                    own_results: false,
                 },
             )
         }

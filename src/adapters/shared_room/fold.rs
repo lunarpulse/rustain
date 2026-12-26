@@ -23,6 +23,8 @@
 //!    the three causal cases of AD-2802: in the past of the invalidating entry it stays valid,
 //!    concurrent with it it is void, after it it is void because the membership ended. A
 //!    rejoin is a new join and so a new feed; it never revives the old one.
+//! 5. **Talk.** In a profile with addressing, who may speak, the mediator, summaries, close
+//!    proposals and wake evidence are judged last (see `fold_talk.rs`); a version 1 room has none.
 //!
 //! `refused` entries are collected as evidence and never feed back into any of the steps above.
 
@@ -39,6 +41,10 @@ use super::object::{
 };
 use super::profile::{Kind, Profile};
 use crate::domain::models::PeerId;
+
+#[path = "fold_talk.rs"]
+mod talk;
+pub use talk::{CloseProposal, Summary, Wake};
 
 /// Why an object cannot join a [`VerifiedSet`].
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -261,6 +267,16 @@ pub enum VoidReason {
     InviteUsed,
     /// The acceptance is not by the invited key.
     AcceptanceMismatch,
+    /// An agent's chat that answers no naming of its author and does not come from the mediator.
+    Unaddressed,
+    /// A `summary` or a `close_proposal` from anyone but the mediator its past knows.
+    NotMediator,
+    /// An answer or a wake that names no valid chat in its author's past.
+    UnknownReply,
+    /// A close proposal that names no valid chat in its author's past.
+    UnknownDiscussion,
+    /// A fourth `wake` of one author for one naming.
+    WakeExcess,
     /// Accepting would add a member beyond the room's limit.
     RoomFull,
     /// The room has already had as many memberships as one head statement can name
@@ -367,6 +383,10 @@ pub struct Post {
     /// The author's wall clock: display only.
     pub at_ms: u64,
     pub text: String,
+    /// The members the message names; empty for a version 1 chat.
+    pub names: Vec<PeerId>,
+    /// The message this one answers; `None` for a version 1 chat.
+    pub reply_to: Option<EntryHash>,
     pub status: EntryStatus,
 }
 
@@ -453,6 +473,7 @@ pub struct Projection {
     excluded: Vec<EntryHash>,
     statuses: BTreeMap<EntryHash, EntryStatus>,
     evidence: Evidence,
+    talk: talk::Talk,
 }
 
 impl Projection {
@@ -707,12 +728,10 @@ pub(super) fn fold_with(
 
     // Stratum 4: member entries, judged against the memberships the walk built.
     let member_of_feed = authority::judge_members(&graph, &mut walked, multi);
-    let Walked {
-        verdict,
-        walk,
-        leaves,
-        ..
-    } = walked;
+    // Talk: who may speak, the mediator, summaries, proposals and wake evidence.
+    let mut verdict = std::mem::take(&mut walked.verdict);
+    let mut talk = talk::judge(&graph, profile, &walked, &mut verdict);
+    let Walked { walk, leaves, .. } = walked;
 
     // Outputs, in room order.
     // The last entry of each authority feed the fold judged: entries from a fork on are void and
@@ -772,6 +791,8 @@ pub(super) fn fold_with(
         })
         .collect();
 
+    talk.settle(&members);
+
     let mut refusals = Vec::new();
     let mut refused: BTreeMap<(EntryHash, PeerId), (RefusalReason, EntryHash)> = BTreeMap::new();
     for &node in &graph.order {
@@ -829,7 +850,7 @@ pub(super) fn fold_with(
     let mut posts = Vec::new();
     for &node in &graph.order {
         let this = &graph.nodes[node];
-        if let Body::Chat(chat) = &this.body {
+        if let Some((text, names, reply_to)) = talk::chat_parts(&this.body) {
             let head = this.entry.entry();
             posts.push(Post {
                 entry: this.hash,
@@ -839,7 +860,9 @@ pub(super) fn fold_with(
                 seq: this.seq,
                 actor: head.actor,
                 at_ms: head.at_ms,
-                text: chat.text.clone(),
+                text: text.to_owned(),
+                names: names.to_vec(),
+                reply_to,
                 status: verdict[node],
             });
         }
@@ -930,6 +953,7 @@ pub(super) fn fold_with(
             excluded: graph.excluded,
             statuses,
             evidence,
+            talk,
         },
         walks,
     )

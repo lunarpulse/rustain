@@ -41,6 +41,8 @@ pub(super) enum Effect {
     Withdraw,
     Succession,
     Archive,
+    /// The creator names the member whose agent mediates.
+    Mediator,
 }
 
 pub(super) struct Step {
@@ -440,7 +442,23 @@ pub(super) fn walk(
             continue;
         }
         match &this.body {
-            Body::Genesis | Body::Chat(_) | Body::Refused(_) => {}
+            Body::Genesis
+            | Body::Chat(_)
+            | Body::ChatTalk(_)
+            | Body::Summary(_)
+            | Body::Proposal(_)
+            | Body::Wake(_)
+            | Body::Refused(_) => {}
+            Body::Mediator(chosen) => {
+                if walk
+                    .active_member(graph, &leaves, &chosen.member, node)
+                    .is_some()
+                {
+                    walk.push_step(node, Effect::Mediator, Some(chosen.member.clone()), |_| {});
+                } else {
+                    verdict[node] = void(VoidReason::NotAMember, None);
+                }
+            }
             Body::Leave => {
                 if !multi {
                     verdict[node] = void(VoidReason::CreatorLeave, None);

@@ -31,6 +31,7 @@ mod recipient;
 pub mod reply;
 mod retract;
 pub mod room;
+pub mod room_proposal;
 mod room_succession;
 mod skill_trust;
 mod ticket;

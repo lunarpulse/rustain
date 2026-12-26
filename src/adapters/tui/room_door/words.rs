@@ -13,6 +13,16 @@ fn is_layout(c: char) -> bool {
     )
 }
 
+/// The refusal of a post over the chat limit: how big it was, the limit, and the ways out.
+pub(crate) fn too_long_words(bytes: usize) -> String {
+    let tenths = bytes * 10 / 1024;
+    format!(
+        "Too long for chat ({}.{} KB, limit 4 KB). Shorten it, or have your agent post it as a contribution.",
+        tenths / 10,
+        tenths % 10
+    )
+}
+
 /// One safe line of text another host wrote: controls, line breaks, direction marks and the
 /// record gutter are gone, runs of space are one space, and the text stops after `max` chars
 /// with an ellipsis. It can neither repaint the screen nor pose as one of its rows.

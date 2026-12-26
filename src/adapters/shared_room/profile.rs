@@ -7,8 +7,9 @@
 //! projection.
 
 use super::object::{
-    Actor, ArchiveBody, ChatBody, CoopBody, GenesisBody, InviteBody, JoinBody, ObjectError,
-    RefusedBody, RemoveBody, SuccessionBody, TermsBody, UnsignedEntry, check_leave_body, invalid,
+    Actor, ArchiveBody, ChatBody, ChatBodyV2, CloseProposalBody, CoopBody, GenesisBody, InviteBody,
+    JoinBody, MediatorBody, ObjectError, RefusedBody, RemoveBody, SuccessionBody, SummaryBody,
+    TermsBody, UnsignedEntry, WakeBody, check_leave_body, invalid,
 };
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -54,6 +55,16 @@ pub const MAX_MEMBERS: usize = 16;
 /// described by one statement and its catch-up would lose the feeds it cut. The 65th join is
 /// invalid; a room that has used them all is replaced by a new room.
 pub const MAX_MEMBERSHIPS: usize = 64;
+/// Members one chat may name.
+pub const MAX_NAMES: usize = 16;
+/// A summary's text, in bytes.
+pub const MAX_SUMMARY_BYTES: usize = 240;
+/// Messages one summary may cover.
+pub const MAX_COVERS: usize = 16;
+/// A close proposal's note, in bytes.
+pub const MAX_NOTE_BYTES: usize = 100;
+/// A wake entry's reason, in bytes.
+pub const MAX_REASON_BYTES: usize = 64;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -78,6 +89,10 @@ pub enum Kind {
     Succession,
     /// Profile 3: the creator ends the room's activity.
     Archive,
+    Mediator,
+    Summary,
+    CloseProposal,
+    Wake,
 }
 
 impl Kind {
@@ -97,6 +112,7 @@ impl Kind {
                 | Self::CoopWithdraw
                 | Self::Succession
                 | Self::Archive
+                | Self::Mediator
         )
     }
 
@@ -116,6 +132,10 @@ impl Kind {
             Self::CoopWithdraw => "coop_withdraw",
             Self::Succession => "succession",
             Self::Archive => "archive",
+            Self::Mediator => "mediator",
+            Self::Summary => "summary",
+            Self::CloseProposal => "close_proposal",
+            Self::Wake => "wake",
         }
     }
 }
@@ -132,9 +152,26 @@ const V1_KINDS: &[Kind] = &[
     Kind::Chat,
 ];
 
-/// Profile 3 (Story 28.8): everything of version 1, and the room outliving its creator.
-/// Profile 2 (Story 28.2) extends `chat` and adds kinds of its own; the profile that carries
-/// both is assembled when the two stories meet.
+/// Version 2 (Story 28.2): version 1 and a `chat` that names members and answers a message, the
+/// creator's `mediator`, the mediator's `summary` and `close_proposal`, and the woken host's
+/// `wake` evidence.
+const V2_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+];
+
+/// Version 3 (Story 28.8): version 1 and the room outliving its creator: the creator's
+/// `coop_appoint` and `coop_withdraw`, the `succession` and the `archive`.
 const V3_KINDS: &[Kind] = &[
     Kind::Genesis,
     Kind::Invite,
@@ -150,6 +187,27 @@ const V3_KINDS: &[Kind] = &[
     Kind::Archive,
 ];
 
+/// Version 4: everything of versions 2 and 3, the talking room and the room that outlives its
+/// creator, in one room. Rooms are created at it.
+const V4_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -159,11 +217,10 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 3;
+    pub const HIGHEST_VERSION: u16 = 4;
 
     /// Every version this host implements, ascending: what a member declares it can serve.
-    /// Version 2 (Story 28.2) joins the list when that story's profile does.
-    pub const SUPPORTED: &'static [u16] = &[1, 3];
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -176,9 +233,17 @@ impl Profile {
                 version,
                 kinds: V1_KINDS,
             }),
+            2 => Ok(Self {
+                version,
+                kinds: V2_KINDS,
+            }),
             3 => Ok(Self {
                 version,
                 kinds: V3_KINDS,
+            }),
+            4 => Ok(Self {
+                version,
+                kinds: V4_KINDS,
             }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
@@ -299,11 +364,32 @@ impl Profile {
             Kind::Refused => {
                 RefusedBody::from_value(body)?;
             }
+            Kind::Chat if self.has(Kind::Mediator) => {
+                ChatBodyV2::from_value(body)?;
+            }
             Kind::Chat => {
                 if entry.actor != Actor::Operator {
                     return Err(invalid("actor", "chat is written by the operator"));
                 }
                 ChatBody::from_value(body)?;
+            }
+            Kind::Mediator => {
+                if entry.actor != Actor::Operator {
+                    return Err(invalid("actor", "a mediator is named by the operator"));
+                }
+                MediatorBody::from_value(body)?;
+            }
+            Kind::Summary => {
+                SummaryBody::from_value(body)?;
+            }
+            Kind::CloseProposal => {
+                CloseProposalBody::from_value(body)?;
+            }
+            Kind::Wake => {
+                if entry.actor != Actor::Agent {
+                    return Err(invalid("actor", "wake evidence is written by the agent"));
+                }
+                WakeBody::from_value(body)?;
             }
             Kind::CoopAppoint | Kind::CoopWithdraw => {
                 operator_only(entry)?;

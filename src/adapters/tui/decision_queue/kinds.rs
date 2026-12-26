@@ -102,6 +102,8 @@ pub enum DecisionKind {
     RoomLeave,
     /// Removing a member waits for the creator's confirmation (Story 28.1).
     RoomRemove,
+    /// A mediator proposes closing a discussion the operator opened (Story 28.2).
+    RoomProposal,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -194,6 +196,7 @@ impl DecisionKind {
             Self::RoomsOff => "Turn rooms off",
             Self::RoomLeave => "Leave the room",
             Self::RoomRemove => "Remove member",
+            Self::RoomProposal => "Close discussion",
         }
     }
 
@@ -239,6 +242,7 @@ impl DecisionKind {
             Self::RoomsOff => "Decision: Turn rooms off",
             Self::RoomLeave => "Decision: Leave the room",
             Self::RoomRemove => "Decision: Remove member",
+            Self::RoomProposal => "Decision: Close discussion",
         }
     }
 
@@ -550,7 +554,7 @@ impl DecisionKind {
             Self::PeerMessage => peer_message_rail(),
             Self::RoomsOn => super::room::rooms_on_rail(),
             Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => super::room::confirm_rail(self),
-            Self::RoomInvite => vec![(
+            Self::RoomInvite | Self::RoomProposal => vec![(
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
             )],
@@ -668,6 +672,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::RoomConfirm(payload) => {
                 super::room::confirm_rail_of(payload, item.kind)
             }
+            DecisionSubject::RoomProposal(_) => item.kind.rail(),
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
@@ -913,6 +918,8 @@ pub enum DecisionSubject {
     RoomInvite(Box<super::room::RoomInviteDecision>),
     /// A turn-off, leave or removal that waits for its confirmation.
     RoomConfirm(Box<super::room::RoomConfirmPayload>),
+    /// A mediator's proposal to close a discussion; the card can only wait.
+    RoomProposal(Box<super::room_proposal::RoomProposalPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

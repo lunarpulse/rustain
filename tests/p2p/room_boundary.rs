@@ -2155,6 +2155,8 @@ fn posted(host: &Host, room: &RoomId, session: &str, words: &str) -> EntryHash {
             session,
             RoomAction::Post {
                 text: words.to_owned(),
+                names: Vec::new(),
+                reply_to: None,
             },
         )
         .expect("the writer posts");
@@ -2449,6 +2451,8 @@ async fn remove_reaches_removed() {
                     "session-mina",
                     RoomAction::Post {
                         text: "too late".to_owned(),
+                        names: Vec::new(),
+                        reply_to: None,
                     },
                 )
                 .is_err(),
@@ -2628,6 +2632,8 @@ async fn unknown_kind() {
                 session,
                 RoomAction::Post {
                     text: "hello".to_owned(),
+                    names: Vec::new(),
+                    reply_to: None,
                 },
             )
         };
@@ -3186,7 +3192,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 2);
+        let text = newer_text(&server.id, room, 5);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3197,7 +3203,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 2)],
+            vec![(peer_of(PAT), room, 5)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");
@@ -3228,10 +3234,11 @@ async fn newer_version() {
 mod outlives {
     use super::*;
     use rustain::adapters::shared_room::{
-        Phase, Profile, Projection, Role, VerifiedSet, Void, fold,
+        AgentSay, Phase, Profile, Projection, Role, VerifiedSet, Void, fold,
     };
 
-    const V3: u16 = 3;
+    /// The newest profile: the talking room that outlives its creator.
+    const V4: u16 = 4;
     const PEARL: u8 = 33;
     const OTHER: u8 = 99;
     /// What a room of the co-operator profile says of one entry.
@@ -3239,7 +3246,7 @@ mod outlives {
 
     fn descriptor3(name: &str) -> MemberDescriptor {
         MemberDescriptor {
-            supported_versions: vec![1, V3],
+            supported_versions: vec![1, V4],
             ..descriptor(name)
         }
     }
@@ -3260,7 +3267,7 @@ mod outlives {
         let signed = sign_entry(
             creator,
             UnsignedEntry {
-                v: V3,
+                v: V4,
                 room: None,
                 author: creator.identity().peer_id.clone(),
                 membership: None,
@@ -3288,7 +3295,7 @@ mod outlives {
         member: &AgentSigner,
         name: &str,
     ) {
-        let terms = GenesisBody::from_value(&genesis.entry().body, V3)
+        let terms = GenesisBody::from_value(&genesis.entry().body, V4)
             .expect("genesis body reads")
             .terms();
         let mut store = open(data, genesis);
@@ -3313,7 +3320,7 @@ mod outlives {
             .expect("invite is stored");
         let acceptance = sign_acceptance(
             member,
-            V3,
+            V4,
             UnsignedAcceptance {
                 invite: invite.hash(),
                 terms_digest: terms.digest(),
@@ -3447,6 +3454,150 @@ mod outlives {
                 projection.phase(),
             )
         })
+    }
+
+    fn mediator_of(host: &Host, room: &RoomId) -> PeerId {
+        projection_of(host, room, |projection| projection.mediator().clone())
+    }
+
+    fn summaries_of(host: &Host, room: &RoomId) -> Vec<(PeerId, String)> {
+        projection_of(host, room, |projection| {
+            projection
+                .summaries()
+                .iter()
+                .map(|summary| (summary.author.clone(), summary.text.clone()))
+                .collect()
+        })
+    }
+
+    fn summary(words: &str) -> AgentSay {
+        AgentSay::Summary {
+            text: words.to_owned(),
+            covers: Vec::new(),
+        }
+    }
+
+    /// Kira hands the room to Mina (after `before` ran on Kira's host), and Joon's host learns
+    /// it from Mina. Returns the two hosts that are left.
+    async fn handed_over(rig: &Three, before: impl FnOnce(&Host)) -> (Host, Host) {
+        rig.replicate();
+        let kira = boot(&rig.kira).await;
+        let mina = boot(&rig.mina).await;
+        introduce(&[&kira, &mina]).await;
+        start_all(&[&kira, &mina]).await;
+        quiesce(&[&kira, &mina]).await;
+        before(&kira);
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::LeaveForGood {
+                    successor: Some(peer_of(MINA)),
+                },
+            )
+            .expect("the creator names a successor");
+        pass(&kira, &[&kira, &mina]).await;
+        kira.stop().await;
+        let joon = boot(&rig.joon).await;
+        introduce(&[&mina, &joon]).await;
+        mina.clock.advance(Duration::from_secs(61));
+        start_all(&[&joon]).await;
+        quiesce(&[&mina, &joon]).await;
+        (mina, joon)
+    }
+
+    // ── A-11 · the successor is the room's mediator ────────────────────────────────────────
+
+    #[tokio::test]
+    async fn successor_becomes_default_mediator() {
+        in_time(async {
+            let rig = three();
+            let (mina, joon) = handed_over(&rig, |kira| {
+                assert_eq!(mediator_of(kira, &rig.room), peer_of(KIRA));
+            })
+            .await;
+            for host in [&mina, &joon] {
+                assert_eq!(mediator_of(host, &rig.room), peer_of(MINA));
+            }
+            mina.host
+                .agent_say("session-mina", summary("decided: ship it"))
+                .expect("the successor's agent mediates");
+            quiesce(&[&mina, &joon]).await;
+            assert_eq!(
+                summaries_of(&joon, &rig.room),
+                vec![(peer_of(MINA), "decided: ship it".to_owned())],
+                "a summary of the new creator counts on every host"
+            );
+            assert_eq!(
+                joon.host
+                    .agent_say("session-joon", summary("me too"))
+                    .unwrap_err(),
+                RoomRefusal::NotMediator,
+                "no other member's agent mediates"
+            );
+            mina.stop().await;
+            joon.stop().await;
+        })
+        .await;
+    }
+
+    // ── A-14 · a mediator the creator named stays through a succession ─────────────────────
+
+    #[tokio::test]
+    async fn explicit_mediator_survives_succession() {
+        in_time(async {
+            let rig = three();
+            let (mina, joon) = handed_over(&rig, |kira| {
+                kira.host
+                    .apply(
+                        &lease(),
+                        "session-kira",
+                        RoomAction::Mediator {
+                            member: peer_of(JOON),
+                        },
+                    )
+                    .expect("the creator names a mediator");
+            })
+            .await;
+            for host in [&mina, &joon] {
+                assert_eq!(creator_of(host, &rig.room), peer_of(MINA));
+                assert_eq!(
+                    mediator_of(host, &rig.room),
+                    peer_of(JOON),
+                    "the creator's choice outlives the creator"
+                );
+            }
+            joon.host
+                .agent_say("session-joon", summary("from the one Kira named"))
+                .expect("the named mediator still mediates");
+            assert_eq!(
+                mina.host
+                    .agent_say("session-mina", summary("from the new creator"))
+                    .unwrap_err(),
+                RoomRefusal::NotMediator,
+                "the new creator's agent is not the mediator while the choice stands"
+            );
+            quiesce(&[&mina, &joon]).await;
+            assert_eq!(
+                summaries_of(&mina, &rig.room),
+                vec![(peer_of(JOON), "from the one Kira named".to_owned())]
+            );
+            // The new creator may change it.
+            mina.host
+                .apply(
+                    &lease(),
+                    "session-mina",
+                    RoomAction::Mediator {
+                        member: peer_of(MINA),
+                    },
+                )
+                .expect("the creator the room has now names the mediator");
+            quiesce(&[&mina, &joon]).await;
+            assert_eq!(mediator_of(&joon, &rig.room), peer_of(MINA));
+            mina.stop().await;
+            joon.stop().await;
+        })
+        .await;
     }
 
     // ── A-10 · a succession reaches every host ─────────────────────────────────────────────
@@ -3737,7 +3888,7 @@ mod outlives {
             let forged = sign_entry(
                 &signer(MINA),
                 UnsignedEntry {
-                    v: V3,
+                    v: V4,
                     room: Some(rig.room),
                     author: peer_of(MINA),
                     membership: Some(*join.as_hash()),
@@ -3839,6 +3990,8 @@ mod outlives {
                 "session-joon",
                 RoomAction::Post {
                     text: "after".to_owned(),
+                    names: Vec::new(),
+                    reply_to: None,
                 },
             );
             assert!(again.is_err());
@@ -4070,7 +4223,9 @@ mod outlives {
                             &lease(),
                             session,
                             RoomAction::Post {
-                                text: "late".to_owned()
+                                text: "late".to_owned(),
+                                names: Vec::new(),
+                                reply_to: None,
                             }
                         )
                         .is_err()
@@ -4086,8 +4241,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, V3);
-        let profile = Profile::for_genesis(V3).expect("version 3");
+        assert_eq!(Profile::HIGHEST_VERSION, V4);
+        let profile = Profile::for_genesis(V4).expect("version 3");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

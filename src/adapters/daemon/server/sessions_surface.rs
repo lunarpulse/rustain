@@ -19,10 +19,13 @@ use super::{AttachMode, AttachServer, ConnectionTier};
 use crate::adapters::conversation::policy::Accept;
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::daemon::protocol::{
-    AllowedTarget, SendCounts, SendNote, SendState, SessionAccept, SessionRow, SessionsAction,
-    SessionsOutcome,
+    AgentSendNote, AllowedTarget, SendCounts, SendNote, SendState, SessionAccept, SessionRow,
+    SessionsAction, SessionsOutcome,
 };
-use crate::domain::models::conversation_delivery::{LocalPrincipal, SessionIncarnation};
+use crate::adapters::rap::AgentSend;
+use crate::domain::models::conversation_delivery::{
+    AttemptIntent, DeliveryReceipt, LocalPrincipal, RefusalReason, SessionIncarnation,
+};
 
 /// Fewest characters of an ID the writer may give.
 pub const MIN_PREFIX_CHARS: usize = 8;
@@ -214,6 +217,9 @@ impl AttachServer {
         }
         let current_writer = self.last_writer_conn_id.load(Ordering::SeqCst) == conn_id;
         let writer = mode == AttachMode::ReadWrite && current_writer;
+        if matches!(action, SessionsAction::AgentSends) {
+            return self.agent_sends_answer(writer).await;
+        }
         if matches!(action, SessionsAction::Sends) {
             // The writer's notices follow this; nothing to follow means "stop asking".
             let live = writer
@@ -249,7 +255,7 @@ impl AttachServer {
         let lease = || self.writer_lease_live(conn_id);
         // The listing a change resolved an ID from is the one its answer shows.
         let changed = match action {
-            SessionsAction::Status | SessionsAction::Sends => Ok(None),
+            SessionsAction::Status | SessionsAction::Sends | SessionsAction::AgentSends => Ok(None),
             SessionsAction::Policy { accept } => {
                 if lease() {
                     receiver.set_session_policy(policy_of(accept));
@@ -306,20 +312,20 @@ fn counts_of(notes: &[SendNote]) -> SendCounts {
     }
 }
 
-/// One recent send as the writer reads it: its state from the last receipt (evidence that
-/// came after `unknown` counts), in fixed words, and a wake limit named with its scope and
-/// window.
-#[cfg(target_os = "linux")]
-pub(super) fn note_of(send: &crate::adapters::local_sessions::link::RecentSend) -> SendNote {
-    use crate::adapters::local_sessions::link::{SendKind, receipt_words};
-    use crate::domain::models::conversation_delivery::{
-        DeliveryReceipt, HeldReason, QuotaScope, RefusalReason,
-    };
-    let effective = match (&send.receipt, &send.late) {
+/// The receipt a send is shown by: evidence that came after `unknown` counts.
+fn effective_receipt<'a>(
+    receipt: &'a Option<DeliveryReceipt>,
+    late: &'a Option<DeliveryReceipt>,
+) -> Option<&'a DeliveryReceipt> {
+    match (receipt, late) {
         (Some(DeliveryReceipt::Unknown(_)), Some(late)) => Some(late),
         (receipt, _) => receipt.as_ref(),
-    };
-    let state = match effective {
+    }
+}
+
+/// Where a send stands, from the receipt it is shown by.
+fn state_of_receipt(effective: Option<&DeliveryReceipt>) -> SendState {
+    match effective {
         None => SendState::Pending,
         Some(DeliveryReceipt::Queued) => SendState::Queued,
         Some(DeliveryReceipt::Admitted) => SendState::Admitted,
@@ -329,12 +335,50 @@ pub(super) fn note_of(send: &crate::adapters::local_sessions::link::RecentSend) 
         Some(DeliveryReceipt::NotSent(_)) => SendState::NotSent,
         Some(DeliveryReceipt::Unknown(_)) => SendState::Unknown,
         Some(DeliveryReceipt::Answered(_)) => SendState::Answered,
-    };
-    let words = if state == SendState::Expired {
-        "refused (it waited as long as it could and expired)".to_owned()
-    } else {
-        receipt_words(effective)
-    };
+    }
+}
+
+/// The receipt in the shared table's words; an expired one says what that means here.
+fn words_of_receipt(effective: Option<&DeliveryReceipt>, state: SendState) -> String {
+    match (effective, state) {
+        (_, SendState::Expired) => "refused (it waited as long as it could and expired)".to_owned(),
+        (None, _) => "no answer yet".to_owned(),
+        (Some(receipt), _) => crate::adapters::conversation::words::receipt_words(receipt),
+    }
+}
+
+/// One of the model's sends to a paired peer as the writer reads it: body-free, with the
+/// alias the roster gives the peer now and how long ago it was sent.
+fn agent_note_of(send: &AgentSend, alias: String, now_ms: u64) -> AgentSendNote {
+    let effective = effective_receipt(&send.receipt, &send.late);
+    let state = state_of_receipt(effective);
+    AgentSendNote {
+        attempt: send.attempt.as_str().to_owned(),
+        peer: alias,
+        message: send.message.as_str().to_owned(),
+        kind: match send.kind {
+            AttemptIntent::Text => "a note",
+            AttemptIntent::Ask => "a question",
+            AttemptIntent::Reply { .. } => "a reply",
+        }
+        .to_owned(),
+        mode: send.mode,
+        state,
+        words: words_of_receipt(effective, state),
+        age_ms: now_ms.saturating_sub(send.created_unix_ms),
+    }
+}
+
+/// One recent send as the writer reads it: its state from the last receipt (evidence that
+/// came after `unknown` counts), in fixed words, and a wake limit named with its scope and
+/// window.
+#[cfg(target_os = "linux")]
+pub(super) fn note_of(send: &crate::adapters::local_sessions::link::RecentSend) -> SendNote {
+    use crate::adapters::local_sessions::link::SendKind;
+    use crate::domain::models::conversation_delivery::{HeldReason, QuotaScope};
+    let effective = effective_receipt(&send.receipt, &send.late);
+    let state = state_of_receipt(effective);
+    let words = words_of_receipt(effective, state);
     let limit = match effective {
         Some(DeliveryReceipt::Held(HeldReason::WakeLimit {
             scope,
@@ -365,6 +409,41 @@ pub(super) fn note_of(send: &crate::adapters::local_sessions::link::RecentSend) 
 }
 
 impl AttachServer {
+    /// The answer to a read of the model's sends to paired peers. Only the current writer
+    /// is answered, and only when a paired link is bound; the roster is read off the async
+    /// thread, as the thread view does.
+    async fn agent_sends_answer(&self, writer: bool) -> SessionsOutcome {
+        let off = SessionsOutcome::AgentSends {
+            live: false,
+            sends: Vec::new(),
+        };
+        if !writer {
+            return off;
+        }
+        let (Some(sends), Some((receiver, _))) = (self.agent_sends(), self.conversation_receiver())
+        else {
+            return off;
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let notes = tokio::task::spawn_blocking(move || {
+            sends
+                .iter()
+                .map(|send| {
+                    let alias = receiver
+                        .alias_of(&send.peer)
+                        .unwrap_or_else(|| "(peer)".to_owned());
+                    agent_note_of(send, alias, now)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        SessionsOutcome::AgentSends {
+            live: true,
+            sends: notes,
+        }
+    }
+
     /// This session's newest sends to other sessions, body-free; none without a local link.
     fn send_notes(&self) -> Vec<SendNote> {
         #[cfg(target_os = "linux")]

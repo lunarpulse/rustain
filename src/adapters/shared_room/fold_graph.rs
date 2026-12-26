@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use super::fold::VerifiedSet;
 use super::object::{
-    ChatBody, CoopBody, EntryHash, FeedKey, InviteBody, JoinBody, RefusedBody, RemoveBody,
-    SuccessionBody, TermsBody, VerifiedEntry,
+    ChatBody, ChatBodyV2, CloseProposalBody, CoopBody, EntryHash, FeedKey, InviteBody, JoinBody,
+    MediatorBody, RefusedBody, RemoveBody, SuccessionBody, SummaryBody, TermsBody, VerifiedEntry,
+    WakeBody,
 };
 use super::profile::{Kind, Profile};
 
@@ -28,6 +29,12 @@ pub(super) enum Body {
     Terms(TermsBody),
     Refused(RefusedBody),
     Chat(ChatBody),
+    /// A chat of a profile with addressing: it names members and may answer a message.
+    ChatTalk(ChatBodyV2),
+    Mediator(MediatorBody),
+    Summary(SummaryBody),
+    Proposal(CloseProposalBody),
+    Wake(WakeBody),
     CoopAppoint(CoopBody),
     CoopWithdraw(CoopBody),
     Succession(SuccessionBody),
@@ -35,7 +42,7 @@ pub(super) enum Body {
 }
 
 impl Body {
-    pub(super) fn parse(entry: &VerifiedEntry) -> Option<Self> {
+    pub(super) fn parse(entry: &VerifiedEntry, profile: Profile) -> Option<Self> {
         let body = &entry.entry().body;
         match entry.entry().kind {
             Kind::Genesis => Some(Self::Genesis),
@@ -45,7 +52,14 @@ impl Body {
             Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
             Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
             Kind::Refused => RefusedBody::from_value(body).ok().map(Self::Refused),
+            Kind::Chat if profile.has(Kind::Mediator) => {
+                ChatBodyV2::from_value(body).ok().map(Self::ChatTalk)
+            }
             Kind::Chat => ChatBody::from_value(body).ok().map(Self::Chat),
+            Kind::Mediator => MediatorBody::from_value(body).ok().map(Self::Mediator),
+            Kind::Summary => SummaryBody::from_value(body).ok().map(Self::Summary),
+            Kind::CloseProposal => CloseProposalBody::from_value(body).ok().map(Self::Proposal),
+            Kind::Wake => WakeBody::from_value(body).ok().map(Self::Wake),
             Kind::CoopAppoint => CoopBody::from_value(body).ok().map(Self::CoopAppoint),
             Kind::CoopWithdraw => CoopBody::from_value(body).ok().map(Self::CoopWithdraw),
             Kind::Succession => SuccessionBody::from_value(body).ok().map(Self::Succession),
@@ -62,6 +76,7 @@ impl Body {
                 | Self::Join(_)
                 | Self::Remove(_)
                 | Self::Terms(_)
+                | Self::Mediator(_)
                 | Self::CoopAppoint(_)
                 | Self::CoopWithdraw(_)
                 | Self::Succession(_)
@@ -116,7 +131,7 @@ impl<'a> Graph<'a> {
             let head = entry.entry();
             let known = head.kind == Kind::Genesis
                 || (head.v == profile.version() && profile.kinds().contains(&head.kind));
-            let Some(body) = known.then(|| Body::parse(entry)).flatten() else {
+            let Some(body) = known.then(|| Body::parse(entry, profile)).flatten() else {
                 excluded.push(entry.hash());
                 continue;
             };

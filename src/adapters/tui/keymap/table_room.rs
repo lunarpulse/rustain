@@ -141,13 +141,6 @@ const fn inv(keys: &'static [Key], cmd: RoomCmd, label: &'static str) -> Binding
     bind(Context::RoomInvite, keys, CommandId::Room(cmd), label).attached()
 }
 
-/// Why `u` shares nothing in this version of the room.
-pub const SHARE_LATER: &str = "Sharing the catch-up summary with your agent comes with agent messages. Nothing is shared in this version, and nothing reached your agent.";
-
-fn share_later(_: &AvailCtx) -> Availability {
-    Availability::Unavailable(SHARE_LATER)
-}
-
 const LEADER_OPEN: &[Key] = &[Key::Char('o')];
 
 /// The leader row of the door, placed in the menu by `table.rs`.
@@ -177,7 +170,7 @@ pub const ROWS: &[Binding] = &[
     d(&[Key::Char('x')], RoomCmd::Remove, "Remove").avail(writer_only).does("Remove the selected member after a confirmation (the creator or a co-operator)"),
     d(&[Key::Char('o')], RoomCmd::Coop, "Co-operator").avail(writer_only).does("Make the selected member a co-operator, or withdraw the role (the creator only)"),
     d(&[Key::Char('a')], RoomCmd::Actions, "Actions").does("List what can be done in the room, with the reason for each thing that cannot be done now"),
-    d(&[Key::Char('u')], RoomCmd::Share, "Share").avail(share_later).does("Share the catch-up summary with your agent (not available in this version)"),
+    d(&[Key::Char('u')], RoomCmd::Share, "Share").avail(writer_only).does("Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share"),
     d(&[Key::Char('W')], RoomCmd::Withdraw, "Withdraw").avail(writer_only).does("Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm"),
     d(&[Key::Up], RoomCmd::Up, "Select").does("Select the previous entry, member or picker row"),
     d(&[Key::Char('k')], RoomCmd::Up, "").does("Select the previous entry, member or picker row"),
@@ -188,11 +181,11 @@ pub const ROWS: &[Binding] = &[
     bind(Context::RoomDoor, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without closing the room"),
     // ── the new-room form: printable keys are text, `Space` picks ──
     f(&[Key::Ctrl('c')], RoomCmd::Close, "").does("Leave the form without creating a room"),
-    f(&[Key::Esc], RoomCmd::Close, "Cancel").does("Leave the form without creating a room; in the Say field, park the draft"),
-    f(&[Key::Tab], RoomCmd::NextField, "Next field").does("Move to the next field of the form"),
+    f(&[Key::Esc], RoomCmd::Close, "Cancel").does("Leave the form without creating a room; in the Say field, close the name list, then park the draft"),
+    f(&[Key::Tab], RoomCmd::NextField, "Next field").does("Move to the next field of the form; in the Say field, pick the highlighted name from the list opened by @"),
     f(&[Key::ShiftTab], RoomCmd::PrevField, "Previous field").does("Move to the previous field of the form"),
-    f(&[Key::Up], RoomCmd::Up, "").does("Focus the previous agent in the picker"),
-    f(&[Key::Down], RoomCmd::Down, "").does("Focus the next agent in the picker"),
+    f(&[Key::Up], RoomCmd::Up, "").does("Focus the previous agent in the picker; in the Say name list, the previous name"),
+    f(&[Key::Down], RoomCmd::Down, "").does("Focus the next agent in the picker; in the Say name list, the next name"),
     f(&[Key::Char(' ')], RoomCmd::Toggle, "Pick").does("Pick or unpick the focused agent; in a text field a space is typed"),
     f(&[Key::Enter], RoomCmd::Submit, "Create").does("Create the room and invite the picked agents; in the Say field, send the message"),
     f(&[Key::Backspace], RoomCmd::Backspace, "").does("Delete the last character of the focused field"),

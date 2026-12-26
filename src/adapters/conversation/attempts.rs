@@ -401,6 +401,12 @@ impl AttemptTracker {
         }
     }
 
+    /// The sender record of one attempt, as the store holds it now.
+    #[must_use]
+    pub fn record(&self, id: &AttemptId) -> Option<AttemptRecord> {
+        self.store.get(id)
+    }
+
     /// The records of the newest attempts this process began toward a local session, newest
     /// first and at most `limit`. History recovered from an earlier process is not included.
     #[must_use]

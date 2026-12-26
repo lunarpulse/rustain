@@ -285,6 +285,7 @@ pub fn pump(state: &mut TuiState) -> Vec<ClientFrame> {
     sync_turn_on(state);
     sync_confirms(state);
     sync_cards(state);
+    super::room_proposal::sync(state);
     for (invite, reason) in state.rooms.take_answer_refusals() {
         refuse_answer(state, &invite, reason);
     }

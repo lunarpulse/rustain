@@ -76,6 +76,11 @@ pub(crate) fn outcome_text(outcome: &SessionsOutcome) -> (bool, String) {
     match outcome {
         SessionsOutcome::Refused { reason } => (true, one_line(reason)),
         SessionsOutcome::Sends { sends, .. } => (false, sends_text(sends)),
+        // Only the attached terminal asks for these; no command prints them.
+        SessionsOutcome::AgentSends { .. } => (
+            false,
+            "What the agent sent is shown in the attached terminal only.".to_owned(),
+        ),
         SessionsOutcome::State {
             policy,
             targets,

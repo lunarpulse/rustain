@@ -42,6 +42,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool, coop: bool) -> Membe
         },
         creator,
         coop,
+        mediator: false,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
@@ -75,6 +76,9 @@ fn creator_view() -> RoomView {
         restored: Vec::new(),
         standing: Standing::Normal,
         unreachable: Vec::new(),
+        named_away: 0,
+        named: Vec::new(),
+        shared: Vec::new(),
     }
 }
 
