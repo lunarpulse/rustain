@@ -39,6 +39,7 @@ use crate::domain::clock::Clock;
 use crate::domain::models::conversation_delivery::WriterLease;
 use crate::domain::models::failover::ModelTarget;
 use crate::domain::models::{AppConfig, PeerId, RoomsConfig};
+use crate::domain::ports::ArtifactStore;
 use crate::domain::services::model_router::{ModelResolutionRequest, resolve_effective_model};
 use crate::infrastructure::runtime::ask_limits::route_has_tariff;
 
@@ -174,6 +175,46 @@ pub enum RoomRefusal {
     AlreadyCoop,
     /// The member is no co-operator.
     NotCoop,
+    /// The product is above the 16 MB a room takes; nothing was posted.
+    ProductTooLarge,
+    /// The item is for another domain than this host's agent declared.
+    WrongDomain,
+    /// The item already has a holder, or already has its contribution.
+    ItemHeld,
+    /// Only the one who holds the item can do that.
+    NotHolder,
+    /// The item's discussion is closed.
+    DiscussionClosed,
+    /// Only the one who opened the discussion answers a proposal to close it.
+    NotOpener,
+    /// An item title is longer than 100 bytes.
+    TitleTooLong,
+    /// An item title or domain is empty or not one line of plain text.
+    ItemTextInvalid,
+    /// Too many items in one post.
+    TooManyItems,
+    /// The entry is no item of this room.
+    ItemUnknown,
+    /// The summary of a contribution is empty, too long or not one line.
+    SummaryInvalid,
+    /// A position needs a naming in the item's discussion.
+    NotNamedHere,
+    /// This daemon has no artifact store to read a product from.
+    NoArtifactStore,
+    /// The product could not be read, or is not what it says it is.
+    ArtifactUnreadable,
+    /// What arrived for a body did not match its marker.
+    BodyMismatch,
+    /// Bodies are being fetched at the most this host does at once.
+    FetchBusy,
+    /// A body could not be written, read or removed on this disk.
+    BodyStorage,
+    /// No verified body of that contribution is held here.
+    BodyNotHeld,
+    /// The producer could not give the body now.
+    BodyUnavailable,
+    /// The body is not text this surface can show.
+    BodyNotText,
     /// This host holds as many sent invites as it keeps.
     InviteBookFull,
     /// The invited host has rooms turned off.
@@ -259,6 +300,28 @@ impl RoomRefusal {
             Self::NoLongerCoop => "You are no longer a co-operator. Nothing was changed.",
             Self::AlreadyCoop => "That member already has authority in the room.",
             Self::NotCoop => "That member is not a co-operator.",
+            Self::ProductTooLarge => {
+                "Not posted: the body is larger than the 16 MB the room takes."
+            }
+            Self::WrongDomain => "That item is for another domain than your agent's.",
+            Self::ItemHeld => "That item is already held.",
+            Self::NotHolder => "Only the one who holds the item can do that.",
+            Self::DiscussionClosed => "That discussion is closed.",
+            Self::NotOpener => "Only the one who opened the discussion can answer that.",
+            Self::TitleTooLong => "The item title is longer than 100 bytes.",
+            Self::ItemTextInvalid => "An item needs a domain and a title of one plain line each.",
+            Self::TooManyItems => "At most 16 items can be posted at once.",
+            Self::ItemUnknown => "That item is not in this room.",
+            Self::SummaryInvalid => "A summary is one plain line of at most 240 bytes.",
+            Self::NotNamedHere => "A position needs a message that names you in this discussion.",
+            Self::NoArtifactStore => "This daemon has no store to read the product from.",
+            Self::ArtifactUnreadable => "The product could not be read.",
+            Self::BodyMismatch => "What arrived did not match its hash; nothing was kept.",
+            Self::FetchBusy => "Other bodies are being fetched; try again in a moment.",
+            Self::BodyStorage => "The body could not be kept on this disk.",
+            Self::BodyNotHeld => "This body is not fetched yet.",
+            Self::BodyUnavailable => "The body is now unavailable: its producer did not give it.",
+            Self::BodyNotText => "Body type not supported here.",
             Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
             Self::PeerRoomsOff => "Rooms are off on their side.",
         }
@@ -270,6 +333,9 @@ impl std::fmt::Display for RoomRefusal {
         f.write_str(self.words())
     }
 }
+
+/// How long what a host told its operator stays in the room's views, in milliseconds.
+const OPERATOR_NOTICE_MS: i64 = 60_000;
 
 /// This host's rooms: where they live, the live switch, the clock and the writer lease probe.
 pub struct RoomHost {
@@ -299,6 +365,9 @@ pub struct RoomHost {
     /// The entries the operator selected to share with the agent (`u`), per room: memory only,
     /// forgotten with the daemon, so a restart fails closed.
     pub(super) shared: Mutex<HashMap<RoomId, Vec<EntryHash>>>,
+    /// What this host tells its own operator and no other member: the wall clock it was said at
+    /// and the sentence. Memory only; shown for [`OPERATOR_NOTICE_MS`] in the room's views.
+    operator_notice: Mutex<Option<(i64, String)>>,
     /// The members this host is live with: what may wake an agent.
     pub(super) live: super::live::LiveGate,
     /// Told of every entry that names this host's agent and was stored live.
@@ -307,6 +376,14 @@ pub struct RoomHost {
     /// feed this copy does not: the newest head each named. Memory only, at most one row per
     /// member; what the creator reads as a refused post (`RoomHost::note_refused`).
     pub(super) refused_posts: Mutex<HashMap<RoomId, HashMap<PeerId, (EntryHash, u64)>>>,
+    /// Where a product is read from when this host's agent contributes.
+    pub(super) artifacts: OnceLock<Arc<dyn ArtifactStore>>,
+    /// The workspace a contribution's `repo` is read from.
+    pub(super) workspace: OnceLock<PathBuf>,
+    /// The body fetches begun here, running or ended without a body (Story 28.3, `body.rs`).
+    pub(super) bodies: Mutex<super::body::Fetches>,
+    /// Carries a fetch to the producer: the sync half, bound once and held weakly.
+    pub(super) body_ask: OnceLock<std::sync::Weak<dyn super::body::BodyAsk>>,
 }
 
 impl RoomHost {
@@ -333,10 +410,25 @@ impl RoomHost {
             record: watch::channel(0).0,
             config_path: OnceLock::new(),
             shared: Mutex::new(HashMap::new()),
+            operator_notice: Mutex::new(None),
             live: super::live::LiveGate::default(),
             named_sink: OnceLock::new(),
             refused_posts: Mutex::new(HashMap::new()),
+            artifacts: OnceLock::new(),
+            workspace: OnceLock::new(),
+            bodies: Mutex::new(super::body::Fetches::default()),
+            body_ask: OnceLock::new(),
         }
+    }
+
+    /// Bind the artifact store this host's agent contributes from, once.
+    pub fn bind_artifacts(&self, store: Arc<dyn ArtifactStore>) -> bool {
+        self.artifacts.set(store).is_ok()
+    }
+
+    /// Bind the workspace a contribution's `repo` is read from, once.
+    pub fn bind_workspace(&self, workspace: PathBuf) -> bool {
+        self.workspace.set(workspace).is_ok()
     }
 
     /// Bind the presence the sync half keeps, once, so that views can show it. It is read by
@@ -369,6 +461,19 @@ impl RoomHost {
     /// other before the receiver looks are one change.
     pub fn invites_changed(&self) {
         self.invites.send_modify(|generation| *generation += 1);
+    }
+
+    /// Tell this host's own operator `text`, in the views of the room for a minute, and wake the
+    /// attached clients. It is no record fact: no other member's host ever holds it.
+    pub(super) fn tell_operator(&self, text: String) {
+        *self.operator_notice.lock() = Some((self.clock.wall_now_ms(), text));
+        self.invites_changed();
+    }
+
+    /// The sentence this host told its operator in the last minute, if any.
+    pub(super) fn operator_notice(&self) -> Option<String> {
+        let (at, text) = self.operator_notice.lock().clone()?;
+        (self.clock.wall_now_ms().saturating_sub(at) < OPERATOR_NOTICE_MS).then_some(text)
     }
 
     /// A receiver that wakes on every [`Self::invites_changed`].

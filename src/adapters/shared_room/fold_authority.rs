@@ -489,6 +489,12 @@ pub(super) fn walk(
             | Body::Summary(_)
             | Body::Proposal(_)
             | Body::Wake(_)
+            | Body::ItemMediator(_)
+            | Body::Item(_)
+            | Body::Take(_)
+            | Body::Release(_)
+            | Body::Contribution(_)
+            | Body::DiscussionClose(_)
             | Body::Refused(_) => {}
             Body::Mediator(chosen) => {
                 if walk

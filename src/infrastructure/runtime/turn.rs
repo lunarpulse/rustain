@@ -1241,6 +1241,12 @@ async fn run_turn_body(
         foreign_taint = true;
         context_tainted = true;
     }
+    // A room's body that is still in the replayed rows (typed turn, goal loop, any turn after the
+    // one that read it) makes this turn foreign too, until the result has left the history.
+    if !foreign_taint && crate::domain::models::tool_output::rows_hold_room_read(&messages) {
+        foreign_taint = true;
+        context_tainted = true;
+    }
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
     if !foreign_taint && storage.tool_output_threshold().is_some() {
@@ -2579,6 +2585,7 @@ async fn run_turn_body(
                                     ToolCall::Success { request, result, .. }
                                         if crate::domain::models::tool_output::result_taints_context(
                                             &request.tool_name,
+                                            &request.input,
                                             result.is_error,
                                         )
                                 )

@@ -21,6 +21,9 @@
 //! - [`sync`]: head statements, catch-up by pull and the loop that drives them (AD-2801, AD-2805).
 
 mod act;
+mod act_items;
+#[cfg(test)]
+mod act_items_tests;
 #[cfg(test)]
 mod act_talk_tests;
 mod admission;
@@ -33,11 +36,14 @@ mod authority_perm_tests;
 #[cfg(test)]
 mod authority_tests;
 mod binding;
+mod body;
 mod evidence;
 mod feeds;
 mod fold;
 mod fold_authority;
 mod fold_graph;
+#[cfg(test)]
+mod fold_items_tests;
 #[cfg(test)]
 mod fold_merged_tests;
 #[cfg(test)]
@@ -45,14 +51,19 @@ mod fold_talk_tests;
 #[cfg(test)]
 mod fold_tests;
 mod invites;
+#[cfg(test)]
+mod item_tests;
 mod join;
+mod labels;
 mod link;
 mod live;
 mod local;
 mod object;
 mod presence;
+mod product;
 mod profile;
 mod setting;
+mod share_body;
 mod store;
 mod switch;
 mod sync;
@@ -65,21 +76,33 @@ mod view;
 pub mod wire;
 #[cfg(test)]
 mod wire_capture_tests;
+#[cfg(test)]
+mod work_flow_tests;
+mod work_tool;
 
 pub use act::{
     AgentSay, InviteAction, InviteChoice, InviteDoor, MAX_CARDS, MAX_SHARED, PairedPeer,
     PairedPeers, Prepared, RoomAction,
 };
+pub use act_items::{
+    AgentWork, MAX_ITEM_TITLE_BYTES, MAX_ITEMS_PER_POST, MAX_READ_BYTES, NewItem, WorkReceipt,
+    product_notice,
+};
 pub use admission::{PermitScope, RoomAuthority, RoomPermit};
 pub use binding::bound_room;
+pub use body::{
+    BODY_QUOTA_BYTES, BodyAsk, BodyError, BodyRead, BodyStream, Chunk, FETCH_DEADLINE,
+    MAX_FETCHES_IN_FLIGHT, MAX_SERVES_IN_FLIGHT,
+};
 pub use evidence::{
     HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, covering, record_outcome,
     sign_heads, verify_heads,
 };
 pub use fold::{
-    CloseProposal, EntryStatus, Equivocation, Invite, InviteState, Member, MemberState, Phase,
-    Post, Projection, Refusal, Restoration, Role, RoleChange, SetError, Summary, TermsChange,
-    VerifiedSet, Void, VoidReason, Wake, fold,
+    CloseProposal, CloseReason, Concern, Contribution, DiscussionState, EntryStatus, Equivocation,
+    Invite, InviteState, Item, ItemState, Member, MemberState, Phase, Post, Projection, Refusal,
+    Restoration, Role, RoleChange, SetError, Summary, TermsChange, VerifiedSet, Void, VoidReason,
+    Wake, fold,
 };
 pub use invites::{
     BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
@@ -87,6 +110,7 @@ pub use invites::{
     SentState,
 };
 pub use join::{Monotonic, PairedGrant, PairedKeys, RoomJoin, SystemMonotonic};
+pub use labels::{MIN_LABEL_DIGITS, contribution_labels, item_labels};
 pub use link::{
     Announced, Backoff, PairedRoutes, RoomLink, RoomOps, RoomRoute, RoomRoutes, RoomTransport,
     RouteAsk, SEND_WAIT, SendError, StoreOps, StoreRoutes, Switch,
@@ -94,10 +118,11 @@ pub use link::{
 pub use live::NamedSink;
 pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal, operator_label};
 pub use object::{
-    Actor, ArchiveBody, Budget, ChatBody, ChatBodyV2, CloseProposalBody, CoopBody, EntryHash,
-    FeedKey, GenesisBody, Hash32, InviteBody, JoinBody, MAX_LABEL_BYTES, MediatorBody,
-    MemberDescriptor, ObjectError, RefusalReason, RefusedBody, RemoveBody, RoomId,
-    SignedAcceptance, SignedEntry, SuccessionBody, SummaryBody, Terms, TermsBody,
+    Actor, ArchiveBody, Budget, ChatBody, ChatBodyV2, ChatBodyV5, CloseProposalBody,
+    ContributionBody, CoopBody, DiscussionCloseBody, EntryHash, FeedKey, GenesisBody, Hash32,
+    InviteBody, ItemBody, JoinBody, MAX_LABEL_BYTES, MediatorBody, MediatorBodyV5,
+    MemberDescriptor, ObjectError, RefusalReason, RefusedBody, ReleaseBody, RemoveBody, RoomId,
+    SignedAcceptance, SignedEntry, SuccessionBody, SummaryBody, TakeBody, Terms, TermsBody,
     UnsignedAcceptance, UnsignedEntry, VerifiedEntry, WakeBody, WakeClass, check_label,
     check_leave_body, sign_acceptance, sign_entry, verify_entry,
 };
@@ -105,20 +130,28 @@ pub use presence::{
     FAILED_PROBES_TO_FLIP, PROBE_INTERVAL, Presence, Reach, Standing, authority_holders,
     has_attendance, standing, standing_for, unreachable_members,
 };
+pub use product::{
+    MAX_CHUNK_BYTES, MAX_PRODUCT_BYTES, MAX_TOUCHED_PATHS, Product, ProductError, check_size,
+    touched_paths,
+};
 pub use profile::{
     Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_CHAT_TEXT_WIRE_BYTES, MAX_COVERS, MAX_DEPS,
     MAX_ENTRY_BYTES, MAX_FEED_BYTES, MAX_FEED_ENTRIES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_NAMES,
     MAX_NOTE_BYTES, MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_REASON_BYTES, MAX_ROOM_BYTES,
     MAX_ROOM_ENTRIES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
 };
+pub use profile::{MAX_DOMAIN_BYTES, MAX_PATH_BYTES, MAX_RESOLVES};
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
+pub use share_body::MAX_SHARED_BODY_BYTES;
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
 pub use switch::{RoomMembership, RoomsLayer, RoomsSwitch, SwitchAction, SwitchRefusal};
 pub use sync::{MAX_ROUNDS, RoomSync};
 pub use tool::{ROOM_TOOL_NAME, RoomTool};
 pub use view::{
-    CardBlock, CardInviter, CardMember, CardShares, DeclaredLabels, EntryKind, INVITE_LIFETIME_MS,
-    InviteCard, InviteView, MemberOutcome, MemberStateView, MemberView, OutcomeView, PhaseView,
-    PostKind, PostView, RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
+    BodyState, CardBlock, CardInviter, CardMember, CardShares, ContributionView, DeclaredLabels,
+    DiscussionView, EntryKind, INVITE_LIFETIME_MS, InviteCard, InviteView, ItemStateView, ItemView,
+    MemberOutcome, MemberStateView, MemberView, OutcomeView, PhaseView, PostKind, PostView,
+    RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
-pub use wire::ChangedTerms;
+pub use wire::{ChangedTerms, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};
+pub use work_tool::{WORK_TOOL_NAME, WorkTool};

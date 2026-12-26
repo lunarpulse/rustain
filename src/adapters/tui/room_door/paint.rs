@@ -12,11 +12,12 @@ use ratatui::widgets::{Block, Borders, Clear, Widget};
 use super::form::{Field, Form};
 use super::lifecycle;
 use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
+use super::work;
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
-    EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal, MAX_CHAT_TEXT_LOCAL_BYTES,
-    MAX_MEMBERS, MemberStateView, MemberView, PhaseView, ReceivedState, RoomView, RoomsLayer,
-    SentInviteView, SentState, ViewAudience, VoidWhy,
+    BodyState, EntryHash, EntryKind, InviteCard, InviteDecline, InviteRefusal,
+    MAX_CHAT_TEXT_LOCAL_BYTES, MAX_MEMBERS, MemberStateView, MemberView, PhaseView, ReceivedState,
+    RoomView, RoomsLayer, SentInviteView, SentState, ViewAudience, VoidWhy,
 };
 use crate::adapters::tui::keymap::KeyHints;
 use crate::adapters::tui::keymap::table_room::RoomCmd;
@@ -80,10 +81,16 @@ pub(super) fn invite_again(view: &RoomView, selected: usize) -> Option<PeerId> {
 
 /// The sheet the door shows now.
 pub(super) fn sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> Sheet {
+    if let Some(form) = &door.item_form {
+        return door.item_form_sheet(form, keys, width);
+    }
     if let Some(form) = &door.form {
         return form_sheet(form, keys, width, height);
     }
     if let (Some(room), true) = (door_in_room(door), door.enabled()) {
+        if let Some(reader) = &door.reader {
+            return door.reader_sheet(room, reader, keys, width, height);
+        }
         if let Some(selected) = door.actions {
             return door.actions_sheet(room, keys, width, selected);
         }
@@ -633,6 +640,11 @@ fn room_sheet(
     }
     let mut body: Vec<String> = Vec::new();
     let mut focus = None;
+    let (work, work_focus) = work::work_rows(door, view, width);
+    if door.work_open {
+        focus = work_focus;
+        body.extend(work.clone());
+    }
     if door.members_open {
         body.extend(wrap(
             "MEMBERS   From here. Operator names as each host reports them.",
@@ -661,10 +673,20 @@ fn room_sheet(
         body.extend(wrap(&notice_text(notice), width));
     }
     body.push(budget_line(view));
+    if !door.work_open {
+        body.extend(work);
+    }
+    // A refused take is told to the one whose agent took.
+    body.extend(
+        work::take_refusals(view)
+            .iter()
+            .flat_map(|line| wrap(line, width)),
+    );
     body.extend(events(view, width));
-    let record = room_record::record(view, &door.cursor, keys, width);
+    let record = room_record::record(view, &door.cursor, keys, door.now_ms(), width);
     let mut focus_end = None;
     if !door.members_open
+        && !door.work_open
         && let Some(at) = record.focus
     {
         focus = Some(body.len() + at);
@@ -795,14 +817,42 @@ fn say_rows(door: &RoomDoor, read_only: bool, width: usize) -> Vec<String> {
 /// The two rail rows of the room: what the selected row can do now, then how to move.
 fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool) -> Vec<String> {
     let mut actions: Vec<(RoomCmd, &str)> = Vec::new();
-    if !door.members_open {
+    if door.work_open {
+        if !view.items.is_empty() {
+            actions.push((RoomCmd::Submit, "Open"));
+        }
+    } else if !door.members_open {
         if door.cursor.on_card(view) {
             actions.push((RoomCmd::Submit, "Show or fold"));
         } else if door.cursor.on_post(view) {
             actions.push((RoomCmd::Details, "Details"));
+        } else if let Some(work) = door.cursor.selected_contribution(view) {
+            // What Enter does on a contribution depends on where its body stands.
+            match work.body {
+                BodyState::NotFetched => actions.push((RoomCmd::Submit, "Fetch body")),
+                BodyState::Fetching => {
+                    let waited = door
+                        .cursor
+                        .fetch_started(&work.entry)
+                        .map_or(0, |at| door.now_ms().saturating_sub(at) / 1000);
+                    if waited >= room_record::FETCH_PATIENCE_SECS {
+                        actions.push((RoomCmd::Submit, "Retry fetch"));
+                    } else {
+                        actions.push((RoomCmd::Close, "Cancel fetch"));
+                    }
+                }
+                BodyState::Matches => actions.push((RoomCmd::Submit, "Read body")),
+                BodyState::Unavailable | BodyState::Mismatch => {
+                    actions.push((RoomCmd::Submit, "Retry fetch"));
+                }
+                BodyState::Unsupported => {}
+            }
+            if !read_only && work.body == BodyState::Matches {
+                actions.push((RoomCmd::Share, "Share with my agent"));
+            }
         }
     }
-    if !read_only && !door.members_open {
+    if !read_only && !door.members_open && !door.work_open {
         let target = door.cursor.share_target(view);
         if !target.is_empty() {
             actions.push((
@@ -829,6 +879,25 @@ fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool)
             actions.push((RoomCmd::Coop, label));
         }
     }
+    if door.items_known(view) {
+        if door.releasable(view).is_some() {
+            actions.push((RoomCmd::Release, "Release"));
+        }
+        if door.work_open && lifecycle::you_create(view) {
+            actions.push((RoomCmd::Mediator, "Mediator of item"));
+        }
+        actions.push((
+            RoomCmd::Work,
+            if door.work_open {
+                "Fold items"
+            } else {
+                "Work items"
+            },
+        ));
+        if door.can_post_items() {
+            actions.push((RoomCmd::PostItem, "Post item"));
+        }
+    }
     if !read_only {
         actions.push((RoomCmd::Actions, "Actions"));
     }
@@ -847,7 +916,13 @@ fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool)
         "[{}/{}] Select {}  ",
         keys.label_at(RoomCmd::Down, 1),
         keys.label_at(RoomCmd::Up, 1),
-        if door.members_open { "member" } else { "entry" }
+        if door.members_open {
+            "member"
+        } else if door.work_open {
+            "item"
+        } else {
+            "entry"
+        }
     );
     second.push_str(&rail(keys, &[(RoomCmd::Close, "Back")]));
     vec![rail(keys, &actions), second]

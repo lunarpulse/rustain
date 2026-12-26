@@ -68,9 +68,10 @@ impl RoomHost {
         &self.live
     }
 
-    /// The entries of `stored` that name this host's agent, are valid, were written by another
-    /// member and were stored while the gate of that member was open. Blocking, under the
-    /// room's lock: nothing here calls the sink.
+    /// The entries of `stored` that concern this host's agent, are valid, were written by
+    /// another member and were stored while the gate of that member was open: a chat that
+    /// names it, or a contribution on an item it holds (a position of a named non-holder
+    /// reaches the holder). Blocking, under the room's lock: nothing here calls the sink.
     pub(super) fn namings(
         &self,
         store: &RoomStore,
@@ -81,8 +82,8 @@ impl RoomHost {
         }
         let room = *store.room();
         let held: HashSet<&EntryHash> = stored.iter().collect();
-        let candidates: Vec<_> = store
-            .projected()
+        let projection = store.projected();
+        let candidates: Vec<_> = projection
             .posts()
             .iter()
             .filter(|post| {
@@ -93,18 +94,30 @@ impl RoomHost {
             })
             .map(|post| (post.entry, post.author.clone(), post.names.clone()))
             .collect();
-        if candidates.is_empty() {
+        let contributions: Vec<_> = projection
+            .contributions()
+            .iter()
+            .filter(|contribution| {
+                held.contains(&contribution.entry) && self.live.is_open(&room, &contribution.author)
+            })
+            .map(|contribution| (contribution.entry, contribution.author.clone()))
+            .collect();
+        if candidates.is_empty() && contributions.is_empty() {
             return Vec::new();
         }
         let Ok(signer) = load_signer(self.data_dir()) else {
             return Vec::new();
         };
         let me = &signer.identity().peer_id;
-        candidates
+        let mut told: Vec<(EntryHash, PeerId)> = candidates
             .into_iter()
             .filter(|(_, author, names)| author != me && names.contains(me))
             .map(|(entry, author, _)| (entry, author))
-            .collect()
+            .collect();
+        told.extend(contributions.into_iter().filter(|(entry, author)| {
+            author != me && projection.concerns(me, entry) == Some(super::Concern::HeldItem)
+        }));
+        told
     }
 
     /// Tell the sink of `namings`, with no lock held.

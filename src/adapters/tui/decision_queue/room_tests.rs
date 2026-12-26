@@ -761,6 +761,9 @@ fn room_of(you: u8) -> RoomView {
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),
+        notice: None,
+        items: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 
@@ -1159,6 +1162,7 @@ fn talk_post(
         names: Vec::new(),
         reply_to: None,
         kind,
+        item: None,
     }
 }
 
@@ -1248,4 +1252,84 @@ fn a_watcher_is_not_asked_and_a_withdrawn_proposal_takes_its_card_away() {
         !state.decisions.contains_key(&key),
         "the proposal is no longer there"
     );
+}
+
+// ── Story 28.3: the opener answers a proposal to close the discussion of an item ──────────
+
+fn item_proposal_room(you: u8) -> RoomView {
+    let mut room = proposal_room(you);
+    for post in &mut room.posts {
+        post.item = Some(hash(9));
+    }
+    room
+}
+
+#[test]
+fn the_opener_closes_or_keeps_an_item_discussion_with_one_frame_and_the_card_goes() {
+    use crate::adapters::shared_room::RoomAction;
+    for (key_char, kept) in [('y', false), ('n', true)] {
+        let (mut state, clock) = in_a_room(1);
+        with_view(&mut state, item_proposal_room(1));
+        let key = crate::adapters::tui::decision_queue::room_proposal::proposal_key(&hash(2));
+        assert!(open(&mut state, &key));
+        note_painted(&mut state);
+        clock.advance(INERT_AFTER_PAINT);
+        for (width, height) in SIZES {
+            let shown = squash(&pages(&mut state, width, height));
+            for sentence in ["[y] Close it", "[n] Keep open", "[Esc] Later"] {
+                assert!(
+                    shown.contains(sentence),
+                    "{width}x{height} lacks {sentence:?}:\n{shown}"
+                );
+            }
+        }
+        let frames = press(&mut state, PaneKey::Char(key_char));
+        assert_eq!(
+            wire(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::CloseDiscussion {
+                    item: hash(9),
+                    proposal: Some(hash(2)),
+                    kept
+                }
+            }])
+        );
+        assert!(
+            !state.decisions.contains_key(&key),
+            "answered: the card goes"
+        );
+        assert!(
+            press(&mut state, PaneKey::Char(key_char)).is_empty(),
+            "once"
+        );
+    }
+}
+
+#[test]
+fn a_key_inside_the_inert_interval_answers_nothing() {
+    let (mut state, _clock) = in_a_room(1);
+    with_view(&mut state, item_proposal_room(1));
+    let key = crate::adapters::tui::decision_queue::room_proposal::proposal_key(&hash(2));
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    assert!(press(&mut state, PaneKey::Char('y')).is_empty());
+    assert!(state.decisions.contains_key(&key));
+}
+
+#[test]
+fn a_discussion_of_no_item_has_nothing_to_close() {
+    // A proposal of the plain room discussion (28.2): the card keeps only Later.
+    let (mut state, clock) = in_a_room(1);
+    with_view(&mut state, proposal_room(1));
+    let key = crate::adapters::tui::decision_queue::room_proposal::proposal_key(&hash(2));
+    assert!(open(&mut state, &key));
+    note_painted(&mut state);
+    clock.advance(INERT_AFTER_PAINT);
+    let shown = squash(&pages(&mut state, 120, 30));
+    assert!(
+        shown.contains("[Esc] Later") && !shown.contains("[y] Close it"),
+        "{shown}"
+    );
+    assert!(press(&mut state, PaneKey::Char('y')).is_empty());
+    assert!(state.decisions.contains_key(&key));
 }

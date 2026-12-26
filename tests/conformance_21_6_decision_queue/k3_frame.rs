@@ -216,6 +216,7 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
                     names: Vec::new(),
                     reply_to: None,
                     kind,
+                    item: None,
                 };
                 let mut proposal = post(2, 2, PostKind::Proposal);
                 proposal.reply_to = Some(hash(1));
@@ -316,6 +317,9 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),
+        notice: None,
+        items: Vec::new(),
+        contributions: Vec::new(),
     };
     tweak(&mut view);
     state.rooms.apply(&DaemonFrame::RoomResult {
