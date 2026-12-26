@@ -30,6 +30,7 @@ use super::object::{
     Actor, Budget, EntryHash, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId,
     UnsignedEntry, check_label, sign_entry, verify_entry,
 };
+use super::presence::Presence;
 use super::profile::{Kind, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile};
 use super::store::{RoomStore, StoreError};
 use super::view::RoomView;
@@ -159,6 +160,20 @@ pub enum RoomRefusal {
     RoomFull,
     /// The room has used every membership it can ever have.
     RoomLifetimeFull,
+    /// Only the creator or a co-operator invites or removes.
+    NotCreatorOrCoop,
+    /// The room is archived: it is read-only, and only a member's leave is taken.
+    RoomArchived,
+    /// No member holds a place any more: the room has ended.
+    RoomEnded,
+    /// The member named to take over is not a current member.
+    NotSuccessor,
+    /// This host's agent was a co-operator and the role was withdrawn.
+    NoLongerCoop,
+    /// The member already holds authority in the room.
+    AlreadyCoop,
+    /// The member is no co-operator.
+    NotCoop,
     /// This host holds as many sent invites as it keeps.
     InviteBookFull,
     /// The invited host has rooms turned off.
@@ -237,6 +252,13 @@ impl RoomRefusal {
             Self::RoomLifetimeFull => {
                 "This room has had its 64 memberships, counting those who left. Start a new room."
             }
+            Self::NotCreatorOrCoop => "Only the creator or a co-operator can do that.",
+            Self::RoomArchived => "The room is archived. It is read-only.",
+            Self::RoomEnded => "No member remains: the room has ended. Your copy is read-only.",
+            Self::NotSuccessor => "The one to take over must be a current member of the room.",
+            Self::NoLongerCoop => "You are no longer a co-operator. Nothing was changed.",
+            Self::AlreadyCoop => "That member already has authority in the room.",
+            Self::NotCoop => "That member is not a co-operator.",
             Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
             Self::PeerRoomsOff => "Rooms are off on their side.",
         }
@@ -261,6 +283,9 @@ pub struct RoomHost {
     admission: AdmissionCache,
     /// The join half, bound once beside a peer transport. Absent: no invite is sent or answered.
     pub(super) door: OnceLock<Arc<dyn InviteDoor>>,
+    /// What this host has observed of each member's reach, once the sync half is composed.
+    /// Absent: every view stands at `Normal` with no unreachable member.
+    pub(super) presence: OnceLock<Arc<Presence>>,
     /// Who this host is paired with, for the picker and for the alias of an inviter.
     pub(super) peers: RwLock<Option<Arc<dyn PairedPeers>>>,
     /// Bumped whenever the invites this host holds change; attached clients are told once per
@@ -302,6 +327,7 @@ impl RoomHost {
             stores: Mutex::new(HashMap::new()),
             admission: AdmissionCache::default(),
             door: OnceLock::new(),
+            presence: OnceLock::new(),
             peers: RwLock::new(None),
             invites: watch::channel(0).0,
             record: watch::channel(0).0,
@@ -311,6 +337,17 @@ impl RoomHost {
             named_sink: OnceLock::new(),
             refused_posts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Bind the presence the sync half keeps, once, so that views can show it. It is read by
+    /// surfaces only.
+    pub fn bind_presence(&self, presence: Arc<Presence>) -> bool {
+        self.presence.set(presence).is_ok()
+    }
+
+    /// The monotonic instant this host's presence is read at.
+    pub(super) fn mono_now(&self) -> std::time::Instant {
+        self.clock.now()
     }
 
     /// Tell the sync half that the stored record of some room grew: an entry was written or
@@ -384,7 +421,7 @@ impl RoomHost {
             operator_label: operator,
             home_relay: None,
             own_limit: new.own_limit,
-            supported_versions: (1..=Profile::HIGHEST_VERSION).collect(),
+            supported_versions: Profile::SUPPORTED.to_vec(),
         };
         let body = GenesisBody {
             name: new.name,

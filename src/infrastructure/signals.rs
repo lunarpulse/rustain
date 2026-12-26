@@ -88,6 +88,16 @@ pub fn record_startup_panic(info: &str, backtrace: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A write to a closed pipe or socket returns an error instead of ending the process.
+/// Children spawned later get the default disposition back from the standard library.
+pub fn ignore_sigpipe() {
+    #[cfg(unix)]
+    // SAFETY: setting a signal to be ignored runs no handler code.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
 /// Install the startup panic hook (Story 13.7 AC1, AC3, AC4). Installed as the
 /// FIRST operation in `startup::run()` so it captures panics during CLI parsing,
 /// logging init, `-c` override parsing, and config loading — the ~180-line

@@ -140,6 +140,13 @@ impl RoomTool {
         self.host.set(host).is_ok()
     }
 
+    /// Whether the model is offered the tool now: the host is bound and the live switch is on.
+    /// Read on every tool listing, so a switch turned on or off at runtime shows at the next turn.
+    #[must_use]
+    pub fn offered(&self) -> bool {
+        self.host.get().is_some_and(|host| host.rooms_enabled())
+    }
+
     #[must_use]
     pub fn definition() -> ToolDefinition {
         static DEFINITION: std::sync::LazyLock<ToolDefinition> = std::sync::LazyLock::new(|| {

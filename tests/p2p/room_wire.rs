@@ -1392,3 +1392,7 @@ fn room_wire_fixtures_hold() {
         assert!(refusals >= 8, "every refusal case is captured");
     }
 }
+
+// The room after its creator (Story 28.8) is captured in a directory of its own.
+#[path = "room_wire_outlives.rs"]
+mod outlives_capture;

@@ -1265,6 +1265,20 @@ struct ExternalAdmission {
 #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
 type ExternalAdmission = std::convert::Infallible;
 
+/// A child read foreign material. Everything it answers is then no longer the operator's own,
+/// for the whole lineage it counts against: the wake that delivers its result, and its
+/// descendants' (which share the lineage), asks like any other party's.
+async fn mark_child_tainted(
+    registry: &NodeTree,
+    agent_id: &AgentId,
+    lineage: Option<&crate::domain::models::owned_work::LineageSet>,
+) {
+    registry.mark_tainted(agent_id).await;
+    if let Some(lineage) = lineage {
+        lineage.mark_restricted();
+    }
+}
+
 /// What the external body needs from the launch that admitted it.
 struct ExternalArgs {
     prompt: String,
@@ -2384,7 +2398,7 @@ async fn run_child(
                                                    delivery.envelope.header.sender.clone(),
                                                    delivery.envelope.header.kind.clone(),
                                                ));
-                                               registry.mark_tainted(&agent_id).await;
+                                               mark_child_tainted(&registry, &agent_id, child_lineage.as_ref()).await;
                                                messages.push(Message {
                                                    role: MessageRole::User,
                                                    content: delivery.envelope.body.content,
@@ -2474,7 +2488,7 @@ async fn run_child(
                                                            delivery.envelope.header.sender.clone(),
                                                            delivery.envelope.header.kind.clone(),
                                                        ));
-                                                       registry.mark_tainted(&agent_id).await;
+                                                       mark_child_tainted(&registry, &agent_id, child_lineage.as_ref()).await;
                                                        messages.push(Message {
                                                            role: MessageRole::User,
                                                            content: delivery.envelope.body.content,
@@ -2778,7 +2792,8 @@ async fn run_child(
                                     delivery.envelope.header.sender.clone(),
                                     delivery.envelope.header.kind.clone(),
                                 ));
-                                registry.mark_tainted(&agent_id).await;
+                                mark_child_tainted(&registry, &agent_id, child_lineage.as_ref())
+                                    .await;
                                 messages.push(Message {
                                     role: MessageRole::User,
                                     content: delivery.envelope.body.content,
@@ -3280,7 +3295,7 @@ async fn run_child(
                                                        delivery.envelope.header.sender.clone(),
                                                        delivery.envelope.header.kind.clone(),
                                                    ));
-                                                   registry.mark_tainted(&agent_id).await;
+                                                   mark_child_tainted(&registry, &agent_id, child_lineage.as_ref()).await;
                                                    messages.push(Message {
                                                        role: MessageRole::User,
                                                        content: delivery.envelope.body.content,
@@ -3839,7 +3854,7 @@ async fn run_child(
                         )
                         && !registry.is_tainted(&agent_id).await
                     {
-                        registry.mark_tainted(&agent_id).await;
+                        mark_child_tainted(&registry, &agent_id, child_lineage.as_ref()).await;
                     }
                     let (id, content, is_error, images) = match call {
                         crate::domain::models::ToolCall::Success { id, result, .. } => {
@@ -6019,6 +6034,24 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A child that read foreign material restricts the lineage it counts against, so the wake
+    /// that delivers its result, and every descendant's, asks.
+    #[tokio::test]
+    async fn a_tainted_child_restricts_the_lineage_its_result_wakes() {
+        let lineage = crate::domain::models::owned_work::LineageSet::seed(2);
+        let descendant = lineage.union(&crate::domain::models::owned_work::LineageSet::seed(1));
+        let clean = crate::domain::models::owned_work::LineageSet::seed(2);
+        let registry = NodeTree::new();
+        let agent = AgentId::root();
+        mark_child_tainted(&registry, &agent, Some(&descendant)).await;
+        assert!(
+            lineage.is_restricted(),
+            "the delegation the descendant belongs to"
+        );
+        assert!(!clean.is_restricted(), "another delegation is not touched");
+        mark_child_tainted(&registry, &agent, None).await;
     }
 
     #[tokio::test]

@@ -16,6 +16,9 @@
 //! through it.
 
 mod form;
+mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 mod paint;
 mod say;
 #[cfg(test)]
@@ -50,6 +53,7 @@ use crate::domain::models::PeerId;
 use form::Form;
 use say::{Expect, Say};
 
+pub use lifecycle::{Succession, SuccessorOption};
 pub use say::Ask;
 
 /// What the client knows about its room.
@@ -122,6 +126,8 @@ pub enum Toast {
     Withdrawn { room: String },
     /// The inviter withdrew the invite while the operator's accepted answer waited.
     Voided { room: String },
+    /// The creator left naming this agent: it holds the creator's authority now.
+    Succeeded { room: String },
 }
 
 /// Why a join was refused, in the words the operator reads.
@@ -180,6 +186,10 @@ pub struct RoomDoor {
     expect: VecDeque<Expect>,
     /// A change that waits for its confirmation card.
     ask: Option<Ask>,
+    /// The Actions list, open on this row.
+    actions: Option<usize>,
+    /// Whether a room of this version has co-operators and a successor: the profile's answer.
+    attendance: fn(u16) -> bool,
 }
 
 impl Default for RoomDoor {
@@ -231,7 +241,18 @@ impl RoomDoor {
             say: Say::default(),
             expect: VecDeque::new(),
             ask: None,
+            actions: None,
+            attendance: lifecycle::profile_has_attendance,
         }
+    }
+
+    /// A door that asks `attendance` instead of the profile which versions have co-operators:
+    /// the seam a test uses to drive a room of the new version before the host creates one.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_attendance(mut self, attendance: fn(u16) -> bool) -> Self {
+        self.attendance = attendance;
+        self
     }
 
     /// What the host shows for the door: nothing, the door or room view, or a form that takes
@@ -530,6 +551,7 @@ impl RoomDoor {
         match outcome {
             RoomOutcome::View { view } => {
                 self.clamp_selection(view);
+                self.succeeded(view);
                 self.room = Room::In(view.clone());
                 self.cursor.set_shared(view.shared.clone());
             }
@@ -770,7 +792,12 @@ impl RoomDoor {
     }
 
     fn door_key(&mut self, cmd: RoomCmd) {
+        if self.actions.is_some() {
+            return self.actions_key(cmd);
+        }
         match cmd {
+            RoomCmd::Actions => self.open_actions(),
+            RoomCmd::Coop => self.coop_key(),
             RoomCmd::Close => {
                 // Closing first takes back an armed Withdraw, then the members block.
                 if self.confirm_withdraw.take().is_none() {
@@ -843,6 +870,9 @@ impl RoomDoor {
             RoomCmd::Details => self.toggle_details(),
             RoomCmd::Share => self.share_key(),
             RoomCmd::Submit => self.open_selected(),
+            RoomCmd::Invite if self.manage_notice().is_some() && self.members_open => {
+                self.notice = self.manage_notice();
+            }
             RoomCmd::Invite => {
                 if let (true, Room::In(view)) = (self.writer && self.members_open, &self.room)
                     && let Some(peer) = paint::invite_again(view, self.selected)

@@ -180,6 +180,10 @@ impl AttachServer {
         if self.shared_rooms.set(Arc::clone(&host)).is_err() {
             return false;
         }
+        // The model's way to speak in a room: bound now, offered only while the switch is on.
+        let tool = Arc::new(crate::adapters::shared_room::RoomTool::new());
+        tool.bind_host(Arc::clone(&host));
+        self.core.bind_room_tool(tool);
         self.start_invite_pump(&host);
         self.start_room_wake(&host);
         true

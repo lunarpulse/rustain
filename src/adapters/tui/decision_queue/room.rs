@@ -94,7 +94,7 @@ pub struct RoomConfirmPayload {
 fn confirm_kind(ask: &Ask) -> DecisionKind {
     match ask {
         Ask::TurnOff => DecisionKind::RoomsOff,
-        Ask::Leave => DecisionKind::RoomLeave,
+        Ask::Leave | Ask::LeaveForGood(_) => DecisionKind::RoomLeave,
         Ask::Remove(_) => DecisionKind::RoomRemove,
     }
 }
@@ -106,11 +106,25 @@ pub fn confirm_key(ask: &Ask) -> DecisionKey {
         kind: confirm_kind(ask),
         source: match ask {
             Ask::TurnOff => "rooms-off".to_owned(),
-            Ask::Leave => "room-leave".to_owned(),
+            Ask::Leave | Ask::LeaveForGood(_) => "room-leave".to_owned(),
             Ask::Remove(peer) => format!("room-remove:{peer}"),
         },
         conversation_id: None,
     }
+}
+
+/// The rail of the confirmation `payload` is: a creator's leave offers `y` only once a
+/// successor, or none, is chosen; every other card keeps its kind's rail.
+pub(super) fn confirm_rail_of(
+    payload: &RoomConfirmPayload,
+    kind: DecisionKind,
+) -> Vec<(String, &'static str)> {
+    let mut rail = match &payload.ask {
+        Ask::LeaveForGood(succession) => super::room_succession::rail(succession),
+        _ => return confirm_rail(kind),
+    };
+    rail.push((esc_key(), "Later"));
+    rail
 }
 
 /// The rail of a confirmation: the words of the act, then the way out that changes nothing.
@@ -229,6 +243,7 @@ fn arrived_toast(toast: Toast) -> (bool, String) {
             ),
         ),
         Toast::Withdrawn { room } => (false, withdrawn_words(&room)),
+        Toast::Succeeded { room } => (false, format!("You are now the creator of {room}.")),
         Toast::Voided { room } => (
             true,
             format!(
@@ -305,7 +320,8 @@ fn confirm_applies(state: &TuiState, payload: &RoomConfirmPayload) -> bool {
     payload.incarnation == state.rooms.incarnation()
         && match &payload.ask {
             Ask::TurnOff => state.rooms.may_switch(),
-            Ask::Leave => state.rooms.can_act(),
+            Ask::Leave => state.rooms.can_leave(),
+            Ask::LeaveForGood(_) => state.rooms.can_act(),
             Ask::Remove(peer) => state.rooms.can_act() && state.rooms.member_label(peer).is_some(),
         }
 }
@@ -586,11 +602,15 @@ fn confirm_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
         stale(state, key);
         return;
     }
+    if matches!(payload.ask, Ask::LeaveForGood(_)) {
+        return super::room_succession::command(state, key, &payload, cmd);
+    }
     match cmd {
         RoomCmd::Confirm => {
             close(state, key);
             match payload.ask {
                 Ask::TurnOff => state.rooms.request_switch(false),
+                Ask::LeaveForGood(_) => {}
                 Ask::Leave => state.rooms.send_leave(),
                 Ask::Remove(peer) => state.rooms.send_remove(peer),
             }
@@ -744,6 +764,11 @@ pub(crate) fn confirm_lines(
                 &mut rows,
                 "You keep a read-only copy of the record. Someone can invite you again.",
             );
+        }
+        Ask::LeaveForGood(succession) => {
+            rows.extend(super::room_succession::lines(
+                succession, &room, width, compact,
+            ));
         }
         Ask::Remove(_) => {
             say(&mut rows, &format!("Remove {} from {room}?", payload.who));

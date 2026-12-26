@@ -2105,6 +2105,11 @@ impl SubagentProvider {
             }
             return Ok(refused(PROTECTED_DENIAL));
         };
+        // What a restricted child wrote is foreign to the turn that reads it: when that turn
+        // is a result-driven wake, its lineage stops being the operator's own.
+        if let WorkOrigin::Result(Some(reader)) = &call.origin {
+            owned.carry_restriction(&call.owner, &call.grant.id, task_id, reader);
+        }
         self.read_spool(&spool_id, task_id, range, cancel).await
     }
 

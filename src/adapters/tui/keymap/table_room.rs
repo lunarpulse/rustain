@@ -71,6 +71,10 @@ pub enum RoomCmd {
     /// `W`: take back an accepted answer that still waits for the inviter (twice: the second
     /// press confirms).
     Withdraw,
+    /// `o`: make the selected member a co-operator, or withdraw the role (the creator only).
+    Coop,
+    /// `a`: the actions of the room, each with the reason it cannot be used now.
+    Actions,
     /// A printable character typed into a form field.
     Char(char),
     /// `Backspace` in a form field.
@@ -162,8 +166,10 @@ pub const ROWS: &[Binding] = &[
     d(&[Key::Char('i')], RoomCmd::Invite, "Invite").avail(writer_only).does("Invite an agent paired with you, or invite the selected member again"),
     d(&[Key::Char('d')], RoomCmd::Details, "Details").does("Show or hide the details of the selected entry"),
     d(&[Key::Char('r')], RoomCmd::Say, "Say").avail(writer_only).does("Write to the room in the Say draft, which is kept apart from the composer; Enter sends it, Esc parks it"),
-    d(&[Key::Char('L')], RoomCmd::Leave, "Leave").avail(writer_only).does("Leave the room after a confirmation; a creator cannot leave in this version"),
-    d(&[Key::Char('x')], RoomCmd::Remove, "Remove").avail(writer_only).does("Remove the selected member after a confirmation (the creator only)"),
+    d(&[Key::Char('L')], RoomCmd::Leave, "Leave").avail(writer_only).does("Leave the room after a confirmation; a creator names a successor first, or none (the room is archived), and in a room of an older version cannot leave"),
+    d(&[Key::Char('x')], RoomCmd::Remove, "Remove").avail(writer_only).does("Remove the selected member after a confirmation (the creator or a co-operator)"),
+    d(&[Key::Char('o')], RoomCmd::Coop, "Co-operator").avail(writer_only).does("Make the selected member a co-operator, or withdraw the role (the creator only)"),
+    d(&[Key::Char('a')], RoomCmd::Actions, "Actions").does("List what can be done in the room, with the reason for each thing that cannot be done now"),
     d(&[Key::Char('u')], RoomCmd::Share, "Share").avail(writer_only).does("Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share"),
     d(&[Key::Char('W')], RoomCmd::Withdraw, "Withdraw").avail(writer_only).does("Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm"),
     d(&[Key::Up], RoomCmd::Up, "Select").does("Select the previous entry, member or picker row"),
@@ -188,6 +194,9 @@ pub const ROWS: &[Binding] = &[
     // ── the rooms switch confirmation (decision frame) ──
     on(&[Key::Char('y')], RoomCmd::Confirm, "Confirm").does("Do what the frame asks: write the rooms setting, leave the room or remove the member; it takes effect at once"),
     on(&[Key::Char('n')], RoomCmd::Keep, "Keep").does("Change nothing"),
+    on(&[Key::Up], RoomCmd::Up, "Choose").does("Move to the previous successor in the list of the creator's leave"),
+    on(&[Key::Down], RoomCmd::Down, "Choose").does("Move to the next successor in the list of the creator's leave"),
+    on(&[Key::Char(' ')], RoomCmd::Toggle, "Choose").does("Choose the successor in focus (or none: the room is archived) in the creator's leave"),
     // ── an invite to a room (decision frame) ──
     inv(&[Key::Char('y')], RoomCmd::Accept, "Accept").does("Accept the invite with the limit shown; the inviter's machine then confirms"),
     inv(&[Key::Char('n')], RoomCmd::Decline, "Decline").does("Decline the invite: nothing is joined"),

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
+use super::super::authority_tests::{Room3, V3};
 use super::super::tests::{Chain, Scene, genesis, invite_body, remove_body, signer};
 use super::super::wire::{
     Answer, DeclineReason, Invite, LinkRefusal, ObjectBytes, Pull, RoomOp, RoomRequest,
@@ -379,4 +380,79 @@ fn a_host_answers_from_the_hint_and_rebuilds_it_only_when_asked_to() {
     host.refresh_members();
     assert!(host.may_open(&peer(2)));
     assert!(!host.may_open(&peer(9)));
+}
+
+// ── a push to a host the room removed (28.8, F-10) ──────────────────────────────────────────
+
+fn push(
+    room: &super::super::RoomId,
+    version: u16,
+    to: &PeerId,
+    entry: &VerifiedEntry,
+) -> RoomRequest {
+    RoomRequest {
+        version,
+        room: *room,
+        to: to.clone(),
+        op: RoomOp::Push {
+            entries: vec![ObjectBytes::entry(entry.bytes().to_vec()).expect("an entry fits")],
+        },
+    }
+}
+
+/// Only a room with co-operators takes a push at a host it removed, and only a removed one:
+/// that is how a removal a withdrawal voided reaches the member it gives back. A room without
+/// co-operators, and a host that merely left, are told nothing, as before.
+#[test]
+fn a_push_to_a_removed_host_is_taken_only_in_a_room_with_co_operators() {
+    // Version 1: Kira removed Mina; a push from Kira to Mina's host is refused.
+    let data = tempfile::tempdir().expect("dir");
+    let (mut scene, mut store) = room_with_mina(data.path());
+    let removal = scene.kira.push(&[], Kind::Remove, remove_body(&peer(2)));
+    store.ingest(removal.clone()).expect("removal stored");
+    let frame = push(&scene.room(), 1, &peer(2), &removal);
+    assert_eq!(
+        judge(&host_over(data.path()), &peer(1), &frame),
+        Err(LinkRefusal::NotMember)
+    );
+
+    // Version 3: the same removal, and one member that left on its own.
+    let data = tempfile::tempdir().expect("dir");
+    let mut room = Room3::new();
+    RoomStore::create(data.path(), "session-a", &room.genesis).expect("room creates");
+    let mut store = RoomStore::open_verified(data.path(), &room.room()).expect("room opens");
+    let (_, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
+    let (mut joon, joon_invite, joon_join) = room.admit(&signer(3), "Joon");
+    let removal = room.kira.remove(&[], &peer(2));
+    let leave = joon.leave(&[]);
+    for entry in [
+        &mina_invite,
+        &mina_join,
+        &joon_invite,
+        &joon_join,
+        &removal,
+        &leave,
+    ] {
+        store.ingest(entry.clone()).expect("stored");
+    }
+    let host = host_over(data.path());
+    assert_eq!(
+        judge(&host, &peer(1), &push(&room.room(), V3, &peer(2), &removal)),
+        Ok(PermitScope::Member)
+    );
+    assert_eq!(
+        judge(&host, &peer(1), &push(&room.room(), V3, &peer(3), &leave)),
+        Err(LinkRefusal::NotMember)
+    );
+    // A pull is never served to a removed host.
+    let pull_frame = RoomRequest {
+        version: V3,
+        room: room.room(),
+        to: peer(2),
+        op: pull(),
+    };
+    assert_eq!(
+        judge(&host, &peer(1), &pull_frame),
+        Err(LinkRefusal::NotMember)
+    );
 }
