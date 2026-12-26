@@ -50,7 +50,8 @@ async fn run_main() {
     // pipe to return BrokenPipe instead of killing the process. This is the right
     // behavior for libraries but wrong for CLI tools: `rustain ask ... | head`
     // and `rustain completions bash | head` should exit silently, not error.
-    // Resetting here fixes the class for all subcommands, not just completions.
+    // Resetting here fixes the class for all subcommands, not just completions. Commands that
+    // serve or stay connected set it aside again (`startup::run`).
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
