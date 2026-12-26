@@ -96,6 +96,8 @@ pub(super) fn sender_from(
 /// An earlier message the model is shown, already attributed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Earlier {
+    /// The message's id, so the agent can name it in a reply, a summary or a proposal.
+    pub entry: Option<EntryHash>,
     pub sender: Sender,
     pub text: String,
 }
@@ -269,6 +271,7 @@ impl HeldContext for RoomItems<'_> {
             .into_iter()
             .filter_map(|post| {
                 Some(Earlier {
+                    entry: Some(post.entry),
                     sender: sender_of(projection, &post.entry, self.alias)?,
                     text: post.text.clone(),
                 })
@@ -285,6 +288,7 @@ impl HeldContext for RoomItems<'_> {
                     ", superseded"
                 };
                 Some(Earlier {
+                    entry: None,
                     sender: sender_from(
                         &member.descriptor,
                         member.invited_by.is_some(),
@@ -385,6 +389,7 @@ impl Context {
                 .find(|post| post.entry == *entry)?;
             Some((
                 Earlier {
+                    entry: Some(*entry),
                     sender: sender_of(projection, entry, alias)?,
                     text: post.text.clone(),
                 },
@@ -450,6 +455,7 @@ impl Context {
             };
             let label = labels.get(entry).map_or("C", String::as_str);
             self.shared.push(Earlier {
+                entry: None,
                 sender: sender_from(
                     &member.descriptor,
                     member.invited_by.is_some(),
@@ -526,8 +532,9 @@ fn label(sender: &Sender) -> String {
     label
 }
 
-fn short(hash: &EntryHash) -> String {
-    hash.as_hash().to_hex().chars().take(12).collect()
+/// The whole id: the tool takes the 64 characters, and a shorter one names nothing.
+fn full(hash: &EntryHash) -> String {
+    hash.as_hash().to_hex()
 }
 
 /// Render `entries` newest first while they fit in `budget`; returns the text and how many were
@@ -537,7 +544,12 @@ fn window(heading: &str, entries: &[Earlier], budget: usize) -> (String, usize) 
     let mut used = 0;
     let mut shown = 0;
     for earlier in entries {
-        let mut piece = format!("[{heading} from {}]\n", label(&earlier.sender));
+        let id = earlier
+            .entry
+            .as_ref()
+            .map(|entry| format!(" | message {}", full(entry)))
+            .unwrap_or_default();
+        let mut piece = format!("[{heading} from {}{id}]\n", label(&earlier.sender));
         push_rows(&mut piece, &earlier.text);
         if used + piece.len() > budget {
             break;
@@ -600,13 +612,13 @@ fn block(input: &NamedInput, context: &Context, marker: &str, lead: &Lead) -> Na
         label(&input.sender),
         short_room(&input.room),
         lead.noun,
-        short(&input.naming),
+        full(&input.naming),
     );
     push_rows(&mut text, &input.text);
     if let Some(parent) = &input.reply_to {
         text.push_str(&format!(
             "[this message replies to message {}]\n",
-            short(parent)
+            full(parent)
         ));
     }
 

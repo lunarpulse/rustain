@@ -1044,3 +1044,57 @@ Also inherits: Decisions.
 | `y` | Accept the invite with the limit shown; the inviter's machine then confirms | attached | portable |  |
 | `n` | Decline the invite: nothing is joined | attached | portable |  |
 | `l` | Set your limit for the room | attached | portable |  |
+
+## Share
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Close the share door and return to the session; a link it showed is forgotten and cannot be shown again | attached | portable |  |
+| `Esc` | Close the share door and return to the session; a link it showed is forgotten and cannot be shown again | attached | portable |  |
+| `t` | Turn sharing on in your own settings; nothing is shared until you mint a link | attached | portable |  |
+| `T` | Turn sharing off: every link ends and the other host sees the session end | attached | portable |  |
+| `v` | Mint a link that lets one paired host read this session; the link is shown once | attached | portable |  |
+| `w` | Mint a link that lets one paired host read and steer this session; the link is shown once | attached | portable |  |
+| `d` | Choose whether the next control link may also answer ordinary permission dialogs; consent and elevated decisions are never shared | attached | portable |  |
+| `Up` | Select the previous link | attached | portable |  |
+| `k` | Select the previous link | attached | portable |  |
+| `Down` | Select the next link | attached | portable |  |
+| `j` | Select the next link | attached | portable |  |
+| `x` | Revoke the selected link and no other; press again to confirm | attached | portable |  |
+| `y` | Copy the link just minted to the clipboard of this terminal; it is never written to a file | attached | portable |  |
+| `r` | Read the state of sharing and its links again | attached | portable |  |
+| `Ctrl+X` | Open the menu above the share door | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the share door | attached | portable |  |
+
+## Session reader
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Close the reader and return to your own session; the other host is told you left | attached | portable |  |
+| `Esc` | Close the reader and return to your own session; the other host is told you left | attached | portable |  |
+| `Up` | Scroll back one line; the reader stops following the live feed | attached | portable |  |
+| `k` | Scroll back one line; the reader stops following the live feed | attached | portable |  |
+| `Down` | Scroll forward one line | attached | portable |  |
+| `j` | Scroll forward one line | attached | portable |  |
+| `PgUp` | Scroll back one page | attached | portable |  |
+| `PgDn` | Scroll forward one page | attached | portable |  |
+| `Home` | Jump to the oldest row the reader kept | attached | portable |  |
+| `End` | Jump to the newest row and follow the live feed again | attached | portable |  |
+| `s` | Write to the watched session in the Say field (a control link only); the host's own policy still decides what happens to it | attached | portable |  |
+| `x` | Ask to stop the turn the watched agent is running now (a control link only); nothing stops until you confirm | attached | portable |  |
+| `y` | Confirm the stop you asked for: it ends only the turn that was running when you asked, and does nothing if that turn is over | attached | portable |  |
+| `r` | Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows | attached | portable |  |
+| `Ctrl+X` | Open the menu above the reader | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the reader | attached | portable |  |
+
+## Say to the watched session
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Park the draft and return to reading; the draft is kept | attached | portable |  |
+| `Esc` | Park the draft and return to reading; the draft is kept | attached | portable |  |
+| `Enter` | Send the text to the watched session through your paired conversation; it is handed over, not delivered, and its receipt shows above | attached | portable |  |
+| `Tab` | Choose when the watched agent reads it: at its next step, after its current turn, or by interrupting (which its host must separately allow) | attached | portable |  |
+| `Backspace` | Delete the last character of the draft | attached | portable |  |
+| `Ctrl+X` | Open the menu above the Say field | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without parking the draft | attached | portable |  |

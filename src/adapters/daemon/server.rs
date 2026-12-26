@@ -77,6 +77,8 @@ pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id}
 mod reply_acts;
 mod retro_share;
 mod room_wake;
+mod share_surface;
+pub use share_surface::{NOT_WRITER, ShareControl};
 mod shared_room;
 use rap_inbound::DaemonPeerConsumer;
 mod team;
@@ -623,6 +625,8 @@ impl TeamSendTestHooks {
             | DaemonFrame::RoomInviteNotice { .. }
             | DaemonFrame::RoomNotice { .. }
             | DaemonFrame::SessionsResult { .. }
+            | DaemonFrame::ShareResult { .. }
+            | DaemonFrame::ShareReader { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -1448,6 +1452,9 @@ pub struct AttachServer {
     shared_rooms: std::sync::OnceLock<Arc<crate::adapters::shared_room::RoomHost>>,
     /// The sessions around this one, bound when local sessions are on.
     sessions_directory: std::sync::OnceLock<Arc<dyn sessions_surface::SessionsDirectory>>,
+    /// The writer's guest-link control (Story 26.4). Empty by default: with nothing bound the
+    /// link acts answer that sharing is off.
+    share: std::sync::OnceLock<Arc<dyn share_surface::ShareControl>>,
     /// Generations of cancelled turns whose hook tree could not be proved stopped.
     /// The scheduler reads the outcome of the exact generation it cancelled; the last
     /// few are kept.
@@ -2088,6 +2095,7 @@ impl AttachServer {
             held_surface: std::sync::OnceLock::new(),
             shared_rooms: std::sync::OnceLock::new(),
             sessions_directory: std::sync::OnceLock::new(),
+            share: std::sync::OnceLock::new(),
             unproved_cleanup: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
             generation_ended: tokio::sync::watch::channel(0).0,
             writer_notice: parking_lot::Mutex::new(None),
@@ -2509,6 +2517,7 @@ impl AttachServer {
         }
         // Project → fan out (reusing the single `from_app_event` mapping).
         if let Some(raw) = RawEvent::from_app_event(event) {
+            self.share_publish(&raw).await;
             self.fanout(DaemonFrame::Event(raw)).await;
         }
     }
@@ -4585,6 +4594,11 @@ impl AttachServer {
             ClientFrame::SessionsAct { action } => {
                 let outcome = self.sessions_act(conn_id, mode, tier, action).await;
                 self.send_to(conn_id, DaemonFrame::SessionsResult { outcome })
+                    .await;
+            }
+            ClientFrame::ShareAct { action } => {
+                let outcome = self.share_act(conn_id, mode, tier, action).await;
+                self.send_to(conn_id, DaemonFrame::ShareResult { outcome })
                     .await;
             }
             ClientFrame::PeerOwner { request } => {

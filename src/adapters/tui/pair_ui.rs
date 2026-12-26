@@ -45,6 +45,11 @@ pub trait PairControl: Send {
     /// A new view since the last call, if one arrived (`Some(None)`: nothing is
     /// pending). Hosts whose updates arrive as frames return `None` always.
     fn poll(&mut self) -> Option<Option<PairView>>;
+    /// Hand a pasted guest link to the daemon's reader. `false` when this host has no daemon to
+    /// read it with (the standalone TUI); the link was not kept either way.
+    fn watch(&mut self, _link: &str) -> bool {
+        false
+    }
 }
 
 /// Pairing state of one TUI host.
@@ -116,18 +121,40 @@ pub fn install_local(state: &mut TuiState, workspace: &std::path::Path) {
 pub fn intercept_paste(state: &mut TuiState, text: &str) -> bool {
     match classify_paste(text) {
         PasteKind::Ordinary => false,
-        PasteKind::WatchLink => {
-            notifications::info(
-                state,
-                NoticeSource::Peer,
-                PairEnding::WrongKind.statement("the other side"),
-            );
+        PasteKind::WatchLink(link) => {
+            watch_link(state, link.expose());
             true
         }
         PasteKind::Pair(token) => {
             read_link(state, token.expose());
             true
         }
+    }
+}
+
+/// A pasted guest link: taken before insertion like a pair link, and handed once to the
+/// daemon's reader, which is the only place it is read. A client that is read-only, or a
+/// host with no daemon, says so and keeps nothing.
+fn watch_link(state: &mut TuiState, link: &str) {
+    if !state.pair.writer {
+        notifications::warning(
+            state,
+            NoticeSource::Peer,
+            "Watching needs the writer: this client is read-only. Nothing was sent.",
+        );
+        return;
+    }
+    if !state
+        .pair
+        .control
+        .as_mut()
+        .is_some_and(|control| control.watch(link))
+    {
+        notifications::info(
+            state,
+            NoticeSource::Peer,
+            "Watching needs the daemon: attach with rustain daemon attach.",
+        );
     }
 }
 
@@ -645,6 +672,25 @@ mod tests {
 
     struct Fake(Arc<Mutex<Script>>);
 
+    /// A control of a host that has a daemon: it keeps the guest links it was given.
+    struct Watching(Arc<Mutex<Vec<String>>>);
+
+    impl PairControl for Watching {
+        fn open(&mut self, _: &str) -> Result<(), PairEnding> {
+            Ok(())
+        }
+        fn vote(&mut self, _: bool, _: u64) -> bool {
+            true
+        }
+        fn poll(&mut self) -> Option<Option<PairView>> {
+            None
+        }
+        fn watch(&mut self, link: &str) -> bool {
+            self.0.lock().push(link.to_owned());
+            true
+        }
+    }
+
     impl PairControl for Fake {
         fn open(&mut self, token: &str) -> Result<(), PairEnding> {
             let mut script = self.0.lock();
@@ -875,5 +921,56 @@ mod tests {
                     && record.message.contains("rustain peer revoke")),
             "the receipt names the round trip and where to revoke"
         );
+    }
+
+    const WATCH: &str = "rustain://watch/v1.aa.bb.cc";
+
+    #[test]
+    fn a_pasted_guest_link_goes_once_to_the_daemons_reader_and_never_to_the_composer() {
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let mut state = TuiState::new(80, 24);
+        install(&mut state, Some(Box::new(Watching(links.clone()))), true);
+        state.input_buffer = "my draft".to_owned();
+        state.cursor_position = 8;
+        assert!(intercept_paste(&mut state, &format!("see {WATCH}, please")));
+        assert_eq!(state.input_buffer, "my draft", "the draft survives");
+        assert_eq!(state.cursor_position, 8);
+        assert_eq!(*links.lock(), vec![WATCH.to_owned()], "only the link, once");
+        assert!(
+            state
+                .notifications
+                .records()
+                .all(|record| !record.message.contains("aa.bb.cc")),
+            "no notice carries it"
+        );
+    }
+
+    #[test]
+    fn a_guest_link_without_a_daemon_or_a_writer_is_refused_with_its_remedy_and_kept_nowhere() {
+        // The standalone host: its control cannot watch.
+        let (mut state, script) = rig(true);
+        assert!(intercept_paste(&mut state, WATCH));
+        assert!(script.lock().opened.is_empty(), "not read as a pair link");
+        let said = |state: &TuiState, words: &str| {
+            state
+                .notifications
+                .records()
+                .any(|record| record.message.contains(words))
+        };
+        assert!(said(&state, "Watching needs the daemon"));
+        assert!(
+            state
+                .notifications
+                .records()
+                .all(|record| !record.message.contains("aa.bb.cc"))
+        );
+
+        // A read-only attached client holds no control and says so.
+        let links = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut state = TuiState::new(80, 24);
+        install(&mut state, None, false);
+        assert!(intercept_paste(&mut state, WATCH));
+        assert!(said(&state, "Watching needs the writer"));
+        assert!(links.lock().is_empty());
     }
 }

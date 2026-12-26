@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, oneshot};
 
+use super::feed_lanes::FeedLanes;
 use super::wire::{AgentSigner, entry_hash};
 use crate::adapters::conversation::attempts::{AttemptTracker, ReceiptClaim};
 pub use crate::adapters::conversation::attempts::{Observation, Observed};
@@ -358,9 +359,9 @@ pub struct Submitted {
     pub message: MessageId,
 }
 
-struct Lane {
-    position: FeedPosition,
-}
+/// How many times a frame follows the receiver's feed-position guidance before it reports
+/// the refusal it got.
+const GUIDED_RETRIES: usize = 3;
 
 /// How many of its model's newest sends a link remembers for the writer's display.
 pub const MAX_AGENT_SENDS: usize = 8;
@@ -390,7 +391,7 @@ pub struct ConversationLink {
     signer: AgentSigner,
     host: Arc<dyn ConversationHost>,
     wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-    lanes: parking_lot::Mutex<HashMap<PeerId, Arc<Mutex<Lane>>>>,
+    lanes: Arc<FeedLanes>,
     attempts: Arc<AttemptTracker>,
     counter: AtomicU64,
     /// The attempts this link's model began, newest last: memory only, bounded, ids only.
@@ -434,17 +435,26 @@ impl ConversationLink {
             Arc::new(move |ask: &AskHandle| accepted.reply_accepted(ask)),
             max_tracked,
         ));
-        Self::with_tracker(transport, signer, host, wall_ms, attempts)
+        Self::with_tracker(
+            transport,
+            signer,
+            host,
+            wall_ms,
+            attempts,
+            Arc::new(FeedLanes::default()),
+        )
     }
 
     /// The link over a ready tracker. A daemon's paired and local links share one
-    /// tracker, because one sender record has one owner and one horizon sweep.
+    /// tracker, because one sender record has one owner and one horizon sweep. `lanes` are the
+    /// feed positions every sender of frames to a peer shares (see [`FeedLanes`]).
     pub fn with_tracker(
         transport: Arc<dyn PeerTransport>,
         signer: AgentSigner,
         host: Arc<dyn ConversationHost>,
         wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
         attempts: Arc<AttemptTracker>,
+        lanes: Arc<FeedLanes>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -453,7 +463,7 @@ impl ConversationLink {
             host,
             attempts,
             wall_ms,
-            lanes: parking_lot::Mutex::new(HashMap::new()),
+            lanes,
             counter: AtomicU64::new(0),
             agent_attempts: parking_lot::Mutex::new(VecDeque::new()),
         })
@@ -496,12 +506,15 @@ impl ConversationLink {
         self.signer.identity().peer_id.clone()
     }
 
-    fn lane(&self, peer: &PeerId) -> Arc<Mutex<Lane>> {
-        Arc::clone(self.lanes.lock().entry(peer.clone()).or_insert_with(|| {
-            Arc::new(Mutex::new(Lane {
-                position: FeedPosition::start(),
-            }))
-        }))
+    fn lane(&self, peer: &PeerId) -> Arc<Mutex<FeedPosition>> {
+        self.lanes.lane(peer)
+    }
+
+    /// The feed positions this link signs against, for any other sender of frames to the same
+    /// peers (the receiver admits them all in one chain).
+    #[must_use]
+    pub fn feeds(&self) -> Arc<FeedLanes> {
+        Arc::clone(&self.lanes)
     }
 
     /// Sign and send one frame on `peer`'s lane. The lane's position is only
@@ -509,7 +522,7 @@ impl ConversationLink {
     /// again from the next hello (the receiver is the authority for it).
     async fn send_frame(
         &self,
-        lane: &mut Lane,
+        lane: &mut FeedPosition,
         peer: &PeerId,
         frame: &Frame,
     ) -> Result<FrameVerdict, PeerTransportError> {
@@ -534,10 +547,10 @@ impl ConversationLink {
                 CorrelationId::new(&id),
                 MessageKind::Conversation,
                 String::new(),
-                lane.position.next_sequence,
+                lane.next_sequence,
                 now.saturating_add(FRAME_TTL_MS),
                 id,
-                lane.position.prev_hash.clone(),
+                lane.prev_hash.clone(),
                 body,
             )
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
@@ -546,7 +559,29 @@ impl ConversationLink {
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
         let verdict = self.transport.send_to(peer, envelope).await?;
         if verdict.outcome().is_accepted() {
-            lane.position = FeedPosition::advanced(sequence, hash);
+            *lane = FeedPosition::advanced(sequence, hash);
+        }
+        Ok(verdict)
+    }
+
+    /// [`Self::send_frame`], again at the position the receiver names whenever it refused this
+    /// one as a feed-position mismatch: another kind of frame on the same feed (a share frame,
+    /// a room frame) moved it, possibly again between the refusal and the retry. The refusal is
+    /// made before any ingest, so a later send is the first, not a repeat; the guidance is
+    /// followed at most [`GUIDED_RETRIES`] times.
+    async fn send_guided(
+        &self,
+        lane: &mut FeedPosition,
+        peer: &PeerId,
+        frame: &Frame,
+    ) -> Result<FrameVerdict, PeerTransportError> {
+        let mut verdict = self.send_frame(lane, peer, frame).await?;
+        for _ in 0..GUIDED_RETRIES {
+            let Some(next) = verdict.guided_retry(lane) else {
+                break;
+            };
+            *lane = next;
+            verdict = self.send_frame(lane, peer, frame).await?;
         }
         Ok(verdict)
     }
@@ -569,17 +604,10 @@ impl ConversationLink {
             v: WIRE_VERSION,
             to: peer.as_str().to_owned(),
         });
-        let mut verdict = self
-            .send_frame(&mut lane, peer, &hello)
+        let verdict = self
+            .send_guided(&mut lane, peer, &hello)
             .await
             .map_err(|_| NotSentReason::Preflight)?;
-        if let Some(next) = verdict.guided_retry(&lane.position) {
-            lane.position = next;
-            verdict = self
-                .send_frame(&mut lane, peer, &hello)
-                .await
-                .map_err(|_| NotSentReason::Preflight)?;
-        }
         let offered = verdict
             .outcome()
             .is_accepted()
@@ -791,7 +819,7 @@ impl ConversationLink {
             return;
         }
         let result = self
-            .send_frame(&mut lane, &peer, &Frame::Content(content))
+            .send_guided(&mut lane, &peer, &Frame::Content(content))
             .await;
         drop(lane);
         let receipt = match result {
@@ -876,16 +904,9 @@ impl ConversationLink {
         let lane = self.lane(peer);
         let mut lane = lane.lock().await;
         let frame = Frame::Receipt(body);
-        let Ok(mut verdict) = self.send_frame(&mut lane, peer, &frame).await else {
+        let Ok(verdict) = self.send_guided(&mut lane, peer, &frame).await else {
             return false;
         };
-        if let Some(next) = verdict.guided_retry(&lane.position) {
-            lane.position = next;
-            let Ok(again) = self.send_frame(&mut lane, peer, &frame).await else {
-                return false;
-            };
-            verdict = again;
-        }
         verdict.outcome().is_accepted()
     }
 }
@@ -1332,6 +1353,190 @@ mod agent_send_tests {
         async fn shutdown(&self) -> Result<(), PeerTransportError> {
             Ok(())
         }
+    }
+
+    /// Another kind of frame moved the receiver's feed past this sender's idea of it: the
+    /// first content frame is refused with the position the receiver will take.
+    struct Moved {
+        taken: parking_lot::Mutex<Vec<(String, u64, Vec<u8>)>>,
+    }
+
+    const MOVED_ONCE: u64 = 40;
+    /// ... and again before the retry arrived.
+    const MOVED_TO: u64 = 45;
+
+    #[async_trait]
+    impl PeerTransport for Moved {
+        fn local_address(&self) -> Result<PeerAddress, PeerTransportError> {
+            PeerAddress::from_bytes(vec![1])
+        }
+        async fn dial(&self, _: &PeerId) -> Result<(), PeerTransportError> {
+            Ok(())
+        }
+        async fn send_to(
+            &self,
+            _: &PeerId,
+            envelope: AgentEnvelope<Value>,
+        ) -> Result<FrameVerdict, PeerTransportError> {
+            let op = envelope.body["op"].as_str().unwrap_or_default().to_owned();
+            let header = &envelope.header;
+            self.taken
+                .lock()
+                .push((op.clone(), header.sequence, header.prev_hash.clone()));
+            if op == "hello" {
+                let answer = Answer::Offer {
+                    v: WIRE_VERSION,
+                    to: envelope.signer.peer_id.as_str().to_owned(),
+                    incarnation: SessionIncarnation::from_bytes([5; 16]),
+                    grant: GrantId::parse("g1").unwrap(),
+                };
+                return Ok(
+                    FrameVerdict::accepted(PathObservation::Direct).with_answer(answer.encode())
+                );
+            }
+            if header.sequence != MOVED_TO {
+                let named = if header.sequence == MOVED_ONCE {
+                    MOVED_TO
+                } else {
+                    MOVED_ONCE
+                };
+                return Ok(FrameVerdict::refused(
+                    FrameRefusal::FeedPositionMismatch,
+                    PathObservation::Direct,
+                )
+                .with_expected(FeedPosition {
+                    next_sequence: named,
+                    prev_hash: vec![7; crate::domain::models::peer_frame::FEED_ENTRY_HASH_BYTES],
+                }));
+            }
+            let answer = Answer::Verdict {
+                v: WIRE_VERSION,
+                receipt: DeliveryReceipt::Queued,
+            };
+            Ok(FrameVerdict::accepted(PathObservation::Direct).with_answer(answer.encode()))
+        }
+        fn inbound(
+            &self,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<crate::domain::ports::InboundFrame>,
+            PeerTransportError,
+        > {
+            Err(PeerTransportError::InboundUnavailable)
+        }
+        async fn shutdown(&self) -> Result<(), PeerTransportError> {
+            Ok(())
+        }
+    }
+
+    /// A message whose feed position was overtaken by another kind of frame on the same feed
+    /// (a share frame, a room frame) is sent again at the position the receiver names, and again
+    /// if that moved too: it is not left unknown for good, and each send is the first frame, not
+    /// a repeat.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_content_frame_refused_for_its_feed_position_follows_the_named_one_each_time() {
+        let store = tempfile::tempdir().unwrap();
+        let peer = PeerId::from_public_key(&[2; 32]).unwrap();
+        let moved = Arc::new(Moved {
+            taken: parking_lot::Mutex::new(Vec::new()),
+        });
+        let link = ConversationLink::new(
+            moved.clone(),
+            AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[1; 32])),
+            Arc::new(Host { peer: peer.clone() }),
+            Arc::new(FileAttemptStore::open(store.path()).unwrap()),
+            || chrono::Utc::now().timestamp_millis(),
+        );
+        let sent = link
+            .submit_request(request(&peer, LocalAuthor::Writer, "hello there"))
+            .await
+            .expect("sent");
+        let observed = link
+            .observe(&sent.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(observed.events[0].receipt, DeliveryReceipt::Queued);
+        let taken = moved.taken.lock().clone();
+        let content: Vec<_> = taken.iter().filter(|frame| frame.0 != "hello").collect();
+        assert_eq!(
+            content.len(),
+            3,
+            "refused twice, sent a third time: {taken:?}"
+        );
+        assert_eq!((content[1].1, content[2].1), (MOVED_ONCE, MOVED_TO));
+        assert_eq!(
+            content[2].2,
+            vec![7; crate::domain::models::peer_frame::FEED_ENTRY_HASH_BYTES]
+        );
+    }
+
+    /// Accepts everything and remembers the sequence of each frame, as `Queues` answers.
+    struct Sequences {
+        inner: Queues,
+        seen: parking_lot::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl PeerTransport for Sequences {
+        fn local_address(&self) -> Result<PeerAddress, PeerTransportError> {
+            self.inner.local_address()
+        }
+        async fn dial(&self, peer: &PeerId) -> Result<(), PeerTransportError> {
+            self.inner.dial(peer).await
+        }
+        async fn send_to(
+            &self,
+            peer: &PeerId,
+            envelope: AgentEnvelope<Value>,
+        ) -> Result<FrameVerdict, PeerTransportError> {
+            self.seen.lock().push(envelope.header.sequence);
+            self.inner.send_to(peer, envelope).await
+        }
+        fn inbound(
+            &self,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<crate::domain::ports::InboundFrame>,
+            PeerTransportError,
+        > {
+            self.inner.inbound()
+        }
+        async fn shutdown(&self) -> Result<(), PeerTransportError> {
+            self.inner.shutdown().await
+        }
+    }
+
+    /// The link signs against the positions it shares ([`ConversationLink::feeds`]): a frame
+    /// another kind of sender put on the chain is followed, not collided with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_link_signs_after_a_frame_another_sender_put_on_the_shared_chain() {
+        let store = tempfile::tempdir().unwrap();
+        let peer = PeerId::from_public_key(&[2; 32]).unwrap();
+        let transport = Arc::new(Sequences {
+            inner: Queues,
+            seen: parking_lot::Mutex::new(Vec::new()),
+        });
+        let link = ConversationLink::new(
+            transport.clone(),
+            AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[1; 32])),
+            Arc::new(Host { peer: peer.clone() }),
+            Arc::new(FileAttemptStore::open(store.path()).unwrap()),
+            || chrono::Utc::now().timestamp_millis(),
+        );
+        *link.feeds().lane(&peer).lock().await = FeedPosition::advanced(
+            9,
+            vec![3; crate::domain::models::peer_frame::FEED_ENTRY_HASH_BYTES],
+        );
+        let sent = link
+            .submit_request(request(&peer, LocalAuthor::Writer, "after the share frame"))
+            .await
+            .expect("sent");
+        link.observe(&sent.attempt, 0, Duration::from_secs(20))
+            .await
+            .expect("tracked");
+        assert_eq!(
+            *transport.seen.lock(),
+            vec![10, 11],
+            "hello, then the content"
+        );
     }
 
     fn request(peer: &PeerId, author: LocalAuthor, body: &str) -> SendRequest {

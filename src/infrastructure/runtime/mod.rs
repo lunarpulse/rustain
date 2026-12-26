@@ -13,6 +13,8 @@ mod attach_keys_split_tests;
 pub mod attach_loop;
 #[cfg(all(test, unix))]
 mod attach_room_tests;
+#[cfg(all(test, unix))]
+mod attach_share_tests;
 pub mod conversation_host;
 pub mod decision_effects;
 pub mod effort_bridge;

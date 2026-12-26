@@ -22,6 +22,7 @@ pub mod table_overlay;
 pub mod table_panels;
 pub mod table_permission;
 pub mod table_room;
+pub mod table_share;
 pub mod table_thread;
 pub mod table_tool;
 pub mod table_tour;

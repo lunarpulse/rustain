@@ -29,6 +29,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc;
 
 use super::attach_room::{AttachedRoom, Taken};
+use super::attach_share;
 use super::{
     AttachedTeamRequests, ComposerOutcome, SocketTurnDriver,
     attached_composer_key_with_team_requests, open_thread_for_node, preview_line, retractable_rows,
@@ -475,11 +476,15 @@ pub(super) async fn handle_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> 
 }
 
 async fn route_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
-    match ctx
+    let taken = match ctx
         .chrome
         .room
         .key(ctx.state, ctx.read_only, ctx.frame_tx, &key)
     {
+        Taken::Not => attach_share::key(ctx.state, ctx.read_only, ctx.frame_tx, &key),
+        taken => taken,
+    };
+    match taken {
         Taken::Handled => return KeyFlow::Continue,
         Taken::Quit => return request_quit(ctx),
         Taken::Not => {}
@@ -1636,6 +1641,8 @@ enum LocalSlash {
     Rooms,
     /// `/talk <alias>`: a paired peer's conversation (Story 26.3).
     Talk(Option<String>),
+    /// `/share [alias]`: the writer's frame for guest links (Story 26.4).
+    Share(Option<String>),
     /// `/steer [text]` (Story 23.9): a daemon request for the live terminal turn.
     Steer(Option<String>),
     /// A known built-in this client does not handle: refused, never model input.
@@ -1653,6 +1660,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "pair" => Some(LocalSlash::Pair),
         "rooms" => Some(LocalSlash::Rooms),
         "talk" => Some(LocalSlash::Talk(args.map(str::to_owned))),
+        "share" => Some(LocalSlash::Share(args.map(str::to_owned))),
         other if builtin_commands::attached_unavailable(other) => {
             builtin_commands::find(other).map(|builtin| LocalSlash::Unavailable(builtin.name))
         }
@@ -1695,6 +1703,10 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
         }
         LocalSlash::Talk(alias) => {
             crate::adapters::tui::conversation_ui::command(ctx.state, alias.as_deref());
+            KeyFlow::Continue
+        }
+        LocalSlash::Share(alias) => {
+            attach_share::open(ctx.state, ctx.read_only, ctx.frame_tx, alias);
             KeyFlow::Continue
         }
         LocalSlash::Quit => request_quit(ctx),
@@ -3349,6 +3361,7 @@ pub(crate) mod tests {
                 "rooms",
                 "talk",
                 "sessions",
+                "share",
                 "detach"
             ]
         );

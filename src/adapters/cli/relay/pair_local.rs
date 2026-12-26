@@ -1233,10 +1233,13 @@ mod tests {
                 // key cannot start a new one.
                 run.cut_relay().await.expect("cut");
                 assert!(!run.relay_running().await);
+                // A test running beside this one may be handed the freed port for a
+                // moment; a relay would keep it.
                 assert!(
-                    tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .is_err(),
+                    eventually(Duration::from_secs(30), || {
+                        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    })
+                    .await,
                     "the relay's port is closed while it is cut"
                 );
                 assert!(
@@ -1360,9 +1363,10 @@ mod tests {
                     "a dropped cut left the pair connected"
                 );
                 assert!(
-                    tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .is_err()
+                    eventually(Duration::from_secs(30), || {
+                        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+                    })
+                    .await
                 );
                 // The next cut waits for that stop and answers for it; a restore then works.
                 run.cut_relay()
