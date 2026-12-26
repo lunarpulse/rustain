@@ -271,6 +271,7 @@ impl HeldContext for RoomItems<'_> {
             .into_iter()
             .filter_map(|post| {
                 Some(Earlier {
+                    entry: Some(post.entry),
                     sender: sender_of(projection, &post.entry, self.alias)?,
                     text: post.text.clone(),
                 })
@@ -287,6 +288,7 @@ impl HeldContext for RoomItems<'_> {
                     ", superseded"
                 };
                 Some(Earlier {
+                    entry: None,
                     sender: sender_from(
                         &member.descriptor,
                         member.invited_by.is_some(),
@@ -453,6 +455,7 @@ impl Context {
             };
             let label = labels.get(entry).map_or("C", String::as_str);
             self.shared.push(Earlier {
+                entry: None,
                 sender: sender_from(
                     &member.descriptor,
                     member.invited_by.is_some(),

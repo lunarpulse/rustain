@@ -332,6 +332,7 @@ fn the_items_own_discussion_rides_the_held_block_newest_first_in_the_same_window
 #[test]
 fn a_shared_body_has_a_window_of_its_own_and_an_unfit_one_is_counted() {
     let body = |text: &str| Earlier {
+        entry: None,
         sender: sender("docs", "Mina"),
         text: format!("body of contribution C9b3c:\n{text}"),
     };

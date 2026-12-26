@@ -167,22 +167,42 @@ def test_offline_naming_no_wake(monkeypatch, short_root):
 
 @MARK
 def test_room_turn_sink_asks(monkeypatch, short_root):
-    """Mina has granted Bash for good (her settings say `always_tools`). A named wake whose model
-    calls Bash still waits for a card, and nothing runs before it: a grant is the operator's
-    for the operator's own turns, not for text that another member wrote."""
+    """Mina grants Bash for good (`a` on the card of her own first call; a control shows her next
+    call then runs with no card). A named wake whose model calls Bash still waits for a card, and
+    nothing runs before it: a grant is the operator's for the operator's own turns, not for text
+    that another member wrote."""
+    from test_story_28_3_requests import card_of, prompt
+
     marker = short_root / "bash-ran"
     call = {"type": "tool_use", "name": "Bash", "input": {"command": f"touch {marker}"}}
     doc = {"scene": "28-2", "personas": {
         "srv": {"turns": []}, "hq2": {"turns": []},
-        "hq": {"turns": [{"expect": WAKE_NOTICE, "content": [call], "stop_reason": "tool_use",
-                          "usage": {"input_tokens": 10, "output_tokens": 2}}]}}}
-    grant = {MINA: '\n[permissions]\nalways_tools = ["Bash"]\n'}
-    with talk_scenario(monkeypatch, short_root, "sink", scene_doc=doc, extra=grant) as run:
+        "hq": {"turns": [
+            tool_turn("t282 control", "Bash", {"command": "echo CONTROL-282-OK"}),
+            text_turn("CONTROL-282-OK", "Done."),
+            tool_turn("t282 control again", "Bash", {"command": "echo CONTROL-282-TWO"}),
+            text_turn("CONTROL-282-TWO", "Done again."),
+            {"expect": WAKE_NOTICE, "content": [call], "stop_reason": "tool_use",
+             "usage": {"input_tokens": 10, "output_tokens": 2}}]}}}
+    with talk_scenario(monkeypatch, short_root, "sink", scene_doc=doc) as run:
         writers = room_of_three(run)
         kira, mina = writers[KIRA], writers[MINA]
+
+        # Control: Mina grants Bash for good on the card of her own first call, and her next
+        # typed call runs with no card at all.
+        prompt(mina, "t282 control")
+        card_of(mina, "Bash", "Mina's first Bash call", 60)
+        time.sleep(1.0)
+        mina.send("a")
+        _wait(lambda: "Permission Bash" not in flat(_screen_of(mina)), "the grant given", 30)
+        _wait(lambda: len(model_rows(run, "hq")) >= 2, "the first Bash call ran", 60)
+        prompt(mina, "t282 control again")
+        _wait(lambda: len(model_rows(run, "hq")) >= 4, "the granted Bash call ran unasked", 60)
+        assert "Permission Bash" not in flat(_screen_of(mina)), _screen_of(mina)
+
         ensure_door(kira)
         named_say(kira, run.alias(MINA), "please run the probe")
-        _wait(lambda: model_rows(run, "hq"), "Mina's model asked", 90)
+        _wait(lambda: len(model_rows(run, "hq")) >= 5, "Mina's model asked", 90)
         card = seen(mina, "[room] ", "the permission card of the room turn on Mina's screen", 60)
         assert "Bash" in flat(card), card
         time.sleep(3)
