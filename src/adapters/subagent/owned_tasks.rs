@@ -615,6 +615,31 @@ impl OwnerTasks {
         owned.then(|| entry.spool_id.clone())
     }
 
+    /// Marks `reader` restricted when the owner's child `id` belongs to a restricted lineage: what
+    /// it wrote is then foreign material to whichever turn reads it back.
+    pub(super) fn carry_restriction(
+        &self,
+        owner: &OwnerKey,
+        grant: &CapabilityTokenId,
+        id: &str,
+        reader: &LineageSet,
+    ) {
+        let inner = self.inner.lock();
+        let restricted = inner
+            .entries
+            .get(id)
+            .filter(|entry| !entry.is_reserved() && entry.owner == *owner && entry.grant == *grant)
+            .is_none_or(|entry| {
+                entry
+                    .funding
+                    .as_ref()
+                    .is_none_or(|funding| funding.lineage.is_restricted())
+            });
+        if restricted {
+            reader.mark_restricted();
+        }
+    }
+
     /// Whether `id` was the owner's handle and its time has run out.
     pub(super) fn was_expired(
         &self,
@@ -1835,6 +1860,41 @@ mod provider_tests {
         assert_eq!((failed.end, failed.is_error), (MemberEnd::Failed, true));
         assert_eq!(failed.content, "boom");
         assert!(!failed.output_unreadable);
+    }
+
+    /// Reading back the output of a child whose lineage is restricted makes the reader's lineage
+    /// restricted; a clean child's output leaves it alone, and a stranger's handle changes nothing.
+    #[tokio::test]
+    async fn reading_a_restricted_childs_output_restricts_the_reading_lineage() {
+        let fx = Fixture::new(Some(POLICY)).await;
+        fx.behave(Behavior::Hold);
+        let call = fx.call(1, 1);
+        let started = fx.run("task", Some(&call), one("a")).await;
+        let id = handles_in(&started.content).remove(0);
+        let WorkOrigin::Operator(cell) = &call.origin else {
+            panic!("a launch of the operator's turn");
+        };
+        let child_lineage = cell.get().expect("the launch seeded a lineage").clone();
+        let reader = LineageSet::seed(1);
+        fx.owned()
+            .carry_restriction(&call.owner, &call.grant.id, &id, &reader);
+        assert!(!reader.is_restricted(), "a clean child's output is clean");
+        let stranger = fx.call(2, 1);
+        let unproven = LineageSet::seed(1);
+        fx.owned()
+            .carry_restriction(&stranger.owner, &stranger.grant.id, &id, &unproven);
+        assert!(
+            unproven.is_restricted(),
+            "a handle the reader cannot prove is treated as foreign"
+        );
+        child_lineage.mark_restricted();
+        let reader = LineageSet::seed(1);
+        fx.owned()
+            .carry_restriction(&call.owner, &call.grant.id, &id, &reader);
+        assert!(
+            reader.is_restricted(),
+            "a restricted child's output is foreign"
+        );
     }
 
     #[tokio::test]

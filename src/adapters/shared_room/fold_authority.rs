@@ -52,16 +52,28 @@ pub(super) struct Step {
     pub(super) member: Option<PeerId>,
 }
 
-/// The valid stratum-1 steps in causal order.
+/// The valid stratum-1 steps in the order the walk took them.
+///
+/// While every step has the one before it in its causal past the chain is totally ordered, the
+/// steps an entry has in its past are a prefix, and two binary searches answer where an entry
+/// stands. A chain with two steps that do not see each other (the fork of a succession, until
+/// the fold voids one branch) has no such prefix; its positions are found by linear scans.
 #[derive(Default)]
 pub(super) struct Chain {
     pub(super) steps: Vec<Step>,
+    unordered: bool,
 }
 
 impl Graph<'_> {
     /// The last step of `chain` in the causal past of `node`: the position of the state the
     /// entry was written under. `None` before any step.
     pub(super) fn chain_pos(&self, chain: &Chain, node: usize) -> Option<usize> {
+        if chain.unordered {
+            return chain
+                .steps
+                .iter()
+                .rposition(|step| self.seen_by(step.node, node));
+        }
         chain
             .steps
             .partition_point(|step| self.seen_by(step.node, node))
@@ -71,6 +83,12 @@ impl Graph<'_> {
     /// The first step of `chain` that has `node` in its causal past; every step between
     /// [`Self::chain_pos`] and it is concurrent with `node`.
     pub(super) fn reach(&self, chain: &Chain, node: usize) -> Option<usize> {
+        if chain.unordered {
+            return chain
+                .steps
+                .iter()
+                .position(|step| self.seen_by(node, step.node));
+        }
         let first = chain
             .steps
             .partition_point(|step| !self.seen_by(node, step.node));
@@ -134,9 +152,9 @@ impl MemberRec {
         }
         let head = &graph.nodes[at];
         let left = self.feed.is_some_and(|feed| {
-            leaves.leave_reach[feed]
-                .get(&head.feed)
-                .is_some_and(|&first| first <= head.seq)
+            leaves
+                .first_seen(graph, feed, head.feed)
+                .is_some_and(|first| first <= head.seq)
         });
         !left
     }
@@ -185,6 +203,7 @@ impl Walk {
 
     fn push_step(
         &mut self,
+        graph: &Graph<'_>,
         node: usize,
         effect: Effect,
         member: Option<PeerId>,
@@ -192,6 +211,11 @@ impl Walk {
     ) {
         let mut next = self.latest().clone();
         update(&mut next);
+        if let Some(last) = self.chain.steps.last()
+            && !graph.seen_by(last.node, node)
+        {
+            self.chain.unordered = true;
+        }
         self.chain.steps.push(Step {
             node,
             effect,
@@ -430,6 +454,23 @@ pub(super) fn walk(
             continue;
         }
         walked[node] = !matches!(this.body, Body::Leave);
+        // A feed no admitted membership stands on gets no table and no judgment here: its
+        // entries are void for want of a membership (a `leave` is judged with the members').
+        if multi
+            && this.feed != CREATOR_FEED
+            && !walk
+                .members
+                .iter()
+                .any(|member| member.feed == Some(this.feed))
+        {
+            if !matches!(this.body, Body::Leave) {
+                verdict[node] = void(
+                    VoidReason::NoMembership,
+                    Some(EntryHash::from_hash(graph.feeds[this.feed].membership)),
+                );
+            }
+            continue;
+        }
         let hash = graph.hash(node);
         let author = &this.entry.entry().author;
         let at = if multi {
@@ -454,7 +495,13 @@ pub(super) fn walk(
                     .active_member(graph, &leaves, &chosen.member, node)
                     .is_some()
                 {
-                    walk.push_step(node, Effect::Mediator, Some(chosen.member.clone()), |_| {});
+                    walk.push_step(
+                        graph,
+                        node,
+                        Effect::Mediator,
+                        Some(chosen.member.clone()),
+                        |_| {},
+                    );
                 } else {
                     verdict[node] = void(VoidReason::NotAMember, None);
                 }
@@ -498,7 +545,7 @@ pub(super) fn walk(
                     walk.terms_entry = hash;
                     walk.last_change = changed;
                     if multi {
-                        walk.push_step(node, Effect::Terms(changed), None, |_| {});
+                        walk.push_step(graph, node, Effect::Terms(changed), None, |_| {});
                     }
                 }
             }
@@ -596,6 +643,7 @@ pub(super) fn walk(
                 {
                     let membership = walk.members[member].membership(graph, set.room());
                     walk.push_step(
+                        graph,
                         node,
                         Effect::Appoint,
                         Some(target.member.clone()),
@@ -610,6 +658,7 @@ pub(super) fn walk(
             Body::CoopWithdraw(target) => {
                 if walk.state(at).coops.contains_key(&target.member) {
                     walk.push_step(
+                        graph,
                         node,
                         Effect::Withdraw,
                         Some(target.member.clone()),
@@ -630,15 +679,21 @@ pub(super) fn walk(
                     if let Some(former) = walk.active_member(graph, &leaves, &old, node) {
                         walk.members[former].ended_by = Some(node);
                     }
-                    walk.push_step(node, Effect::Succession, Some(named.clone()), |state| {
-                        state.former.push((old.clone(), node));
-                        state.creator = named.clone();
-                        state.coops.remove(&named);
-                    });
+                    walk.push_step(
+                        graph,
+                        node,
+                        Effect::Succession,
+                        Some(named.clone()),
+                        |state| {
+                            state.former.push((old.clone(), node));
+                            state.creator = named.clone();
+                            state.coops.remove(&named);
+                        },
+                    );
                 }
             }
             Body::Archive => {
-                walk.push_step(node, Effect::Archive, None, |state| {
+                walk.push_step(graph, node, Effect::Archive, None, |state| {
                     state.archived = Some(node);
                 });
                 if walk.archive.is_none() {
@@ -693,10 +748,18 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
             continue;
         }
         let author = &this.entry.entry().author;
-        let built_on = graph.reach.iter().any(|(&feed, table)| {
-            graph.feeds[feed].author != *author
-                && table[node]
-                    .is_some_and(|first| last_valid.get(&feed).is_some_and(|&last| last >= first))
+        // Whoever the entry itself names holds its role from the entry: that one's entries are
+        // no seal on it, or a creator could seal a rival succession with a key it chose.
+        let named = match &this.body {
+            Body::Succession(body) => Some(&body.successor),
+            Body::CoopAppoint(body) | Body::CoopWithdraw(body) => Some(&body.member),
+            _ => None,
+        };
+        let built_on = last_valid.iter().any(|(&feed, &last)| {
+            let builder = &graph.feeds[feed].author;
+            builder != author
+                && Some(builder) != named
+                && graph.table(feed)[node].is_some_and(|first| last >= first)
         });
         if !built_on {
             found.insert(
@@ -762,7 +825,11 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
     }
     // A member who becomes the creator at a `succession` cannot have left at the same time.
     for &node in &graph.leaves {
-        if !matches!(walked.verdict[node], EntryStatus::Valid) {
+        let admitted = walk
+            .members
+            .iter()
+            .any(|member| member.feed == Some(graph.nodes[node].feed));
+        if !admitted || !matches!(walked.verdict[node], EntryStatus::Valid) {
             continue;
         }
         let author = &graph.nodes[node].entry.entry().author;

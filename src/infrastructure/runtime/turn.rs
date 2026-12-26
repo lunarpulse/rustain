@@ -1233,6 +1233,12 @@ async fn run_turn_body(
     let mut context_tainted = context_tainted || route_taint;
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
+    // What the history already holds counts for the wake of the operator's own task as for any
+    // turn: a page fetched or a block delivered earlier is in this request.
+    if !foreign_taint && crate::domain::models::tool_output::rows_hold_foreign_material(&messages) {
+        foreign_taint = true;
+        context_tainted = true;
+    }
     if !foreign_taint && storage.tool_output_threshold().is_some() {
         foreign_taint = crate::domain::services::tool_output_offload::history_taints_context(
             storage.as_ref(),

@@ -1607,12 +1607,13 @@ fn load_heads(room_dir: &Path, feeds: &mut Feeds, room: &RoomId) -> Result<(), S
         let number = index + 1;
         let heads =
             verify_heads(line).map_err(|error| corrupt(HEADS_FILE, number, error.to_string()))?;
-        if heads.room() != room || !feeds.knows(heads.attester()) {
-            return Err(corrupt(
-                HEADS_FILE,
-                number,
-                "a statement of another room or of a stranger",
-            ));
+        if heads.room() != room {
+            return Err(corrupt(HEADS_FILE, number, "a statement of another room"));
+        }
+        // Written when its attester was a member by the fold; the fold may have changed since
+        // (a join a withdrawal voided). The statement then counts for nothing and is dropped.
+        if !feeds.knows(heads.attester()) {
+            continue;
         }
         feeds
             .set_mut()

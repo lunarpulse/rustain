@@ -82,7 +82,7 @@ fn the_chain_names_the_last_step_an_entry_saw_and_the_first_that_saw_it() {
         ],
     );
     let profile = Profile::for_genesis(V3).expect("profile 3");
-    let graph = Graph::build(&set, profile, true);
+    let graph = Graph::build(&set, profile);
     let walked = walk(&set, &graph, profile, true, &BTreeMap::new());
     let chain = &walked.walk.chain;
     let node = |entry: &VerifiedEntry| graph.by_hash[&entry.hash()];

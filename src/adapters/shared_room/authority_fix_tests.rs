@@ -3,10 +3,14 @@
 //! depend on file names, and the words and bounds of the writer. Each scenario with concurrent
 //! entries folds every arrival order and requires one projection.
 
+use std::collections::BTreeMap;
+
 use super::act::{authority_refusal, leave_refusal};
 use super::authority_tests::{Feed, Room3, V3, admit, coop_body, status_of, succession_body};
 use super::evidence::{HeadRef, sign_heads, verify_heads};
 use super::fold::{Phase, Role, Void};
+use super::fold_authority::{judge_members, violations, walk};
+use super::fold_graph::Graph;
 use super::join::inviter_may_sign;
 use super::local::RoomRefusal;
 use super::profile::Profile;
@@ -72,7 +76,7 @@ fn state_of(projection: &Projection, peer: &PeerId) -> MemberState {
 fn a_fork_of_a_succession_that_a_valid_authority_entry_built_on_does_not_undo_it() {
     let mut room = Room3::new();
     let (mut mina, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
-    let (joon, joon_invite, joon_join) = room.admit(&signer(3), "Joon");
+    let (mut joon, joon_invite, joon_join) = room.admit(&signer(3), "Joon");
     // Kira signs two different entries at one position: the succession and another.
     let succession = room
         .kira
@@ -82,9 +86,17 @@ fn a_fork_of_a_succession_that_a_valid_authority_entry_built_on_does_not_undo_it
         .build(&[], Kind::Chat, text("another entry at the same position"));
     room.kira.adopt(&succession);
     let appoint = mina.push(&[&succession], Kind::CoopAppoint, coop_body(&joon.peer()));
+    // The seal is a holder whose role does not come from the succession itself: Joon, whom the
+    // new creator appointed, invites Pearl. Mina's own entries do not seal her own succession.
+    let terms = room.terms.clone();
+    let (pearl_invite, _) = admit(&terms, &mut joon, &[&appoint], &signer(5), "Pearl");
     let base = [&mina_invite, &mina_join, &joon_invite, &joon_join];
 
-    let built_on = agreed(&room, &base, &[&succession, &second, &appoint]);
+    let built_on = agreed(
+        &room,
+        &base,
+        &[&succession, &second, &appoint, &pearl_invite],
+    );
     assert_eq!(built_on.creator(), &mina.peer());
     assert_eq!(status_of(&built_on, &succession), valid());
     assert_eq!(status_of(&built_on, &appoint), valid());
@@ -404,7 +416,7 @@ fn a_room_reopens_in_both_orders_of_the_files_of_a_successors_co_operator() {
 }
 
 #[test]
-fn a_withdrawn_co_operator_cannot_start_feeds_at_will() {
+fn a_withdrawn_co_operators_feeds_are_stored_but_cost_the_fold_nothing() {
     const JUNK: u8 = 20;
     let dir = tempfile::tempdir().expect("tempdir");
     let mut room = Room3::new();
@@ -414,54 +426,223 @@ fn a_withdrawn_co_operator_cannot_start_feeds_at_will() {
     let terms = room.terms.clone();
 
     let mut store = open_store(dir.path(), &room);
+    let mut all: Vec<VerifiedEntry> = Vec::new();
     for entry in [&mina_invite, &mina_join, &appoint, &withdraw] {
         store.ingest(entry.clone()).expect("ingests");
+        all.push(entry.clone());
     }
     // Mina, having seen the withdrawal, writes an invite and a join for every key she can make,
-    // and each of them writes a first entry.
-    let mut refused = 0;
+    // and each of them writes a first entry. A host stores what is structurally valid.
     for seed in 0..JUNK {
         let junk = signer(100 + seed);
         let deps = [&appoint, &withdraw];
         let (invite, join) = admit(&terms, &mut mina, &deps, &junk, "Nobody");
-        store
-            .ingest(invite)
-            .expect("an entry of a member is stored");
-        store
-            .ingest(join.clone())
-            .expect("an entry of a member is stored");
         let first = Feed::member(junk, &join).say(&[], "let me in");
-        if matches!(store.ingest(first), Err(StoreError::BadChain(_))) {
-            refused += 1;
+        for entry in [invite, join, first] {
+            store
+                .ingest(entry.clone())
+                .expect("a structurally valid entry is stored");
+            all.push(entry);
         }
     }
     assert_eq!(
-        refused, JUNK,
-        "no feed stands on a join the fold finds void"
+        store.projected().members().len(),
+        2,
+        "no junk key is a member"
     );
-    assert_eq!(store.feed_count(), 2, "only Kira's and Mina's feeds exist");
-    assert_eq!(store.projected().members().len(), 2);
 
-    // The honest case is unharmed: a valid join backs a feed.
+    // The fold builds a table for the feeds of the memberships it admitted, and for no other.
+    let refs: Vec<&VerifiedEntry> = all.iter().collect();
+    let set = set_of(&room.genesis, &refs);
+    let profile = Profile::for_genesis(V3).expect("profile 3");
+    let graph = Graph::build(&set, profile);
+    let mut walked = walk(&set, &graph, profile, true, &BTreeMap::new());
+    let _ = violations(&graph, &walked);
+    let _ = judge_members(&graph, &mut walked, true);
+    assert!(
+        graph.tables_made() <= 3,
+        "{} tables for {JUNK} junk feeds",
+        graph.tables_made()
+    );
+}
+
+/// Mina is cut off while Kira withdraws her; she confirms Pearl's join and Pearl posts. Every
+/// host stores Pearl's post, in whatever order it meets the withdrawal, and converges on one
+/// room in which Pearl is no member.
+#[test]
+fn a_feed_started_on_a_join_that_a_later_withdrawal_voids_is_still_stored_everywhere() {
     let mut room = Room3::new();
     let (mut mina, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
     let appoint = room.kira.appoint(&[], &mina.peer());
     let terms = room.terms.clone();
     let pearl = signer(5);
-    let (invite, join) = admit(&terms, &mut mina, &[&appoint], &pearl, "Pearl");
-    let first = Feed::member(pearl, &join).say(&[], "hello");
+    let (pearl_invite, pearl_join) = admit(&terms, &mut mina, &[&appoint], &pearl, "Pearl");
+    let mut pearl_feed = Feed::member(pearl.clone(), &pearl_join);
+    let first = pearl_feed.say(&[], "first post");
+    // The withdrawal does not know of any of it; Mina's next entry cites Pearl's head.
+    let withdraw = room.kira.withdraw(&[], &mina.peer());
+    let next = mina.push(&[&first], Kind::Chat, text("welcome"));
+    let rest = [
+        &mina_invite,
+        &mina_join,
+        &appoint,
+        &pearl_invite,
+        &pearl_join,
+        &first,
+        &next,
+    ];
+
+    let mut seen: Option<Projection> = None;
+    for at in 0..=rest.len() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_store(dir.path(), &room);
+        let mut order: Vec<&VerifiedEntry> = rest.to_vec();
+        order.insert(at, &withdraw);
+        for entry in order {
+            let arrival = store
+                .ingest(entry.clone())
+                .unwrap_or_else(|error| panic!("withdrawal at {at}: {error}"));
+            assert_ne!(arrival.arrival, Arrival::Repeat);
+        }
+        let projection = store.projected().clone();
+        match &seen {
+            None => seen = Some(projection),
+            Some(known) => assert_eq!(*known, projection, "withdrawal at {at}"),
+        }
+    }
+    let projection = seen.expect("an order");
+    assert!(
+        projection
+            .current_member(&pearl.identity().peer_id)
+            .is_none()
+    );
+    assert_eq!(
+        status_of(&projection, &first),
+        voided(VoidReason::NoMembership, &pearl_join)
+    );
+
+    // Pearl's head statement was kept while the join stood; the withdrawal then voids the join
+    // and the room still opens.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut store = open_store(dir.path(), &room);
-    for entry in [&mina_invite, &mina_join, &appoint, &invite, &join] {
+    for entry in rest {
         store.ingest(entry.clone()).expect("ingests");
     }
-    assert_eq!(
+    let head = HeadRef {
+        author: pearl_feed.peer(),
+        membership: *pearl_join.hash().as_hash(),
+        seq: first.entry().seq,
+        entry: first.hash(),
+    };
+    let statement = verify_heads(
+        sign_heads(&pearl, room.room(), vec![head], 7)
+            .expect("signs")
+            .as_bytes(),
+    )
+    .expect("verifies");
+    assert!(
         store
-            .ingest(first)
-            .expect("a valid join backs a feed")
-            .arrival,
-        Arrival::Stored
+            .record_heads(statement)
+            .expect("kept while Pearl is a member")
     );
+    store.ingest(withdraw.clone()).expect("ingests");
+    drop(store);
+    let reopened = RoomStore::open_verified(dir.path(), &room.room())
+        .expect("a statement of a key the fold no longer knows is dropped, not fatal");
+    assert!(!reopened.knows(&pearl_feed.peer()));
+}
+
+/// Two inviters race for the last place: one join is void for want of room, and the feed of its
+/// joiner is still stored on every host, in either order.
+#[test]
+fn the_feed_of_the_joiner_who_lost_the_last_place_is_stored_in_either_order() {
+    let mut room = Room3::new();
+    let mut kira_entries: Vec<VerifiedEntry> = Vec::new();
+    let (mut mina, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
+    let (mut joon, joon_invite, joon_join) = room.admit(&signer(3), "Joon");
+    kira_entries.extend([mina_invite, mina_join, joon_invite, joon_join]);
+    // Kira, Mina, Joon and twelve more: fifteen of sixteen places.
+    for seed in 0..12u8 {
+        let (_, invite, join) = room.admit(&signer(40 + seed), "Member");
+        kira_entries.extend([invite, join]);
+    }
+    let appoint_mina = room.kira.appoint(&[], &mina.peer());
+    let appoint_joon = room.kira.appoint(&[], &joon.peer());
+    kira_entries.extend([appoint_mina.clone(), appoint_joon.clone()]);
+    let terms = room.terms.clone();
+    let (a, b) = (signer(90), signer(91));
+    let (a_invite, a_join) = admit(&terms, &mut mina, &[&appoint_mina], &a, "A");
+    let (b_invite, b_join) = admit(&terms, &mut joon, &[&appoint_joon], &b, "B");
+    let a_first = Feed::member(a.clone(), &a_join).say(&[], "from A");
+    let b_first = Feed::member(b.clone(), &b_join).say(&[], "from B");
+    let a_chain = [a_invite, a_join, a_first];
+    let b_chain = [b_invite, b_join, b_first];
+
+    let mut seen: Option<Projection> = None;
+    for (first, second) in [(&a_chain, &b_chain), (&b_chain, &a_chain)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_store(dir.path(), &room);
+        for entry in kira_entries.iter().chain(first).chain(second) {
+            store
+                .ingest(entry.clone())
+                .expect("every entry is stored, the joiner who lost the place included");
+        }
+        let projection = store.projected().clone();
+        let joined = [&a, &b]
+            .iter()
+            .filter(|who| projection.current_member(&who.identity().peer_id).is_some())
+            .count();
+        assert_eq!(joined, 1, "one place was left");
+        match &seen {
+            None => seen = Some(projection),
+            Some(known) => assert_eq!(*known, projection),
+        }
+    }
+}
+
+// ── G-2: a former creator with one member key cannot take the room back ────────────────────
+
+#[test]
+fn a_former_creator_with_one_member_key_cannot_take_the_room_back() {
+    // The rival succession is re-signed at many clocks: another hash is another room order, and
+    // in about half of them the rival is the first of the two in room order.
+    for at_ms in 100u64..124 {
+        let mut room = Room3::new();
+        let (mut mina, mina_invite, mina_join) = room.admit(&signer(2), "Mina");
+        let (mut joon, joon_invite, joon_join) = room.admit(&signer(3), "Joon");
+        let (mut zed, zed_invite, zed_join) = room.admit(&signer(4), "Zed");
+        let succession = room
+            .kira
+            .build(&[], Kind::Succession, succession_body(&mina.peer()));
+        let rival = room
+            .kira
+            .build_at(at_ms, &[], Kind::Succession, succession_body(&zed.peer()));
+        room.kira.adopt(&succession);
+        let appoint = mina.push(&[&succession], Kind::CoopAppoint, coop_body(&joon.peer()));
+        let terms = room.terms.clone();
+        let (pearl_invite, _) = admit(&terms, &mut joon, &[&appoint], &signer(5), "Pearl");
+        // Zed, named by the rival, signs an appointment that cites it: a seal made of the very
+        // entry it seals.
+        let seal = zed.push(&[&rival], Kind::CoopAppoint, coop_body(&joon.peer()));
+        let base = [
+            &mina_invite,
+            &mina_join,
+            &joon_invite,
+            &joon_join,
+            &zed_invite,
+            &zed_join,
+        ];
+        let projection = agreed(
+            &room,
+            &base,
+            &[&succession, &rival, &appoint, &pearl_invite, &seal],
+        );
+        assert_eq!(projection.creator(), &mina.peer(), "clock {at_ms}");
+        assert_eq!(status_of(&projection, &succession), valid());
+        assert_ne!(status_of(&projection, &rival), valid(), "clock {at_ms}");
+        assert_ne!(status_of(&projection, &seal), valid());
+        assert_eq!(projection.role_of(&room.kira.peer()), None);
+    }
 }
 
 // ── F-13: the founder's own feed takes authority entries only while its membership stands ───

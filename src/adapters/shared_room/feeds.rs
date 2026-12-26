@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use super::fold::{EntryStatus, Projection, Role, SetError, VerifiedSet, fold};
+use super::fold::{Projection, Role, SetError, VerifiedSet, fold};
 use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
 use super::profile::Profile;
 use super::profile::{
@@ -344,14 +344,13 @@ impl Feeds {
 
     /// Whether the feed `key` stands on a join: `None` while the join its membership names is
     /// not held, `Some(true)` for a `join` that names the feed's author and, in a profile with
-    /// co-operators, that the fold finds valid; otherwise one by the creator.
+    /// one authority holder, is the creator's.
     fn backed(&self, key: &FeedKey) -> Option<bool> {
         let join = self.set.get(&EntryHash::from_hash(key.membership))?;
-        let standing = if self.multi {
-            self.standing().status(&join.hash()) == Some(EntryStatus::Valid)
-        } else {
-            join.entry().author == self.founder
-        };
+        // Whatever the fold makes of the join: its verdict changes as entries arrive (a
+        // withdrawal, an archive or a joiner for the last place can come later), and a host
+        // stores every structurally valid entry. What a feed costs the fold is bounded there.
+        let standing = self.multi || join.entry().author == self.founder;
         Some(
             join.entry().kind == Kind::Join
                 && standing
