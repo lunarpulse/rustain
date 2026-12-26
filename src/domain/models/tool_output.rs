@@ -41,6 +41,38 @@ pub fn result_taints_context(tool_name: &str, is_error: bool) -> bool {
             || (cfg!(feature = "web-fetch") && tool_name == "WebFetch"))
 }
 
+/// Whether the rows given to the provider already hold material the operator did not write,
+/// whatever the store says: a successful result of a tainting tool, or a block the host
+/// delivered for a peer, another session or a room (every line of such a block's body starts with
+/// `| `, so only the host's own header can open a line). The one block that is not foreign is the
+/// operator's own owned children's: its header names an owned child.
+pub fn rows_hold_foreign_material(messages: &[super::Message]) -> bool {
+    use std::collections::HashMap;
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for message in messages {
+        for tool in &message.tool_uses {
+            names.insert(tool.id.as_str(), tool.name.as_str());
+        }
+        let tainting_result = message.tool_results.iter().any(|result| {
+            names
+                .get(result.tool_use_id.as_str())
+                .is_some_and(|name| result_taints_context(name, result.is_error))
+        });
+        if tainting_result || message.content.lines().any(foreign_header) {
+            return true;
+        }
+    }
+    false
+}
+
+fn foreign_header(line: &str) -> bool {
+    if let Some(header) = line.strip_prefix("[peer message from ") {
+        let author = header.split(" | ").next().unwrap_or(header);
+        return !author.ends_with(" (owned child)");
+    }
+    line.starts_with("[room delivery ")
+}
+
 /// Results that never enter the store: the reader's own pages (a page must not recursively
 /// offload itself), and the `task` handoff and team-proposal results, whose operator-only
 /// frames and fields the model-visible read-back must never be able to recover.
@@ -468,5 +500,78 @@ mod tests {
             assert!(ReadRequest::parse(&bad).is_err(), "{bad}");
         }
         const { assert!(READ_PAGE_MAX_BYTES + 1024 <= READ_PAGE_ENCODED_CAP) };
+    }
+}
+
+#[cfg(test)]
+mod foreign_rows_tests {
+    use super::*;
+    use crate::domain::models::{Message, MessageRole, ToolResultMessage, ToolUseMessage};
+
+    fn user(content: &str) -> Message {
+        Message {
+            role: MessageRole::User,
+            content: content.to_owned(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }
+    }
+
+    #[test]
+    fn a_peer_session_or_room_block_is_foreign_and_the_operators_own_children_are_not() {
+        let own = "[conversation delivery conv.1.ab]\n[peer message from work_A-1 (owned child) | thread t | message m | text | mode Queue]\n| hello\n[end of peer message m]";
+        assert!(!rows_hold_foreign_material(&[user(own)]));
+        for foreign in [
+            "[peer message from kira (peer, unverified) | thread t | message m | text | mode Queue]",
+            "[peer message from local mina (peer, unverified) | thread t | message m | text | mode Queue]",
+            "[room delivery 00112233445566778899aabbccddeeff]\nsomething",
+        ] {
+            assert!(rows_hold_foreign_material(&[user(foreign)]), "{foreign}");
+        }
+        // A body line cannot pose as a header: it carries the `| ` prefix.
+        assert!(!rows_hold_foreign_material(&[user(
+            "| [peer message from x (peer, unverified) | thread"
+        )]));
+    }
+
+    #[cfg(feature = "web-fetch")]
+    #[test]
+    fn a_successful_result_of_a_tainting_tool_is_foreign_and_a_failed_one_is_not() {
+        let call = |id: &str, name: &str| {
+            let mut message = user("");
+            message.role = MessageRole::Assistant;
+            message.tool_uses.push(ToolUseMessage {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({}),
+            });
+            message
+        };
+        let result = |id: &str, is_error: bool| {
+            let mut message = user("");
+            message.tool_results.push(ToolResultMessage {
+                tool_use_id: id.into(),
+                content: "page".into(),
+                is_error,
+                images: vec![],
+            });
+            message
+        };
+        assert!(rows_hold_foreign_material(&[
+            call("1", "WebFetch"),
+            result("1", false)
+        ]));
+        assert!(!rows_hold_foreign_material(&[
+            call("1", "WebFetch"),
+            result("1", true)
+        ]));
+        assert!(!rows_hold_foreign_material(&[
+            call("1", "Read"),
+            result("1", false)
+        ]));
     }
 }
