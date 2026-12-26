@@ -376,6 +376,7 @@ impl RoomRequestHook {
                     id: BLOCK_ID,
                     block: block.rendered(),
                     marker: block.marker,
+                    own_results: false,
                 }),
                 reported: false,
             }),

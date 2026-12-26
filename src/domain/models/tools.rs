@@ -54,6 +54,10 @@ pub struct TaskCallContext {
     pub work: Option<std::sync::Arc<dyn crate::domain::ports::WorkEvents>>,
     /// The host's statement about background work for this batch (see [`ToolInvocation::background`]).
     pub background: Option<crate::domain::ports::BackgroundHost>,
+    /// The turn is the wake of the operator's own background task and nothing foreign has
+    /// entered it or its lineage: its approvals keep the operator's standing grants. Read only
+    /// together with an own-wake approval source.
+    pub operators_own_wake: bool,
 }
 
 /// Tracking info for an in-progress or completed tool call.

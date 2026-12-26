@@ -35,6 +35,9 @@ pub struct ConversationInjection {
     /// binds an exchange to the item only when the request's final message holds the
     /// whole `block`, so neither this token nor a peer's text can stand in for it.
     pub marker: String,
+    /// The block is exactly the staged group of the operator's own owned children's results:
+    /// nothing a peer, a session or a room wrote.
+    pub own_results: bool,
 }
 
 /// The receiving session's side of the paired conversation as the turn runtime
@@ -94,6 +97,13 @@ impl TakenBlock {
             hook: std::sync::Arc::clone(hook),
             injection: Some(injection),
         }
+    }
+
+    /// Whether the block holds only the operator's own owned children's results.
+    pub(crate) fn own_results(&self) -> bool {
+        self.injection
+            .as_ref()
+            .is_some_and(|taken| taken.own_results)
     }
 
     /// The id of the taken block.

@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -17,6 +17,9 @@ struct Counter {
     id: u64,
     limit: u32,
     remaining: parking_lot::Mutex<u32>,
+    /// Set once work of this lineage was launched from a turn that held material the operator
+    /// did not write. It never clears, and every set that shares this counter sees it.
+    restricted: AtomicBool,
 }
 
 /// A cloneable set of shared work counters. Clones share the same counters.
@@ -33,6 +36,7 @@ impl LineageSet {
             id: NEXT_COUNTER.fetch_add(1, Ordering::Relaxed),
             limit,
             remaining: parking_lot::Mutex::new(limit),
+            restricted: AtomicBool::new(false),
         });
         Self {
             counters: Arc::from(vec![counter]),
@@ -79,6 +83,23 @@ impl LineageSet {
                 counters: self.counters.clone(),
             })
             .collect())
+    }
+
+    /// Record that a turn holding foreign material started work of this lineage. Its results
+    /// are then no longer the operator's own, for this lineage and everything that descends from
+    /// it.
+    pub fn mark_restricted(&self) {
+        for counter in self.counters.iter() {
+            counter.restricted.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether any counter of the set was marked by [`Self::mark_restricted`].
+    #[must_use]
+    pub fn is_restricted(&self) -> bool {
+        self.counters
+            .iter()
+            .any(|counter| counter.restricted.load(Ordering::Acquire))
     }
 
     /// The fewest units left on any counter of the set.
@@ -208,6 +229,19 @@ mod tests {
             "the counter that could pay was not charged"
         );
         assert_eq!(poor.remaining(), 1);
+    }
+
+    #[test]
+    fn a_restricted_mark_follows_every_set_that_shares_a_counter() {
+        let root = LineageSet::seed(3);
+        let child = root.union(&LineageSet::seed(1));
+        assert!(!root.is_restricted() && !child.is_restricted());
+        child.mark_restricted();
+        assert!(root.is_restricted(), "the root shares the marked counter");
+        assert!(
+            !LineageSet::seed(3).is_restricted(),
+            "a new delegation starts clean"
+        );
     }
 
     #[test]

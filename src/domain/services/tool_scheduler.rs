@@ -527,7 +527,10 @@ impl ToolScheduler {
                         risk,
                         server_id.as_deref(),
                         path_hint.as_deref(),
-                        provenance == crate::domain::models::ProvenanceTag::SelfOriginated,
+                        provenance == crate::domain::models::ProvenanceTag::SelfOriginated
+                            && !(task_context.operators_own_wake
+                                && source.is_operators_own_wake()
+                                && !hooks.as_ref().is_some_and(|h| h.tainted())),
                     )
                     .await;
 
@@ -1732,6 +1735,123 @@ mod tests {
         cancel.cancel();
         let terminal = task.await.unwrap();
         assert!(matches!(terminal.as_slice(), [ToolCall::Cancelled { .. }]));
+    }
+
+    /// The wake of the operator's own background task keeps the operator's standing grants, and
+    /// every way a turn can stop being that asks again.
+    #[tokio::test]
+    async fn the_operators_own_wake_rides_a_standing_grant_until_something_foreign_enters() {
+        use crate::domain::models::conversation_delivery::LocalPrincipal;
+        use crate::domain::models::{ApprovalOutcome, PermissionResolution, TaskCallContext};
+        let owned = ApprovalSource::LocalSession {
+            conversation_id: "c".into(),
+            principal: LocalPrincipal::parse("owned-tab1").unwrap(),
+        };
+        let session = ApprovalSource::LocalSession {
+            conversation_id: "c".into(),
+            principal: LocalPrincipal::parse("session-aa").unwrap(),
+        };
+        // (name, source, the turn says own wake, the hooks saw taint, runs without a card)
+        let cases = [
+            ("own wake", owned.clone(), true, false, true),
+            (
+                "something foreign entered the turn or the lineage",
+                owned.clone(),
+                false,
+                false,
+                false,
+            ),
+            (
+                "taint arrived after the batch was fixed",
+                owned.clone(),
+                true,
+                true,
+                false,
+            ),
+            ("another session's wake", session, true, false, false),
+        ];
+        for (name, source, own_wake, hooks_tainted, runs) in cases {
+            let approval =
+                ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+            let (granted, _rx) = approval
+                .request(
+                    ApprovalSource::ForegroundTurn {
+                        conversation_id: "c".into(),
+                    },
+                    "Bash".into(),
+                    serde_json::json!({"command": "mine"}),
+                    crate::domain::models::ToolRisk::Elevated,
+                    None,
+                    None,
+                )
+                .await;
+            approval
+                .resolve(
+                    &granted.expect("a card"),
+                    ApprovalOutcome::AlwaysTool {
+                        tool_name: "Bash".into(),
+                    },
+                    PermissionResolution::Operator,
+                )
+                .await;
+            let scheduler = ToolScheduler::new(
+                Arc::new(MockSecurity {
+                    mode: crate::domain::models::PermissionMode::Yolo,
+                }),
+                Arc::new(MockToolSet {
+                    parallel_safe: false,
+                    delay_ms: 0,
+                }),
+                approval,
+                16,
+            );
+            let mut transitions = scheduler.subscribe();
+            let hooks = TurnHooks::new(Scripted::new(&[]));
+            if hooks_tainted {
+                hooks.note_taint();
+            }
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn({
+                let (scheduler, cancel, hooks) = (scheduler.clone(), cancel.clone(), hooks.clone());
+                async move {
+                    scheduler
+                        .schedule_with_provenance_and_restriction_until(
+                            source,
+                            vec![ToolCallRequest {
+                                id: "call".into(),
+                                tool_name: "Bash".into(),
+                                input: serde_json::json!({"command": "theirs"}),
+                            }],
+                            cancel,
+                            None,
+                            None,
+                            crate::domain::models::ProvenanceTag::SelfOriginated,
+                            None,
+                            None,
+                            TaskCallContext {
+                                operators_own_wake: own_wake,
+                                ..Default::default()
+                            },
+                            Some(&hooks),
+                        )
+                        .await
+                }
+            });
+            let asked = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match transitions.recv().await.expect("transition").call {
+                        ToolCall::AwaitingApproval { .. } => return true,
+                        ToolCall::Success { .. } => return false,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: neither a card nor a result"));
+            assert_eq!(asked, !runs, "{name}");
+            cancel.cancel();
+            let _ = task.await;
+        }
     }
 
     // ---- Story 23.2b: the operator's tool-call hook phases ---------------------------------

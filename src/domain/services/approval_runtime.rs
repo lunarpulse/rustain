@@ -417,7 +417,7 @@ impl ApprovalRuntime {
         tainted: bool,
     ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
         use crate::domain::models::invocation_fingerprint::InvocationFingerprint;
-        let restricted = tainted || source.from_other_party();
+        let restricted = tainted || (source.from_other_party() && !source.is_operators_own_wake());
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).
@@ -1835,6 +1835,63 @@ mod tests {
         assert!(own.is_none(), "an untainted subagent rides the policy");
         let (tainted, _rx) = call(true).await;
         assert!(tainted.is_some(), "a tainted subagent asks");
+    }
+
+    /// The operator's own background results' wake rides the operator's grants; the same wake
+    /// asks once the turn is tainted, and no other party's turn gets this.
+    #[tokio::test]
+    async fn the_operators_own_wake_rides_a_standing_grant_unless_the_turn_is_tainted() {
+        use crate::domain::models::conversation_delivery::LocalPrincipal;
+        let own = ApprovalSource::ForegroundTurn {
+            conversation_id: "c".into(),
+        };
+        let owned = ApprovalSource::LocalSession {
+            conversation_id: "c".into(),
+            principal: LocalPrincipal::parse("owned-tab1").unwrap(),
+        };
+        assert!(owned.is_operators_own_wake());
+        let session = ApprovalSource::LocalSession {
+            conversation_id: "c".into(),
+            principal: LocalPrincipal::parse("session-aa").unwrap(),
+        };
+        assert!(!session.is_operators_own_wake());
+        for (source, tainted, asks) in [
+            (owned.clone(), false, false),
+            (owned, true, true),
+            (session, false, true),
+        ] {
+            let rt = make_runtime();
+            let (granted, _rx) = rt
+                .request(
+                    own.clone(),
+                    "Bash".into(),
+                    serde_json::json!({"command": "mine"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                )
+                .await;
+            rt.resolve(
+                &granted.unwrap(),
+                ApprovalOutcome::AlwaysTool {
+                    tool_name: "Bash".into(),
+                },
+                PermissionResolution::Operator,
+            )
+            .await;
+            let (id, _rx) = rt
+                .request_tainted(
+                    source.clone(),
+                    "Bash".into(),
+                    serde_json::json!({"command": "next"}),
+                    ToolRisk::Elevated,
+                    None,
+                    None,
+                    tainted,
+                )
+                .await;
+            assert_eq!(id.is_some(), asks, "{source:?} tainted={tainted}");
+        }
     }
 
     /// A pending call of another party is not swept by a grant given afterwards.

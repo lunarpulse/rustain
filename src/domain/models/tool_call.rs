@@ -112,6 +112,13 @@ impl ApprovalSource {
         )
     }
 
+    /// The wake the operator's own background tasks started (27.2): their results, not another
+    /// party's text. Standing grants of the operator still answer it unless something foreign
+    /// entered the turn or the lineage.
+    pub fn is_operators_own_wake(&self) -> bool {
+        matches!(self, Self::LocalSession { principal, .. } if principal.is_owned())
+    }
+
     pub fn policy_principal(&self) -> Option<&PolicyPrincipal> {
         match self {
             Self::RemotePeer { principal, .. } => principal.as_ref(),

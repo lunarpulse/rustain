@@ -1661,7 +1661,12 @@ impl ConversationReceiver {
         };
         block.push_str(&parts.join("\n\n"));
         state.taken.insert(id, items.iter().map(key_of).collect());
-        ConversationInjection { id, block, marker }
+        ConversationInjection {
+            id,
+            block,
+            marker,
+            own_results: false,
+        }
     }
 
     /// The pairing with `peer` was revoked at `generation`: refuse its pending
@@ -1842,7 +1847,10 @@ impl ConversationReceiver {
             }
             let staged = state.staged.take().expect("checked above");
             if can_prove_acceptance {
-                return Some(staged.injection);
+                return Some(ConversationInjection {
+                    own_results: staged.owned.is_some(),
+                    ..staged.injection
+                });
             }
             for key in state.taken.remove(&staged.injection.id).unwrap_or_default() {
                 let _ = state

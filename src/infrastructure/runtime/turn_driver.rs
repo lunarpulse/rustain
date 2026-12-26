@@ -874,7 +874,14 @@ impl LocalTurnDriver {
         // bundle, so an unguarded read would keep every later turn tainted by
         // a bundle that was never injected into it.
         // A wake's input is the foreign material itself: the whole turn is self-originated.
-        let context_tainted = wake.is_some() || context_taint_for_turn(state);
+        // The wake of the operator's own background task is the one exception here: its input
+        // is its owned children's results, which the turn itself judges (`foreign_taint`).
+        let context_tainted = wake.as_ref().is_some_and(|wake| {
+            !matches!(
+                &wake.origin,
+                TurnOrigin::LocalSession { principal } if principal.is_owned()
+            )
+        }) || context_taint_for_turn(state);
 
         let all_tool_defs = tools.available_tools();
         let persona_prompt = persona.system_prompt(workspace_path);
