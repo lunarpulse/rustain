@@ -852,6 +852,13 @@ impl RoomOps for StoreOps {
                     }
                     RoomOp::Pull(pull) => self.sync.serve(room, version, from, pull).await,
                     RoomOp::Heads { statement } => self.sync.on_heads(from, room, statement).await,
+                    RoomOp::Fetch { hash } => self.sync.on_fetch(from, room, version, hash).await,
+                    RoomOp::Body {
+                        hash,
+                        seq,
+                        last,
+                        bytes,
+                    } => self.sync.on_body(from, room, hash, seq, last, bytes).await,
                     _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
                 }
             }

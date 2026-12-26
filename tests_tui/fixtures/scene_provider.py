@@ -476,6 +476,13 @@ _PEER_REF = re.compile(r"\{\{peer_ref(?::([^}]*))?\}\}")
 # `{{echoed_ref:MARKER}}`: the THREAD/MESSAGE the scene's own earlier assistant text wrote down
 # after MARKER (a model that noted an id in its text, since a block rides one request only).
 _ECHOED_REF = re.compile(r"\{\{echoed_ref:([^}]*)\}\}")
+# `{{item_label}}` / `{{contribution_label}}`: the label of an item (`#4f2a`) or a contribution
+# (`C9b3c`) as the request shows it: in the operator's words, or in a result an earlier tool call
+# returned. The newest one wins; unbound, the placeholder stays and the product refuses it.
+_ITEM_LABEL = re.compile(r"\{\{item_label\}\}")
+_CONTRIBUTION_LABEL = re.compile(r"\{\{contribution_label\}\}")
+_ITEM_SEEN = re.compile(r"#[0-9a-f]{4,12}\b")
+_CONTRIBUTION_SEEN = re.compile(r"\bC[0-9a-f]{4,12}\b")
 
 
 def _peer_blocks(request_text: str) -> list[dict]:
@@ -504,8 +511,16 @@ def _bind_peer_refs(turn: dict, request_text: str) -> dict:
         found = re.findall(re.escape(match.group(1)) + r" (t-[0-9a-f]+/m-[0-9a-f]+)", request_text)
         return found[-1] if found else match.group(0)
 
+    def newest(pattern: "re.Pattern[str]"):
+        def resolve_label(match: "re.Match[str]") -> str:
+            found = pattern.findall(request_text)
+            return found[-1] if found else match.group(0)
+        return resolve_label
+
     def bind(text: str) -> str:
-        return _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text))
+        text = _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text))
+        text = _ITEM_LABEL.sub(newest(_ITEM_SEEN), text)
+        return _CONTRIBUTION_LABEL.sub(newest(_CONTRIBUTION_SEEN), text)
 
     def walk(value):
         if isinstance(value, str):

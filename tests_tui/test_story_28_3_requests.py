@@ -1,0 +1,220 @@
+"""Story 28.3: the work of the room, done by real model turns through the real daemons.
+
+Every action of the `room_work` tool (`post_item`, `take`, `contribute`, `read`) is called by a
+scripted model of a real turn on a real daemon (the operator types the prompt into the
+control-centre PTY; the scene provider answers with the tool call), and what each call did is
+read where another member would read it: on another member's screen. The body of a
+contribution is carried between two daemons over the relay and checked against its hash before
+anything shows it.
+
+The world: Kira (docs, creator), Mina (dev), Joon (test); three daemons over the loopback relay.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from pathlib import Path
+
+import harness
+from room_support import (
+    ENTER, ESC, JOON, KIRA, MARK, MINA, _screen_of, _wait, ensure_door, flat, seen,
+    short_root,
+)  # noqa: F401  (`short_root` is a fixture)
+from test_story_28_2_talk import room_of_three, scenario as talk_scenario
+
+CTRL_X = "\x18"
+
+OK_USAGE = {"input_tokens": 10, "output_tokens": 2}
+
+TITLE = "TITLE-283 make the parser faster"
+BODY = ("REPORT-BODY-283 all 14 cases pass; the parser is 3x faster.\n" * 40).encode()
+SUMMARY = "SUMMARY-283 the benchmark report"
+
+
+def tool_turn(expect, input_):
+    return {"expect": expect, "stop_reason": "tool_use", "usage": OK_USAGE,
+            "content": [{"type": "tool_use", "name": "room_work", "input": input_}]}
+
+
+def text_turn(expect, text):
+    return {"expect": expect, "stop_reason": "end_turn", "usage": OK_USAGE,
+            "content": [{"type": "text", "text": text}]}
+
+
+def work_scene(personas, needles=None):
+    doc = {"scene": "28-3", "personas": {
+        "srv": {"turns": []}, "hq": {"turns": []}, "hq2": {"turns": []},
+        **{name: {"turns": turns} for name, turns in personas.items()}}}
+    if needles:
+        doc["request_observations"] = {"needles": needles}
+    return doc
+
+
+def artifact_id() -> str:
+    return hashlib.sha256(BODY).hexdigest()
+
+
+def seed_artifact(workspace: Path, body: bytes = BODY) -> str:
+    """A report artifact in the world's own store, as a spoke of its agent would have left it."""
+    ident = hashlib.sha256(body).hexdigest()
+    directory = workspace / ".rustain" / "artifacts" / ident
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "body").write_bytes(body)
+    (directory / "meta.json").write_text(json.dumps({
+        "id": ident, "kind": "evidence", "producer": "agent-283", "content_hash": ident,
+        "authority": [0] * 32, "provenance": [], "depends_on": [], "review": None,
+        "host": {"host_id": "host-283", "workspace_id": "ws-283"}}))
+    return ident
+
+
+def model_rows(run, persona):
+    return [row for row in run.stub.rows() if row.get("persona") == persona and row.get("turn")]
+
+
+def leave_door(tui):
+    """Escape until the room door is gone (a sheet inside it takes its own Esc first)."""
+    for _ in range(5):
+        if "Inspector:" not in flat(_screen_of(tui)):
+            return
+        tui.send(ESC)
+        time.sleep(0.6)
+    assert "Inspector:" not in flat(_screen_of(tui)), _screen_of(tui)
+
+
+def prompt(tui, text: str):
+    """The operator types a prompt for its own agent, with the room door closed."""
+    leave_door(tui)
+    harness.send_pty_command(tui, text)
+
+
+def allow(tui, tool: str, what: str, wait: float = 90):
+    """The Elevated card of a model's call of `tool`: it names the tool, and one `y` allows that
+    call once (after the card's inert interval)."""
+    try:
+        seen(tui, f"Permission {tool}", f"the card of {what}", min(wait, 20))
+    except AssertionError:
+        # A card that arrives counted and not focused is opened from the Needs-you list.
+        for _ in range(8):
+            tui.send(CTRL_X)
+            time.sleep(0.3)
+            tui.send("q")
+            time.sleep(1.5)
+            if "Needs you ›" in flat(_screen_of(tui)):
+                tui.send(ENTER)
+                break
+            tui.send(ESC)
+            time.sleep(0.4)
+        seen(tui, "Decision: Permission", f"the card of {what}", wait)
+    seen(tui, "[y] Allow", f"the rail of {what}", wait)
+    time.sleep(1.0)
+    tui.send("y")
+    _wait(lambda: f"Permission {tool}" not in flat(_screen_of(tui)), f"{what} answered", 30)
+
+
+def ask(tui, text: str, tool: str, what: str, wait: float = 90):
+    """The operator's prompt, and the card of the call it makes, allowed."""
+    prompt(tui, text)
+    allow(tui, tool, what, wait)
+
+
+def label_after(tui, prefix: str, pattern: str, what: str, timeout=60.0) -> str:
+    def found():
+        match = re.search(prefix + r"[^\n]*?(" + pattern + ")", flat(_screen_of(tui)))
+        return match.group(1) if match else None
+    return _wait(found, what, timeout)
+
+
+def work_line(tui, needle: str, what: str, timeout=90.0) -> str:
+    """The Work line of the room sheet, read from a fresh door each time until it says `needle`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ensure_door(tui)
+        shown = flat(_screen_of(tui))
+        if needle in shown:
+            return shown
+        leave_door(tui)
+        time.sleep(2)
+    raise AssertionError(f"{what}: {needle!r} never showed:\n{_screen_of(tui)}")
+
+
+@MARK
+def test_every_work_action_by_a_real_model_turn_reaches_the_other_members(monkeypatch, short_root):
+    """Kira's model posts an item, Mina's takes it and contributes a report, and Kira's reads
+    the body: each call is a real turn on a real daemon, and Joon's or Kira's screen shows it."""
+    doc = work_scene({
+        "srv": [
+            tool_turn("t283 post it", {"action": "post_item", "domain": "dev", "title": TITLE}),
+            text_turn("Posted item", "Posted."),
+            tool_turn("t283 read it", {"action": "read", "contribution": "{{contribution_label}}"}),
+            text_turn("REPORT-BODY-283", "Read."),
+        ],
+        "hq": [
+            tool_turn("t283 take it", {"action": "take", "item": "{{item_label}}"}),
+            text_turn("Took item", "Taken."),
+            tool_turn("t283 contribute it", {
+                "action": "contribute", "item": "{{item_label}}", "artifact": artifact_id(),
+                "summary": SUMMARY, "product": "report"}),
+            text_turn("Contributed C", "Contributed."),
+        ],
+    }, needles={"body": "REPORT-BODY-283"})
+    with talk_scenario(monkeypatch, short_root, "work-actions", scene_doc=doc) as run:
+        seed_artifact(run.world(MINA).ws)
+        writers = room_of_three(run)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+
+        # post_item: Kira's model posts it; Joon, who did nothing, reads it in his room.
+        ask(kira, "t283 post it", "room_work", "the post_item call")
+        work_line(joon, "dev open", "the posted item on Joon's screen")
+        label = label_after(joon, "Work", r"#[0-9a-f]{4,}", "the item's label on Joon's screen")
+        leave_door(joon)
+
+        # take: Mina's model takes it; Kira reads the holder.
+        ask(mina, f"t283 take it {label}", "room_work", "the take call")
+        work_line(kira, f"{label} dev taken", "the take on Kira's screen")
+        leave_door(kira)
+
+        # contribute: Mina's model hands in the stored report; Joon's record names the marker.
+        ask(mina, f"t283 contribute it {label}", "room_work", "the contribute call")
+        ensure_door(joon)
+        shown = seen(joon, f"contributed to {label} (report)", "the contribution on Joon's screen", 120)
+        assert "not fetched" in flat(shown), shown
+        assert SUMMARY in flat(shown), shown
+
+        # The body crosses the relay from Mina's daemon to Joon's and is checked against its
+        # hash before anything shows it.
+        joon.send("j")
+        time.sleep(0.5)
+        for _ in range(12):
+            if "[Enter] Fetch body" in flat(_screen_of(joon)):
+                break
+            joon.send("j")
+            time.sleep(0.4)
+        joon.send(ENTER)
+        seen(joon, "Body matches its hash", "the fetched body on Joon's screen", 120)
+        data = Path(run.world(JOON).env["RUSTAIN_DATA_DIR"])
+        digests = {path.name for path in data.glob("shared-rooms/*/bodies/*")}
+        assert hashlib.sha256(BODY).hexdigest() in digests, digests
+
+        # read: Kira fetches too (so her host holds it), then her model reads it by its label.
+        ensure_door(kira)
+        seen(kira, f"contributed to {label} (report)", "the contribution on Kira's screen", 120)
+        kira.send("j")
+        for _ in range(12):
+            if "[Enter] Fetch body" in flat(_screen_of(kira)):
+                break
+            kira.send("j")
+            time.sleep(0.4)
+        kira.send(ENTER)
+        seen(kira, "Body matches its hash", "the fetched body on Kira's screen", 120)
+        kira.send(ENTER)
+        reader = seen(kira, "Contribution C", "the reader of the body", 30)
+        code = re.search(r"Contribution (C[0-9a-f]{4,})", flat(reader))
+        assert code, reader
+        ask(kira, f"t283 read it {code.group(1)}", "room_work", "the read call")
+        rows = _wait(lambda: len(model_rows(run, "srv")) >= 4 and model_rows(run, "srv"),
+                     "Kira's model read the body", 90)
+        needles = rows[3]["request_observations"]["needle_present"]
+        assert needles["body"] is True, rows[3]
+        assert not model_rows(run, "hq2"), "Joon's model was never asked"

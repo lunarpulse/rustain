@@ -302,21 +302,22 @@ fn admit_one(
 // ── the profile ──────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn this_build_serves_versions_one_to_four_and_creates_rooms_at_the_newest() {
-    assert_eq!(Profile::HIGHEST_VERSION, 4);
-    for version in 1..=4 {
+fn this_build_serves_versions_one_to_five_and_creates_rooms_at_the_newest() {
+    assert_eq!(Profile::HIGHEST_VERSION, 5);
+    for version in 1..=5 {
         assert_eq!(
             Profile::for_genesis(version).expect("served").version(),
             version
         );
     }
-    assert_eq!(Profile::SUPPORTED, [1, 2, 3, 4]);
+    assert_eq!(Profile::SUPPORTED, [1, 2, 3, 4, 5]);
     assert_eq!(
-        Profile::for_genesis(5).unwrap_err(),
-        ObjectError::UnsupportedVersion(5)
+        Profile::for_genesis(6).unwrap_err(),
+        ObjectError::UnsupportedVersion(6)
     );
-    // The newest profile is the talking room that outlives its creator.
-    let newest = Profile::for_genesis(4).expect("served");
+    // The newest profile has the kinds of the talking room and of the room that outlives its
+    // creator.
+    let newest = Profile::for_genesis(5).expect("served");
     for kind in Profile::for_genesis(2)
         .expect("served")
         .kinds()

@@ -46,6 +46,8 @@ fn op_name(op: &RoomOp) -> &'static str {
         RoomOp::Pull(_) => "pull",
         RoomOp::Entries { .. } => "entries",
         RoomOp::Push { .. } => "push",
+        RoomOp::Fetch { .. } => "fetch",
+        RoomOp::Body { .. } => "body",
     }
 }
 
@@ -2317,8 +2319,8 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
 
     assert_eq!(
-        hint(text_of(&to, &room, 5, &["invite"])).map(|found| (found.room, found.version)),
-        Some((room, 5))
+        hint(text_of(&to, &room, 6, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 6))
     );
     assert_eq!(
         hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),

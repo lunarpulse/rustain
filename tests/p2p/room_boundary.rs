@@ -49,6 +49,10 @@ use tokio_util::sync::CancellationToken;
 #[path = "room_wire.rs"]
 mod room_wire;
 
+// The work of the room (Story 28.3) between real hosts.
+#[path = "room_work.rs"]
+mod room_work;
+
 const NOW_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -3192,7 +3196,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 5);
+        let text = newer_text(&server.id, room, 6);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3203,7 +3207,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 5)],
+            vec![(peer_of(PAT), room, 6)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");
@@ -3239,6 +3243,8 @@ mod outlives {
 
     /// The newest profile: the talking room that outlives its creator.
     const V4: u16 = 4;
+    /// The newest profile: the work of the room on top of everything of version 4.
+    const V5: u16 = 5;
     const PEARL: u8 = 33;
     const OTHER: u8 = 99;
     /// What a room of the co-operator profile says of one entry.
@@ -3554,6 +3560,7 @@ mod outlives {
                         "session-kira",
                         RoomAction::Mediator {
                             member: peer_of(JOON),
+                            item: None,
                         },
                     )
                     .expect("the creator names a mediator");
@@ -3589,6 +3596,7 @@ mod outlives {
                     "session-mina",
                     RoomAction::Mediator {
                         member: peer_of(MINA),
+                        item: None,
                     },
                 )
                 .expect("the creator the room has now names the mediator");
@@ -4241,8 +4249,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, V4);
-        let profile = Profile::for_genesis(V4).expect("version 3");
+        assert_eq!(Profile::HIGHEST_VERSION, V5);
+        let profile = Profile::for_genesis(V5).expect("version 5");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

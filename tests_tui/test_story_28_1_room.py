@@ -518,6 +518,7 @@ def test_leave(monkeypatch, short_root):
         assert "zzz" not in flat(_screen_of(mina)), "a read-only copy took a draft"
 
         # Kira's next post reaches Joon and never Mina.
+        fold_members(kira)  # the record rows need the room the members block took
         say(kira, "after the leave")
         seen(kira, "after the leave", "Kira's own post")
         ensure_door(joon)

@@ -85,6 +85,27 @@ pub(super) enum Expect {
     Share {
         entries: Vec<EntryHash>,
     },
+    /// Post items to the Work block.
+    Items,
+    /// Release the item this agent holds.
+    Release,
+    /// Name a mediator, for the room or for one item.
+    Mediator,
+    /// Fetch the body of this contribution.
+    Fetch {
+        entry: EntryHash,
+    },
+    /// Stop fetching a body.
+    Cancel,
+    /// The text of this body, which the host answers with a `RoomBody` frame, or refuses.
+    Body {
+        entry: EntryHash,
+    },
+    /// The opener's answer to a proposal to close a discussion.
+    Discussion {
+        kept: bool,
+        proposal: EntryHash,
+    },
 }
 
 /// A change the operator asked for that waits for its confirmation card.
@@ -489,6 +510,13 @@ impl RoomDoor {
 
     /// `Enter` on the record: fold or open the catch-up card; a post has nothing to open.
     pub(super) fn open_selected(&mut self) {
+        let on_work = match &self.room {
+            Room::In(view) => self.cursor.selected_contribution(view).is_some(),
+            _ => false,
+        };
+        if on_work {
+            return self.open_contribution();
+        }
         let done = match &self.room {
             Room::In(view) => self.cursor.toggle_card(view),
             _ => false,
@@ -516,6 +544,10 @@ impl RoomDoor {
         let Room::In(view) = &self.room else {
             return self.say_refusal();
         };
+        if let Some(work) = self.cursor.selected_contribution(view) {
+            let entry = work.entry;
+            return self.share_contribution(&entry);
+        }
         let target = self.cursor.share_target(view);
         if target.is_empty() {
             self.notice = Some(Notice::Plain(
@@ -560,7 +592,11 @@ impl RoomDoor {
             (Expect::Leave | Expect::Remove | Expect::Coop, Some(reason)) => {
                 self.notice = Some(Notice::Refused(reason));
             }
-            _ => {}
+            (expected, refused) => {
+                if !self.work_answered(expected, refused) {
+                    self.fetch_answered(expected, refused);
+                }
+            }
         }
     }
 }

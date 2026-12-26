@@ -139,7 +139,11 @@ impl DecisionKind {
             | Self::Pair
             | Self::PeerMessage
             | Self::Fork => Context::DecisionConfirm,
-            Self::RoomsOn | Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => Context::RoomsOn,
+            Self::RoomsOn
+            | Self::RoomsOff
+            | Self::RoomLeave
+            | Self::RoomRemove
+            | Self::RoomProposal => Context::RoomsOn,
             Self::RoomInvite => Context::RoomInvite,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
@@ -554,7 +558,8 @@ impl DecisionKind {
             Self::PeerMessage => peer_message_rail(),
             Self::RoomsOn => super::room::rooms_on_rail(),
             Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => super::room::confirm_rail(self),
-            Self::RoomInvite | Self::RoomProposal => vec![(
+            Self::RoomProposal => super::room_proposal::rail(false),
+            Self::RoomInvite => vec![(
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
             )],
@@ -672,7 +677,9 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::RoomConfirm(payload) => {
                 super::room::confirm_rail_of(payload, item.kind)
             }
-            DecisionSubject::RoomProposal(_) => item.kind.rail(),
+            DecisionSubject::RoomProposal(payload) => {
+                super::room_proposal::rail(payload.facts.item.is_some())
+            }
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind

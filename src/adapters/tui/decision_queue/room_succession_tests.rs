@@ -79,6 +79,9 @@ fn creator_view() -> RoomView {
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),
+        notice: None,
+        items: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 

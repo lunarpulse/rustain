@@ -467,7 +467,10 @@ fn the_mediator_names_summarises_and_proposes_and_the_creator_changes_it() {
         room.host.apply(
             &Talk::lease(),
             room.session,
-            RoomAction::Mediator { member: outsider }
+            RoomAction::Mediator {
+                member: outsider,
+                item: None,
+            }
         ),
         Err(RoomRefusal::NameNotMember)
     );
@@ -478,6 +481,7 @@ fn the_mediator_names_summarises_and_proposes_and_the_creator_changes_it() {
             room.session,
             RoomAction::Mediator {
                 member: mina.clone(),
+                item: None,
             },
         )
         .expect("the creator selects the mediator");
@@ -538,7 +542,10 @@ fn a_member_that_is_not_the_mediator_cannot_summarise_or_propose_or_select() {
         room.host.apply(
             &Talk::lease(),
             room.session,
-            RoomAction::Mediator { member: mina }
+            RoomAction::Mediator {
+                member: mina,
+                item: None,
+            }
         ),
         Err(RoomRefusal::NotCreator)
     );

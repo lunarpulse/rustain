@@ -47,14 +47,19 @@ const MERGED: Edition = Edition {
     version: 4,
 };
 
-fn descriptor_at(role: &str, version: u16) -> MemberDescriptor {
+pub(super) fn descriptor_at(role: &str, version: u16) -> MemberDescriptor {
     MemberDescriptor {
         supported_versions: vec![1, version],
         ..descriptor(role)
     }
 }
 
-fn create_at(data: &Path, session: &str, creator: &AgentSigner, version: u16) -> VerifiedEntry {
+pub(super) fn create_at(
+    data: &Path,
+    session: &str,
+    creator: &AgentSigner,
+    version: u16,
+) -> VerifiedEntry {
     let body = GenesisBody {
         name: "Docs room".to_owned(),
         topic: "ship the docs".to_owned(),
@@ -88,7 +93,7 @@ fn create_at(data: &Path, session: &str, creator: &AgentSigner, version: u16) ->
     genesis
 }
 
-fn put_as(
+pub(super) fn put_as(
     store: &mut RoomStore,
     who: &'static str,
     label: &str,
@@ -115,7 +120,7 @@ fn put_as(
     }
 }
 
-fn put(
+pub(super) fn put(
     store: &mut RoomStore,
     who: &'static str,
     label: &str,
@@ -369,7 +374,7 @@ fn build_scene(data: &Path, version: u16) -> Vec<Labeled> {
 // ── the two races, each folded in both arrival orders ─────────────────────────────────────────
 
 /// A second copy of the room that holds `entries` (the genesis first) and nothing else.
-fn replica(data: &Path, session: &str, entries: &[VerifiedEntry]) -> RoomStore {
+pub(super) fn replica(data: &Path, session: &str, entries: &[VerifiedEntry]) -> RoomStore {
     std::fs::create_dir_all(data).expect("a directory for the replica");
     RoomStore::create(data, session, &entries[0]).expect("a replica is created");
     let mut store = open(data, &entries[0]);
@@ -381,11 +386,11 @@ fn replica(data: &Path, session: &str, entries: &[VerifiedEntry]) -> RoomStore {
     store
 }
 
-struct Race {
-    name: &'static str,
-    prefix: Vec<Labeled>,
-    first: Labeled,
-    second: Labeled,
+pub(super) struct Race {
+    pub(super) name: &'static str,
+    pub(super) prefix: Vec<Labeled>,
+    pub(super) first: Labeled,
+    pub(super) second: Labeled,
 }
 
 fn races(scene: &[Labeled], base: &Path) -> Vec<Race> {
@@ -489,7 +494,7 @@ fn phase_word(phase: Phase) -> &'static str {
 
 /// The version 1 summary, and what the room after its creator adds: who holds which role, the
 /// phase, and the removals the fold gave back.
-fn summary3(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
+pub(super) fn summary3(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
     let mut value = summarize(projection, labels);
     let roles: BTreeMap<String, &'static str> = projection
         .members()
@@ -529,7 +534,7 @@ fn summary3(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
     value
 }
 
-fn fold_at(version: u16, entries: &[VerifiedEntry]) -> Projection {
+pub(super) fn fold_at(version: u16, entries: &[VerifiedEntry]) -> Projection {
     fold(
         &set_from(entries),
         Profile::for_genesis(version).expect("an implemented version"),

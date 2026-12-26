@@ -56,6 +56,8 @@ pub(crate) fn is_room_frame(frame: &DaemonFrame) -> bool {
             | DaemonFrame::RoomInviteResult { .. }
             | DaemonFrame::RoomInvites { .. }
             | DaemonFrame::RoomInviteNotice { .. }
+            | DaemonFrame::RoomNotice { .. }
+            | DaemonFrame::RoomBody { .. }
             | DaemonFrame::RoomsSwitchResult { .. }
     )
 }

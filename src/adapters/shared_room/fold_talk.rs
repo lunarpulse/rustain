@@ -24,8 +24,9 @@ use std::collections::BTreeMap;
 
 use super::super::fold_authority::{Effect, MemberRec, Walked};
 use super::super::fold_graph::{Body, Graph};
-use super::super::object::{Actor, EntryHash, WakeClass};
+use super::super::object::{Actor, ChatBodyV5, EntryHash, WakeClass};
 use super::super::profile::{Kind, Profile};
+use super::items::{Items, Work};
 use super::{EntryStatus, Member, Projection, VoidReason, void};
 use crate::domain::models::PeerId;
 
@@ -78,6 +79,8 @@ pub(super) struct Talk {
     pub(super) summaries: Vec<Summary>,
     pub(super) proposals: Vec<CloseProposal>,
     pub(super) wakes: Vec<Wake>,
+    /// Items, holders, contributions and discussions: empty in a profile without items.
+    pub(super) items: Items,
 }
 
 impl Talk {
@@ -89,6 +92,7 @@ impl Talk {
         {
             self.mediator = peer.clone();
         }
+        self.items.settle(members);
     }
 }
 
@@ -127,6 +131,15 @@ pub(super) fn chat_parts(body: &Body) -> Option<(&str, &[PeerId], Option<EntryHa
     match body {
         Body::Chat(chat) => Some((&chat.text, &[], None)),
         Body::ChatTalk(chat) => Some((&chat.text, &chat.names, chat.reply_to)),
+        _ => None,
+    }
+}
+
+/// The item a chat belongs to: `None` for the room's discussion and for a chat of a profile
+/// without items.
+pub(super) fn chat_item(body: &Body) -> Option<EntryHash> {
+    match body {
+        Body::ChatTalk(chat) => chat.item,
         _ => None,
     }
 }
@@ -219,6 +232,72 @@ impl Clocks {
     }
 }
 
+/// What the judge asks of the causal past of an entry: whether one entry has another in it,
+/// the creator and the mediator the entry was written under, and whether a membership still held
+/// a place.
+pub(super) struct Past<'a, 'g> {
+    pub(super) graph: &'a Graph<'g>,
+    pub(super) walked: &'a Walked,
+    clocks: Clocks,
+    /// The valid `mediator` entries of the room: (step of the chain, membership chosen).
+    mediations: Vec<(usize, usize)>,
+}
+
+impl Past<'_, '_> {
+    /// Whether `target` is in the causal past of `of`, `of` itself excluded.
+    pub(super) fn sees(&self, of: usize, target: usize) -> bool {
+        self.clocks.sees(self.graph, of, target)
+    }
+
+    /// The creator `node` was written under.
+    pub(super) fn creator(&self, node: usize) -> &PeerId {
+        let walk = &self.walked.walk;
+        &walk.state(self.graph.chain_pos(&walk.chain, node)).creator
+    }
+
+    /// Whether `record` still held a place in the causal past of `node`.
+    pub(super) fn holds(&self, verdict: &[EntryStatus], record: &MemberRec, node: usize) -> bool {
+        holds_in_past(self.graph, &self.clocks, verdict, record, node)
+    }
+
+    /// The room's mediator that `node`'s causal past knows: the member of the last `mediator`
+    /// entry in it if that member still held a place there, else the creator the entry was
+    /// written under.
+    pub(super) fn mediator(&self, verdict: &[EntryStatus], node: usize) -> PeerId {
+        let walk = &self.walked.walk;
+        let creator = self.creator(node);
+        // The last `mediator` step in the past, by what the entry sees and not by position: with
+        // two sealed branches the chain has no prefix to search.
+        let Some(&(_, member)) = self
+            .mediations
+            .iter()
+            .rfind(|&&(step, _)| self.graph.seen_by(walk.chain.steps[step].node, node))
+        else {
+            return creator.clone();
+        };
+        let record = &walk.members[member];
+        if self.holds(verdict, record, node) {
+            record.peer.clone()
+        } else {
+            creator.clone()
+        }
+    }
+
+    /// A valid chat of this room that `of` has in its past.
+    fn chat(&self, verdict: &[EntryStatus], of: usize, hash: &EntryHash) -> Option<usize> {
+        let &found = self.graph.by_hash.get(hash)?;
+        (matches!(self.graph.nodes[found].body, Body::ChatTalk(_))
+            && verdict[found] == EntryStatus::Valid
+            && self.sees(of, found))
+        .then_some(found)
+    }
+
+    fn names_author(&self, chat: usize, author: &PeerId) -> bool {
+        chat_parts(&self.graph.nodes[chat].body)
+            .is_some_and(|(_, names, _)| names.binary_search(author).is_ok())
+    }
+}
+
 /// Judge the talk entries of `graph` in room order and collect what the projection shows.
 ///
 /// `verdict` holds what the creator's feed and the member feeds decided; only a valid talk
@@ -236,6 +315,7 @@ pub(super) fn judge(
         summaries: Vec::new(),
         proposals: Vec::new(),
         wakes: Vec::new(),
+        items: Items::default(),
     };
     if !profile.has(Kind::Mediator) {
         return talk;
@@ -262,8 +342,16 @@ pub(super) fn judge(
     }
 
     let judged = |body: &Body, actor: Actor| match body {
-        Body::ChatTalk(_) => actor == Actor::Agent,
-        Body::Summary(_) | Body::Proposal(_) | Body::Wake(_) => true,
+        Body::ChatTalk(chat) => actor == Actor::Agent || chat.item.is_some(),
+        Body::Summary(_)
+        | Body::Proposal(_)
+        | Body::Wake(_)
+        | Body::Item(_)
+        | Body::Take(_)
+        | Body::Release(_)
+        | Body::Contribution(_)
+        | Body::DiscussionClose(_)
+        | Body::ItemMediator(_) => true,
         _ => false,
     };
     let any = graph.order.iter().any(|&node| {
@@ -274,38 +362,13 @@ pub(super) fn judge(
         return talk;
     }
 
-    let clocks = Clocks::build(graph, walk.members.iter().filter_map(|record| record.feed));
-    // The mediator an entry's causal past knows: the member of the last `mediator` entry in it
-    // if that member still held a place there, else the creator the entry was written under.
-    let mediator_in_past = |verdict: &[EntryStatus], node: usize| -> PeerId {
-        let creator = &walk.state(graph.chain_pos(&walk.chain, node)).creator;
-        // The last `mediator` step in the past, by what the entry sees and not by position: with
-        // two sealed branches the chain has no prefix to search.
-        let Some(&(_, member)) = mediations
-            .iter()
-            .rfind(|&&(step, _)| graph.seen_by(walk.chain.steps[step].node, node))
-        else {
-            return creator.clone();
-        };
-        let record = &walk.members[member];
-        if holds_in_past(graph, &clocks, verdict, record, node) {
-            record.peer.clone()
-        } else {
-            creator.clone()
-        }
+    let past = Past {
+        graph,
+        walked,
+        clocks: Clocks::build(graph, walk.members.iter().filter_map(|record| record.feed)),
+        mediations,
     };
-    // A valid chat of this room that `of` has in its past.
-    let chat_in_past = |verdict: &[EntryStatus], of: usize, hash: &EntryHash| -> Option<usize> {
-        let &found = graph.by_hash.get(hash)?;
-        (matches!(graph.nodes[found].body, Body::ChatTalk(_))
-            && verdict[found] == EntryStatus::Valid
-            && clocks.sees(graph, of, found))
-        .then_some(found)
-    };
-    let names_author = |chat: usize, author: &PeerId| -> bool {
-        chat_parts(&graph.nodes[chat].body)
-            .is_some_and(|(_, names, _)| names.binary_search(author).is_ok())
-    };
+    let mut work = Work::prepare(&past, verdict, profile.has(Kind::Item));
 
     let mut answers: BTreeMap<(PeerId, EntryHash), u8> = BTreeMap::new();
     let mut woken: BTreeMap<(PeerId, EntryHash), u8> = BTreeMap::new();
@@ -316,37 +379,39 @@ pub(super) fn judge(
         let this = &graph.nodes[node];
         let head = this.entry.entry();
         match &this.body {
-            Body::ChatTalk(chat) if head.actor == Actor::Agent => {
-                let reply = match &chat.reply_to {
-                    Some(target) => match chat_in_past(verdict, node, target) {
-                        Some(found) => Some((*target, found)),
-                        None => {
-                            verdict[node] = void(VoidReason::UnknownReply, Some(*target));
-                            continue;
-                        }
-                    },
-                    None => None,
+            Body::ChatTalk(chat) => {
+                let item = match work.gate(&past, node, chat.item.as_ref()) {
+                    Ok(item) => item,
+                    Err(found) => {
+                        verdict[node] = found;
+                        continue;
+                    }
                 };
-                if mediator_in_past(verdict, node) == head.author {
-                    continue;
+                if head.actor == Actor::Agent {
+                    let mediator = work.mediator(&past, verdict, node, item);
+                    if let Some(found) =
+                        judge_agent_chat(&past, verdict, node, chat, &mediator, &mut answers)
+                    {
+                        verdict[node] = found;
+                        continue;
+                    }
                 }
-                match reply {
-                    Some((target, found)) if names_author(found, &head.author) => {
-                        let count = answers.entry((head.author.clone(), target)).or_insert(0);
-                        if *count >= MAX_ANSWERS {
-                            verdict[node] = void(VoidReason::Unaddressed, Some(target));
-                        } else {
-                            *count += 1;
-                        }
-                    }
-                    other => {
-                        verdict[node] =
-                            void(VoidReason::Unaddressed, other.map(|(target, _)| target));
-                    }
+                if let Some(item) = item {
+                    work.note_chat(&past, node, item, &chat.names);
+                }
+            }
+            Body::Contribution(body) => {
+                if let Some(found) = work.contribute(&past, node, body) {
+                    verdict[node] = found;
+                }
+            }
+            Body::DiscussionClose(body) => {
+                if let Some(found) = work.answer(&past, verdict, node, body) {
+                    verdict[node] = found;
                 }
             }
             Body::Summary(body) => {
-                if mediator_in_past(verdict, node) != head.author {
+                if past.mediator(verdict, node) != head.author {
                     verdict[node] = void(VoidReason::NotMediator, None);
                     continue;
                 }
@@ -360,13 +425,23 @@ pub(super) fn judge(
                 });
             }
             Body::Proposal(body) => {
-                if mediator_in_past(verdict, node) != head.author {
+                // A discussion is an item's, or the reply chain of a chat; an item has the
+                // mediator of its own when it has one.
+                let item = work.discussion(&past, node, &body.discussion);
+                if work.mediator(&past, verdict, node, item) != head.author {
                     verdict[node] = void(VoidReason::NotMediator, None);
                     continue;
                 }
-                let Some(discussion) = chat_in_past(verdict, node, &body.discussion) else {
-                    verdict[node] = void(VoidReason::UnknownDiscussion, Some(body.discussion));
-                    continue;
+                let opener = match item {
+                    Some(item) => work.opener(item).clone(),
+                    None => {
+                        let Some(discussion) = past.chat(verdict, node, &body.discussion) else {
+                            verdict[node] =
+                                void(VoidReason::UnknownDiscussion, Some(body.discussion));
+                            continue;
+                        };
+                        opener_of(graph, verdict, discussion)
+                    }
                 };
                 talk.proposals.push(CloseProposal {
                     entry: this.hash,
@@ -375,15 +450,15 @@ pub(super) fn judge(
                     at_ms: head.at_ms,
                     discussion: body.discussion,
                     note: body.note.clone(),
-                    opener: opener_of(graph, verdict, discussion),
+                    opener,
                 });
             }
             Body::Wake(body) => {
-                let Some(naming) = chat_in_past(verdict, node, &body.naming) else {
+                let Some(naming) = past.chat(verdict, node, &body.naming) else {
                     verdict[node] = void(VoidReason::UnknownReply, Some(body.naming));
                     continue;
                 };
-                if !names_author(naming, &head.author) {
+                if !past.names_author(naming, &head.author) {
                     verdict[node] = void(VoidReason::Unaddressed, Some(body.naming));
                     continue;
                 }
@@ -404,7 +479,46 @@ pub(super) fn judge(
             _ => {}
         }
     }
+    talk.items = work.finish(&past);
     talk
+}
+
+/// The void verdict of an agent's chat, or `None` when it is valid: it answers a valid chat in
+/// its past that names its author (at most [`MAX_ANSWERS`] times), or its author is `mediator`.
+fn judge_agent_chat(
+    past: &Past<'_, '_>,
+    verdict: &[EntryStatus],
+    node: usize,
+    chat: &ChatBodyV5,
+    mediator: &PeerId,
+    answers: &mut BTreeMap<(PeerId, EntryHash), u8>,
+) -> Option<EntryStatus> {
+    let author = &past.graph.nodes[node].entry.entry().author;
+    let reply = match &chat.reply_to {
+        Some(target) => match past.chat(verdict, node, target) {
+            Some(found) => Some((*target, found)),
+            None => return Some(void(VoidReason::UnknownReply, Some(*target))),
+        },
+        None => None,
+    };
+    if mediator == author {
+        return None;
+    }
+    match reply {
+        Some((target, found)) if past.names_author(found, author) => {
+            let count = answers.entry((author.clone(), target)).or_insert(0);
+            if *count >= MAX_ANSWERS {
+                Some(void(VoidReason::Unaddressed, Some(target)))
+            } else {
+                *count += 1;
+                None
+            }
+        }
+        other => Some(void(
+            VoidReason::Unaddressed,
+            other.map(|(target, _)| target),
+        )),
+    }
 }
 
 /// The author of the root of `chat`'s reply chain: the chain stops at a chat that answers

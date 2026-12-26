@@ -20,10 +20,16 @@ mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
 mod paint;
+mod reader;
+#[cfg(test)]
+mod reader_tests;
 mod say;
 #[cfg(test)]
 mod tests;
 mod words;
+mod work;
+#[cfg(test)]
+mod work_tests;
 
 pub(crate) use words::{
     budget_words, countdown, inert, money, parse_money, parse_tokens, tokens, withdrawn_words,
@@ -111,6 +117,8 @@ pub struct ProposalFacts {
     pub text: String,
     /// The time the discussion began, on this operator's clock.
     pub opened: String,
+    /// The item the discussion belongs to: only a discussion of an item can be answered here.
+    pub item: Option<EntryHash>,
 }
 
 /// A line the host shows once, as a toast.
@@ -128,6 +136,8 @@ pub enum Toast {
     Voided { room: String },
     /// The creator left naming this agent: it holds the creator's authority now.
     Succeeded { room: String },
+    /// What this host told its own operator and no other member: a body it did not post.
+    Told { text: String },
 }
 
 /// Why a join was refused, in the words the operator reads.
@@ -184,12 +194,31 @@ pub struct RoomDoor {
     say: Say,
     /// The room answers the host still owes this door, oldest first.
     expect: VecDeque<Expect>,
+    /// The proposals this operator answered and the host did not refuse: no card asks again
+    /// before the record shows the answer.
+    answered: std::collections::HashSet<EntryHash>,
+    /// The last sentence the host told this operator that the door showed: said once.
+    told: Option<String>,
     /// A change that waits for its confirmation card.
     ask: Option<Ask>,
     /// The Actions list, open on this row.
     actions: Option<usize>,
     /// Whether a room of this version has co-operators and a successor: the profile's answer.
     attendance: fn(u16) -> bool,
+    /// Whether a room of this version has items: the profile's answer.
+    items: fn(u16) -> bool,
+    /// The Work block is open (it folds the members block).
+    work_open: bool,
+    /// The selected row of the Work block.
+    work_sel: usize,
+    /// The Post item form.
+    item_form: Option<work::ItemForm>,
+    /// The first press of Release: the item it named and when.
+    confirm_release: Option<(EntryHash, u64)>,
+    /// The item the next mediator naming is for (`None`: the whole room).
+    mediator_item: Option<EntryHash>,
+    /// The contribution reader.
+    reader: Option<reader::Reader>,
 }
 
 impl Default for RoomDoor {
@@ -240,9 +269,18 @@ impl RoomDoor {
             cursor: RoomCursor::new(0),
             say: Say::default(),
             expect: VecDeque::new(),
+            answered: std::collections::HashSet::new(),
+            told: None,
             ask: None,
             actions: None,
             attendance: lifecycle::profile_has_attendance,
+            items: work::profile_has_items,
+            work_open: false,
+            work_sel: 0,
+            item_form: None,
+            confirm_release: None,
+            mediator_item: None,
+            reader: None,
         }
     }
 
@@ -255,11 +293,23 @@ impl RoomDoor {
         self
     }
 
+    /// A door that asks `items` instead of the profile which versions have items: the seam a
+    /// test uses to drive a room with a Work block before the host creates one.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_items(mut self, items: fn(u16) -> bool) -> Self {
+        self.items = items;
+        self
+    }
+
     /// What the host shows for the door: nothing, the door or room view, or a form that takes
     /// typed text.
     #[must_use]
     pub fn pane(&self) -> Option<RoomPane> {
-        match (self.open, self.form.is_some() || self.say.writing) {
+        match (
+            self.open,
+            self.form.is_some() || self.item_form.is_some() || self.say.writing,
+        ) {
             (false, _) => None,
             (true, false) => Some(RoomPane::Door),
             (true, true) => Some(RoomPane::Form),
@@ -324,6 +374,7 @@ impl RoomDoor {
         }
         room_record::proposals_for_me(view)
             .into_iter()
+            .filter(|post| !self.answered.contains(&post.entry))
             .map(|post| ProposalFacts {
                 entry: post.entry,
                 mediator: room_record::label_of(view, post),
@@ -331,6 +382,7 @@ impl RoomDoor {
                 opened: room_record::discussion_root(view, post)
                     .map(|root| self.cursor.time_of(root.at_ms))
                     .unwrap_or_default(),
+                item: post.item,
             })
             .collect()
     }
@@ -465,6 +517,23 @@ impl RoomDoor {
                 self.reread_when_open();
                 true
             }
+            DaemonFrame::RoomBody {
+                contribution,
+                text,
+                truncated,
+            } => {
+                self.body_arrived(contribution, text, *truncated);
+                true
+            }
+            DaemonFrame::RoomNotice { text } => {
+                if self.told.as_ref() != Some(text) {
+                    self.told = Some(text.clone());
+                    self.toasts.push(Toast::Told {
+                        text: words::inert(text, 160),
+                    });
+                }
+                true
+            }
             DaemonFrame::RoomInviteNotice { waiting } => {
                 self.set_writer(false);
                 self.waiting = *waiting;
@@ -583,6 +652,7 @@ impl RoomDoor {
     /// The new view is about to replace the held one: the selected member or invite stays
     /// selected whatever moved above it, and the index is kept in range otherwise.
     fn clamp_selection(&mut self, view: &RoomView) {
+        self.work_sel = self.work_sel.min(view.items.len().saturating_sub(1));
         let held = match &self.room {
             Room::In(old) => paint::member_rows(old)
                 .get(self.selected)
@@ -781,7 +851,11 @@ impl RoomDoor {
         if !self.open {
             return Vec::new();
         }
-        if self.form.is_some() {
+        if self.item_form.is_some() {
+            self.item_form_key(cmd);
+        } else if self.reader.is_some() {
+            self.reader_key(cmd);
+        } else if self.form.is_some() {
             self.form_key(cmd);
         } else if self.say.writing {
             self.say_key(cmd);
@@ -798,10 +872,23 @@ impl RoomDoor {
         match cmd {
             RoomCmd::Actions => self.open_actions(),
             RoomCmd::Coop => self.coop_key(),
+            RoomCmd::Work => self.work_key(),
+            RoomCmd::PostItem => self.post_item_key(),
+            RoomCmd::Release => self.release_key(),
+            RoomCmd::Mediator => self.mediator_key(),
             RoomCmd::Close => {
-                // Closing first takes back an armed Withdraw, then the members block.
+                // Closing first stops a fetch it is on, takes back an armed Withdraw or
+                // Release, then folds the Work and members blocks.
+                if self.cancel_fetch() {
+                    return;
+                }
+                if self.confirm_release.take().is_some() {
+                    return;
+                }
                 if self.confirm_withdraw.take().is_none() {
-                    if self.members_open {
+                    if self.work_open {
+                        self.work_open = false;
+                    } else if self.members_open {
                         self.members_open = false;
                     } else {
                         self.looked();
@@ -853,8 +940,13 @@ impl RoomDoor {
             RoomCmd::Members => {
                 if matches!(self.room, Room::In(_)) {
                     self.members_open = !self.members_open;
+                    if self.members_open {
+                        self.work_open = false;
+                    }
                 }
             }
+            RoomCmd::Up if self.work_open => self.work_move(false),
+            RoomCmd::Down if self.work_open => self.work_move(true),
             RoomCmd::Up if !self.members_open => self.move_entry(Move::Previous),
             RoomCmd::Down if !self.members_open => self.move_entry(Move::Next),
             RoomCmd::Up => self.selected = self.selected.saturating_sub(1),
@@ -869,6 +961,7 @@ impl RoomDoor {
             RoomCmd::Remove => self.ask_remove(),
             RoomCmd::Details => self.toggle_details(),
             RoomCmd::Share => self.share_key(),
+            RoomCmd::Submit if self.work_open => self.work_open_item(),
             RoomCmd::Submit => self.open_selected(),
             RoomCmd::Invite if self.manage_notice().is_some() && self.members_open => {
                 self.notice = self.manage_notice();

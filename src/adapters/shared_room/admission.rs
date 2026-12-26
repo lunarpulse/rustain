@@ -26,7 +26,7 @@ use super::local::{RoomHost, RoomRefusal};
 use super::object::{EntryHash, FeedKey, InviteBody, RoomId, verify_entry};
 use super::profile::{Kind, Profile};
 use super::store::ROOMS_DIR;
-use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop};
+use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop, bodies_known};
 use crate::domain::models::PeerId;
 
 /// How old the member hint may get before it is due for a rebuild.
@@ -312,6 +312,16 @@ fn judge(
     match &request.op {
         RoomOp::Heads { .. } | RoomOp::Pull(_) | RoomOp::Entries { .. } | RoomOp::Push { .. } => {
             member_scope(source, sender, request)
+        }
+        // A body moves only between current members of a room whose profile has contributions;
+        // in any other room the operation does not exist.
+        RoomOp::Fetch { .. } | RoomOp::Body { .. } => {
+            // Standing first, as everywhere: a stranger is told nothing of the room's profile.
+            let scope = member_scope(source, sender, request)?;
+            if !bodies_known(request.version) {
+                return Err(LinkRefusal::Malformed);
+            }
+            Ok(scope)
         }
         RoomOp::Invite(invite) => invite_scope(source, sender, request, invite),
         RoomOp::Answer { invite, .. } => answer_scope(source, sender, request, invite),

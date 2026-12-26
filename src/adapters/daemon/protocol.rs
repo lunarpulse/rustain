@@ -97,7 +97,14 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// host's view, and a co-operator mark on each member. A v21 or v22 peer on either side does not
 /// know them; the exact-match version makes the combination fail at the handshake. Local IPC
 /// only: no peer wire changes.
-pub const PROTOCOL_VERSION: u32 = 23;
+///
+/// v25 (Story 28.3): `RoomAction` gains `PostItems`, `Release`, `CloseDiscussion`, `Fetch`,
+/// `CancelFetch` and `ReadBody`, and `Mediator` an optional `item`; the answer to `ReadBody`
+/// is the new `RoomBody` frame. `RoomView` gains the room's `items` and `contributions`, and
+/// each post and each void the `item` it is about. A v23 or v24 peer on either side does not
+/// know them; the exact-match version makes the combination fail at the handshake. Local IPC
+/// only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1847,6 +1854,13 @@ pub enum DaemonFrame {
     /// The answer to a [`ClientFrame::RoomAct`] or [`ClientFrame::GetRoom`], to its connection
     /// alone.
     RoomResult { outcome: RoomOutcome },
+    /// The answer to a `RoomAct` that asked to read a body: the verified body as text, at most
+    /// 64 KiB, and whether it was cut. A refusal is a `RoomResult`.
+    RoomBody {
+        contribution: crate::adapters::shared_room::EntryHash,
+        text: String,
+        truncated: bool,
+    },
     /// The answer to a [`ClientFrame::RoomInvite`], to its connection alone.
     RoomInviteResult { outcome: InviteOutcome },
     /// The answer to a [`ClientFrame::RoomsSwitch`], to its connection alone.
@@ -1859,6 +1873,9 @@ pub enum DaemonFrame {
     /// Pushed to a read-only mirror: how many invites wait for the writer's decision, nothing
     /// else. A peer attachment is sent neither.
     RoomInviteNotice { waiting: usize },
+    /// Pushed to the writer: a sentence this host tells its own operator and no other member
+    /// (a body too large to post). Never part of the record.
+    RoomNotice { text: String },
     /// The answer to a [`ClientFrame::SessionsAct`], to its connection alone.
     SessionsResult { outcome: SessionsOutcome },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the

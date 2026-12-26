@@ -80,6 +80,9 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),
+        notice: None,
+        items: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 
@@ -556,6 +559,7 @@ fn the_members_block_says_where_each_invite_stands_in_its_own_words() {
         by: None,
         agent_name: None,
         operator_label: None,
+        item: None,
     }];
     let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
     door.on_key(RoomCmd::Members);
@@ -894,6 +898,7 @@ fn post(n: u8, author: u8, minute: u64, text: &str) -> PostView {
         names: Vec::new(),
         reply_to: None,
         kind: PostKind::Chat,
+        item: None,
     }
 }
 
@@ -1614,6 +1619,7 @@ fn a_creator_reads_each_refused_post_with_its_sender_and_the_reason() {
         author: peer(9),
         why: VoidWhy::NotAMember,
         by: None,
+        item: None,
         agent_name: Some("qa".to_owned()),
         operator_label: Some("Sam".to_owned()),
     }];

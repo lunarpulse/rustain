@@ -198,6 +198,7 @@ fn held_context_and_selected_text_are_labelled_and_counted() {
             earlier("dev", "first"),
         ],
         other_items: 3,
+        older: 0,
     };
     let block = named_block(
         &input("q"),
@@ -221,6 +222,43 @@ fn held_context_and_selected_text_are_labelled_and_counted() {
             .note
             .contains("2 message(s) whose text this host has not fetched")
     );
+}
+
+#[test]
+fn a_contribution_block_says_so_and_counts_the_contributions_it_did_not_list() {
+    let held = Held {
+        title: "Fix the build".to_owned(),
+        contributions: vec![earlier("docs", "C4f2a (note, 12 bytes): the cache")],
+        other_items: 1,
+        older: 5,
+    };
+    let block = contribution_block(
+        &input("C9b3c (patch, 900 bytes): a fix"),
+        &Context {
+            held: Some(held),
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(
+        block
+            .text
+            .contains("A contribution was added to an item of a shared room that you hold."),
+        "{}",
+        block.text
+    );
+    assert!(block.text.contains("[contributed by dev (operator Kira)"));
+    assert!(block.text.contains("| contribution "));
+    assert!(!block.text.contains("You were named"));
+    assert!(block.text.contains("| C9b3c (patch, 900 bytes): a fix"));
+    assert!(
+        block
+            .note
+            .contains("5 earlier message(s) beyond the 8 KiB window"),
+        "{}",
+        block.note
+    );
+    assert!(block.note.contains("1 other item(s)"));
 }
 
 struct Probe {

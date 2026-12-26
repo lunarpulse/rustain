@@ -161,11 +161,11 @@ pub fn invite_key(invite: &EntryHash) -> DecisionKey {
     }
 }
 
-fn key_command(context: Context, command: RoomCmd) -> String {
+pub(super) fn key_command(context: Context, command: RoomCmd) -> String {
     keymap::render::rail(context, CommandId::Room(command))
 }
 
-fn esc_key() -> String {
+pub(super) fn esc_key() -> String {
     keymap::render::rail(
         Context::Decision,
         keymap::table_overlay::OverlayCmd::PaneEsc,
@@ -244,6 +244,7 @@ fn arrived_toast(toast: Toast) -> (bool, String) {
         ),
         Toast::Withdrawn { room } => (false, withdrawn_words(&room)),
         Toast::Succeeded { room } => (false, format!("You are now the creator of {room}.")),
+        Toast::Told { text } => (true, text),
         Toast::Voided { room } => (
             true,
             format!(
@@ -561,6 +562,7 @@ pub(super) fn on_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) 
         DecisionKind::RoomsOff | DecisionKind::RoomLeave | DecisionKind::RoomRemove => {
             confirm_command(state, key, cmd);
         }
+        DecisionKind::RoomProposal => super::room_proposal::on_command(state, key, cmd),
         _ => {}
     }
 }
