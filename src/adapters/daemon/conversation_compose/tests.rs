@@ -569,7 +569,8 @@ async fn a_second_composition_of_the_same_workspace_is_refused_while_the_first_o
                 &deps,
                 first._dir.path(),
                 first.listener.transport.clone(),
-                [1; 32]
+                [1; 32],
+                Arc::default(),
             )
             .is_none(),
             "the record is owned"
@@ -701,6 +702,7 @@ async fn a_data_directory_inside_a_writable_root_leaves_paired_conversation_off(
                 workspace.path(),
                 base.listener.transport.clone(),
                 [1; 32],
+                Arc::default(),
             );
             (composed, server)
         };

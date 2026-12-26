@@ -1221,3 +1221,91 @@ async fn a_dropped_announcement_or_page_gives_its_claim_back() {
         .await;
     assert!(matches!(after, Ok(RoomReply::Accepted)), "{after:?}");
 }
+
+// ── one feed per peer, for every kind of frame ───────────────────────────────────────────────
+
+/// A room link that signs against `lanes`, as the daemon composes it.
+fn link_on(rig: &Rig, lanes: &Arc<FeedLanes>) -> Arc<RoomLink> {
+    Arc::new(
+        RoomLink::new(
+            signer(1),
+            rig.transport.clone(),
+            Arc::new(StoreRoutes::new(Arc::clone(&rig.host), rig.paired.clone())),
+            Arc::new(|| true),
+            Arc::new(MockClock::at_wall_ms(1_000_000)),
+            WAIT,
+        )
+        .with_lanes(Arc::clone(lanes)),
+    )
+}
+
+#[tokio::test]
+async fn a_room_frame_follows_the_position_another_kind_of_frame_left_on_the_feed() {
+    let rig = Rig::new();
+    let lanes = Arc::new(FeedLanes::default());
+    let link = link_on(&rig, &lanes);
+    // A conversation frame and a team frame went to Mina first: the receiver's chain stands at
+    // sequence 3, and the room frame must be signed there at once, not found out by a refusal.
+    *lanes.lane(&peer(&rig.mina)).lock().await = FeedPosition::advanced(2, entry_hash_of(2));
+
+    let request = rig.push_to(&rig.mina);
+    let route = link.route(&request).await.expect("route");
+    link.send(&route, request).await.expect("sent");
+
+    assert_eq!(
+        rig.transport.sequences(),
+        vec![3],
+        "one transmission, at the next position of the shared feed"
+    );
+}
+
+#[tokio::test]
+async fn two_senders_to_one_peer_take_turns_on_one_feed_without_a_refusal() {
+    let rig = Rig::new();
+    let lanes = Arc::new(FeedLanes::default());
+    let link = link_on(&rig, &lanes);
+    let mina = peer(&rig.mina);
+
+    // The other sender signs and "sends" through the same lane, as the conversation and team
+    // paths do: it holds the lane from signing until the answer.
+    let other = {
+        let lanes = Arc::clone(&lanes);
+        let mina = mina.clone();
+        async move {
+            for round in 0..5_u8 {
+                let lane = lanes.lane(&mina);
+                let mut position = lane.lock().await;
+                tokio::task::yield_now().await;
+                *position = FeedPosition::advanced(position.next_sequence, entry_hash_of(round));
+            }
+        }
+    };
+    let ours = {
+        let link = Arc::clone(&link);
+        let request = rig.push_to(&rig.mina);
+        async move {
+            for _ in 0..5 {
+                let route = link.route(&request).await.expect("route");
+                link.send(&route, request.clone()).await.expect("sent");
+            }
+        }
+    };
+    tokio::join!(other, ours);
+
+    let sent = rig.transport.sequences();
+    assert_eq!(sent.len(), 5, "no frame was sent twice");
+    assert!(
+        sent.windows(2).all(|pair| pair[0] < pair[1]),
+        "every room frame sits above the one before, whoever signed in between: {sent:?}"
+    );
+    assert_eq!(
+        lanes.lane(&mina).lock().await.next_sequence,
+        11,
+        "ten frames of the feed in all, none lost to a second position"
+    );
+}
+
+/// A header hash another kind of frame left behind; the room link never reads it.
+fn entry_hash_of(n: u8) -> Vec<u8> {
+    vec![n; 32]
+}

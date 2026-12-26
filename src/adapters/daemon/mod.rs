@@ -1565,6 +1565,9 @@ async fn compose_p2p_listener(
         }
     }
 
+    // One position per peer for every kind of frame this host sends it: the receiver admits
+    // them in one chain.
+    let feeds = handler.feeds();
     let ingress = std::sync::Arc::new(crate::adapters::iroh::IrohPeerIngress::new(
         transport.clone(),
         handler,
@@ -1579,6 +1582,7 @@ async fn compose_p2p_listener(
             workspace,
             transport.clone() as std::sync::Arc<dyn PeerTransport>,
             transport_secret_key,
+            std::sync::Arc::clone(&feeds),
         )
     });
     let conversation_link = conversation.as_ref().map(|composed| composed.link.clone());
@@ -1598,6 +1602,7 @@ async fn compose_p2p_listener(
                 crate::infrastructure::runtime::peer_bridge::IrohRoomTransport(transport.clone()),
             ),
             signer,
+            std::sync::Arc::clone(&feeds),
         )
         .await;
         if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {

@@ -435,17 +435,26 @@ impl ConversationLink {
             Arc::new(move |ask: &AskHandle| accepted.reply_accepted(ask)),
             max_tracked,
         ));
-        Self::with_tracker(transport, signer, host, wall_ms, attempts)
+        Self::with_tracker(
+            transport,
+            signer,
+            host,
+            wall_ms,
+            attempts,
+            Arc::new(FeedLanes::default()),
+        )
     }
 
     /// The link over a ready tracker. A daemon's paired and local links share one
-    /// tracker, because one sender record has one owner and one horizon sweep.
+    /// tracker, because one sender record has one owner and one horizon sweep. `lanes` are the
+    /// feed positions every sender of frames to a peer shares (see [`FeedLanes`]).
     pub fn with_tracker(
         transport: Arc<dyn PeerTransport>,
         signer: AgentSigner,
         host: Arc<dyn ConversationHost>,
         wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
         attempts: Arc<AttemptTracker>,
+        lanes: Arc<FeedLanes>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -454,7 +463,7 @@ impl ConversationLink {
             host,
             attempts,
             wall_ms,
-            lanes: Arc::new(FeedLanes::default()),
+            lanes,
             counter: AtomicU64::new(0),
             agent_attempts: parking_lot::Mutex::new(VecDeque::new()),
         })

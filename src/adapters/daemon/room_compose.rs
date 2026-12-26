@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::adapters::peer_authority::{Pairings, Standing, standing};
-use crate::adapters::rap::AgentSigner;
+use crate::adapters::rap::{AgentSigner, FeedLanes};
 use crate::adapters::shared_room::{
     InviteBook, PairedGrant, PairedKeys, PairedRoutes, RoomAuthority, RoomHost, RoomJoin, RoomLink,
     RoomOps, RoomRoutes, RoomSync, RoomTransport, SEND_WAIT, StoreOps, StoreRoutes, Switch,
@@ -79,6 +79,7 @@ pub(super) async fn compose(
     workspace: &Path,
     transport: Arc<dyn RoomTransport>,
     signer: AgentSigner,
+    lanes: Arc<FeedLanes>,
 ) -> Composed {
     let local = signer.identity().peer_id.clone();
     let authority: Arc<dyn RoomAuthority> = deps.host.clone();
@@ -117,14 +118,17 @@ pub(super) async fn compose(
     }
     let routes: Arc<dyn RoomRoutes> = Arc::new(store_routes);
     let clock = Arc::new(SystemClock::default());
-    let link = Arc::new(RoomLink::new(
-        signer.clone(),
-        transport,
-        routes,
-        switch,
-        clock.clone(),
-        SEND_WAIT,
-    ));
+    let link = Arc::new(
+        RoomLink::new(
+            signer.clone(),
+            transport,
+            routes,
+            switch,
+            clock.clone(),
+            SEND_WAIT,
+        )
+        .with_lanes(lanes),
+    );
     let mut store_ops = StoreOps::new(Arc::clone(&deps.host), Arc::clone(&link));
     if let Some(book) = book {
         let join = RoomJoin::new(
@@ -242,6 +246,7 @@ mod tests {
             workspace.path(),
             Arc::new(Unreached),
             signer.clone(),
+            Arc::default(),
         )
         .await;
         assert_eq!(composed.local, signer.identity().peer_id);
@@ -296,7 +301,13 @@ mod tests {
         let deps = RoomsDeps { host };
         let composed = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            compose(&deps, workspace.path(), Arc::new(Unreached), signer.clone()),
+            compose(
+                &deps,
+                workspace.path(),
+                Arc::new(Unreached),
+                signer.clone(),
+                Arc::default(),
+            ),
         )
         .await
         .expect("composed while another owner holds the lock");
