@@ -81,6 +81,8 @@ mod attach_conversation;
 pub(super) mod attach_keys;
 #[path = "attach_room.rs"]
 pub(super) mod attach_room;
+#[path = "attach_share.rs"]
+pub(super) mod attach_share;
 
 // Story 26.7: the decision port a try-it run answers through; inert in every other client.
 #[path = "attach_replay.rs"]
@@ -2330,6 +2332,7 @@ pub async fn run_attached(
                 &attach_info,
             );
             attached_chrome.room.paint(f, &state);
+            attach_share::paint(f, &state);
         });
         if rendered.is_some() {
             after_attached_draw(&mut state, drawn.is_ok());
@@ -2400,7 +2403,9 @@ pub async fn run_attached(
                     }
                 }
                 Some(Ok(Event::Paste(text))) => {
-                    if attached_chrome.room.paste(&mut state, &frame_tx, &text) {
+                    if attached_chrome.room.paste(&mut state, &frame_tx, &text)
+                        || attach_share::paste(&state)
+                    {
                         continue;
                     }
                     let pending = false;
@@ -2570,6 +2575,9 @@ pub async fn run_attached(
                     }
                     Ok(Some(frame)) if attach_room::is_room_frame(&frame) => {
                         attached_chrome.room.apply(&mut state, &frame_tx, &frame);
+                    }
+                    Ok(Some(frame)) if attach_share::is_share_frame(&frame) => {
+                        attach_share::apply(&mut state, &frame_tx, &frame);
                     }
                     // AttachAck/History are not expected post-handshake; ignore.
                     Ok(Some(_)) => {}

@@ -50,6 +50,8 @@ pub mod mcp_admission;
 mod pidfile;
 #[cfg(all(unix, feature = "p2p"))]
 mod room_compose;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_compose;
 // Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
 #[cfg(unix)]
 #[allow(dead_code)]
@@ -1563,6 +1565,7 @@ async fn compose_p2p_listener(
     )?);
     // Default off: with no policy enabling it nothing is composed and the ingress binds no
     // conversation front door, so every conversation frame is refused as before.
+    let share_server = conversation.map(|deps| deps.server.clone());
     let conversation = conversation.and_then(|deps| {
         conversation_compose::compose(
             deps,
@@ -1592,6 +1595,24 @@ async fn compose_p2p_listener(
         .await;
         if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {
             tracing::warn!("shared rooms were already bound to this ingress");
+        }
+    }
+    // Default off: guest links ride the paired conversation, so they are composed only where
+    // it was, and the ingress serves a share frame only through the host that does.
+    if let Some(server) = share_server {
+        let local = crate::adapters::rap::AgentSigner::from_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&transport_secret_key),
+        )
+        .identity()
+        .peer_id
+        .clone();
+        let authority = std::sync::Arc::new(server::WorkspaceGrantAuthority::new(
+            workspace.to_path_buf(),
+        ));
+        if let Some(composed) = share_compose::compose(&server, workspace, local, authority)
+            && !ingress.bind_shares(composed.local, composed.host)
+        {
+            tracing::warn!("guest links were already bound to this ingress");
         }
     }
     let owned = transport.clone();

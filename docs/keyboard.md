@@ -1035,3 +1035,24 @@ Also inherits: Decisions.
 | `y` | Accept the invite with the limit shown; the inviter's machine then confirms | attached | portable |  |
 | `n` | Decline the invite: nothing is joined | attached | portable |  |
 | `l` | Set your limit for the room | attached | portable |  |
+
+## Share
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Close the share door and return to the session; a link it showed is forgotten and cannot be shown again | attached | portable |  |
+| `Esc` | Close the share door and return to the session; a link it showed is forgotten and cannot be shown again | attached | portable |  |
+| `t` | Turn sharing on in your own settings; nothing is shared until you mint a link | attached | portable |  |
+| `T` | Turn sharing off: every link ends and the other host sees the session end | attached | portable |  |
+| `v` | Mint a link that lets one paired host read this session; the link is shown once | attached | portable |  |
+| `w` | Mint a link that lets one paired host read and steer this session; the link is shown once | attached | portable |  |
+| `d` | Choose whether the next control link may also answer ordinary permission dialogs; consent and elevated decisions are never shared | attached | portable |  |
+| `Up` | Select the previous link | attached | portable |  |
+| `k` | Select the previous link | attached | portable |  |
+| `Down` | Select the next link | attached | portable |  |
+| `j` | Select the next link | attached | portable |  |
+| `x` | Revoke the selected link and no other; press again to confirm | attached | portable |  |
+| `y` | Copy the link just minted to the clipboard of this terminal; it is never written to a file | attached | portable |  |
+| `r` | Read the state of sharing and its links again | attached | portable |  |
+| `Ctrl+X` | Open the menu above the share door | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the share door | attached | portable |  |

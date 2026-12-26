@@ -10,9 +10,15 @@
 //!   active.
 //! - [`link`]: the text a person copies from one host to the other.
 //! - [`wire`]: the frames the two hosts exchange (`MessageKind::Share`) and their strict decoder.
+//! - [`door`]: how a frame is signed into an envelope and read out of a verified one, and the
+//!   door an ingress hands it to.
 
+pub mod clock;
+pub mod door;
 pub mod grant;
+pub mod issuer;
 pub mod link;
+pub mod setting;
 pub mod wire;
 #[cfg(test)]
 mod wire_tests;

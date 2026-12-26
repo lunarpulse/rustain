@@ -38,6 +38,7 @@ pub mod room_door;
 pub mod room_record;
 #[cfg(feature = "session-visit")]
 pub mod session_visit;
+pub mod share_door;
 pub mod state;
 #[cfg(test)]
 mod story21_2_slash_tests;

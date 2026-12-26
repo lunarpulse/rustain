@@ -432,6 +432,13 @@ impl CommandRegistry {
                 usage: &[],
             },
             SlashCommandDef {
+                name: "share".to_string(),
+                description: "Mint, list and revoke the links that let a paired host watch this session (daemon-attached session): /share [alias]".to_string(),
+                source: CommandSource::BuiltIn,
+                content: None,
+                usage: &[],
+            },
+            SlashCommandDef {
                 name: "tour".to_string(),
                 description: "Take the two-minute tour".to_string(),
                 source: CommandSource::BuiltIn,

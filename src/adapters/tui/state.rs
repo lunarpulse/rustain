@@ -2272,6 +2272,9 @@ pub struct TuiState {
     /// What this client knows about shared rooms (Story 28.1): the switch, the room and the
     /// invites. Never holds anything the daemon did not say.
     pub rooms: crate::adapters::tui::room_door::RoomDoor,
+    /// The writer's frame for guest links (Story 26.4): what the daemon last said about them
+    /// and the one link a mint just returned. Never holds anything the daemon did not say.
+    pub share: crate::adapters::tui::share_door::ShareDoor,
     /// When the last printable key was typed, from the injected clock (RU-6: an
     /// arriving decision never takes focus from someone who is typing).
     pub last_printable_at: Option<Instant>,
@@ -2839,6 +2842,7 @@ impl TuiState {
             pair: Default::default(),
             conversation: Default::default(),
             rooms: Default::default(),
+            share: Default::default(),
             last_printable_at: None,
             pending_z: false,
             pending_bracket: None,
