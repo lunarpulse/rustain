@@ -64,7 +64,7 @@ fn every_op() -> Vec<ShareOp> {
             request: "r1".into(),
             offer: "o1".into(),
             kind: OfferKind::Question,
-            text: "Which?".into(),
+            text: PrivateText::new("Which?"),
             choices: vec![
                 OfferChoice {
                     id: "a".into(),
@@ -178,7 +178,7 @@ fn offers_and_decisions_hold_to_their_bounds() {
             request: "r".into(),
             offer: "o".into(),
             kind,
-            text: text.into(),
+            text: PrivateText::new(text),
             choices,
         })))
     };
@@ -209,8 +209,20 @@ fn the_decision_set_has_no_always_allow_to_send() {
 
 #[test]
 fn reply_tokens_round_trip_and_stay_short() {
+    let granted = [Role::View, Role::Control].into_iter().flat_map(|role| {
+        [false, true].into_iter().flat_map(move |dialogs| {
+            [0, 1, 4096, u64::MAX].into_iter().map(move |generation| {
+                ShareReply::Granted(GrantFacts {
+                    role,
+                    dialogs,
+                    generation,
+                })
+            })
+        })
+    });
     for reply in [ShareReply::Accepted]
         .into_iter()
+        .chain(granted)
         .chain(ShareRefusal::ALL.into_iter().map(ShareReply::Refused))
     {
         let token = reply.token();
@@ -219,6 +231,35 @@ fn reply_tokens_round_trip_and_stay_short() {
     }
     assert_eq!(ShareReply::parse("refused:because"), None);
     assert_eq!(ShareReply::parse(&"o".repeat(2048)), None);
+}
+
+#[test]
+fn a_grant_token_names_the_role_the_option_and_the_generation_and_nothing_else_parses() {
+    assert_eq!(
+        ShareReply::Granted(GrantFacts {
+            role: Role::Control,
+            dialogs: true,
+            generation: 12
+        })
+        .token(),
+        "granted:control:d:12"
+    );
+    for bad in [
+        "granted:",
+        "granted:view",
+        "granted:view:-",
+        "granted:view:-:",
+        "granted:view:-:01",
+        "granted:view:-:+1",
+        "granted:view:-:1:2",
+        "granted:view:x:1",
+        "granted:admin:-:1",
+        "granted:View:-:1",
+        "granted:view:-:18446744073709551616",
+        "Granted:view:-:1",
+    ] {
+        assert_eq!(ShareReply::parse(bad), None, "{bad}");
+    }
 }
 
 #[test]
@@ -267,9 +308,9 @@ fn a_damaged_link_is_refused_with_its_own_reason() {
 }
 
 #[test]
-fn no_role_is_active_and_dialogs_need_control() {
-    assert!(ACTIVE_ROLES.is_empty());
-    assert!(!ACTIVE_ROLES.contains(Role::View) && !ACTIVE_ROLES.contains(Role::Control));
+fn only_the_view_role_is_active_and_dialogs_need_control() {
+    assert!(ACTIVE_ROLES.contains(Role::View));
+    assert!(!ACTIVE_ROLES.contains(Role::Control), "control is S3's");
     assert!(GrantOptions::for_role(Role::Control, true).unwrap().dialogs);
     assert_eq!(
         GrantOptions::for_role(Role::View, true),

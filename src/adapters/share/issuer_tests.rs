@@ -218,12 +218,11 @@ fn revoking_one_link_leaves_the_other_and_a_revoked_peer_is_refused_next_frame()
 
 #[test]
 fn every_anchor_of_the_fence_ends_the_grant_and_a_claim_after_it_is_refused() {
-    for lose in 0..3 {
+    for lose in 1..3 {
         let world = world();
         let mut issuer = issuer(&world);
         let minted = issuer.mint(request(1, Role::View), tick(0)).unwrap();
         match lose {
-            0 => world.lease_ok.store(false, Ordering::SeqCst),
             1 => *world.session.lock() = SessionIncarnation::from_bytes([2; 16]),
             _ => {
                 world
@@ -240,6 +239,97 @@ fn every_anchor_of_the_fence_ends_the_grant_and_a_claim_after_it_is_refused() {
         );
         assert!(issuer.list(tick(1)).is_empty(), "anchor {lose}");
     }
+}
+
+#[test]
+fn closing_the_terminal_that_minted_a_link_does_not_end_it() {
+    let world = world();
+    let mut issuer = issuer(&world);
+    let proof = HolderProof::random();
+    let waiting = issuer.mint(request(1, Role::View), tick(0)).unwrap();
+    let held = issuer.mint(request(2, Role::Control), tick(0)).unwrap();
+    accepted(issuer.claim(&peer(2), &claim_body(&held, &proof), tick(1)));
+
+    // The writer connection that minted them is gone.
+    world.lease_ok.store(false, Ordering::SeqCst);
+
+    assert!(issuer.check(&peer(2), &held.id, &proof, 0).is_ok());
+    accepted(issuer.claim(
+        &peer(1),
+        &claim_body(&waiting, &HolderProof::random()),
+        tick(2),
+    ));
+    assert!(issuer.take_ended().is_empty());
+    // A new link needs a writer that is one now.
+    assert_eq!(
+        issuer.mint(request(1, Role::View), tick(3)).unwrap_err(),
+        MintRefusal::NotWriter
+    );
+}
+
+#[test]
+fn a_grant_swept_on_the_way_is_handed_on_with_its_reason() {
+    let world = world();
+    let mut issuer = issuer(&world);
+    let proof = HolderProof::random();
+    let held = issuer.mint(request(1, Role::View), tick(0)).unwrap();
+    let waiting = issuer.mint(request(2, Role::View), tick(0)).unwrap();
+    accepted(issuer.claim(&peer(1), &claim_body(&held, &proof), tick(1)));
+
+    world.pairings.lock().remove(&peer(1));
+    *world.session.lock() = SessionIncarnation::from_bytes([5; 16]);
+    // Any operation sweeps first; here a list does, and says nothing about it.
+    assert!(issuer.list(tick(2)).is_empty());
+
+    let ended = issuer.take_ended();
+    assert_eq!(ended.len(), 2);
+    let of = |link: LinkId| ended.iter().find(|e| e.link == link).unwrap();
+    assert_eq!(
+        (of(held.id).why, of(held.id).claimed),
+        (EndReason::SessionEnded, true)
+    );
+    assert!(!of(waiting.id).claimed);
+    assert_eq!(of(held.id).audience, peer(1));
+    assert!(issuer.take_ended().is_empty(), "handed on once");
+
+    // A holder whose fence goes between two of its own frames is told `fenced`, and handed on.
+    *world.session.lock() = SessionIncarnation::from_bytes([1; 16]);
+    let again = issuer.mint(request(1, Role::View), tick(3));
+    assert_eq!(
+        again.unwrap_err(),
+        MintRefusal::NotPaired,
+        "its pairing is gone too"
+    );
+    world
+        .pairings
+        .lock()
+        .insert(peer(1), GrantId::parse("g1").unwrap());
+    let live = issuer.mint(request(1, Role::View), tick(3)).unwrap();
+    accepted(issuer.claim(&peer(1), &claim_body(&live, &proof), tick(4)));
+    world.pairings.lock().remove(&peer(1));
+    assert_eq!(
+        issuer.check(&peer(1), &live.id, &proof, 0).unwrap_err(),
+        ShareRefusal::Fenced
+    );
+    let ended = issuer.take_ended();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].why, EndReason::PeerRevoked);
+}
+
+#[test]
+fn the_list_keeps_the_time_a_link_was_made() {
+    let world = world();
+    let mut issuer = issuer(&world);
+    let proof = HolderProof::random();
+    let minted = issuer.mint(request(1, Role::View), tick(10)).unwrap();
+    assert_eq!(issuer.list(tick(40))[0].age, Duration::from_secs(30));
+    // Claiming does not reset it: the age is since the mint, not the claim.
+    accepted(issuer.claim(&peer(1), &claim_body(&minted, &proof), tick(50)));
+    let row = issuer.list(tick(100)).remove(0);
+    assert_eq!(
+        (row.state, row.age),
+        (RowState::Held, Duration::from_secs(90))
+    );
 }
 
 #[test]

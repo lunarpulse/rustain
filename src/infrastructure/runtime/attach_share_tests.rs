@@ -9,7 +9,8 @@ use super::attach_loop::attach_keys::KeyFlow;
 use super::attach_loop::attach_keys::tests::Rig;
 use super::attach_loop::attach_share;
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, GrantRow, GrantState, ShareAction, ShareOutcome,
+    ClientFrame, DaemonFrame, GrantRow, GrantState, ReaderEvent, ReaderRow, ReaderState,
+    ShareAction, ShareOutcome,
 };
 use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
 use crate::adapters::tui::keymap::table_share::READ_ONLY;
@@ -173,22 +174,20 @@ async fn a_key_sends_what_the_door_queued_exactly_once() {
     assert!(rig.frames().is_empty());
 }
 
-/// A client that only watches sees the links and is refused each acting key with the
-/// reason; refreshing the view is not refused.
+/// A client that only watches is told it only watches, asks the daemon nothing, and is
+/// refused each acting key (the refresh included) with the reason.
 #[tokio::test]
-async fn a_read_only_client_gets_the_view_without_actions() {
+async fn a_read_only_client_is_told_so_and_asks_nothing() {
     let mut rig = Rig::new(true);
     open(&mut rig, "/share").await;
     assert!(
-        matches!(acts(rig.frames()).as_slice(), [ShareAction::Status]),
-        "the view is read from the daemon"
+        rig.frames().is_empty(),
+        "a watcher cannot list links, so it asks nothing"
     );
-    attach_share::apply(
-        &mut rig.state,
-        &rig.tx,
-        &status(true, &[Role::View], vec![grant("aaaaaaaa", Role::View)]),
-    );
-    for key in ['t', 'T', 'v', 'w', 'd', 'x'] {
+    let shown = painted(&rig.state, 80, 24).join("\n");
+    assert!(shown.contains("This client only watches."), "{shown}");
+    assert!(!shown.contains("writer permission lost"), "{shown}");
+    for key in ['t', 'T', 'v', 'w', 'd', 'x', 'r'] {
         rig.ch(key).await;
         assert!(
             rig.frames().is_empty(),
@@ -203,12 +202,7 @@ async fn a_read_only_client_gets_the_view_without_actions() {
         .filter(|record| record.message == READ_ONLY)
         .map(|record| record.count as usize)
         .sum();
-    assert_eq!(refused, 6, "each acting key is refused with the reason");
-    rig.ch('r').await;
-    assert!(matches!(
-        acts(rig.frames()).as_slice(),
-        [ShareAction::Status]
-    ));
+    assert_eq!(refused, 7, "each acting key is refused with the reason");
 }
 
 /// The menu and the quit guard still answer inside the door, and a cancelled menu leaves
@@ -314,15 +308,203 @@ async fn copy_without_a_link_is_a_note_and_not_a_clipboard_write() {
     assert!(rows.contains("No link to copy"), "{rows}");
 }
 
-/// The share frame is a daemon answer to a share act and nothing else.
+/// The share frames are the answers to a share act and the reader's feed, and nothing else.
 #[test]
-fn only_a_share_result_is_a_share_frame() {
+fn only_a_share_result_or_a_reader_event_is_a_share_frame() {
     assert!(attach_share::is_share_frame(&DaemonFrame::ShareResult {
         outcome: ShareOutcome::Done,
     }));
-    assert!(!attach_share::is_share_frame(&DaemonFrame::ShareReader {
-        event: crate::adapters::daemon::protocol::ReaderEvent::State(
-            crate::adapters::daemon::protocol::ReaderState::Live
-        ),
-    }));
+    assert!(attach_share::is_share_frame(&reader_event(
+        ReaderEvent::State(ReaderState::Live)
+    )));
+    assert!(!attach_share::is_share_frame(&DaemonFrame::Detached));
+}
+
+fn reader_event(event: ReaderEvent) -> DaemonFrame {
+    DaemonFrame::ShareReader { event }
+}
+
+fn reader_row(id: &str, text: &str) -> ReaderRow {
+    ReaderRow {
+        id: id.to_owned(),
+        speaker: "agent".to_owned(),
+        text: text.to_owned(),
+        tool: None,
+    }
+}
+
+fn connect(rig: &mut Rig) {
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::State(ReaderState::Connecting { waited_ms: 0 })),
+    );
+}
+
+/// A frame from the daemon opens the reader above whatever is shown; its rows and its state
+/// are painted at both viewports, and the composer beneath is not touched.
+#[tokio::test]
+async fn a_reader_feed_opens_the_reader_above_the_door_and_the_composer() {
+    let mut rig = Rig::new(false);
+    rig.state.input_buffer = "half a thought".to_owned();
+    rig.state.cursor_position = 4;
+    connect(&mut rig);
+    assert!(rig.state.share_reader.is_open());
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::State(ReaderState::Live)),
+    );
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Rows {
+            reset: true,
+            omitted_before: false,
+            rows: vec![reader_row("a", "Three files.")],
+        }),
+    );
+    for (width, height) in [(80, 24), (60, 16)] {
+        let shown = painted(&rig.state, width, height).join("\n");
+        assert!(shown.contains("VIEW ONLY"), "{width}x{height}: {shown}");
+        assert!(
+            shown.contains("Agent: Three files."),
+            "{width}x{height}: {shown}"
+        );
+        assert!(shown.contains("Close"), "{width}x{height}: {shown}");
+    }
+    assert_eq!(rig.state.input_buffer, "half a thought");
+    assert_eq!(rig.state.cursor_position, 4);
+}
+
+/// While the reader is open every key and paste is its own: scrolling moves, typing is
+/// refused once in words and reaches no composer, and a paste is dropped.
+#[tokio::test]
+async fn the_reader_owns_keys_and_paste_and_refuses_typing_once() {
+    let mut rig = Rig::new(false);
+    rig.state.input_buffer = "draft".to_owned();
+    rig.state.cursor_position = 5;
+    connect(&mut rig);
+    for key in ['z', 'q', 'w'] {
+        assert_eq!(rig.ch(key).await, KeyFlow::Continue);
+    }
+    assert_eq!(rig.key(Key::Enter).await, KeyFlow::Continue);
+    assert!(attach_share::paste(&rig.state));
+    assert_eq!(rig.state.input_buffer, "draft");
+    let shown = painted(&rig.state, 80, 24).join("\n");
+    assert_eq!(
+        shown.matches("typing sends nothing").count(),
+        1,
+        "refused once, not three times: {shown}"
+    );
+    assert!(rig.frames().is_empty(), "nothing typed reaches the wire");
+    assert!(
+        notices(&rig).is_empty(),
+        "the refusal is the reader's own line, not a notice"
+    );
+}
+
+/// `Esc` closes the reader, tells the daemon once and hands the keys back; what the daemon
+/// says afterwards is not shown.
+#[tokio::test]
+async fn closing_the_reader_tells_the_daemon_once_and_forgets_the_rows() {
+    let mut rig = Rig::new(false);
+    connect(&mut rig);
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Rows {
+            reset: true,
+            omitted_before: false,
+            rows: vec![reader_row("a", "secret-looking prose")],
+        }),
+    );
+    assert_eq!(rig.key(Key::Esc).await, KeyFlow::Continue);
+    assert!(!rig.state.share_reader.is_open());
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Close]
+    ));
+    assert!(!attach_share::paste(&rig.state));
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Rows {
+            reset: false,
+            omitted_before: false,
+            rows: vec![reader_row("b", "late")],
+        }),
+    );
+    assert!(!rig.state.share_reader.is_open());
+    assert!(
+        painted(&rig.state, 80, 24)
+            .iter()
+            .all(|row| row.trim().is_empty())
+    );
+}
+
+/// After a failed first load `r` asks again once; after a break it reconnects; neither is
+/// sent while the reader is live.
+#[tokio::test]
+async fn r_retries_a_failed_load_and_resumes_after_a_break() {
+    let mut rig = Rig::new(false);
+    connect(&mut rig);
+    let state = |rig: &mut Rig, state: ReaderState| {
+        attach_share::apply(
+            &mut rig.state,
+            &rig.tx,
+            &reader_event(ReaderEvent::State(state)),
+        );
+    };
+    state(&mut rig, ReaderState::Live);
+    rig.ch('r').await;
+    assert!(rig.frames().is_empty());
+    state(
+        &mut rig,
+        ReaderState::Failed {
+            cause: "the host did not answer".to_owned(),
+        },
+    );
+    rig.ch('r').await;
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Retry]
+    ));
+    state(&mut rig, ReaderState::Disconnected);
+    rig.ch('r').await;
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Resume]
+    ));
+}
+
+/// A state read that says the daemon holds a reader opens it here; the menu and the quit
+/// guard still answer inside it.
+#[tokio::test]
+async fn a_state_read_opens_the_reader_and_the_menu_answers_inside_it() {
+    let mut rig = Rig::new(false);
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &DaemonFrame::ShareResult {
+            outcome: ShareOutcome::Status {
+                enabled: true,
+                roles: Vec::new(),
+                grants: Vec::new(),
+                reader: Some(ReaderState::Live),
+            },
+        },
+    );
+    assert!(rig.state.share_reader.is_open());
+    rig.ctrl('x').await;
+    assert_eq!(rig.state.pending_leader, Some(Context::ShareReader));
+    assert_eq!(rig.key(Key::Esc).await, KeyFlow::Continue);
+    assert!(rig.state.pending_leader.is_none());
+    assert!(
+        rig.state.share_reader.is_open(),
+        "cancelling the menu keeps it"
+    );
+    rig.state.input_buffer = "draft".to_owned();
+    assert_eq!(rig.ctrl('q').await, KeyFlow::Continue);
+    assert!(rig.state.quit_confirm.is_some());
 }

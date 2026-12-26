@@ -12,7 +12,7 @@ use super::super::*;
 use super::{NOT_WRITER, ShareControl};
 use crate::adapters::daemon::protocol::{GuestDecisionRef, ShareAction, ShareOutcome};
 use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
-use crate::adapters::share::{Decision, LinkText, Role, SHARING_OFF};
+use crate::adapters::share::{Decision, LinkText, PrivateText, Role, SHARING_OFF};
 use crate::domain::errors::AdapterCompositionError;
 use crate::domain::models::conversation_delivery::DeliveryMode;
 use crate::domain::models::{AppConfig, PortDimension};
@@ -37,7 +37,7 @@ impl Recorder {
 
 #[async_trait::async_trait]
 impl ShareControl for Recorder {
-    async fn status(&self) -> ShareOutcome {
+    async fn status(&self, _: u64) -> ShareOutcome {
         self.pass()
     }
 
@@ -52,6 +52,24 @@ impl ShareControl for Recorder {
     async fn revoke(&self, _: &str, _: u64) -> ShareOutcome {
         self.pass()
     }
+
+    async fn open(&self, _: &LinkText, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
+    async fn resume(&self, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
+    async fn retry(&self, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
+    async fn close(&self, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
+    async fn on_event(&self, _: &crate::infrastructure::runtime::event_bus::RawEvent) {}
 }
 
 fn bare_server(dir: &std::path::Path) -> Arc<AttachServer> {
@@ -134,20 +152,20 @@ fn served() -> Vec<ShareAction> {
         ShareAction::Revoke {
             link_id: "abcdefgh".into(),
         },
-    ]
-}
-
-/// Every act of the other end of a link, which an issuer does not serve.
-fn not_served() -> Vec<ShareAction> {
-    vec![
         ShareAction::Open {
             link: LinkText::from_pasted("rustain://watch/v1.x.y.z".into()),
         },
         ShareAction::Resume,
         ShareAction::Retry,
         ShareAction::Close,
+    ]
+}
+
+/// Every act no end of a link serves in this slice: saying, stopping and deciding.
+fn not_served() -> Vec<ShareAction> {
+    vec![
         ShareAction::Send {
-            text: "hello".into(),
+            text: PrivateText::new("hello"),
             mode: DeliveryMode::Steer,
         },
         ShareAction::Stop { turn: 1 },
@@ -228,7 +246,7 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(outcome, ShareOutcome::Done);
     }
-    assert_eq!(control.reached(), 4);
+    assert_eq!(control.reached(), 8);
 
     // A writer that left is nobody, even on the same connection.
     server.lose_writer_lease_for_test(1);
@@ -236,11 +254,11 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(reason(&outcome), NOT_WRITER);
     }
-    assert_eq!(control.reached(), 4);
+    assert_eq!(control.reached(), 8);
 }
 
 #[tokio::test]
-async fn the_other_ends_acts_are_refused_for_the_writer_too() {
+async fn saying_stopping_and_deciding_are_refused_for_the_writer_too() {
     let dir = tempfile::tempdir().unwrap();
     let server = bare_server(dir.path());
     let control = Arc::new(Recorder::default());
@@ -296,6 +314,23 @@ async fn share_off_serves_no_frame_and_changes_no_attach_or_conversation_behavio
     assert_eq!(
         reason(&act(&server, &mut writer, revoke).await),
         SHARING_OFF
+    );
+    for action in [
+        ShareAction::Open {
+            link: LinkText::from_pasted("rustain://watch/v1.x.y.z".into()),
+        },
+        ShareAction::Resume,
+        ShareAction::Retry,
+    ] {
+        assert_eq!(
+            reason(&act(&server, &mut writer, action).await),
+            SHARING_OFF
+        );
+    }
+    assert_eq!(
+        act(&server, &mut writer, ShareAction::Close).await,
+        ShareOutcome::Done,
+        "closing what was never open changes nothing"
     );
     assert!(
         reason(&act(&server, &mut writer, ShareAction::Enable(true)).await).contains("paired"),

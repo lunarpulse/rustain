@@ -275,6 +275,28 @@ pub(super) fn project_peer_session(
     })
 }
 
+/// What a guest sees of the session as rows, with the counts of what waits: the projected
+/// transcript turned into the share protocol's rows, the oldest left out when the bound
+/// required it (`true`), and the decisions by kind.
+pub(super) fn project_rows(
+    snapshot: &AttachSnapshot,
+    pending: &[PendingDecision],
+) -> Result<
+    (
+        Vec<crate::adapters::share::projection::PeerRow>,
+        bool,
+        DecisionCounts,
+    ),
+    ProjectionRefused,
+> {
+    let view = project_peer_session(snapshot, pending)?;
+    Ok((
+        crate::adapters::share::projection::rows_of(&view.transcript),
+        view.truncated_from_bytes.is_some(),
+        view.decisions,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

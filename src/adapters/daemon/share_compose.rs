@@ -1,43 +1,67 @@
-//! The daemon's composition of guest links over the peer transport (Story 26.4, slice S1).
+//! The daemon's composition of guest links over the peer transport (Story 26.4).
 //!
 //! Default off. Nothing here exists unless the daemon composed paired conversation (the
 //! issuer lives inside the conversation session: its session, its pairing authority) and a
-//! peer transport; then one [`ShareHost`] is built. It serves the issuer's side only: the
-//! writer's acts through [`ShareControl`], and a paired holder's frames through [`ShareDoor`].
+//! peer transport; then one [`ShareHost`] is built. It is both ends of a link:
+//!
+//! - **issuer** ([`share_serve`](super::share_serve)): the writer's acts through
+//!   [`ShareControl`], a paired holder's frames through [`ShareDoor`], and the feed it serves
+//!   a holder from;
+//! - **holder** ([`share_reader`](super::share_reader)): the one reader this daemon's writer
+//!   opens on another host's link.
+//!
 //! The one switch is the operator's file setting `sharing.enabled`, read afresh with each act
-//! and each frame, so turning it off stops both with the next one.
+//! and each frame. A host that finds it off ends every grant and closes its reader before it
+//! answers, so turning it off is final whoever turned it off.
 //!
 //! Every grant is memory only. The host retires them all when the session is replaced
-//! (`/clear`), and the issuer's own fence ends one whose writer connection, session or
-//! pairing is gone, at the next operation of any kind.
+//! (`/clear`), and the issuer's own fence ends one whose session or pairing is gone, at the
+//! next operation of any kind. The writer connection that minted a link is checked at the mint
+//! only: closing that terminal does not end a link.
+//!
+//! The roster and the pairing files are read **before** the issuer's lock is taken: the
+//! issuer sees a snapshot, so the lock is held for table edits only and `/clear` never waits
+//! on a file lock another process holds.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use tokio::runtime::Handle;
 
-use super::protocol::{GrantRow, GrantState, ShareOutcome};
+use super::protocol::{GrantRow, GrantState, ReaderEvent, ShareOutcome};
 use super::server::{AttachServer, NOT_WRITER, ShareControl};
+use super::share_reader::Reader;
+use super::share_serve::Serving;
 use crate::adapters::conversation::receiver::ConversationReceiver;
-use crate::adapters::peer_authority::{AliasResolution, EffectivePeers, effective_peers};
+use crate::adapters::peer_authority::{EffectivePeers, effective_peers};
+use crate::adapters::rap::AgentSigner;
 use crate::adapters::share::clock::{BoottimeClock, ShareClock, Tick};
 use crate::adapters::share::door::ShareDoor;
-use crate::adapters::share::issuer::{
-    CLAIM_WINDOW, ClaimDecision, Ended, Issuer, IssuerWorld, MintRequest, RowState,
-};
+use crate::adapters::share::issuer::{Ended, Issuer, IssuerWorld, MintRequest, RowState};
+use crate::adapters::share::lane::ShareLane;
 use crate::adapters::share::setting::{self, SettingRefusal};
 use crate::adapters::share::{
-    ACTIVE_ROLES, EndReason, GrantOptions, LinkText, Role, RoleSet, SHARING_OFF, ShareFrame,
-    ShareOp, ShareRefusal, ShareReply,
+    ACTIVE_ROLES, EndBody, EndReason, GrantOptions, LinkText, Role, RoleSet, SHARING_OFF,
+    ShareFrame, ShareOp, ShareReply,
 };
+use crate::domain::clock::Clock;
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{GrantId, SessionIncarnation, WriterLease};
+use crate::domain::ports::PeerTransport;
 use crate::domain::ports::conversation_delivery::GrantAuthority;
+use crate::infrastructure::runtime::event_bus::RawEvent;
 
-const UNAVAILABLE: &str = "Sharing could not be read just now. Try again.";
+pub(super) const UNAVAILABLE: &str = "Sharing could not be read just now. Try again.";
 const NO_CONFIG: &str =
     "The user configuration file cannot be located, so sharing cannot be changed.";
+
+pub(super) fn refused(reason: &str) -> ShareOutcome {
+    ShareOutcome::Refused {
+        reason: reason.to_owned(),
+    }
+}
 
 /// Where `sharing.enabled` is read and written.
 pub(super) trait ShareSwitch: Send + Sync {
@@ -74,21 +98,114 @@ impl ShareSwitch for FileSwitch {
     }
 }
 
-/// What a grant lives inside, as the daemon knows it: the writer lease of its attach server,
-/// the receiver's current incarnation and the workspace's pairing authority.
-struct DaemonWorld {
-    server: Weak<AttachServer>,
+/// One host of the roster as the audience of a link: its name, its identity and the grant of
+/// its pairing when it is a qualified one now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub alias: String,
+    pub peer: PeerId,
+    pub grant: Option<GrantId>,
+}
+
+/// The one paired host a link is for: the one `alias` names, or the only qualified pairing
+/// when none is named.
+pub(super) fn resolve_audience(rows: &[Row], alias: Option<&str>) -> Result<PeerId, String> {
+    if let Some(alias) = alias {
+        let mut named = rows.iter().filter(|row| row.alias == alias);
+        return match (named.next(), named.next()) {
+            (None, _) => Err("No paired host has that name.".to_owned()),
+            (Some(_), Some(_)) => Err("More than one host has that name.".to_owned()),
+            (Some(row), None) if row.grant.is_none() => {
+                Err("That host is not paired with this one.".to_owned())
+            }
+            (Some(row), None) => Ok(row.peer.clone()),
+        };
+    }
+    let mut paired: Vec<&Row> = rows.iter().filter(|row| row.grant.is_some()).collect();
+    paired.sort_by(|a, b| a.alias.cmp(&b.alias));
+    match paired.as_slice() {
+        [] => Err("No host is paired with this one.".to_owned()),
+        [only] => Ok(only.peer.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|row| row.alias.as_str()).collect();
+            Err(format!(
+                "Several hosts are paired. Name one: {}.",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// What a grant lives inside, as the daemon knows it: the receiver's current incarnation, the
+/// workspace's pairing authority, and the pairings as the last read of the roster showed them.
+pub(super) struct DaemonWorld {
+    pub(super) server: Weak<AttachServer>,
     receiver: Arc<ConversationReceiver>,
     authority: Arc<dyn GrantAuthority>,
+    workspace: PathBuf,
+    paired: RwLock<Vec<Row>>,
 }
 
 impl DaemonWorld {
-    /// The roster's name for `peer`, or the start of its id when it holds no pairing now.
+    /// Read the roster and every pairing in it, plus `extra` hosts that may not be in it, and
+    /// keep what was qualified. Blocking, and never called with the issuer's lock held.
+    fn refresh(&self, extra: &[PeerId]) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        if let EffectivePeers::Populated(found) = effective_peers(&self.workspace) {
+            for row in found {
+                if row.unresolved.is_some() {
+                    continue;
+                }
+                if let Some(peer) = row.peer_id {
+                    rows.push(Row {
+                        alias: row.alias,
+                        peer,
+                        grant: None,
+                    });
+                }
+            }
+        }
+        // Every host seen before is read again, so a pairing that ended is noticed, and a host
+        // that is not in the roster file keeps the standing it was last read with.
+        let seen: Vec<PeerId> = self
+            .paired
+            .read()
+            .iter()
+            .map(|row| row.peer.clone())
+            .collect();
+        for peer in extra.iter().chain(seen.iter()) {
+            if !rows.iter().any(|row| row.peer == *peer) {
+                rows.push(Row {
+                    alias: peer.as_str().chars().take(8).collect(),
+                    peer: peer.clone(),
+                    grant: None,
+                });
+            }
+        }
+        for row in &mut rows {
+            if let Some(qualified) = self.authority.qualified(&row.peer) {
+                row.grant = Some(qualified.grant);
+                row.alias = qualified.alias;
+            }
+        }
+        *self.paired.write() = rows.clone();
+        rows
+    }
+
+    /// The roster's name for `peer` as last read, or the start of its id.
     fn alias(&self, peer: &PeerId) -> String {
-        self.authority.qualified(peer).map_or_else(
-            || peer.as_str().chars().take(8).collect(),
-            |grant| grant.alias,
-        )
+        self.paired
+            .read()
+            .iter()
+            .find(|row| row.peer == *peer)
+            .map_or_else(
+                || peer.as_str().chars().take(8).collect(),
+                |row| row.alias.clone(),
+            )
+    }
+
+    pub(super) fn lease_live(&self, generation: u64) -> bool {
+        <Self as IssuerWorld>::lease_live(self, generation)
     }
 }
 
@@ -104,187 +221,275 @@ impl IssuerWorld for DaemonWorld {
     }
 
     fn pairing(&self, peer: &PeerId) -> Option<GrantId> {
-        self.authority.qualified(peer).map(|grant| grant.grant)
+        self.paired
+            .read()
+            .iter()
+            .find(|row| row.peer == *peer)
+            .and_then(|row| row.grant.clone())
     }
+}
+
+/// Everything one host of links holds and its tasks share.
+pub(super) struct Inner {
+    pub(super) issuer: Mutex<Issuer>,
+    pub(super) clock: BoottimeClock,
+    pub(super) world: Arc<DaemonWorld>,
+    pub(super) switch: Arc<dyn ShareSwitch>,
+    roles: RoleSet,
+    pub(super) lane: Arc<ShareLane>,
+    pub(super) local: PeerId,
+    /// The feed and holders this daemon serves as an issuer.
+    pub(super) serving: tokio::sync::Mutex<Serving>,
+    /// Links whose grants ended: their holders' feeds are dropped at the next chance.
+    pub(super) pruned: Mutex<Vec<crate::adapters::share::LinkId>>,
+    /// The one reader this daemon's writer has open on another host's link.
+    pub(super) reader: Mutex<Option<Reader>>,
 }
 
 /// The one host of guest links of this daemon.
 pub(super) struct ShareHost {
-    issuer: Arc<Mutex<Issuer>>,
-    clock: BoottimeClock,
-    world: Arc<DaemonWorld>,
-    switch: Arc<dyn ShareSwitch>,
-    workspace: PathBuf,
-    roles: RoleSet,
+    pub(super) inner: Arc<Inner>,
 }
 
-impl ShareHost {
-    fn new(
-        origin: PeerId,
-        roles: RoleSet,
-        world: Arc<DaemonWorld>,
-        switch: Arc<dyn ShareSwitch>,
-        workspace: PathBuf,
-    ) -> Self {
-        Self {
-            issuer: Arc::new(Mutex::new(Issuer::new(origin, roles, world.clone()))),
-            clock: BoottimeClock,
-            world,
-            switch,
-            workspace,
-            roles,
-        }
-    }
-
-    /// Run `work` on the issuer, under its one lock, on a blocking worker: the issuer reads
-    /// the pairing files and the lease through the world. `None` when the worker died.
-    async fn with<R: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut Issuer, Tick) -> R + Send + 'static,
+impl Inner {
+    /// Run `work` on the issuer, under its one lock, on a blocking worker. The roster and
+    /// pairings are read first (with `extra` hosts), outside the lock; `work` returns what it
+    /// made and the grants it ended. Grants any operation swept on its way end like any
+    /// other: their holders are told. `None` when the worker died.
+    pub(super) async fn with<R: Send + 'static>(
+        self: &Arc<Self>,
+        extra: Vec<PeerId>,
+        work: impl FnOnce(&mut Issuer, Tick, &[Row]) -> (R, Vec<Ended>) + Send + 'static,
     ) -> Option<R> {
-        let issuer = Arc::clone(&self.issuer);
-        let clock = self.clock;
-        tokio::task::spawn_blocking(move || {
-            let mut issuer = issuer.lock();
-            work(&mut issuer, clock.now())
+        let inner = Arc::clone(self);
+        let done = tokio::task::spawn_blocking(move || {
+            let rows = inner.world.refresh(&extra);
+            let mut issuer = inner.issuer.lock();
+            let (done, mut ended) = work(&mut issuer, inner.clock.now(), &rows);
+            ended.extend(issuer.take_ended());
+            drop(issuer);
+            (done, ended)
         })
         .await
-        .ok()
+        .ok()?;
+        let (done, ended) = done;
+        self.ended(&ended);
+        Some(done)
+    }
+
+    /// Whether sharing is on now, read afresh. Found off, every grant ends and the reader
+    /// closes before the caller answers. Runs inside a [`Self::with`] closure.
+    pub(super) fn live(&self, issuer: &mut Issuer) -> (bool, Vec<Ended>) {
+        if self.switch.enabled() {
+            return (true, Vec::new());
+        }
+        (false, issuer.fence_all(EndReason::SharingOff))
     }
 
     /// End every grant, for `why`. Synchronous and short: the one lock and a few table edits.
-    pub(super) fn retire(&self, why: EndReason) {
+    pub(super) fn retire(self: &Arc<Self>, why: EndReason) {
         let ended = self.issuer.lock().fence_all(why);
-        Self::ended(&ended);
+        self.ended(&ended);
     }
 
-    /// What is owed the holders of grants that ended. No grant can be claimed in this slice
-    /// (no role is switched on, so nothing is ever minted), so there is no holder to tell;
-    /// the End frame to a claimed holder is sent from here when a role is on.
-    fn ended(ended: &[Ended]) {
-        let claimed = ended.iter().filter(|ended| ended.claimed).count();
-        tracing::debug!(ended = ended.len(), claimed, "guest links ended");
-    }
-}
-
-fn refused(reason: &str) -> ShareOutcome {
-    ShareOutcome::Refused {
-        reason: reason.to_owned(),
-    }
-}
-
-/// The roles `set` switches on, in the order a person reads them.
-fn roles_of(set: RoleSet) -> Vec<Role> {
-    [Role::View, Role::Control]
-        .into_iter()
-        .filter(|role| set.contains(*role))
-        .collect()
-}
-
-/// One grant as the writer's list shows it: the audience by its roster name, never a secret.
-fn grant_row(row: &crate::adapters::share::issuer::GrantRow, world: &DaemonWorld) -> GrantRow {
-    let (state, age_ms) = match row.state {
-        RowState::Waiting { left } => (
-            GrantState::Waiting,
-            CLAIM_WINDOW
-                .saturating_sub(left)
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
-        ),
-        RowState::Held => (GrantState::Active, 0),
-    };
-    GrantRow {
-        link_id: row.link.display_id(),
-        role: row.role,
-        dialogs: row.options.dialogs,
-        audience: world.alias(&row.audience),
-        state,
-        age_ms,
-    }
-}
-
-/// The one paired host a link is for: the one `alias` names, or the only qualified pairing
-/// when none is named. Blocking.
-fn resolve_audience(
-    workspace: &Path,
-    alias: Option<&str>,
-    authority: &dyn GrantAuthority,
-) -> Result<PeerId, String> {
-    if let Some(alias) = alias {
-        return match crate::adapters::peer_authority::resolve_alias(workspace, alias) {
-            AliasResolution::Peer(peer) => Ok(peer),
-            AliasResolution::UnknownAlias => Err("No paired host has that name.".to_owned()),
-            AliasResolution::Unpinned | AliasResolution::Unresolved(_) => {
-                Err("That host cannot be used right now.".to_owned())
-            }
-        };
-    }
-    let EffectivePeers::Populated(rows) = effective_peers(workspace) else {
-        return Err("No host is paired with this one.".to_owned());
-    };
-    let mut named: Vec<(String, PeerId)> = rows
-        .into_iter()
-        .filter(|row| row.unresolved.is_none())
-        .filter_map(|row| row.peer_id.map(|peer| (row.alias, peer)))
-        .filter(|(_, peer)| authority.qualified(peer).is_some())
-        .collect();
-    named.sort();
-    match named.len() {
-        0 => Err("No host is paired with this one.".to_owned()),
-        1 => Ok(named.remove(0).1),
-        _ => {
-            let names: Vec<&str> = named.iter().map(|(alias, _)| alias.as_str()).collect();
-            Err(format!(
-                "Several hosts are paired. Name one: {}.",
-                names.join(", ")
-            ))
+    /// What is owed the holders of grants that ended: their served feeds are dropped and each
+    /// holder that had claimed is sent the end, in its own words. The frames go from a task of
+    /// their own: no caller waits on the network.
+    pub(super) fn ended(self: &Arc<Self>, ended: &[Ended]) {
+        if ended.is_empty() {
+            return;
+        }
+        self.pruned.lock().extend(ended.iter().map(|e| e.link));
+        let tell: Vec<(PeerId, EndBody)> = ended
+            .iter()
+            .filter(|e| e.claimed)
+            .map(|e| {
+                (
+                    e.audience.clone(),
+                    EndBody {
+                        link: e.link,
+                        why: e.why,
+                    },
+                )
+            })
+            .collect();
+        if tell.is_empty() {
+            return;
+        }
+        let lane = Arc::clone(&self.lane);
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(async move {
+                for (peer, body) in tell {
+                    let _ = lane.deliver(&peer, ShareOp::End(body)).await;
+                }
+            });
         }
     }
-}
 
-#[async_trait]
-impl ShareControl for ShareHost {
-    async fn status(&self) -> ShareOutcome {
-        let (switch, world, roles) = (self.switch.clone(), self.world.clone(), self.roles);
-        self.with(move |issuer, now| ShareOutcome::Status {
-            enabled: switch.enabled(),
-            roles: roles_of(roles),
-            grants: issuer
-                .list(now)
-                .iter()
-                .map(|row| grant_row(row, &world))
-                .collect(),
-            reader: None,
+    /// The server this host serves, while it lives.
+    pub(super) fn server(&self) -> Option<Arc<AttachServer>> {
+        self.world.server.upgrade()
+    }
+
+    fn roles(&self) -> Vec<Role> {
+        [Role::View, Role::Control]
+            .into_iter()
+            .filter(|role| self.roles.contains(*role))
+            .collect()
+    }
+
+    /// One grant as the writer's list shows it: the audience by its roster name, never a
+    /// secret.
+    fn grant_row(&self, row: &crate::adapters::share::issuer::GrantRow) -> GrantRow {
+        let state = match row.state {
+            RowState::Waiting { .. } => GrantState::Waiting,
+            RowState::Held => GrantState::Active,
+        };
+        GrantRow {
+            link_id: row.link.display_id(),
+            role: row.role,
+            dialogs: row.options.dialogs,
+            audience: self.world.alias(&row.audience),
+            state,
+            age_ms: u64::try_from(row.age.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    async fn status(self: &Arc<Self>, conn: u64) -> ShareOutcome {
+        let inner = Arc::clone(self);
+        let status = self
+            .with(Vec::new(), move |issuer, now, _| {
+                let (enabled, ended) = inner.live(issuer);
+                let grants = if enabled {
+                    issuer
+                        .list(now)
+                        .iter()
+                        .map(|row| inner.grant_row(row))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                ((enabled, grants), ended)
+            })
+            .await;
+        let Some((enabled, grants)) = status else {
+            return refused(UNAVAILABLE);
+        };
+        ShareOutcome::Status {
+            enabled,
+            roles: self.roles(),
+            grants,
+            reader: self.reader_state(conn),
+        }
+    }
+
+    async fn enable(self: &Arc<Self>, on: bool, lease_generation: u64) -> ShareOutcome {
+        let inner = Arc::clone(self);
+        let changed = self
+            .with(Vec::new(), move |issuer, _, _| {
+                // Asked again immediately before the file is written.
+                if !inner.world.lease_live(lease_generation) {
+                    return (Err(NOT_WRITER.to_owned()), Vec::new());
+                }
+                if let Err(reason) = inner
+                    .switch
+                    .set(on, &WriterLease::authenticated(lease_generation))
+                {
+                    return (Err(reason), Vec::new());
+                }
+                if on {
+                    (Ok(()), Vec::new())
+                } else {
+                    (Ok(()), issuer.fence_all(EndReason::SharingOff))
+                }
+            })
+            .await;
+        match changed {
+            Some(Ok(())) => {
+                if !on {
+                    self.close_reader_for_off();
+                }
+                self.status(lease_generation).await
+            }
+            Some(Err(reason)) => refused(&reason),
+            None => refused(UNAVAILABLE),
+        }
+    }
+
+    async fn mint(
+        self: &Arc<Self>,
+        role: Role,
+        dialogs: bool,
+        audience: Option<String>,
+        lease_generation: u64,
+    ) -> ShareOutcome {
+        let inner = Arc::clone(self);
+        self.with(Vec::new(), move |issuer, now, rows| {
+            let (on, ended) = inner.live(issuer);
+            if !on {
+                return (refused(SHARING_OFF), ended);
+            }
+            let audience = match resolve_audience(rows, audience.as_deref()) {
+                Ok(peer) => peer,
+                Err(reason) => return (refused(&reason), ended),
+            };
+            let request = MintRequest {
+                role,
+                options: GrantOptions { dialogs },
+                audience,
+                lease_generation,
+            };
+            let minted = match issuer.mint(request, now) {
+                Ok(minted) => minted,
+                Err(refusal) => return (refused(refusal.words()), ended),
+            };
+            let outcome = match issuer.list(now).iter().find(|row| row.link == minted.id) {
+                Some(row) => ShareOutcome::Minted {
+                    link: LinkText::new(&minted.link),
+                    grant: inner.grant_row(row),
+                },
+                None => refused(UNAVAILABLE),
+            };
+            (outcome, ended)
         })
         .await
         .unwrap_or_else(|| refused(UNAVAILABLE))
     }
 
-    async fn enable(&self, on: bool, lease_generation: u64) -> ShareOutcome {
-        let (switch, world) = (self.switch.clone(), self.world.clone());
-        let changed = self
-            .with(move |issuer, _| {
-                // Asked again immediately before the file is written.
-                if !world.lease_live(lease_generation) {
-                    return Err(NOT_WRITER.to_owned());
-                }
-                switch.set(on, &WriterLease::authenticated(lease_generation))?;
-                Ok(if on {
-                    Vec::new()
-                } else {
-                    issuer.fence_all(EndReason::SharingOff)
-                })
-            })
-            .await;
-        match changed {
-            Some(Ok(ended)) => {
-                Self::ended(&ended);
-                self.status().await
+    async fn revoke(self: &Arc<Self>, link_id: &str, lease_generation: u64) -> ShareOutcome {
+        let inner = Arc::clone(self);
+        let link_id = link_id.to_owned();
+        self.with(Vec::new(), move |issuer, now, _| {
+            if !inner.world.lease_live(lease_generation) {
+                return (refused(NOT_WRITER), Vec::new());
             }
-            Some(Err(reason)) => refused(&reason),
-            None => refused(UNAVAILABLE),
-        }
+            let rows = issuer.list(now);
+            let mut found = rows.iter().filter(|row| row.link.display_id() == link_id);
+            match (found.next(), found.next()) {
+                (Some(row), None) => {
+                    let ended = issuer.revoke(&row.link).into_iter().collect();
+                    (ShareOutcome::Revoked { link_id }, ended)
+                }
+                (None, _) => (
+                    refused("No link has that id. Open /share to see them."),
+                    Vec::new(),
+                ),
+                (Some(_), Some(_)) => (refused("More than one link has that id."), Vec::new()),
+            }
+        })
+        .await
+        .unwrap_or_else(|| refused(UNAVAILABLE))
+    }
+}
+
+#[async_trait]
+impl ShareControl for ShareHost {
+    async fn status(&self, conn: u64) -> ShareOutcome {
+        self.inner.status(conn).await
+    }
+
+    async fn enable(&self, on: bool, lease_generation: u64) -> ShareOutcome {
+        self.inner.enable(on, lease_generation).await
     }
 
     async fn mint(
@@ -294,137 +499,58 @@ impl ShareControl for ShareHost {
         audience: Option<String>,
         lease_generation: u64,
     ) -> ShareOutcome {
-        let (switch, world, workspace) = (
-            self.switch.clone(),
-            self.world.clone(),
-            self.workspace.clone(),
-        );
-        self.with(move |issuer, now| {
-            if !switch.enabled() {
-                return refused(SHARING_OFF);
-            }
-            let audience =
-                match resolve_audience(&workspace, audience.as_deref(), world.authority.as_ref()) {
-                    Ok(peer) => peer,
-                    Err(reason) => return refused(&reason),
-                };
-            let request = MintRequest {
-                role,
-                options: GrantOptions { dialogs },
-                audience,
-                lease_generation,
-            };
-            let minted = match issuer.mint(request, now) {
-                Ok(minted) => minted,
-                Err(refusal) => return refused(refusal.words()),
-            };
-            match issuer.list(now).iter().find(|row| row.link == minted.id) {
-                Some(row) => ShareOutcome::Minted {
-                    link: LinkText::new(&minted.link),
-                    grant: grant_row(row, &world),
-                },
-                None => refused(UNAVAILABLE),
-            }
-        })
-        .await
-        .unwrap_or_else(|| refused(UNAVAILABLE))
+        self.inner
+            .mint(role, dialogs, audience, lease_generation)
+            .await
     }
 
     async fn revoke(&self, link_id: &str, lease_generation: u64) -> ShareOutcome {
-        let (world, link_id) = (self.world.clone(), link_id.to_owned());
-        let done = self
-            .with(move |issuer, now| {
-                if !world.lease_live(lease_generation) {
-                    return (refused(NOT_WRITER), None);
-                }
-                let rows = issuer.list(now);
-                let mut found = rows.iter().filter(|row| row.link.display_id() == link_id);
-                match (found.next(), found.next()) {
-                    (Some(row), None) => {
-                        (ShareOutcome::Revoked { link_id }, issuer.revoke(&row.link))
-                    }
-                    (None, _) => (
-                        refused("No link has that id. Open /share to see them."),
-                        None,
-                    ),
-                    (Some(_), Some(_)) => (refused("More than one link has that id."), None),
-                }
-            })
-            .await;
-        match done {
-            Some((outcome, ended)) => {
-                Self::ended(ended.as_slice());
-                outcome
-            }
-            None => refused(UNAVAILABLE),
-        }
+        self.inner.revoke(link_id, lease_generation).await
+    }
+
+    async fn open(&self, link: &LinkText, conn: u64) -> ShareOutcome {
+        self.inner.open_reader(link, conn).await
+    }
+
+    async fn resume(&self, conn: u64) -> ShareOutcome {
+        self.inner.resume_reader(conn)
+    }
+
+    async fn retry(&self, conn: u64) -> ShareOutcome {
+        self.inner.retry_reader(conn)
+    }
+
+    async fn close(&self, conn: u64) -> ShareOutcome {
+        self.inner.close_reader(conn)
+    }
+
+    async fn on_event(&self, event: &RawEvent) {
+        self.inner.publish(event).await;
     }
 }
 
 #[async_trait]
 impl ShareDoor for ShareHost {
     async fn enabled(&self) -> bool {
-        let switch = self.switch.clone();
-        tokio::task::spawn_blocking(move || switch.enabled())
+        let inner = Arc::clone(&self.inner);
+        let on = self
+            .inner
+            .with(Vec::new(), move |issuer, _, _| inner.live(issuer))
             .await
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !on {
+            self.inner.close_reader_for_off();
+        }
+        on
     }
 
     async fn handle(&self, from: &PeerId, frame: ShareFrame) -> ShareReply {
-        // The holder's side of a link speaks; the issuer's own frames are never taken.
-        if !frame.op.from_holder() {
-            return ShareReply::Refused(ShareRefusal::NotPermitted);
-        }
-        let from = from.clone();
-        let judged = self
-            .with(move |issuer, now| match frame.op {
-                ShareOp::Claim(body) => decided(issuer.claim(&from, &body, now)),
-                ShareOp::Resume(body) => decided(issuer.resume(&from, &body)),
-                ShareOp::Revoke(body) => match issuer.revoke_as_holder(&from, &body) {
-                    Ok(ended) => (ShareReply::Accepted, vec![ended]),
-                    Err(refusal) => (ShareReply::Refused(refusal), Vec::new()),
-                },
-                // A pull, a stop and a decision are the holder's, checked as the holder's
-                // before any effect; this slice serves none of them.
-                ShareOp::Pull(body) => {
-                    not_served(issuer.check(&from, &body.link, &body.proof, body.generation))
-                }
-                ShareOp::Stop(body) => {
-                    not_served(issuer.check(&from, &body.link, &body.proof, body.generation))
-                }
-                ShareOp::Decide(body) => {
-                    not_served(issuer.check(&from, &body.link, &body.proof, body.generation))
-                }
-                ShareOp::Chunk(_)
-                | ShareOp::Delta(_)
-                | ShareOp::Counts(_)
-                | ShareOp::Offer(_)
-                | ShareOp::End(_) => (ShareReply::Refused(ShareRefusal::NotPermitted), Vec::new()),
-            })
-            .await;
-        match judged {
-            Some((reply, ended)) => {
-                Self::ended(&ended);
-                reply
-            }
-            None => ShareReply::Refused(ShareRefusal::Off),
+        if frame.op.from_holder() {
+            self.inner.serve(from, frame.op).await
+        } else {
+            self.inner.take_issuer_frame(from, frame.op)
         }
     }
-}
-
-fn decided(decision: ClaimDecision) -> (ShareReply, Vec<Ended>) {
-    let reply = match decision {
-        ClaimDecision::Accepted(_) => ShareReply::Accepted,
-        ClaimDecision::Refused(refusal) => ShareReply::Refused(refusal),
-    };
-    (reply, Vec::new())
-}
-
-/// The answer to an operation of a bound holder that this slice does not serve: its own
-/// refusal when it is not the holder, `NotPermitted` when it is.
-fn not_served<T>(checked: Result<T, ShareRefusal>) -> (ShareReply, Vec<Ended>) {
-    let refusal = checked.err().unwrap_or(ShareRefusal::NotPermitted);
-    (ShareReply::Refused(refusal), Vec::new())
 }
 
 /// What a composed host gives the ingress.
@@ -438,48 +564,62 @@ pub(super) struct Composed {
 /// links ride the paired conversation, so there is nothing to compose.
 pub(super) fn compose(
     server: &Arc<AttachServer>,
-    workspace: &Path,
-    local: PeerId,
+    workspace: &std::path::Path,
+    signer: AgentSigner,
+    transport: Arc<dyn PeerTransport>,
     authority: Arc<dyn GrantAuthority>,
 ) -> Option<Composed> {
+    let clock = crate::domain::clock::SystemClock::default();
+    let wall: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(move || clock.wall_now_ms());
+    let lane = Arc::new(ShareLane::new(signer.clone(), transport, wall));
     compose_with(
         server,
         workspace,
-        local,
+        signer.identity().peer_id.clone(),
         authority,
         ACTIVE_ROLES,
         Arc::new(FileSwitch::user()),
+        lane,
     )
 }
 
-fn compose_with(
+pub(super) fn compose_with(
     server: &Arc<AttachServer>,
-    workspace: &Path,
+    workspace: &std::path::Path,
     local: PeerId,
     authority: Arc<dyn GrantAuthority>,
     roles: RoleSet,
     switch: Arc<dyn ShareSwitch>,
+    lane: Arc<ShareLane>,
 ) -> Option<Composed> {
     let (receiver, _) = server.conversation_receiver()?;
     let world = Arc::new(DaemonWorld {
         server: Arc::downgrade(server),
         receiver,
         authority,
+        workspace: workspace.to_path_buf(),
+        paired: RwLock::new(Vec::new()),
     });
-    let host = Arc::new(ShareHost::new(
-        local.clone(),
-        roles,
+    let inner = Arc::new(Inner {
+        issuer: Mutex::new(Issuer::new(local.clone(), roles, world.clone())),
+        clock: BoottimeClock,
         world,
         switch,
-        workspace.to_path_buf(),
-    ));
+        roles,
+        lane,
+        local: local.clone(),
+        serving: tokio::sync::Mutex::new(Serving::default()),
+        pruned: Mutex::new(Vec::new()),
+        reader: Mutex::new(None),
+    });
+    let host = Arc::new(ShareHost { inner });
     if !server.bind_share(host.clone()) {
         tracing::warn!("guest links were already bound to this daemon");
     }
     let retiring = Arc::downgrade(&host);
     let bound = server.bind_share_retired(Arc::new(move || {
         if let Some(host) = retiring.upgrade() {
-            host.retire(EndReason::SessionEnded);
+            host.inner.retire(EndReason::SessionEnded);
         }
     }));
     if !bound {
@@ -487,6 +627,9 @@ fn compose_with(
     }
     Some(Composed { local, host })
 }
+
+/// The events a reader shows, sent in order to the writer connection that opened it.
+pub(super) type Events = tokio::sync::mpsc::UnboundedSender<ReaderEvent>;
 
 #[cfg(test)]
 #[path = "share_compose_tests.rs"]

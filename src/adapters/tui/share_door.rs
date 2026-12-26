@@ -28,8 +28,7 @@ use crate::adapters::share::{LinkText, Role};
 use crate::adapters::tui::clipboard::{ClipboardResult, PRIVATE_COPY_UNAVAILABLE};
 use crate::adapters::tui::keymap::model::{CommandId, Context};
 use crate::adapters::tui::keymap::render::{rail_compact, rail_key};
-use crate::adapters::tui::keymap::resolve::table;
-use crate::adapters::tui::keymap::table_share::ShareCmd;
+use crate::adapters::tui::keymap::table_share::{READ_ONLY, ShareCmd, labelled_key};
 use crate::adapters::tui::room_door::{inert, wrap};
 use crate::adapters::tui::text_geometry as geom;
 
@@ -102,7 +101,11 @@ impl ShareDoor {
         if audience.is_some() {
             self.audience = audience;
         }
-        self.outbox.push(act(ShareAction::Status));
+        // A client that only watches cannot list or change links: the daemon would refuse with
+        // its own words about the writer, so the door says what is true here instead.
+        if writer {
+            self.outbox.push(act(ShareAction::Status));
+        }
     }
 
     /// Close the door and forget everything it showed, a link included.
@@ -280,6 +283,9 @@ impl ShareDoor {
 
     /// The rows pinned above the list: state, the daemon's words, a note, the link.
     fn head(&self, width: usize) -> Vec<String> {
+        if !self.writer {
+            return wrap(READ_ONLY, width);
+        }
         let mut rows = Vec::new();
         rows.push(match &self.facts {
             None if self.refusal.is_none() => "Reading the state of sharing...".to_owned(),
@@ -384,8 +390,13 @@ impl ShareDoor {
         if self.minted.is_some() {
             items.push(key(ShareCmd::Copy, "Copy"));
         }
-        items.push(key(ShareCmd::Refresh, "Refresh"));
-        items.push(format!("[{}] Back", back_key()));
+        if self.writer {
+            items.push(key(ShareCmd::Refresh, "Refresh"));
+        }
+        items.push(format!(
+            "[{}] Back",
+            labelled_key(Context::ShareDoor, CommandId::Share(ShareCmd::Close))
+        ));
         items
     }
 
@@ -428,18 +439,6 @@ impl ShareDoor {
             buf.set_stringn(inner.x, at, text, width, ratatui::style::Style::default());
         }
     }
-}
-
-/// The key text of the labelled Close row (`Esc`); the unlabelled one is `Ctrl+C`.
-fn back_key() -> String {
-    table()
-        .iter()
-        .find(|row| {
-            row.context == Context::ShareDoor
-                && row.command == CommandId::Share(ShareCmd::Close)
-                && !row.label.is_empty()
-        })
-        .map_or_else(|| "?".to_owned(), |row| row.compact_label())
 }
 
 /// `just now`, `40 s`, `3 min`, `2 h`: how long ago a link was minted.
@@ -830,12 +829,25 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_client_is_offered_no_acting_key_in_its_rail() {
+    fn a_read_only_client_is_told_it_only_watches_and_is_never_told_the_writers_words() {
         let mut door = ShareDoor::default();
         door.open(false, None);
-        door.apply(&status(true, &[Role::View], Vec::new()));
+        assert!(
+            door.take_outbox().is_empty(),
+            "nothing is asked of the daemon"
+        );
+        door.apply(&DaemonFrame::ShareResult {
+            outcome: ShareOutcome::Refused {
+                reason: "Read-only: writer permission lost.".to_owned(),
+            },
+        });
         let rows = screen(&door, 80, 24).join("\n");
-        assert!(!rows.contains("View link"), "{rows}");
-        assert!(rows.contains("Refresh") && rows.contains("Back"));
+        assert!(rows.contains("This client only watches."), "{rows}");
+        assert!(!rows.contains("writer permission lost"), "{rows}");
+        assert!(
+            !rows.contains("View link") && !rows.contains("Refresh"),
+            "{rows}"
+        );
+        assert!(rows.contains("Back"));
     }
 }

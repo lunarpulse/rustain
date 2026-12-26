@@ -60,7 +60,7 @@ impl RoleSet {
 /// The roles a host advertises, mints and serves. Each is added in the slice whose witnesses
 /// pass (View in S2, Control in S3, and the dialogs option with it in S4); nothing is offered
 /// before then.
-pub const ACTIVE_ROLES: RoleSet = RoleSet::EMPTY;
+pub const ACTIVE_ROLES: RoleSet = RoleSet::EMPTY.with(Role::View);
 
 /// The options of a grant. Today one: whether the holder may decide an ordinary dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,13 +85,14 @@ impl GrantOptions {
     }
 }
 
-/// Everything that ends a grant, captured when it is minted and compared again at every
-/// operation and just before every effect. A grant outlives none of the three: the writer's
-/// connection on the issuing host, the session it was minted in, and the pairing it was
-/// minted for.
+/// What a grant lives inside, captured when it is minted and compared again at every
+/// operation and just before every effect. A grant outlives neither the session it was
+/// minted in nor the pairing it was minted for. The writer connection that minted it is
+/// checked at the mint only: closing that terminal does not end a link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantFence {
-    /// The attached writer connection of the holding host (`writer_lease_live` reads it).
+    /// The attached writer connection of the issuing host that minted the grant
+    /// (`writer_lease_live` reads it, at the mint).
     pub lease_generation: u64,
     pub session: SessionIncarnation,
     pub pairing: GrantId,

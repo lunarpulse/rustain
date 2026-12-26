@@ -5,7 +5,7 @@ and the control centre's attached TUI in a PTY on the server. What is witnessed 
 
 * `/share` opens the share door at 80x24 and 60x16 and says what is true: sharing is off, and
   turning it on is the writer's act that edits the one `[sharing]` key of the user's config;
-* with sharing on, this build offers no link yet (no role is active in S1), and a mint says so;
+* with sharing on, this build offers view links only (S2), and a control link is refused in words;
 * a read-only attachment sees the door and its acting keys are refused: the config is unchanged;
 * with sharing off, paired conversation behaves exactly as before (hq's message is admitted)
   and no `[sharing]` key or share file exists.
@@ -71,13 +71,12 @@ def test_the_share_door_turns_sharing_on_and_off_and_offers_no_link_yet(
         tui.send("t")
         on = _says(tui, "Sharing is on.", "sharing turned on", 45)
         (evidence / "door.on.screen.txt").write_text(on)
-        assert "This host offers no link yet." in " ".join(on.split())
+        assert "Links offered: view." in " ".join(on.split())
         _wait(lambda: _sharing_key(run.srv) == "true", "the setting written", 30)
 
-        # No role is active in this build: a mint is refused in words, and nothing is minted.
-        tui.send("v")
-        _says(tui, "does not offer view links yet", "the mint refused in words", 30)
-        assert "No link yet." in " ".join(_screen_of(tui).split())
+        # Only the view role is active in this build: a control link is refused in words.
+        tui.send("w")
+        _says(tui, "does not offer control links yet", "the mint refused in words", 30)
         assert _sharing_key(run.srv) == "true"
 
         tui.send("T")
@@ -104,7 +103,7 @@ def test_a_read_only_attachment_sees_the_door_and_cannot_change_anything(
         _typed(mirror, "/share")
         _press_until(mirror, "\r", lambda screen: "Share" in screen.splitlines()[0]
                      or "┌ Share" in screen, "the share door")
-        screen = _says(mirror, "Read-only", "the door says it is read-only", 30)
+        screen = _says(mirror, "only watches", "the door says it only watches", 30)
         (evidence / "mirror.door.screen.txt").write_text(screen)
         mirror.send("t")
         time.sleep(1.5)

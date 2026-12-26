@@ -2515,6 +2515,7 @@ impl AttachServer {
         }
         // Project → fan out (reusing the single `from_app_event` mapping).
         if let Some(raw) = RawEvent::from_app_event(event) {
+            self.share_publish(&raw).await;
             self.fanout(DaemonFrame::Event(raw)).await;
         }
     }

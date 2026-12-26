@@ -6,17 +6,25 @@
 //! attachment, read-write, whose connection holds the live writer lease. A read-only
 //! attachment, a peer-tier connection and a connection that lost the lease are refused before
 //! the issuer is touched, even to read, and the lease is asked again immediately before each
-//! effect inside the control. The actions that belong to the other end of a link (open a
-//! pasted link, say something, stop, decide) are not served by an issuer: they are refused
-//! with [`SHARING_OFF`], whoever asks.
+//! effect inside the control.
+//!
+//! Both ends of a link are here. The issuer's acts are `Status`, `Enable`, `Mint` and
+//! `Revoke`. The holder's are `Open` (a pasted link), `Resume`, `Retry` and `Close` of the one
+//! reader this writer has, whose events come back as `ShareReader` frames to the connection
+//! that opened it. Saying, stopping and deciding belong to later slices and are refused with
+//! [`SHARING_OFF`], whoever asks.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::{AttachMode, AttachServer, ConnectionTier};
-use crate::adapters::daemon::protocol::{ShareAction, ShareOutcome};
-use crate::adapters::share::{Role, SHARING_OFF};
+use crate::adapters::daemon::protocol::{
+    AttachSnapshot, DaemonFrame, ReaderEvent, ShareAction, ShareOutcome,
+};
+use crate::adapters::share::projection::PeerRow;
+use crate::adapters::share::{LinkText, Role, SHARING_OFF};
+use crate::infrastructure::runtime::event_bus::RawEvent;
 
 const PEER_TIER: &str = "Links are managed from this host's own attachment only.";
 /// Said to a connection that is not the current writer.
@@ -29,8 +37,9 @@ const NOT_COMPOSED: &str =
 /// connection that asked and asks the lease again at the moment of its effect.
 #[async_trait]
 pub trait ShareControl: Send + Sync {
-    /// The state: the switch, the roles served and the grants.
-    async fn status(&self) -> ShareOutcome;
+    /// The state: the switch, the roles served, the grants and the reader `lease_generation`
+    /// opened, if it has one.
+    async fn status(&self, lease_generation: u64) -> ShareOutcome;
     /// Turn sharing on or off in the operator's own settings.
     async fn enable(&self, on: bool, lease_generation: u64) -> ShareOutcome;
     /// Make a link for `role`; `audience` names one paired host by alias.
@@ -43,6 +52,16 @@ pub trait ShareControl: Send + Sync {
     ) -> ShareOutcome;
     /// End the link whose id the list shows.
     async fn revoke(&self, link_id: &str, lease_generation: u64) -> ShareOutcome;
+    /// Open the one reader on a pasted link, for the writer connection `lease_generation`.
+    async fn open(&self, link: &LinkText, lease_generation: u64) -> ShareOutcome;
+    /// Ask the open reader's stream again over a new connection.
+    async fn resume(&self, lease_generation: u64) -> ShareOutcome;
+    /// Start the open reader's first load again after it failed.
+    async fn retry(&self, lease_generation: u64) -> ShareOutcome;
+    /// Close the open reader.
+    async fn close(&self, lease_generation: u64) -> ShareOutcome;
+    /// One event of the session, for the holders this daemon serves.
+    async fn on_event(&self, event: &RawEvent);
 }
 
 fn refused(reason: &str) -> ShareOutcome {
@@ -75,7 +94,7 @@ impl AttachServer {
         let control = self.share.get();
         match action {
             ShareAction::Status => match control {
-                Some(control) => control.status().await,
+                Some(control) => control.status(conn_id).await,
                 None => ShareOutcome::Status {
                     enabled: false,
                     roles: Vec::new(),
@@ -100,13 +119,74 @@ impl AttachServer {
                 Some(control) => control.revoke(&link_id, conn_id).await,
                 None => refused(SHARING_OFF),
             },
-            ShareAction::Open { .. }
-            | ShareAction::Resume
-            | ShareAction::Retry
-            | ShareAction::Close
-            | ShareAction::Send { .. }
-            | ShareAction::Stop { .. }
-            | ShareAction::Decide { .. } => refused(SHARING_OFF),
+            ShareAction::Open { link } => match control {
+                Some(control) => control.open(&link, conn_id).await,
+                None => refused(SHARING_OFF),
+            },
+            ShareAction::Resume => match control {
+                Some(control) => control.resume(conn_id).await,
+                None => refused(SHARING_OFF),
+            },
+            ShareAction::Retry => match control {
+                Some(control) => control.retry(conn_id).await,
+                None => refused(SHARING_OFF),
+            },
+            ShareAction::Close => match control {
+                Some(control) => control.close(conn_id).await,
+                None => ShareOutcome::Done,
+            },
+            ShareAction::Send { .. } | ShareAction::Stop { .. } | ShareAction::Decide { .. } => {
+                refused(SHARING_OFF)
+            }
+        }
+    }
+}
+
+impl AttachServer {
+    /// The rows of this session as a guest may read them, and whether the bound left older
+    /// ones out: the Peer projection of the transcript as it is now, never the transcript
+    /// itself. `None` when the session cannot be projected.
+    pub(in crate::adapters::daemon) async fn share_rows(&self) -> Option<(Vec<PeerRow>, bool)> {
+        let snapshot = {
+            let conv = self.conversation.lock().await;
+            AttachSnapshot {
+                conversation_id: conv.id.clone(),
+                transcript: conv.messages.clone(),
+                permission_mode: self.core.security.current_mode(),
+                channels: Vec::new(),
+                blocked_actions_waiting: 0,
+                pending_consent_cards: 0,
+                retained_approvals: 0,
+                peer_row_controls: std::collections::BTreeMap::new(),
+                peer_row_revision: 0,
+                recipient_context_ids: Vec::new(),
+                withheld_tool_inputs: Vec::new(),
+                effort: None,
+            }
+        };
+        let (rows, omitted, _counts) =
+            crate::adapters::daemon::peer_session_projection::project_rows(&snapshot, &[]).ok()?;
+        Some((rows, omitted))
+    }
+
+    /// One event of a reader to the writer connection `conn` that opened it. `false` when that
+    /// connection is not the writer now: the reader has no one to show it to.
+    pub(in crate::adapters::daemon) async fn send_share_event(
+        &self,
+        conn: u64,
+        event: ReaderEvent,
+    ) -> bool {
+        if !self.writer_lease_live(conn) {
+            return false;
+        }
+        self.send_to(conn, DaemonFrame::ShareReader { event }).await;
+        true
+    }
+
+    /// Offer one event of the session to the guest links, if any are bound.
+    pub(super) async fn share_publish(&self, event: &RawEvent) {
+        if let Some(control) = self.share.get() {
+            control.on_event(event).await;
         }
     }
 }
@@ -118,6 +198,34 @@ impl AttachServer {
     pub(in crate::adapters::daemon) fn hold_writer_lease_for_test(&self, conn_id: u64) {
         self.last_writer_conn_id
             .store(conn_id, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Register a connection and return what is sent to it, for composition tests outside this
+    /// module.
+    pub(in crate::adapters::daemon) async fn attach_for_test(
+        &self,
+        id: u64,
+        mode: AttachMode,
+        tier: ConnectionTier,
+    ) -> tokio::sync::mpsc::Receiver<DaemonFrame> {
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        self.registry.lock().await.conns.push(super::Conn {
+            id,
+            tx,
+            terminal_tx: tokio::sync::watch::channel(None).0,
+            mode,
+            tier,
+            approval_ready: true,
+        });
+        rx
+    }
+
+    /// Put `messages` in the conversation this session shows.
+    pub(in crate::adapters::daemon) async fn set_transcript_for_test(
+        &self,
+        messages: Vec<crate::domain::models::ChatMessage>,
+    ) {
+        self.conversation.lock().await.messages = messages;
     }
 
     /// The writer `conn_id` leaves: its lease is gone for good.

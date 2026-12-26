@@ -1,8 +1,11 @@
-//! The share door in the attached client (Story 26.4, slice S1): the writer's frame for guest
-//! links, its keys, its frames and its paint, kept out of the two big attach files.
+//! The share door and the session reader in the attached client (Story 26.4, slices S1 and S2):
+//! the writer's frame for guest links, and a paired host's session read through one, with their
+//! keys, frames and paint, kept out of the two big attach files.
 //!
-//! The door itself is `TuiState::share` (what this client knows); this module is the host
-//! side, built like the room door's. `/share` opens it. While it is open and nothing lies
+//! The door itself is `TuiState::share` and the reader `TuiState::share_reader` (what this
+//! client knows); this module is the host side, built like the room door's. The reader, when it
+//! is open, lies above the door: it owns the keys and the paint, and a printable key it does not
+//! bind is refused once in words, never typed anywhere. `/share` opens it. While it is open and nothing lies
 //! above it, it owns every key: a key resolves in its own keymap context (`Ctrl+X` opens the
 //! menu and the quit guard still answer), a resolved command goes to
 //! [`ShareDoor::on_key`](crate::adapters::tui::share_door::ShareDoor::on_key), and each frame
@@ -14,7 +17,7 @@
 //! The one secret in this frame is the link a mint returns. It is painted in the door and
 //! copied only through the private OSC 52 path on the writer's key; it appears in no notice.
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::widgets::Clear;
@@ -22,7 +25,7 @@ use tokio::sync::mpsc;
 
 use super::attach_keys::attached_avail_ctx;
 use super::attach_room::Taken;
-use crate::adapters::daemon::protocol::{ClientFrame, DaemonFrame};
+use crate::adapters::daemon::protocol::{ClientFrame, DaemonFrame, ShareOutcome};
 use crate::adapters::tui::clipboard::copy_private;
 use crate::adapters::tui::keymap::table::GlobalCmd;
 use crate::adapters::tui::keymap::table_overlay::OverlayCmd;
@@ -33,19 +36,37 @@ use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::presentation::geometry;
 use crate::adapters::tui::state::TuiState;
 
-/// True for every daemon frame the door applies.
+/// True for every daemon frame the door or the reader applies.
 pub(crate) fn is_share_frame(frame: &DaemonFrame) -> bool {
-    matches!(frame, DaemonFrame::ShareResult { .. })
+    matches!(
+        frame,
+        DaemonFrame::ShareResult { .. } | DaemonFrame::ShareReader { .. }
+    )
 }
 
-/// The door is open with nothing above it and no menu pending: it owns the keys.
+/// Nothing lies above the frames and no menu is pending.
+fn free(state: &TuiState) -> bool {
+    state.modal_stack.is_empty() && state.pending_leader.is_none()
+}
+
+/// The reader is open: it owns the keys, above the door.
+fn reader_captures(state: &TuiState) -> bool {
+    state.share_reader.is_open() && free(state)
+}
+
+/// The door is open with nothing above it, the reader included: it owns the keys.
 fn captures(state: &TuiState) -> bool {
-    state.share.is_open() && state.modal_stack.is_empty() && state.pending_leader.is_none()
+    state.share.is_open() && !state.share_reader.is_open() && free(state)
 }
 
-/// Send what the door queued, once each.
+/// Send what the door and the reader queued, once each.
 fn send(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) {
-    for frame in state.share.take_outbox() {
+    let queued = state
+        .share
+        .take_outbox()
+        .into_iter()
+        .chain(state.share_reader.take_outbox());
+    for frame in queued {
         let _ = frame_tx.send(frame);
     }
     state.needs_redraw = true;
@@ -69,7 +90,16 @@ pub(crate) fn apply(
     frame_tx: &mpsc::UnboundedSender<ClientFrame>,
     frame: &DaemonFrame,
 ) {
-    if state.share.apply(frame) {
+    let mut changed = state.share.apply(frame) | state.share_reader.apply(frame);
+    // A state read says where this client's own reader stands: a reader the daemon holds and
+    // this client is not showing opens.
+    if let DaemonFrame::ShareResult {
+        outcome: ShareOutcome::Status { reader, .. },
+    } = frame
+    {
+        changed |= state.share_reader.on_status(reader.as_ref());
+    }
+    if changed {
         state.needs_redraw = true;
     }
     send(state, frame_tx);
@@ -82,6 +112,9 @@ pub(crate) fn key(
     frame_tx: &mpsc::UnboundedSender<ClientFrame>,
     key: &KeyEvent,
 ) -> Taken {
+    if reader_captures(state) {
+        return reader_key(state, read_only, frame_tx, key);
+    }
     if !captures(state) {
         return Taken::Not;
     }
@@ -114,16 +147,60 @@ pub(crate) fn key(
     Taken::Handled
 }
 
-/// Whether a paste is the door's to drop: while it is open it is taken and nothing is inserted
-/// anywhere.
+/// One key while the reader may own it.
+fn reader_key(
+    state: &mut TuiState,
+    read_only: bool,
+    frame_tx: &mpsc::UnboundedSender<ClientFrame>,
+    key: &KeyEvent,
+) -> Taken {
+    match resolve(
+        Context::ShareReader,
+        Host::Attached,
+        &[Key::from_crossterm(key)],
+    ) {
+        Resolved::Hit(row) => match row.command {
+            CommandId::Global(GlobalCmd::OpenLeader) => {
+                state.pending_leader = Some(Context::ShareReader);
+                state.leader_feedback = None;
+                state.needs_redraw = true;
+            }
+            CommandId::Overlay(OverlayCmd::QuitRequest) => return Taken::Quit,
+            CommandId::Reader(cmd) => {
+                match row.availability(&attached_avail_ctx(state, read_only)) {
+                    Availability::Available => {
+                        state.share_reader.on_key(cmd);
+                        send(state, frame_tx);
+                    }
+                    Availability::Unavailable(why) => {
+                        notifications::info(state, NoticeSource::Attached, why);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Resolved::Pending | Resolved::Miss => {
+            let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+            if plain && matches!(key.code, KeyCode::Char(c) if !c.is_control()) {
+                state.share_reader.refuse_typing();
+                state.needs_redraw = true;
+            }
+        }
+    }
+    Taken::Handled
+}
+
+/// Whether a paste is the door's or the reader's to drop: while one is open it is taken and
+/// nothing is inserted anywhere.
 pub(crate) fn paste(state: &TuiState) -> bool {
-    captures(state)
+    captures(state) || reader_captures(state)
 }
 
 /// Paint the door as the sheet the other L2 frames use, above the Stage and its composer and
 /// clear of the two rows below the shell.
 pub(crate) fn paint(f: &mut Frame<'_>, state: &TuiState) {
-    if !state.share.is_open() || !state.modal_stack.is_empty() {
+    let reader = state.share_reader.is_open();
+    if !(reader || state.share.is_open()) || !state.modal_stack.is_empty() {
         return;
     }
     let area = f.area();
@@ -133,5 +210,9 @@ pub(crate) fn paint(f: &mut Frame<'_>, state: &TuiState) {
         return;
     }
     f.render_widget(Clear, rect);
-    state.share.draw(rect, f.buffer_mut());
+    if reader {
+        state.share_reader.draw(rect, f.buffer_mut());
+    } else {
+        state.share.draw(rect, f.buffer_mut());
+    }
 }

@@ -19,7 +19,7 @@ use super::table_overlay::OverlayCmd;
 use super::table_panels::PanelCmd;
 use super::table_permission::PermissionCmd;
 pub use super::table_room::RoomCmd;
-pub use super::table_share::ShareCmd;
+pub use super::table_share::{ReaderCmd, ShareCmd};
 use super::table_thread::ThreadCmd;
 use super::table_tool::ToolCmd;
 use super::table_tour::TourCmd;
@@ -474,6 +474,8 @@ pub enum Context {
     RoomInvite,
     /// The share door (Story 26.4): the writer's links for guests; it owns every key.
     ShareDoor,
+    /// A paired host's session, read here (Story 26.4): it owns every key.
+    ShareReader,
 }
 
 /// Contexts compiled only with a default-off Cargo feature.
@@ -481,7 +483,7 @@ const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
 const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
 
 impl Context {
-    pub const ALL: [Context; 68 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
+    pub const ALL: [Context; 69 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -554,6 +556,7 @@ impl Context {
         Context::RoomsOn,
         Context::RoomInvite,
         Context::ShareDoor,
+        Context::ShareReader,
     ];
 
     /// Name painted in the "No binding for Ctrl+X <key> in <context>" toast and docs.
@@ -631,6 +634,7 @@ impl Context {
             Context::RoomsOn => "Room confirmation",
             Context::RoomInvite => "Room invite",
             Context::ShareDoor => "Share",
+            Context::ShareReader => "Session reader",
         }
     }
 
@@ -661,7 +665,8 @@ impl Context {
             | Context::RoomDoor
             | Context::RoomForm
             // The share door owns every key like the room door.
-            | Context::ShareDoor => &[],
+            | Context::ShareDoor
+            | Context::ShareReader => &[],
             // The decision frames: the parent owns Esc (defer), Ctrl+C (back), Ctrl+Q
             // (quit), `c` (copy) and PgUp/PgDn (scroll).
             Context::Permission
@@ -861,6 +866,7 @@ pub enum CommandId {
     Tour(TourCmd),
     Room(RoomCmd),
     Share(ShareCmd),
+    Reader(ReaderCmd),
 }
 
 macro_rules! command_from {
@@ -894,6 +900,7 @@ command_from!(
     Tour(TourCmd),
     Room(RoomCmd),
     Share(ShareCmd),
+    Reader(ReaderCmd),
 );
 
 // ── rows ──────────────────────────────────────────────────────────────────

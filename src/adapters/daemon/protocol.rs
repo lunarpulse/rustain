@@ -1499,7 +1499,7 @@ pub enum ShareAction {
     Close,
     /// Say something to the watched agent, through the paired conversation.
     Send {
-        text: String,
+        text: crate::adapters::share::PrivateText,
         mode: crate::domain::models::conversation_delivery::DeliveryMode,
     },
     /// Stop the turn the reader observed, and only that one.
@@ -1625,7 +1625,7 @@ pub struct ReaderTool {
 pub struct ReaderOffer {
     pub decision: GuestDecisionRef,
     pub kind: crate::adapters::share::OfferKind,
-    pub text: String,
+    pub text: crate::adapters::share::PrivateText,
     pub choices: Vec<crate::adapters::share::OfferChoice>,
 }
 

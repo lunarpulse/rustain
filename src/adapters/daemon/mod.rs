@@ -52,7 +52,12 @@ mod pidfile;
 mod room_compose;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;
-// Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
+#[cfg(all(unix, feature = "p2p"))]
+mod share_reader;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_serve;
+// Story 26.4: the share feed reads the transcript through `project_rows`; the counts and the
+// rest of the view are for the slices that serve decisions.
 #[cfg(unix)]
 #[allow(dead_code)]
 mod peer_session_projection;
@@ -1600,17 +1605,19 @@ async fn compose_p2p_listener(
     // Default off: guest links ride the paired conversation, so they are composed only where
     // it was, and the ingress serves a share frame only through the host that does.
     if let Some(server) = share_server {
-        let local = crate::adapters::rap::AgentSigner::from_signing_key(
+        let signer = crate::adapters::rap::AgentSigner::from_signing_key(
             ed25519_dalek::SigningKey::from_bytes(&transport_secret_key),
-        )
-        .identity()
-        .peer_id
-        .clone();
+        );
         let authority = std::sync::Arc::new(server::WorkspaceGrantAuthority::new(
             workspace.to_path_buf(),
         ));
-        if let Some(composed) = share_compose::compose(&server, workspace, local, authority)
-            && !ingress.bind_shares(composed.local, composed.host)
+        if let Some(composed) = share_compose::compose(
+            &server,
+            workspace,
+            signer,
+            transport.clone() as std::sync::Arc<dyn PeerTransport>,
+            authority,
+        ) && !ingress.bind_shares(composed.local, composed.host)
         {
             tracing::warn!("guest links were already bound to this ingress");
         }

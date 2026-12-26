@@ -1056,3 +1056,21 @@ Also inherits: Decisions.
 | `r` | Read the state of sharing and its links again | attached | portable |  |
 | `Ctrl+X` | Open the menu above the share door | attached | portable |  |
 | `Ctrl+Q` | Ask to quit without closing the share door | attached | portable |  |
+
+## Session reader
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Close the reader and return to your own session; the other host is told you left | attached | portable |  |
+| `Esc` | Close the reader and return to your own session; the other host is told you left | attached | portable |  |
+| `Up` | Scroll back one line; the reader stops following the live feed | attached | portable |  |
+| `k` | Scroll back one line; the reader stops following the live feed | attached | portable |  |
+| `Down` | Scroll forward one line | attached | portable |  |
+| `j` | Scroll forward one line | attached | portable |  |
+| `PgUp` | Scroll back one page | attached | portable |  |
+| `PgDn` | Scroll forward one page | attached | portable |  |
+| `Home` | Jump to the oldest row the reader kept | attached | portable |  |
+| `End` | Jump to the newest row and follow the live feed again | attached | portable |  |
+| `r` | Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows | attached | portable |  |
+| `Ctrl+X` | Open the menu above the reader | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the reader | attached | portable |  |

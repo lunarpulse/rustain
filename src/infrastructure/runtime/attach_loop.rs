@@ -1314,6 +1314,12 @@ impl crate::adapters::tui::pair_ui::PairControl for AttachedPairControl {
     fn poll(&mut self) -> Option<Option<crate::domain::models::PairView>> {
         None
     }
+
+    fn watch(&mut self, link: &str) -> bool {
+        let link = crate::adapters::share::LinkText::from_pasted(link.to_owned());
+        let action = crate::adapters::daemon::protocol::ShareAction::Open { link };
+        self.frames.send(ClientFrame::ShareAct { action }).is_ok()
+    }
 }
 
 fn attached_notice_badges(

@@ -7,6 +7,7 @@
 //! leader chord.
 
 use super::model::{AvailCtx, Availability, Binding, CommandId, Context, Key, bind};
+use super::resolve::table;
 use super::table::GlobalCmd;
 use super::table_overlay::OverlayCmd;
 
@@ -37,8 +38,29 @@ pub enum ShareCmd {
     Refresh,
 }
 
+/// What a key of the session reader asks it to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReaderCmd {
+    /// `Esc`, `Ctrl+C`: close the reader and tell the daemon.
+    Close,
+    /// `Up`, `k`: scroll back one line.
+    Up,
+    /// `Down`, `j`: scroll forward one line.
+    Down,
+    /// `PgUp`: scroll back a page.
+    PageUp,
+    /// `PgDn`: scroll forward a page.
+    PageDown,
+    /// `Home`: the oldest row kept.
+    Top,
+    /// `End`: the newest row, and follow the live feed again.
+    Bottom,
+    /// `r`: ask again after a failed first load, or reconnect now after a break.
+    Retry,
+}
+
 /// Why an acting row is dead in a client that only watches.
-pub const READ_ONLY: &str = "This client only watches. Another client holds the writer, so the links are shown without actions.";
+pub const READ_ONLY: &str = "This client only watches. Another client holds the writer, so links cannot be listed or changed here.";
 
 fn writer_only(c: &AvailCtx) -> Availability {
     if c.read_only {
@@ -46,6 +68,20 @@ fn writer_only(c: &AvailCtx) -> Availability {
     } else {
         Availability::Available
     }
+}
+
+/// The key text of the row that binds `command` in `context` and has a label of its own: the
+/// first row of a command with two keys is often the unlabelled `Ctrl+C` alias.
+#[must_use]
+pub fn labelled_key(context: Context, command: CommandId) -> String {
+    table()
+        .iter()
+        .find(|row| row.context == context && row.command == command && !row.label.is_empty())
+        .map_or_else(|| "?".to_owned(), |row| row.compact_label())
+}
+
+const fn r(keys: &'static [Key], cmd: ReaderCmd, label: &'static str) -> Binding {
+    bind(Context::ShareReader, keys, CommandId::Reader(cmd), label).attached()
 }
 
 const fn s(keys: &'static [Key], cmd: ShareCmd, label: &'static str) -> Binding {
@@ -67,7 +103,21 @@ pub const ROWS: &[Binding] = &[
     s(&[Key::Char('j')], ShareCmd::Down, "").does("Select the next link"),
     s(&[Key::Char('x')], ShareCmd::Revoke, "Revoke").avail(writer_only).does("Revoke the selected link and no other; press again to confirm"),
     s(&[Key::Char('y')], ShareCmd::Copy, "Copy").does("Copy the link just minted to the clipboard of this terminal; it is never written to a file"),
-    s(&[Key::Char('r')], ShareCmd::Refresh, "Refresh").does("Read the state of sharing and its links again"),
+    s(&[Key::Char('r')], ShareCmd::Refresh, "Refresh").avail(writer_only).does("Read the state of sharing and its links again"),
     bind(Context::ShareDoor, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the share door"),
     bind(Context::ShareDoor, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without closing the share door"),
+    // ── the session reader: a paired host's session, read here ──
+    r(&[Key::Ctrl('c')], ReaderCmd::Close, "").does("Close the reader and return to your own session; the other host is told you left"),
+    r(&[Key::Esc], ReaderCmd::Close, "Close").does("Close the reader and return to your own session; the other host is told you left"),
+    r(&[Key::Up], ReaderCmd::Up, "Scroll").does("Scroll back one line; the reader stops following the live feed"),
+    r(&[Key::Char('k')], ReaderCmd::Up, "").does("Scroll back one line; the reader stops following the live feed"),
+    r(&[Key::Down], ReaderCmd::Down, "").does("Scroll forward one line"),
+    r(&[Key::Char('j')], ReaderCmd::Down, "").does("Scroll forward one line"),
+    r(&[Key::PageUp], ReaderCmd::PageUp, "Page").does("Scroll back one page"),
+    r(&[Key::PageDown], ReaderCmd::PageDown, "").does("Scroll forward one page"),
+    r(&[Key::Home], ReaderCmd::Top, "Oldest").does("Jump to the oldest row the reader kept"),
+    r(&[Key::End], ReaderCmd::Bottom, "Latest").does("Jump to the newest row and follow the live feed again"),
+    r(&[Key::Char('r')], ReaderCmd::Retry, "Retry").avail(writer_only).does("Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows"),
+    bind(Context::ShareReader, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the reader"),
+    bind(Context::ShareReader, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without closing the reader"),
 ];

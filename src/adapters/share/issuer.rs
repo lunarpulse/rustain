@@ -3,12 +3,13 @@
 //! One [`Issuer`] holds every grant of one daemon, in memory only. A grant is minted by the
 //! local writer for one paired audience, one role and one session; it is claimed once, by
 //! that audience, within [`CLAIM_WINDOW`] of the issuer's own clock; and it ends at the first
-//! of: a revoke, the loss of the writer connection it was minted under, the end of its
-//! session, the loss of its pairing, or the end of the process.
+//! of: a revoke, the end of its session, the loss of its pairing, sharing turned off, or the
+//! end of the process. The writer connection that minted it is checked at the mint only:
+//! closing that terminal does not end a link.
 //!
 //! The table is a plain value behind `&mut self`: a daemon keeps it behind one lock, so a
 //! claim and an invalidation are never concurrent. Every operation re-reads the three things a
-//! grant lives inside (the writer lease, the session, the pairing) through [`IssuerWorld`] and
+//! grant lives inside (the session and the pairing) through [`IssuerWorld`] and
 //! ends a grant whose fence no longer holds, so a claim that follows an invalidation can only
 //! be refused.
 
@@ -107,6 +108,8 @@ pub struct GrantRow {
     pub role: Role,
     pub options: GrantOptions,
     pub audience: PeerId,
+    /// Time since it was made, on the issuer's clock.
+    pub age: Duration,
     pub state: RowState,
 }
 
@@ -150,6 +153,8 @@ struct Grant {
     audience: PeerId,
     fence: GrantFence,
     secret: LinkSecret,
+    /// When the link was made, on the issuer's clock.
+    minted: Tick,
     /// The first tick at which the link can no longer be claimed.
     deadline: Tick,
     binding: Binding,
@@ -160,6 +165,8 @@ pub struct Issuer {
     roles: RoleSet,
     world: Arc<dyn IssuerWorld>,
     grants: HashMap<LinkId, Grant>,
+    /// Grants that ended inside an operation, not yet handed to the caller.
+    ended: Vec<Ended>,
 }
 
 impl Issuer {
@@ -172,14 +179,13 @@ impl Issuer {
             roles,
             world,
             grants: HashMap::new(),
+            ended: Vec::new(),
         }
     }
 
-    /// Whether `grant`'s three anchors still hold.
+    /// Whether `grant`'s anchors (its session and its pairing) still hold.
     fn fence_holds(&self, grant: &Grant) -> bool {
-        self.world.lease_live(grant.fence.lease_generation)
-            && self.world.session() == grant.fence.session
-            && self.world.pairing(&grant.audience).as_ref() == Some(&grant.fence.pairing)
+        self.fence_loss(grant).is_none()
     }
 
     fn end(&mut self, link: &LinkId, why: EndReason) -> Option<Ended> {
@@ -200,22 +206,38 @@ impl Issuer {
     }
 
     /// End every grant whose fence no longer holds. The reason is the first anchor found
-    /// gone, in the order: writer, session, pairing.
+    /// gone, in the order: session, pairing.
     pub fn sweep(&mut self) -> Vec<Ended> {
+        self.sweep_buffered();
+        self.take_ended()
+    }
+
+    /// The grants that ended inside another operation (a claim, a mint, a list, a check
+    /// swept them first), until now: the caller tells their holders. Every operation of this
+    /// issuer can end grants, so the caller drains this after each one.
+    pub fn take_ended(&mut self) -> Vec<Ended> {
+        std::mem::take(&mut self.ended)
+    }
+
+    fn sweep_buffered(&mut self) {
         let gone: Vec<(LinkId, EndReason)> = self
             .grants
             .iter()
             .filter_map(|(link, grant)| self.fence_loss(grant).map(|why| (*link, why)))
             .collect();
-        gone.into_iter()
-            .filter_map(|(link, why)| self.end(&link, why))
-            .collect()
+        for (link, why) in gone {
+            self.end_buffered(&link, why);
+        }
+    }
+
+    fn end_buffered(&mut self, link: &LinkId, why: EndReason) {
+        if let Some(ended) = self.end(link, why) {
+            self.ended.push(ended);
+        }
     }
 
     fn fence_loss(&self, grant: &Grant) -> Option<EndReason> {
-        if !self.world.lease_live(grant.fence.lease_generation) {
-            Some(EndReason::WriterLeft)
-        } else if self.world.session() != grant.fence.session {
+        if self.world.session() != grant.fence.session {
             Some(EndReason::SessionEnded)
         } else if self.world.pairing(&grant.audience).as_ref() != Some(&grant.fence.pairing) {
             Some(EndReason::PeerRevoked)
@@ -244,7 +266,7 @@ impl Issuer {
             .world
             .pairing(&request.audience)
             .ok_or(MintRefusal::NotPaired)?;
-        self.sweep();
+        self.sweep_buffered();
         self.purge_expired(now);
         if self.grants.len() >= MAX_GRANTS {
             return Err(MintRefusal::TooMany);
@@ -264,6 +286,7 @@ impl Issuer {
                     pairing,
                 },
                 secret,
+                minted: now,
                 deadline,
                 binding: Binding::Unclaimed,
             },
@@ -273,7 +296,7 @@ impl Issuer {
 
     /// The writer's list, in link order (stable between two reads).
     pub fn list(&mut self, now: Tick) -> Vec<GrantRow> {
-        self.sweep();
+        self.sweep_buffered();
         self.purge_expired(now);
         let mut rows: Vec<GrantRow> = self
             .grants
@@ -283,6 +306,7 @@ impl Issuer {
                 role: grant.role,
                 options: grant.options,
                 audience: grant.audience.clone(),
+                age: grant.minted.until(now).unwrap_or_default(),
                 state: match grant.binding {
                     Binding::Unclaimed => RowState::Waiting {
                         left: now.until(grant.deadline).unwrap_or_default(),
@@ -344,7 +368,7 @@ impl Issuer {
     /// its audience with its secret, and its fence holds. Only then is it consumed. A refusal
     /// before the last step leaves the link claimable (a stranger cannot burn it).
     pub fn claim(&mut self, peer: &PeerId, body: &ClaimBody, now: Tick) -> ClaimDecision {
-        self.sweep();
+        self.sweep_buffered();
         let Some(grant) = self.grants.get(&body.link) else {
             return ClaimDecision::Refused(ShareRefusal::Expired);
         };
@@ -359,7 +383,8 @@ impl Issuer {
             return ClaimDecision::Refused(ShareRefusal::NotAudience);
         }
         if !self.fence_holds(grant) {
-            self.grants.remove(&body.link);
+            let why = self.fence_loss(grant).unwrap_or(EndReason::SessionEnded);
+            self.end_buffered(&body.link, why);
             return ClaimDecision::Refused(ShareRefusal::Fenced);
         }
         let Some(grant) = self.grants.get_mut(&body.link) else {
@@ -451,7 +476,8 @@ impl Issuer {
             return Err(ShareRefusal::NotAudience);
         }
         if !self.fence_holds(grant) {
-            self.grants.remove(link);
+            let why = self.fence_loss(grant).unwrap_or(EndReason::SessionEnded);
+            self.end_buffered(link, why);
             return Err(ShareRefusal::Fenced);
         }
         Ok(())

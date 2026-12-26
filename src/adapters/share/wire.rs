@@ -31,6 +31,7 @@ use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use super::grant::Role;
 use super::link::{HolderProof, LinkId, LinkSecret};
 use crate::domain::models::{MAX_FRAME_ANSWER_BYTES, PeerId};
 
@@ -80,6 +81,32 @@ pub enum ShareError {
 pub struct Cursor {
     pub snapshot: u64,
     pub seq: u64,
+}
+
+/// Text that is private to one reader: the exact call of a review, the words of a Say. It
+/// serializes as the plain string it holds and prints as nothing but its length, so a frame
+/// debug-printed into a log or an error line shows no part of it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PrivateText(String);
+
+impl PrivateText {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// The text, for the one place that shows it to its reader or sends it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for PrivateText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PrivateText({} bytes)", self.0.len())
+    }
 }
 
 /// Bytes of a chunk or entry, on the wire as base64url, bounded by [`MAX_CHUNK_BYTES`] before
@@ -225,7 +252,7 @@ pub struct OfferBody {
     pub request: String,
     pub offer: String,
     pub kind: OfferKind,
-    pub text: String,
+    pub text: PrivateText,
     /// 2 to 8 for a question; empty for a tool call.
     #[serde(default)]
     pub choices: Vec<OfferChoice>,
@@ -349,7 +376,7 @@ impl ShareOp {
             Self::Offer(body) => {
                 text_within(&body.request, MAX_ID_BYTES, false)?;
                 text_within(&body.offer, MAX_ID_BYTES, false)?;
-                text_within(&body.text, MAX_OFFER_TEXT_BYTES, true)?;
+                text_within(body.text.expose(), MAX_OFFER_TEXT_BYTES, true)?;
                 match body.kind {
                     OfferKind::Tool if !body.choices.is_empty() => Err(ShareError::OutOfBounds),
                     OfferKind::Tool => Ok(()),
@@ -586,19 +613,40 @@ impl From<ShareError> for ShareRefusal {
     }
 }
 
-/// The answer to one share frame: accepted, or refused with one word.
+/// What a claim or a resume granted, in the answer to it: the holder learns here, and nowhere
+/// else, which role it holds and whether it may decide ordinary dialogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrantFacts {
+    pub role: Role,
+    pub dialogs: bool,
+    /// The connection generation now current for this holder.
+    pub generation: u64,
+}
+
+/// The answer to one share frame: accepted, accepted with what a claim granted, or refused
+/// with one word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareReply {
     Accepted,
+    Granted(GrantFacts),
     Refused(ShareRefusal),
 }
 
+const GRANTED_PREFIX: &str = "granted:";
+
 impl ShareReply {
-    /// The token that rides the frame answer; always within the transport's answer cap.
+    /// The token that rides the frame answer; always within the transport's answer cap
+    /// (the longest is `granted:control:d:18446744073709551615`).
     #[must_use]
     pub fn token(self) -> String {
         match self {
             Self::Accepted => "ok".to_owned(),
+            Self::Granted(facts) => format!(
+                "{GRANTED_PREFIX}{}:{}:{}",
+                facts.role.word(),
+                if facts.dialogs { "d" } else { "-" },
+                facts.generation
+            ),
             Self::Refused(why) => format!("refused:{}", why.word()),
         }
     }
@@ -610,6 +658,32 @@ impl ShareReply {
         }
         if token == "ok" {
             return Some(Self::Accepted);
+        }
+        if let Some(rest) = token.strip_prefix(GRANTED_PREFIX) {
+            let mut parts = rest.split(':');
+            let role = match parts.next()? {
+                "view" => Role::View,
+                "control" => Role::Control,
+                _ => return None,
+            };
+            let dialogs = match parts.next()? {
+                "d" => true,
+                "-" => false,
+                _ => return None,
+            };
+            let generation = parts.next()?;
+            if parts.next().is_some()
+                || generation.is_empty()
+                || !generation.bytes().all(|b| b.is_ascii_digit())
+                || (generation.len() > 1 && generation.starts_with('0'))
+            {
+                return None;
+            }
+            return Some(Self::Granted(GrantFacts {
+                role,
+                dialogs,
+                generation: generation.parse().ok()?,
+            }));
         }
         let word = token.strip_prefix("refused:")?;
         ShareRefusal::ALL

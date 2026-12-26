@@ -1,0 +1,274 @@
+//! The issuer's serving of a claimed link (Story 26.4, slice S2): the first load of the
+//! session and then its live entries, to the one paired host that holds the link.
+//!
+//! The issuer answers a holder's frames and then, in a task of its own, sends the item the
+//! holder's cursor asks for ([`HolderFeed`](crate::adapters::share::feed::HolderFeed)): the
+//! credit is the cursor, so one item is in flight per holder. Every frame is judged by the
+//! issuer first (audience, proof, connection generation, the grant's session and pairing),
+//! and what is served is the projection's rows, never the session's own records.
+//!
+//! The first load is cut under the serving lock from the session's transcript as it is then,
+//! with the feed's watermark taken in the same step, so the live entries after it are exactly
+//! the ones not in it. Live entries reach [`Inner::publish`] from the one place the daemon
+//! fans its events out.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::share_compose::Inner;
+use crate::adapters::share::clock::{ShareClock, Tick};
+use crate::adapters::share::feed::{Feed, HolderFeed, Pull};
+use crate::adapters::share::issuer::{Admitted, ClaimDecision};
+use crate::adapters::share::{Cursor, GrantFacts, LinkId, ShareOp, ShareRefusal, ShareReply};
+use crate::domain::models::PeerId;
+use crate::infrastructure::runtime::event_bus::RawEvent;
+
+/// One holder this issuer serves.
+struct ServedHolder {
+    peer: PeerId,
+    feed: HolderFeed,
+}
+
+/// The feed of the session and the holders served from it.
+#[derive(Default)]
+pub(super) struct Serving {
+    feed: Feed,
+    holders: HashMap<LinkId, ServedHolder>,
+}
+
+/// What the issuer decided about one holder frame, before anything is served.
+enum Judged {
+    Done(ShareReply),
+    Claimed(Admitted),
+    Resumed(Admitted, Cursor),
+    Pulled(Cursor, LinkId),
+}
+
+fn facts(admitted: &Admitted) -> GrantFacts {
+    GrantFacts {
+        role: admitted.role,
+        dialogs: admitted.options.dialogs,
+        generation: admitted.generation,
+    }
+}
+
+fn decided(decision: ClaimDecision, then: impl FnOnce(Admitted) -> Judged) -> Judged {
+    match decision {
+        ClaimDecision::Accepted(admitted) => then(admitted),
+        ClaimDecision::Refused(refusal) => Judged::Done(ShareReply::Refused(refusal)),
+    }
+}
+
+impl Inner {
+    /// One frame a holder sent, from the verified paired host `from`: judged, then served.
+    pub(super) async fn serve(self: &Arc<Self>, from: &PeerId, op: ShareOp) -> ShareReply {
+        let (inner, who) = (Arc::clone(self), from.clone());
+        let judged = self
+            .with(vec![from.clone()], move |issuer, now, _| {
+                let (on, mut ended) = inner.live(issuer);
+                if !on {
+                    return (Judged::Done(ShareReply::Refused(ShareRefusal::Off)), ended);
+                }
+                let judged = match op {
+                    ShareOp::Claim(body) => {
+                        decided(issuer.claim(&who, &body, now), Judged::Claimed)
+                    }
+                    ShareOp::Resume(body) => {
+                        let cursor = body.cursor;
+                        decided(issuer.resume(&who, &body), |admitted| {
+                            Judged::Resumed(admitted, cursor)
+                        })
+                    }
+                    ShareOp::Pull(body) => {
+                        match issuer.check(&who, &body.link, &body.proof, body.generation) {
+                            Ok(_) => Judged::Pulled(body.cursor, body.link),
+                            Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
+                        }
+                    }
+                    // A stop and a decision are the holder's, checked as the holder's before
+                    // any effect; this slice serves neither.
+                    ShareOp::Stop(body) => {
+                        not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
+                    }
+                    ShareOp::Decide(body) => {
+                        not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
+                    }
+                    ShareOp::Revoke(body) => match issuer.revoke_as_holder(&who, &body) {
+                        Ok(mut ended_now) => {
+                            // The holder asked for it: nobody is owed an end.
+                            ended_now.claimed = false;
+                            ended.push(ended_now);
+                            Judged::Done(ShareReply::Accepted)
+                        }
+                        Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
+                    },
+                    ShareOp::Chunk(_)
+                    | ShareOp::Delta(_)
+                    | ShareOp::Counts(_)
+                    | ShareOp::Offer(_)
+                    | ShareOp::End(_) => {
+                        Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted))
+                    }
+                };
+                (judged, ended)
+            })
+            .await;
+        match judged {
+            None => ShareReply::Refused(ShareRefusal::Off),
+            Some(Judged::Done(reply)) => reply,
+            Some(Judged::Claimed(admitted)) => {
+                if self.begin_feed(from, admitted.link).await {
+                    ShareReply::Granted(facts(&admitted))
+                } else {
+                    ShareReply::Refused(ShareRefusal::Overflow)
+                }
+            }
+            Some(Judged::Resumed(admitted, cursor)) => {
+                match self.advance(from, admitted.link, cursor, true).await {
+                    Ok(()) => ShareReply::Granted(facts(&admitted)),
+                    Err(refusal) => ShareReply::Refused(refusal),
+                }
+            }
+            Some(Judged::Pulled(cursor, link)) => {
+                match self.advance(from, link, cursor, false).await {
+                    Ok(()) => ShareReply::Accepted,
+                    Err(refusal) => ShareReply::Refused(refusal),
+                }
+            }
+        }
+    }
+
+    fn prune(&self, serving: &mut Serving) {
+        for link in self.pruned.lock().drain(..) {
+            serving.holders.remove(&link);
+        }
+    }
+
+    /// Cut the first load for a holder that just claimed, and keep its place in the stream.
+    /// `false` when the session cannot be shown (it is gone, or too large an envelope).
+    async fn begin_feed(self: &Arc<Self>, from: &PeerId, link: LinkId) -> bool {
+        let Some(server) = self.server() else {
+            return false;
+        };
+        let mut serving = self.serving.lock().await;
+        self.prune(&mut serving);
+        let Some((rows, omitted)) = server.share_rows().await else {
+            return false;
+        };
+        let snapshot = serving.feed.snapshot(rows, omitted);
+        let feed = HolderFeed::new(link, snapshot, self.clock.now());
+        serving.holders.insert(
+            link,
+            ServedHolder {
+                peer: from.clone(),
+                feed,
+            },
+        );
+        true
+    }
+
+    /// Serve the item `cursor` asks for, in a task of its own.
+    async fn advance(
+        self: &Arc<Self>,
+        from: &PeerId,
+        link: LinkId,
+        cursor: Cursor,
+        resumed: bool,
+    ) -> Result<(), ShareRefusal> {
+        let op = {
+            let mut serving = self.serving.lock().await;
+            self.prune(&mut serving);
+            let now = self.clock.now();
+            let Serving { feed, holders } = &mut *serving;
+            let Some(held) = holders.get_mut(&link) else {
+                return Err(ShareRefusal::Expired);
+            };
+            if held.peer != *from {
+                return Err(ShareRefusal::NotAudience);
+            }
+            let pull = if resumed {
+                held.feed.resume(feed, cursor, now)
+            } else {
+                held.feed.pull(feed, cursor, now)
+            };
+            self.settle(feed, held, pull, now).await?
+        };
+        if let Some(op) = op {
+            self.send_later(vec![(from.clone(), op)]);
+        }
+        Ok(())
+    }
+
+    /// What a pull decided: the item to send, nothing yet, or a new first load.
+    async fn settle(
+        &self,
+        feed: &mut Feed,
+        held: &mut ServedHolder,
+        pull: Pull,
+        now: Tick,
+    ) -> Result<Option<ShareOp>, ShareRefusal> {
+        match pull {
+            Pull::Send(op) => Ok(Some(op)),
+            Pull::Wait => Ok(None),
+            Pull::Invalid => Err(ShareRefusal::Malformed),
+            Pull::Reset => {
+                let server = self.server().ok_or(ShareRefusal::Off)?;
+                let (rows, omitted) = server.share_rows().await.ok_or(ShareRefusal::Overflow)?;
+                held.feed.restart(feed.snapshot(rows, omitted), now);
+                let first = Cursor {
+                    snapshot: held.feed.snapshot_id(),
+                    seq: 0,
+                };
+                Ok(match held.feed.pull(feed, first, now) {
+                    Pull::Send(op) => Some(op),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// One event of the session's bus: kept for the holders that follow it, and sent to each
+    /// whose next entry it is.
+    pub(super) async fn publish(self: &Arc<Self>, event: &RawEvent) {
+        let mut serving = self.serving.lock().await;
+        self.prune(&mut serving);
+        if serving.holders.is_empty() {
+            return;
+        }
+        serving.feed.publish(event);
+        let now = self.clock.now();
+        let Serving { feed, holders } = &mut *serving;
+        let mut owed = Vec::new();
+        for held in holders.values_mut() {
+            let pull = held.feed.poll(feed);
+            if let Ok(Some(op)) = self.settle(feed, held, pull, now).await {
+                owed.push((held.peer.clone(), op));
+            }
+        }
+        drop(serving);
+        self.send_later(owed);
+    }
+
+    /// Send frames from a task of their own, in order: no caller waits on the network.
+    fn send_later(self: &Arc<Self>, frames: Vec<(PeerId, ShareOp)>) {
+        if frames.is_empty() {
+            return;
+        }
+        let lane = Arc::clone(&self.lane);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for (peer, op) in frames {
+                    let _ = lane.deliver(&peer, op).await;
+                }
+            });
+        }
+    }
+}
+
+/// The answer to an operation of a bound holder that this slice does not serve: its own
+/// refusal when it is not the holder, `NotPermitted` when it is.
+fn not_served<T>(checked: Result<T, ShareRefusal>) -> Judged {
+    Judged::Done(ShareReply::Refused(
+        checked.err().unwrap_or(ShareRefusal::NotPermitted),
+    ))
+}
