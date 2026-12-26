@@ -16,17 +16,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::protocol::{InterruptOutcome, InterruptRefusal, TurnGeneration};
 use super::share_compose::Inner;
 use crate::adapters::share::clock::{ShareClock, Tick};
 use crate::adapters::share::feed::{Feed, HolderFeed, Pull};
 use crate::adapters::share::issuer::{Admitted, ClaimDecision};
-use crate::adapters::share::{Cursor, GrantFacts, LinkId, ShareOp, ShareRefusal, ShareReply};
+use crate::adapters::share::{
+    Cursor, GrantFacts, LinkId, Role, ShareOp, ShareRefusal, ShareReply, TurnBody,
+};
 use crate::domain::models::PeerId;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 /// One holder this issuer serves.
 struct ServedHolder {
     peer: PeerId,
+    role: Role,
     feed: HolderFeed,
 }
 
@@ -49,6 +53,8 @@ enum Judged {
     Claimed(Admitted),
     Resumed(Admitted, Cursor),
     Pulled(Cursor, LinkId),
+    /// A stop of this turn, from a link that may stop.
+    Stop(u64),
 }
 
 fn facts(admitted: &Admitted) -> GrantFacts {
@@ -92,8 +98,8 @@ impl Inner {
                             Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
                         }
                     }
-                    // A stop and a decision are the holder's, checked as the holder's before
-                    // any effect; this slice serves neither.
+                    // A stop is the holder's, judged as the holder's and only for a link with
+                    // control; a decision is not served yet.
                     ShareOp::Stop(body) => {
                         not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
                     }
@@ -113,6 +119,7 @@ impl Inner {
                     | ShareOp::Delta(_)
                     | ShareOp::Counts(_)
                     | ShareOp::Offer(_)
+                    | ShareOp::Turn(_)
                     | ShareOp::End(_) => {
                         Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted))
                     }
@@ -124,7 +131,7 @@ impl Inner {
             None => ShareReply::Refused(ShareRefusal::Off),
             Some(Judged::Done(reply)) => reply,
             Some(Judged::Claimed(admitted)) => {
-                if self.begin_feed(from, admitted.link).await {
+                if self.begin_feed(from, &admitted).await {
                     ShareReply::Granted(facts(&admitted))
                 } else {
                     // The link was consumed by the claim: a grant that cannot be served is
@@ -138,9 +145,15 @@ impl Inner {
                     ShareReply::Refused(ShareRefusal::Overflow)
                 }
             }
+            Some(Judged::Stop(turn)) => self.stop_guest_turn(turn).await,
             Some(Judged::Resumed(admitted, cursor)) => {
                 match self.advance(from, admitted.link, cursor, true).await {
-                    Ok(()) => ShareReply::Granted(facts(&admitted)),
+                    Ok(()) => {
+                        if admitted.role == Role::Control {
+                            self.send_turns(vec![(from.clone(), admitted.link)]);
+                        }
+                        ShareReply::Granted(facts(&admitted))
+                    }
                     Err(refusal) => ShareReply::Refused(refusal),
                 }
             }
@@ -161,7 +174,8 @@ impl Inner {
 
     /// Cut the first load for a holder that just claimed, and keep its place in the stream.
     /// `false` when the session cannot be shown (it is gone, or too large an envelope).
-    async fn begin_feed(self: &Arc<Self>, from: &PeerId, link: LinkId) -> bool {
+    async fn begin_feed(self: &Arc<Self>, from: &PeerId, admitted: &Admitted) -> bool {
+        let link = admitted.link;
         let Some(server) = self.server() else {
             return false;
         };
@@ -176,9 +190,14 @@ impl Inner {
             link,
             ServedHolder {
                 peer: from.clone(),
+                role: admitted.role,
                 feed,
             },
         );
+        drop(serving);
+        if admitted.role == Role::Control {
+            self.send_turns(vec![(from.clone(), link)]);
+        }
         true
     }
 

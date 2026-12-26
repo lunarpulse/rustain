@@ -28,11 +28,13 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::clock::Tick;
+use super::grant::Role;
 use super::link::{HolderProof, LinkId, LinkSecret, ShareLink};
 use super::projection::{PeerDelta, PeerRow, decode_delta, decode_snapshot};
 use super::wire::{
     ChunkBody, ClaimBody, CountsBody, Cursor, DeltaBody, EndBody, EndReason, GrantFacts,
-    MAX_SNAPSHOT_BYTES, PullBody, ResumeBody, RevokeBody, ShareOp, ShareRefusal,
+    MAX_SNAPSHOT_BYTES, PullBody, ResumeBody, RevokeBody, ShareOp, ShareRefusal, StopBody,
+    TurnBody,
 };
 use crate::adapters::daemon::protocol::{ReaderEvent, ReaderRow, ReaderState, ReaderTool};
 use crate::domain::models::PeerId;
@@ -92,6 +94,29 @@ pub enum Sent {
     Revoke,
 }
 
+/// Why a stop is not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopRefused {
+    /// The link grants no control.
+    ViewOnly,
+    /// The reader is not following the session now.
+    Detached,
+    /// That is not the turn the issuer last said is running.
+    Finished,
+}
+
+impl StopRefused {
+    /// The sentence a person reads.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::ViewOnly => "This is a view-only link. Ask srv's operator for a control link.",
+            Self::Detached => "The reader is not following the session right now.",
+            Self::Finished => "That turn is no longer running. Nothing was stopped.",
+        }
+    }
+}
+
 /// An open live text row.
 struct OpenRow {
     speaker: String,
@@ -139,6 +164,8 @@ pub struct Holder {
     failures: u32,
     open_row: Option<OpenRow>,
     tools: VecDeque<(String, String)>,
+    /// The turn the issuer last said the watched agent is running.
+    turn: Option<u64>,
 }
 
 impl std::fmt::Debug for Holder {
@@ -194,6 +221,7 @@ impl Holder {
             failures: 0,
             open_row: None,
             tools: VecDeque::new(),
+            turn: None,
         })
     }
 
@@ -218,6 +246,13 @@ impl Holder {
     #[must_use]
     pub fn is_over(&self) -> bool {
         matches!(self.phase, Phase::Ended(_) | Phase::Closed)
+    }
+
+    /// Whether the issuer is serving this reader now (loading or live), the only time what
+    /// the reader sends can reach anything.
+    #[must_use]
+    pub fn is_following(&self) -> bool {
+        matches!(self.phase, Phase::Loading | Phase::Live)
     }
 
     /// What the reader shows now.
@@ -348,12 +383,25 @@ impl Holder {
         self.failures = 0;
         let live = self.chunks > 0 && self.items >= self.chunks;
         self.phase = if live { Phase::Live } else { Phase::Loading };
-        let mut step = Step::state(match self.phase {
+        // What the link grants is said before anything else the reader shows.
+        let mut step = Step {
+            events: vec![ReaderEvent::Granted {
+                role: facts.role,
+                dialogs: facts.dialogs,
+            }],
+            send: None,
+        };
+        if self.turn.is_some() {
+            step.events.push(ReaderEvent::Turn {
+                generation: self.turn,
+            });
+        }
+        step.events.push(ReaderEvent::State(match self.phase {
             Phase::Live => ReaderState::Live,
             _ => ReaderState::Loading {
                 received: self.loaded.len() as u64,
             },
-        });
+        }));
         // A resumed load may already have been served (and pulled on) before this answer
         // was read: a pull for the same cursor again would be a second credit.
         if self.pulled != Some(self.cursor()) {
@@ -375,6 +423,7 @@ impl Holder {
             ShareRefusal::Fenced => "srv's session changed. Ask srv for a new link.",
             ShareRefusal::Superseded => "Another connection of this reader is current.",
             ShareRefusal::NotPermitted => "srv does not serve that.",
+            ShareRefusal::Stale => "That turn is no longer running.",
             ShareRefusal::Overflow => "srv refused the request as too large.",
             ShareRefusal::Malformed | ShareRefusal::Unsupported => {
                 "srv does not speak this version of sharing."
@@ -634,6 +683,7 @@ impl Holder {
         self.loaded = Vec::new();
         self.open_row = None;
         self.tools.clear();
+        self.turn = None;
     }
 
     /// Whether the issuer's content frames are taken now: once it has granted this holder

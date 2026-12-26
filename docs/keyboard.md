@@ -1071,6 +1071,21 @@ Also inherits: Decisions.
 | `PgDn` | Scroll forward one page | attached | portable |  |
 | `Home` | Jump to the oldest row the reader kept | attached | portable |  |
 | `End` | Jump to the newest row and follow the live feed again | attached | portable |  |
+| `s` | Write to the watched session in the Say field (a control link only); the host's own policy still decides what happens to it | attached | portable |  |
+| `x` | Ask to stop the turn the watched agent is running now (a control link only); nothing stops until you confirm | attached | portable |  |
+| `y` | Confirm the stop you asked for: it ends only the turn that was running when you asked, and does nothing if that turn is over | attached | portable |  |
 | `r` | Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows | attached | portable |  |
 | `Ctrl+X` | Open the menu above the reader | attached | portable |  |
 | `Ctrl+Q` | Ask to quit without closing the reader | attached | portable |  |
+
+## Say to the watched session
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Ctrl+C` | Park the draft and return to reading; the draft is kept | attached | portable |  |
+| `Esc` | Park the draft and return to reading; the draft is kept | attached | portable |  |
+| `Enter` | Send the text to the watched session through your paired conversation; it is handed over, not delivered, and its receipt shows above | attached | portable |  |
+| `Tab` | Choose when the watched agent reads it: at its next step, after its current turn, or by interrupting (which its host must separately allow) | attached | portable |  |
+| `Backspace` | Delete the last character of the draft | attached | portable |  |
+| `Ctrl+X` | Open the menu above the Say field | attached | portable |  |
+| `Ctrl+Q` | Ask to quit without parking the draft | attached | portable |  |

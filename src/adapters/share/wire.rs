@@ -300,6 +300,15 @@ pub struct RevokeBody {
     pub generation: u64,
 }
 
+/// `Turn` (issuer to holder): the turn the watched agent is running that a stop can name, or
+/// none. A number only: it is what a `Stop` of this link must carry back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnBody {
+    pub link: LinkId,
+    pub generation: Option<u64>,
+}
+
 /// Why a grant is over, as the issuer tells the holder. A silent partition is never one of
 /// these: the holder shows it as disconnected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +345,7 @@ pub enum ShareOp {
     Stop(StopBody),
     Revoke(RevokeBody),
     End(EndBody),
+    Turn(TurnBody),
 }
 
 impl ShareOp {
@@ -354,6 +364,7 @@ impl ShareOp {
             Self::Stop(body) => body.link,
             Self::Revoke(body) => body.link,
             Self::End(body) => body.link,
+            Self::Turn(body) => body.link,
         }
     }
 
@@ -566,6 +577,8 @@ pub enum ShareRefusal {
     Superseded,
     /// The operation is not one this role may do.
     NotPermitted,
+    /// It named a turn that is not the one running now.
+    Stale,
     /// A bound was passed (grants, credit, snapshot size).
     Overflow,
     /// The frame could not be read.
@@ -576,13 +589,14 @@ pub enum ShareRefusal {
 
 impl ShareRefusal {
     /// Every refusal, for a reader that has to name them all.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Off,
         Self::Expired,
         Self::NotAudience,
         Self::Fenced,
         Self::Superseded,
         Self::NotPermitted,
+        Self::Stale,
         Self::Overflow,
         Self::Malformed,
         Self::Unsupported,
@@ -596,6 +610,7 @@ impl ShareRefusal {
             Self::Fenced => "fenced",
             Self::Superseded => "superseded",
             Self::NotPermitted => "not-permitted",
+            Self::Stale => "stale",
             Self::Overflow => "overflow",
             Self::Malformed => "malformed",
             Self::Unsupported => "unsupported",

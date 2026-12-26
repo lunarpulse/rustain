@@ -53,6 +53,14 @@ fn every_op() -> Vec<ShareOp> {
             seq: 10,
             data: ChunkData::new(vec![9; 10]).unwrap(),
         }),
+        ShareOp::Turn(TurnBody {
+            link: link(),
+            generation: Some(7),
+        }),
+        ShareOp::Turn(TurnBody {
+            link: link(),
+            generation: None,
+        }),
         ShareOp::Counts(CountsBody {
             link: link(),
             ordinary: 1,
@@ -308,9 +316,9 @@ fn a_damaged_link_is_refused_with_its_own_reason() {
 }
 
 #[test]
-fn only_the_view_role_is_active_and_dialogs_need_control() {
+fn view_and_control_are_the_active_roles_and_dialogs_need_control() {
     assert!(ACTIVE_ROLES.contains(Role::View));
-    assert!(!ACTIVE_ROLES.contains(Role::Control), "control is S3's");
+    assert!(ACTIVE_ROLES.contains(Role::Control), "control is S3's");
     assert!(GrantOptions::for_role(Role::Control, true).unwrap().dialogs);
     assert_eq!(
         GrantOptions::for_role(Role::View, true),

@@ -58,9 +58,9 @@ impl RoleSet {
 }
 
 /// The roles a host advertises, mints and serves. Each is added in the slice whose witnesses
-/// pass (View in S2, Control in S3, and the dialogs option with it in S4); nothing is offered
+/// pass (View in S2, Control in S3; the dialogs option comes in S4); nothing is offered
 /// before then.
-pub const ACTIVE_ROLES: RoleSet = RoleSet::EMPTY.with(Role::View);
+pub const ACTIVE_ROLES: RoleSet = RoleSet::EMPTY.with(Role::View).with(Role::Control);
 
 /// The options of a grant. Today one: whether the holder may decide an ordinary dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

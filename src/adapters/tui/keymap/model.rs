@@ -476,6 +476,8 @@ pub enum Context {
     ShareDoor,
     /// A paired host's session, read here (Story 26.4): it owns every key.
     ShareReader,
+    /// The Say field of a control link: printable keys are text; it owns every key.
+    ShareSay,
 }
 
 /// Contexts compiled only with a default-off Cargo feature.
@@ -483,7 +485,7 @@ const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
 const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
 
 impl Context {
-    pub const ALL: [Context; 69 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
+    pub const ALL: [Context; 70 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -557,6 +559,7 @@ impl Context {
         Context::RoomInvite,
         Context::ShareDoor,
         Context::ShareReader,
+        Context::ShareSay,
     ];
 
     /// Name painted in the "No binding for Ctrl+X <key> in <context>" toast and docs.
@@ -635,6 +638,7 @@ impl Context {
             Context::RoomInvite => "Room invite",
             Context::ShareDoor => "Share",
             Context::ShareReader => "Session reader",
+            Context::ShareSay => "Say to the watched session",
         }
     }
 
@@ -666,7 +670,8 @@ impl Context {
             | Context::RoomForm
             // The share door owns every key like the room door.
             | Context::ShareDoor
-            | Context::ShareReader => &[],
+            | Context::ShareReader
+            | Context::ShareSay => &[],
             // The decision frames: the parent owns Esc (defer), Ctrl+C (back), Ctrl+Q
             // (quit), `c` (copy) and PgUp/PgDn (scroll).
             Context::Permission

@@ -22,6 +22,7 @@ pub mod issuer;
 pub mod lane;
 pub mod link;
 pub mod projection;
+pub mod say;
 pub mod setting;
 pub mod wire;
 #[cfg(test)]
@@ -33,7 +34,7 @@ pub use wire::{
     ChunkBody, ChunkData, ClaimBody, CountsBody, Cursor, DecideBody, Decision, DeltaBody, EndBody,
     EndReason, GrantFacts, MAX_CHUNK_BYTES, MAX_SHARE_BODY_BYTES, MAX_SNAPSHOT_BYTES, OfferBody,
     OfferChoice, OfferKind, PrivateText, PullBody, ResumeBody, RevokeBody, SHARE_WIRE_VERSION,
-    ShareError, ShareFrame, ShareOp, ShareRefusal, ShareReply, StopBody, decode_share,
+    ShareError, ShareFrame, ShareOp, ShareRefusal, ShareReply, StopBody, TurnBody, decode_share,
     encode_share,
 };
 

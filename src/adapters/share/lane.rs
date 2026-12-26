@@ -1,13 +1,14 @@
 //! The sender of share frames (Story 26.4): signs each frame into the sender's own share feed
 //! to one paired peer and learns what became of it.
 //!
-//! One lane per peer keeps the feed position, as the conversation link does for its own feed:
-//! the position moves only when the receiver accepted the frame, and a receiver that names a
-//! different position is believed once, within the bound `guided_retry` allows. The lane
+//! The feed position toward a peer is shared with the paired conversation's link
+//! ([`FeedLanes`]): the receiver admits both kinds of frame in one chain, so they are signed
+//! against one position under one lock. The position moves only when the receiver accepted the
+//! frame, and a receiver that names a different position is believed once, within the bound
+//! `guided_retry` allows. The lane
 //! never retries a frame past that one correction, and never decides anything about the
 //! answer: it hands back the receiver's token, or says that none came.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use async_trait::async_trait;
 use super::door::seal_share;
 use super::feed::ShareSend;
 use super::wire::{ShareFrame, ShareOp, ShareReply};
-use crate::adapters::rap::{AgentSigner, entry_hash};
+use crate::adapters::rap::{AgentSigner, FeedLanes, entry_hash};
 use crate::domain::models::{FeedPosition, PeerId};
 use crate::domain::ports::PeerTransport;
 
@@ -33,7 +34,7 @@ pub struct ShareLane {
     signer: AgentSigner,
     transport: Arc<dyn PeerTransport>,
     wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
-    lanes: parking_lot::Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<FeedPosition>>>>,
+    lanes: Arc<FeedLanes>,
 }
 
 impl ShareLane {
@@ -42,6 +43,7 @@ impl ShareLane {
         signer: AgentSigner,
         transport: Arc<dyn PeerTransport>,
         wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+        lanes: Arc<FeedLanes>,
     ) -> Self {
         Self {
             signer,
@@ -51,22 +53,13 @@ impl ShareLane {
         }
     }
 
-    fn lane(&self, peer: &PeerId) -> Arc<tokio::sync::Mutex<FeedPosition>> {
-        Arc::clone(
-            self.lanes
-                .lock()
-                .entry(peer.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(FeedPosition::start()))),
-        )
-    }
-
     /// Sign and send `op` to `to`, and read the receiver's answer token.
     ///
     /// # Errors
     /// [`LaneFailure`]: nothing was sent, or nothing readable came back.
     pub async fn deliver(&self, to: &PeerId, op: ShareOp) -> Result<ShareReply, LaneFailure> {
         let frame = ShareFrame { to: to.clone(), op };
-        let lane = self.lane(to);
+        let lane = self.lanes.lane(to);
         let mut position = lane.lock().await;
         let mut corrected = false;
         loop {

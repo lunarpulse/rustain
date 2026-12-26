@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use serde_json::Value;
 
 use super::*;
+use crate::adapters::rap::FeedLanes;
 use crate::domain::models::{AgentEnvelope, FrameRefusal, FrameVerdict, PathObservation, PeerId};
 use crate::domain::ports::{PeerAddress, PeerTransportError};
 
@@ -64,7 +65,12 @@ fn lane_of(answers: Vec<Result<FrameVerdict, PeerTransportError>>) -> (ShareLane
     });
     let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[1; 32]));
     (
-        ShareLane::new(signer, script.clone(), Arc::new(|| 1_000)),
+        ShareLane::new(
+            signer,
+            script.clone(),
+            Arc::new(|| 1_000),
+            Arc::new(FeedLanes::default()),
+        ),
         script,
     )
 }
@@ -133,4 +139,48 @@ async fn a_receivers_correction_is_believed_once_and_an_unreadable_answer_is_una
         lane.deliver(&peer(), end()).await,
         Err(LaneFailure::Unanswered)
     );
+}
+
+fn lane_on(
+    feeds: &Arc<FeedLanes>,
+    answers: Vec<Result<FrameVerdict, PeerTransportError>>,
+) -> (ShareLane, Arc<Script>) {
+    let script = Arc::new(Script {
+        answers: parking_lot::Mutex::new(answers.into()),
+        seen: parking_lot::Mutex::new(Vec::new()),
+    });
+    let signer = AgentSigner::from_signing_key(ed25519_dalek::SigningKey::from_bytes(&[1; 32]));
+    (
+        ShareLane::new(
+            signer,
+            script.clone(),
+            Arc::new(|| 1_000),
+            Arc::clone(feeds),
+        ),
+        script,
+    )
+}
+
+/// The receiver admits every kind of frame from this host in one chain: a sender that shares
+/// the feed positions (the paired conversation's link does) takes the next sequence after the
+/// share lane's frame, and the share lane the one after its own, with no refusal between.
+#[tokio::test]
+async fn a_sender_of_another_kind_signs_against_the_same_chain() {
+    let feeds = Arc::new(FeedLanes::default());
+    let (share, share_seen) = lane_on(&feeds, vec![answer("ok"), answer("ok")]);
+    let (other, other_seen) = lane_on(&feeds, vec![answer("ok")]);
+    assert_eq!(
+        share.deliver(&peer(), end()).await,
+        Ok(ShareReply::Accepted)
+    );
+    assert_eq!(
+        other.deliver(&peer(), end()).await,
+        Ok(ShareReply::Accepted)
+    );
+    assert_eq!(
+        share.deliver(&peer(), end()).await,
+        Ok(ShareReply::Accepted)
+    );
+    assert_eq!(*share_seen.seen.lock(), vec![1, 3]);
+    assert_eq!(*other_seen.seen.lock(), vec![2]);
 }

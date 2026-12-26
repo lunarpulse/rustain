@@ -748,8 +748,10 @@ the pushed `ShareReader`; Story 26.4). The share frames between two paired hosts
 `MessageKind::Share` envelopes (an older build refuses the kind); the answer to a frame is one
 short token: `ok`, `refused:<word>`, or, for a claim or a resume, `granted:<role>:<d|->:<n>`
 (the role granted, whether it may answer dialogs, and the connection generation, at most 40
-bytes). Only the view role is active in this build; asking for any other, or to say, stop or
-decide, is answered `Sharing is off.`
+bytes). The view and control roles are active in this build; a request to decide a dialog, or a
+link that promises dialogs, is answered `Sharing is off.` or refused in words. A `Stop` is
+answered `ok`, or `refused:stale` when the named turn is not the one running, and a `Turn`
+frame (issuer to holder, no answer owed) tells a control holder the turn a stop can name.
 
 Watching another host's session (Story 26.4, opt-in on both hosts: `sharing.enabled = true`
 in `[sharing]` of the user configuration, set from the `/share` door, and paired
@@ -769,7 +771,19 @@ reload, and not at all live; the link's mint frame says so. A broken connection
 shows `Disconnected` and tries again by itself; it is never shown as ended. The grant ends,
 for good, when the link is revoked, the pairing is revoked, the server runs `/clear` or
 restarts, or sharing is turned off; the old link opens nothing afterwards. A server writer that
-detaches does not end a link. The reader is the attached writer's alone; the standalone TUI
+detaches does not end a link.
+
+A control link (`w` in the door, a second press consents after the disclosure of what it lets
+the holder do) also lets the holder say things to the agent and stop its current turn. On the
+reader, `s` opens the Say field; `Tab` chooses steer, queue or interrupt (never hold), and
+`Enter` sends it as an ordinary paired message from the holder's host to the server's, so the
+server's own conversation policy decides: by default it is held for the server's operator and
+the reader shows `held`, never success, and an interrupt is accepted only where the server's own
+interrupt rule allows it (otherwise the receipt says it is not permitted). The receipt
+follows the send in the receipt's words. `x` then `y` stops the one turn the agent is running
+when `x` was pressed: a confirmation that arrives after that turn ended stops nothing, and a stop
+never starts a turn or wakes the model. A view link is refused both, in words, on the reader
+and again at the server. The reader is the attached writer's alone; the standalone TUI
 answers `Watching needs the daemon: attach with rustain daemon attach.`
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.

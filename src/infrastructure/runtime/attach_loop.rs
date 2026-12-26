@@ -2410,7 +2410,7 @@ pub async fn run_attached(
                 }
                 Some(Ok(Event::Paste(text))) => {
                     if attached_chrome.room.paste(&mut state, &frame_tx, &text)
-                        || attach_share::paste(&state)
+                        || attach_share::paste(&mut state, &text)
                     {
                         continue;
                     }

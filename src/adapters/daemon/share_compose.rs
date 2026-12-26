@@ -36,24 +36,28 @@ use super::share_reader::Reader;
 use super::share_serve::Serving;
 use crate::adapters::conversation::receiver::ConversationReceiver;
 use crate::adapters::peer_authority::{EffectivePeers, effective_peers};
-use crate::adapters::rap::AgentSigner;
+use crate::adapters::rap::{AgentSigner, ConversationLink};
 use crate::adapters::share::clock::{BoottimeClock, ShareClock, Tick};
 use crate::adapters::share::door::ShareDoor;
 use crate::adapters::share::issuer::{Ended, Issuer, IssuerWorld, MintRequest, RowState};
 use crate::adapters::share::lane::ShareLane;
+use crate::adapters::share::say::{ConversationSay, SayPort};
 use crate::adapters::share::setting::{self, SettingRefusal};
 use crate::adapters::share::{
-    ACTIVE_ROLES, EndBody, EndReason, GrantOptions, LinkText, Role, RoleSet, SHARING_OFF,
-    ShareFrame, ShareOp, ShareReply,
+    ACTIVE_ROLES, EndBody, EndReason, GrantOptions, LinkText, PrivateText, Role, RoleSet,
+    SHARING_OFF, ShareFrame, ShareOp, ShareReply,
 };
 use crate::domain::clock::Clock;
 use crate::domain::models::PeerId;
-use crate::domain::models::conversation_delivery::{GrantId, SessionIncarnation, WriterLease};
+use crate::domain::models::conversation_delivery::{
+    DeliveryMode, GrantId, SessionIncarnation, WriterLease,
+};
 use crate::domain::ports::PeerTransport;
 use crate::domain::ports::conversation_delivery::GrantAuthority;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 pub(super) const UNAVAILABLE: &str = "Sharing could not be read just now. Try again.";
+const NO_DIALOGS: &str = "Answering dialogs is not offered by this version yet.";
 const NO_CONFIG: &str =
     "The user configuration file cannot be located, so sharing cannot be changed.";
 
@@ -244,6 +248,10 @@ pub(super) struct Inner {
     pub(super) pruned: Mutex<Vec<crate::adapters::share::LinkId>>,
     /// The one reader this daemon's writer has open on another host's link.
     pub(super) reader: Mutex<Option<Reader>>,
+    /// The turn a stop can name now, as the control links were last told.
+    pub(super) turn: Mutex<Option<u64>>,
+    /// Where a reader's words go: the paired conversation, bound once at composition.
+    pub(super) say: std::sync::OnceLock<Arc<dyn SayPort>>,
 }
 
 /// The one host of guest links of this daemon.
@@ -524,8 +532,20 @@ impl ShareControl for ShareHost {
         self.inner.close_reader(conn)
     }
 
+    async fn say(&self, text: &PrivateText, mode: DeliveryMode, conn: u64) -> ShareOutcome {
+        self.inner.say(text, mode, conn).await
+    }
+
+    async fn stop(&self, turn: u64, conn: u64) -> ShareOutcome {
+        self.inner.stop_turn(turn, conn).await
+    }
+
     async fn on_event(&self, event: &RawEvent) {
         self.inner.publish(event).await;
+    }
+
+    async fn on_turn(&self, generation: Option<u64>) {
+        self.inner.turn_changed(generation).await;
     }
 }
 
@@ -568,11 +588,17 @@ pub(super) fn compose(
     signer: AgentSigner,
     transport: Arc<dyn PeerTransport>,
     authority: Arc<dyn GrantAuthority>,
+    link: Arc<ConversationLink>,
 ) -> Option<Composed> {
     let clock = crate::domain::clock::SystemClock::default();
     let wall: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(move || clock.wall_now_ms());
-    let lane = Arc::new(ShareLane::new(signer.clone(), transport, wall));
-    compose_with(
+    let lane = Arc::new(ShareLane::new(
+        signer.clone(),
+        transport,
+        wall,
+        link.feeds(),
+    ));
+    let composed = compose_with(
         server,
         workspace,
         signer.identity().peer_id.clone(),
@@ -580,7 +606,10 @@ pub(super) fn compose(
         ACTIVE_ROLES,
         Arc::new(FileSwitch::user()),
         lane,
-    )
+    )?;
+    let port: Arc<dyn SayPort> = Arc::new(ConversationSay(link));
+    let _ = composed.host.inner.say.set(port);
+    Some(composed)
 }
 
 pub(super) fn compose_with(
@@ -611,6 +640,8 @@ pub(super) fn compose_with(
         serving: tokio::sync::Mutex::new(Serving::default()),
         pruned: Mutex::new(Vec::new()),
         reader: Mutex::new(None),
+        turn: Mutex::new(None),
+        say: std::sync::OnceLock::new(),
     });
     let host = Arc::new(ShareHost { inner });
     if !server.bind_share(host.clone()) {

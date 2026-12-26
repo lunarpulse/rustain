@@ -11,8 +11,9 @@
 //! Both ends of a link are here. The issuer's acts are `Status`, `Enable`, `Mint` and
 //! `Revoke`. The holder's are `Open` (a pasted link), `Resume`, `Retry` and `Close` of the one
 //! reader this writer has, whose events come back as `ShareReader` frames to the connection
-//! that opened it. Saying, stopping and deciding belong to later slices and are refused with
-//! [`SHARING_OFF`], whoever asks.
+//! that opened it, and `Send` and `Stop` on that reader's link (the issuer decides what its role
+//! may do). Deciding belongs to a later slice and is refused with [`SHARING_OFF`], whoever
+//! asks.
 
 use std::sync::Arc;
 
@@ -23,7 +24,8 @@ use crate::adapters::daemon::protocol::{
     AttachSnapshot, DaemonFrame, ReaderEvent, ShareAction, ShareOutcome,
 };
 use crate::adapters::share::projection::PeerRow;
-use crate::adapters::share::{LinkText, Role, SHARING_OFF};
+use crate::adapters::share::{LinkText, PrivateText, Role, SHARING_OFF};
+use crate::domain::models::conversation_delivery::DeliveryMode;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 const PEER_TIER: &str = "Links are managed from this host's own attachment only.";
@@ -60,8 +62,19 @@ pub trait ShareControl: Send + Sync {
     async fn retry(&self, lease_generation: u64) -> ShareOutcome;
     /// Close the open reader.
     async fn close(&self, lease_generation: u64) -> ShareOutcome;
+    /// Say `text` to the watched agent over the open reader's link, if it grants control.
+    async fn say(
+        &self,
+        text: &PrivateText,
+        mode: DeliveryMode,
+        lease_generation: u64,
+    ) -> ShareOutcome;
+    /// Stop the turn `turn` of the watched agent, if the open reader's link grants control.
+    async fn stop(&self, turn: u64, lease_generation: u64) -> ShareOutcome;
     /// One event of the session, for the holders this daemon serves.
     async fn on_event(&self, event: &RawEvent);
+    /// The turn a stop can name changed: `Some` when it began, `None` when it ended.
+    async fn on_turn(&self, generation: Option<u64>);
 }
 
 fn refused(reason: &str) -> ShareOutcome {
@@ -135,9 +148,15 @@ impl AttachServer {
                 Some(control) => control.close(conn_id).await,
                 None => ShareOutcome::Done,
             },
-            ShareAction::Send { .. } | ShareAction::Stop { .. } | ShareAction::Decide { .. } => {
-                refused(SHARING_OFF)
-            }
+            ShareAction::Send { text, mode } => match control {
+                Some(control) => control.say(&text, mode, conn_id).await,
+                None => refused(SHARING_OFF),
+            },
+            ShareAction::Stop { turn } => match control {
+                Some(control) => control.stop(turn, conn_id).await,
+                None => refused(SHARING_OFF),
+            },
+            ShareAction::Decide { .. } => refused(SHARING_OFF),
         }
     }
 }
@@ -181,6 +200,14 @@ impl AttachServer {
         }
         self.send_to(conn, DaemonFrame::ShareReader { event }).await;
         true
+    }
+
+    /// Tell the guest links which turn can be stopped now: `Some` when a stoppable turn began,
+    /// `None` when the turn ended.
+    pub(super) async fn share_turn(&self, generation: Option<u64>) {
+        if let Some(control) = self.share.get() {
+            control.on_turn(generation).await;
+        }
     }
 
     /// Offer one event of the session to the guest links, if any are bound.

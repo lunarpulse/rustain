@@ -13,6 +13,14 @@
 //! the other host wrote goes through [`inert`] line by line before it is drawn, so it can
 //! neither repaint the screen nor pose as chrome. Typing is refused once, in words: the link
 //! is view only. Every key text comes from the keymap table.
+//!
+//! What the link grants arrives as `Granted` before the rows, and the reader shows exactly
+//! that: `VIEW ONLY`, or `CONTROL`. A control link adds two things and nothing else: the Say
+//! field, whose text goes through the paired conversation like any message (the host's own
+//! policy still decides what happens to it, and a held message is shown as held, never as
+//! success), and a stop that names the turn the reader saw running and ends only that one.
+//! The Say field and the stop confirmation are refused in words on a view link, and the
+//! receipts of a Say are shown in the words the daemon gave them.
 
 use std::cell::Cell;
 
@@ -22,14 +30,15 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, ReaderEvent, ReaderRow, ReaderState, ShareAction,
+    ClientFrame, DaemonFrame, ReaderEvent, ReaderRow, ReaderState, SendState, ShareAction,
 };
-use crate::adapters::share::EndReason;
+use crate::adapters::share::{EndReason, Role};
 use crate::adapters::tui::keymap::model::Context;
 use crate::adapters::tui::keymap::render::rail_compact;
 use crate::adapters::tui::keymap::table_share::{ReaderCmd, labelled_key};
 use crate::adapters::tui::room_door::{inert, wrap, wrap_hanging};
 use crate::adapters::tui::text_geometry as geom;
+use crate::domain::models::conversation_delivery::{DeliveryMode, MAX_BODY_BYTES};
 
 /// Most rows the reader keeps; older ones are dropped and the omitted notice is shown.
 pub const ROW_CAP: usize = 2_000;
@@ -38,8 +47,13 @@ const PAGE: usize = 8;
 /// Longest single line of a row the reader draws, in characters.
 const LINE_CHARS: usize = 1_000;
 
-/// Said once when the first typed key is refused.
+/// Said once when the first typed key is refused on a view link.
 pub const VIEW_ONLY_TYPING: &str = "This link is view only: typing sends nothing.";
+/// Said when a control key is pressed on a link that cannot steer.
+pub const VIEW_ONLY_KEY: &str =
+    "This link is view only: it cannot say anything to the session or stop it.";
+/// Said while a Say has been handed over and no receipt has come back.
+pub const SAY_HANDED_OVER: &str = "handed over; a receipt follows. This is not delivery.";
 /// Said first when the row set does not reach back to the start.
 pub const OMITTED: &str =
     "Older rows are not shown: the reader keeps only the newest part of the session.";
@@ -60,6 +74,22 @@ pub struct SessionReader {
     /// The most the last paint could scroll back, so a key clamps against what is shown.
     max_scroll: Cell<usize>,
     typing_refused: bool,
+    /// What the link grants, once the issuer has said.
+    role: Option<Role>,
+    dialogs: bool,
+    /// The turn the watched agent is running now.
+    turn: Option<u64>,
+    /// The Say field's draft while it is open, and the draft kept when it was parked.
+    saying: Option<String>,
+    parked: String,
+    /// Chosen with the Delivery key; `None` is steer.
+    delivery: Option<DeliveryMode>,
+    /// The turn a first stop press named; the confirmation stops this one and no other.
+    stop_armed: Option<u64>,
+    /// What became of the last Say, in the receipt's words.
+    said: Option<(String, SendState)>,
+    /// A sentence of the reader's own: what a key could not do and why.
+    local_note: Option<String>,
     outbox: Vec<ClientFrame>,
 }
 
@@ -143,9 +173,26 @@ impl SessionReader {
             }
             // Offers and what became of a Say belong to the slices that serve them; a
             // View grant is sent neither.
-            ReaderEvent::Offer(_) | ReaderEvent::OfferClosed { .. } | ReaderEvent::Said { .. } => {
-                return false;
+            ReaderEvent::Granted { role, dialogs } => {
+                self.role = Some(*role);
+                self.dialogs = *dialogs;
             }
+            ReaderEvent::Turn { generation } => {
+                self.turn = *generation;
+                if self
+                    .stop_armed
+                    .is_some_and(|armed| Some(armed) != *generation)
+                {
+                    self.stop_armed = None;
+                    self.local_note = Some("That turn is over. Nothing was stopped.".to_owned());
+                }
+            }
+            ReaderEvent::Said { words, state } => {
+                self.said = Some((inert(words, 200), *state));
+            }
+            // Offers belong to the slice that serves dialogs; a control link without the
+            // option is sent none.
+            ReaderEvent::Offer(_) | ReaderEvent::OfferClosed { .. } => return false,
         }
         true
     }
@@ -180,11 +227,96 @@ impl SessionReader {
         !std::mem::replace(&mut self.typing_refused, true)
     }
 
+    /// How the next Say is delivered.
+    #[must_use]
+    pub fn delivery(&self) -> DeliveryMode {
+        self.delivery.unwrap_or(DeliveryMode::Steer)
+    }
+
+    /// Whether the reader steers: the issuer granted a control link.
+    fn controls(&self) -> bool {
+        self.role == Some(Role::Control)
+    }
+
+    /// Whether the Say field is open and owns the printable keys.
+    #[must_use]
+    pub fn is_saying(&self) -> bool {
+        self.saying.is_some()
+    }
+
+    /// Type `c` into the Say field. A draft stops growing at the largest message there is.
+    pub fn say_char(&mut self, c: char) {
+        if let Some(draft) = &mut self.saying
+            && draft.len() + c.len_utf8() <= MAX_BODY_BYTES
+        {
+            draft.push(c);
+        }
+    }
+
+    fn open_say(&mut self) {
+        if !self.controls() {
+            self.local_note = Some(VIEW_ONLY_KEY.to_owned());
+            return;
+        }
+        self.saying = Some(std::mem::take(&mut self.parked));
+    }
+
+    fn send_say(&mut self) {
+        let Some(draft) = self.saying.take() else {
+            return;
+        };
+        if draft.trim().is_empty() {
+            self.saying = Some(draft);
+            self.local_note = Some("There is nothing to send.".to_owned());
+            return;
+        }
+        self.outbox.push(act(ShareAction::Send {
+            text: crate::adapters::share::PrivateText::new(draft),
+            mode: self.delivery(),
+        }));
+        self.said = Some((SAY_HANDED_OVER.to_owned(), SendState::Pending));
+    }
+
+    fn ask_stop(&mut self) {
+        if !self.controls() {
+            self.local_note = Some(VIEW_ONLY_KEY.to_owned());
+        } else if let Some(turn) = self.turn {
+            self.stop_armed = Some(turn);
+        } else {
+            self.local_note = Some("The agent is not running a turn: nothing to stop.".to_owned());
+        }
+    }
+
+    fn confirm_stop(&mut self) {
+        match self.stop_armed.take() {
+            None => {
+                self.local_note = Some(format!(
+                    "Press {} first to ask for a stop.",
+                    rail_compact(Context::ShareReader, ReaderCmd::Stop)
+                ));
+            }
+            // The turn the confirmation named is the only one it may stop.
+            Some(turn) if self.turn == Some(turn) => {
+                self.outbox.push(act(ShareAction::Stop { turn }));
+            }
+            Some(_) => {
+                self.local_note = Some("That turn is over. Nothing was stopped.".to_owned());
+            }
+        }
+    }
+
     /// Apply one key command.
     pub fn on_key(&mut self, cmd: ReaderCmd) {
+        self.local_note = None;
+        let armed = self.stop_armed.is_some();
+        if !matches!(cmd, ReaderCmd::ConfirmStop) {
+            self.stop_armed = None;
+        }
         let page_back = |scroll: usize, by: usize, max: usize| (scroll + by).min(max);
         let max = self.max_scroll.get();
         match cmd {
+            // `Esc` on a stop confirmation keeps the turn; it does not close the reader.
+            ReaderCmd::Close if armed => {}
             ReaderCmd::Close => self.close(),
             ReaderCmd::Up => self.scroll = page_back(self.scroll, 1, max),
             ReaderCmd::PageUp => self.scroll = page_back(self.scroll, PAGE, max),
@@ -197,6 +329,27 @@ impl SessionReader {
                 Some(ReaderState::Disconnected) => self.outbox.push(act(ShareAction::Resume)),
                 _ => {}
             },
+            ReaderCmd::Say => self.open_say(),
+            ReaderCmd::Stop => self.ask_stop(),
+            ReaderCmd::ConfirmStop => self.confirm_stop(),
+            ReaderCmd::SaySend => self.send_say(),
+            ReaderCmd::SayPark => {
+                if let Some(draft) = self.saying.take() {
+                    self.parked = draft;
+                }
+            }
+            ReaderCmd::Delivery => {
+                self.delivery = Some(match self.delivery() {
+                    DeliveryMode::Steer => DeliveryMode::Queue,
+                    DeliveryMode::Queue => DeliveryMode::Interrupt,
+                    DeliveryMode::Interrupt | DeliveryMode::Hold => DeliveryMode::Steer,
+                });
+            }
+            ReaderCmd::Backspace => {
+                if let Some(draft) = &mut self.saying {
+                    draft.pop();
+                }
+            }
         }
     }
 
@@ -230,12 +383,37 @@ impl SessionReader {
         }
     }
 
+    /// What the link allows, as the first row says it.
+    fn role_words(&self) -> String {
+        match self.role {
+            None => {
+                "Another host's agent session. Waiting to learn what this link allows.".to_owned()
+            }
+            Some(Role::View) => {
+                "VIEW ONLY: you read another host's agent session. Nothing you type reaches it."
+                    .to_owned()
+            }
+            Some(Role::Control) => {
+                let dialogs = if self.dialogs {
+                    " You may also answer its ordinary permission dialogs."
+                } else {
+                    ""
+                };
+                format!(
+                    "CONTROL: you read another host's agent session, say things to it and stop \
+                     its current turn. Its host's policy still decides what happens to what \
+                     you say.{dialogs}"
+                )
+            }
+        }
+    }
+
     fn head(&self, width: usize) -> Vec<String> {
-        let mut rows = wrap(
-            "VIEW ONLY: you read another host's agent session. Nothing you type reaches it.",
-            width,
-        );
+        let mut rows = wrap(&self.role_words(), width);
         rows.extend(wrap(&self.state_words(), width));
+        if self.controls() && self.turn.is_some() {
+            rows.extend(wrap("The agent is running a turn.", width));
+        }
         if let Some(notice) = self.notice {
             rows.extend(wrap(notice, width));
         }
@@ -248,9 +426,57 @@ impl SessionReader {
                 width,
             ));
         }
-        if self.typing_refused {
-            rows.extend(wrap(VIEW_ONLY_TYPING, width));
+        if let Some((words, _)) = &self.said {
+            rows.extend(wrap(&format!("Your last message: {words}"), width));
         }
+        if self.stop_armed.is_some() {
+            let keep = labelled_key(Context::ShareReader, ReaderCmd::Close.into());
+            rows.extend(wrap(
+                &format!(
+                    "Stop the turn the agent is running now? Press {} to stop it, [{keep}] to keep it.",
+                    rail_compact(Context::ShareReader, ReaderCmd::ConfirmStop),
+                ),
+                width,
+            ));
+        }
+        if let Some(note) = &self.local_note {
+            rows.extend(wrap(note, width));
+        }
+        if self.typing_refused {
+            let refusal = if self.controls() {
+                format!(
+                    "Press {} to say something to the session.",
+                    rail_compact(Context::ShareReader, ReaderCmd::Say)
+                )
+            } else {
+                VIEW_ONLY_TYPING.to_owned()
+            };
+            rows.extend(wrap(&refusal, width));
+        }
+        rows
+    }
+
+    /// The Say field: what it is for, then the draft, newest rows last.
+    fn foot(&self, width: usize) -> Vec<String> {
+        let Some(draft) = &self.saying else {
+            return Vec::new();
+        };
+        let mode = match self.delivery() {
+            DeliveryMode::Steer => "steer: it reads this at its next step",
+            DeliveryMode::Queue => "queue: it reads this after its current turn",
+            DeliveryMode::Interrupt => "interrupt: stops its step; its host must allow it",
+            DeliveryMode::Hold => "hold",
+        };
+        let mut rows = wrap(
+            &format!(
+                "Say ({mode}; {} changes it):",
+                rail_compact(Context::ShareSay, ReaderCmd::Delivery)
+            ),
+            width,
+        );
+        let typed = wrap_hanging(&format!("{draft}_"), "> ", "  ", width);
+        let keep = typed.len().saturating_sub(3);
+        rows.extend(typed.into_iter().skip(keep));
         rows
     }
 
@@ -303,26 +529,49 @@ impl SessionReader {
     }
 
     fn rail(&self) -> Vec<String> {
-        let key = |cmd: ReaderCmd, label: &str| {
-            format!("{} {label}", rail_compact(Context::ShareReader, cmd))
+        let key = |context: Context, cmd: ReaderCmd, label: &str| {
+            format!("{} {label}", rail_compact(context, cmd))
         };
+        let close = |label: &str| {
+            format!(
+                "[{}] {label}",
+                labelled_key(Context::ShareReader, ReaderCmd::Close.into())
+            )
+        };
+        if self.saying.is_some() {
+            return vec![
+                key(Context::ShareSay, ReaderCmd::SaySend, "Send"),
+                key(Context::ShareSay, ReaderCmd::Delivery, "Delivery"),
+                format!(
+                    "[{}] Park",
+                    labelled_key(Context::ShareSay, ReaderCmd::SayPark.into())
+                ),
+            ];
+        }
+        if self.stop_armed.is_some() {
+            return vec![
+                key(Context::ShareReader, ReaderCmd::ConfirmStop, "Stop it"),
+                close("Keep it"),
+            ];
+        }
         let mut items = Vec::new();
         if matches!(
             self.state,
             Some(ReaderState::Failed { .. } | ReaderState::Disconnected)
         ) {
-            items.push(key(ReaderCmd::Retry, "Retry"));
+            items.push(key(Context::ShareReader, ReaderCmd::Retry, "Retry"));
         }
-        items.push(key(ReaderCmd::Up, "Scroll"));
-        items.push(key(ReaderCmd::PageUp, "Page"));
-        items.push(key(ReaderCmd::Top, "Oldest"));
+        if self.controls() {
+            items.push(key(Context::ShareReader, ReaderCmd::Say, "Say"));
+            items.push(key(Context::ShareReader, ReaderCmd::Stop, "Stop"));
+        }
+        items.push(key(Context::ShareReader, ReaderCmd::Up, "Scroll"));
+        items.push(key(Context::ShareReader, ReaderCmd::PageUp, "Page"));
+        items.push(key(Context::ShareReader, ReaderCmd::Top, "Oldest"));
         if self.scroll > 0 {
-            items.push(key(ReaderCmd::Bottom, "Latest"));
+            items.push(key(Context::ShareReader, ReaderCmd::Bottom, "Latest"));
         }
-        items.push(format!(
-            "[{}] Close",
-            labelled_key(Context::ShareReader, ReaderCmd::Close.into())
-        ));
+        items.push(close("Close"));
         items
     }
 
@@ -341,10 +590,12 @@ impl SessionReader {
         let rail = pack(&self.rail(), width);
         let rail_rows = rail.len().min(height.saturating_sub(1));
         let spare = height - rail_rows;
+        let foot = self.foot(width);
+        let foot_rows = foot.len().min(spare.saturating_sub(1));
         let head = self.head(width);
         // The rows keep at least one line: the head gives way, never the rows or the rail.
-        let head_rows = head.len().min(spare.saturating_sub(1));
-        let room = spare - head_rows;
+        let head_rows = head.len().min(spare.saturating_sub(foot_rows + 1));
+        let room = spare - foot_rows - head_rows;
         let lines = self.lines(width);
         let max = lines.len().saturating_sub(room);
         self.max_scroll.set(max);
@@ -358,6 +609,11 @@ impl SessionReader {
         for text in lines.iter().skip(first).take(room) {
             buf.set_stringn(inner.x, y, text, width, plain);
             y += 1;
+        }
+        let foot_top = inner.y + u16::try_from(head_rows + room).unwrap_or(u16::MAX);
+        for (row, text) in foot.iter().skip(foot.len() - foot_rows).enumerate() {
+            let at = foot_top + u16::try_from(row).unwrap_or(u16::MAX);
+            buf.set_stringn(inner.x, at, text, width, plain);
         }
         let rail_top = inner.y + u16::try_from(spare).unwrap_or(u16::MAX);
         for (row, text) in rail.iter().take(rail_rows).enumerate() {
@@ -436,10 +692,34 @@ mod tests {
         event(ReaderEvent::State(ReaderState::Connecting { waited_ms: 0 }))
     }
 
+    fn granted(role: Role, dialogs: bool) -> DaemonFrame {
+        event(ReaderEvent::Granted { role, dialogs })
+    }
+
     fn opened() -> SessionReader {
         let mut reader = SessionReader::default();
         assert!(reader.apply(&connecting()));
+        reader.apply(&granted(Role::View, false));
         reader
+    }
+
+    fn controlling(turn: Option<u64>) -> SessionReader {
+        let mut reader = SessionReader::default();
+        assert!(reader.apply(&connecting()));
+        reader.apply(&granted(Role::Control, false));
+        reader.apply(&event(ReaderEvent::Turn { generation: turn }));
+        live(&mut reader);
+        reader
+    }
+
+    fn press(reader: &mut SessionReader, cmd: ReaderCmd) {
+        reader.on_key(cmd);
+    }
+
+    fn type_into_say(reader: &mut SessionReader, text: &str) {
+        for c in text.chars() {
+            reader.say_char(c);
+        }
     }
 
     fn live(reader: &mut SessionReader) {
@@ -762,5 +1042,284 @@ mod tests {
         );
         assert!(rows.last().unwrap().contains("Close"), "{rows:?}");
         assert!(rows.iter().any(|row| row.contains("Retry")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_role_row_says_what_the_link_grants_and_never_guesses() {
+        let mut reader = SessionReader::default();
+        reader.apply(&connecting());
+        assert!(text(&reader).contains("Waiting to learn what this link allows."));
+        reader.apply(&granted(Role::View, false));
+        assert!(text(&reader).contains("VIEW ONLY"));
+        reader.apply(&granted(Role::Control, false));
+        let shown = text(&reader).replace('\n', " ");
+        assert!(
+            shown.contains("CONTROL: you read another host's agent session"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("policy still decides what happens to what you say"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("VIEW ONLY") && !shown.contains("dialogs"),
+            "{shown}"
+        );
+        reader.apply(&granted(Role::Control, true));
+        assert!(text(&reader).contains("ordinary permission dialogs"));
+    }
+
+    #[test]
+    fn a_view_link_refuses_say_and_stop_in_words_and_sends_nothing() {
+        let mut reader = opened();
+        reader.apply(&event(ReaderEvent::Turn {
+            generation: Some(3),
+        }));
+        press(&mut reader, ReaderCmd::Say);
+        assert!(!reader.is_saying());
+        assert!(text(&reader).contains(VIEW_ONLY_KEY));
+        press(&mut reader, ReaderCmd::Stop);
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(reader.take_outbox().is_empty());
+        assert!(!text(&reader).contains("Say  ") && !text(&reader).contains("[s]"));
+    }
+
+    #[test]
+    fn say_sends_the_draft_once_with_the_chosen_delivery_and_keeps_a_parked_draft() {
+        let mut reader = controlling(None);
+        press(&mut reader, ReaderCmd::Say);
+        assert!(reader.is_saying());
+        type_into_say(&mut reader, "check the build");
+        press(&mut reader, ReaderCmd::SayPark);
+        assert!(!reader.is_saying());
+        press(&mut reader, ReaderCmd::Say);
+        assert!(text(&reader).contains("> check the build_"));
+        press(&mut reader, ReaderCmd::Delivery);
+        press(&mut reader, ReaderCmd::SaySend);
+        let sent = actions(&mut reader);
+        assert!(matches!(
+            sent.as_slice(),
+            [ShareAction::Send { text, mode: DeliveryMode::Queue }] if text.expose() == "check the build"
+        ));
+        assert!(!reader.is_saying());
+        assert!(text(&reader).contains("Your last message: handed over"));
+        assert!(text(&reader).contains("not delivery"));
+        // The draft is gone: the next Say opens empty.
+        press(&mut reader, ReaderCmd::Say);
+        assert!(!text(&reader).contains("check the build"));
+    }
+
+    #[test]
+    fn delivery_cycles_steer_queue_interrupt_and_never_offers_hold() {
+        let mut reader = controlling(None);
+        press(&mut reader, ReaderCmd::Say);
+        let mut seen = vec![reader.delivery()];
+        for _ in 0..3 {
+            press(&mut reader, ReaderCmd::Delivery);
+            seen.push(reader.delivery());
+        }
+        assert_eq!(
+            seen,
+            [
+                DeliveryMode::Steer,
+                DeliveryMode::Queue,
+                DeliveryMode::Interrupt,
+                DeliveryMode::Steer
+            ]
+        );
+        press(&mut reader, ReaderCmd::Delivery);
+        press(&mut reader, ReaderCmd::Delivery);
+        type_into_say(&mut reader, "now");
+        press(&mut reader, ReaderCmd::SaySend);
+        assert!(matches!(
+            actions(&mut reader).as_slice(),
+            [ShareAction::Send {
+                mode: DeliveryMode::Interrupt,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn an_empty_say_is_refused_and_an_oversized_draft_stops_growing() {
+        let mut reader = controlling(None);
+        press(&mut reader, ReaderCmd::Say);
+        type_into_say(&mut reader, "   ");
+        press(&mut reader, ReaderCmd::SaySend);
+        assert!(reader.take_outbox().is_empty());
+        assert!(reader.is_saying(), "the field stays open");
+        assert!(text(&reader).contains("There is nothing to send."));
+        for _ in 0..MAX_BODY_BYTES + 10 {
+            reader.say_char('x');
+        }
+        assert_eq!(reader.saying.as_ref().unwrap().len(), MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn a_receipt_is_shown_in_the_words_it_came_with_and_held_is_not_success() {
+        let mut reader = controlling(None);
+        reader.apply(&event(ReaderEvent::Said {
+            words: "held: waits for the operator".to_owned(),
+            state: SendState::Held,
+        }));
+        let shown = text(&reader);
+        assert!(
+            shown.contains("Your last message: held: waits for the operator"),
+            "{shown}"
+        );
+        assert!(!shown.contains("delivered") && !shown.contains("answered"));
+        reader.apply(&event(ReaderEvent::Said {
+            words: "queued\u{1b}[2J".to_owned(),
+            state: SendState::Queued,
+        }));
+        let shown = text(&reader);
+        assert!(shown.contains("Your last message: queued"));
+        assert!(!shown.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn stop_asks_first_and_only_the_confirmation_of_the_observed_turn_sends() {
+        let mut reader = controlling(Some(7));
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(reader.take_outbox().is_empty(), "no stop without a request");
+        assert!(text(&reader).contains("first to ask for a stop"));
+        press(&mut reader, ReaderCmd::Stop);
+        assert!(
+            reader.take_outbox().is_empty(),
+            "the request alone stops nothing"
+        );
+        let asked = text(&reader);
+        assert!(
+            asked.contains("Stop the turn the agent is running now?"),
+            "{asked}"
+        );
+        assert!(
+            asked.contains("[y] Stop it") && asked.contains("[Esc] Keep it"),
+            "{asked}"
+        );
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(matches!(
+            actions(&mut reader).as_slice(),
+            [ShareAction::Stop { turn: 7 }]
+        ));
+        // Confirmed once: a second press has nothing to confirm.
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(reader.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn a_stale_confirmation_stops_nothing_and_escape_keeps_the_turn_and_the_reader() {
+        let mut reader = controlling(Some(7));
+        press(&mut reader, ReaderCmd::Stop);
+        reader.apply(&event(ReaderEvent::Turn {
+            generation: Some(8),
+        }));
+        assert!(text(&reader).contains("That turn is over. Nothing was stopped."));
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(
+            reader.take_outbox().is_empty(),
+            "the successor is never stopped"
+        );
+
+        press(&mut reader, ReaderCmd::Stop);
+        press(&mut reader, ReaderCmd::Close);
+        assert!(reader.is_open(), "Esc on the confirmation keeps the reader");
+        assert!(reader.take_outbox().is_empty());
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(reader.take_outbox().is_empty(), "Esc withdrew the request");
+
+        press(&mut reader, ReaderCmd::Stop);
+        press(&mut reader, ReaderCmd::Up);
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(
+            reader.take_outbox().is_empty(),
+            "any other key withdraws it"
+        );
+
+        // A turn that ended between the request and the confirmation.
+        press(&mut reader, ReaderCmd::Stop);
+        reader.apply(&event(ReaderEvent::Turn { generation: None }));
+        press(&mut reader, ReaderCmd::ConfirmStop);
+        assert!(reader.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn stop_with_no_turn_running_says_so() {
+        let mut reader = controlling(None);
+        press(&mut reader, ReaderCmd::Stop);
+        assert!(text(&reader).contains("not running a turn: nothing to stop"));
+    }
+
+    #[test]
+    fn a_control_reader_refuses_stray_typing_by_pointing_at_the_say_key() {
+        let mut reader = controlling(None);
+        reader.refuse_typing();
+        let shown = text(&reader);
+        assert!(
+            shown.contains("Press [s] to say something to the session."),
+            "{shown}"
+        );
+        assert!(!shown.contains(VIEW_ONLY_TYPING));
+    }
+
+    #[test]
+    fn the_80x24_control_frame_with_the_say_field_open_is_exactly_this() {
+        let mut reader = controlling(Some(2));
+        reader.apply(&rows(
+            true,
+            false,
+            vec![row("a", "agent", "Running the tests.")],
+        ));
+        press(&mut reader, ReaderCmd::Say);
+        type_into_say(&mut reader, "stop after this file");
+        let rows = screen(&reader, 80, 24);
+        assert_eq!(rows.len(), 22);
+        assert_eq!(
+            rows[0],
+            "CONTROL: you read another host's agent session, say things to it and stop its"
+        );
+        assert_eq!(
+            rows[1],
+            "current turn. Its host's policy still decides what happens to what you say."
+        );
+        assert_eq!(rows[2], "Live.");
+        assert_eq!(rows[3], "The agent is running a turn.");
+        assert_eq!(rows[4], "Agent: Running the tests.");
+        assert_eq!(
+            rows[19],
+            "Say (steer: it reads this at its next step; [Tab] changes it):"
+        );
+        assert_eq!(rows[20], "> stop after this file_");
+        assert_eq!(rows[21], "[Enter] Send  [Tab] Delivery  [Esc] Park");
+    }
+
+    #[test]
+    fn the_60x16_control_frame_keeps_state_rows_field_and_rail() {
+        let mut reader = controlling(Some(2));
+        let many: Vec<ReaderRow> = (0..20)
+            .map(|n| row(&n.to_string(), "agent", &format!("row number {n}")))
+            .collect();
+        reader.apply(&rows(true, false, many));
+        press(&mut reader, ReaderCmd::Stop);
+        let shown = screen(&reader, 60, 16);
+        assert_eq!(shown.len(), 14);
+        assert!(shown.iter().all(|row| geom::cells(row) <= 58), "{shown:?}");
+        let joined = shown.join(" ");
+        assert!(
+            joined.contains("Stop the turn the agent is running now?"),
+            "{joined}"
+        );
+        assert!(joined.contains("row number 19"), "{joined}");
+        assert!(shown.last().unwrap().contains("[Esc] Keep it"), "{shown:?}");
+        press(&mut reader, ReaderCmd::Close);
+        press(&mut reader, ReaderCmd::Say);
+        type_into_say(&mut reader, "hello");
+        let shown = screen(&reader, 60, 16);
+        assert!(shown.iter().any(|row| row == "> hello_"), "{shown:?}");
+        assert!(shown.last().unwrap().contains("Park"), "{shown:?}");
+        assert!(
+            shown.iter().any(|row| row.contains("row number 19")),
+            "{shown:?}"
+        );
     }
 }

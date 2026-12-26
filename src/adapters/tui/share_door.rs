@@ -32,6 +32,12 @@ use crate::adapters::tui::keymap::table_share::{READ_ONLY, ShareCmd, labelled_ke
 use crate::adapters::tui::room_door::{inert, wrap};
 use crate::adapters::tui::text_geometry as geom;
 
+/// What every link shows its holder, said in the door before a link is minted.
+pub const DISCLOSURE: &str = "A link shows the other host this session's conversation and the names of the tools used, never tool inputs or results.";
+/// What a control link adds.
+pub const DISCLOSURE_CONTROL: &str =
+    "A control link also lets it say things to the agent and stop its current turn.";
+
 /// Longest alias shown for a link's audience.
 const ALIAS_CELLS: usize = 24;
 
@@ -67,6 +73,8 @@ pub struct ShareDoor {
     dialogs: bool,
     /// The link a first revoke press named; the second press confirms it.
     armed: Option<String>,
+    /// A first control-mint press showed its disclosure; the second press mints.
+    control_armed: bool,
     outbox: Vec<ClientFrame>,
 }
 
@@ -150,6 +158,9 @@ impl ShareDoor {
         if cmd != ShareCmd::Revoke {
             self.armed = None;
         }
+        if cmd != ShareCmd::MintControl {
+            self.control_armed = false;
+        }
         match cmd {
             ShareCmd::Close => self.close(),
             ShareCmd::TurnOn => self.outbox.push(act(ShareAction::Enable(true))),
@@ -187,6 +198,17 @@ impl ShareDoor {
             self.note = Some(reason);
             return;
         }
+        // A control link steers the session of whoever holds it: its disclosure is read first
+        // and the second press is the consent.
+        if role == Role::Control && !std::mem::replace(&mut self.control_armed, true) {
+            self.note = Some(format!(
+                "Control link: whoever holds it can say things to this session's agent and \
+                 stop its current turn until you revoke it. Press {} again to mint it.",
+                rail_key(Context::ShareDoor, ShareCmd::MintControl)
+            ));
+            return;
+        }
+        self.control_armed = false;
         self.outbox.push(act(ShareAction::Mint {
             role,
             dialogs: role == Role::Control && self.dialogs,
@@ -315,6 +337,18 @@ impl ShareDoor {
                 "The next control link may answer ordinary dialogs: {}.",
                 if self.dialogs { "yes" } else { "no" }
             ));
+        }
+        // What a holder reads is said before any mint key is pressed; once a link is minted
+        // the rows are the link's.
+        if let Some(facts) = self
+            .facts
+            .as_ref()
+            .filter(|f| f.enabled && !f.roles.is_empty() && self.minted.is_none())
+        {
+            rows.extend(wrap(DISCLOSURE, width));
+            if facts.roles.contains(&Role::Control) {
+                rows.extend(wrap(DISCLOSURE_CONTROL, width));
+            }
         }
         if let Some(minted) = &self.minted {
             rows.push(String::new());
@@ -593,6 +627,7 @@ mod tests {
         // The positive control: the same key sends once the host offers the role.
         door.apply(&status(true, &[Role::Control], Vec::new()));
         press(&mut door, ShareCmd::MintControl);
+        press(&mut door, ShareCmd::MintControl);
         assert!(matches!(
             actions(&mut door).as_slice(),
             [ShareAction::Mint {
@@ -607,6 +642,7 @@ mod tests {
         let mut door = opened(&[Role::View, Role::Control], Vec::new());
         press(&mut door, ShareCmd::Dialogs);
         press(&mut door, ShareCmd::MintView);
+        press(&mut door, ShareCmd::MintControl);
         press(&mut door, ShareCmd::MintControl);
         let sent = actions(&mut door);
         assert!(matches!(
@@ -625,6 +661,7 @@ mod tests {
             ]
         ));
         press(&mut door, ShareCmd::Dialogs);
+        press(&mut door, ShareCmd::MintControl);
         press(&mut door, ShareCmd::MintControl);
         assert!(matches!(
             actions(&mut door).as_slice(),
@@ -797,9 +834,17 @@ mod tests {
             rows[1],
             "The next control link may answer ordinary dialogs: no."
         );
-        assert_eq!(rows[2], "Links");
-        assert_eq!(rows[3], "> aaaaaaaa  view  hq  waiting  2 min");
-        assert_eq!(rows[4], "  bbbbbbbb  control+dialogs  hq  waiting  2 min");
+        assert_eq!(
+            rows[2..8],
+            [
+                "A link shows the other host this session's conversation and the names of the",
+                "tools used, never tool inputs or results.",
+                "A control link also lets it say things to the agent and stop its current turn.",
+                "Links",
+                "> aaaaaaaa  view  hq  waiting  2 min",
+                "  bbbbbbbb  control+dialogs  hq  waiting  2 min",
+            ]
+        );
         assert_eq!(rows.len(), 22);
         assert_eq!(
             rows[20],
@@ -854,5 +899,71 @@ mod tests {
             "{rows}"
         );
         assert!(rows.contains("Back"));
+    }
+
+    #[test]
+    fn what_a_holder_reads_is_said_before_any_mint_key_at_both_viewports() {
+        let door = opened(&[Role::View, Role::Control], Vec::new());
+        for (width, height) in [(80, 24), (60, 16)] {
+            let shown = screen(&door, width, height).join(" ");
+            for words in [
+                "conversation and the names of the tools used",
+                "never tool inputs or results",
+                "A control link also lets it say things to the agent and stop its current turn",
+            ] {
+                assert!(
+                    shown.contains(words),
+                    "{width}x{height} lacks `{words}`: {shown}"
+                );
+            }
+        }
+        // A view-only host does not talk about steering it does not offer.
+        let door = opened(&[Role::View], Vec::new());
+        let shown = screen(&door, 80, 24).join(" ");
+        assert!(shown.contains("never tool inputs or results"));
+        assert!(!shown.contains("control link also"));
+        // Nothing is promised while sharing is off.
+        let mut door = ShareDoor::default();
+        door.open(true, None);
+        door.apply(&status(false, &[Role::View], Vec::new()));
+        assert!(
+            !screen(&door, 80, 24)
+                .join(" ")
+                .contains("never tool inputs")
+        );
+    }
+
+    #[test]
+    fn a_control_mint_shows_its_disclosure_first_and_the_second_press_is_the_consent() {
+        let mut door = opened(&[Role::View, Role::Control], Vec::new());
+        press(&mut door, ShareCmd::MintControl);
+        assert!(
+            door.take_outbox().is_empty(),
+            "the first press mints nothing"
+        );
+        let shown = screen(&door, 80, 24).join(" ");
+        assert!(shown.contains("whoever holds it can say things"), "{shown}");
+        assert!(shown.contains("Press w again to mint it"), "{shown}");
+        // Another key between the presses withdraws the consent.
+        press(&mut door, ShareCmd::Up);
+        press(&mut door, ShareCmd::MintControl);
+        assert!(door.take_outbox().is_empty());
+        press(&mut door, ShareCmd::MintControl);
+        assert!(matches!(
+            actions(&mut door).as_slice(),
+            [ShareAction::Mint {
+                role: Role::Control,
+                ..
+            }]
+        ));
+        // A view link needs no second press.
+        press(&mut door, ShareCmd::MintView);
+        assert!(matches!(
+            actions(&mut door).as_slice(),
+            [ShareAction::Mint {
+                role: Role::View,
+                ..
+            }]
+        ));
     }
 }

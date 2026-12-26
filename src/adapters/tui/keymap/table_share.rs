@@ -57,6 +57,20 @@ pub enum ReaderCmd {
     Bottom,
     /// `r`: ask again after a failed first load, or reconnect now after a break.
     Retry,
+    /// `s`: write to the watched session in the Say field (a control link only).
+    Say,
+    /// `x`: ask to stop the turn the agent is running now (a control link only).
+    Stop,
+    /// `y`: confirm the stop asked for.
+    ConfirmStop,
+    /// `Enter` in the Say field: send the text.
+    SaySend,
+    /// `Esc` in the Say field: park the draft and return to reading.
+    SayPark,
+    /// `Tab` in the Say field: choose when the watched agent reads it.
+    Delivery,
+    /// `Backspace` in the Say field.
+    Backspace,
 }
 
 /// Why an acting row is dead in a client that only watches.
@@ -78,6 +92,10 @@ pub fn labelled_key(context: Context, command: CommandId) -> String {
         .iter()
         .find(|row| row.context == context && row.command == command && !row.label.is_empty())
         .map_or_else(|| "?".to_owned(), |row| row.compact_label())
+}
+
+const fn y(keys: &'static [Key], cmd: ReaderCmd, label: &'static str) -> Binding {
+    bind(Context::ShareSay, keys, CommandId::Reader(cmd), label).attached()
 }
 
 const fn r(keys: &'static [Key], cmd: ReaderCmd, label: &'static str) -> Binding {
@@ -117,7 +135,18 @@ pub const ROWS: &[Binding] = &[
     r(&[Key::PageDown], ReaderCmd::PageDown, "").does("Scroll forward one page"),
     r(&[Key::Home], ReaderCmd::Top, "Oldest").does("Jump to the oldest row the reader kept"),
     r(&[Key::End], ReaderCmd::Bottom, "Latest").does("Jump to the newest row and follow the live feed again"),
+    r(&[Key::Char('s')], ReaderCmd::Say, "Say").avail(writer_only).does("Write to the watched session in the Say field (a control link only); the host's own policy still decides what happens to it"),
+    r(&[Key::Char('x')], ReaderCmd::Stop, "Stop").avail(writer_only).does("Ask to stop the turn the watched agent is running now (a control link only); nothing stops until you confirm"),
+    r(&[Key::Char('y')], ReaderCmd::ConfirmStop, "Confirm").avail(writer_only).does("Confirm the stop you asked for: it ends only the turn that was running when you asked, and does nothing if that turn is over"),
     r(&[Key::Char('r')], ReaderCmd::Retry, "Retry").avail(writer_only).does("Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows"),
     bind(Context::ShareReader, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the reader"),
     bind(Context::ShareReader, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without closing the reader"),
+    // ── the Say field of a control link: printable keys are text ──
+    y(&[Key::Ctrl('c')], ReaderCmd::SayPark, "").does("Park the draft and return to reading; the draft is kept"),
+    y(&[Key::Esc], ReaderCmd::SayPark, "Park").does("Park the draft and return to reading; the draft is kept"),
+    y(&[Key::Enter], ReaderCmd::SaySend, "Send").avail(writer_only).does("Send the text to the watched session through your paired conversation; it is handed over, not delivered, and its receipt shows above"),
+    y(&[Key::Tab], ReaderCmd::Delivery, "Delivery").does("Choose when the watched agent reads it: at its next step, after its current turn, or by interrupting (which its host must separately allow)"),
+    y(&[Key::Backspace], ReaderCmd::Backspace, "").does("Delete the last character of the draft"),
+    bind(Context::ShareSay, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the Say field"),
+    bind(Context::ShareSay, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without parking the draft"),
 ];

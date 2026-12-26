@@ -628,6 +628,7 @@ fn a_refused_answer_names_its_cause_in_words() {
         ShareRefusal::Fenced,
         ShareRefusal::Superseded,
         ShareRefusal::NotPermitted,
+        ShareRefusal::Stale,
         ShareRefusal::Overflow,
         ShareRefusal::Malformed,
         ShareRefusal::Unsupported,
@@ -699,4 +700,133 @@ fn a_resume_whose_answer_was_lost_is_offered_again_under_a_newer_generation() {
         panic!("a resume");
     };
     assert_eq!(resume.generation, 4);
+}
+
+fn live_as(role: Role) -> Holder {
+    let mut holder = Holder::open(&link(), at(0)).unwrap();
+    holder.claim(at(0));
+    holder.granted(GrantFacts {
+        role,
+        dialogs: false,
+        generation: 0,
+    });
+    let load = chunks(1, vec![row("m1", "history")], 4096);
+    for chunk in &load {
+        holder.apply_chunk(chunk).unwrap();
+    }
+    assert_eq!(holder.state(at(0)), ReaderState::Live);
+    holder
+}
+
+fn turn(generation: Option<u64>) -> TurnBody {
+    TurnBody {
+        link: link().link(),
+        generation,
+    }
+}
+
+#[test]
+fn a_grant_is_said_before_anything_else_the_reader_shows() {
+    let mut holder = Holder::open(&link(), at(0)).unwrap();
+    holder.claim(at(0));
+    let step = holder.granted(GrantFacts {
+        role: Role::Control,
+        dialogs: true,
+        generation: 0,
+    });
+    assert_eq!(
+        step.events[0],
+        ReaderEvent::Granted {
+            role: Role::Control,
+            dialogs: true
+        }
+    );
+    assert!(matches!(
+        step.events[1],
+        ReaderEvent::State(ReaderState::Loading { .. })
+    ));
+}
+
+#[test]
+fn a_stop_names_exactly_the_turn_the_issuer_last_said_and_only_on_a_control_link() {
+    let mut view = live_as(Role::View);
+    view.apply_turn(&turn(Some(3))).unwrap();
+    assert_eq!(view.stop(3).unwrap_err(), StopRefused::ViewOnly);
+
+    let mut holder = live_as(Role::Control);
+    assert_eq!(
+        holder.stop(3).unwrap_err(),
+        StopRefused::Finished,
+        "none is known"
+    );
+    let said = holder.apply_turn(&turn(Some(3))).unwrap();
+    assert_eq!(
+        said.events,
+        vec![ReaderEvent::Turn {
+            generation: Some(3)
+        }]
+    );
+    assert_eq!(
+        said.send, None,
+        "a turn frame gives no credit and asks nothing"
+    );
+    assert_eq!(holder.stop(2).unwrap_err(), StopRefused::Finished);
+    let Ok(ShareOp::Stop(stop)) = holder.stop(3) else {
+        panic!("the observed turn is stopped");
+    };
+    assert_eq!((stop.turn, stop.generation), (3, 0));
+
+    // The turn ended, or a newer one began: the confirmation of the old one stops nothing.
+    holder.apply_turn(&turn(None)).unwrap();
+    assert_eq!(holder.stop(3).unwrap_err(), StopRefused::Finished);
+    holder.apply_turn(&turn(Some(4))).unwrap();
+    assert_eq!(holder.stop(3).unwrap_err(), StopRefused::Finished);
+    assert!(holder.stop(4).is_ok());
+
+    // Not while the reader is not following the session.
+    holder.broken(Sent::Pull, at(1_000));
+    assert_eq!(holder.stop(4).unwrap_err(), StopRefused::Detached);
+}
+
+#[test]
+fn a_turn_of_another_link_or_after_the_end_is_refused() {
+    let mut holder = live_as(Role::Control);
+    let other = TurnBody {
+        link: LinkId::from_bytes([9; 16]),
+        generation: Some(1),
+    };
+    assert_eq!(
+        holder.apply_turn(&other).unwrap_err(),
+        ShareRefusal::Expired
+    );
+    holder
+        .apply_end(&EndBody {
+            link: link().link(),
+            why: EndReason::LinkRevoked,
+        })
+        .unwrap();
+    assert_eq!(
+        holder.apply_turn(&turn(Some(2))).unwrap_err(),
+        ShareRefusal::Expired
+    );
+}
+
+#[test]
+fn a_turn_told_before_the_grant_is_shown_after_it_and_never_before() {
+    let mut holder = Holder::open(&link(), at(0)).unwrap();
+    holder.claim(at(0));
+    let early = holder.apply_turn(&turn(Some(5))).unwrap();
+    assert!(early.events.is_empty(), "nothing is shown before the grant");
+    let step = holder.granted(GrantFacts {
+        role: Role::Control,
+        dialogs: false,
+        generation: 0,
+    });
+    assert!(matches!(step.events[0], ReaderEvent::Granted { .. }));
+    assert_eq!(
+        step.events[1],
+        ReaderEvent::Turn {
+            generation: Some(5)
+        }
+    );
 }

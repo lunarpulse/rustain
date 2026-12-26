@@ -8,7 +8,7 @@
 //! tells the holder the time every second. When the writer's lease is gone the reader is
 //! dropped with its proof, silently: the next writer inherits nothing.
 //!
-//! The issuer's frames (`Chunk`, `Delta`, `Counts`, `End`) reach the reader through the same
+//! The issuer's frames (`Chunk`, `Delta`, `Counts`, `Turn`, `End`) reach the reader through the same
 //! door as everything else ([`Inner::take_issuer_frame`]); only the host that issued the link
 //! is believed, and only while the connection that opened the reader is the writer.
 
@@ -26,6 +26,7 @@ use crate::adapters::share::holder::{Holder, NoClock, Sent, Step};
 use crate::adapters::share::lane::LaneFailure;
 use crate::adapters::share::{LinkText, SHARING_OFF, ShareLink, ShareOp, ShareRefusal, ShareReply};
 use crate::domain::models::PeerId;
+use crate::domain::models::conversation_delivery::ThreadId;
 
 /// How often the holder is told the time.
 const TICK: Duration = Duration::from_secs(1);
@@ -34,9 +35,11 @@ type Ops = mpsc::UnboundedSender<(ShareOp, Sent)>;
 
 /// One open reader.
 pub(super) struct Reader {
-    conn: u64,
-    holder: Holder,
-    events: Events,
+    pub(super) conn: u64,
+    pub(super) holder: Holder,
+    pub(super) events: Events,
+    /// The thread this reader's words continue, once the first was sent.
+    pub(super) thread: Option<ThreadId>,
     ops: Ops,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -73,7 +76,7 @@ fn sent_of(op: &ShareOp) -> Sent {
 }
 
 impl Inner {
-    fn lease_ok(&self, conn: u64) -> bool {
+    pub(super) fn lease_ok(&self, conn: u64) -> bool {
         self.world.lease_live(conn)
     }
 
@@ -162,6 +165,7 @@ impl Inner {
             conn,
             holder,
             events: events_tx,
+            thread: None,
             ops: ops_tx,
             tasks,
         });
@@ -266,6 +270,7 @@ impl Inner {
             ShareOp::Chunk(body) => reader.holder.apply_chunk(&body),
             ShareOp::Delta(body) => reader.holder.apply_delta(&body),
             ShareOp::Counts(body) => reader.holder.apply_counts(&body),
+            ShareOp::Turn(body) => reader.holder.apply_turn(&body),
             ShareOp::End(body) => reader.holder.apply_end(&body),
             _ => Err(ShareRefusal::NotPermitted),
         };

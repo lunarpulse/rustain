@@ -69,7 +69,17 @@ impl ShareControl for Recorder {
         self.pass()
     }
 
+    async fn say(&self, _: &PrivateText, _: DeliveryMode, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
+    async fn stop(&self, _: u64, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
     async fn on_event(&self, _: &crate::infrastructure::runtime::event_bus::RawEvent) {}
+
+    async fn on_turn(&self, _: Option<u64>) {}
 }
 
 fn bare_server(dir: &std::path::Path) -> Arc<AttachServer> {
@@ -158,25 +168,23 @@ fn served() -> Vec<ShareAction> {
         ShareAction::Resume,
         ShareAction::Retry,
         ShareAction::Close,
-    ]
-}
-
-/// Every act no end of a link serves in this slice: saying, stopping and deciding.
-fn not_served() -> Vec<ShareAction> {
-    vec![
         ShareAction::Send {
             text: PrivateText::new("hello"),
             mode: DeliveryMode::Steer,
         },
         ShareAction::Stop { turn: 1 },
-        ShareAction::Decide {
-            decision: GuestDecisionRef {
-                request_id: "r".into(),
-                offer_id: "o".into(),
-            },
-            outcome: Decision::AllowOnce,
-        },
     ]
+}
+
+/// Every act no end of a link serves in this slice: deciding.
+fn not_served() -> Vec<ShareAction> {
+    vec![ShareAction::Decide {
+        decision: GuestDecisionRef {
+            request_id: "r".into(),
+            offer_id: "o".into(),
+        },
+        outcome: Decision::AllowOnce,
+    }]
 }
 
 /// The tier is judged on its own, ahead of the lease: a peer-tier connection that happens to
@@ -246,7 +254,7 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(outcome, ShareOutcome::Done);
     }
-    assert_eq!(control.reached(), 8);
+    assert_eq!(control.reached(), 10);
 
     // A writer that left is nobody, even on the same connection.
     server.lose_writer_lease_for_test(1);
@@ -254,11 +262,11 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(reason(&outcome), NOT_WRITER);
     }
-    assert_eq!(control.reached(), 8);
+    assert_eq!(control.reached(), 10);
 }
 
 #[tokio::test]
-async fn saying_stopping_and_deciding_are_refused_for_the_writer_too() {
+async fn deciding_is_refused_for_the_writer_too() {
     let dir = tempfile::tempdir().unwrap();
     let server = bare_server(dir.path());
     let control = Arc::new(Recorder::default());

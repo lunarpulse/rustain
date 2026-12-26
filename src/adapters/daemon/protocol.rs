@@ -1652,6 +1652,17 @@ pub enum ReaderEvent {
     OfferClosed {
         decision: GuestDecisionRef,
     },
+    /// What this link grants, from the issuer's answer to the claim or the resume: sent before
+    /// the rows, so the reader shows what it may do and never guesses.
+    Granted {
+        role: crate::adapters::share::Role,
+        dialogs: bool,
+    },
+    /// The turn the watched agent is running now, or `None` when it is idle. A stop names
+    /// exactly this value, so a stale confirmation stops nothing.
+    Turn {
+        generation: Option<u64>,
+    },
     /// What became of this reader's own Say, in the receipt's words.
     Said {
         words: String,

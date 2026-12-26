@@ -5,7 +5,8 @@ and the control centre's attached TUI in a PTY on the server. What is witnessed 
 
 * `/share` opens the share door at 80x24 and 60x16 and says what is true: sharing is off, and
   turning it on is the writer's act that edits the one `[sharing]` key of the user's config;
-* with sharing on, this build offers view links only (S2), and a control link is refused in words;
+* with sharing on, this build offers view and control links, and a control link's first press only
+  shows what it lets its holder do (the second press, witnessed in `test_story_26_4_control.py`, mints);
 * a read-only attachment sees the door and its acting keys are refused: the config is unchanged;
 * with sharing off, paired conversation behaves exactly as before (hq's message is admitted)
   and no `[sharing]` key or share file exists.
@@ -52,7 +53,7 @@ def _open_door(tui):
 @MARK
 @pytest.mark.timeout(420)
 @pytest.mark.parametrize("width,height", [(80, 24), (60, 16)], ids=["80x24", "60x16"])
-def test_the_share_door_turns_sharing_on_and_off_and_offers_no_link_yet(
+def test_the_share_door_turns_sharing_on_and_off_and_a_control_link_needs_a_second_press(
         monkeypatch, short_root, width, height):
     binary = _binary()
     evidence = _evidence(f"26-4-issuer-door-{width}x{height}-")
@@ -71,12 +72,14 @@ def test_the_share_door_turns_sharing_on_and_off_and_offers_no_link_yet(
         tui.send("t")
         on = _says(tui, "Sharing is on.", "sharing turned on", 45)
         (evidence / "door.on.screen.txt").write_text(on)
-        assert "Links offered: view." in " ".join(on.split())
+        assert "Links offered: view, control." in " ".join(on.split())
         _wait(lambda: _sharing_key(run.srv) == "true", "the setting written", 30)
 
-        # Only the view role is active in this build: a control link is refused in words.
+        # A control link's first press mints nothing: it says what the link lets its holder do.
         tui.send("w")
-        _says(tui, "does not offer control links yet", "the mint refused in words", 30)
+        first = _says(tui, "whoever holds it can say things", "the control disclosure", 30)
+        assert "Press w again to mint it" in " ".join(first.split())
+        assert "rustain://watch" not in first
         assert _sharing_key(run.srv) == "true"
 
         tui.send("T")

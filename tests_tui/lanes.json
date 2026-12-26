@@ -55,6 +55,7 @@
     "test_story_23_9_attached_steering_native.py": "native_nightly",
     "test_story_26_2_pairing.py": "native_nightly",
     "test_story_26_10_interrupt.py": "native_nightly",
+    "test_story_26_4_control.py": "native_nightly",
     "test_story_26_4_issuer.py": "native_nightly",
     "test_story_26_4_view.py": "native_nightly",
     "test_story_26_10_model_send.py": "native_nightly",

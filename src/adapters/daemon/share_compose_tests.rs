@@ -18,15 +18,19 @@ use crate::adapters::conversation::receiver::monotonic_ms;
 use crate::adapters::daemon::protocol::{AttachMode, ConnectionTier};
 use crate::adapters::daemon::protocol::{DaemonFrame, ReaderState};
 use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
+use crate::adapters::rap::{Observation, Observed};
 use crate::adapters::share::door::read_share;
 use crate::adapters::share::issuer::Minted;
+use crate::adapters::share::say::{SayPort, Sent};
 use crate::adapters::share::wire::{ChunkBody, ChunkData};
 use crate::adapters::share::{
     ClaimBody, DecideBody, Decision, EndBody, GrantFacts, HolderProof, PullBody, ResumeBody,
     RevokeBody, ShareRefusal, StopBody,
 };
 use crate::domain::errors::AdapterCompositionError;
-use crate::domain::models::conversation_delivery::LocalPrincipal;
+use crate::domain::models::conversation_delivery::{
+    AttemptId, DeliveryReceipt, HeldReason, LocalPrincipal, ThreadId,
+};
 use crate::domain::models::{
     AppConfig, ChatMessage, FrameVerdict, MessageRole, PathObservation, PortDimension, StreamChunk,
 };
@@ -35,6 +39,7 @@ use crate::domain::ports::{PeerAddress, PeerTransportError};
 use crate::domain::services::conversation_mailbox::Startup;
 use crate::infrastructure::runtime::event_bus::RawEventKind;
 use arc_swap::ArcSwap;
+use tokio_util::sync::CancellationToken;
 
 const WRITER: u64 = 1;
 const HISTORY: &str = "HISTORY-PROSE-positive-control";
@@ -187,6 +192,7 @@ fn rig_on(net: &Arc<Net>, seed: u8, paired: &[u8], roles: RoleSet) -> Rig {
             me: local.clone(),
         }),
         Arc::new(|| 1_000),
+        Arc::new(crate::adapters::rap::FeedLanes::default()),
     ));
     let composed = compose_with(
         &server,
@@ -214,6 +220,10 @@ fn view() -> RoleSet {
     RoleSet::EMPTY.with(Role::View)
 }
 
+fn control() -> RoleSet {
+    view().with(Role::Control)
+}
+
 /// A host paired with the hosts named by seed, alone on its wire.
 fn rig(paired: &[u8], roles: RoleSet) -> Rig {
     rig_on(&Arc::new(Net::default()), 9, paired, roles)
@@ -226,9 +236,13 @@ impl Rig {
 
     /// A link for `audience`, minted as the writer does.
     fn mint(&self, audience: &PeerId) -> Minted {
+        self.mint_as(audience, Role::View)
+    }
+
+    fn mint_as(&self, audience: &PeerId, role: Role) -> Minted {
         self.inner().world.refresh(std::slice::from_ref(audience));
         let request = MintRequest {
-            role: Role::View,
+            role,
             options: GrantOptions::default(),
             audience: audience.clone(),
             lease_generation: WRITER,
@@ -269,6 +283,14 @@ fn resume_body(minted: &Minted, proof: &HolderProof, generation: u64) -> ResumeB
             seq: 0,
         },
     }
+}
+
+fn granted_control(generation: u64) -> ShareReply {
+    ShareReply::Granted(GrantFacts {
+        role: Role::Control,
+        dialogs: false,
+        generation,
+    })
 }
 
 fn granted(generation: u64) -> ShareReply {
@@ -320,7 +342,8 @@ async fn only_the_audience_with_the_secret_claims_and_a_frame_of_the_issuers_kin
 }
 
 #[tokio::test]
-async fn a_bound_holders_stop_and_decision_are_checked_as_the_holders_and_not_served_here() {
+async fn a_bound_holders_stop_and_decision_are_checked_as_the_holders_and_a_view_link_has_neither()
+{
     let rig = rig(&[1, 2], view());
     let minted = rig.mint(&peer(1));
     let proof = HolderProof::random();
@@ -359,7 +382,7 @@ async fn a_bound_holders_stop_and_decision_are_checked_as_the_holders_and_not_se
         assert_eq!(
             rig.handle(&peer(1), op.clone()).await,
             refusal(ShareRefusal::NotPermitted),
-            "the holder, but this slice serves neither"
+            "the holder, but a view link stops nothing and decides nothing"
         );
         assert_eq!(
             rig.handle(&peer(2), op).await,
@@ -531,7 +554,14 @@ async fn minting_needs_the_switch_a_paired_host_and_a_role_that_is_on() {
     let none = rig.host.mint(Role::View, false, None, WRITER).await;
     assert!(refused_with(none).contains("No host is paired"));
 
-    // The production roles are the active ones: view only, until control is served.
+    // Answering dialogs is the next slice's: a link that promises it is not made.
+    let dialogs = rig
+        .host
+        .mint(Role::Control, true, Some("anyone".into()), WRITER)
+        .await;
+    assert_eq!(refused_with(dialogs), NO_DIALOGS);
+
+    // The production roles are the active ones: view and control.
     let production = self::rig(&[], ACTIVE_ROLES);
     production
         .switch
@@ -545,7 +575,11 @@ async fn minting_needs_the_switch_a_paired_host_and_a_role_that_is_on() {
             ..
         } => {
             assert!(enabled);
-            assert_eq!(roles, vec![Role::View], "only an active role is advertised");
+            assert_eq!(
+                roles,
+                vec![Role::View, Role::Control],
+                "only an active role is advertised"
+            );
             assert!(grants.is_empty());
         }
         other => panic!("expected a status, got {other:?}"),
@@ -694,9 +728,13 @@ struct Pair {
 }
 
 async fn pair() -> Pair {
+    pair_with(view()).await
+}
+
+async fn pair_with(roles: RoleSet) -> Pair {
     let net = Arc::new(Net::default());
-    let srv = rig_on(&net, 9, &[8], view());
-    let hq = rig_on(&net, 8, &[9], view());
+    let srv = rig_on(&net, 9, &[8], roles);
+    let hq = rig_on(&net, 8, &[9], roles);
     for rig in [&srv, &hq] {
         rig.switch
             .set(true, &WriterLease::authenticated(WRITER))
@@ -765,7 +803,11 @@ impl Pair {
     }
 
     async fn open(&self) -> (Minted, ShareOutcome) {
-        let minted = self.srv.mint(&self.hq.local);
+        self.open_as(Role::View).await
+    }
+
+    async fn open_as(&self, role: Role) -> (Minted, ShareOutcome) {
+        let minted = self.srv.mint_as(&self.hq.local, role);
         let link = LinkText::new(&minted.link);
         let opened = self.hq.host.open(&link, WRITER).await;
         (minted, opened)
@@ -1041,4 +1083,381 @@ async fn a_fence_made_elsewhere_is_found_before_the_next_entry_is_sent() {
         rows_text(&seen).is_empty(),
         "the entry that followed the fence went out: {seen:?}"
     );
+}
+
+// ── Control: stop and say ───────────────────────────────────────────────────────────────
+
+fn stop_of(minted: &Minted, proof: &HolderProof, turn: u64) -> ShareOp {
+    ShareOp::Stop(StopBody {
+        link: minted.id,
+        proof: proof.clone(),
+        generation: 0,
+        turn,
+    })
+}
+
+#[tokio::test]
+async fn a_stop_names_one_turn_and_a_stale_one_spares_the_successor() {
+    let rig = rig(&[1], control());
+    let minted = rig.mint_as(&peer(1), Role::Control);
+    let proof = HolderProof::random();
+    assert_eq!(
+        rig.claim(&peer(1), &minted, &proof).await,
+        granted_control(0)
+    );
+
+    let first = CancellationToken::new();
+    let first_turn = rig.server.begin_turn_for_test(&first).await;
+    rig.server.end_turn_for_test(first_turn).await;
+    let successor = CancellationToken::new();
+    let successor_turn = rig.server.begin_turn_for_test(&successor).await;
+
+    assert_eq!(
+        rig.handle(&peer(1), stop_of(&minted, &proof, first_turn.0))
+            .await,
+        refusal(ShareRefusal::Stale)
+    );
+    assert!(!successor.is_cancelled(), "the successor is not stopped");
+    assert_eq!(
+        rig.handle(&peer(1), stop_of(&minted, &proof, successor_turn.0))
+            .await,
+        ShareReply::Accepted
+    );
+    assert!(successor.is_cancelled() && !first.is_cancelled());
+}
+
+#[tokio::test]
+async fn only_a_live_control_link_of_its_own_holder_stops_a_turn() {
+    let rig = rig(&[1, 2], control());
+    let view_link = rig.mint(&peer(1));
+    let view_proof = HolderProof::random();
+    assert_eq!(
+        rig.claim(&peer(1), &view_link, &view_proof).await,
+        granted(0)
+    );
+    let control_link = rig.mint_as(&peer(1), Role::Control);
+    let proof = HolderProof::random();
+    assert_eq!(
+        rig.claim(&peer(1), &control_link, &proof).await,
+        granted_control(0)
+    );
+
+    let token = CancellationToken::new();
+    let turn = rig.server.begin_turn_for_test(&token).await;
+    // A view link, even by a frame no honest reader would send.
+    assert_eq!(
+        rig.handle(&peer(1), stop_of(&view_link, &view_proof, turn.0))
+            .await,
+        refusal(ShareRefusal::NotPermitted)
+    );
+    // Another host, a wrong proof.
+    assert_eq!(
+        rig.handle(&peer(2), stop_of(&control_link, &proof, turn.0))
+            .await,
+        refusal(ShareRefusal::NotAudience)
+    );
+    assert!(matches!(
+        rig.handle(
+            &peer(1),
+            stop_of(&control_link, &HolderProof::random(), turn.0)
+        )
+        .await,
+        ShareReply::Refused(_)
+    ));
+    assert!(!token.is_cancelled(), "nothing above stopped anything");
+
+    // The link ended: its stop is final too.
+    let ended = rig.inner().issuer.lock().revoke(&control_link.id);
+    assert!(ended.is_some());
+    assert_eq!(
+        rig.handle(&peer(1), stop_of(&control_link, &proof, turn.0))
+            .await,
+        refusal(ShareRefusal::Expired)
+    );
+    assert!(!token.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_stop_with_sharing_off_stops_nothing() {
+    let rig = rig(&[1], control());
+    let minted = rig.mint_as(&peer(1), Role::Control);
+    let proof = HolderProof::random();
+    assert_eq!(
+        rig.claim(&peer(1), &minted, &proof).await,
+        granted_control(0)
+    );
+    let token = CancellationToken::new();
+    let turn = rig.server.begin_turn_for_test(&token).await;
+    rig.switch.0.store(false, Ordering::SeqCst);
+    assert_eq!(
+        rig.handle(&peer(1), stop_of(&minted, &proof, turn.0)).await,
+        refusal(ShareRefusal::Off)
+    );
+    assert!(!token.is_cancelled());
+}
+
+fn said(events: &[ReaderEvent]) -> Vec<(String, crate::adapters::daemon::protocol::SendState)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ReaderEvent::Said { words, state } => Some((words.clone(), *state)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_reader_is_told_its_role_and_follows_the_running_turn() {
+    let mut pair = pair_with(control()).await;
+    let (_, opened) = pair.open_as(Role::Control).await;
+    assert_eq!(opened, ShareOutcome::Done);
+    let load = pair.until(is_live).await;
+    let granted_at = load
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                ReaderEvent::Granted {
+                    role: Role::Control,
+                    dialogs: false
+                }
+            )
+        })
+        .expect("the role is told");
+    let first_rows = load
+        .iter()
+        .position(|event| matches!(event, ReaderEvent::Rows { .. }));
+    assert!(
+        first_rows.is_none_or(|rows| granted_at < rows),
+        "before the rows"
+    );
+    assert!(
+        !load.iter().any(|event| matches!(
+            event,
+            ReaderEvent::Turn {
+                generation: Some(_)
+            }
+        )),
+        "an idle agent has no turn to show"
+    );
+
+    let cancel = CancellationToken::new();
+    let turn = pair.srv.server.begin_turn_for_test(&cancel).await;
+    let began = pair
+        .until(|event| {
+            matches!(
+                event,
+                ReaderEvent::Turn {
+                    generation: Some(_)
+                }
+            )
+        })
+        .await;
+    assert_eq!(
+        began.last(),
+        Some(&ReaderEvent::Turn {
+            generation: Some(turn.0)
+        })
+    );
+
+    assert_eq!(pair.hq.host.stop(turn.0, WRITER).await, ShareOutcome::Done);
+    assert!(cancel.is_cancelled(), "srv's turn was stopped");
+
+    pair.srv.server.end_turn_for_test(turn).await;
+    let ended = pair
+        .until(|event| matches!(event, ReaderEvent::Turn { generation: None }))
+        .await;
+    assert!(!ended.is_empty());
+    // The turn is over: stopping it again is refused here, before anything is sent.
+    let ShareOutcome::Refused { reason } = pair.hq.host.stop(turn.0, WRITER).await else {
+        panic!("a finished turn is not stopped");
+    };
+    assert!(reason.contains("no longer running"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_reader_has_no_stop_and_hears_of_no_turn() {
+    let mut pair = pair_with(control()).await;
+    let (_, opened) = pair.open_as(Role::View).await;
+    assert_eq!(opened, ShareOutcome::Done);
+    let load = pair.until(is_live).await;
+    assert!(load.contains(&ReaderEvent::Granted {
+        role: Role::View,
+        dialogs: false
+    }));
+    let cancel = CancellationToken::new();
+    let turn = pair.srv.server.begin_turn_for_test(&cancel).await;
+    pair.nothing_more().await;
+    let ShareOutcome::Refused { reason } = pair.hq.host.stop(turn.0, WRITER).await else {
+        panic!("a view link does not stop");
+    };
+    assert!(reason.contains("view-only"), "{reason}");
+    assert!(!cancel.is_cancelled());
+}
+
+/// The paired conversation of the reader's host, scripted.
+#[derive(Default)]
+struct FakeSay {
+    submitted: Mutex<Vec<(PeerId, String, DeliveryMode, Option<ThreadId>)>>,
+    news: Mutex<std::collections::VecDeque<Observation>>,
+}
+
+#[async_trait]
+impl SayPort for FakeSay {
+    async fn submit(
+        &self,
+        peer: &PeerId,
+        body: String,
+        mode: DeliveryMode,
+        thread: Option<ThreadId>,
+    ) -> Result<Sent, String> {
+        self.submitted
+            .lock()
+            .push((peer.clone(), body, mode, thread));
+        Ok(Sent {
+            attempt: AttemptId::parse("attempt-1").unwrap(),
+            thread: ThreadId::parse("thread-1").unwrap(),
+        })
+    }
+
+    async fn observe(&self, _: &AttemptId, _: usize, _: Duration) -> Option<Observation> {
+        let next = self.news.lock().pop_front();
+        match next {
+            Some(news) => Some(news),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn held_news() -> Observation {
+    Observation {
+        events: vec![Observed {
+            receipt: DeliveryReceipt::Held(HeldReason::UnsolicitedDefault),
+            late: false,
+        }],
+        next: 1,
+        terminal: false,
+        decision_pending: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_say_is_a_paired_message_to_srv_and_a_held_one_reads_as_held() {
+    let mut pair = pair_with(control()).await;
+    let say = Arc::new(FakeSay::default());
+    say.news.lock().push_back(held_news());
+    pair.hq.inner().say.set(say.clone()).ok().unwrap();
+    pair.open_as(Role::Control).await;
+    pair.until(is_live).await;
+
+    for mode in [
+        DeliveryMode::Steer,
+        DeliveryMode::Queue,
+        DeliveryMode::Interrupt,
+    ] {
+        assert_eq!(
+            pair.hq
+                .host
+                .say(&PrivateText::new("look again"), mode, WRITER)
+                .await,
+            ShareOutcome::Done,
+            "{mode:?}"
+        );
+    }
+    let told = pair
+        .until(|event| matches!(event, ReaderEvent::Said { .. }))
+        .await;
+    let words = said(&told);
+    assert_eq!(words.len(), 1);
+    assert!(words[0].0.starts_with("held"), "{:?}", words[0]);
+    assert_eq!(
+        words[0].1,
+        crate::adapters::daemon::protocol::SendState::Held
+    );
+
+    let submitted = say.submitted.lock().clone();
+    assert_eq!(submitted.len(), 3);
+    for (peer, body, _, _) in &submitted {
+        assert_eq!(peer, &pair.srv.local, "to the host that made the link");
+        assert_eq!(body, "look again");
+    }
+    assert_eq!(
+        submitted.iter().map(|sent| sent.2).collect::<Vec<_>>(),
+        vec![
+            DeliveryMode::Steer,
+            DeliveryMode::Queue,
+            DeliveryMode::Interrupt
+        ]
+    );
+    assert_eq!(submitted[0].3, None, "the first words open a thread");
+    assert_eq!(
+        submitted[1].3,
+        Some(ThreadId::parse("thread-1").unwrap()),
+        "later words continue it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_said_without_control_without_words_or_as_a_hold() {
+    let mut pair = pair_with(control()).await;
+    let say = Arc::new(FakeSay::default());
+    pair.hq.inner().say.set(say.clone()).ok().unwrap();
+    // No reader yet.
+    assert!(matches!(
+        pair.hq
+            .host
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
+            .await,
+        ShareOutcome::Refused { .. }
+    ));
+    pair.open_as(Role::View).await;
+    pair.until(is_live).await;
+    let ShareOutcome::Refused { reason } = pair
+        .hq
+        .host
+        .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
+        .await
+    else {
+        panic!("a view link does not say");
+    };
+    assert!(reason.contains("view-only"), "{reason}");
+    assert!(say.submitted.lock().is_empty());
+    pair.hq.host.close(WRITER).await;
+
+    pair.open_as(Role::Control).await;
+    pair.until(is_live).await;
+    for (text, mode) in [
+        ("", DeliveryMode::Steer),
+        ("hi", DeliveryMode::Hold),
+        ("hi", DeliveryMode::Steer),
+    ] {
+        let outcome = pair
+            .hq
+            .host
+            .say(&PrivateText::new(text), mode, WRITER)
+            .await;
+        if text == "hi" && mode == DeliveryMode::Steer {
+            assert_eq!(outcome, ShareOutcome::Done);
+        } else {
+            assert!(
+                matches!(outcome, ShareOutcome::Refused { .. }),
+                "{text:?} {mode:?}"
+            );
+        }
+    }
+    assert_eq!(
+        say.submitted.lock().len(),
+        1,
+        "only the one honest say left"
+    );
+    // A writer that lost the lease says nothing.
+    pair.hq.server.lose_writer_lease_for_test(WRITER);
+    assert!(matches!(
+        pair.hq
+            .host
+            .say(&PrivateText::new("hi"), DeliveryMode::Steer, WRITER)
+            .await,
+        ShareOutcome::Refused { .. }
+    ));
+    assert_eq!(say.submitted.lock().len(), 1);
 }

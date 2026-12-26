@@ -147,21 +147,24 @@ pub(crate) fn key(
     Taken::Handled
 }
 
-/// One key while the reader may own it.
+/// One key while the reader may own it. While its Say field is open the field's own keys
+/// answer and a printable key is text; otherwise a printable key is refused once in words.
 fn reader_key(
     state: &mut TuiState,
     read_only: bool,
     frame_tx: &mpsc::UnboundedSender<ClientFrame>,
     key: &KeyEvent,
 ) -> Taken {
-    match resolve(
-        Context::ShareReader,
-        Host::Attached,
-        &[Key::from_crossterm(key)],
-    ) {
+    let saying = state.share_reader.is_saying();
+    let context = if saying {
+        Context::ShareSay
+    } else {
+        Context::ShareReader
+    };
+    match resolve(context, Host::Attached, &[Key::from_crossterm(key)]) {
         Resolved::Hit(row) => match row.command {
             CommandId::Global(GlobalCmd::OpenLeader) => {
-                state.pending_leader = Some(Context::ShareReader);
+                state.pending_leader = Some(context);
                 state.leader_feedback = None;
                 state.needs_redraw = true;
             }
@@ -181,8 +184,16 @@ fn reader_key(
         },
         Resolved::Pending | Resolved::Miss => {
             let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
-            if plain && matches!(key.code, KeyCode::Char(c) if !c.is_control()) {
-                state.share_reader.refuse_typing();
+            if let (true, KeyCode::Char(c)) = (plain, key.code)
+                && !c.is_control()
+            {
+                if saying {
+                    // RU-6: an arriving decision never takes focus from someone typing.
+                    state.last_printable_at = Some(state.notifications.now());
+                    state.share_reader.say_char(c);
+                } else {
+                    state.share_reader.refuse_typing();
+                }
                 state.needs_redraw = true;
             }
         }
@@ -190,10 +201,31 @@ fn reader_key(
     Taken::Handled
 }
 
-/// Whether a paste is the door's or the reader's to drop: while one is open it is taken and
-/// nothing is inserted anywhere.
-pub(crate) fn paste(state: &TuiState) -> bool {
-    captures(state) || reader_captures(state)
+/// Whether a paste is the door's or the reader's to take: while one is open it is taken. Into
+/// the Say field it is typed, a line break as a space; anywhere else it is dropped, and
+/// nothing is inserted into the composer beneath.
+pub(crate) fn paste(state: &mut TuiState, text: &str) -> bool {
+    if reader_captures(state) {
+        if state.share_reader.is_saying() {
+            state.last_printable_at = Some(state.notifications.now());
+            for c in text
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .filter(|c| !c.is_control())
+            {
+                state.share_reader.say_char(c);
+            }
+            state.needs_redraw = true;
+        }
+        return true;
+    }
+    captures(state)
 }
 
 /// Paint the door as the sheet the other L2 frames use, above the Stage and its composer and

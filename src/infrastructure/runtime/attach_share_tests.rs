@@ -16,6 +16,7 @@ use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
 use crate::adapters::tui::keymap::table_share::READ_ONLY;
 use crate::adapters::tui::keymap::{Context, Key};
 use crate::adapters::tui::state::TuiState;
+use crate::domain::models::conversation_delivery::DeliveryMode;
 use crate::domain::models::{FocusState, PeerId};
 
 fn sentinel() -> LinkText {
@@ -129,7 +130,7 @@ async fn the_door_owns_keys_and_paste_and_keeps_the_composer_draft() {
     assert_eq!(rig.ch('z').await, KeyFlow::Continue);
     assert_eq!(rig.key(Key::Enter).await, KeyFlow::Continue);
     assert!(
-        attach_share::paste(&rig.state),
+        attach_share::paste(&mut rig.state, "pasted"),
         "a paste is the door's to drop"
     );
     assert_eq!(rig.state.input_buffer, "half a thought");
@@ -138,7 +139,7 @@ async fn the_door_owns_keys_and_paste_and_keeps_the_composer_draft() {
 
     assert_eq!(rig.key(Key::Esc).await, KeyFlow::Continue);
     assert!(!rig.state.share.is_open());
-    assert!(!attach_share::paste(&rig.state));
+    assert!(!attach_share::paste(&mut rig.state, "pasted"));
     assert_eq!(rig.state.input_buffer, "half a thought");
     assert_eq!(rig.state.cursor_position, 4);
 }
@@ -353,6 +354,14 @@ async fn a_reader_feed_opens_the_reader_above_the_door_and_the_composer() {
     attach_share::apply(
         &mut rig.state,
         &rig.tx,
+        &reader_event(ReaderEvent::Granted {
+            role: Role::View,
+            dialogs: false,
+        }),
+    );
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
         &reader_event(ReaderEvent::State(ReaderState::Live)),
     );
     attach_share::apply(
@@ -389,7 +398,7 @@ async fn the_reader_owns_keys_and_paste_and_refuses_typing_once() {
         assert_eq!(rig.ch(key).await, KeyFlow::Continue);
     }
     assert_eq!(rig.key(Key::Enter).await, KeyFlow::Continue);
-    assert!(attach_share::paste(&rig.state));
+    assert!(attach_share::paste(&mut rig.state, "pasted"));
     assert_eq!(rig.state.input_buffer, "draft");
     let shown = painted(&rig.state, 80, 24).join("\n");
     assert_eq!(
@@ -425,7 +434,7 @@ async fn closing_the_reader_tells_the_daemon_once_and_forgets_the_rows() {
         acts(rig.frames()).as_slice(),
         [ShareAction::Close]
     ));
-    assert!(!attach_share::paste(&rig.state));
+    assert!(!attach_share::paste(&mut rig.state, "pasted"));
     attach_share::apply(
         &mut rig.state,
         &rig.tx,
@@ -507,4 +516,133 @@ async fn a_state_read_opens_the_reader_and_the_menu_answers_inside_it() {
     rig.state.input_buffer = "draft".to_owned();
     assert_eq!(rig.ctrl('q').await, KeyFlow::Continue);
     assert!(rig.state.quit_confirm.is_some());
+}
+
+fn control(rig: &mut Rig, turn: Option<u64>) {
+    connect(rig);
+    for event in [
+        ReaderEvent::Granted {
+            role: Role::Control,
+            dialogs: false,
+        },
+        ReaderEvent::Turn { generation: turn },
+        ReaderEvent::State(ReaderState::Live),
+    ] {
+        attach_share::apply(&mut rig.state, &rig.tx, &reader_event(event));
+    }
+}
+
+/// On a control link `s` opens the Say field, printable keys and a paste are its text and
+/// reach no composer, `Tab` chooses the delivery, and `Enter` writes one Send frame.
+#[tokio::test]
+async fn the_say_field_types_pastes_and_sends_one_frame_with_the_chosen_delivery() {
+    let mut rig = Rig::new(false);
+    rig.state.input_buffer = "draft".to_owned();
+    rig.state.cursor_position = 5;
+    control(&mut rig, None);
+    rig.ch('s').await;
+    assert!(rig.state.share_reader.is_saying());
+    for c in "hi ".chars() {
+        rig.ch(c).await;
+    }
+    assert!(attach_share::paste(&mut rig.state, "there\nnow"));
+    rig.key(Key::Tab).await;
+    assert_eq!(rig.state.share_reader.delivery(), DeliveryMode::Queue);
+    let shown = painted(&rig.state, 80, 24).join("\n");
+    assert!(shown.contains("> hi there now_"), "{shown}");
+    assert!(
+        shown.contains("queue: it reads this after its current turn"),
+        "{shown}"
+    );
+    assert_eq!(rig.key(Key::Enter).await, KeyFlow::Continue);
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Send { text, mode: DeliveryMode::Queue }] if text.expose() == "hi there now"
+    ));
+    assert!(rig.frames().is_empty());
+    assert_eq!(
+        rig.state.input_buffer, "draft",
+        "the composer was never touched"
+    );
+    // Back to reading: `s` is a key again and `q` is refused, not typed.
+    assert!(!rig.state.share_reader.is_saying());
+}
+
+/// `Esc` in the Say field parks the draft and keeps the reader; the next `s` restores it.
+#[tokio::test]
+async fn escape_in_the_say_field_parks_the_draft_and_keeps_the_reader_open() {
+    let mut rig = Rig::new(false);
+    control(&mut rig, None);
+    rig.ch('s').await;
+    rig.ch('a').await;
+    rig.key(Key::Esc).await;
+    assert!(rig.state.share_reader.is_open());
+    assert!(!rig.state.share_reader.is_saying());
+    assert!(rig.frames().is_empty());
+    rig.ch('s').await;
+    assert!(painted(&rig.state, 80, 24).join("\n").contains("> a_"));
+}
+
+/// `x` asks, `y` confirms and only that sends; `Esc` keeps the turn and the reader.
+#[tokio::test]
+async fn x_then_y_stops_the_observed_turn_and_escape_keeps_it() {
+    let mut rig = Rig::new(false);
+    control(&mut rig, Some(5));
+    rig.ch('x').await;
+    assert!(rig.frames().is_empty(), "asking stops nothing");
+    rig.key(Key::Esc).await;
+    assert!(rig.state.share_reader.is_open());
+    rig.ch('y').await;
+    assert!(rig.frames().is_empty(), "the request was withdrawn");
+    rig.ch('x').await;
+    rig.ch('y').await;
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Stop { turn: 5 }]
+    ));
+}
+
+/// A client that only watches is refused Say, Stop and its confirmation with the reason, and
+/// sends nothing.
+#[tokio::test]
+async fn a_read_only_client_cannot_say_or_stop() {
+    let mut rig = Rig::new(true);
+    control(&mut rig, Some(5));
+    for key in ['s', 'x', 'y'] {
+        rig.ch(key).await;
+        assert!(rig.frames().is_empty(), "`{key}` sent a frame");
+    }
+    assert!(!rig.state.share_reader.is_saying());
+    let refused: usize = rig
+        .state
+        .notifications
+        .records()
+        .filter(|record| record.message == READ_ONLY)
+        .map(|record| record.count as usize)
+        .sum();
+    assert_eq!(refused, 3);
+}
+
+/// A view link answers a control key in words and a Say never opens.
+#[tokio::test]
+async fn a_view_link_answers_s_and_x_in_words() {
+    let mut rig = Rig::new(false);
+    connect(&mut rig);
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Granted {
+            role: Role::View,
+            dialogs: false,
+        }),
+    );
+    rig.ch('s').await;
+    rig.ch('x').await;
+    assert!(!rig.state.share_reader.is_saying());
+    assert!(rig.frames().is_empty());
+    assert!(
+        painted(&rig.state, 80, 24)
+            .join(" ")
+            .contains("This link is view only: it cannot say anything")
+    );
 }
