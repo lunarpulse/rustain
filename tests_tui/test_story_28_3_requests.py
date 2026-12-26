@@ -22,6 +22,7 @@ from room_support import (
     ENTER, ESC, JOON, KIRA, MARK, MINA, _screen_of, _wait, ensure_door, flat, seen,
     short_root,
 )  # noqa: F401  (`short_root` is a fixture)
+from test_story_28_2_requests import named_say
 from test_story_28_2_talk import room_of_three, scenario as talk_scenario
 
 CTRL_X = "\x18"
@@ -236,19 +237,33 @@ BIG_BODY = (
 @MARK
 def test_read_tool_truncates_32k_and_the_turn_that_read_it_stays_tainted(monkeypatch, short_root):
     """Kira's model reads a body above 32 KiB: the answer is its first 32 KiB with the host's cut
-    note, and the turn that read it holds what another member wrote. Kira has granted Bash for
-    good, yet the Bash call that follows in that very turn waits for a card, and nothing ran
-    before it: a standing grant is for the operator's own text, not for a read body."""
+    note, and the turn that read it holds what another member wrote. Kira grants Bash for good
+    (`a` on its first card, and a control shows the grant is honoured on her own turns), yet the
+    Bash call that follows the read, in that very turn and in a typed turn after it, waits for a
+    card and nothing ran before it: a grant is for the operator's own text, not for a read body."""
     assert len(BIG_BODY) > 40 * 1024
     marker = short_root / "bash-ran"
+    again = short_root / "bash-ran-later"
     doc = work_scene({
         "srv": [
+            {"expect": "t283 control", "stop_reason": "tool_use", "usage": OK_USAGE,
+             "content": [{"type": "tool_use", "name": "Bash",
+                          "input": {"command": "echo CONTROL-283-OK"}}]},
+            text_turn("CONTROL-283-OK", "Done."),
+            {"expect": "t283 control again", "stop_reason": "tool_use", "usage": OK_USAGE,
+             "content": [{"type": "tool_use", "name": "Bash",
+                          "input": {"command": "echo CONTROL-283-TWO"}}]},
+            text_turn("CONTROL-283-TWO", "Done again."),
             tool_turn("t283 post it", {"action": "post_item", "domain": "dev", "title": TITLE}),
             text_turn("Posted item", "Posted."),
             tool_turn("t283 read it", {"action": "read", "contribution": "{{contribution_label}}"}),
             {"expect": "cut at 32 KiB", "stop_reason": "tool_use", "usage": OK_USAGE,
              "content": [{"type": "tool_use", "name": "Bash",
                           "input": {"command": f"touch {marker}"}}]},
+            text_turn("Permission denied by user", "Stopped."),
+            {"expect": "t283 once more", "stop_reason": "tool_use", "usage": OK_USAGE,
+             "content": [{"type": "tool_use", "name": "Bash",
+                          "input": {"command": f"touch {again}"}}]},
         ],
         "hq": [
             tool_turn("t283 take it", {"action": "take", "item": "{{item_label}}"}),
@@ -260,16 +275,28 @@ def test_read_tool_truncates_32k_and_the_turn_that_read_it_stays_tainted(monkeyp
             text_turn("Contributed C", "Contributed."),
         ],
     }, needles={"head": "REPORT-HEAD-283", "tail": "REPORT-TAIL-283"})
-    grant = {KIRA: '\n[permissions]\nalways_tools = ["Bash"]\n'}
-    with talk_scenario(monkeypatch, short_root, "read-taint", scene_doc=doc, extra=grant) as run:
+    with talk_scenario(monkeypatch, short_root, "read-taint", scene_doc=doc) as run:
         seed_artifact(run.world(MINA).ws, BIG_BODY)
         writers = room_of_three(run)
         kira, mina = writers[KIRA], writers[MINA]
+
+        # Control: the operator grants Bash for good on the card of her own first call, and her
+        # next typed call then runs with no card at all.
+        prompt(kira, "t283 control")
+        card_of(kira, "Bash", "the first Bash call", 60)
+        time.sleep(1.0)
+        kira.send("a")
+        _wait(lambda: "Permission Bash" not in flat(_screen_of(kira)), "the grant given", 30)
+        _wait(lambda: len(model_rows(run, "srv")) >= 2, "the first Bash call ran", 60)
+        prompt(kira, "t283 control again")
+        _wait(lambda: len(model_rows(run, "srv")) >= 4, "the granted Bash call ran unasked", 60)
+        assert "Permission Bash" not in flat(_screen_of(kira)), _screen_of(kira)
 
         ask(kira, "t283 post it", "room_work", "the post_item call")
         work_line(kira, "dev open", "the posted item on Kira's screen")
         label = label_after(kira, "Work", r"#[0-9a-f]{4,}", "the item's label on Kira's screen")
         leave_door(kira)
+
         ask(mina, f"t283 take it {label}", "room_work", "the take call")
         ask(mina, f"t283 contribute it {label}", "room_work", "the contribute call")
         ensure_door(kira)
@@ -289,13 +316,90 @@ def test_read_tool_truncates_32k_and_the_turn_that_read_it_stays_tainted(monkeyp
 
         # The read is allowed once; its answer is cut at 32 KiB and says so.
         ask(kira, f"t283 read it {code.group(1)}", "room_work", "the read call")
-        rows = _wait(lambda: len(model_rows(run, "srv")) >= 4 and model_rows(run, "srv"),
+        rows = _wait(lambda: len(model_rows(run, "srv")) >= 8 and model_rows(run, "srv"),
                      "Kira's model was shown the read", 90)
-        needles = rows[3]["request_observations"]["needle_present"]
-        assert needles["head"] is True and needles["tail"] is False, rows[3]
+        needles = rows[7]["request_observations"]["needle_present"]
+        assert needles["head"] is True and needles["tail"] is False, rows[7]
 
         # The next call of the same turn is Bash, granted for good, and still asks.
         card = card_of(kira, "Bash", "the Bash call after the read", 60)
         assert "Bash" in flat(card), card
         time.sleep(3)
         assert not marker.exists(), "the tool ran before anyone answered"
+
+        # The operator denies it and types another prompt: the body is still in the history
+        # that request replays, so that turn is no more the operator's own text, and Bash asks
+        # again.
+        kira.send("n")
+        _wait(lambda: "Permission Bash" not in flat(_screen_of(kira)), "the Bash card denied", 30)
+        _wait(lambda: len(model_rows(run, "srv")) >= 9, "the denial reached the model", 60)
+        prompt(kira, "t283 once more")
+        card = card_of(kira, "Bash", "the Bash call of a later typed turn", 90)
+        assert "Bash" in flat(card), card
+        time.sleep(3)
+        assert not again.exists(), "a later turn ran Bash on a body it replayed"
+
+
+SHARED_BODY = (
+    b"SHARED-HEAD-283 the start of a report the operator shows the agent\n"
+    + b"filler-283 a line of the report that makes it longer than a message window\n" * 280
+    + b"SHARED-TAIL-283 the end of the same report\n"
+)
+
+
+@MARK
+def test_a_shared_body_rides_the_next_wake_request(monkeypatch, short_root):
+    """Joon fetches Mina's 20 KiB report, reads it and presses `u`; when Kira then names his agent
+    the request his model is given holds the whole body, inside the delimited block: a body
+    above the 8 KiB window of messages is not dropped."""
+    assert 16 * 1024 < len(SHARED_BODY) < 32 * 1024
+    doc = work_scene({
+        "srv": [
+            tool_turn("t283 post it", {"action": "post_item", "domain": "dev", "title": TITLE}),
+            text_turn("Posted item", "Posted."),
+        ],
+        "hq": [
+            tool_turn("t283 take it", {"action": "take", "item": "{{item_label}}"}),
+            text_turn("Took item", "Taken."),
+            tool_turn("t283 contribute it", {
+                "action": "contribute", "item": "{{item_label}}",
+                "artifact": hashlib.sha256(SHARED_BODY).hexdigest(),
+                "summary": SUMMARY, "product": "report"}),
+            text_turn("Contributed C", "Contributed."),
+        ],
+        "hq2": [text_turn("t283 what does the report say", "Read.")],
+    }, needles={"head": "SHARED-HEAD-283", "tail": "SHARED-TAIL-283",
+                "labelled": "body of contribution C", "block": "[room delivery "})
+    with talk_scenario(monkeypatch, short_root, "share-rides", scene_doc=doc) as run:
+        seed_artifact(run.world(MINA).ws, SHARED_BODY)
+        writers = room_of_three(run)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+
+        ask(kira, "t283 post it", "room_work", "the post_item call")
+        work_line(joon, "dev open", "the posted item on Joon's screen")
+        label = label_after(joon, "Work", r"#[0-9a-f]{4,}", "the item's label on Joon's screen")
+        leave_door(joon)
+        ask(mina, f"t283 take it {label}", "room_work", "the take call")
+        ask(mina, f"t283 contribute it {label}", "room_work", "the contribute call")
+
+        ensure_door(joon)
+        seen(joon, f"contributed to {label} (report)", "the contribution on Joon's screen", 120)
+        joon.send("j")
+        for _ in range(12):
+            if "[Enter] Fetch body" in flat(_screen_of(joon)):
+                break
+            joon.send("j")
+            time.sleep(0.4)
+        joon.send(ENTER)
+        seen(joon, "Body matches its hash", "the fetched body on Joon's screen", 120)
+        joon.send(ENTER)
+        seen(joon, "Contribution C", "the reader of the body", 30)
+        joon.send("u")
+        time.sleep(3)
+
+        ensure_door(kira)
+        named_say(kira, run.alias(JOON), "t283 what does the report say")
+        asked = _wait(lambda: model_rows(run, "hq2"), "Joon's model asked", 90)
+        needles = asked[0]["request_observations"]["needle_present"]
+        assert needles["block"] and needles["labelled"], asked[0]
+        assert needles["head"] is True and needles["tail"] is True, asked[0]

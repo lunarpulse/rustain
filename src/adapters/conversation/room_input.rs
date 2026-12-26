@@ -22,8 +22,8 @@ use parking_lot::Mutex;
 
 use crate::adapters::provider::request_evidence::Witness;
 use crate::adapters::shared_room::{
-    Actor, Contribution, EntryHash, EntryStatus, Hash32, Item, ItemState, MemberDescriptor,
-    Projection, RoomId, WakeClass, contribution_labels,
+    Actor, Contribution, EntryHash, EntryStatus, Hash32, Item, ItemState, MAX_SHARED_BODY_BYTES,
+    MemberDescriptor, Projection, RoomId, WakeClass, contribution_labels,
 };
 use crate::domain::models::PeerId;
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
@@ -33,6 +33,11 @@ use crate::infrastructure::runtime::tui_turn_lifecycle::{
 /// The discussion a named block may carry, in rendered bytes. Older messages are left out and
 /// counted in the note; a message is never cut in the middle.
 pub const DISCUSSION_WINDOW_BYTES: usize = 8 * 1024;
+
+/// The window of the bodies the operator shared: a body the host takes (32 KiB) rides whole,
+/// whatever the host's `| ` prefix adds to it (a body of empty lines doubles), and a body that
+/// still does not fit is counted in the note.
+const SHARED_WINDOW_BYTES: usize = 2 * MAX_SHARED_BODY_BYTES + 1024;
 
 /// The longest reply chain [`Context::read`] follows.
 const MAX_CHAIN: usize = 64;
@@ -356,6 +361,9 @@ pub struct Context {
     pub unfetched_bodies: usize,
     /// Text the operator chose to show the agent (`u`), newest first.
     pub selected: Vec<Earlier>,
+    /// The verified bodies of contributions the operator shared (`u`): a window of their own,
+    /// since a body is far longer than a message.
+    pub shared: Vec<Earlier>,
 }
 
 impl Context {
@@ -407,6 +415,7 @@ impl Context {
                 .iter()
                 .filter_map(|entry| earlier(entry).map(|(message, _)| message))
                 .collect(),
+            shared: Vec::new(),
         }
     }
 
@@ -440,7 +449,7 @@ impl Context {
                 continue;
             };
             let label = labels.get(entry).map_or("C", String::as_str);
-            self.selected.push(Earlier {
+            self.shared.push(Earlier {
                 sender: sender_from(
                     &member.descriptor,
                     member.invited_by.is_some(),
@@ -623,6 +632,9 @@ fn block(input: &NamedInput, context: &Context, marker: &str, lead: &Lead) -> Na
         DISCUSSION_WINDOW_BYTES,
     );
     text.push_str(&rows);
+    let (rows, shared_omitted) = window("shared body", &context.shared, SHARED_WINDOW_BYTES);
+    text.push_str(&rows);
+    let selected_omitted = selected_omitted + shared_omitted;
     text.push_str(&format!("[end of room delivery {marker}]"));
 
     let other_items = context.held.as_ref().map_or(0, |held| held.other_items);

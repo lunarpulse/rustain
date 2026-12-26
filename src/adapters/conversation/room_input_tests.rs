@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use super::room_input::*;
 use crate::adapters::provider::request_evidence::Witness;
 use crate::adapters::shared_room::{
-    Actor, Budget, EntryHash, Hash32, MemberDescriptor, RoomId, WakeClass,
+    Actor, Budget, EntryHash, Hash32, MAX_SHARED_BODY_BYTES, MemberDescriptor, RoomId, WakeClass,
 };
 use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
 
@@ -329,27 +329,62 @@ fn the_items_own_discussion_rides_the_held_block_newest_first_in_the_same_window
 }
 
 #[test]
-fn a_shared_body_rides_the_block_as_rows_under_its_authors_label() {
+fn a_shared_body_has_a_window_of_its_own_and_an_unfit_one_is_counted() {
+    let body = |text: &str| Earlier {
+        sender: sender("docs", "Mina"),
+        text: format!("body of contribution C9b3c:\n{text}"),
+    };
+    // A 30 KiB body is far above the 8 KiB window of messages and still rides, whole, with the
+    // selected messages around it untouched.
+    let long = "a line of the report\n".repeat(1_500);
     let block = named_block(
         &input("q"),
         &Context {
-            selected: vec![Earlier {
-                sender: sender("docs", "Mina"),
-                text: "body of contribution C9b3c:\nline one\nline two".to_owned(),
-            }],
+            selected: vec![earlier("dev", "a selected message")],
+            shared: vec![body(&long), body("short")],
             ..Context::default()
         },
         MARKER,
     );
     assert!(
-        block
-            .text
-            .contains("[message selected by the operator from docs")
+        block.text.contains("[shared body from docs"),
+        "{}",
+        block.text
     );
     assert!(
         block
             .text
-            .contains("| body of contribution C9b3c:\n| line one\n| line two\n")
+            .contains("| body of contribution C9b3c:\n| a line of the report\n")
+    );
+    assert!(block.text.contains("| short\n"));
+    assert!(
+        block
+            .text
+            .contains("[message selected by the operator from dev")
+    );
+    assert!(
+        block
+            .note
+            .contains("0 selected message(s) beyond their window")
+    );
+
+    // One that cannot fit even there is left out whole, and the note counts it.
+    let huge = "x\n".repeat(2 * MAX_SHARED_BODY_BYTES);
+    let block = named_block(
+        &input("q"),
+        &Context {
+            shared: vec![body(&huge)],
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(!block.text.contains("[shared body"), "{}", block.text);
+    assert!(
+        block
+            .note
+            .contains("1 selected message(s) beyond their window"),
+        "{}",
+        block.note
     );
     assert!(block.rendered().ends_with(&block.note));
 }

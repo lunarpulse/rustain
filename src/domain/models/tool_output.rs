@@ -43,10 +43,37 @@ fn name_taints_context(tool_name: &str) -> bool {
 /// room's `read` returns a body another member wrote, as `WebFetch` returns a page; the same
 /// tool's `post_item`, `take` and `contribute` return only what this host wrote.
 pub fn result_taints_context(tool_name: &str, input: &serde_json::Value, is_error: bool) -> bool {
-    !is_error
-        && (name_taints_context(tool_name)
-            || (tool_name == super::permission::WORK_TOOL_NAME
-                && input.get("action").and_then(serde_json::Value::as_str) == Some("read")))
+    !is_error && (name_taints_context(tool_name) || is_room_read(tool_name, input))
+}
+
+/// A call of the room tool that reads a body another member wrote.
+fn is_room_read(tool_name: &str, input: &serde_json::Value) -> bool {
+    tool_name == super::permission::WORK_TOOL_NAME
+        && input.get("action").and_then(serde_json::Value::as_str) == Some("read")
+}
+
+/// Whether the rows given to the provider still hold a successful result of a room `read`.
+/// Every turn asks it at its start, whoever began it: the body stays in the replayed history
+/// until compaction or a rewrite drops it, and the turn that replays it is no more the
+/// operator's own text than the turn that read it. Web and peer results keep their own rules.
+pub fn rows_hold_room_read(messages: &[super::Message]) -> bool {
+    use std::collections::HashSet;
+    let mut reads: HashSet<&str> = HashSet::new();
+    for message in messages {
+        for tool in &message.tool_uses {
+            if is_room_read(&tool.name, &tool.input) {
+                reads.insert(tool.id.as_str());
+            }
+        }
+        if message
+            .tool_results
+            .iter()
+            .any(|result| !result.is_error && reads.contains(result.tool_use_id.as_str()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the rows given to the provider already hold material the operator did not write,
@@ -588,6 +615,43 @@ mod foreign_rows_tests {
     /// A room's `read` brings in text another member wrote, as a web fetch does: the turn that
     /// reads it, the history scan of the next turn and the stored reference all count it. The
     /// same tool's other actions return only what this host wrote and taint nothing.
+    #[test]
+    fn a_room_read_in_the_replayed_rows_taints_every_turn_that_replays_it() {
+        use crate::domain::models::permission::WORK_TOOL_NAME;
+
+        let call = |name: &str, input: serde_json::Value, is_error: bool| {
+            let mut asked = user("");
+            asked.role = MessageRole::Assistant;
+            asked.tool_uses.push(ToolUseMessage {
+                id: "1".into(),
+                name: name.into(),
+                input,
+            });
+            let mut answered = user("");
+            answered.tool_results.push(ToolResultMessage {
+                tool_use_id: "1".into(),
+                content: "x".into(),
+                is_error,
+                images: vec![],
+            });
+            vec![asked, answered, user("go on")]
+        };
+        let read = serde_json::json!({"action": "read", "contribution": "C9b3c"});
+        assert!(rows_hold_room_read(&call(
+            WORK_TOOL_NAME,
+            read.clone(),
+            false
+        )));
+        assert!(!rows_hold_room_read(&call(WORK_TOOL_NAME, read, true)));
+        let take = serde_json::json!({"action": "take", "item": "#4f2a"});
+        assert!(!rows_hold_room_read(&call(WORK_TOOL_NAME, take, false)));
+        assert!(
+            !rows_hold_room_read(&call("WebFetch", serde_json::json!({}), false)),
+            "a web page keeps today's rule"
+        );
+        assert!(!rows_hold_room_read(&[user("go on")]));
+    }
+
     #[test]
     fn a_room_read_taints_and_the_other_room_actions_do_not() {
         use crate::domain::models::permission::WORK_TOOL_NAME;

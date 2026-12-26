@@ -932,9 +932,9 @@ async fn a_take_of_a_held_item_names_its_holder_in_the_agents_answer() {
             .expect("the tool answers");
         assert!(answer.is_error, "{}", answer.content);
         assert!(
-            answer
-                .content
-                .contains(&format!("{label} is already held by Mina-agent (Mina)")),
+            answer.content.contains(&format!(
+                "{label} is already held by \"Mina-agent\" of \"Mina\" (declared names)"
+            )),
             "{}",
             answer.content
         );
