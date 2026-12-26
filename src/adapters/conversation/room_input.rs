@@ -111,9 +111,12 @@ pub struct Held {
     pub title: String,
     /// Newest first: label, product, size and summary of each; never a body.
     pub contributions: Vec<Earlier>,
+    /// The valid messages of the item's discussion other than the naming and the chain it
+    /// answers, newest first.
+    pub discussion: Vec<Earlier>,
     /// Items of the room other than this one.
     pub other_items: usize,
-    /// Contributions older than `contributions` holds, which were not even listed.
+    /// Contributions and messages older than the lists above hold, which were not even listed.
     pub older: usize,
 }
 
@@ -224,8 +227,48 @@ impl HeldContext for RoomItems<'_> {
             .filter(|contribution| contribution.item == item.entry)
             .collect();
         mine.reverse();
-        let older = mine.len().saturating_sub(MAX_HELD_CONTRIBUTIONS);
+        let mut older = mine.len().saturating_sub(MAX_HELD_CONTRIBUTIONS);
         mine.truncate(MAX_HELD_CONTRIBUTIONS);
+        // The item's discussion: every valid chat of it, but the message that woke the agent
+        // and the chain that message answers, which ride the block on their own.
+        let mut chain = vec![*naming];
+        let mut next = projection
+            .posts()
+            .iter()
+            .find(|post| post.entry == *naming)
+            .and_then(|post| post.reply_to);
+        while let Some(entry) = next {
+            if chain.len() > MAX_CHAIN {
+                break;
+            }
+            chain.push(entry);
+            next = projection
+                .posts()
+                .iter()
+                .find(|post| post.entry == entry)
+                .and_then(|post| post.reply_to);
+        }
+        let mut talk: Vec<&crate::adapters::shared_room::Post> = projection
+            .posts()
+            .iter()
+            .filter(|post| {
+                post.status == EntryStatus::Valid
+                    && post.item == Some(item.entry)
+                    && !chain.contains(&post.entry)
+            })
+            .collect();
+        talk.reverse();
+        older += talk.len().saturating_sub(MAX_HELD_CONTRIBUTIONS);
+        talk.truncate(MAX_HELD_CONTRIBUTIONS);
+        let discussion = talk
+            .into_iter()
+            .filter_map(|post| {
+                Some(Earlier {
+                    sender: sender_of(projection, &post.entry, self.alias)?,
+                    text: post.text.clone(),
+                })
+            })
+            .collect();
         let contributions = mine
             .into_iter()
             .filter_map(|contribution| {
@@ -255,6 +298,7 @@ impl HeldContext for RoomItems<'_> {
         Some(Held {
             title: item.title.clone(),
             contributions,
+            discussion,
             other_items: projection.items().len().saturating_sub(1),
             older,
         })
@@ -364,6 +408,49 @@ impl Context {
                 .filter_map(|entry| earlier(entry).map(|(message, _)| message))
                 .collect(),
         }
+    }
+
+    /// Add the verified bodies the operator shared (`u` on a contribution), each as a selected
+    /// message from the contribution's author, after the messages already selected. `bodies`
+    /// holds the text of each shared contribution, read and verified before the room was
+    /// read; a contribution of a member who is gone, or with no text, adds nothing.
+    #[must_use]
+    pub fn with_shared_bodies(
+        mut self,
+        projection: &Projection,
+        bodies: &[(EntryHash, String)],
+        alias: &dyn Fn(&PeerId) -> Option<String>,
+    ) -> Self {
+        let labels = contribution_labels(
+            &projection
+                .contributions()
+                .iter()
+                .map(|contribution| contribution.entry)
+                .collect(),
+        );
+        for (entry, text) in bodies {
+            let Some(contribution) = projection
+                .contributions()
+                .iter()
+                .find(|contribution| contribution.entry == *entry)
+            else {
+                continue;
+            };
+            let Some(member) = projection.current_member(&contribution.author) else {
+                continue;
+            };
+            let label = labels.get(entry).map_or("C", String::as_str);
+            self.selected.push(Earlier {
+                sender: sender_from(
+                    &member.descriptor,
+                    member.invited_by.is_some(),
+                    Actor::Agent,
+                    alias(&contribution.author),
+                ),
+                text: format!("body of contribution {label}:\n{text}"),
+            });
+        }
+        self
     }
 }
 
@@ -519,6 +606,10 @@ fn block(input: &NamedInput, context: &Context, marker: &str, lead: &Lead) -> Na
     if let Some(held) = &context.held {
         text.push_str(&format!("[held item: {}]\n", clean_row(&held.title)));
         let (rows, omitted) = window("contribution", &held.contributions, budget);
+        budget = budget.saturating_sub(rows.len());
+        beyond_window += omitted;
+        text.push_str(&rows);
+        let (rows, omitted) = window("item message", &held.discussion, budget);
         budget = budget.saturating_sub(rows.len());
         beyond_window += omitted;
         text.push_str(&rows);

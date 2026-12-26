@@ -2579,6 +2579,7 @@ async fn run_turn_body(
                                     ToolCall::Success { request, result, .. }
                                         if crate::domain::models::tool_output::result_taints_context(
                                             &request.tool_name,
+                                            &request.input,
                                             result.is_error,
                                         )
                                 )

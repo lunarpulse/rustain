@@ -26,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 
 use super::{
-    AgentWork, EntryHash, Hash32, NewItem, Product, RoomHost, RoomId, ViewAudience,
-    contribution_labels, item_labels,
+    AgentWork, EntryHash, Hash32, ItemState, NewItem, Product, RoomHost, RoomId, RoomRefusal,
+    ViewAudience, contribution_labels, item_labels,
 };
 use crate::domain::errors::ToolError;
 use crate::domain::models::turn::TurnRoute;
@@ -335,6 +335,7 @@ pub(super) fn item_by_label(
 
 /// Do one call, blocking. Returns the answer and whether it is an error.
 fn work(host: &RoomHost, session: &str, call: Call) -> Result<(String, bool), Refused> {
+    let mut taking = None;
     let act = match call.action.as_str() {
         "post_item" => AgentWork::PostItem(NewItem {
             domain: need(call.domain, "domain")?,
@@ -343,9 +344,9 @@ fn work(host: &RoomHost, session: &str, call: Call) -> Result<(String, bool), Re
         "take" => {
             let (_, items, _) = tables(host, session)?;
             let reference = need(call.item, "item")?;
-            AgentWork::Take {
-                item: pick(&reference, '#', &items).map_err(Refused::Tool)?,
-            }
+            let item = pick(&reference, '#', &items).map_err(Refused::Tool)?;
+            taking = Some((item, reference));
+            AgentWork::Take { item }
         }
         "contribute" => {
             let (_, items, _) = tables(host, session)?;
@@ -368,7 +369,17 @@ fn work(host: &RoomHost, session: &str, call: Call) -> Result<(String, bool), Re
             ));
         }
     };
-    let receipt = host.agent_work(session, act).map_err(Refused::Host)?;
+    let receipt = match host.agent_work(session, act) {
+        Ok(receipt) => receipt,
+        // The refusal says who holds it, as the room's own record has it now.
+        Err(RoomRefusal::ItemHeld) => {
+            return Err(match taking {
+                Some((item, reference)) => held_by(host, session, &item, &reference),
+                None => Refused::Host(RoomRefusal::ItemHeld),
+            });
+        }
+        Err(refusal) => return Err(Refused::Host(refusal)),
+    };
     // What the model names it by from now on: the labels the room shows, as this host has them.
     let (_, items, contributions) = tables(host, session)?;
     let item = items.get(&receipt.item).cloned().unwrap_or_default();
@@ -392,6 +403,35 @@ fn work(host: &RoomHost, session: &str, call: Call) -> Result<(String, bool), Re
         ),
         false,
     ))
+}
+
+/// The refusal of a take of `item`: it is held, by whom the projection says.
+fn held_by(host: &RoomHost, session: &str, item: &EntryHash, reference: &str) -> Refused {
+    let holder = host
+        .view_for(session, ViewAudience::Observer)
+        .ok()
+        .and_then(|view| {
+            host.read_room(&view.room, |store| {
+                let projection = store.projected();
+                let state = &projection.item(item)?.state;
+                let (ItemState::Taken { holder, .. } | ItemState::Contributed { holder, .. }) =
+                    state
+                else {
+                    return None;
+                };
+                let member = projection.current_member(holder)?;
+                Some(format!(
+                    "{} ({})",
+                    member.descriptor.agent_name, member.descriptor.operator_label
+                ))
+            })
+            .ok()
+            .flatten()
+        });
+    Refused::Tool(match holder {
+        Some(holder) => format!("{reference} is already held by {holder}."),
+        None => format!("{reference} is already held."),
+    })
 }
 
 /// A verified body, at most [`MAX_READ_BYTES`] of it, with what it is and a note when it was cut.

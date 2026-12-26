@@ -690,7 +690,8 @@ impl RoomHost {
                     .cloned()
                     .unwrap_or_default();
                 for entry in entries {
-                    if !is_valid_entry(store, entry) {
+                    // A contribution is shared as its verified body, which this host must hold.
+                    if !is_valid_entry(store, entry) && !self.shareable_body(store, entry)? {
                         return Err(RoomRefusal::UnknownEntry.into());
                     }
                     if !chosen.contains(entry) {

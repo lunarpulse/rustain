@@ -814,3 +814,257 @@ async fn touches_come_from_the_patch_not_the_words() {
     .await
     .expect("finishes in bounded time");
 }
+
+// ── review fixes ─────────────────────────────────────────────────────────────────────────────
+
+/// A position of a named non-holder on a discussion the opener closed is refused by the agent's
+/// own host before anything is kept or signed: every host would void it, and the agent must not
+/// be told that it contributed.
+#[tokio::test]
+async fn a_position_on_a_closed_discussion_is_refused_before_it_is_signed() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let rig = rig();
+        let item = post_item(&rig.kira.data(), &rig.genesis, "docs", "Fix the parser");
+        rig.replicate();
+        let (kira, mina, joon) = rig.boot_all().await;
+        let hosts = [&kira, &mina, &joon];
+        quiesce(&hosts).await;
+        agent_work(&mina, "session-mina", AgentWork::Take { item: item.hash() })
+            .await
+            .expect("Mina's agent takes the item");
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::Post {
+                    text: "joon, what do you think?".to_owned(),
+                    names: vec![peer_of(JOON)],
+                    reply_to: Some(item.hash()),
+                },
+            )
+            .expect("Joon is named in the item's discussion");
+        quiesce(&hosts).await;
+        let report = stored(rig.spaces[2].path(), b"a late position").await;
+        // Control: while the discussion is open the same position is accepted by the host.
+        assert!(
+            agent_work(
+                &joon,
+                "session-joon",
+                contribute(&item.hash(), report.clone(), Product::Position)
+            )
+            .await
+            .is_ok()
+        );
+        quiesce(&hosts).await;
+
+        kira.host
+            .apply(
+                &lease(),
+                "session-kira",
+                RoomAction::CloseDiscussion {
+                    item: item.hash(),
+                    proposal: None,
+                    kept: false,
+                },
+            )
+            .expect("the opener closes the discussion");
+        quiesce(&hosts).await;
+        let before = contributions_on(&joon, &rig.room);
+        assert_eq!(
+            agent_work(
+                &joon,
+                "session-joon",
+                contribute(&item.hash(), report, Product::Position)
+            )
+            .await
+            .unwrap_err(),
+            RoomRefusal::DiscussionClosed
+        );
+        assert_eq!(contributions_on(&joon, &rig.room), before, "nothing signed");
+        for host in [kira, mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
+/// The refusal of a take of a held item says who holds it, as the room's record has it.
+#[tokio::test]
+async fn a_take_of_a_held_item_names_its_holder_in_the_agents_answer() {
+    use rustain::adapters::shared_room::{WorkTool, item_labels};
+    use rustain::domain::models::turn::TurnRoute;
+
+    tokio::time::timeout(BIG_WAIT, async {
+        let rig = rig();
+        let item = post_item(&rig.kira.data(), &rig.genesis, "docs", "Fix the parser");
+        rig.replicate();
+        let (kira, mina, joon) = rig.boot_all().await;
+        let hosts = [&kira, &mina, &joon];
+        quiesce(&hosts).await;
+        agent_work(&mina, "session-mina", AgentWork::Take { item: item.hash() })
+            .await
+            .expect("Mina's agent takes the item");
+        quiesce(&hosts).await;
+
+        let label = joon
+            .host
+            .read_room(&rig.room, |store| {
+                let all = store
+                    .projected()
+                    .items()
+                    .iter()
+                    .map(|item| item.entry)
+                    .collect();
+                item_labels(&all)[&item.hash()].clone()
+            })
+            .expect("the room is held");
+        let tool = WorkTool::new();
+        assert!(tool.bind_host(Arc::clone(&joon.host)));
+        let answer = tool
+            .execute(
+                "t1",
+                serde_json::json!({"action": "take", "item": label}),
+                Some(TurnRoute::Interactive),
+                "session-joon",
+            )
+            .await
+            .expect("the tool answers");
+        assert!(answer.is_error, "{}", answer.content);
+        assert!(
+            answer
+                .content
+                .contains(&format!("{label} is already held by Mina-agent (Mina)")),
+            "{}",
+            answer.content
+        );
+        assert!(answer.content.contains("Nothing was sent"));
+        for host in [kira, mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
+/// `u` on a contribution shares its verified body: a host that holds it takes the share, one
+/// that does not (or whose body is above what a model reads whole) refuses it.
+#[tokio::test]
+async fn a_verified_body_of_at_most_32_kib_can_be_shared_and_nothing_else_can() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let (rig, kira, mina, joon, entry, _) = carried(b"a short report, in words".to_vec()).await;
+        let share = |host: &Host, who: &'static str| {
+            host.host.apply(
+                &lease(),
+                who,
+                RoomAction::Share {
+                    entries: vec![entry],
+                },
+            )
+        };
+        assert_eq!(
+            share(&kira, "session-kira").unwrap_err(),
+            RoomRefusal::BodyNotHeld,
+            "Kira never fetched it"
+        );
+        share(&joon, "session-joon").expect("Joon holds the verified body");
+        assert_eq!(joon.host.shared_for(&rig.room), vec![entry]);
+        for host in [kira, mina, joon] {
+            host.stop().await;
+        }
+
+        let (rig, kira, mina, joon, entry, _) = carried(vec![b'x'; 40 * 1024]).await;
+        assert_eq!(
+            joon.host
+                .apply(
+                    &lease(),
+                    "session-joon",
+                    RoomAction::Share {
+                        entries: vec![entry]
+                    }
+                )
+                .unwrap_err(),
+            RoomRefusal::UnknownEntry,
+            "above 32 KiB no model reads it whole"
+        );
+        assert!(joon.host.shared_for(&rig.room).is_empty());
+        for host in [kira, mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
+/// The holder's model reads the item's own discussion, newest first: the messages that answer the
+/// item directly, not only the chain the naming replies to. The naming itself is not repeated.
+#[tokio::test]
+async fn the_held_item_context_lists_the_items_discussion_newest_first() {
+    use rustain::adapters::conversation::room_input::{HeldContext, RoomItems};
+
+    tokio::time::timeout(BIG_WAIT, async {
+        let rig = rig();
+        let item = post_item(&rig.kira.data(), &rig.genesis, "docs", "Fix the parser");
+        rig.replicate();
+        let (kira, mina, joon) = rig.boot_all().await;
+        let hosts = [&kira, &mina, &joon];
+        quiesce(&hosts).await;
+        agent_work(&mina, "session-mina", AgentWork::Take { item: item.hash() })
+            .await
+            .expect("Mina's agent takes the item");
+        for (text, names) in [
+            ("first answer", vec![]),
+            ("second answer", vec![]),
+            ("mina, over to you", vec![peer_of(MINA)]),
+        ] {
+            kira.host
+                .apply(
+                    &lease(),
+                    "session-kira",
+                    RoomAction::Post {
+                        text: text.to_owned(),
+                        names,
+                        reply_to: Some(item.hash()),
+                    },
+                )
+                .expect("Kira answers the item");
+        }
+        quiesce(&hosts).await;
+
+        let (discussion, title) = mina
+            .host
+            .read_room(&rig.room, |store| {
+                let projection = store.projected();
+                let naming = projection
+                    .posts()
+                    .iter()
+                    .find(|post| post.text == "mina, over to you")
+                    .expect("the naming is held")
+                    .entry;
+                let alias = |_: &PeerId| None;
+                let fetched = |_: &Hash32| true;
+                let held = RoomItems::new(projection, &alias, &fetched)
+                    .held(&rig.room, &peer_of(MINA), &naming)
+                    .expect("Mina holds the item");
+                (
+                    held.discussion
+                        .iter()
+                        .map(|earlier| earlier.text.clone())
+                        .collect::<Vec<_>>(),
+                    held.title,
+                )
+            })
+            .expect("the room is held");
+        assert_eq!(title, "Fix the parser");
+        assert_eq!(
+            discussion,
+            vec!["second answer".to_owned(), "first answer".to_owned()],
+            "newest first, and without the message that named her"
+        );
+        for host in [kira, mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}

@@ -89,9 +89,9 @@ def prompt(tui, text: str):
     harness.send_pty_command(tui, text)
 
 
-def allow(tui, tool: str, what: str, wait: float = 90):
-    """The Elevated card of a model's call of `tool`: it names the tool, and one `y` allows that
-    call once (after the card's inert interval)."""
+def card_of(tui, tool: str, what: str, wait: float = 90) -> str:
+    """The card of a model's call of `tool`, opened from the Needs-you list when it arrived
+    counted and not focused."""
     try:
         seen(tui, f"Permission {tool}", f"the card of {what}", min(wait, 20))
     except AssertionError:
@@ -107,7 +107,13 @@ def allow(tui, tool: str, what: str, wait: float = 90):
             tui.send(ESC)
             time.sleep(0.4)
         seen(tui, "Decision: Permission", f"the card of {what}", wait)
-    seen(tui, "[y] Allow", f"the rail of {what}", wait)
+    return seen(tui, "[y] Allow", f"the rail of {what}", wait)
+
+
+def allow(tui, tool: str, what: str, wait: float = 90):
+    """The Elevated card of a model's call of `tool`: it names the tool, and one `y` allows that
+    call once (after the card's inert interval)."""
+    card_of(tui, tool, what, wait)
     time.sleep(1.0)
     tui.send("y")
     _wait(lambda: f"Permission {tool}" not in flat(_screen_of(tui)), f"{what} answered", 30)
@@ -218,3 +224,78 @@ def test_every_work_action_by_a_real_model_turn_reaches_the_other_members(monkey
         needles = rows[3]["request_observations"]["needle_present"]
         assert needles["body"] is True, rows[3]
         assert not model_rows(run, "hq2"), "Joon's model was never asked"
+
+
+BIG_BODY = (
+    b"REPORT-HEAD-283 the start of a long report\n"
+    + b"filler-283 a line that only makes the body long enough to be cut\n" * 700
+    + b"REPORT-TAIL-283 the end that a model never reads whole\n"
+)
+
+
+@MARK
+def test_read_tool_truncates_32k_and_the_turn_that_read_it_stays_tainted(monkeypatch, short_root):
+    """Kira's model reads a body above 32 KiB: the answer is its first 32 KiB with the host's cut
+    note, and the turn that read it holds what another member wrote. Kira has granted Bash for
+    good, yet the Bash call that follows in that very turn waits for a card, and nothing ran
+    before it: a standing grant is for the operator's own text, not for a read body."""
+    assert len(BIG_BODY) > 40 * 1024
+    marker = short_root / "bash-ran"
+    doc = work_scene({
+        "srv": [
+            tool_turn("t283 post it", {"action": "post_item", "domain": "dev", "title": TITLE}),
+            text_turn("Posted item", "Posted."),
+            tool_turn("t283 read it", {"action": "read", "contribution": "{{contribution_label}}"}),
+            {"expect": "cut at 32 KiB", "stop_reason": "tool_use", "usage": OK_USAGE,
+             "content": [{"type": "tool_use", "name": "Bash",
+                          "input": {"command": f"touch {marker}"}}]},
+        ],
+        "hq": [
+            tool_turn("t283 take it", {"action": "take", "item": "{{item_label}}"}),
+            text_turn("Took item", "Taken."),
+            tool_turn("t283 contribute it", {
+                "action": "contribute", "item": "{{item_label}}",
+                "artifact": hashlib.sha256(BIG_BODY).hexdigest(),
+                "summary": SUMMARY, "product": "report"}),
+            text_turn("Contributed C", "Contributed."),
+        ],
+    }, needles={"head": "REPORT-HEAD-283", "tail": "REPORT-TAIL-283"})
+    grant = {KIRA: '\n[permissions]\nalways_tools = ["Bash"]\n'}
+    with talk_scenario(monkeypatch, short_root, "read-taint", scene_doc=doc, extra=grant) as run:
+        seed_artifact(run.world(MINA).ws, BIG_BODY)
+        writers = room_of_three(run)
+        kira, mina = writers[KIRA], writers[MINA]
+
+        ask(kira, "t283 post it", "room_work", "the post_item call")
+        work_line(kira, "dev open", "the posted item on Kira's screen")
+        label = label_after(kira, "Work", r"#[0-9a-f]{4,}", "the item's label on Kira's screen")
+        leave_door(kira)
+        ask(mina, f"t283 take it {label}", "room_work", "the take call")
+        ask(mina, f"t283 contribute it {label}", "room_work", "the contribute call")
+        ensure_door(kira)
+        seen(kira, f"contributed to {label} (report)", "the contribution on Kira's screen", 120)
+        kira.send("j")
+        for _ in range(12):
+            if "[Enter] Fetch body" in flat(_screen_of(kira)):
+                break
+            kira.send("j")
+            time.sleep(0.4)
+        kira.send(ENTER)
+        seen(kira, "Body matches its hash", "the fetched body on Kira's screen", 120)
+        kira.send(ENTER)
+        reader = seen(kira, "Contribution C", "the reader of the body", 30)
+        code = re.search(r"Contribution (C[0-9a-f]{4,})", flat(reader))
+        assert code, reader
+
+        # The read is allowed once; its answer is cut at 32 KiB and says so.
+        ask(kira, f"t283 read it {code.group(1)}", "room_work", "the read call")
+        rows = _wait(lambda: len(model_rows(run, "srv")) >= 4 and model_rows(run, "srv"),
+                     "Kira's model was shown the read", 90)
+        needles = rows[3]["request_observations"]["needle_present"]
+        assert needles["head"] is True and needles["tail"] is False, rows[3]
+
+        # The next call of the same turn is Bash, granted for good, and still asks.
+        card = card_of(kira, "Bash", "the Bash call after the read", 60)
+        assert "Bash" in flat(card), card
+        time.sleep(3)
+        assert not marker.exists(), "the tool ran before anyone answered"

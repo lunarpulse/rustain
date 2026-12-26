@@ -63,6 +63,7 @@ mod presence;
 mod product;
 mod profile;
 mod setting;
+mod share_body;
 mod store;
 mod switch;
 mod sync;
@@ -141,6 +142,7 @@ pub use profile::{
 };
 pub use profile::{MAX_DOMAIN_BYTES, MAX_PATH_BYTES, MAX_RESOLVES};
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
+pub use share_body::MAX_SHARED_BODY_BYTES;
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
 pub use switch::{RoomMembership, RoomsLayer, RoomsSwitch, SwitchAction, SwitchRefusal};
 pub use sync::{MAX_ROUNDS, RoomSync};

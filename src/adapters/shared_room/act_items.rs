@@ -417,6 +417,9 @@ impl RoomHost {
                     if *kind_of != Product::Position {
                         return Err(RoomRefusal::NotHolder.into());
                     }
+                    // Every host voids a position on a closed discussion; this one does not
+                    // sign what nothing will count, nor keep its body.
+                    open_discussion(&projection, item)?;
                     let named = projection.posts().iter().any(|post| {
                         post.status == EntryStatus::Valid
                             && post.author != *me

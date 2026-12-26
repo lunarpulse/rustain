@@ -31,7 +31,8 @@ use crate::adapters::conversation::room_input::{
 use crate::adapters::peer_authority::paired_with;
 use crate::adapters::rap::IdentityKeyStore;
 use crate::adapters::shared_room::{
-    Concern, EntryHash, EntryStatus, Hash32, NamedSink, RoomHost, RoomId, WakeClass,
+    Concern, EntryHash, EntryStatus, Hash32, MAX_SHARED_BODY_BYTES, NamedSink, RoomHost, RoomId,
+    WakeClass,
 };
 use crate::domain::models::{PeerId, RoomPrincipal};
 use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
@@ -277,6 +278,26 @@ fn read_named(
     // Read before the room is: the selection is the host's own, and must not be asked under
     // the room's lock.
     let selected = host.shared_for(room);
+    // What the operator shared of a contribution is its verified body. Reading one takes the
+    // room's lock, so they are read before the room is, whole, and only a body that fits.
+    let shared: Vec<(EntryHash, Hash32)> = host
+        .read_room(room, |store| {
+            store
+                .projected()
+                .contributions()
+                .iter()
+                .filter(|contribution| selected.contains(&contribution.entry))
+                .map(|contribution| (contribution.entry, contribution.content_hash))
+                .collect()
+        })
+        .unwrap_or_default();
+    let shared_text: Vec<(EntryHash, String)> = shared
+        .into_iter()
+        .filter_map(|(entry, hash)| {
+            let body = host.read_body(room, &hash, MAX_SHARED_BODY_BYTES).ok()?;
+            (!body.truncated).then_some((entry, body.text))
+        })
+        .collect();
     let alias = |peer: &PeerId| paired_with(workspace, peer).map(|(alias, _)| alias);
     // A verified body is renamed into place whole, so its presence is the answer; the check
     // reads no room state and takes no lock.
@@ -333,7 +354,8 @@ fn read_named(
             }
         };
         let held = items.held(room, &me, naming);
-        let mut context = Context::read(projection, naming, &selected, held, &alias);
+        let mut context = Context::read(projection, naming, &selected, held, &alias)
+            .with_shared_bodies(projection, &shared_text, &alias);
         context.unfetched_bodies = items.unfetched(&me, naming);
         Ok(if contribution {
             contribution_block(&input, &context, &marker())

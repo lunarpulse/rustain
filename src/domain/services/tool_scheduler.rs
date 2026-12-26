@@ -857,6 +857,7 @@ impl ToolScheduler {
         if let (Some(turn_hooks), Ok(out)) = (tool_hooks.as_ref(), &exec)
             && (crate::domain::models::tool_output::result_taints_context(
                 &req.tool_name,
+                &req.input,
                 out.is_error,
             )
                 // Stored output may carry its producer's peer taint, resolved only after the batch:
