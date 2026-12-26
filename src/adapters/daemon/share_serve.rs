@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::share_compose::Inner;
 use crate::adapters::share::clock::{ShareClock, Tick};
@@ -34,7 +35,13 @@ struct ServedHolder {
 pub(super) struct Serving {
     feed: Feed,
     holders: HashMap<LinkId, ServedHolder>,
+    /// When the issuer was last asked whether these grants still stand.
+    swept: Option<Tick>,
 }
+
+/// How often, at most, a published entry first asks the issuer whether the grants it feeds
+/// still stand (a fence this daemon did not perform itself).
+const SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// What the issuer decided about one holder frame, before anything is served.
 enum Judged {
@@ -120,6 +127,14 @@ impl Inner {
                 if self.begin_feed(from, admitted.link).await {
                     ShareReply::Granted(facts(&admitted))
                 } else {
+                    // The link was consumed by the claim: a grant that cannot be served is
+                    // ended, not left a spent link nobody can use.
+                    let link = admitted.link;
+                    let _ = self
+                        .with(Vec::new(), move |issuer, _, _| {
+                            ((), issuer.revoke(&link).into_iter().collect())
+                        })
+                        .await;
                     ShareReply::Refused(ShareRefusal::Overflow)
                 }
             }
@@ -179,7 +194,7 @@ impl Inner {
             let mut serving = self.serving.lock().await;
             self.prune(&mut serving);
             let now = self.clock.now();
-            let Serving { feed, holders } = &mut *serving;
+            let Serving { feed, holders, .. } = &mut *serving;
             let Some(held) = holders.get_mut(&link) else {
                 return Err(ShareRefusal::Expired);
             };
@@ -230,6 +245,31 @@ impl Inner {
     /// One event of the session's bus: kept for the holders that follow it, and sent to each
     /// whose next entry it is.
     pub(super) async fn publish(self: &Arc<Self>, event: &RawEvent) {
+        // Ask the issuer first, at most once a second: a grant fenced by something this daemon
+        // did not do itself (a pairing revoked elsewhere, sharing turned off elsewhere) is
+        // ended before the next entry goes to its holder.
+        let due = {
+            let mut serving = self.serving.lock().await;
+            let now = self.clock.now();
+            let due = !serving.holders.is_empty()
+                && serving
+                    .swept
+                    .is_none_or(|last| last.until(now).is_none_or(|idle| idle >= SWEEP_EVERY));
+            if due {
+                serving.swept = Some(now);
+            }
+            due
+        };
+        if due {
+            let inner = Arc::clone(self);
+            let _ = self
+                .with(Vec::new(), move |issuer, _, _| {
+                    let (_, mut ended) = inner.live(issuer);
+                    ended.extend(issuer.sweep());
+                    ((), ended)
+                })
+                .await;
+        }
         let mut serving = self.serving.lock().await;
         self.prune(&mut serving);
         if serving.holders.is_empty() {
@@ -237,7 +277,7 @@ impl Inner {
         }
         serving.feed.publish(event);
         let now = self.clock.now();
-        let Serving { feed, holders } = &mut *serving;
+        let Serving { feed, holders, .. } = &mut *serving;
         let mut owed = Vec::new();
         for held in holders.values_mut() {
             let pull = held.feed.poll(feed);

@@ -228,6 +228,11 @@ impl AttachServer {
         self.conversation.lock().await.messages = messages;
     }
 
+    /// The conversation's own id, so that a transcript can be made too large to project.
+    pub(in crate::adapters::daemon) async fn set_conversation_id_for_test(&self, id: String) {
+        self.conversation.lock().await.id = id;
+    }
+
     /// The writer `conn_id` leaves: its lease is gone for good.
     pub(in crate::adapters::daemon) fn lose_writer_lease_for_test(&self, conn_id: u64) {
         self.writers_gone

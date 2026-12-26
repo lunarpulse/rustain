@@ -762,7 +762,10 @@ the session reader; the paste never reaches the composer or
 any log. The link is single use and names its one audience host; a second host holding the
 text is refused, and a link not claimed within ten minutes is dead. The reader shows the
 server's transcript as every peer is allowed to see it (prose, tool names and whether a tool
-failed; never a tool's input or result text), then each new entry once. A broken connection
+failed; never a tool's input or result text), then each new entry once. A message that came
+from another party (a paired peer, a local session, a room, a background result) is shown as
+a `peer` row with one fixed sentence in place of its words, on the first load and on every
+reload, and not at all live; the link's mint frame says so. A broken connection
 shows `Disconnected` and tries again by itself; it is never shown as ended. The grant ends,
 for good, when the link is revoked, the pairing is revoked, the server runs `/clear` or
 restarts, or sharing is turned off; the old link opens nothing afterwards. A server writer that

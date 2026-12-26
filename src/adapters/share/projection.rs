@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::wire::{MAX_CHUNK_BYTES, MAX_SNAPSHOT_BYTES};
-use crate::domain::models::{ChatMessage, ContentBlockType, MessageRole, StreamChunk};
+use crate::domain::models::{ChatMessage, MessageRole, StreamChunk};
 use crate::infrastructure::runtime::event_bus::{RawEvent, RawEventKind};
 
 /// The most characters of one live text entry, so that an entry stays far inside a chunk
@@ -82,20 +82,20 @@ fn call_digest(id: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+/// What a row of another party's text (a paired peer, a local session, a room, a background
+/// result) is shown as to a link holder: one fixed sentence, never the words.
+pub const PEER_TEXT_WITHHELD: &str =
+    "A message from another party reached this session. Its text is not shared.";
+
 fn speaker_of(message: &ChatMessage) -> Option<&'static str> {
+    // The mark wins over the role: the daemon stores a peer's message as a row of the user's
+    // role, and it is not the operator's.
+    if message.is_peer_display() {
+        return Some(PEER);
+    }
     match message.role {
         MessageRole::User => Some(USER),
-        MessageRole::Assistant => {
-            if message
-                .content_blocks
-                .iter()
-                .any(|block| matches!(block, ContentBlockType::PeerText))
-            {
-                Some(PEER)
-            } else {
-                Some(AGENT)
-            }
-        }
+        MessageRole::Assistant => Some(AGENT),
         MessageRole::System => None,
     }
 }
@@ -113,7 +113,11 @@ pub fn rows_of(transcript: &[ChatMessage]) -> Vec<PeerRow> {
             rows.push(PeerRow {
                 id: message.id.clone(),
                 speaker: speaker.to_owned(),
-                text: message.content.clone(),
+                text: if speaker == PEER {
+                    PEER_TEXT_WITHHELD.to_owned()
+                } else {
+                    message.content.clone()
+                },
                 tool: None,
             });
         }
@@ -136,9 +140,10 @@ pub fn rows_of(transcript: &[ChatMessage]) -> Vec<PeerRow> {
 /// name of a tool and whether it failed, and the end of a response leave this function.
 #[must_use]
 pub fn project_peer_delta(event: &RawEvent) -> Option<PeerDelta> {
+    // Another party's words never cross, live either: its row appears, as the fixed sentence,
+    // in the next first load.
     let (speaker, chunk) = match &event.kind {
         RawEventKind::Provider(chunk) => (AGENT, chunk),
-        RawEventKind::PeerProvider(chunk) => (PEER, chunk),
         _ => return None,
     };
     match chunk {

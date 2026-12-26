@@ -24,6 +24,7 @@ import os
 import re
 import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -32,7 +33,7 @@ from test_story_26_2_pairing import (
     MARK, PRESS, _binary, _evidence, _press_until, _screen_of, _wait, short_root,  # noqa: F401
 )
 from test_story_26_3_conversation import (
-    ConversationScenario, _answer_cards, _says, _text_turn, _tool_turn, _typed,
+    ConversationScenario, _answer_cards, _cli_send, _says, _text_turn, _tool_turn, _typed,
 )
 from test_story_26_4_issuer import _open_door
 
@@ -299,3 +300,44 @@ def test_the_reader_outlives_srvs_detached_writer(monkeypatch, short_root):
         watch.live_request()
         _says(watch.hq, LIVE, "the live row from srv's second writer", 120)
         assert "Ended:" not in _flat(watch.hq)
+
+
+@MARK
+@pytest.mark.timeout(900)
+def test_another_partys_message_in_srvs_session_never_reaches_hq_as_text(
+        monkeypatch, short_root):
+    """F264S2-1: a third paired host messages srv and srv's agent answers it. The third host's
+    words reach no surface of hq (its data, config, logs and every screen), on the first load.
+    On this path the daemon's transcript holds only the framing notice for the message, so the
+    reader shows that notice; a row carrying the peer-text mark (a peer session's own rows, a
+    local session, a room) is shown as `peer` with one fixed sentence, which the unit test
+    `another_partys_text_is_a_peer_row_of_one_fixed_sentence_and_never_crosses_live` proves."""
+    binary = _binary()
+    evidence = _evidence("26-4-view-other-party-")
+    other = "OTHER-PARTY-SENTINEL"
+    ConversationScenario.turns = {"srv": [_text_turn("A message from a paired peer",
+                                                     f"{HISTORY} answer")]}
+    monkeypatch.setattr(ConversationScenario, "third_peer", True)
+    monkeypatch.setattr(ConversationScenario, "agents_allowed", True)
+    with ConversationScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair()
+        run.pair_second()
+        asked, last = [], {}
+        srv = run.front(run.srv, True, "srv-writer")
+        hq = run.front(run.hq, True, "hq-writer")
+        time.sleep(1.5)
+        for tui in (hq, srv):
+            _share_on(tui)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(_cli_send, run.hq2, run.alias(run.srv),
+                                  f"{other} please read this", wait="40")
+            _wait(lambda: (_answer_cards(evidence, asked, last, "srv", srv), pending.done())[1],
+                  "hq2's message taken in", 150)
+            assert "admitted" in (pending.result().stdout + pending.result().stderr)
+        _wait(lambda: HISTORY in _flat(srv), "srv's agent answering", 90)
+        link = _mint_link(srv, evidence, "srv", audience=run.alias(run.hq))
+        _paste(hq, link)
+        screen = _says(hq, HISTORY, "the first load on hq", 90)
+        (evidence / "hq.first-load.screen.txt").write_text(screen)
+        assert other not in " ".join(screen.split())
+        _grep_absent(run, evidence, [other])

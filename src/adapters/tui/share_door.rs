@@ -83,6 +83,10 @@ fn act(action: ShareAction) -> ClientFrame {
     ClientFrame::ShareAct { action }
 }
 
+/// What a link lets its holder read, said where the link is shown.
+const MINT_DISCLOSURE: &str = "The holder reads this session's prose and the names of its tools. \
+Other parties' messages appear as one fixed sentence; tool inputs and results are never shared.";
+
 impl ShareDoor {
     /// Whether the door is on top and owns the keys.
     #[must_use]
@@ -323,6 +327,7 @@ impl ShareDoor {
                 width,
             ));
             rows.extend(wrap(minted.link.expose(), width));
+            rows.extend(wrap(MINT_DISCLOSURE, width));
         }
         rows
     }

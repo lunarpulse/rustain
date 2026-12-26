@@ -641,3 +641,62 @@ fn a_refused_answer_names_its_cause_in_words() {
         assert!(holder.retry(at(1)).is_some(), "{why:?}: a retry is offered");
     }
 }
+
+/// A reload inside the session (the issuer cut a new first load for a live reader) is a first
+/// load with a deadline of its own: a healthy reload of a reader older than twenty seconds is
+/// not failed by the age of the first one.
+#[test]
+fn a_reload_inside_the_session_has_a_deadline_of_its_own() {
+    let mut holder = live();
+    // The reader is long past its first twenty seconds.
+    let _ = holder.tick(at(30_000));
+    let reload = chunks(
+        2,
+        (0..8)
+            .map(|n| row(&format!("r{n}"), "words words words"))
+            .collect(),
+        60,
+    );
+    assert!(reload.len() >= 3);
+    holder.apply_chunk(&reload[0]).unwrap();
+    let step = holder.tick(at(31_000));
+    assert!(
+        !matches!(state_of(&step), Some(ReaderState::Failed { .. })),
+        "the reload is not failed by the age of the first load: {step:?}"
+    );
+    holder.apply_chunk(&reload[1]).unwrap();
+    assert!(!matches!(
+        state_of(&holder.tick(at(50_999))),
+        Some(ReaderState::Failed { .. })
+    ));
+    // Its own deadline still holds.
+    assert!(matches!(
+        state_of(&holder.tick(at(51_000))),
+        Some(ReaderState::Failed { .. })
+    ));
+}
+
+/// A resume whose answer is lost is offered again under a newer generation, never the same one
+/// (the issuer would answer `superseded` for good).
+#[test]
+fn a_resume_whose_answer_was_lost_is_offered_again_under_a_newer_generation() {
+    let mut holder = live();
+    let mut offered = Vec::new();
+    holder.broken(Sent::Pull, at(1_000));
+    for now in [2_000, 20_000, 60_000] {
+        let Some(ShareOp::Resume(resume)) = holder.tick(at(now)).send else {
+            panic!("a resume at {now}");
+        };
+        offered.push(resume.generation);
+        // The frame arrived, the answer did not.
+        holder.broken(Sent::Resume, at(now));
+    }
+    assert_eq!(offered, vec![1, 2, 3], "each attempt a newer generation");
+    // The answer finally read names the generation the issuer holds; the next attempt is above.
+    holder.granted(facts(3));
+    holder.broken(Sent::Pull, at(70_000));
+    let Some(ShareOp::Resume(resume)) = holder.tick(at(80_000)).send else {
+        panic!("a resume");
+    };
+    assert_eq!(resume.generation, 4);
+}

@@ -123,6 +123,12 @@ pub struct Holder {
     last_delta: Option<u64>,
     /// The cursor of the last pull sent, so a repeat is not a second credit.
     pulled: Option<Cursor>,
+    /// The newest connection generation this holder has offered, answered or not: a resume
+    /// whose answer was lost must not be offered again under the same number.
+    offered: u64,
+    /// A new snapshot began for a reader that had loaded one: its deadline starts afresh at the
+    /// next tick.
+    reloading: bool,
     /// When the live reader last asked (or first looked) for the next entry.
     probed: Option<Tick>,
     /// A claim or a resume has been produced and not yet answered.
@@ -180,6 +186,8 @@ impl Holder {
             last_delta: None,
             pulled: None,
             probed: None,
+            offered: 0,
+            reloading: false,
             awaiting: false,
             redo: false,
             retry_at: None,
@@ -281,7 +289,7 @@ impl Holder {
         Some(ShareOp::Resume(ResumeBody {
             link: self.link,
             proof: self.proof.clone(),
-            generation: self.generation.saturating_add(1),
+            generation: self.next_generation(),
             cursor: self.cursor(),
         }))
     }
@@ -298,9 +306,15 @@ impl Holder {
         Some(ShareOp::Resume(ResumeBody {
             link: self.link,
             proof: self.proof.clone(),
-            generation: self.generation.saturating_add(1),
+            generation: self.next_generation(),
             cursor: self.cursor(),
         }))
+    }
+
+    /// The generation to offer next: above everything offered or granted so far.
+    fn next_generation(&mut self) -> u64 {
+        self.offered = self.offered.max(self.generation).saturating_add(1);
+        self.offered
     }
 
     /// Another connection for the same load. The deadline is the first attempt's: only a
@@ -414,6 +428,9 @@ impl Holder {
         if self.is_over() {
             return Step::default();
         }
+        if std::mem::take(&mut self.reloading) {
+            self.started = now;
+        }
         let first_load = matches!(self.phase, Phase::Connecting | Phase::Loading);
         if first_load
             && self
@@ -466,7 +483,9 @@ impl Holder {
                     seq: 0,
                 }));
             }
-            // A new first load, inside the same session: what was shown is replaced.
+            // A new first load, inside the same session: what was shown is replaced, and it
+            // has its own deadline.
+            self.reloading = self.chunks > 0;
             self.discard_load();
             self.snapshot = body.snapshot;
             self.pulled = None;

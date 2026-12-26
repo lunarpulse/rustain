@@ -999,3 +999,46 @@ async fn a_link_of_this_host_a_stranger_or_a_second_reader_is_refused_with_its_r
     let (_, second) = pair.open().await;
     assert!(reason(second).contains("already open"));
 }
+
+/// The claim consumes the link before the first load is cut. When the load cannot be cut the
+/// grant ends with the answer, instead of leaving a spent link nobody can use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_whose_first_load_cannot_be_cut_ends_the_grant() {
+    let mut pair = pair().await;
+    pair.srv
+        .server
+        .set_conversation_id_for_test("x".repeat(9 << 20))
+        .await;
+    let (_, opened) = pair.open().await;
+    assert_eq!(opened, ShareOutcome::Done);
+    pair.until(|event| matches!(event, ReaderEvent::State(ReaderState::Failed { .. })))
+        .await;
+    let now = pair.srv.inner().clock.now();
+    assert!(
+        pair.srv.inner().issuer.lock().list(now).is_empty(),
+        "the spent link is not left listed"
+    );
+}
+
+/// Sharing turned off by something this daemon did not do itself (here: the setting changed
+/// under it) ends the grants before the next entry goes to a waiting holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fence_made_elsewhere_is_found_before_the_next_entry_is_sent() {
+    let mut pair = pair().await;
+    pair.open().await;
+    pair.until(is_live).await;
+    pair.nothing_more().await;
+
+    pair.srv
+        .switch
+        .set(false, &WriterLease::authenticated(WRITER))
+        .unwrap();
+    pair.srv.inner().publish(&text_event(LIVE)).await;
+    let seen = pair
+        .until(|event| matches!(event, ReaderEvent::State(ReaderState::Ended { .. })))
+        .await;
+    assert!(
+        rows_text(&seen).is_empty(),
+        "the entry that followed the fence went out: {seen:?}"
+    );
+}

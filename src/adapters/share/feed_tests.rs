@@ -400,3 +400,66 @@ fn an_event_that_is_not_the_responses_words_or_a_tool_status_makes_no_entry() {
     }
     assert_eq!(feed.publish(&text("")), 0, "empty words are nothing");
 }
+
+const OTHER_PARTY: &str = "SENTINEL-OTHER-PARTY-TEXT-81c2";
+
+/// Another party's text (a paired peer, a local session, a room, a background result) is a row
+/// of the user's role carrying the peer-text mark. It is shown to a holder as `peer`, as one
+/// fixed sentence, on the first load and on every reload, and never live.
+#[test]
+fn another_partys_text_is_a_peer_row_of_one_fixed_sentence_and_never_crosses_live() {
+    use crate::domain::models::HistorySource;
+    let marked = ChatMessage {
+        id: "p1".into(),
+        role: MessageRole::User,
+        content: format!("[peer message from agent-x] {OTHER_PARTY}"),
+        content_blocks: vec![ContentBlockType::PeerText],
+        ..Default::default()
+    };
+    let by_source = ChatMessage {
+        id: "p2".into(),
+        role: MessageRole::User,
+        content: OTHER_PARTY.into(),
+        history_source: HistorySource::PeerDisplay,
+        ..Default::default()
+    };
+    let assistant = ChatMessage {
+        id: "p3".into(),
+        role: MessageRole::Assistant,
+        content: OTHER_PARTY.into(),
+        content_blocks: vec![ContentBlockType::PeerText],
+        ..Default::default()
+    };
+    let rows = rows_of(&[marked, by_source, assistant]);
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(row.speaker, "peer", "{row:?}");
+        assert_eq!(
+            row.text,
+            crate::adapters::share::projection::PEER_TEXT_WITHHELD
+        );
+        assert!(!format!("{row:?}").contains(OTHER_PARTY));
+    }
+    // Live: another party's words make no entry at all.
+    let peer_event = RawEvent {
+        conversation_id: Some("conv".into()),
+        timestamp_ms: 1,
+        kind: RawEventKind::PeerProvider(StreamChunk::Text {
+            content: OTHER_PARTY.into(),
+            parent_tool_use_id: None,
+        }),
+    };
+    assert!(crate::adapters::share::projection::project_peer_delta(&peer_event).is_none());
+    // The control: an unmarked user row is still the operator's, in full.
+    let plain = ChatMessage {
+        id: "u9".into(),
+        role: MessageRole::User,
+        content: PUBLIC.into(),
+        ..Default::default()
+    };
+    let rows = rows_of(&[plain]);
+    assert_eq!(
+        (rows[0].speaker.as_str(), rows[0].text.as_str()),
+        ("user", PUBLIC)
+    );
+}
