@@ -89,11 +89,15 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// does not know them; the exact-match version makes the combination fail at the handshake.
 /// Local IPC only: no peer wire changes.
 /// v22 (Story 28.2): `RoomAction` gains `Mediator`, `Share` and `Unshare`, and `Post` carries
-/// the members it names and the entry it answers; the room view carries the names, the
-/// wake evidence, the mediator, the kind of each post and what the operator shares. A v21 peer
-/// on either side does not know them; the exact-match version makes the combination fail at
-/// the handshake. Local IPC only: no peer wire changes.
-pub const PROTOCOL_VERSION: u32 = 22;
+/// the members it names and the entry it answers; the room view carries the names, the wake
+/// evidence, the mediator, the kind of each post and what the operator shares.
+///
+/// v23 (Story 28.8): `RoomAction` gains `Appoint`, `Withdraw` and `LeaveForGood`, and `RoomView`
+/// the room's `phase`, the `restored` members, the `standing` and `unreachable` members of this
+/// host's view, and a co-operator mark on each member. A v21 or v22 peer on either side does not
+/// know them; the exact-match version makes the combination fail at the handshake. Local IPC
+/// only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force

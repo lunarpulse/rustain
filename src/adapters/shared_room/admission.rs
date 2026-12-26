@@ -24,7 +24,7 @@ use super::fold::{MemberState, Projection};
 use super::invites::{InviteBook, ReceivedState};
 use super::local::{RoomHost, RoomRefusal};
 use super::object::{EntryHash, FeedKey, InviteBody, RoomId, verify_entry};
-use super::profile::Kind;
+use super::profile::{Kind, Profile};
 use super::store::ROOMS_DIR;
 use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop};
 use crate::domain::models::PeerId;
@@ -356,10 +356,19 @@ fn member_scope(
     request: &RoomRequest,
 ) -> Result<PermitScope, LinkRefusal> {
     let (version, sender_in, host_in) = source.with_room(&request.room, |projection| {
+        // A push is stored and judged, never served: a host whose own copy shows it removed from the
+        // room still takes it from a current member, since that is how a removal a withdrawal
+        // voided reaches the member it gives back. Nothing else is told or asked of it.
+        let host_known = matches!(request.op, RoomOp::Push { .. })
+            && Profile::for_genesis(projection.version())
+                .is_ok_and(|profile| profile.has(Kind::CoopAppoint))
+            && projection.members().iter().any(|member| {
+                member.peer == request.to && matches!(member.state, MemberState::Removed { .. })
+            });
         (
             projection.version(),
             projection.current_member(sender).is_some(),
-            projection.current_member(&request.to).is_some(),
+            host_known || projection.current_member(&request.to).is_some(),
         )
     })?;
     // Standing first: a sender that is not a member is told nothing about the room's version.

@@ -128,8 +128,9 @@ pub struct RouteAsk {
     /// The invite an invite, void, answer or join-result frame is about; `None` for any other
     /// frame.
     pub invite: Option<EntryHash>,
-    /// The frame is a push: the one frame a member that left may still send, to hand over its
-    /// `leave`, and the one a host may send a member it removed, to hand over the `remove`.
+    /// The frame is the hand-over push: the one frame a member that left may still send, to
+    /// hand over its `leave` (or the `succession` or `archive` that ended its membership), and
+    /// the one a host may send a member it removed, to hand over the `remove`.
     pub handover: bool,
 }
 
@@ -360,9 +361,9 @@ impl RoomLink {
         self.route_as(request, false).await
     }
 
-    /// The route of a handover: the push of the entry that ends this host's membership (its
-    /// `leave`) or of the `remove` it wrote, which a host may send when it is no member, or to a
-    /// member it removed.
+    /// The route of a hand-over: the push of the entry that ends this host's membership (its
+    /// `leave`, `succession` or `archive`) or of the `remove` it wrote, which a host may send
+    /// when it is no member, or to a member it removed.
     pub(super) async fn route_handover(
         &self,
         request: &RoomRequest,

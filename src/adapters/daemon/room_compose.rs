@@ -146,6 +146,12 @@ pub(super) async fn compose(
     // Head statements, catch-up and what they serve: the loop holds the sync half weakly, wakes
     // on a record change, an inbound member frame or the due time of what is owed (and on
     // nothing else), and ends when the composition is dropped.
+    if !deps
+        .host
+        .bind_presence(Arc::clone(store_ops.sync().presence()))
+    {
+        tracing::warn!("shared rooms: a presence was already bound to this host");
+    }
     tokio::spawn(RoomSync::run(Arc::downgrade(store_ops.sync())));
     let ops: Arc<dyn RoomOps> = Arc::new(store_ops);
     Composed {

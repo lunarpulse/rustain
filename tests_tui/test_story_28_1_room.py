@@ -483,12 +483,16 @@ def test_leave(monkeypatch, short_root):
         writers, observers = room_of_three(run)
         kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
 
-        # No creator vote and no creator leave: `L` on Kira's own door opens no confirmation.
+        # A creator of a room that has succession is asked whom to leave it to, and `n` stays:
+        # nothing is written. (Story 28.8: before it, `L` opened nothing.)
         ensure_door(kira)
         kira.send("L")
-        time.sleep(0.9)
+        asked = seen(kira, "Decision:", "the creator's successor question")
+        assert "Leave auth-flow for good?" in flat(asked), asked
+        time.sleep(0.8)
+        _press_until(kira, "n", lambda screen: "Decision:" not in screen, "the stay")
         after = flat(_screen_of(kira))
-        assert "Decision:" not in after and f"Room > {ROOM}" in after, after
+        assert f"Room > {ROOM}" in after, after
         assert row_with(kira, "kira-agent") and "left the room" not in "\n".join(members_rows(kira))
         kira.send("x")  # the selected row is hers
         time.sleep(0.9)

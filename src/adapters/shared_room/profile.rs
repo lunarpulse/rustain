@@ -7,9 +7,9 @@
 //! projection.
 
 use super::object::{
-    Actor, ChatBody, ChatBodyV2, CloseProposalBody, GenesisBody, InviteBody, JoinBody,
-    MediatorBody, ObjectError, RefusedBody, RemoveBody, SummaryBody, TermsBody, UnsignedEntry,
-    WakeBody, check_leave_body, invalid,
+    Actor, ArchiveBody, ChatBody, ChatBodyV2, CloseProposalBody, CoopBody, GenesisBody, InviteBody,
+    JoinBody, MediatorBody, ObjectError, RefusedBody, RemoveBody, SuccessionBody, SummaryBody,
+    TermsBody, UnsignedEntry, WakeBody, check_leave_body, invalid,
 };
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -81,6 +81,14 @@ pub enum Kind {
     Terms,
     Refused,
     Chat,
+    /// Profile 3: the creator makes a member a co-operator.
+    CoopAppoint,
+    /// Profile 3: the creator takes a co-operator's role back.
+    CoopWithdraw,
+    /// Profile 3: the creator hands the room to a current member and leaves.
+    Succession,
+    /// Profile 3: the creator ends the room's activity.
+    Archive,
     Mediator,
     Summary,
     CloseProposal,
@@ -100,6 +108,10 @@ impl Kind {
                 | Self::Leave
                 | Self::Remove
                 | Self::Terms
+                | Self::CoopAppoint
+                | Self::CoopWithdraw
+                | Self::Succession
+                | Self::Archive
                 | Self::Mediator
         )
     }
@@ -116,6 +128,10 @@ impl Kind {
             Self::Terms => "terms",
             Self::Refused => "refused",
             Self::Chat => "chat",
+            Self::CoopAppoint => "coop_appoint",
+            Self::CoopWithdraw => "coop_withdraw",
+            Self::Succession => "succession",
+            Self::Archive => "archive",
             Self::Mediator => "mediator",
             Self::Summary => "summary",
             Self::CloseProposal => "close_proposal",
@@ -154,6 +170,44 @@ const V2_KINDS: &[Kind] = &[
     Kind::Wake,
 ];
 
+/// Version 3 (Story 28.8): version 1 and the room outliving its creator: the creator's
+/// `coop_appoint` and `coop_withdraw`, the `succession` and the `archive`.
+const V3_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
+/// Version 4: everything of versions 2 and 3, the talking room and the room that outlives its
+/// creator, in one room. Rooms are created at it.
+const V4_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -163,7 +217,10 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 2;
+    pub const HIGHEST_VERSION: u16 = 4;
+
+    /// Every version this host implements, ascending: what a member declares it can serve.
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -180,14 +237,16 @@ impl Profile {
                 version,
                 kinds: V2_KINDS,
             }),
+            3 => Ok(Self {
+                version,
+                kinds: V3_KINDS,
+            }),
+            4 => Ok(Self {
+                version,
+                kinds: V4_KINDS,
+            }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
-    }
-
-    /// Whether this profile has `kind`.
-    #[must_use]
-    pub fn has(&self, kind: Kind) -> bool {
-        self.kinds.contains(&kind)
     }
 
     #[must_use]
@@ -205,6 +264,12 @@ impl Profile {
     #[must_use]
     pub fn max_members(&self) -> usize {
         MAX_MEMBERS
+    }
+
+    /// Whether `kind` is one of this profile's.
+    #[must_use]
+    pub fn has(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
     }
 
     /// The kinds of this profile, and no others.
@@ -326,7 +391,31 @@ impl Profile {
                 }
                 WakeBody::from_value(body)?;
             }
+            Kind::CoopAppoint | Kind::CoopWithdraw => {
+                operator_only(entry)?;
+                CoopBody::from_value(body)?;
+            }
+            Kind::Succession => {
+                operator_only(entry)?;
+                SuccessionBody::from_value(body)?;
+            }
+            Kind::Archive => {
+                operator_only(entry)?;
+                ArchiveBody::from_value(body)?;
+            }
         }
         Ok(())
+    }
+}
+
+/// The authority kinds of profile 3 are written by the operator, never by the agent.
+fn operator_only(entry: &UnsignedEntry) -> Result<(), ObjectError> {
+    if entry.actor == Actor::Operator {
+        Ok(())
+    } else {
+        Err(invalid(
+            "actor",
+            "an authority entry is written by the operator",
+        ))
     }
 }

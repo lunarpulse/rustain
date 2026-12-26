@@ -590,6 +590,10 @@ fn a_held_message_released_after_thirty_minutes_starts_and_after_an_hour_is_expi
     assert!(scheduled.staged, "{scheduled:?}");
     let injection = h.receiver.take(true).expect("the released block is served");
     assert!(
+        !injection.own_results,
+        "what another session wrote is never the operator's own results"
+    );
+    assert!(
         injection
             .block
             .contains("local b1b2c3d4 (peer, unverified)"),

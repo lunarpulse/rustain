@@ -53,6 +53,7 @@ const BOOK_VERSION: u16 = 1;
 pub enum InviteVoid {
     TermsChanged,
     Archived,
+    Ended,
 }
 
 /// Why the inviter's host refused an answer.
@@ -81,6 +82,7 @@ impl From<VoidReason> for InviteVoid {
         match reason {
             VoidReason::TermsChanged => Self::TermsChanged,
             VoidReason::Archived => Self::Archived,
+            VoidReason::Ended => Self::Ended,
         }
     }
 }
@@ -90,6 +92,7 @@ impl From<InviteVoid> for VoidReason {
         match reason {
             InviteVoid::TermsChanged => Self::TermsChanged,
             InviteVoid::Archived => Self::Archived,
+            InviteVoid::Ended => Self::Ended,
         }
     }
 }

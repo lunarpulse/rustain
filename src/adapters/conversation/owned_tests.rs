@@ -166,6 +166,10 @@ fn the_wake_reads_each_child_and_each_host_line_in_declared_order() {
     let rig = Rig::start();
     rig.stage_group();
     let injection = rig.receiver.take(true).expect("the staged wake");
+    assert!(
+        injection.own_results,
+        "a staged group of the operator's own children says so"
+    );
     let block = &injection.block;
     let at = |needle: &str| {
         block

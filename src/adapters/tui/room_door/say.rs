@@ -11,6 +11,7 @@
 //! Leaving and removing ask first (a card in the Needs-you queue says what is lost and what
 //! the others see); only the card's `y` sends the frame.
 
+use super::lifecycle::{self, Succession};
 use super::words::too_long_words;
 use super::{Notice, Room, RoomDoor, paint};
 use crate::adapters::daemon::protocol::ClientFrame;
@@ -20,9 +21,6 @@ use crate::adapters::shared_room::{
 use crate::adapters::tui::keymap::RoomCmd;
 use crate::adapters::tui::room_record::{self, Move};
 use crate::domain::models::PeerId;
-
-/// The first room profile in which a post can name agents.
-const NAMES_FROM_VERSION: u16 = 2;
 
 /// At most this many agents are named in one post.
 pub(super) const MAX_NAMES: usize = 16;
@@ -81,6 +79,8 @@ pub(super) enum Expect {
     },
     Leave,
     Remove,
+    /// An appointment or the withdrawal of a co-operator.
+    Coop,
     /// Share these summaries with the agent (empty: stop sharing).
     Share {
         entries: Vec<EntryHash>,
@@ -94,24 +94,28 @@ pub enum Ask {
     TurnOff,
     /// Leave the room.
     Leave,
+    /// The creator leaves for good, naming a successor or none (the room is archived).
+    LeaveForGood(Succession),
     /// Remove this member from the room.
     Remove(PeerId),
 }
 
 impl RoomDoor {
     /// The room this session is in, if the daemon said so.
-    fn view(&self) -> Option<&RoomView> {
+    pub(super) fn view(&self) -> Option<&RoomView> {
         match &self.room {
             Room::In(view) => Some(view),
             _ => None,
         }
     }
 
-    /// Whether this agent is a current member and this client may act for it.
-    fn acts(&self) -> bool {
+    /// Whether this agent is a current member of a room that is open, and this client may act
+    /// for it.
+    pub(super) fn acts(&self) -> bool {
         self.writer
             && self.view().is_some_and(|view| {
-                view.audience != crate::adapters::shared_room::ViewAudience::Observer
+                lifecycle::active(view)
+                    && view.audience != crate::adapters::shared_room::ViewAudience::Observer
                     && view
                         .members
                         .iter()
@@ -119,7 +123,7 @@ impl RoomDoor {
             })
     }
 
-    fn say_refusal(&mut self) {
+    pub(super) fn say_refusal(&mut self) {
         self.notice = Some(Notice::Refused(match self.view() {
             None => RoomRefusal::NotInRoom,
             Some(_) if !self.writer => RoomRefusal::NotWriter,
@@ -133,15 +137,14 @@ impl RoomDoor {
         ClientFrame::GetRoom
     }
 
-    fn act(&mut self, action: RoomAction, expect: Expect) {
+    pub(super) fn act(&mut self, action: RoomAction, expect: Expect) {
         self.expect.push_back(expect);
         self.outbox.push(ClientFrame::RoomAct { action });
     }
 
     /// Whether a post of this room can name agents: the room's profile has the `names` body.
     pub(super) fn names_enabled(&self) -> bool {
-        self.view()
-            .is_some_and(|view| view.version >= NAMES_FROM_VERSION)
+        self.view().is_some_and(RoomView::talks)
     }
 
     /// The members the open list offers: the current ones whose name or domain holds what was
@@ -362,14 +365,18 @@ impl RoomDoor {
         self.say.verbatim = reason == RoomRefusal::NotAddressed;
     }
 
-    /// `L`: ask before leaving. A creator cannot leave here, and is told.
+    /// `L`: ask before leaving. A creator of a room that knows succession names a successor
+    /// first; a creator of an older room cannot leave here, and is told.
     pub(super) fn ask_leave(&mut self) {
+        if self.ask_leave_for_good() {
+            return;
+        }
         let creator = self
             .view()
             .is_some_and(|view| view.members.iter().any(|m| m.creator && m.peer == view.you));
         if creator {
             self.notice = Some(Notice::CreatorLeave);
-        } else if self.acts() {
+        } else if self.can_leave() {
             self.ask = Some(Ask::Leave);
         } else {
             self.say_refusal();
@@ -381,18 +388,27 @@ impl RoomDoor {
         let Some(view) = self.view() else {
             return self.say_refusal();
         };
-        let you_create = view.members.iter().any(|m| m.creator && m.peer == view.you);
+        let you_create = lifecycle::manager(view);
+        let not_manager = if self.succession_known(view) {
+            RoomRefusal::NotCreatorOrCoop
+        } else {
+            RoomRefusal::NotCreator
+        };
         let target = if self.members_open {
             paint::removable(view, self.selected)
         } else {
             None
         };
+        if let Some(notice) = self.manage_notice().filter(|_| self.acts() && you_create) {
+            self.notice = Some(notice);
+            return;
+        }
         let notice = match (self.acts(), you_create, target) {
             (true, true, Some(peer)) => {
                 self.ask = Some(Ask::Remove(peer));
                 return;
             }
-            (true, false, _) => Notice::Refused(RoomRefusal::NotCreator),
+            (true, false, _) => Notice::Refused(not_manager),
             (true, true, None) => Notice::Plain(
                 "Open the members block and select the member to remove. The creator cannot be removed."
                     .to_owned(),
@@ -434,7 +450,7 @@ impl RoomDoor {
 
     /// The confirmation card was answered yes: send the leave.
     pub(crate) fn send_leave(&mut self) {
-        if self.acts() {
+        if self.can_leave() {
             self.act(RoomAction::Leave, Expect::Leave);
         }
     }
@@ -541,7 +557,7 @@ impl RoomDoor {
             (Expect::Leave, Some(RoomRefusal::CreatorCannotLeave)) => {
                 self.notice = Some(Notice::CreatorLeave);
             }
-            (Expect::Leave | Expect::Remove, Some(reason)) => {
+            (Expect::Leave | Expect::Remove | Expect::Coop, Some(reason)) => {
                 self.notice = Some(Notice::Refused(reason));
             }
             _ => {}

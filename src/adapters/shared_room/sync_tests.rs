@@ -20,6 +20,7 @@ use super::super::live::NamedSink;
 use super::super::object::{
     Actor, EntryHash, FeedKey, Hash32, RefusalReason, RefusedBody, VerifiedEntry, verify_entry,
 };
+use super::super::presence::Reach;
 use super::super::profile::{Kind, MAX_ENTRY_BYTES};
 use super::super::store::{Draft, RoomStore};
 use super::super::tests::{Chain, Scene, genesis, permutations, remove_body, set_of, signer, text};
@@ -1603,6 +1604,319 @@ async fn a_removal_reaches_every_member_but_the_removed_one_need_not_know() {
     }
     assert!(!is_current(mina, &room, &joon.peer));
     assert!(!is_current(kira, &room, &joon.peer));
+}
+
+// ── what ends a membership, and what presence the sync half keeps ────────────────────────────
+
+#[test]
+fn exactly_a_leave_a_succession_and_an_archive_end_the_authors_membership() {
+    for kind in [Kind::Leave, Kind::Succession, Kind::Archive] {
+        assert!(ends_membership(kind), "{kind:?} ends a membership");
+    }
+    for kind in [
+        Kind::Genesis,
+        Kind::Invite,
+        Kind::Join,
+        Kind::Remove,
+        Kind::Terms,
+        Kind::Refused,
+        Kind::Chat,
+        Kind::CoopAppoint,
+        Kind::CoopWithdraw,
+    ] {
+        assert!(!ends_membership(kind), "{kind:?} does not");
+    }
+}
+
+/// What a creator that merely posted owes nobody: no hand-over for an entry that ended nothing.
+#[tokio::test]
+async fn nothing_is_handed_over_by_a_member_whose_feed_ends_in_a_post() {
+    let rig = trio();
+    let (kira, mina) = (&rig.kira, &rig.mina);
+    settle(&[kira, mina, &rig.joon]).await;
+    kira.post(&rig.room, "still here");
+    let owed = kira
+        .host
+        .read_room(&rig.room, |store| {
+            handover_for(store, &kira.peer, &mina.peer)
+        })
+        .expect("the room is held");
+    assert!(owed.is_empty());
+}
+
+#[tokio::test]
+async fn what_a_send_shows_of_a_members_reach_is_recorded_and_what_never_left_is_not() {
+    let rig = trio();
+    let (kira, mina) = (&rig.kira, &rig.mina);
+    let (room, now) = (rig.room, kira.link.clock().now());
+    let presence = kira.sync().presence();
+    assert_eq!(presence.reach(&room, &mina.peer, now), Reach::Unknown);
+
+    // A host-local refusal says nothing about the member.
+    kira.sync()
+        .observe::<RoomReply>(&room, &mina.peer, &Err(SendError::RoomsOff));
+    kira.sync()
+        .observe::<RoomReply>(&room, &mina.peer, &Err(SendError::NoRoute));
+    assert_eq!(presence.reach(&room, &mina.peer, now), Reach::Unknown);
+
+    // Two sends that did not reach it are two failed probes.
+    kira.sync()
+        .observe::<RoomReply>(&room, &mina.peer, &Err(SendError::TimedOut));
+    assert_eq!(presence.reach(&room, &mina.peer, now), Reach::Unknown);
+    kira.sync()
+        .observe::<RoomReply>(&room, &mina.peer, &Err(SendError::Unanswered));
+    assert!(matches!(
+        presence.reach(&room, &mina.peer, now),
+        Reach::Unreachable { .. }
+    ));
+
+    // A refusal is an answer: the member is there.
+    kira.sync().observe::<RoomReply>(
+        &room,
+        &mina.peer,
+        &Err(SendError::NotTaken(FrameRefusal::NotAdmitted)),
+    );
+    assert_eq!(presence.reach(&room, &mina.peer, now), Reach::Reachable);
+}
+
+#[tokio::test]
+async fn a_frame_from_a_member_is_a_sighting_and_rooms_off_forgets_it() {
+    let rig = trio();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    let now = kira.link.clock().now();
+    assert_eq!(
+        kira.sync().presence().reach(&room, &mina.peer, now),
+        Reach::Reachable,
+        "the statements and pages that crossed in the first rounds are sightings"
+    );
+
+    switch(kira, false);
+    kira.sync().cycle().await;
+    assert_eq!(
+        kira.sync().presence().reach(&room, &mina.peer, now),
+        Reach::Unknown,
+        "with rooms off nothing observed is kept"
+    );
+}
+
+#[tokio::test]
+async fn the_probe_is_due_a_probe_interval_after_the_last_sighting_or_probe_and_at_once_if_neither()
+{
+    let rig = trio();
+    let (kira, mina, room) = (&rig.kira, &rig.mina, rig.room);
+    let now = kira.link.clock().now();
+    let sync = kira.sync();
+    assert_eq!(sync.probe_due(&room, &mina.peer, None, now), now);
+
+    sync.presence().heard(&room, &mina.peer, now);
+    assert_eq!(
+        sync.probe_due(&room, &mina.peer, None, now),
+        now + PROBE_INTERVAL
+    );
+    let probed = now + Duration::from_secs(10);
+    assert_eq!(
+        sync.probe_due(&room, &mina.peer, Some(probed), now),
+        probed + PROBE_INTERVAL,
+        "the later of the two counts"
+    );
+}
+
+/// A room of the first profile has no authority holders to ask: an idle one keeps no timer, as
+/// before.
+#[tokio::test]
+async fn a_room_of_the_first_profile_keeps_no_probe_and_no_timer() {
+    let rig = trio();
+    let (kira, mina, joon) = (&rig.kira, &rig.mina, &rig.joon);
+    settle(&[kira, mina, joon]).await;
+    kira.clock.advance(Duration::from_secs(600));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    assert_eq!(kira.sync().next_delay(), None);
+    assert!(
+        kira.sync()
+            .state
+            .lock()
+            .rooms
+            .values()
+            .all(|held| held.authority.is_empty())
+    );
+}
+
+// ── a version 3 room: the entries that end a membership or close the room, and a removal by a
+// co-operator, reach everybody even when their author is gone at once ─────────────────────────
+
+use super::super::authority_tests::{Room3, archive_body, coop_body, succession_body};
+use super::super::fold::{Phase, Role};
+
+/// Kira (creator), Mina and Joon of a version 3 room, each holding it.
+struct Trio3 {
+    net: Arc<Net>,
+    kira: Node,
+    mina: Node,
+    joon: Node,
+    room: RoomId,
+}
+
+fn trio3() -> Trio3 {
+    let net = Arc::new(Net::default());
+    let mut scene = Room3::new();
+    let (_, invite_mina, join_mina) = scene.admit(&signer(2), "Mina");
+    let (_, invite_joon, join_joon) = scene.admit(&signer(3), "Joon");
+    let nodes = [Node::new(&net, 1), Node::new(&net, 2), Node::new(&net, 3)];
+    for node in &nodes {
+        RoomStore::create(node.data.path(), "session", &scene.genesis).expect("room is created");
+        let mut store =
+            RoomStore::open_verified(node.data.path(), &scene.room()).expect("room opens");
+        for entry in [&invite_mina, &join_mina, &invite_joon, &join_joon] {
+            store.ingest(entry.clone()).expect("entry is stored");
+        }
+    }
+    let [kira, mina, joon] = nodes;
+    Trio3 {
+        net,
+        kira,
+        mina,
+        joon,
+        room: scene.room(),
+    }
+}
+
+fn creator_of(node: &Node, room: &RoomId) -> PeerId {
+    node.host
+        .read_room(room, |store| store.projected().creator().clone())
+        .expect("the room is held")
+}
+
+fn phase_of(node: &Node, room: &RoomId) -> Phase {
+    node.host
+        .read_room(room, |store| store.projected().phase())
+        .expect("the room is held")
+}
+
+fn holds(node: &Node, room: &RoomId, entry: &VerifiedEntry) -> bool {
+    node.host
+        .read_room(room, |store| store.set().get(&entry.hash()).is_some())
+        .expect("the room is held")
+}
+
+/// Kira names Mina her successor and her daemon is stopped at once; Joon was down. The
+/// succession reached Mina by Kira's own hand-over, and Joon, started afterwards, learns it from
+/// Mina: the former creator is no member to pull from.
+#[tokio::test]
+async fn a_succession_is_handed_to_every_member_though_its_author_is_gone_at_once() {
+    let rig = trio3();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&joon.peer);
+
+    let succession = kira.write(&room, Kind::Succession, succession_body(&mina.peer));
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    net.take_down(&kira.peer);
+
+    assert!(holds(mina, &room, &succession), "handed to Mina by Kira");
+    assert_eq!(creator_of(mina, &room), mina.peer);
+    assert!(
+        !is_current(mina, &room, &kira.peer),
+        "the former creator left"
+    );
+    assert!(!holds(joon, &room, &succession), "Joon was down");
+
+    net.bring_up(&joon.peer);
+    for _ in 0..3 {
+        joon.clock.advance(Duration::from_secs(61));
+        mina.clock.advance(Duration::from_secs(61));
+        settle(&[joon, mina]).await;
+    }
+    assert!(holds(joon, &room, &succession));
+    assert_eq!(creator_of(joon, &room), mina.peer);
+}
+
+/// The archive entry is the creator's last word: a creator that stops at once still leaves
+/// every member holding it, and nothing is owed after that.
+#[tokio::test]
+async fn an_archive_is_handed_to_every_member_though_its_author_is_gone_at_once() {
+    let rig = trio3();
+    let net = Arc::clone(&rig.net);
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    net.take_down(&joon.peer);
+
+    let archive = kira.write(&room, Kind::Archive, archive_body());
+    kira.sync().cycle().await;
+    kira.sync().settled().await;
+    net.take_down(&kira.peer);
+    assert!(holds(mina, &room, &archive));
+    assert!(matches!(phase_of(mina, &room), Phase::Archived { .. }));
+
+    net.bring_up(&joon.peer);
+    for _ in 0..3 {
+        joon.clock.advance(Duration::from_secs(61));
+        mina.clock.advance(Duration::from_secs(61));
+        settle(&[joon, mina]).await;
+    }
+    assert!(holds(joon, &room, &archive));
+    assert!(matches!(phase_of(joon, &room), Phase::Archived { .. }));
+}
+
+/// A co-operator removes Joon: Joon is no member of Mina's copy any more and is told nothing by
+/// the ordinary exchange, so Mina's host hands it the removal; the creator, a member, hears it
+/// from Mina. Joon's own copy then shows him removed and reads only.
+#[tokio::test]
+async fn a_removal_by_a_co_operator_reaches_the_removed_member_and_the_creator() {
+    let rig = trio3();
+    let (kira, mina, joon, room) = (&rig.kira, &rig.mina, &rig.joon, rig.room);
+    settle(&[kira, mina, joon]).await;
+    let appoint = kira.write(&room, Kind::CoopAppoint, coop_body(&mina.peer));
+    let kira_role = kira
+        .host
+        .read_room(&room, |store| store.projected().role_of(&mina.peer))
+        .expect("the room is held");
+    assert_eq!(
+        kira_role,
+        Some(Role::CoOperator),
+        "premise: the appointment is valid"
+    );
+    settle(&[kira, mina, joon]).await;
+    assert!(holds(mina, &room, &appoint), "the appointment reached Mina");
+    let role = mina
+        .host
+        .read_room(&room, |store| store.projected().role_of(&mina.peer))
+        .expect("the room is held");
+    assert_eq!(
+        role,
+        Some(Role::CoOperator),
+        "Mina learned she was appointed"
+    );
+
+    let removal = mina.write(&room, Kind::Remove, remove_body(&joon.peer));
+    for _ in 0..3 {
+        for node in [kira, mina, joon] {
+            node.clock.advance(Duration::from_secs(61));
+        }
+        settle(&[mina, kira, joon]).await;
+    }
+
+    assert!(
+        holds(joon, &room, &removal),
+        "the removed member holds the removal"
+    );
+    assert!(!is_current(joon, &room, &joon.peer));
+    assert!(holds(kira, &room, &removal), "the creator holds it too");
+    assert!(!is_current(kira, &room, &joon.peer));
+    // Mina's duty ends with the removal taken: nothing is owed to the removed member.
+    mina.clock.advance(Duration::from_secs(600));
+    mina.sync().cycle().await;
+    mina.sync().settled().await;
+    let state = mina.sync().state.lock();
+    let held = state.rooms.get(&room).expect("the room is held");
+    assert!(
+        held.removed
+            .values()
+            .all(|duty| !duty.owed && !duty.inflight)
+    );
 }
 
 fn view_of(node: &Node, room: &RoomId, audience: ViewAudience) -> RoomView {

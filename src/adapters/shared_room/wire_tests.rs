@@ -745,7 +745,7 @@ fn an_unsupported_version_is_its_own_refusal() {
         .to_string()
     };
     assert_eq!(fixture.decode(&at(json!(1))), Err(LinkError::UnknownField));
-    for unsupported in [json!(3), json!(0), json!(65_536), json!(u64::MAX)] {
+    for unsupported in [json!(5), json!(0), json!(65_536), json!(u64::MAX)] {
         assert_eq!(
             fixture.decode(&at(unsupported)),
             Err(LinkError::UnsupportedVersion)
@@ -762,7 +762,7 @@ fn an_unsupported_version_is_its_own_refusal() {
     );
 
     let mut request = fixture.request(fixture.every_operation().remove(1));
-    request.version = 3;
+    request.version = 5;
     assert!(matches!(
         encode_link(&fixture.sender, &request, &FeedPosition::start(), NOW_MS),
         Err(EncodeError::Link(LinkError::UnsupportedVersion))
@@ -893,7 +893,7 @@ fn a_future_version_for_another_host_is_not_for_this_host() {
     let fixture = Fixture::new();
     let other = signer(3).identity().peer_id.clone();
     let future = json!({
-        "v": 3,
+        "v": 5,
         "room": fixture.room,
         "to": other,
         "op": {"from_the_future": {}}
@@ -1002,4 +1002,24 @@ fn a_void_frame_names_the_terms_that_changed_from_a_closed_list_or_none() {
         Err(LinkError::Malformed),
         "a list, not a word"
     );
+}
+
+#[test]
+fn an_ended_void_is_said_and_read_only_in_a_room_whose_profile_can_be_archived() {
+    let fixture = Fixture::new();
+    let void = json!({"invite_void": {"invite": hash("invite"), "reason": "ended"}});
+    assert_eq!(
+        fixture.decode(&fixture.text(&void)),
+        Err(LinkError::Malformed),
+        "a room of version 1 has no archive, so it has no end to void an invite with"
+    );
+
+    let said = RoomOp::InviteVoid {
+        invite: hash("invite"),
+        reason: VoidReason::Ended,
+        changed: ChangedTerms::default(),
+    }
+    .to_value(&fixture.room)
+    .expect("encodes");
+    assert_eq!(said["invite_void"]["reason"], json!("ended"));
 }

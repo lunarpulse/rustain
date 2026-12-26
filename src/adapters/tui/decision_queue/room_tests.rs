@@ -708,7 +708,8 @@ fn keep_off_and_esc_send_nothing_and_a_replaced_writer_turns_the_prompt_stale() 
 
 use crate::adapters::daemon::protocol::RoomOutcome;
 use crate::adapters::shared_room::{
-    MemberStateView, MemberView, RoomAction, RoomRefusal, RoomView, SwitchAction, ViewAudience,
+    MemberStateView, MemberView, PhaseView, RoomAction, RoomRefusal, RoomView, Standing,
+    SwitchAction, ViewAudience,
 };
 use crate::adapters::tui::room_door::Ask;
 
@@ -723,6 +724,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
             cost_micros: None,
         },
         creator,
+        coop: false,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
@@ -752,6 +754,10 @@ fn room_of(you: u8) -> RoomView {
         sent: Vec::new(),
         posts: Vec::new(),
         voids: Vec::new(),
+        phase: PhaseView::Active,
+        restored: Vec::new(),
+        standing: Standing::Normal,
+        unreachable: Vec::new(),
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),

@@ -109,6 +109,7 @@ fn background_for(
     scope: Option<&OwnedTurnScope>,
     route: Option<&ParentRoute>,
     context_tainted: bool,
+    foreign_taint: bool,
     refusal: &'static str,
     agent: Option<&crate::domain::models::AgentToolRestriction>,
     skill: Option<&crate::domain::models::SkillToolRestriction>,
@@ -116,6 +117,11 @@ fn background_for(
     let Some((scope, route)) = scope.zip(route) else {
         return BackgroundHost::Refused(refusal);
     };
+    // Work a restricted result-driven turn starts keeps that mark: its results are never again
+    // the operator's own, for this lineage and everything that descends from it.
+    if foreign_taint && let WorkOrigin::Result(Some(lineage)) = &scope.origin {
+        lineage.mark_restricted();
+    }
     let call = OwnedCall {
         owner: scope.owner.clone(),
         grant: scope.grant.clone(),
@@ -146,6 +152,10 @@ mod background_for_tests {
     use crate::domain::models::owned_work::LineageSet;
 
     fn host(origin: WorkOrigin, tainted: bool) -> BackgroundHost {
+        host_with(origin, tainted, tainted)
+    }
+
+    fn host_with(origin: WorkOrigin, tainted: bool, foreign: bool) -> BackgroundHost {
         let scope = OwnedTurnScope {
             owner: crate::domain::ports::OwnerKey {
                 tab: 0,
@@ -166,7 +176,15 @@ mod background_for_tests {
             model: "m".to_owned(),
             acceptance: true,
         };
-        background_for(Some(&scope), Some(&route), tainted, "no host", None, None)
+        background_for(
+            Some(&scope),
+            Some(&route),
+            tainted,
+            foreign,
+            "no host",
+            None,
+            None,
+        )
     }
 
     #[test]
@@ -185,6 +203,22 @@ mod background_for_tests {
                 ..
             }
         ));
+    }
+
+    /// A result-driven turn that holds foreign material marks its lineage, so the wake of what it
+    /// started asks like any other party's; a clean one leaves the lineage the operator's own.
+    #[test]
+    fn work_a_restricted_wake_starts_keeps_its_lineage_restricted() {
+        let clean = LineageSet::seed(2);
+        let _ = host_with(WorkOrigin::Result(Some(clean.clone())), false, false);
+        assert!(!clean.is_restricted());
+        let marked = LineageSet::seed(2);
+        let child = marked.union(&LineageSet::seed(1));
+        let _ = host_with(WorkOrigin::Result(Some(child)), true, true);
+        assert!(
+            marked.is_restricted(),
+            "the lineage the launch descends from is marked"
+        );
     }
 
     #[test]
@@ -1150,6 +1184,16 @@ async fn run_turn_body(
             TurnOrigin::Interactive | TurnOrigin::LocalSession { .. }
         )
     });
+    // The wake of the operator's own background task, on a lineage no restricted turn started
+    // work in. Its standing grants answer it for as long as nothing foreign enters the turn.
+    let own_wake_lineage = match (&turn_origin, owned_turn.as_ref().map(|scope| &scope.origin)) {
+        (TurnOrigin::LocalSession { principal }, Some(WorkOrigin::Result(Some(lineage))))
+            if principal.is_owned() =>
+        {
+            Some(lineage.clone())
+        }
+        _ => None,
+    };
     // What a host that starts no background work tells the model that asks for it.
     let host_refusal: &'static str = if ask_execution.is_some() {
         "ask is one-shot"
@@ -1180,17 +1224,33 @@ async fn run_turn_body(
     // locally initiated turn carrying peer context dispatched as
     // `UserOriginated` and FR151's *"peer context is read, never a silent
     // driver of a destructive action"* was false.
-    let mut context_tainted =
-        context_tainted || turn_origin.provenance() == ProvenanceTag::SelfOriginated;
+    //
+    // `foreign_taint` is the part of it that came from material the operator did not write:
+    // the route of the operator's own wake is self-originated for the taint gate, but it is
+    // not foreign. Approvals follow `foreign_taint`.
+    let route_taint = turn_origin.provenance() == ProvenanceTag::SelfOriginated;
+    let mut foreign_taint = context_tainted || (route_taint && own_wake_lineage.is_none());
+    let mut context_tainted = context_tainted || route_taint;
+    // The wake of the operator's own task is the one turn that starts clean by itself, so it is
+    // the one that must read what its history already holds: a page fetched or a block
+    // delivered earlier is in this request. Every other turn keeps its own rule.
+    if own_wake_lineage.is_some()
+        && !foreign_taint
+        && crate::domain::models::tool_output::rows_hold_foreign_material(&messages)
+    {
+        foreign_taint = true;
+        context_tainted = true;
+    }
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
-    if !context_tainted && storage.tool_output_threshold().is_some() {
-        context_tainted = crate::domain::services::tool_output_offload::history_taints_context(
+    if !foreign_taint && storage.tool_output_threshold().is_some() {
+        foreign_taint = crate::domain::services::tool_output_offload::history_taints_context(
             storage.as_ref(),
             &conversation_id,
             &messages,
         )
         .await;
+        context_tainted |= foreign_taint;
     }
     // Local steering belongs only to the outermost turn of a scoped producer task.
     let steering = super::tui_turn_lifecycle::STEERING
@@ -1314,8 +1374,9 @@ async fn run_turn_body(
             // tool call the turn makes is self-originated, even when the turn began
             // interactively, and it stays so for the rest of the turn. Set before any
             // response of this request can dispatch a tool (never merely labelled).
-            if injection.is_some() {
+            if let Some(taken) = &injection {
                 context_tainted = true;
+                foreign_taint |= !taken.own_results();
             }
         }
         let extra_tokens = steer_text
@@ -2272,6 +2333,7 @@ async fn run_turn_body(
                                 .unwrap_or_default(),
                             work: crate::domain::ports::work_events(),
                             background: None,
+                            operators_own_wake: false,
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -2384,6 +2446,10 @@ async fn run_turn_body(
                                 })
                                 .collect();
                             let source = turn_origin.approval_source(&conversation_id);
+                            let own_wake_now = !foreign_taint
+                                && own_wake_lineage
+                                    .as_ref()
+                                    .is_some_and(|lineage| !lineage.is_restricted());
                             let requests: Vec<crate::domain::models::ToolCallRequest> =
                                 batch_with_idx.iter().map(|(_, req)| req.clone()).collect();
                             let provenance = if context_tainted {
@@ -2430,10 +2496,12 @@ async fn run_turn_body(
                                                         owned_turn.as_ref(),
                                                         parent_route.as_ref(),
                                                         context_tainted,
+                                                        foreign_taint,
                                                         host_refusal,
                                                         agent_restriction.as_ref(),
                                                         skill_restriction.as_ref(),
                                                     )),
+                                                    operators_own_wake: own_wake_now,
                                                     ..task_context.clone()
                                                 },
                                                 hooks.as_ref(),
@@ -2486,10 +2554,12 @@ async fn run_turn_body(
                                                 owned_turn.as_ref(),
                                                 parent_route.as_ref(),
                                                 context_tainted,
+                                                foreign_taint,
                                                 host_refusal,
                                                 agent_restriction.as_ref(),
                                                 skill_restriction.as_ref(),
                                             )),
+                                            operators_own_wake: own_wake_now,
                                             ..task_context.clone()
                                         },
                                         hooks.as_ref(),
@@ -2514,6 +2584,7 @@ async fn run_turn_body(
                                 )
                             }) {
                                 context_tainted = true;
+                                foreign_taint = true;
                             }
                             // Reading back a stored result carries the producer's taint into
                             // this turn, whichever turn (or process) produced it.
@@ -2530,6 +2601,7 @@ async fn run_turn_body(
                                         != Some(false)
                                 {
                                     context_tainted = true;
+                                    foreign_taint = true;
                                 }
                             }
                             // Paths a Write in THIS batch has already
