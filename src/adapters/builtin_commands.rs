@@ -104,6 +104,9 @@ pub const BUILTINS: &[BuiltinCommand] = &[
     // Story 27.1: messaging between the sessions of one account, attached only: the daemon
     // holds the policy and the targets. A standalone session is told so.
     cmd("sessions", false, Offered, true),
+    // Story 26.4: the writer's frame for guest links, attached only: the daemon holds the
+    // links. The argument is the paired host's alias. A standalone session is told so.
+    cmd("share", false, Offered, true),
     // Story 21.14: the onboarding tour, local only (the attached host has no tour).
     cmd("tour", true, Unavailable, false),
     // Attached-only: cleanly detach (never cancels daemon work).
@@ -190,7 +193,7 @@ mod tests {
             .filter(|b| !b.local && b.attached == AttachedRoute::Offered)
             .map(|b| b.name)
             .collect();
-        assert_eq!(attached_only, ["sessions", "detach"]);
+        assert_eq!(attached_only, ["sessions", "share", "detach"]);
     }
 
     #[test]
@@ -209,6 +212,7 @@ mod tests {
                 "rooms",
                 "talk",
                 "sessions",
+                "share",
                 "detach"
             ]
         );

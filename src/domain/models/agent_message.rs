@@ -58,6 +58,14 @@ pub enum MessageKind {
     /// or conversation paths, and nothing materializes a peer node for it. An older build cannot
     /// decode the kind (no `#[serde(other)]`) and refuses the frame, the intended direction.
     Room,
+    /// A guest-link frame (Story 26.4, ADR-26-4-01): one signed operation of the closed set in
+    /// `adapters::share::wire`, about a session-scoped link between two paired hosts.
+    ///
+    /// ⛔ **Never a `PeerMessage`, a conversation frame or a room frame.** It goes to the share
+    /// dispatcher or is refused: `translate_verified_peer_envelope` refuses every kind but
+    /// `PeerMessage`, and nothing materializes a peer node for it. An older build cannot decode
+    /// the kind (no `#[serde(other)]`) and refuses the frame, the intended direction.
+    Share,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +321,7 @@ mod tests {
             (MessageKind::TopicGossip, "\"TopicGossip\""),
             (MessageKind::Conversation, "\"Conversation\""),
             (MessageKind::Room, "\"Room\""),
+            (MessageKind::Share, "\"Share\""),
         ] {
             assert_eq!(serde_json::to_string(&kind).unwrap(), encoded);
             assert_eq!(serde_json::from_str::<MessageKind>(encoded).unwrap(), kind);

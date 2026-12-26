@@ -153,13 +153,14 @@ pub struct VerifiedPeerFrameHandler {
     /// commit without a record or re-advertisement; divergences refuse because
     /// they cannot be recorded. The production listener always binds effects.
     topic_effects: Arc<std::sync::OnceLock<TopicEffects>>,
-    /// This sender's outbound gossip position per peer, for the life of one
-    /// process. ⛔ Never durable: 18.4d's D9 rejected a durable sender cursor
-    /// with evidence — the receiver's `ReplayWindow` is in memory, so a sender
-    /// that remembers a head the receiver forgot forks the feed permanently.
-    /// The position starts optimistically and self-corrects once from what the
+    /// This sender's outbound position per peer, for the life of one process, shared with
+    /// every other sender of frames to the same peer (the conversation, the guest links, the
+    /// rooms): the receiver admits them all in one chain. ⛔ Never durable: 18.4d's D9
+    /// rejected a durable sender cursor with evidence — the receiver's `ReplayWindow` is in
+    /// memory, so a sender that remembers a head the receiver forgot forks the feed
+    /// permanently. The position starts optimistically and self-corrects once from what the
     /// receiver names.
-    gossip_positions: Arc<Mutex<HashMap<PeerId, crate::domain::models::FeedPosition>>>,
+    lanes: Arc<crate::adapters::rap::FeedLanes>,
     /// Injected clock, mirroring `IrohPeerIngress::with_now`, so the topic path
     /// can be driven deterministically. Wall **milliseconds** — the unit the
     /// peer-frame verify seam on this path uses.
@@ -187,6 +188,13 @@ impl std::fmt::Debug for TopicEffects {
 }
 
 impl VerifiedPeerFrameHandler {
+    /// The feed positions this handler signs against, for any other sender of frames to the
+    /// same peers: one position per peer, so that no two kinds of frame refuse each other.
+    #[must_use]
+    pub fn feeds(&self) -> Arc<crate::adapters::rap::FeedLanes> {
+        Arc::clone(&self.lanes)
+    }
+
     pub fn new(
         node_tree: NodeTree,
         agent_message_bus: Arc<ArcSwap<Arc<dyn AgentMessageBus>>>,
@@ -206,7 +214,7 @@ impl VerifiedPeerFrameHandler {
             settlements: broadcast::Sender::new(SETTLEMENT_CAPACITY),
             topics: Arc::new(crate::adapters::rap::topic::PeerTopicStore::new()),
             topic_effects: Arc::new(std::sync::OnceLock::new()),
-            gossip_positions: Arc::new(Mutex::new(HashMap::new())),
+            lanes: Arc::new(crate::adapters::rap::FeedLanes::default()),
             now: Arc::new(|| {
                 crate::domain::clock::Clock::wall_now_ms(
                     &crate::domain::clock::SystemClock::default(),
@@ -512,13 +520,11 @@ impl VerifiedPeerFrameHandler {
         // disclosure decision the operator already made.
         self.topics.grant_membership(topic, addressee).await;
 
-        let mut position = self
-            .gossip_positions
-            .lock()
-            .await
-            .get(addressee)
-            .cloned()
-            .unwrap_or_else(crate::domain::models::FeedPosition::start);
+        // The lane is held from signing until the peer has answered: no other kind of frame to
+        // this peer is signed against the position meanwhile.
+        let lane = self.lanes.lane(addressee);
+        let mut committed = lane.lock().await;
+        let mut position = committed.clone();
         for attempt in 0..2u32 {
             // ⚑ Heads are NOT embedded: the receiver derives this host's head
             // from the frame itself. An embedded self-head computed over
@@ -577,10 +583,7 @@ impl VerifiedPeerFrameHandler {
                                     position.next_sequence,
                                     hash,
                                 );
-                                self.gossip_positions
-                                    .lock()
-                                    .await
-                                    .insert(addressee.clone(), advanced);
+                                *committed = advanced;
                             }
                             return Ok(());
                         }
@@ -654,13 +657,9 @@ impl VerifiedPeerFrameHandler {
         topic: &crate::domain::models::CorrelationId,
         body: &serde_json::Value,
     ) {
-        let mut position = self
-            .gossip_positions
-            .lock()
-            .await
-            .get(member)
-            .cloned()
-            .unwrap_or_else(crate::domain::models::FeedPosition::start);
+        let lane = self.lanes.lane(member);
+        let mut committed = lane.lock().await;
+        let mut position = committed.clone();
         for attempt in 0..2u32 {
             let envelope = match topic_frame(
                 &effects.signer,
@@ -696,10 +695,7 @@ impl VerifiedPeerFrameHandler {
                                     position.next_sequence,
                                     hash,
                                 );
-                                self.gossip_positions
-                                    .lock()
-                                    .await
-                                    .insert(member.clone(), advanced);
+                                *committed = advanced;
                             }
                             return;
                         }

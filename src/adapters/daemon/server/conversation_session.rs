@@ -40,6 +40,11 @@ pub type LocalAnswers =
 /// publishes it again.
 pub type SessionReplaced = Arc<dyn Fn(SessionIncarnation) + Send + Sync>;
 
+/// Told, at the first step of replacing the session and before any successor exists, that
+/// every guest link minted in this incarnation is over. The listener ends its grants and
+/// returns; it does not wait on the network.
+pub type ShareRetired = Arc<dyn Fn() + Send + Sync>;
+
 /// The daemon's receiving conversation: the receiver whose hook scopes every turn
 /// and the scheduler that acts around them.
 pub(super) struct ConversationSession {
@@ -57,6 +62,7 @@ pub(super) struct ConversationSession {
     #[cfg(any(target_os = "linux", feature = "p2p"))]
     publisher: OnceLock<Arc<ReceiptPublisher>>,
     replaced: OnceLock<SessionReplaced>,
+    share_retired: OnceLock<ShareRetired>,
     /// The local sessions' sender, kept for as long as the session: the writer's reply
     /// and the model's tool both send through it.
     #[cfg(target_os = "linux")]
@@ -145,6 +151,7 @@ impl AttachServer {
                 #[cfg(any(target_os = "linux", feature = "p2p"))]
                 publisher: OnceLock::new(),
                 replaced: OnceLock::new(),
+                share_retired: OnceLock::new(),
                 #[cfg(target_os = "linux")]
                 local_link: OnceLock::new(),
                 agent_sends: OnceLock::new(),
@@ -302,11 +309,23 @@ impl AttachServer {
             .is_some_and(|session| session.replaced.set(listener).is_ok())
     }
 
+    /// Bind the one listener told that the session's guest links are over, at the first step
+    /// of each replacement: `true` once, and only on a daemon that has a receiver.
+    pub fn bind_share_retired(&self, listener: ShareRetired) -> bool {
+        self.conversation_session
+            .get()
+            .is_some_and(|session| session.share_retired.set(listener).is_ok())
+    }
+
     /// The first step of replacing the session, under the turn lock: stop its ingress and
-    /// retire everything of this incarnation. A daemon without a receiver does nothing.
+    /// retire everything of this incarnation, guest links included. A daemon without a
+    /// receiver does nothing.
     pub(super) fn close_conversation_session(&self) {
         if let Some(session) = self.conversation_session.get() {
             session.receiver.close_session();
+            if let Some(retire) = session.share_retired.get() {
+                retire();
+            }
         }
     }
 

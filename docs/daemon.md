@@ -737,12 +737,61 @@ daemon's composition. The daemon process itself is not confined.
 ### Wire protocol
 
 Frames use a `u32` big-endian length prefix and a `serde_json` body. The signed
-attach handshake negotiates **protocol v17**; a client speaking another version
+attach handshake negotiates **protocol v24**; a client speaking another version
 receives `VersionMismatch` (naming both versions) before proof verification,
-registration or other attach side effects. There is no capability fallback: a v16
-client and a v17 daemon, or the reverse, refuse each other and nothing is granted,
+registration or other attach side effects. There is no capability fallback: a v23
+client and a v24 daemon, or the reverse, refuse each other and nothing is granted,
 retried or downgraded. Upgrade the older side (restart the daemon after updating the
 binary).
+Version 24 adds the writer's guest-link frames (`ShareAct`, answered by `ShareResult`, and
+the pushed `ShareReader`; Story 26.4). The share frames between two paired hosts are
+`MessageKind::Share` envelopes (an older build refuses the kind); the answer to a frame is one
+short token: `ok`, `refused:<word>`, or, for a claim or a resume, `granted:<role>:<d|->:<n>`
+(the role granted, whether it may answer dialogs, and the connection generation, at most 40
+bytes). The view and control roles are active in this build; a request to decide a dialog, or a
+link that promises dialogs, is answered `Sharing is off.` or refused in words. A `Stop` is
+answered `ok`, or `refused:stale` when the named turn is not the one running, and a `Turn`
+frame (issuer to holder, no answer owed) tells a control holder the turn a stop can name.
+
+Watching another host's session (Story 26.4, opt-in on both hosts: `sharing.enabled = true`
+in `[sharing]` of the user configuration, set from the `/share` door, and paired
+conversation on). On the server's attached writer, `/share` opens the door: `t` turns sharing
+on, `v` mints a view link for one paired host (give the alias as `/share <alias>` when
+several are paired), `x` twice revokes the selected one. The link
+(`rustain://watch/v1.<host>.<id>.<secret>`) is shown once, in the door only, and `y` copies it
+through the terminal's clipboard. On the other host's attached writer, pasting the link opens
+the session reader; the paste never reaches the composer or
+any log. The link is single use and names its one audience host; a second host holding the
+text is refused, and a link not claimed within ten minutes is dead. The reader shows the
+server's transcript as every peer is allowed to see it (prose, tool names and whether a tool
+failed; never a tool's input or result text), then each new entry once. A message that came
+from another party (a paired peer, a local session, a room, a background result) is shown as
+a `peer` row with one fixed sentence in place of its words, on the first load and on every
+reload, and not at all live; the link's mint frame says so. A broken connection
+shows `Disconnected` and tries again by itself; it is never shown as ended. The grant ends,
+for good, when the link is revoked, the pairing is revoked, the server runs `/clear` or
+restarts, or sharing is turned off; the old link opens nothing afterwards. A server writer that
+detaches does not end a link.
+
+A control link (`w` in the door, a second press consents after the disclosure of what it lets
+the holder do) also lets the holder say things to the agent and stop its current turn. On the
+reader, `s` opens the Say field; `Tab` chooses steer, queue or interrupt (never hold), and
+`Enter` sends it as an ordinary paired message from the holder's host to the server's, so the
+server's own conversation policy decides: by default it is held for the server's operator and
+the reader shows `held`, never success, and an interrupt is accepted only where the server's own
+interrupt rule allows it (otherwise the receipt says it is not permitted). The receipt
+follows the send in the receipt's words. `x` then `y` stops the one turn the agent is running
+when `x` was pressed: a confirmation that arrives after that turn ended stops nothing, and a stop
+never starts a turn or wakes the model. A view link is refused both, in words, on the reader,
+and a forged Stop from a view link is refused at the server too; a Say is an ordinary paired
+message, so the server treats it as it treats any paired host's. A Say and a Stop that did not
+happen are said in words on the reader (a refused Say gives its words back, and only the newest
+Say's receipt is shown); while the reader is not live or loading, `s`, `x` and `y` answer
+`Input is off.` and a running turn is no longer shown. A Say followed by a Stop can end the
+agent's step even where `can_interrupt` is refused: each half is allowed on its own. A stop
+from a link is never silent on the server: its writer is told which host's link stopped the
+turn, and the log says so. The reader is the attached writer's alone; the standalone TUI
+answers `Watching needs the daemon: attach with rustain daemon attach.`
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.
 TrustedLocal attachments, including read-only mirrors, retain tool arguments in

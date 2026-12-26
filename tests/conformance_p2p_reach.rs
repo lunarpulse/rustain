@@ -826,6 +826,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/shared_room.rs"))
         .expect("the room frames answer through `AttachServer::send_to`");
     callers.remove(rooms);
+    // The writer's share frames (Story 26.4) are answered through it as well.
+    let shares = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/share_surface.rs"))
+        .expect("the share frames answer through `AttachServer::send_to`");
+    callers.remove(shares);
     // Story 26.3 adds exactly one more: the conversation sender link, which is
     // itself composed nowhere in production until slice 6 (no owner binds it).
     callers.sort();
@@ -833,10 +839,11 @@ fn exactly_one_production_caller_reaches_send_to() {
         callers,
         vec![
             "src/adapters/rap/conversation.rs".to_owned(),
+            "src/adapters/share/lane.rs".to_owned(),
             "src/infrastructure/runtime/peer_bridge.rs".to_owned(),
         ],
-        "the peer transport has exactly two production callers: `peer ping` and the \
-         conversation sender link (26.3)"
+        "the peer transport has exactly three production callers: `peer ping`, the \
+         conversation sender link (26.3) and the share lane (26.4)"
     );
 }
 

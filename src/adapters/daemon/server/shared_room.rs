@@ -103,6 +103,33 @@ impl ConnRegistry {
         }
         dead
     }
+
+    /// Send `text` to the writer alone: it is for this host's operator.
+    fn fanout_notice(&self, text: &str, lease_live: &LeaseProbe) -> Vec<u64> {
+        let mut dead = Vec::new();
+        for conn in self.conns.iter().filter(|conn| {
+            conn.tier == ConnectionTier::TrustedLocal
+                && conn.mode == AttachMode::ReadWrite
+                && lease_live(conn.id)
+        }) {
+            let frame = DaemonFrame::RoomNotice {
+                text: text.to_owned(),
+            };
+            if conn.tx.try_send(frame).is_err() {
+                dead.push(conn.id);
+            }
+        }
+        dead
+    }
+}
+
+/// Run blocking room work on a worker; a worker that died answers [`RoomRefusal::Internal`].
+async fn on_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RoomRefusal> + Send + 'static,
+) -> Result<T, RoomRefusal> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or(Err(RoomRefusal::Internal))
 }
 
 /// Wait for the host's invites to change, then push what changed.
@@ -117,6 +144,7 @@ async fn invite_pump(
     let mut last_waiting = 0usize;
     let mut last_sent = Vec::new();
     let mut last_room = None;
+    let mut last_notice: Option<String> = None;
     while changes.changed().await.is_ok() {
         let Some(held) = host.upgrade() else { break };
         let session = conversation.lock().await.id.clone();
@@ -134,13 +162,21 @@ async fn invite_pump(
         // A change in the invites this host sent, or in what the room says, changes no card,
         // and an open door (the writer's or an observer's) still has to re-read the room: the
         // same cards and the same count go out again.
+        let notice = room.as_ref().and_then(|view| view.notice.clone());
+        let told = notice.clone().filter(|_| notice != last_notice);
+        last_notice = notice;
         let new_room = room != last_room;
         let new_cards = cards != last_cards || sent != last_sent || new_room;
         let new_waiting = waiting != last_waiting || new_room;
-        if !new_cards && !new_waiting {
+        if !new_cards && !new_waiting && told.is_none() {
             continue;
         }
         let mut registry = registry.lock().await;
+        if let Some(text) = told {
+            for id in registry.fanout_notice(&text, &lease_live) {
+                registry.remove(id);
+            }
+        }
         let dead = registry.fanout_invites(
             new_cards.then_some(cards.as_slice()),
             new_waiting.then_some(waiting),
@@ -177,13 +213,21 @@ impl AttachServer {
         host.bind_peers(Arc::new(WorkspacePeers {
             workspace: self.core.workspace.to_path_buf(),
         }));
+        host.bind_workspace(self.core.workspace.clone());
+        host.bind_artifacts(Arc::new(
+            crate::adapters::artifact::FileSystemArtifactStore::new(&self.core.workspace),
+        ));
         if self.shared_rooms.set(Arc::clone(&host)).is_err() {
             return false;
         }
-        // The model's way to speak in a room: bound now, offered only while the switch is on.
-        let tool = Arc::new(crate::adapters::shared_room::RoomTool::new());
-        tool.bind_host(Arc::clone(&host));
-        self.core.bind_room_tool(tool);
+        // The model's ways to speak and to work in a room: bound now, offered only while the
+        // switch is on.
+        let say = Arc::new(crate::adapters::shared_room::RoomTool::new());
+        say.bind_host(Arc::clone(&host));
+        self.core.bind_room_tool(say);
+        let work = Arc::new(crate::adapters::shared_room::WorkTool::new());
+        work.bind_host(Arc::clone(&host));
+        self.core.bind_work_tool(work);
         self.start_invite_pump(&host);
         self.start_room_wake(&host);
         true
@@ -243,6 +287,12 @@ impl AttachServer {
                 };
                 let outcome = self.create_room(conn_id, mode, tier, ask).await;
                 DaemonFrame::CreateRoomResult { outcome }
+            }
+            ClientFrame::RoomAct {
+                action: RoomAction::ReadBody { contribution },
+            } => {
+                self.read_body_frame(conn_id, mode, tier, contribution)
+                    .await
             }
             ClientFrame::RoomAct { action } => DaemonFrame::RoomResult {
                 outcome: self.room_act(conn_id, mode, tier, action).await,
@@ -329,6 +379,25 @@ impl AttachServer {
             Err(reason) => return refused(reason),
         };
         let session = self.conversation.lock().await.id.clone();
+        // The body of a contribution is fetched in the background and cancelled without
+        // touching the record; neither is an act in the room.
+        match action {
+            RoomAction::Fetch { contribution } => {
+                let view =
+                    on_blocking(move || host.start_fetch(&lease, &session, &contribution)).await;
+                return view.map_or_else(refused, |view| RoomOutcome::View {
+                    view: Box::new(view),
+                });
+            }
+            RoomAction::CancelFetch { contribution } => {
+                let view =
+                    on_blocking(move || host.cancel_fetch(&lease, &session, &contribution)).await;
+                return view.map_or_else(refused, |view| RoomOutcome::View {
+                    view: Box::new(view),
+                });
+            }
+            _ => {}
+        }
         let host_for_push = Arc::clone(&host);
         match tokio::task::spawn_blocking(move || host.apply(&lease, &session, action)).await {
             Ok(Ok(view)) => {
@@ -405,6 +474,32 @@ impl AttachServer {
                     Err(_) => refused(RoomRefusal::Internal),
                 }
             }
+        }
+    }
+
+    /// Read the verified body of one contribution for the writer's reader.
+    async fn read_body_frame(
+        &self,
+        conn_id: u64,
+        mode: AttachMode,
+        tier: ConnectionTier,
+        contribution: crate::adapters::shared_room::EntryHash,
+    ) -> DaemonFrame {
+        let refused = |reason| DaemonFrame::RoomResult {
+            outcome: RoomOutcome::Refused { reason },
+        };
+        let (lease, host) = match self.room_writer(conn_id, mode, tier) {
+            Ok(held) => held,
+            Err(reason) => return refused(reason),
+        };
+        let session = self.conversation.lock().await.id.clone();
+        match on_blocking(move || host.read_contribution(&lease, &session, &contribution)).await {
+            Ok(read) => DaemonFrame::RoomBody {
+                contribution,
+                text: read.text,
+                truncated: read.truncated,
+            },
+            Err(reason) => refused(reason),
         }
     }
 

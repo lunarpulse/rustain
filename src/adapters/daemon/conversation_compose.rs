@@ -101,6 +101,7 @@ pub(super) fn compose(
     workspace: &Path,
     transport: Arc<dyn PeerTransport>,
     secret_key: [u8; 32],
+    lanes: Arc<crate::adapters::rap::FeedLanes>,
 ) -> Option<Composed> {
     let loaded = ConversationPolicy::load_selection(&deps.selection, workspace);
     for notice in &loaded.notices {
@@ -197,6 +198,7 @@ pub(super) fn compose(
         host.clone() as Arc<dyn ConversationHost>,
         wall,
         attempts,
+        lanes,
     );
     let wire = Arc::new(ConversationWire::new(
         host.clone() as Arc<dyn ConversationHost>,

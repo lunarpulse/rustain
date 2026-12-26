@@ -50,7 +50,16 @@ pub mod mcp_admission;
 mod pidfile;
 #[cfg(all(unix, feature = "p2p"))]
 mod room_compose;
-// Inert (story 26.4 split): no production caller until DF-26-4-PEER-PROJECTION.
+#[cfg(all(unix, feature = "p2p"))]
+mod share_compose;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_reader;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_say;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_serve;
+// Story 26.4: the share feed reads the transcript through `project_rows`; the counts and the
+// rest of the view are for the slices that serve decisions.
 #[cfg(unix)]
 #[allow(dead_code)]
 mod peer_session_projection;
@@ -1556,6 +1565,9 @@ async fn compose_p2p_listener(
         }
     }
 
+    // One position per peer for every kind of frame this host sends it: the receiver admits
+    // them in one chain.
+    let feeds = handler.feeds();
     let ingress = std::sync::Arc::new(crate::adapters::iroh::IrohPeerIngress::new(
         transport.clone(),
         handler,
@@ -1563,12 +1575,14 @@ async fn compose_p2p_listener(
     )?);
     // Default off: with no policy enabling it nothing is composed and the ingress binds no
     // conversation front door, so every conversation frame is refused as before.
+    let share_server = conversation.map(|deps| deps.server.clone());
     let conversation = conversation.and_then(|deps| {
         conversation_compose::compose(
             deps,
             workspace,
             transport.clone() as std::sync::Arc<dyn PeerTransport>,
             transport_secret_key,
+            std::sync::Arc::clone(&feeds),
         )
     });
     let conversation_link = conversation.as_ref().map(|composed| composed.link.clone());
@@ -1588,10 +1602,32 @@ async fn compose_p2p_listener(
                 crate::infrastructure::runtime::peer_bridge::IrohRoomTransport(transport.clone()),
             ),
             signer,
+            std::sync::Arc::clone(&feeds),
         )
         .await;
         if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {
             tracing::warn!("shared rooms were already bound to this ingress");
+        }
+    }
+    // Default off: guest links ride the paired conversation, so they are composed only where
+    // it was, and the ingress serves a share frame only through the host that does.
+    if let (Some(server), Some(link)) = (share_server, conversation_link.clone()) {
+        let signer = crate::adapters::rap::AgentSigner::from_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&transport_secret_key),
+        );
+        let authority = std::sync::Arc::new(server::WorkspaceGrantAuthority::new(
+            workspace.to_path_buf(),
+        ));
+        if let Some(composed) = share_compose::compose(
+            &server,
+            workspace,
+            signer,
+            transport.clone() as std::sync::Arc<dyn PeerTransport>,
+            authority,
+            link,
+        ) && !ingress.bind_shares(composed.local, composed.host)
+        {
+            tracing::warn!("guest links were already bound to this ingress");
         }
     }
     let owned = transport.clone();

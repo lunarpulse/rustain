@@ -75,10 +75,14 @@ use crate::infrastructure::runtime::turn_driver::{TurnDriver, TurnViewState, Use
 
 // The attached key front door lives in its own file but is a child of this
 // module so it can use the private team/approval/surface machinery.
+#[path = "attach_conversation.rs"]
+mod attach_conversation;
 #[path = "attach_keys.rs"]
 pub(super) mod attach_keys;
 #[path = "attach_room.rs"]
 pub(super) mod attach_room;
+#[path = "attach_share.rs"]
+pub(super) mod attach_share;
 
 // Story 26.7: the decision port a try-it run answers through; inert in every other client.
 #[path = "attach_replay.rs"]
@@ -1310,6 +1314,12 @@ impl crate::adapters::tui::pair_ui::PairControl for AttachedPairControl {
     fn poll(&mut self) -> Option<Option<crate::domain::models::PairView>> {
         None
     }
+
+    fn watch(&mut self, link: &str) -> bool {
+        let link = crate::adapters::share::LinkText::from_pasted(link.to_owned());
+        let action = crate::adapters::daemon::protocol::ShareAction::Open { link };
+        self.frames.send(ClientFrame::ShareAct { action }).is_ok()
+    }
 }
 
 fn attached_notice_badges(
@@ -2328,6 +2338,7 @@ pub async fn run_attached(
                 &attach_info,
             );
             attached_chrome.room.paint(f, &state);
+            attach_share::paint(f, &state);
         });
         if rendered.is_some() {
             after_attached_draw(&mut state, drawn.is_ok());
@@ -2398,7 +2409,9 @@ pub async fn run_attached(
                     }
                 }
                 Some(Ok(Event::Paste(text))) => {
-                    if attached_chrome.room.paste(&mut state, &frame_tx, &text) {
+                    if attached_chrome.room.paste(&mut state, &frame_tx, &text)
+                        || attach_share::paste(&mut state, &text)
+                    {
                         continue;
                     }
                     let pending = false;
@@ -2419,18 +2432,13 @@ pub async fn run_attached(
             },
             Wake::Frame(frame) => {
                 match frame {
-                        Ok(Some(DaemonFrame::PairState { view })) => {
-                            crate::adapters::tui::pair_ui::on_state(&mut state, view);
-                        }
-                        Ok(Some(DaemonFrame::PairNotice { waiting })) => {
-                            crate::adapters::tui::pair_ui::on_notice(&mut state, waiting);
-                        }
-                        // Story 26.3 — the paired conversation's answers to this writer.
-                        Ok(Some(DaemonFrame::HeldPeerMessages { outcome })) => {
-                            crate::adapters::tui::conversation_ui::on_held(&mut state, outcome);
-                        }
-                        Ok(Some(DaemonFrame::PeerOwnerResult { outcome })) => {
-                            crate::adapters::tui::conversation_ui::on_owner(&mut state, outcome);
+                        // The pairing's and the paired conversation's answers to this writer.
+                        Ok(Some(frame @ (DaemonFrame::PairState { .. }
+                        | DaemonFrame::PairNotice { .. }
+                        | DaemonFrame::HeldPeerMessages { .. }
+                        | DaemonFrame::PeerOwnerResult { .. }
+                        | DaemonFrame::SessionsResult { .. }))) => {
+                            attach_conversation::route_conversation_frame(&mut state, frame);
                         }
                         Ok(Some(DaemonFrame::PeerRowOperation(operation))) => {
                             let refresh_item = state.thread_inspector.as_ref().is_some_and(|inspector| {
@@ -2498,20 +2506,6 @@ pub async fn run_attached(
                             notifications::warning(&mut state, NoticeSource::Model, text);
                         } else {
                             notifications::info(&mut state, NoticeSource::Model, text);
-                        }
-                        state.needs_redraw = true;
-                    }
-                    Ok(Some(DaemonFrame::SessionsResult { outcome })) => {
-                        // The sends read this client's own front door asked for is followed
-                        // there; any other answer is the operator's `/sessions`, shown as text.
-                        if !crate::adapters::tui::conversation_ui::on_sessions(&mut state, &outcome) {
-                            let (refused, text) =
-                                crate::adapters::daemon::attach_sessions::outcome_text(&outcome);
-                            if refused {
-                                notifications::warning(&mut state, NoticeSource::Session, text);
-                            } else {
-                                notifications::info(&mut state, NoticeSource::Session, text);
-                            }
                         }
                         state.needs_redraw = true;
                     }
@@ -2587,6 +2581,9 @@ pub async fn run_attached(
                     }
                     Ok(Some(frame)) if attach_room::is_room_frame(&frame) => {
                         attached_chrome.room.apply(&mut state, &frame_tx, &frame);
+                    }
+                    Ok(Some(frame)) if attach_share::is_share_frame(&frame) => {
+                        attach_share::apply(&mut state, &frame_tx, &frame);
                     }
                     // AttachAck/History are not expected post-handshake; ignore.
                     Ok(Some(_)) => {}

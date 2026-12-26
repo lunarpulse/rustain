@@ -156,7 +156,12 @@ async fn keep(
                 tool_use_id: &request.id,
                 tool_name: &request.tool_name,
                 is_error,
-                origin_tainted: *provenance == ProvenanceTag::SelfOriginated,
+                origin_tainted: *provenance == ProvenanceTag::SelfOriginated
+                    || crate::domain::models::tool_output::result_taints_context(
+                        &request.tool_name,
+                        &request.input,
+                        is_error,
+                    ),
                 body,
             },
         )

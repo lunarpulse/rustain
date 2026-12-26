@@ -846,6 +846,7 @@ impl AttachServer {
                 .await
                 .begin_turn(cancellable.then_some(&cancel)),
         };
+        self.share_turn(cancellable.then_some(generation.0)).await;
         // Whatever way this turn ends, its generation is then reported ended.
         let _ended = GenerationEnd {
             server: self,
@@ -876,6 +877,9 @@ impl AttachServer {
         }
         let result = result.map(|_| ());
         let settled = self.registry.lock().await.end_turn(generation);
+        if settled.is_some() {
+            self.share_turn(None).await;
+        }
         // This generation is over: a steer bound to it that never rode a request starts
         // a wake of its own instead of waiting for a turn that no longer exists.
         if let Some(session) = self.conversation_session.get() {
@@ -1156,6 +1160,7 @@ impl AttachServer {
     }
 }
 
+mod guest;
 #[cfg(test)]
 mod tests;
 

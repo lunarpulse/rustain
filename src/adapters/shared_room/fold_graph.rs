@@ -16,9 +16,10 @@ use std::sync::OnceLock;
 
 use super::fold::VerifiedSet;
 use super::object::{
-    ChatBody, ChatBodyV2, CloseProposalBody, CoopBody, EntryHash, FeedKey, InviteBody, JoinBody,
-    MediatorBody, RefusedBody, RemoveBody, SuccessionBody, SummaryBody, TermsBody, VerifiedEntry,
-    WakeBody,
+    ChatBody, ChatBodyV2, ChatBodyV5, CloseProposalBody, ContributionBody, CoopBody,
+    DiscussionCloseBody, EntryHash, FeedKey, InviteBody, ItemBody, JoinBody, MediatorBody,
+    MediatorBodyV5, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody, TakeBody,
+    TermsBody, VerifiedEntry, WakeBody,
 };
 use super::profile::{Kind, Profile};
 
@@ -32,9 +33,17 @@ pub(super) enum Body {
     Terms(TermsBody),
     Refused(RefusedBody),
     Chat(ChatBody),
-    /// A chat of a profile with addressing: it names members and may answer a message.
-    ChatTalk(ChatBodyV2),
+    /// A chat of a profile with addressing: it names members and may answer a message. In a
+    /// profile with items it may belong to one item's discussion.
+    ChatTalk(ChatBodyV5),
     Mediator(MediatorBody),
+    /// A `mediator` of a profile with items that names one item.
+    ItemMediator(MediatorBodyV5),
+    Item(ItemBody),
+    Take(TakeBody),
+    Release(ReleaseBody),
+    Contribution(ContributionBody),
+    DiscussionClose(DiscussionCloseBody),
     Summary(SummaryBody),
     Proposal(CloseProposalBody),
     Wake(WakeBody),
@@ -55,10 +64,22 @@ impl Body {
             Kind::Remove => RemoveBody::from_value(body).ok().map(Self::Remove),
             Kind::Terms => TermsBody::from_value(body).ok().map(Self::Terms),
             Kind::Refused => RefusedBody::from_value(body).ok().map(Self::Refused),
-            Kind::Chat if profile.has(Kind::Mediator) => {
-                ChatBodyV2::from_value(body).ok().map(Self::ChatTalk)
+            Kind::Chat if profile.has(Kind::Item) => {
+                ChatBodyV5::from_value(body).ok().map(Self::ChatTalk)
             }
+            Kind::Chat if profile.has(Kind::Mediator) => ChatBodyV2::from_value(body)
+                .ok()
+                .map(|chat| Self::ChatTalk(chat.into())),
             Kind::Chat => ChatBody::from_value(body).ok().map(Self::Chat),
+            Kind::Mediator if profile.has(Kind::Item) => {
+                let chosen = MediatorBodyV5::from_value(body).ok()?;
+                Some(match chosen.item {
+                    None => Self::Mediator(MediatorBody {
+                        member: chosen.member,
+                    }),
+                    Some(_) => Self::ItemMediator(chosen),
+                })
+            }
             Kind::Mediator => MediatorBody::from_value(body).ok().map(Self::Mediator),
             Kind::Summary => SummaryBody::from_value(body).ok().map(Self::Summary),
             Kind::CloseProposal => CloseProposalBody::from_value(body).ok().map(Self::Proposal),
@@ -67,6 +88,15 @@ impl Body {
             Kind::CoopWithdraw => CoopBody::from_value(body).ok().map(Self::CoopWithdraw),
             Kind::Succession => SuccessionBody::from_value(body).ok().map(Self::Succession),
             Kind::Archive => Some(Self::Archive),
+            Kind::Item => ItemBody::from_value(body).ok().map(Self::Item),
+            Kind::Take => TakeBody::from_value(body).ok().map(Self::Take),
+            Kind::Release => ReleaseBody::from_value(body).ok().map(Self::Release),
+            Kind::Contribution => ContributionBody::from_value(body)
+                .ok()
+                .map(Self::Contribution),
+            Kind::DiscussionClose => DiscussionCloseBody::from_value(body)
+                .ok()
+                .map(Self::DiscussionClose),
         }
     }
 

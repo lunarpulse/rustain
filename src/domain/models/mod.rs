@@ -267,7 +267,7 @@ pub use peer_ticket::{
 #[allow(unused_imports)]
 pub use permission::{
     FileContextProvenance, FileOperation, LIST_SESSIONS_TOOL_NAME, PathAccessType, PermissionMode,
-    PlanApprovalOutcome, ROOM_TOOL_NAME, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk,
+    PlanApprovalOutcome, ROOM_TOOL_NAME, SEND_SESSION_MESSAGE_TOOL_NAME, ToolRisk, WORK_TOOL_NAME,
     risk_for_builtin,
 };
 #[allow(unused_imports)]

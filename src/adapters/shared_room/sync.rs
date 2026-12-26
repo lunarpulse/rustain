@@ -64,6 +64,7 @@ use tokio::sync::watch;
 use tokio_util::task::TaskTracker;
 
 use super::admission::RoomAuthority;
+use super::body::BodyAsk;
 use super::evidence::{HeadRef, VerifiedHeads, sign_heads, verify_heads};
 use super::fold::MemberState;
 use super::link::{Announced, Backoff, RoomLink, SEND_WAIT, SendError, ingest_all, serve_page};
@@ -206,8 +207,8 @@ fn earlier(soonest: &mut Option<Instant>, at: Instant) {
 
 /// The sync half of a host: its statements, its catch-ups and what it serves.
 pub struct RoomSync {
-    host: Arc<RoomHost>,
-    link: Arc<RoomLink>,
+    pub(super) host: Arc<RoomHost>,
+    pub(super) link: Arc<RoomLink>,
     local: PeerId,
     state: Mutex<State>,
     /// What this host has observed of each member's reach; read by surfaces only.
@@ -217,13 +218,15 @@ pub struct RoomSync {
     running: AtomicBool,
     /// Bumped to wake the loop; dropping the half ends the loop.
     wake: watch::Sender<u64>,
-    tasks: TaskTracker,
+    pub(super) tasks: TaskTracker,
+    /// The bodies going out: one per (room, asker); see `body.rs`.
+    pub(super) serving: Mutex<HashSet<(RoomId, PeerId)>>,
 }
 
 impl RoomSync {
     #[must_use]
     pub fn new(host: Arc<RoomHost>, link: Arc<RoomLink>) -> Arc<Self> {
-        Arc::new(Self {
+        let sync = Arc::new(Self {
             local: link.signer().identity().peer_id.clone(),
             running: AtomicBool::new(host.rooms_enabled()),
             host,
@@ -232,7 +235,14 @@ impl RoomSync {
             presence: Arc::new(Presence::new()),
             wake: watch::channel(0).0,
             tasks: TaskTracker::new(),
-        })
+            serving: Mutex::new(HashSet::new()),
+        });
+        // The host asks for bodies through this half, which owns the link; held weakly, so the
+        // two never keep each other alive.
+        let held: Weak<Self> = Arc::downgrade(&sync);
+        let ask: Weak<dyn BodyAsk> = held;
+        sync.host.bind_body_ask(ask);
+        sync
     }
 
     /// What this host has observed of the members' reach: for the surfaces that show it.

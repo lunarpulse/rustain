@@ -194,8 +194,9 @@ pub enum PasteKind {
     /// A pair link, or anything that carries a pair marker. It is **never**
     /// inserted, logged or echoed; the Pair front door reads it.
     Pair(PasteSecret),
-    /// A pasted view link (`/watch`): a pointer, never a silent reroute.
-    WatchLink,
+    /// A pasted guest link (`rustain://watch/...`): never inserted, logged or echoed; the
+    /// share door reads it, and the composer never sees it.
+    WatchLink(PasteSecret),
 }
 
 const PAIR_PREFIXES: [&str; 2] = ["rustain-pair-", "rustain://pair/"];
@@ -227,10 +228,13 @@ pub fn classify_paste(text: &str) -> PasteKind {
         let end = tail.find(ends_link).unwrap_or(tail.len());
         return PasteKind::Pair(PasteSecret(tail[..end].to_owned()));
     }
-    if text.contains(WATCH_PREFIX) {
-        PasteKind::WatchLink
-    } else {
-        PasteKind::Ordinary
+    match text.find(WATCH_PREFIX) {
+        Some(start) => {
+            let tail = &text[start..];
+            let end = tail.find(ends_link).unwrap_or(tail.len());
+            PasteKind::WatchLink(PasteSecret(tail[..end].to_owned()))
+        }
+        None => PasteKind::Ordinary,
     }
 }
 
@@ -459,7 +463,24 @@ mod tests {
             !shown.contains("aa.bb") && shown.contains("********"),
             "{shown}"
         );
-        assert_eq!(classify_paste("rustain://watch/abc"), PasteKind::WatchLink);
+        let watched = |text: &str| match classify_paste(text) {
+            PasteKind::WatchLink(secret) => Some(secret.expose().to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            watched("rustain://watch/abc").as_deref(),
+            Some("rustain://watch/abc")
+        );
+        assert_eq!(
+            watched("look: <rustain://watch/v1.a.b.c>, ok").as_deref(),
+            Some("rustain://watch/v1.a.b.c"),
+            "beside other words only the link is taken"
+        );
+        let shown = format!("{:?}", classify_paste("rustain://watch/v1.a.b.c"));
+        assert!(
+            !shown.contains("v1.a.b.c") && shown.contains("********"),
+            "{shown}"
+        );
         for ordinary in ["", "hello", "pair the two hosts", "```\nfn main() {}\n```"] {
             assert_eq!(
                 classify_paste(ordinary),

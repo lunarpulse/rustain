@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use super::room_input::*;
 use crate::adapters::provider::request_evidence::Witness;
 use crate::adapters::shared_room::{
-    Actor, Budget, EntryHash, Hash32, MemberDescriptor, RoomId, WakeClass,
+    Actor, Budget, EntryHash, Hash32, MAX_SHARED_BODY_BYTES, MemberDescriptor, RoomId, WakeClass,
 };
 use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
 
@@ -198,7 +198,9 @@ fn held_context_and_selected_text_are_labelled_and_counted() {
             earlier("docs", "I tried the cache"),
             earlier("dev", "first"),
         ],
+        discussion: vec![],
         other_items: 3,
+        older: 0,
     };
     let block = named_block(
         &input("q"),
@@ -222,6 +224,171 @@ fn held_context_and_selected_text_are_labelled_and_counted() {
             .note
             .contains("2 message(s) whose text this host has not fetched")
     );
+}
+
+#[test]
+fn a_contribution_block_says_so_and_counts_the_contributions_it_did_not_list() {
+    let held = Held {
+        title: "Fix the build".to_owned(),
+        contributions: vec![earlier("docs", "C4f2a (note, 12 bytes): the cache")],
+        discussion: vec![],
+        other_items: 1,
+        older: 5,
+    };
+    let block = contribution_block(
+        &input("C9b3c (patch, 900 bytes): a fix"),
+        &Context {
+            held: Some(held),
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(
+        block
+            .text
+            .contains("A contribution was added to an item of a shared room that you hold."),
+        "{}",
+        block.text
+    );
+    assert!(block.text.contains("[contributed by dev (operator Kira)"));
+    assert!(block.text.contains("| contribution "));
+    assert!(!block.text.contains("You were named"));
+    assert!(block.text.contains("| C9b3c (patch, 900 bytes): a fix"));
+    assert!(
+        block
+            .note
+            .contains("5 earlier message(s) beyond the 8 KiB window"),
+        "{}",
+        block.note
+    );
+    assert!(block.note.contains("1 other item(s)"));
+}
+
+#[test]
+fn the_items_own_discussion_rides_the_held_block_newest_first_in_the_same_window_and_counted() {
+    let held = Held {
+        title: "Fix the build".to_owned(),
+        contributions: vec![earlier("docs", &"c".repeat(6_000))],
+        discussion: vec![
+            earlier("newest", &"n".repeat(3_000)),
+            earlier("oldest", "o"),
+        ],
+        other_items: 0,
+        older: 2,
+    };
+    let block = named_block(
+        &input("q"),
+        &Context {
+            held: Some(held),
+            discussion: vec![earlier("chain", "the reply chain")],
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(
+        block.text.contains("[contribution from docs"),
+        "{}",
+        block.text
+    );
+    assert!(
+        !block.text.contains("[item message from newest"),
+        "the contribution took the window first; a message that does not fit is left out whole"
+    );
+    // The 2 messages of the item that did not fit (a message that does not fit ends the list)
+    // and the 2 the lists never held.
+    assert!(
+        block
+            .note
+            .contains("4 earlier message(s) beyond the 8 KiB window"),
+        "{}",
+        block.note
+    );
+
+    let roomy = Held {
+        title: "Fix the build".to_owned(),
+        contributions: vec![],
+        discussion: vec![earlier("newest", "later"), earlier("oldest", "first")],
+        other_items: 0,
+        older: 0,
+    };
+    let block = named_block(
+        &input("q"),
+        &Context {
+            held: Some(roomy),
+            ..Context::default()
+        },
+        MARKER,
+    );
+    let newest = block.text.find("[item message from newest").unwrap();
+    let oldest = block.text.find("[item message from oldest").unwrap();
+    assert!(newest < oldest, "newest first");
+    assert!(
+        block
+            .note
+            .contains("0 earlier message(s) beyond the 8 KiB window")
+    );
+}
+
+#[test]
+fn a_shared_body_has_a_window_of_its_own_and_an_unfit_one_is_counted() {
+    let body = |text: &str| Earlier {
+        entry: None,
+        sender: sender("docs", "Mina"),
+        text: format!("body of contribution C9b3c:\n{text}"),
+    };
+    // A 30 KiB body is far above the 8 KiB window of messages and still rides, whole, with the
+    // selected messages around it untouched.
+    let long = "a line of the report\n".repeat(1_500);
+    let block = named_block(
+        &input("q"),
+        &Context {
+            selected: vec![earlier("dev", "a selected message")],
+            shared: vec![body(&long), body("short")],
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(
+        block.text.contains("[shared body from docs"),
+        "{}",
+        block.text
+    );
+    assert!(
+        block
+            .text
+            .contains("| body of contribution C9b3c:\n| a line of the report\n")
+    );
+    assert!(block.text.contains("| short\n"));
+    assert!(
+        block
+            .text
+            .contains("[message selected by the operator from dev")
+    );
+    assert!(
+        block
+            .note
+            .contains("0 selected message(s) beyond their window")
+    );
+
+    // One that cannot fit even there is left out whole, and the note counts it.
+    let huge = "x\n".repeat(2 * MAX_SHARED_BODY_BYTES);
+    let block = named_block(
+        &input("q"),
+        &Context {
+            shared: vec![body(&huge)],
+            ..Context::default()
+        },
+        MARKER,
+    );
+    assert!(!block.text.contains("[shared body"), "{}", block.text);
+    assert!(
+        block
+            .note
+            .contains("1 selected message(s) beyond their window"),
+        "{}",
+        block.note
+    );
+    assert!(block.rendered().ends_with(&block.note));
 }
 
 struct Probe {

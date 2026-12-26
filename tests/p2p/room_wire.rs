@@ -1396,3 +1396,7 @@ fn room_wire_fixtures_hold() {
 // The room after its creator (Story 28.8) is captured in a directory of its own.
 #[path = "room_wire_outlives.rs"]
 mod outlives_capture;
+
+// The work of the room (Story 28.3) is captured in a directory of its own.
+#[path = "room_wire_items.rs"]
+mod items_capture;

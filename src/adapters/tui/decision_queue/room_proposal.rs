@@ -1,19 +1,23 @@
 //! A mediator's proposal to close a discussion, as a Needs-you card (Story 28.2).
 //!
 //! The card exists on the host of the one who opened the discussion, and on no other: the
-//! proposal is in every member's record, but only the opener's operator is asked. In this
-//! version the card can only wait (`Later`): closing a discussion is not built yet, so nothing
-//! on it decides anything and nothing was changed. The mediator's words are another member's
-//! text: they go through the door's inert filter, behind a `│ ` gutter.
+//! proposal is in every member's record, but only the opener's operator is asked. For the
+//! discussion of an item the operator answers: `y` closes it, `n` keeps it open, and either way
+//! the room sees what was decided. A discussion that belongs to no item has nothing to close:
+//! its card can only wait (`Later`). The mediator's words are another member's text: they go
+//! through the door's inert filter, behind a `│ ` gutter.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::room::{close, esc_key, key_command};
 use super::{
     Arrival, DecisionDraft, DecisionKey, DecisionKind, DecisionSubject, NO_LONGER_PENDING, Raised,
     raise, withdraw_key,
 };
 use crate::adapters::shared_room::EntryHash;
+use crate::adapters::tui::keymap::Context;
+use crate::adapters::tui::keymap::table_room::RoomCmd;
 use crate::adapters::tui::notifications::{self, NoticeSource};
 use crate::adapters::tui::room_door::{ProposalFacts, wrap, wrap_hanging};
 use crate::adapters::tui::state::TuiState;
@@ -82,6 +86,50 @@ pub(super) fn sync(state: &mut TuiState) {
     }
 }
 
+/// The rail of the card: the two answers when the discussion belongs to an item, else only
+/// the way out that decides nothing.
+pub(super) fn rail(answerable: bool) -> Vec<(String, &'static str)> {
+    if answerable {
+        vec![
+            (key_command(Context::RoomsOn, RoomCmd::Confirm), "Close it"),
+            (key_command(Context::RoomsOn, RoomCmd::Keep), "Keep open"),
+            (esc_key(), "Later"),
+        ]
+    } else {
+        vec![(esc_key(), "Later")]
+    }
+}
+
+/// `y` closes the discussion and `n` keeps it open: one frame, sent once, and the card goes.
+pub(super) fn on_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
+    let Some(DecisionSubject::RoomProposal(payload)) =
+        state.decisions.item(key).map(|item| item.subject.clone())
+    else {
+        return;
+    };
+    let kept = match cmd {
+        RoomCmd::Confirm => false,
+        RoomCmd::Keep => true,
+        _ => return,
+    };
+    let Some(item) = payload.facts.item else {
+        notifications::info(
+            state,
+            NoticeSource::System,
+            "This discussion belongs to no item, so it cannot be closed or kept open from here."
+                .to_owned(),
+        );
+        return;
+    };
+    if !state.rooms.can_act() {
+        return;
+    }
+    state
+        .rooms
+        .answer_discussion(item, payload.facts.entry, kept);
+    close(state, key);
+}
+
 /// The words of the card at `width` cells.
 pub(crate) fn lines(
     payload: &RoomProposalPayload,
@@ -112,10 +160,23 @@ pub(crate) fn lines(
         width,
     ));
     rows.push(String::new());
-    rows.extend(wrap(
-        "Closing a discussion is not in this version of the room, so this card can only wait. Nothing was changed.",
-        width,
-    ));
+    if facts.item.is_some() {
+        rows.extend(wrap(
+            "If you close it: nobody can add chat to it. The item stays as it is, and its holder can still post a contribution.",
+            width,
+        ));
+        rows.extend(wrap(
+            "If you keep it open: the room sees that you kept it open.",
+            width,
+        ));
+        rows.push(String::new());
+        rows.extend(wrap("Actions become live 500 ms after first paint.", width));
+    } else {
+        rows.extend(wrap(
+            "This discussion belongs to no item, so there is nothing to close here. The card can only wait. Nothing was changed.",
+            width,
+        ));
+    }
     let normal = Style::default().fg(theme.colors.fg_primary);
     let head = normal.add_modifier(Modifier::BOLD);
     rows.into_iter()

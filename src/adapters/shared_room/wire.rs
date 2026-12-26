@@ -40,6 +40,7 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 
 use super::object::{Budget, EntryHash, FeedKey, Hash32, MAX_LABEL_BYTES, RoomId, check_label};
+use super::product::{MAX_CHUNK_BYTES, MAX_PRODUCT_BYTES};
 use super::profile::{
     Kind, MAX_DEPS, MAX_ENTRY_BYTES, MAX_FEED_ENTRIES, MAX_NAME_BYTES, MAX_TOPIC_BYTES, Profile,
 };
@@ -67,6 +68,16 @@ const MAX_CHANGED_TERMS: usize = 4;
 pub const MAX_ROSTER: usize = 16;
 /// The frame text, before anything in it is read.
 pub const MAX_LINK_BODY_BYTES: usize = 1024 * 1024;
+/// The frame text of a `body` frame: one chunk as base64url and the few bytes around it. A
+/// chunk is the largest thing a frame carries, so it has a bound of its own; every other
+/// operation keeps [`MAX_LINK_BODY_BYTES`].
+pub const MAX_BODY_FRAME_BYTES: usize = encoded_len(MAX_CHUNK_BYTES) + 4 * 1024;
+/// Chunks of one body: the product bound over the chunk bound, and one more for the last, short
+/// chunk of a body that is not a whole number of chunks.
+pub const MAX_BODY_CHUNKS: u32 = (MAX_PRODUCT_BYTES / MAX_CHUNK_BYTES as u64) as u32 + 1;
+/// How every `body` frame text begins: the keys of a frame are sorted and `op` is the first. A
+/// frame text that does not begin so is bound by [`MAX_LINK_BODY_BYTES`] whatever it holds.
+const BODY_FRAME_PREFIX: &str = "{\"op\":{\"body\":";
 /// Life of a link frame, in wall milliseconds.
 pub const LINK_FRAME_TTL_MS: i64 = 60_000;
 /// Last segment of the sender id of every link frame, rooted at the sender's own `PeerId`.
@@ -167,6 +178,8 @@ pub enum LinkRefusal {
     TooLarge,
     /// A landing of this very proof is under way on the receiving host.
     Busy,
+    /// The producer holds no body of that hash to give this member.
+    UnknownBody,
     /// A class this build does not know. Decoded only, never sent.
     Unclassified,
 }
@@ -183,6 +196,7 @@ impl LinkRefusal {
             Self::Malformed => "malformed",
             Self::TooLarge => "too_large",
             Self::Busy => "busy",
+            Self::UnknownBody => "unknown_body",
             Self::Unclassified => "unclassified",
         }
     }
@@ -198,6 +212,7 @@ impl LinkRefusal {
             Self::Malformed,
             Self::TooLarge,
             Self::Busy,
+            Self::UnknownBody,
         ]
         .into_iter()
         .find(|class| class.token() == token)
@@ -491,6 +506,20 @@ pub enum RoomOp {
     },
     Push {
         entries: Vec<ObjectBytes>,
+    },
+    /// Ask the producer of a contribution for its body, by the hash the marker names. Only in
+    /// rooms of a profile that has contributions. The reply is a token; the body comes back as
+    /// `Body` frames, as history comes back as `Entries`.
+    Fetch {
+        hash: Hash32,
+    },
+    /// One chunk of a body, answering a `Fetch`: chunks 0, 1, 2, … in order, the last marked.
+    /// At most [`MAX_CHUNK_BYTES`] of bytes; empty only for the last chunk.
+    Body {
+        hash: Hash32,
+        seq: u32,
+        last: bool,
+        bytes: Vec<u8>,
     },
 }
 
@@ -865,6 +894,51 @@ fn decode_join_result(mut args: Fields<'_>) -> Result<RoomOp, LinkError> {
     Ok(RoomOp::JoinResult { invite, outcome })
 }
 
+/// Whether rooms of `version` have contributions, and so bodies to fetch.
+pub(super) fn bodies_known(version: u16) -> bool {
+    Profile::for_genesis(version).is_ok_and(|profile| profile.has(Kind::Contribution))
+}
+
+fn decode_fetch(mut args: Fields<'_>) -> Result<RoomOp, LinkError> {
+    let hash: Hash32 = leaf(args.take("hash")?)?;
+    args.finish()?;
+    Ok(RoomOp::Fetch { hash })
+}
+
+fn decode_body(mut args: Fields<'_>) -> Result<RoomOp, LinkError> {
+    let hash: Hash32 = leaf(args.take("hash")?)?;
+    let seq: u32 = leaf(args.take("seq")?)?;
+    let last: bool = leaf(args.take("last")?)?;
+    let raw = args.take("bytes")?;
+    args.finish()?;
+    // The declared length is judged before the text is read, and the decoded length after.
+    if raw.get().len() > encoded_len(MAX_CHUNK_BYTES) + 2 {
+        return Err(LinkError::ObjectTooLarge);
+    }
+    let text: &str = leaf(raw)?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|_| LinkError::Malformed)?;
+    check_chunk(seq, last, &bytes)?;
+    Ok(RoomOp::Body {
+        hash,
+        seq,
+        last,
+        bytes,
+    })
+}
+
+/// The rule of one chunk, for the decoder and the encoder alike.
+fn check_chunk(seq: u32, last: bool, bytes: &[u8]) -> Result<(), LinkError> {
+    if bytes.len() > MAX_CHUNK_BYTES {
+        return Err(LinkError::ObjectTooLarge);
+    }
+    if seq >= MAX_BODY_CHUNKS || (bytes.is_empty() && !last) {
+        return Err(LinkError::Malformed);
+    }
+    Ok(())
+}
+
 /// Whether rooms of `version` can be archived and so ended: the profiles that may say
 /// `ended` in an invite void.
 fn knows_archive(version: u16) -> bool {
@@ -878,8 +952,11 @@ fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, Link
         1 => named.items.remove(0),
         _ => return Err(LinkError::TwoOperations),
     };
-    // The name is read before the arguments, so an unknown operation costs nothing more.
-    if !OPERATIONS.contains(&name.as_str()) {
+    // The name is read before the arguments, so an unknown operation costs nothing more. The
+    // two body operations are unknown to a room whose profile has no contributions.
+    if !OPERATIONS.contains(&name.as_str())
+        || (matches!(name.as_str(), "fetch" | "body") && !bodies_known(version))
+    {
         return Err(LinkError::UnknownOperation);
     }
     let mut args = parse_fields(args.get())?;
@@ -946,13 +1023,15 @@ fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, Link
             }
             RoomOp::Push { entries }
         }
+        "fetch" => decode_fetch(args)?,
+        "body" => decode_body(args)?,
         _ => return Err(LinkError::UnknownOperation),
     };
     Ok(op)
 }
 
-/// The closed set of operation names of room protocol version 1.
-const OPERATIONS: [&str; 8] = [
+/// The closed set of operation names.
+const OPERATIONS: [&str; 10] = [
     "invite",
     "invite_void",
     "answer",
@@ -961,6 +1040,8 @@ const OPERATIONS: [&str; 8] = [
     "pull",
     "entries",
     "push",
+    "fetch",
+    "body",
 ];
 
 /// Decode the link frame of a verified hop addressed to `local`.
@@ -999,7 +1080,12 @@ pub fn decode_link_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkE
 }
 
 fn decode_text(text: &str, local: &PeerId) -> Result<RoomRequest, LinkError> {
-    if text.len() > MAX_LINK_BODY_BYTES {
+    let bound = if text.starts_with(BODY_FRAME_PREFIX) {
+        MAX_BODY_FRAME_BYTES
+    } else {
+        MAX_LINK_BODY_BYTES
+    };
+    if text.len() > bound {
         return Err(LinkError::Oversized);
     }
     let mut fields = parse_fields(text)?;
@@ -1264,6 +1350,24 @@ impl RoomOp {
                     json!({ "entries": objects_value(entries, &mut ByteBudget(MAX_PAGE_BYTES))? }),
                 )
             }
+            Self::Fetch { hash } => ("fetch", json!({ "hash": hash })),
+            Self::Body {
+                hash,
+                seq,
+                last,
+                bytes,
+            } => {
+                check_chunk(*seq, *last, bytes)?;
+                (
+                    "body",
+                    json!({
+                        "hash": hash,
+                        "seq": seq,
+                        "last": last,
+                        "bytes": URL_SAFE_NO_PAD.encode(bytes),
+                    }),
+                )
+            }
         };
         let mut op = Map::new();
         op.insert(name.to_owned(), args);
@@ -1282,6 +1386,11 @@ impl RoomRequest {
         if Profile::for_genesis(self.version).is_err() {
             return Err(LinkError::UnsupportedVersion);
         }
+        if matches!(self.op, RoomOp::Fetch { .. } | RoomOp::Body { .. })
+            && !bodies_known(self.version)
+        {
+            return Err(LinkError::UnknownOperation);
+        }
         let frame = json!({
             "v": self.version,
             "room": self.room,
@@ -1289,7 +1398,12 @@ impl RoomRequest {
             "op": self.op.to_value(&self.room)?,
         });
         let text = serde_json::to_string(&frame).map_err(|_| LinkError::Malformed)?;
-        if text.len() > MAX_LINK_BODY_BYTES {
+        let bound = if matches!(self.op, RoomOp::Body { .. }) {
+            MAX_BODY_FRAME_BYTES
+        } else {
+            MAX_LINK_BODY_BYTES
+        };
+        if text.len() > bound {
             return Err(LinkError::Oversized);
         }
         Ok(text)

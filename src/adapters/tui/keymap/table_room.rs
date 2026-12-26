@@ -75,6 +75,14 @@ pub enum RoomCmd {
     Coop,
     /// `a`: the actions of the room, each with the reason it cannot be used now.
     Actions,
+    /// `w`: open or fold the Work block.
+    Work,
+    /// `p`: post an item to the room (the creator, or the mediator).
+    PostItem,
+    /// `R`: release the item your agent holds, after a second press.
+    Release,
+    /// `M`: name the selected member mediator, for the room or for one item.
+    Mediator,
     /// A printable character typed into a form field.
     Char(char),
     /// `Backspace` in a form field.
@@ -169,6 +177,10 @@ pub const ROWS: &[Binding] = &[
     d(&[Key::Char('L')], RoomCmd::Leave, "Leave").avail(writer_only).does("Leave the room after a confirmation; a creator names a successor first, or none (the room is archived), and in a room of an older version cannot leave"),
     d(&[Key::Char('x')], RoomCmd::Remove, "Remove").avail(writer_only).does("Remove the selected member after a confirmation (the creator or a co-operator)"),
     d(&[Key::Char('o')], RoomCmd::Coop, "Co-operator").avail(writer_only).does("Make the selected member a co-operator, or withdraw the role (the creator only)"),
+    d(&[Key::Char('w')], RoomCmd::Work, "Work items").does("Open or fold the work items: each item with its domain, its state and its holder. There is no Take key: an agent takes by itself"),
+    d(&[Key::Char('p')], RoomCmd::PostItem, "Post item").avail(writer_only).does("Post an item to the room: a domain and a title of at most 100 bytes (the creator, or the mediator)"),
+    d(&[Key::Char('R')], RoomCmd::Release, "Release").avail(writer_only).does("Release the item your agent holds: the first press asks, the second one releases it; the item is open again and its discussion and contributions stay"),
+    d(&[Key::Char('M')], RoomCmd::Mediator, "Mediator").avail(writer_only).does("Name the selected member mediator of the room; from the work items, first pick the item the naming is for (the creator only)"),
     d(&[Key::Char('a')], RoomCmd::Actions, "Actions").does("List what can be done in the room, with the reason for each thing that cannot be done now"),
     d(&[Key::Char('u')], RoomCmd::Share, "Share").avail(writer_only).does("Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share"),
     d(&[Key::Char('W')], RoomCmd::Withdraw, "Withdraw").avail(writer_only).does("Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm"),

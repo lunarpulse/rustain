@@ -52,7 +52,7 @@ use super::wire::{
     EncodeError, FeedWant, LinkRefusal, MAX_PAGE_BYTES, MAX_PAGE_OBJECTS, ObjectBytes, Pull,
     RoomOp, RoomReply, RoomRequest, encode_link,
 };
-use crate::adapters::rap::{AgentSigner, entry_hash};
+use crate::adapters::rap::{AgentSigner, FeedLanes, entry_hash};
 use crate::domain::clock::Clock;
 use crate::domain::models::{
     AgentEnvelope, FeedPosition, FrameOutcome, FrameRefusal, FrameVerdict, PeerId,
@@ -303,8 +303,9 @@ pub struct RoomLink {
     enabled: Switch,
     clock: Arc<dyn Clock>,
     wait: Duration,
-    /// The position each destination expects next in this host's frame feed.
-    lanes: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<FeedPosition>>>>,
+    /// The position each destination expects next in this host's frame feed, shared with every
+    /// other sender of frames to the same peer.
+    lanes: Arc<FeedLanes>,
     heads: Mutex<HashMap<(RoomId, PeerId), HeadSlot>>,
     /// The pages going out: one per (room, asker), at most `page_cap` over all of them.
     pages: Mutex<HashMap<(RoomId, PeerId), PageSlot>>,
@@ -329,11 +330,19 @@ impl RoomLink {
             enabled,
             clock,
             wait,
-            lanes: Mutex::new(HashMap::new()),
+            lanes: Arc::new(FeedLanes::default()),
             heads: Mutex::new(HashMap::new()),
             pages: Mutex::new(HashMap::new()),
             page_cap: MAX_PAGES_IN_FLIGHT,
         }
+    }
+
+    /// Sign against the feed positions every other sender of frames to the same peers uses,
+    /// not against positions of this link's own: the receiver admits all of them in one chain.
+    #[must_use]
+    pub fn with_lanes(mut self, lanes: Arc<FeedLanes>) -> Self {
+        self.lanes = lanes;
+        self
     }
 
     #[cfg(test)]
@@ -546,12 +555,7 @@ impl RoomLink {
     }
 
     fn lane(&self, peer: &PeerId) -> Arc<tokio::sync::Mutex<FeedPosition>> {
-        Arc::clone(
-            self.lanes
-                .lock()
-                .entry(peer.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(FeedPosition::start()))),
-        )
+        self.lanes.lane(peer)
     }
 
     async fn exchange(
@@ -852,6 +856,13 @@ impl RoomOps for StoreOps {
                     }
                     RoomOp::Pull(pull) => self.sync.serve(room, version, from, pull).await,
                     RoomOp::Heads { statement } => self.sync.on_heads(from, room, statement).await,
+                    RoomOp::Fetch { hash } => self.sync.on_fetch(from, room, version, hash).await,
+                    RoomOp::Body {
+                        hash,
+                        seq,
+                        last,
+                        bytes,
+                    } => self.sync.on_body(from, room, hash, seq, last, bytes).await,
                     _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
                 }
             }

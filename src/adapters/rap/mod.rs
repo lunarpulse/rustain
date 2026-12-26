@@ -1,5 +1,6 @@
 mod conversation;
 mod conversation_tool;
+pub mod feed_lanes;
 mod key_store;
 mod peer_delivery;
 mod topic;
@@ -17,6 +18,7 @@ pub use conversation::{
 pub use conversation_tool::{
     CONVERSATION_TOOL_NAME, ConversationTool, PeerDirectory, WorkspacePeerDirectory,
 };
+pub use feed_lanes::FeedLanes;
 pub use key_store::{IdentityKeyStore, KeyStoreError};
 pub use peer_delivery::{
     FrameSettlement, MAX_PEER_MESSAGE_BYTES, PeerDeliveryError, TOPIC_FRAME_TTL_MS,

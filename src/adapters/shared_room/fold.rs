@@ -23,8 +23,10 @@
 //!    the three causal cases of AD-2802: in the past of the invalidating entry it stays valid,
 //!    concurrent with it it is void, after it it is void because the membership ended. A
 //!    rejoin is a new join and so a new feed; it never revives the old one.
-//! 5. **Talk.** In a profile with addressing, who may speak, the mediator, summaries, close
-//!    proposals and wake evidence are judged last (see `fold_talk.rs`); a version 1 room has none.
+//! 5. **Talk and work.** In a profile with addressing, who may speak, the mediator, summaries,
+//!    close proposals and wake evidence are judged last (see `fold_talk.rs`); in a profile with
+//!    items, so are the items, takes, releases, contributions and discussions
+//!    (`fold_items.rs`). A version 1 room has none.
 //!
 //! `refused` entries are collected as evidence and never feed back into any of the steps above.
 
@@ -42,8 +44,11 @@ use super::object::{
 use super::profile::{Kind, Profile};
 use crate::domain::models::PeerId;
 
+#[path = "fold_items.rs"]
+mod items;
 #[path = "fold_talk.rs"]
 mod talk;
+pub use items::{CloseReason, Concern, Contribution, DiscussionState, Item, ItemState};
 pub use talk::{CloseProposal, Summary, Wake};
 
 /// Why an object cannot join a [`VerifiedSet`].
@@ -290,6 +295,26 @@ pub enum VoidReason {
     Archived,
     /// A `succession` that names the creator itself or someone who is not a current member.
     NotSuccessor,
+    /// A `take` by an agent whose declared domain is not the item's.
+    WrongDomain,
+    /// A `release` by anyone but the holder its epoch has.
+    NotHolder,
+    /// A `take` concurrent with the winning take of its epoch and with a higher entry hash.
+    TakeLost { winner: EntryHash },
+    /// A `take` that has the winning take of its epoch in its causal past.
+    TakeAfterWinner,
+    /// A message, or a position, whose item's discussion is closed in its causal past.
+    DiscussionClosed,
+    /// An entry that names no valid item in its causal past.
+    UnknownItem,
+    /// A position by an agent that no valid chat of the item named.
+    NotNamedHere,
+    /// A contribution of a non-holder that is not a position.
+    ProductMismatch,
+    /// A contribution that supersedes nothing of the same item and author in its past.
+    BadSupersedes,
+    /// A `discussion_close` by anyone but the item's opener.
+    NotOpener,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.
@@ -387,6 +412,8 @@ pub struct Post {
     pub names: Vec<PeerId>,
     /// The message this one answers; `None` for a version 1 chat.
     pub reply_to: Option<EntryHash>,
+    /// The item whose discussion the message belongs to; `None` for the room's.
+    pub item: Option<EntryHash>,
     pub status: EntryStatus,
 }
 
@@ -874,6 +901,7 @@ pub(super) fn fold_with(
                 text: text.to_owned(),
                 names: names.to_vec(),
                 reply_to,
+                item: talk::chat_item(&this.body),
                 status: verdict[node],
             });
         }

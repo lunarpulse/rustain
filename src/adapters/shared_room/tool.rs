@@ -63,8 +63,14 @@ struct Call {
     names: Vec<String>,
     reply_to: Option<EntryHash>,
     covers: Vec<EntryHash>,
-    discussion: Option<EntryHash>,
+    discussion: Option<Discussion>,
     note: Option<String>,
+}
+
+/// The discussion a proposal is about: a message's id, or the label of an item (`#4f2a`).
+enum Discussion {
+    Message(EntryHash),
+    Item(String),
 }
 
 impl Call {
@@ -93,7 +99,13 @@ impl Call {
             .map(|value| hash_field(&value, "reply_to"))
             .transpose()?;
         let discussion = string("discussion")?
-            .map(|value| hash_field(&value, "discussion"))
+            .map(|value| {
+                if value.trim_start().starts_with('#') {
+                    Ok(Discussion::Item(value))
+                } else {
+                    hash_field(&value, "discussion").map(Discussion::Message)
+                }
+            })
             .transpose()?;
         let note = string("note")?;
         let mut list = |name: &str| -> Result<Vec<String>, ToolError> {
@@ -181,7 +193,7 @@ impl RoomTool {
                             "maxItems": MAX_NAMES,
                             "description": "summary: ids of the messages it covers"
                         },
-                        "discussion": { "type": "string", "description": "proposal: id of the discussion's first message" },
+                        "discussion": { "type": "string", "description": "proposal: id of the discussion's first message, or the label of the item (such as #4f2a) whose discussion it is" },
                         "note": { "type": "string", "description": "proposal: why it can close" }
                     },
                     "additionalProperties": false
@@ -282,9 +294,15 @@ fn say(host: &RoomHost, session: &str, call: Call) -> Result<EntryHash, Refused>
             covers: call.covers,
         },
         "proposal" => AgentSay::Proposal {
-            discussion: call
+            discussion: match call
                 .discussion
-                .ok_or_else(|| Refused::Tool("a proposal needs a discussion.".to_owned()))?,
+                .ok_or_else(|| Refused::Tool("a proposal needs a discussion.".to_owned()))?
+            {
+                Discussion::Message(entry) => entry,
+                Discussion::Item(label) => {
+                    super::work_tool::item_by_label(host, session, &label).map_err(Refused::Tool)?
+                }
+            },
             note: call.note,
         },
         _ => {

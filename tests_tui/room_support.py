@@ -220,24 +220,25 @@ def create_room(tui, name: str, topic: str, budget: str, limit: str, invite=()):
             type_into(tui, count)
         tui.send(TAB)
     # Now on the picker: pick each wanted agent, walking down the rows.
-    wanted = list(invite)
+    wanted_all = list(invite)
+    picked = not wanted_all
     time.sleep(0.4)
     for _ in range(4):
         tui.send("\x1b[A")  # to the first agent, whatever the cursor was
         time.sleep(0.1)
     time.sleep(0.3)
-    for _ in range(8):
+    for _ in range(14 if wanted_all else 0):
+        time.sleep(0.4)
         screen = _screen_of(tui)
         row = next((line for line in screen.splitlines() if "> [" in line), "")
-        for alias in list(wanted):
-            if alias in row and "[ ]" in row:
-                tui.send(" ")
-                wanted.remove(alias)
-        if not wanted:
+        picked = f"Create and invite {len(wanted_all)}" in flat(screen)
+        if picked:
             break
-        tui.send(DOWN)
-        time.sleep(0.2)
-    assert not wanted, f"agents never picked: {wanted}\n{_screen_of(tui)}"
+        if any(alias in row and "[ ]" in row for alias in wanted_all):
+            tui.send(" ")
+        else:
+            tui.send(DOWN)
+    assert picked, f"agents never picked: {wanted_all}\n{_screen_of(tui)}"
 
 
 def submit_form(tui):

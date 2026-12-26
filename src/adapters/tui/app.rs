@@ -1262,7 +1262,9 @@ fn execute(
         | CommandId::Mission(_)
         | CommandId::Conversation(_)
         | CommandId::Tour(_)
-        | CommandId::Room(_) => InputAction::Consumed,
+        | CommandId::Room(_)
+        | CommandId::Share(_)
+        | CommandId::Reader(_) => InputAction::Consumed,
     })
 }
 

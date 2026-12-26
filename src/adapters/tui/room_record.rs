@@ -13,8 +13,9 @@
 //! a card that folds or a record that grows leaves them on the same entry.
 
 use crate::adapters::shared_room::{
-    Actor, EntryHash, EntryKind, MemberOutcome, MemberStateView, MemberView, OutcomeView,
-    PhaseView, PostKind, PostView, RefusalReason, RoomView, VoidWhy, WakeClass,
+    Actor, BodyState, ContributionView, EntryHash, EntryKind, MemberOutcome, MemberStateView,
+    MemberView, OutcomeView, PhaseView, PostKind, PostView, Product, RefusalReason, RoomView,
+    VoidWhy, WakeClass,
 };
 use crate::adapters::tui::keymap::{KeyHints, RoomCmd};
 use crate::adapters::tui::text_geometry as geom;
@@ -32,6 +33,31 @@ pub enum EntryKey {
     Card,
     /// One post of the record.
     Post(EntryHash),
+    /// One contribution of the record (Story 28.3).
+    Contribution(EntryHash),
+}
+
+/// One entry of the record in time order: a post, or a contribution marker.
+#[derive(Clone, Copy)]
+enum Tl<'a> {
+    Post(&'a PostView),
+    Work(&'a ContributionView),
+}
+
+impl Tl<'_> {
+    fn at_ms(&self) -> u64 {
+        match self {
+            Tl::Post(post) => post.at_ms,
+            Tl::Work(work) => work.at_ms,
+        }
+    }
+
+    fn key(&self) -> EntryKey {
+        match self {
+            Tl::Post(post) => EntryKey::Post(post.entry),
+            Tl::Work(work) => EntryKey::Contribution(work.entry),
+        }
+    }
 }
 
 /// Which way the selection moves.
@@ -54,6 +80,8 @@ pub struct RoomCursor {
     shared: Vec<EntryHash>,
     /// The namings of this host's agent the reader has been told of and left behind.
     seen_named: Vec<EntryHash>,
+    /// The bodies this client asked for and when (wall ms): what a `Fetching` line counts from.
+    fetching: Vec<(EntryHash, u64)>,
     /// The posts the reader had in front of it when it last left the room; `None` before the
     /// first look.
     looked: Option<Vec<EntryHash>>,
@@ -91,6 +119,23 @@ impl RoomCursor {
         view.posts.iter().collect()
     }
 
+    /// The record in time order: the posts as the host gives them, the contributions placed by
+    /// their own time among them (a contribution first when the times are equal).
+    fn timeline(view: &RoomView) -> Vec<Tl<'_>> {
+        let mut work: Vec<&ContributionView> = view.contributions.iter().collect();
+        work.sort_by_key(|each| (each.at_ms, each.entry));
+        let mut work = work.into_iter().peekable();
+        let mut out = Vec::with_capacity(view.posts.len() + view.contributions.len());
+        for post in &view.posts {
+            while let Some(each) = work.next_if(|each| each.at_ms <= post.at_ms) {
+                out.push(Tl::Work(each));
+            }
+            out.push(Tl::Post(post));
+        }
+        out.extend(work.map(Tl::Work));
+        out
+    }
+
     fn catch(&self, view: &RoomView) -> Option<Catch> {
         let total = view.posts.len();
         match &self.looked {
@@ -122,12 +167,48 @@ impl RoomCursor {
                 return keys;
             }
         }
-        keys.extend(
-            Self::ordered(view)
-                .into_iter()
-                .map(|post| EntryKey::Post(post.entry)),
-        );
+        keys.extend(Self::timeline(view).iter().map(Tl::key));
         keys
+    }
+
+    /// Select `key` if the record has it. False otherwise.
+    pub fn select_entry(&mut self, view: &RoomView, key: &EntryKey) -> bool {
+        let entries = self.entries(view);
+        let Some(at) = entries.iter().position(|each| each == key) else {
+            return false;
+        };
+        self.at = at;
+        self.selected = Some(key.clone());
+        true
+    }
+
+    /// The contribution the selection is on, if it is one.
+    #[must_use]
+    pub fn selected_contribution<'a>(&self, view: &'a RoomView) -> Option<&'a ContributionView> {
+        let Some(EntryKey::Contribution(entry)) = self.current(view) else {
+            return None;
+        };
+        view.contributions.iter().find(|each| each.entry == entry)
+    }
+
+    /// The body of `entry` was asked for at `now_ms`.
+    pub fn start_fetch(&mut self, entry: EntryHash, now_ms: u64) {
+        self.fetching.retain(|(held, _)| *held != entry);
+        self.fetching.push((entry, now_ms));
+    }
+
+    /// The body of `entry` is no longer being waited for.
+    pub fn stop_fetch(&mut self, entry: &EntryHash) {
+        self.fetching.retain(|(held, _)| held != entry);
+    }
+
+    /// When the body of `entry` was asked for, if it is still being waited for.
+    #[must_use]
+    pub fn fetch_started(&self, entry: &EntryHash) -> Option<u64> {
+        self.fetching
+            .iter()
+            .find(|(held, _)| held == entry)
+            .map(|(_, at)| *at)
     }
 
     /// Where the selection is now: the chosen entry while it exists, else the entry that took
@@ -219,7 +300,7 @@ impl RoomCursor {
                 .into_iter()
                 .filter(|each| *each == entry)
                 .collect(),
-            None => Vec::new(),
+            Some(EntryKey::Contribution(_)) | None => Vec::new(),
         }
     }
 
@@ -300,7 +381,7 @@ fn shown(c: char) -> char {
 
 /// The lines of a body: line breaks split it, a tab is two spaces, every other control is shown
 /// as its symbol.
-fn body_lines(text: &str) -> Vec<String> {
+pub(crate) fn body_lines(text: &str) -> Vec<String> {
     text.replace("\r\n", "\n")
         .split('\n')
         .map(|line| {
@@ -391,19 +472,28 @@ pub(crate) fn name_of(view: &RoomView, peer: &PeerId) -> String {
 /// knows of it (`you`, `creator`, `introduced`, `former member`). All of it is the sender's own
 /// word except the tags, which are the record's.
 pub(crate) fn label_of(view: &RoomView, post: &PostView) -> String {
-    let Some(member) = find(view, &post.author) else {
-        let name = post
-            .agent_name
-            .as_deref()
-            .map_or_else(|| "an agent".to_owned(), declared);
-        let operator = post
-            .operator_label
-            .as_deref()
-            .map_or_else(|| "unknown".to_owned(), declared);
+    label_for(
+        view,
+        &post.author,
+        post.agent_name.as_deref(),
+        post.operator_label.as_deref(),
+    )
+}
+
+/// [`label_of`] for any author: `agent` and `operator` are what a non-member declared.
+pub(crate) fn label_for(
+    view: &RoomView,
+    author: &PeerId,
+    agent: Option<&str>,
+    operator: Option<&str>,
+) -> String {
+    let Some(member) = find(view, author) else {
+        let name = agent.map_or_else(|| "an agent".to_owned(), declared);
+        let operator = operator.map_or_else(|| "unknown".to_owned(), declared);
         return format!("{name} ({operator})");
     };
     let name = member_name(member);
-    if post.author == view.you {
+    if *author == view.you {
         return format!("{name} (you)");
     }
     let mut tags = vec![declared(&member.operator_label)];
@@ -438,6 +528,7 @@ fn summaries_of(view: &RoomView) -> Vec<EntryHash> {
 fn as_mediator(view: &RoomView, post: &PostView) -> bool {
     match post.kind {
         PostKind::Summary | PostKind::Proposal => true,
+        PostKind::Answer => false,
         PostKind::Chat => {
             post.actor == Actor::Agent
                 && post.names.is_empty()
@@ -468,6 +559,17 @@ fn header_words(view: &RoomView, post: &PostView, offset_secs: i32) -> String {
         }
         PostKind::Chat => format!("{label} {}", target_of(view, post)),
         PostKind::Summary => format!("{label} as mediator: summary (not a decision)"),
+        PostKind::Answer => {
+            let item = post
+                .item
+                .and_then(|entry| view.items.iter().find(|held| held.entry == entry))
+                .map_or("an item", |held| held.label.as_str());
+            if post.text == "kept" {
+                format!("{label} kept the discussion on item {item} open")
+            } else {
+                format!("{label} closed the discussion on item {item}")
+            }
+        }
         PostKind::Proposal => {
             let what = post
                 .reply_to
@@ -510,8 +612,28 @@ pub fn proposals_for_me(view: &RoomView) -> Vec<&PostView> {
     view.posts
         .iter()
         .filter(|post| post.kind == PostKind::Proposal)
-        .filter(|post| discussion_root(view, post).is_some_and(|root| root.author == view.you))
+        .filter(|post| opened_by_me(view, post))
+        .filter(|post| !answered(view, post))
         .collect()
+}
+
+/// Whether this viewer opened the discussion a proposal is about: the item's opener, or the
+/// author of the root of the reply chain.
+fn opened_by_me(view: &RoomView, proposal: &PostView) -> bool {
+    if let Some(held) = proposal
+        .item
+        .and_then(|entry| view.items.iter().find(|held| held.entry == entry))
+    {
+        return held.opener == view.you;
+    }
+    discussion_root(view, proposal).is_some_and(|root| root.author == view.you)
+}
+
+/// Whether the opener answered the proposal, closing the discussion or keeping it open.
+fn answered(view: &RoomView, proposal: &PostView) -> bool {
+    view.posts
+        .iter()
+        .any(|post| post.kind == PostKind::Answer && post.reply_to == Some(proposal.entry))
 }
 
 /// Why the host gave a post no effect, in the creator's words.
@@ -626,10 +748,157 @@ fn details(view: &RoomView, post: &PostView) -> Vec<String> {
     rows
 }
 
+/// The rows of one post: header, text, the host-written lines under it, and its Details.
+fn post_rows(
+    rows: &mut Vec<String>,
+    view: &RoomView,
+    post: &PostView,
+    cursor: &RoomCursor,
+    marker: &str,
+    width: usize,
+) {
+    let (_, time) = date_and_time(post.at_ms, cursor.offset_secs);
+    rows.push(format!(
+        "{marker}{time}  {}",
+        header_words(view, post, cursor.offset_secs)
+    ));
+    let open = cursor.details.contains(&post.entry);
+    push_body(
+        rows,
+        &post.text,
+        if open { BODY_ROWS_OPEN } else { BODY_ROWS },
+        open,
+        width,
+    );
+    if post.kind == PostKind::Proposal {
+        rows.push("  This is a recommendation only. It closes nothing.".to_owned());
+    }
+    if let Some(line) = outcomes(view, post) {
+        rows.push(format!("  {line}"));
+    }
+    if open {
+        for line in details(view, post) {
+            rows.push(format!("    {line}"));
+        }
+    }
+}
+
+/// The text of an entry in `│ ` rows, at most `limit` of them, and what the cut says.
+fn push_body(rows: &mut Vec<String>, text: &str, limit: usize, open: bool, width: usize) {
+    let mut taken = 0usize;
+    let mut cut = 0usize;
+    for line in &body_lines(text) {
+        let mut pieces = geom::wrap_hard(line, width.saturating_sub(4).max(8));
+        if pieces.is_empty() {
+            pieces.push("");
+        }
+        for piece in pieces {
+            if taken < limit {
+                rows.push(format!("  │ {piece}"));
+                taken += 1;
+            } else {
+                cut += 1;
+            }
+        }
+    }
+    if cut > 0 {
+        rows.push(if open {
+            format!("  │ … {cut} more rows are not shown.")
+        } else {
+            format!("  │ … {cut} more rows. Details shows them.")
+        });
+    }
+}
+
+/// `report`, `patch`, `note` or `position`: what the product is.
+pub(crate) fn product_word(product: &Product) -> &'static str {
+    match product {
+        Product::Patch => "patch",
+        Product::Report => "report",
+        Product::Note => "note",
+        Product::Position => "position",
+    }
+}
+
+/// A size as the record says it: `512 B`, `18 KB`, `18 MB`.
+pub(crate) fn size_words(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{} MB", bytes.div_ceil(MB))
+    } else if bytes >= KB {
+        format!("{} KB", bytes.div_ceil(KB))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// How long a fetch is waited for before the line says it failed.
+pub(crate) const FETCH_PATIENCE_SECS: u64 = 20;
+
+/// The rows of one contribution: who put what on which item, its summary, and the one
+/// host-written line that says where its body stands.
+fn work_rows(
+    rows: &mut Vec<String>,
+    view: &RoomView,
+    work: &ContributionView,
+    cursor: &RoomCursor,
+    marker: &str,
+    now_ms: u64,
+    width: usize,
+) {
+    let (_, time) = date_and_time(work.at_ms, cursor.offset_secs);
+    let who = label_for(view, &work.author, None, None);
+    let later = if work.later { " (2nd)" } else { "" };
+    let conflicting = if work.conflicting {
+        ", conflicting"
+    } else {
+        ""
+    };
+    rows.push(format!(
+        "{marker}{time}  {who} contributed to {} ({}){later}{conflicting}",
+        declared(&work.item_label),
+        product_word(&work.product),
+    ));
+    push_body(rows, &work.summary, BODY_ROWS, false, width);
+    let producer = name_of(view, &work.author);
+    let size = size_words(work.size);
+    let started = cursor.fetch_started(&work.entry);
+    let line = match work.body {
+        BodyState::NotFetched => format!("body {size}, not fetched"),
+        BodyState::Fetching => {
+            let secs = started.map_or(0, |at| now_ms.saturating_sub(at) / 1000);
+            if secs >= FETCH_PATIENCE_SECS {
+                format!("Could not fetch: no answer from {producer} in {FETCH_PATIENCE_SECS} s.")
+            } else {
+                format!("Fetching from {producer}...  {secs}s")
+            }
+        }
+        BodyState::Matches => format!("Body matches its hash ({size})."),
+        BodyState::Unavailable => format!(
+            "now unavailable: {producer} is not reachable from here. Marker and summary stay."
+        ),
+        BodyState::Unsupported => format!(
+            "Body type not supported here: {} ({size})",
+            product_word(&work.product)
+        ),
+        BodyState::Mismatch => {
+            "Refused: the body does not match its hash. Nothing is shown.".to_owned()
+        }
+    };
+    rows.push(format!("  {line}"));
+}
+
 /// The record at `width` cells: the card, the posts in time order with their day lines, and
 /// the row where the selected entry's header is.
 #[must_use]
-pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usize) -> Record {
+pub fn record(
+    view: &RoomView,
+    cursor: &RoomCursor,
+    keys: &KeyHints,
+    now_ms: u64,
+    width: usize,
+) -> Record {
     let mut rows: Vec<String> = Vec::new();
     let mut focus = None;
     let mut end = None;
@@ -704,23 +973,23 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usiz
             return Record { rows, focus, end };
         }
     }
-    let ordered = RoomCursor::ordered(view);
-    if ordered.is_empty() {
+    let timeline = RoomCursor::timeline(view);
+    if timeline.is_empty() {
         rows.push("  No messages yet. Say something below.".to_owned());
     }
-    let dates: Vec<String> = ordered
+    let dates: Vec<String> = timeline
         .iter()
-        .map(|post| date_and_time(post.at_ms, cursor.offset_secs).0)
+        .map(|each| date_and_time(each.at_ms(), cursor.offset_secs).0)
         .collect();
     let spans_days = dates.windows(2).any(|pair| pair[0] != pair[1]);
     let first_fresh = match (catch, &cursor.looked) {
-        (Some(Catch::Away { .. }), Some(looked)) => ordered
+        (Some(Catch::Away { .. }), Some(looked)) => timeline
             .iter()
-            .position(|post| !looked.contains(&post.entry)),
+            .position(|each| matches!(each, Tl::Post(post) if !looked.contains(&post.entry))),
         _ => None,
     };
     let mut last_date: Option<&String> = None;
-    for (index, post) in ordered.iter().enumerate() {
+    for (index, each) in timeline.iter().enumerate() {
         if spans_days && last_date != Some(&dates[index]) {
             rows.push(format!("  ---- {} ----", dates[index]));
             last_date = Some(&dates[index]);
@@ -728,52 +997,13 @@ pub fn record(view: &RoomView, cursor: &RoomCursor, keys: &KeyHints, width: usiz
         if first_fresh == Some(index) {
             rows.push("  ---- new ----".to_owned());
         }
-        let key = EntryKey::Post(post.entry);
+        let key = each.key();
         if selected.as_ref() == Some(&key) {
             focus = Some(rows.len());
         }
-        let (_, time) = date_and_time(post.at_ms, cursor.offset_secs);
-        rows.push(format!(
-            "{}{time}  {}",
-            marker(&key),
-            header_words(view, post, cursor.offset_secs)
-        ));
-        let open = cursor.details.contains(&post.entry);
-        let lines = body_lines(&post.text);
-        let limit = if open { BODY_ROWS_OPEN } else { BODY_ROWS };
-        let mut taken = 0usize;
-        let mut cut = 0usize;
-        for line in &lines {
-            let mut pieces = geom::wrap_hard(line, width.saturating_sub(4).max(8));
-            if pieces.is_empty() {
-                pieces.push("");
-            }
-            for piece in pieces {
-                if taken < limit {
-                    rows.push(format!("  │ {piece}"));
-                    taken += 1;
-                } else {
-                    cut += 1;
-                }
-            }
-        }
-        if cut > 0 {
-            rows.push(if open {
-                format!("  │ … {cut} more rows are not shown.")
-            } else {
-                format!("  │ … {cut} more rows. Details shows them.")
-            });
-        }
-        if post.kind == PostKind::Proposal {
-            rows.push("  This is a recommendation only. It closes nothing.".to_owned());
-        }
-        if let Some(line) = outcomes(view, post) {
-            rows.push(format!("  {line}"));
-        }
-        if open {
-            for line in details(view, post) {
-                rows.push(format!("    {line}"));
-            }
+        match each {
+            Tl::Post(post) => post_rows(&mut rows, view, post, cursor, marker(&key), width),
+            Tl::Work(work) => work_rows(&mut rows, view, work, cursor, marker(&key), now_ms, width),
         }
         if selected.as_ref() == Some(&key) {
             end = Some(rows.len() - 1);

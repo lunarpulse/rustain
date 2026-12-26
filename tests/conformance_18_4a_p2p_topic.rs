@@ -1432,6 +1432,71 @@ impl PeerTransport for RecordingTransport {
     }
 }
 
+/// One feed per peer: the re-gossip to a member is signed at the position the host's other
+/// frames to that member (the conversation, the guest links, the rooms) left on the feed, because
+/// the member's receiver admits them all in one chain.
+#[tokio::test]
+async fn ac7_the_re_gossip_follows_the_position_other_frames_to_that_member_left() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path();
+    let host = receiver(workspace, &[11, 12]);
+    let peer_a = peer_of(11);
+    let peer_b = peer_of(12);
+    let f1 = sign_gossip(
+        &signer_of(11),
+        "t-lane",
+        1,
+        Vec::new(),
+        vec![mk_handle(1, &peer_a, "a founding handle")],
+        vec![],
+    );
+    assert!(accepted(&host, f1.clone(), &peer_a).await);
+    host.store
+        .grant_membership(&CorrelationId::new("t-lane"), &peer_b)
+        .await;
+    let transport = Arc::new(RecordingTransport {
+        gossiped: Mutex::new(Vec::new()),
+    });
+    assert!(
+        host.handler
+            .bind_topic_effects(rustain::adapters::rap::TopicEffects {
+                workspace: workspace.to_path_buf(),
+                transport: Arc::clone(&transport) as Arc<dyn PeerTransport>,
+                signer: signer_of(40),
+            })
+    );
+    // Other kinds of frame to B already took sequences 1 to 6 of this host's feed.
+    *host.handler.feeds().lane(&peer_b).lock().await = FeedPosition::advanced(6, vec![9; 32]);
+
+    let f2 = sign_gossip(
+        &signer_of(11),
+        "t-lane",
+        2,
+        entry_hash(&f1.header).expect("chain"),
+        vec![mk_handle(2, &peer_a, "a second handle")],
+        vec![],
+    );
+    assert!(accepted(&host, f2, &peer_a).await);
+
+    let gossiped = transport.gossiped.lock().await;
+    assert_eq!(gossiped.len(), 1);
+    assert_eq!(
+        gossiped[0].1.header.sequence, 7,
+        "signed at the next position of the one feed, not at a position of its own"
+    );
+    drop(gossiped);
+    assert_eq!(
+        host.handler
+            .feeds()
+            .lane(&peer_b)
+            .lock()
+            .await
+            .next_sequence,
+        8,
+        "and the position it took is the one every sender sees next"
+    );
+}
+
 #[tokio::test]
 async fn ac7_a_non_member_is_refused_and_never_advertised_the_hashes() {
     let dir = tempfile::tempdir().expect("tempdir");
