@@ -32,7 +32,7 @@ use thiserror::Error;
 
 use super::evidence::{Evidence, Link, VerifiedHeads};
 use super::fold_authority::{self as authority, Effect, InviteSlot, Walked};
-use super::fold_graph::{Body, Graph};
+use super::fold_graph::{Body, CREATOR_FEED, Graph};
 use super::object::{
     Actor, EntryHash, GenesisBody, Hash32, MemberDescriptor, RefusalReason, RoomId, Terms,
     VerifiedEntry,
@@ -654,7 +654,7 @@ pub(super) fn fold_with(
 ) -> (Projection, usize) {
     // A profile with co-operators has more than one authority holder; version 1 has the creator.
     let multi = profile.has(Kind::CoopAppoint);
-    let graph = Graph::build(set, profile, multi);
+    let graph = Graph::build(set, profile);
 
     // Stratum 1 to 3: the authority entries, walked in room order. An entry concurrent with an
     // invalidator that came later in the walk is found afterwards and the walk runs again.
@@ -718,6 +718,15 @@ pub(super) fn fold_with(
     // The last entry of each authority feed the fold judged: entries from a fork on are void and
     // free nothing.
     let horizon = |feed: usize| graph.fork[feed].map_or(u64::MAX, |(at, _)| at.saturating_sub(1));
+    // The feeds that can carry an authority entry: the creator's, or every admitted member's.
+    let authority_feeds: Vec<usize> = if multi {
+        walk.members
+            .iter()
+            .filter_map(|record| record.feed)
+            .collect()
+    } else {
+        vec![CREATOR_FEED]
+    };
     let members: Vec<Member> = walk
         .members
         .iter()
@@ -730,9 +739,11 @@ pub(super) fn fold_with(
                 && record.ended_by.is_none()
                 && !record.feed.is_some_and(|feed| {
                     leaves.ordinary[feed]
-                        || leaves.leave_reach[feed]
-                            .iter()
-                            .any(|(&authority, &first)| first <= horizon(authority))
+                        || authority_feeds.iter().any(|&authority| {
+                            leaves
+                                .first_seen(&graph, feed, authority)
+                                .is_some_and(|first| first <= horizon(authority))
+                        })
                 });
             let state = if let Some(&removal) = record.removed.first() {
                 MemberState::Removed {

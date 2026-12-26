@@ -106,6 +106,19 @@ impl Feed {
         kind: Kind,
         body: Value,
     ) -> Result<VerifiedEntry, ObjectError> {
+        let at_ms = self.last.as_ref().map_or(0, |prev| prev.entry().seq + 1) + 2;
+        self.try_build_at(at_ms, deps, actor, kind, body)
+    }
+
+    /// [`Self::try_build`] with the author's wall clock given: another clock is another hash.
+    pub(super) fn try_build_at(
+        &self,
+        at_ms: u64,
+        deps: &[&VerifiedEntry],
+        actor: Actor,
+        kind: Kind,
+        body: Value,
+    ) -> Result<VerifiedEntry, ObjectError> {
         let seq = self.last.as_ref().map_or(0, |prev| prev.entry().seq + 1);
         let mut hashes: Vec<EntryHash> = deps.iter().map(|dep| dep.hash()).collect();
         if seq == 0 {
@@ -124,12 +137,24 @@ impl Feed {
                 prev: self.last.as_ref().map(VerifiedEntry::hash),
                 deps: hashes,
                 actor,
-                at_ms: seq + 2,
+                at_ms,
                 kind,
                 body,
             },
         )?;
         Ok(verify_entry(signed.as_bytes()).expect("a signed entry verifies"))
+    }
+
+    /// [`Self::build`] signed at the author's clock `at_ms`.
+    pub(super) fn build_at(
+        &self,
+        at_ms: u64,
+        deps: &[&VerifiedEntry],
+        kind: Kind,
+        body: Value,
+    ) -> VerifiedEntry {
+        self.try_build_at(at_ms, deps, Actor::Operator, kind, body)
+            .expect("entry signs")
     }
 
     pub(super) fn build(&self, deps: &[&VerifiedEntry], kind: Kind, body: Value) -> VerifiedEntry {
@@ -457,10 +482,11 @@ fn a_join_by_an_appointed_co_operator_starts_a_feed_and_a_members_join_does_not(
         Arrival::Stored
     );
     ingest_all(&mut store, &[&zed_invite, &zed_join]);
-    assert!(matches!(
-        store.ingest(zed_first),
-        Err(StoreError::BadChain(_))
-    ));
+    // A host stores what is structurally valid; the join is void, so Zed is no member.
+    assert_eq!(
+        store.ingest(zed_first).expect("stored").arrival,
+        Arrival::Stored
+    );
 
     // The record agrees: Joon is a member through Mina's invite, Zed is not one.
     let projection = store.projected();

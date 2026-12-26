@@ -4,12 +4,15 @@
 //! does not know or whose causal past is not all held, puts the rest in one total room order that
 //! extends causality (ties by entry hash), and answers the one causal question every rule asks:
 //! "is entry X in the causal past of entry Y?" ([`Graph::seen_by`]). The answer comes from a
-//! `reach` table per authority feed: the lowest `seq` of that feed's entries that have the entry
-//! in their past. Version 1 has one authority feed, the creator's; a profile with co-operators
-//! and succession has one per feed that can carry an authority entry.
+//! `reach` table per feed: the lowest `seq` of that feed's entries that have the entry in their
+//! past. A table costs one cell per entry and is made when first asked for, and the fold asks
+//! only for feeds of memberships it admitted (at most `MAX_MEMBERSHIPS`), never for a feed a
+//! stranger started: what a room costs does not grow with the feeds a hostile member can start.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::sync::OnceLock;
 
 use super::fold::VerifiedSet;
 use super::object::{
@@ -91,10 +94,11 @@ pub(super) struct Graph<'a> {
     pub(super) order: Vec<usize>,
     /// Position of each node in `order`; `None` for one that is not projected.
     pub(super) pos: Vec<Option<usize>>,
-    /// For each authority feed: the lowest `seq` of that feed's entries that have the node in
-    /// their causal past, if any. Every causal question the fold asks is about an entry of an
-    /// authority feed, so one integer per entry and feed answers all of them.
-    pub(super) reach: BTreeMap<usize, Vec<Option<u64>>>,
+    /// For each feed, made when asked for ([`Self::table`]): the lowest `seq` of that feed's
+    /// entries that have the node in their causal past, if any.
+    tables: Vec<OnceLock<Vec<Option<u64>>>>,
+    prev: Vec<Option<usize>>,
+    deps: Vec<Vec<usize>>,
     /// The lowest `seq` at which each feed forked, and the two entries that prove it.
     pub(super) fork: Vec<Option<(u64, [EntryHash; 2])>>,
     /// The projected `leave` entries of member feeds, in room order.
@@ -103,9 +107,7 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    /// `multi` is whether the profile has more than one authority holder: then every feed that
-    /// carries an authority entry gets a `reach` table, not the creator's alone.
-    pub(super) fn build(set: &'a VerifiedSet, profile: Profile, multi: bool) -> Self {
+    pub(super) fn build(set: &'a VerifiedSet, profile: Profile) -> Self {
         let mut nodes: Vec<Node<'a>> = Vec::new();
         let mut by_hash = BTreeMap::new();
         let mut feeds = vec![set.genesis.feed_key()];
@@ -203,23 +205,6 @@ impl<'a> Graph<'a> {
         }
         excluded.sort();
 
-        // The first entry of each authority feed that sees each entry, found by walking room
-        // order backwards: every effect is done before its causes.
-        let mut authority_feeds = BTreeSet::new();
-        authority_feeds.insert(CREATOR_FEED);
-        if multi {
-            for node in &nodes {
-                // A feed that holds a `leave` needs the table too: whether the leave is the
-                // creator's is judged at its own position.
-                if node.body.is_authority() || matches!(node.body, Body::Leave) {
-                    authority_feeds.insert(node.feed);
-                }
-            }
-        }
-        let mut reach = BTreeMap::new();
-        for &feed in &authority_feeds {
-            reach.insert(feed, reach_of(feed, &nodes, &order, &prev, &deps));
-        }
         let width = feeds.len();
 
         // Forks: two projected entries in one slot. The lowest slot of a feed is where it
@@ -252,21 +237,37 @@ impl<'a> Graph<'a> {
             by_hash,
             order,
             pos,
-            reach,
+            tables: (0..width).map(|_| OnceLock::new()).collect(),
+            prev,
+            deps,
             fork,
             leaves,
             excluded,
         }
     }
 
+    /// The `reach` table of `feed`: for every projected node, the lowest `seq` of an entry of
+    /// `feed` that has it in its past (an entry has itself in its past). Ask only for the feed
+    /// of a membership the walk admitted.
+    pub(super) fn table(&self, feed: usize) -> &[Option<u64>] {
+        self.tables[feed]
+            .get_or_init(|| reach_of(feed, &self.nodes, &self.order, &self.prev, &self.deps))
+    }
+
     /// Whether `node` is in the causal past of `at`, `at` itself included. `at` is an entry of
-    /// an authority feed.
+    /// an admitted feed.
     pub(super) fn seen_by(&self, node: usize, at: usize) -> bool {
         let head = &self.nodes[at];
-        self.reach
-            .get(&head.feed)
-            .and_then(|reach| reach[node])
-            .is_some_and(|first| first <= head.seq)
+        self.table(head.feed)[node].is_some_and(|first| first <= head.seq)
+    }
+
+    /// How many tables were made: a test hook for the bound on what a fold costs.
+    #[cfg(test)]
+    pub(super) fn tables_made(&self) -> usize {
+        self.tables
+            .iter()
+            .filter(|table| table.get().is_some())
+            .count()
     }
 
     /// The other entry of the fork that voids `node`, when its feed forked at or before it.
@@ -316,12 +317,13 @@ fn reach_of(
 pub(super) struct LeaveIndex {
     /// The earliest `leave` of each member feed, on any branch: the entry a state names.
     pub(super) first_leave: Vec<Option<(u64, usize)>>,
-    /// For each member feed and authority feed: the lowest `reach` over every `leave` of the
-    /// member feed, the first entry of the authority feed that has any of them in its past.
-    pub(super) leave_reach: Vec<BTreeMap<usize, u64>>,
     /// Whether a member feed has a `leave` below its fork (or no fork): one every authority
     /// entry written from a copy that holds it cites, because `deps` name the chain's head.
     pub(super) ordinary: Vec<bool>,
+    /// The leaves that count, by member feed.
+    leaves_of: Vec<Vec<usize>>,
+    /// [`Self::first_seen`] answers, by member feed and authority feed.
+    seen: RefCell<BTreeMap<(usize, usize), Option<u64>>>,
 }
 
 impl LeaveIndex {
@@ -331,19 +333,14 @@ impl LeaveIndex {
     pub(super) fn build(graph: &Graph<'_>, ignored: &BTreeSet<usize>) -> Self {
         let width = graph.feeds.len();
         let mut first_leave: Vec<Option<(u64, usize)>> = vec![None; width];
-        let mut leave_reach: Vec<BTreeMap<usize, u64>> = vec![BTreeMap::new(); width];
+        let mut leaves_of: Vec<Vec<usize>> = vec![Vec::new(); width];
         let mut ordinary = vec![false; width];
         for &index in &graph.leaves {
             if ignored.contains(&index) {
                 continue;
             }
             let node = &graph.nodes[index];
-            for (&authority, reach) in &graph.reach {
-                if let Some(first) = reach[index] {
-                    let held = leave_reach[node.feed].entry(authority).or_insert(first);
-                    *held = (*held).min(first);
-                }
-            }
+            leaves_of[node.feed].push(index);
             if graph.fork[node.feed].is_none_or(|(at, _)| node.seq < at) {
                 ordinary[node.feed] = true;
             }
@@ -355,8 +352,31 @@ impl LeaveIndex {
         }
         Self {
             first_leave,
-            leave_reach,
             ordinary,
+            leaves_of,
+            seen: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// For a member feed and an admitted authority feed: the first entry (by `seq`) of the
+    /// authority feed that has any leave of the member feed in its causal past.
+    pub(super) fn first_seen(
+        &self,
+        graph: &Graph<'_>,
+        member_feed: usize,
+        authority_feed: usize,
+    ) -> Option<u64> {
+        if let Some(known) = self.seen.borrow().get(&(member_feed, authority_feed)) {
+            return *known;
+        }
+        let table = graph.table(authority_feed);
+        let first = self.leaves_of[member_feed]
+            .iter()
+            .filter_map(|&leave| table[leave])
+            .min();
+        self.seen
+            .borrow_mut()
+            .insert((member_feed, authority_feed), first);
+        first
     }
 }
