@@ -75,6 +75,8 @@ use crate::infrastructure::runtime::turn_driver::{TurnDriver, TurnViewState, Use
 
 // The attached key front door lives in its own file but is a child of this
 // module so it can use the private team/approval/surface machinery.
+#[path = "attach_conversation.rs"]
+mod attach_conversation;
 #[path = "attach_keys.rs"]
 pub(super) mod attach_keys;
 #[path = "attach_room.rs"]
@@ -2419,18 +2421,13 @@ pub async fn run_attached(
             },
             Wake::Frame(frame) => {
                 match frame {
-                        Ok(Some(DaemonFrame::PairState { view })) => {
-                            crate::adapters::tui::pair_ui::on_state(&mut state, view);
-                        }
-                        Ok(Some(DaemonFrame::PairNotice { waiting })) => {
-                            crate::adapters::tui::pair_ui::on_notice(&mut state, waiting);
-                        }
-                        // Story 26.3 — the paired conversation's answers to this writer.
-                        Ok(Some(DaemonFrame::HeldPeerMessages { outcome })) => {
-                            crate::adapters::tui::conversation_ui::on_held(&mut state, outcome);
-                        }
-                        Ok(Some(DaemonFrame::PeerOwnerResult { outcome })) => {
-                            crate::adapters::tui::conversation_ui::on_owner(&mut state, outcome);
+                        // The pairing's and the paired conversation's answers to this writer.
+                        Ok(Some(frame @ (DaemonFrame::PairState { .. }
+                        | DaemonFrame::PairNotice { .. }
+                        | DaemonFrame::HeldPeerMessages { .. }
+                        | DaemonFrame::PeerOwnerResult { .. }
+                        | DaemonFrame::SessionsResult { .. }))) => {
+                            attach_conversation::route_conversation_frame(&mut state, frame);
                         }
                         Ok(Some(DaemonFrame::PeerRowOperation(operation))) => {
                             let refresh_item = state.thread_inspector.as_ref().is_some_and(|inspector| {
@@ -2498,20 +2495,6 @@ pub async fn run_attached(
                             notifications::warning(&mut state, NoticeSource::Model, text);
                         } else {
                             notifications::info(&mut state, NoticeSource::Model, text);
-                        }
-                        state.needs_redraw = true;
-                    }
-                    Ok(Some(DaemonFrame::SessionsResult { outcome })) => {
-                        // The sends read this client's own front door asked for is followed
-                        // there; any other answer is the operator's `/sessions`, shown as text.
-                        if !crate::adapters::tui::conversation_ui::on_sessions(&mut state, &outcome) {
-                            let (refused, text) =
-                                crate::adapters::daemon::attach_sessions::outcome_text(&outcome);
-                            if refused {
-                                notifications::warning(&mut state, NoticeSource::Session, text);
-                            } else {
-                                notifications::info(&mut state, NoticeSource::Session, text);
-                            }
                         }
                         state.needs_redraw = true;
                     }

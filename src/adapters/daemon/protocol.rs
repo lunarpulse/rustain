@@ -93,7 +93,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// wake evidence, the mediator, the kind of each post and what the operator shares. A v21 peer
 /// on either side does not know them; the exact-match version makes the combination fail at
 /// the handshake. Local IPC only: no peer wire changes.
-pub const PROTOCOL_VERSION: u32 = 22;
+/// v23 is reserved for Story 28.8.
+/// v24 (Story 26.4): `ClientFrame::ShareAct`, `DaemonFrame::ShareResult` and
+/// `DaemonFrame::ShareReader`, the writer's controls over guest links and what the reader
+/// shows, with their types. A v22 peer on either side does not know them; the exact-match
+/// version makes the combination fail at the handshake. Local IPC only: the peer wire gains
+/// `MessageKind::Share`, which an older build refuses.
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -840,6 +846,12 @@ pub enum ClientFrame {
     /// moment of the change; a read needs TrustedLocal. The daemon resolves every session
     /// the frame names, never the client.
     SessionsAct { action: SessionsAction },
+    /// The writer's controls over guest links (Story 26.4): read the state, mint, revoke, open
+    /// a pasted link and, once open, say, stop and decide. A change needs TrustedLocal,
+    /// read-write **and** the connection that holds the writer lease, checked at dispatch and
+    /// again at the moment of the change. Every one is refused `Sharing is off.` until a later
+    /// slice serves it.
+    ShareAct { action: ShareAction },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
     /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
@@ -1458,6 +1470,195 @@ pub enum SessionsAction {
     AgentSends,
 }
 
+/// What the writer asks of guest links (Story 26.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShareAction {
+    /// Read the state: whether sharing is on, the grants, the open reader.
+    Status,
+    /// Turn sharing on or off in the operator's own settings.
+    Enable(bool),
+    /// Mint a link for `role`; `dialogs` only with `Control`. `audience` picks one paired host
+    /// by alias when several are eligible.
+    Mint {
+        role: crate::adapters::share::Role,
+        dialogs: bool,
+        audience: Option<String>,
+    },
+    /// End one link, by the id the list shows.
+    Revoke { link_id: String },
+    /// Open a pasted link: the daemon parses it, the text never reaches the composer.
+    Open {
+        link: crate::adapters::share::LinkText,
+    },
+    /// Resume the open reader after a break.
+    Resume,
+    /// Retry a first load that failed.
+    Retry,
+    /// Close the open reader.
+    Close,
+    /// Say something to the watched agent, through the paired conversation.
+    Send {
+        text: String,
+        mode: crate::domain::models::conversation_delivery::DeliveryMode,
+    },
+    /// Stop the turn the reader observed, and only that one.
+    Stop { turn: u64 },
+    /// Answer one offered dialog.
+    Decide {
+        decision: GuestDecisionRef,
+        outcome: crate::adapters::share::Decision,
+    },
+}
+
+/// Names one offered dialog: the request and the offer made for this holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestDecisionRef {
+    pub request_id: String,
+    pub offer_id: String,
+}
+
+/// Where one grant stands, as its issuer lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GrantState {
+    /// Minted, not claimed.
+    Waiting,
+    /// Claimed, its holder connected.
+    Active,
+    /// Claimed, its holder not connected now.
+    Disconnected,
+}
+
+/// One grant in the issuer's list: never the link or any secret of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantRow {
+    /// The first eight characters of the link id.
+    pub link_id: String,
+    pub role: crate::adapters::share::Role,
+    pub dialogs: bool,
+    /// The paired host's alias as the roster has it now.
+    pub audience: String,
+    pub state: GrantState,
+    pub age_ms: u64,
+}
+
+/// The answer to a [`ShareAction`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShareOutcome {
+    /// Refused, with the sentence to show.
+    Refused {
+        reason: String,
+    },
+    Status {
+        enabled: bool,
+        /// The roles this host mints and serves; empty until a slice turns one on.
+        roles: Vec<crate::adapters::share::Role>,
+        grants: Vec<GrantRow>,
+        /// Where this client's own reader stands, when one is open.
+        reader: Option<ReaderState>,
+    },
+    /// A link was minted. The only time its text is sent; it is shown once.
+    Minted {
+        link: crate::adapters::share::LinkText,
+        grant: GrantRow,
+    },
+    Revoked {
+        link_id: String,
+    },
+    /// Accepted: the effect shows as reader events.
+    Done,
+}
+
+/// Where the reader's first load or connection stands, in words the reader shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReaderState {
+    /// Waiting for the first answer.
+    Connecting {
+        waited_ms: u64,
+    },
+    /// The first load, with how many bytes of it have arrived.
+    Loading {
+        received: u64,
+    },
+    Live,
+    /// The connection broke; the reader keeps what it has and tries again. Never `Ended`.
+    Disconnected,
+    /// The first load failed, with its cause in words; `Retry` asks again.
+    Failed {
+        cause: String,
+    },
+    /// The issuer ended the grant: the old link opens nothing.
+    Ended {
+        why: crate::adapters::share::EndReason,
+    },
+}
+
+/// One row of the watched session as a guest may read it: prose and tool identity, never a
+/// tool input or result text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderRow {
+    /// Stable within the watched session.
+    pub id: String,
+    /// `user`, `agent` or `peer`.
+    pub speaker: String,
+    pub text: String,
+    pub tool: Option<ReaderTool>,
+}
+
+/// A tool the agent used: its name and whether it failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderTool {
+    pub name: String,
+    pub is_error: bool,
+}
+
+/// One ordinary dialog offered to this reader, with the exact call shown to it alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderOffer {
+    pub decision: GuestDecisionRef,
+    pub kind: crate::adapters::share::OfferKind,
+    pub text: String,
+    pub choices: Vec<crate::adapters::share::OfferChoice>,
+}
+
+/// What the writer's reader shows next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReaderEvent {
+    State(ReaderState),
+    /// Rows to show. `reset`: discard what is shown first (a new first load, or a reset inside
+    /// the same session). `omitted_before`: older rows the bound left out.
+    Rows {
+        reset: bool,
+        omitted_before: bool,
+        rows: Vec<ReaderRow>,
+    },
+    /// Decisions waiting on the host, by kind, and nothing else about them.
+    Counts {
+        ordinary: u16,
+        elevated: u16,
+        consent: u16,
+    },
+    Offer(ReaderOffer),
+    /// An offer is over (decided anywhere, expired, or the grant lost it).
+    OfferClosed {
+        decision: GuestDecisionRef,
+    },
+    /// What became of this reader's own Say, in the receipt's words.
+    Said {
+        words: String,
+        state: SendState,
+    },
+}
+
 /// One message this session's agent sent to a paired peer, body-free: no text, no thread,
 /// no key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1857,6 +2058,11 @@ pub enum DaemonFrame {
     RoomInviteNotice { waiting: usize },
     /// The answer to a [`ClientFrame::SessionsAct`], to its connection alone.
     SessionsResult { outcome: SessionsOutcome },
+    /// The answer to a [`ClientFrame::ShareAct`], to its connection alone.
+    ShareResult { outcome: ShareOutcome },
+    /// Pushed to the writer that opened a link: what its reader shows next. Never to a mirror
+    /// or a peer attachment.
+    ShareReader { event: ReaderEvent },
     /// Where this host's pairing stands, for the writer (Story 26.2): the words, the
     /// countdown, the outcome. `None`: nothing is pending. Never carries the link.
     PairState {
@@ -2222,6 +2428,53 @@ mod tests {
     use super::*;
     use crate::domain::models::{NoticeLevel, StreamChunk};
     use crate::infrastructure::runtime::event_bus::RawEventKind;
+
+    #[test]
+    fn the_protocol_version_is_24_and_the_share_frames_round_trip_without_a_secret() {
+        use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
+        assert_eq!(PROTOCOL_VERSION, 24);
+        let peer = crate::domain::models::PeerId::from_public_key(&[8; 32]).unwrap();
+        let link = ShareLink::new(
+            peer,
+            LinkId::from_bytes([1; 16]),
+            LinkSecret::from_bytes([2; 32]),
+        );
+        let actions = vec![
+            ShareAction::Status,
+            ShareAction::Enable(true),
+            ShareAction::Mint {
+                role: Role::Control,
+                dialogs: true,
+                audience: Some("hq".into()),
+            },
+            ShareAction::Open {
+                link: LinkText::new(&link),
+            },
+            ShareAction::Stop { turn: 3 },
+        ];
+        for action in actions {
+            let frame = ClientFrame::ShareAct { action };
+            let text = serde_json::to_string(&frame).unwrap();
+            let back = serde_json::from_str::<ClientFrame>(&text).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), text);
+            assert!(!format!("{frame:?}").contains(&link.encode()));
+        }
+        let results = [
+            DaemonFrame::ShareResult {
+                outcome: ShareOutcome::Refused {
+                    reason: crate::adapters::share::SHARING_OFF.into(),
+                },
+            },
+            DaemonFrame::ShareReader {
+                event: ReaderEvent::State(ReaderState::Connecting { waited_ms: 5 }),
+            },
+        ];
+        for frame in results {
+            let text = serde_json::to_string(&frame).unwrap();
+            let back = serde_json::from_str::<DaemonFrame>(&text).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), text);
+        }
+    }
 
     #[test]
     fn story19_22_reply_verdict_field_is_optional_and_round_trips() {

@@ -1,0 +1,30 @@
+//! Guest links over the paired connection (Story 26.4, ADR-26-4-01): one paired host lets
+//! another watch, and then steer, the live session of its agent.
+//!
+//! This is the share protocol of the two hosts, not an attach: no guest ever reaches the
+//! daemon socket. Nothing here serves a request yet; later slices bring each part in, one role
+//! at a time ([`grant::ACTIVE_ROLES`]), and until then every share request is answered
+//! `Sharing is off.`
+//!
+//! - [`grant`]: the roles, their options, the fence a grant lives inside and which roles are
+//!   active.
+//! - [`link`]: the text a person copies from one host to the other.
+//! - [`wire`]: the frames the two hosts exchange (`MessageKind::Share`) and their strict decoder.
+
+pub mod grant;
+pub mod link;
+pub mod wire;
+#[cfg(test)]
+mod wire_tests;
+
+pub use grant::{ACTIVE_ROLES, GrantError, GrantFence, GrantOptions, Role, RoleSet};
+pub use link::{HolderProof, LinkError, LinkId, LinkSecret, LinkText, ShareLink};
+pub use wire::{
+    ChunkBody, ChunkData, ClaimBody, CountsBody, Cursor, DecideBody, Decision, DeltaBody, EndBody,
+    EndReason, MAX_CHUNK_BYTES, MAX_SHARE_BODY_BYTES, MAX_SNAPSHOT_BYTES, OfferBody, OfferChoice,
+    OfferKind, PullBody, ResumeBody, RevokeBody, SHARE_WIRE_VERSION, ShareError, ShareFrame,
+    ShareOp, ShareRefusal, ShareReply, StopBody, decode_share, encode_share,
+};
+
+/// What the daemon answers every share request until a later slice serves it.
+pub const SHARING_OFF: &str = "Sharing is off.";

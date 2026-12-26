@@ -53,6 +53,7 @@ const TEST_FILES: &[&str] = &[
     "src/adapters/peer_authority/peer_authority_round6_tests.rs",
     "src/adapters/peer_authority/peer_authority_round8_tests.rs",
     "src/adapters/responses/tests.rs",
+    "src/adapters/share/wire_tests.rs",
     "src/adapters/shared_room/act_talk_tests.rs",
     "src/adapters/shared_room/admission_tests.rs",
     "src/adapters/shared_room/fold_talk_tests.rs",

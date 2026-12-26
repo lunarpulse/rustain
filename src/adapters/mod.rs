@@ -98,6 +98,8 @@ pub mod security_adapter;
 #[cfg(feature = "self-update")]
 pub mod self_update;
 #[cfg(unix)]
+pub mod share;
+#[cfg(unix)]
 pub mod shared_room;
 pub mod skill_activation;
 pub mod skill_exposure;

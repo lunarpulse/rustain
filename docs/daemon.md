@@ -737,12 +737,15 @@ daemon's composition. The daemon process itself is not confined.
 ### Wire protocol
 
 Frames use a `u32` big-endian length prefix and a `serde_json` body. The signed
-attach handshake negotiates **protocol v17**; a client speaking another version
+attach handshake negotiates **protocol v24**; a client speaking another version
 receives `VersionMismatch` (naming both versions) before proof verification,
-registration or other attach side effects. There is no capability fallback: a v16
-client and a v17 daemon, or the reverse, refuse each other and nothing is granted,
+registration or other attach side effects. There is no capability fallback: a v23
+client and a v24 daemon, or the reverse, refuse each other and nothing is granted,
 retried or downgraded. Upgrade the older side (restart the daemon after updating the
 binary).
+Version 24 adds the writer's guest-link frames (`ShareAct`, answered by `ShareResult`, and
+the pushed `ShareReader`; Story 26.4). Until a later release serves them every `ShareAct` is
+answered `Sharing is off.` and no share frame is accepted from a peer.
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.
 TrustedLocal attachments, including read-only mirrors, retain tool arguments in

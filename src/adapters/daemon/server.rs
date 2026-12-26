@@ -621,6 +621,8 @@ impl TeamSendTestHooks {
             | DaemonFrame::RoomInvites { .. }
             | DaemonFrame::RoomInviteNotice { .. }
             | DaemonFrame::SessionsResult { .. }
+            | DaemonFrame::ShareResult { .. }
+            | DaemonFrame::ShareReader { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
             | DaemonFrame::RecipientActionResult { .. }
@@ -4584,6 +4586,18 @@ impl AttachServer {
                 let outcome = self.sessions_act(conn_id, mode, tier, action).await;
                 self.send_to(conn_id, DaemonFrame::SessionsResult { outcome })
                     .await;
+            }
+            ClientFrame::ShareAct { .. } => {
+                // Nothing serves guest links yet: every action is refused, whoever asks.
+                self.send_to(
+                    conn_id,
+                    DaemonFrame::ShareResult {
+                        outcome: super::protocol::ShareOutcome::Refused {
+                            reason: crate::adapters::share::SHARING_OFF.to_owned(),
+                        },
+                    },
+                )
+                .await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps
@@ -13388,7 +13402,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 22);
+                assert_eq!(daemon, 24);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }
