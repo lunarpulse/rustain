@@ -64,6 +64,10 @@ mod conformance_23_8_daemon_background;
 #[path = "../completion_notices_24_1.rs"]
 mod completion_notices_24_1;
 
+#[cfg(unix)]
+#[path = "../daemon_sigpipe.rs"]
+mod daemon_sigpipe;
+
 #[path = "../conformance_23_6_daemon_failover.rs"]
 mod conformance_23_6_daemon_failover;
 

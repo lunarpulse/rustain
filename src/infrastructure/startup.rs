@@ -295,6 +295,23 @@ mod d24b_recovery_order_tests {
 /// 5. Construct provider
 /// 6. Setup terminal
 /// 7. Enter event loop
+/// Whether `command` serves or stays connected rather than printing and ending. `ask` and
+/// `try` set the signal aside themselves.
+fn keeps_running(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        None | Some(
+            Command::Daemon {
+                action: DaemonAction::Start { .. }
+                    | DaemonAction::Run
+                    | DaemonAction::Attach { .. },
+            } | Command::Acp { .. }
+                | Command::Relay { .. }
+                | Command::Pair { .. }
+        )
+    )
+}
+
 pub async fn run() -> Result<()> {
     // Story 13.7 AC1 — install the startup panic hook BEFORE everything else
     // (even CLI parsing) so any panic during arg parsing, logging init, `-c`
@@ -327,6 +344,13 @@ pub async fn run() -> Result<()> {
             }
         }
     };
+
+    // `main` lets a closed pipe end a command that only prints. One that keeps running holds
+    // sockets and child pipes, where the same signal would end it because someone else went
+    // away: there the write must come back as an error.
+    if keeps_running(cli.command.as_ref()) {
+        signals::ignore_sigpipe();
+    }
 
     // Story 24.4 — `session work-record verify` is an offline check of one named file: it
     // dispatches immediately after parsing, before logging (which creates the data directory

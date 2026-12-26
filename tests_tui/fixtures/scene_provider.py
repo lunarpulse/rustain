@@ -476,6 +476,12 @@ _PEER_REF = re.compile(r"\{\{peer_ref(?::([^}]*))?\}\}")
 # `{{echoed_ref:MARKER}}`: the THREAD/MESSAGE the scene's own earlier assistant text wrote down
 # after MARKER (a model that noted an id in its text, since a block rides one request only).
 _ECHOED_REF = re.compile(r"\{\{echoed_ref:([^}]*)\}\}")
+# `{{room_message}}` / `{{room_message:NEEDLE}}`: the 64-character id a room block gave for a message
+# (the naming, a reply parent or an earlier message), the newest one whose text holds NEEDLE.
+_ROOM_REF = re.compile(r"\{\{room_message(?::([^}]*))?\}\}")
+_ROOM_HEADER = re.compile(
+    r"\[(?:named by|earlier message from|contribution from)[^\n]*message ([0-9a-f]{64})\]\n"
+    r"((?:\|[^\n]*\n)*)")
 
 
 def _peer_blocks(request_text: str) -> list[dict]:
@@ -504,8 +510,15 @@ def _bind_peer_refs(turn: dict, request_text: str) -> dict:
         found = re.findall(re.escape(match.group(1)) + r" (t-[0-9a-f]+/m-[0-9a-f]+)", request_text)
         return found[-1] if found else match.group(0)
 
+    def resolve_room(match: "re.Match[str]") -> str:
+        needle = match.group(1)
+        for found in reversed(list(_ROOM_HEADER.finditer(request_text))):
+            if needle is None or needle in found.group(2):
+                return found.group(1)
+        return match.group(0)  # unbound: the product refuses it, visibly
+
     def bind(text: str) -> str:
-        return _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text))
+        return _ROOM_REF.sub(resolve_room, _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text)))
 
     def walk(value):
         if isinstance(value, str):

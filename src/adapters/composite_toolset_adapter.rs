@@ -791,7 +791,7 @@ impl ToolSetPort for CompositeToolsetAdapter {
         if self.conversation_tool.get().is_some() {
             out.push(crate::adapters::rap::ConversationTool::definition());
         }
-        if self.room_tool.get().is_some() {
+        if self.room_tool.get().is_some_and(|tool| tool.offered()) {
             out.push(crate::adapters::shared_room::RoomTool::definition());
         }
 

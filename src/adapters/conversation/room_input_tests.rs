@@ -39,6 +39,7 @@ fn input(text: &str) -> NamedInput {
 
 fn earlier(agent: &str, text: &str) -> Earlier {
     Earlier {
+        entry: None,
         sender: sender(agent, "Kira"),
         text: text.to_owned(),
     }
@@ -350,4 +351,31 @@ fn room_wire_capture_the_named_block_keeps_its_bytes() {
         )
     });
     assert_eq!(held, block.rendered());
+}
+
+/// The agent answers, summarizes and proposes by message id, and the tool takes only the whole
+/// 64 characters: the block must carry them for the naming, the reply parent and every earlier
+/// message, or no model can use the tool it was given.
+#[test]
+fn the_block_carries_the_whole_id_of_every_message_the_agent_may_name() {
+    let earlier_id = entry("earlier");
+    let parent = entry("parent");
+    let mut named = input("q");
+    named.reply_to = Some(parent);
+    let context = Context {
+        discussion: vec![Earlier {
+            entry: Some(earlier_id),
+            ..earlier("docs", "an earlier word")
+        }],
+        ..Context::default()
+    };
+    let block = named_block(&named, &context, MARKER);
+    for id in [named.naming, parent, earlier_id] {
+        assert!(
+            block.text.contains(&id.as_hash().to_hex()),
+            "{} is missing from {}",
+            id.as_hash().to_hex(),
+            block.text
+        );
+    }
 }

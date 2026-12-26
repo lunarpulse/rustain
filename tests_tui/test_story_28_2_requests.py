@@ -13,13 +13,15 @@ witnessed here), `test_operator_post_wakes_nobody`'s model half (no request for 
 """
 from __future__ import annotations
 
+import re
 import time
 
+import harness
 from room_support import (
-    ENTER, JOON, KIRA, MARK, MINA, RoomScenario, _binary, _evidence, _screen_of, _wait,
+    CTRL_X, ENTER, JOON, KIRA, MARK, MINA, RoomScenario, _binary, _evidence, _screen_of, _wait,
     ensure_door, flat, seen, short_root, type_into,
 )  # noqa: F401  (`short_root` is a fixture)
-from test_story_28_1_room import say
+from test_story_28_1_room import all_rooms_on, fronts_of, pair_both, say
 from test_story_28_2_talk import WAKE_NOTICE, open_details, room_of_three, scene
 from test_story_28_2_talk import scenario as talk_scenario
 
@@ -185,3 +187,185 @@ def test_room_turn_sink_asks(monkeypatch, short_root):
         assert "Bash" in flat(card), card
         time.sleep(3)
         assert not marker.exists(), "the tool ran before anyone answered"
+
+
+OK_USAGE = {"input_tokens": 10, "output_tokens": 2}
+
+
+def tool_turn(expect, name, input_):
+    return {"expect": expect, "stop_reason": "tool_use", "usage": OK_USAGE,
+            "content": [{"type": "tool_use", "name": name, "input": input_}]}
+
+
+def text_turn(expect, text):
+    return {"expect": expect, "stop_reason": "end_turn", "usage": OK_USAGE,
+            "content": [{"type": "text", "text": text}]}
+
+
+def say_scene(personas, needles=None):
+    doc = {"scene": "28-2", "personas": {
+        "srv": {"turns": []}, "hq": {"turns": []}, "hq2": {"turns": []},
+        **{name: {"turns": turns} for name, turns in personas.items()}}}
+    if needles:
+        doc["request_observations"] = {"needles": needles}
+    return doc
+
+
+def leave_door(tui):
+    """Back out of the door and what it has open, so the Needs-you cards show."""
+    for _ in range(4):
+        if "Inspector: Room" not in _screen_of(tui):
+            return
+        close_door_key(tui)
+    assert "Inspector: Room" not in _screen_of(tui), _screen_of(tui)
+
+
+def close_door_key(tui):
+    tui.send("\x1b")
+    time.sleep(1)
+
+
+def allow_room_say(tui, what):
+    """The Elevated card of a room turn's `room_say`: it names the room as the source, and one
+    `y` allows that call once."""
+    seen(tui, "Needs you (1)", f"the Needs-you count of {what}", 90)
+    if "[room] " not in flat(_screen_of(tui)):
+        # A card that arrived while the door was open waits in the queue.
+        tui.send(CTRL_X)
+        time.sleep(0.2)
+        tui.send("q")
+        seen(tui, "Permission · room_say", f"the queue row of {what}", 30)
+        tui.send(ENTER)
+    card = seen(tui, "[room] ", f"the card of {what}", 30)
+    assert "room_say" in flat(card), card
+    seen(tui, "[y] Allow", f"the rail of {what}", 30)
+    time.sleep(1)
+    tui.send("y")
+    time.sleep(3)
+    assert "[room] " not in flat(_screen_of(tui)), _screen_of(tui)
+
+
+@MARK
+def test_room_say_answers_the_naming_and_reaches_every_record(monkeypatch, short_root):
+    """The model of a named agent calls `room_say`: the Elevated card of that room turn on its
+    host, one `y`, and the reply is in every member's record, as the agent's own answer to the
+    message that named it; the model is told it was posted and the naming reads `admitted`."""
+    reply = "ANSWER-FROM-MINAS-AGENT build is green"
+    doc = say_scene({"hq": [
+        tool_turn(WAKE_NOTICE, "room_say", {"kind": "chat", "text": reply,
+                                            "reply_to": "{{room_message}}"}),
+        text_turn("Posted to the room", "Answered."),
+    ]})
+    with talk_scenario(monkeypatch, short_root, "say-answer", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+        ensure_door(kira)
+        ensure_door(joon)
+        named_say(kira, run.alias(MINA), QUESTION)
+        allow_room_say(mina, "the answer")
+        for who, tui in ((KIRA, kira), (JOON, joon)):
+            seen(tui, "ANSWER-FROM-MINAS-AGENT", f"the answer in {who}'s record", 90)
+        _wait(lambda: len(model_rows(run, "hq")) == 2, "the model was told the result", 60)
+        open_details(kira, QUESTION)
+        shown = flat(seen(kira, f"reached: {run.alias(MINA)}.", "who the post reached", 30))
+        assert re.search(rf"{run.alias(MINA)}\s+admitted", shown), shown
+
+
+@MARK
+def test_room_say_of_an_agent_nobody_named_is_refused_in_words(monkeypatch, short_root):
+    """A woken agent that posts without answering the message that named it is refused by the
+    host, in the words the model reads back; nothing reaches the record."""
+    refusal = "Refused: your agent posted without being named."
+    doc = say_scene({"hq": [
+        tool_turn(WAKE_NOTICE, "room_say", {"kind": "chat", "text": "UNREQUESTED-CHATTER"}),
+        text_turn("Not posted", "Understood."),
+    ]}, needles={"refusal": refusal})
+    with talk_scenario(monkeypatch, short_root, "say-refused", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, mina = writers[KIRA], writers[MINA]
+        ensure_door(kira)
+        named_say(kira, run.alias(MINA), QUESTION)
+        allow_room_say(mina, "the unrequested post")
+        rows = _wait(lambda: len(model_rows(run, "hq")) == 2 and model_rows(run, "hq"),
+                     "the model read the refusal", 60)
+        assert needle(rows[1], "refusal") is True, rows[1]
+        time.sleep(3)
+        assert "UNREQUESTED-CHATTER" not in flat(_screen_of(kira)), _screen_of(kira)
+
+
+@MARK
+def test_a_mediators_summary_and_proposal_reach_every_host(monkeypatch, short_root):
+    """Kira's agent is the mediator (she created the room). Named by Mina, its model files a
+    summary and a close proposal through the real tool: both are in every member's record, and
+    the proposal is a Needs-you card on the opener's host (Mina wrote the message it covers)."""
+    doc = say_scene({"srv": [
+        tool_turn(WAKE_NOTICE, "room_say", {"kind": "summary", "text": "SUMMARY-S1 the status is asked",
+                                            "covers": ["{{room_message}}"]}),
+        tool_turn("Posted to the room", "room_say", {"kind": "proposal", "note": "PROPOSAL-P1",
+                                                     "discussion": "{{room_message}}"}),
+        text_turn("Posted to the room", "Filed."),
+    ]})
+    with talk_scenario(monkeypatch, short_root, "say-mediator", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, mina, joon = writers[KIRA], writers[MINA], writers[JOON]
+        for tui in (mina, joon):
+            ensure_door(tui)
+        named_say(mina, run.alias(KIRA), "status please")
+        leave_door(kira)
+        allow_room_say(kira, "the summary")
+        allow_room_say(kira, "the proposal")
+        for who, tui in ((MINA, mina), (JOON, joon)):
+            seen(tui, "SUMMARY-S1", f"the summary in {who}'s record", 90)
+        leave_door(mina)
+        seen(mina, "Needs you (1)", "the proposal waiting on the opener", 90)
+        mina.send(CTRL_X)
+        time.sleep(0.2)
+        mina.send("q")
+        seen(mina, "Close discussion · room-proposal", "the proposal in the opener's queue", 30)
+        mina.send(ENTER)
+        card = seen(mina, "as mediator recommends closing this discussion", "the proposal card", 30)
+        assert "PROPOSAL-P1" in flat(card), card
+        assert "Only you can close it." in flat(card), card
+        assert "Needs you (1)" not in flat(_screen_of(joon)), _screen_of(joon)
+
+
+@MARK
+def test_rooms_off_the_tool_is_not_offered_and_turning_them_on_offers_it(monkeypatch, short_root):
+    """With rooms off no provider request lists `room_say`; the switch turned on at runtime
+    shows it at the next turn of the same daemon."""
+    doc = say_scene({"hq": [text_turn("t282 probe one", "Seen."), text_turn("t282 probe two", "Seen.")]})
+    with talk_scenario(monkeypatch, short_root, "say-off", scene_doc=doc) as run:
+        pair_both(run)
+        writers, _ = fronts_of(run, with_observers=False)
+        mina = writers[MINA]
+        harness.send_pty_command(mina, "t282 probe one")
+        first = _wait(lambda: model_rows(run, "hq"), "the first request", 60)[0]
+        assert "room_say" not in first["tool_names"], first["tool_names"]
+        all_rooms_on({MINA: mina})
+        harness.send_pty_command(mina, "t282 probe two")
+        rows = _wait(lambda: len(model_rows(run, "hq")) >= 2 and model_rows(run, "hq"),
+                     "the second request", 60)
+        assert "room_say" in rows[-1]["tool_names"], rows[-1]["tool_names"]
+
+
+@MARK
+def test_the_mediators_answer_that_names_a_member_wakes_that_member(monkeypatch, short_root):
+    """The mediator's agent answers a naming and names Mina's agent in the answer: the message
+    reaches Mina's host live, and her model is asked, with that message in the request."""
+    doc = say_scene({
+        "srv": [tool_turn(WAKE_NOTICE, "room_say", {
+            "kind": "chat", "text": "MEDIATOR-ASKS-MINA over to you",
+            "reply_to": "{{room_message}}", "names": ["mina-agent"]}),
+                text_turn("Posted to the room", "Passed on.")],
+        "hq": [text_turn(WAKE_NOTICE, "Read.")],
+    }, needles={"asked": "MEDIATOR-ASKS-MINA", "block": "[room delivery "})
+    with talk_scenario(monkeypatch, short_root, "say-names", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, joon = writers[KIRA], writers[JOON]
+        ensure_door(joon)
+        named_say(joon, run.alias(KIRA), "who owns the docs?")
+        leave_door(kira)
+        allow_room_say(kira, "the mediator's answer")
+        rows = _wait(lambda: model_rows(run, "hq"), "Mina's model asked about the answer", 90)
+        assert len(rows) == 1, rows
+        assert needle(rows[0], "asked") is True and needle(rows[0], "block") is True, rows[0]
