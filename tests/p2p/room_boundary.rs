@@ -3247,8 +3247,8 @@ mod outlives {
 
     /// The newest profile: the talking room that outlives its creator.
     const V4: u16 = 4;
-    /// The newest profile: the work of the room on top of everything of version 4.
-    const V5: u16 = 5;
+    /// The newest profile: bundles, conflicts and decisions on top of the work of version 5.
+    const V6: u16 = 6;
     const PEARL: u8 = 33;
     const OTHER: u8 = 99;
     /// What a room of the co-operator profile says of one entry.
@@ -4253,8 +4253,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, 6);
-        let profile = Profile::for_genesis(6).expect("version 6");
+        assert_eq!(Profile::HIGHEST_VERSION, V6);
+        let profile = Profile::for_genesis(V6).expect("version 6");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

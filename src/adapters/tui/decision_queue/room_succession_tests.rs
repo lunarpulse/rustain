@@ -86,6 +86,7 @@ fn creator_view() -> RoomView {
         bundles: Vec::new(),
         disagreements: Vec::new(),
         may_decide: false,
+        conflicts_more: 0,
     }
 }
 

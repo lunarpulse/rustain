@@ -329,7 +329,7 @@ pub(super) fn decide_views(projection: &Projection) -> DecideViews {
 }
 
 /// `Kira (creator)` or `Mina (co-operator)`: the operator label the decider of `by` declared and
-/// the authority it holds now.
+/// the authority it decided under.
 pub(super) fn decider_label(set: &VerifiedSet, projection: &Projection, by: &EntryHash) -> String {
     let Some(author) = set.get(by).map(|entry| entry.entry().author.clone()) else {
         return "another decider".to_owned();
@@ -341,10 +341,12 @@ pub(super) fn decider_label(set: &VerifiedSet, projection: &Projection, by: &Ent
         .map_or("a decider", |member| {
             member.descriptor.operator_label.as_str()
         });
-    let role = if author == *projection.creator() {
-        "creator"
-    } else {
-        "co-operator"
+    // The authority it decided under, not the one it holds now (a succession changes that).
+    let role = match projection.decided_as(by) {
+        Some(Rank::Creator) => "creator",
+        Some(Rank::CoOperator) => "co-operator",
+        None if author == *projection.creator() => "creator",
+        None => "co-operator",
     };
     format!("{label} ({role})")
 }
@@ -424,7 +426,7 @@ pub(super) fn decision_posts(set: &VerifiedSet, projection: &Projection) -> Vec<
                             "Sent back items {} of bundle r{}.\nReason: {}",
                             items.join(", "),
                             revision_of(&body.bundle),
-                            body.reason
+                            super::sent_back::shown_reason(&body.reason)
                         ),
                         None,
                         beaten,

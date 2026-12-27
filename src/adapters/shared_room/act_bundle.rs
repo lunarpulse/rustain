@@ -5,8 +5,8 @@
 //! creator or a co-operator accepts or sends back. The host judges what the fold judges again:
 //! a reference names a live contribution of its item at posting time, one per item, in
 //! ascending item order, at most [`MAX_BUNDLE_REFS`]. The revision is the host's, not the
-//! model's: a bundle continues the lineage of the author's latest bundle that is still open
-//! (current or sent back), and starts a new lineage after one was accepted.
+//! model's: a bundle continues the lineage of the author's newest bundle, after the latest revision of it,
+//! and starts a new lineage when that latest revision was accepted.
 
 use super::fold::{BundleState, Projection};
 use super::local::RoomRefusal;
@@ -50,18 +50,29 @@ pub(super) fn bundle_body(
     })
 }
 
-/// The lineage and revision of a new bundle by `me`: the next revision of its latest open
-/// bundle, else revision 1 of a new lineage.
+/// The lineage and revision of a new bundle by `me`: the next revision after the latest of the
+/// lineage of its newest bundle, or revision 1 of a new lineage when that latest one was
+/// accepted (the feature is done). The latest is judged over the whole lineage, never over the
+/// one bundle of `me` that happens to be open: a revision that was sent back keeps that state
+/// after a later one replaced it.
 fn next_revision(projection: &Projection, me: &PeerId) -> (Option<EntryHash>, u32) {
-    let open = projection.bundles().iter().rev().find(|bundle| {
-        bundle.author == *me
-            && matches!(
-                bundle.state,
-                BundleState::Current | BundleState::SentBack { .. }
-            )
-    });
-    match open {
-        Some(bundle) => (Some(bundle.lineage), bundle.revision.saturating_add(1)),
-        None => (None, 1),
+    let Some(mine) = projection
+        .bundles()
+        .iter()
+        .rev()
+        .find(|bundle| bundle.author == *me)
+    else {
+        return (None, 1);
+    };
+    let latest = projection
+        .bundles()
+        .iter()
+        .filter(|bundle| bundle.lineage == mine.lineage)
+        .min_by_key(|bundle| (std::cmp::Reverse(bundle.revision), bundle.entry))
+        .unwrap_or(mine);
+    if matches!(latest.state, BundleState::Accepted { .. }) {
+        (None, 1)
+    } else {
+        (Some(latest.lineage), latest.revision.saturating_add(1))
     }
 }

@@ -459,20 +459,21 @@ fn a_co_operator_decides_only_while_its_role_stands_in_the_decisions_own_past() 
     let joon = s.w.joon.peer();
     let bundle = s.bundle();
     let appoint = s.w.kira.appoint(&[], &joon);
-    let withdraw = s.w.kira.withdraw(&[], &joon);
     let before = by_operator(
         &mut s.w.joon,
         &[&appoint],
         Kind::BundleAccept,
         accept_body(&bundle),
     );
+    // The withdrawal that sees the acceptance: the acceptance was made while the role stood.
+    let withdraw = s.w.kira.withdraw(&[&before], &joon);
     let after = by_operator(
         &mut s.w.joon,
         &[&withdraw],
         Kind::SendBack,
         send_back_body(&bundle, &[&s.x]),
     );
-    let projection = s.project_with(&[&bundle, &appoint, &withdraw, &before, &after]);
+    let projection = s.project_with(&[&bundle, &appoint, &before, &withdraw, &after]);
 
     assert_eq!(status(&projection, &before), valid());
     assert_eq!(
@@ -485,6 +486,39 @@ fn a_co_operator_decides_only_while_its_role_stands_in_the_decisions_own_past() 
     );
     assert_eq!(projection.send_backs(), 0);
     assert!(!projection.may_decide(&joon));
+}
+
+/// A co-operator's decision that is concurrent with the withdrawal of its role is void, in every
+/// arrival order (AD-2802); the creator's own decision beside the withdrawal is not touched.
+#[test]
+fn a_co_operators_decision_beside_its_own_withdrawal_is_void() {
+    let mut s = Scene::new();
+    let joon = s.w.joon.peer();
+    let bundle = s.bundle();
+    let appoint = s.w.kira.appoint(&[], &joon);
+    let withdraw = s.w.kira.withdraw(&[&bundle], &joon);
+    let blind = by_operator(
+        &mut s.w.joon,
+        &[&appoint],
+        Kind::BundleAccept,
+        accept_body(&bundle),
+    );
+    let entries = [
+        bundle.clone(),
+        appoint.clone(),
+        withdraw.clone(),
+        blind.clone(),
+    ];
+    let baseline = s.project_with(&[&bundle, &appoint, &withdraw, &blind]);
+    assert_eq!(
+        status(&baseline, &blind),
+        voided(VoidReason::CoopWithdrawn, Some(&withdraw))
+    );
+    assert_eq!(baseline.bundles()[0].state, BundleState::Current);
+    for order in permutations(&entries) {
+        let refs: Vec<&VerifiedEntry> = order.iter().collect();
+        assert_eq!(s.project_with(&refs), baseline);
+    }
 }
 
 #[test]
@@ -1352,4 +1386,197 @@ fn a_pick_names_a_position_and_a_decision_needs_two_voices_in_its_past() {
         status(&projection, &one_voice),
         voided(VoidReason::NotDisagreement, Some(&t.s.x))
     );
+}
+
+/// A candidate that replaces an original and names the pair stays a candidate: the pair is not
+/// withdrawn, it is not in conflict with the originals it resolves, and a decision about it
+/// stands (AD-2806).
+#[test]
+fn a_candidate_that_replaces_an_original_and_names_the_pair_keeps_the_pair() {
+    let mut s = Scene::new();
+    let mut resolves = vec![s.cx.hash(), s.cy.hash()];
+    resolves.sort();
+    // The fix touches the same file, as a merged patch does.
+    let mut marker = contribution(&s.x, Product::Patch, "merge", Some(&s.cx));
+    marker.resolves = resolves;
+    let candidate = by_agent(
+        &mut s.w.mina,
+        &[&s.cy],
+        Kind::Contribution,
+        contribution_body(&marker),
+    );
+    let target = conflict_target(&s.cx, &s.cy);
+    let projection = s.project_with(&[&candidate]);
+    let [pair] = projection.conflicts() else {
+        panic!(
+            "one pair and no pair against the resolution: {:?}",
+            projection.conflicts()
+        );
+    };
+    assert_eq!(
+        pair.state,
+        ConflictState::Candidate {
+            resolution: candidate.hash()
+        }
+    );
+    let keep = by_operator(
+        &mut s.w.kira,
+        &[&candidate],
+        Kind::Decision,
+        decision_body(target, Outcome::KeepBoth),
+    );
+    let projection = s.project_with(&[&candidate, &keep]);
+    assert_eq!(status(&projection, &keep), valid());
+    assert_eq!(
+        projection.conflicts()[0].state,
+        ConflictState::Resolved {
+            decision: keep.hash(),
+            outcome: ConflictOutcome::KeepBoth
+        }
+    );
+    // The same candidate without `resolves` is a plain fix: the pair is withdrawn.
+    let plain = contribution(&s.x, Product::Patch, "plain", Some(&s.cx));
+    let mut other = Scene::new();
+    let plain = by_agent(
+        &mut other.w.mina,
+        &[&other.cy],
+        Kind::Contribution,
+        contribution_body(&plain),
+    );
+    let projection = other.project_with(&[&plain]);
+    assert!(matches!(
+        projection.conflicts()[0].state,
+        ConflictState::Withdrawn { .. }
+    ));
+}
+
+/// Conflict pairs are bounded: the projection keeps the lowest `MAX_CONFLICTS`, counts the rest,
+/// and says the same on every arrival order.
+#[test]
+fn conflicts_are_capped_with_a_counted_remainder() {
+    let mut s = Scene::new();
+    let mut more = Vec::new();
+    for round in 0..12 {
+        more.push(by_agent(
+            &mut s.w.mina,
+            &[],
+            Kind::Contribution,
+            contribution_body(&contribution(
+                &s.x,
+                Product::Patch,
+                &format!("m{round}"),
+                None,
+            )),
+        ));
+        more.push(by_agent(
+            &mut s.w.lena,
+            &[],
+            Kind::Contribution,
+            contribution_body(&contribution(
+                &s.y,
+                Product::Patch,
+                &format!("l{round}"),
+                None,
+            )),
+        ));
+    }
+    let refs: Vec<&VerifiedEntry> = more.iter().collect();
+    let projection = s.project_with(&refs);
+    // 13 markers on each item, every one of Mina's against every one of Lena's.
+    assert_eq!(projection.conflicts().len(), 100, "the bound is 100 pairs");
+    assert_eq!(projection.conflicts_more(), 13 * 13 - 100);
+    let mut reversed = refs.clone();
+    reversed.reverse();
+    let again = s.project_with(&reversed);
+    assert_eq!(again.conflicts(), projection.conflicts());
+    assert_eq!(again.conflicts_more(), projection.conflicts_more());
+}
+
+/// A decision is labelled with the authority it was made under, also after the room moved on.
+#[test]
+fn a_decision_keeps_the_rank_it_was_made_under() {
+    let mut s = Scene::new();
+    let joon = s.w.joon.peer();
+    let bundle = s.bundle();
+    let appoint = s.w.kira.appoint(&[], &joon);
+    let accept = by_operator(
+        &mut s.w.joon,
+        &[&appoint],
+        Kind::BundleAccept,
+        accept_body(&bundle),
+    );
+    let projection = s.project_with(&[&bundle, &appoint, &accept]);
+    assert_eq!(
+        projection.decided_as(&accept.hash()),
+        Some(Rank::CoOperator)
+    );
+    assert_eq!(projection.decided_as(&bundle.hash()), None);
+}
+
+/// Below profile 6 nobody can decide a conflict, so none is shown: the mark would never clear.
+#[test]
+fn a_room_below_profile_6_shows_no_conflict_and_no_disagreement() {
+    let s = Scene::new();
+    let projection = s.project_with(&[]);
+    assert_eq!(projection.conflicts().len(), 1);
+    let projection = projection.at_version(5);
+    assert!(projection.conflicts().is_empty());
+    assert!(projection.disagreements().is_empty());
+    assert_eq!(projection.conflicts_more(), 0);
+}
+
+/// What the host writes into a fix: it replaces the author's own live contribution, and names a
+/// pair only when the room shows that pair open and the item is one of its items.
+#[test]
+fn the_host_links_a_fix_to_the_authors_own_contribution_and_to_an_open_pair() {
+    use super::act_items::links;
+    let mut s = Scene::new();
+    let mina = s.w.mina.peer();
+    let (item, other) = (s.x.hash(), s.y.hash());
+    let (a, b) = (s.cx.hash().min(s.cy.hash()), s.cx.hash().max(s.cy.hash()));
+    let projection = s.project_with(&[]);
+
+    let (supersedes, resolves) =
+        links(&projection, &mina, &item, Some((b, a))).expect("an open pair of this item");
+    assert_eq!(
+        supersedes,
+        Some(s.cx.hash()),
+        "the fix replaces her own contribution"
+    );
+    assert_eq!(resolves, vec![a, b], "the pair is written lowest first");
+    let (supersedes, resolves) = links(&projection, &mina, &item, None).expect("a plain fix");
+    assert_eq!((supersedes, resolves), (Some(s.cx.hash()), Vec::new()));
+    // Another member's contribution is never replaced.
+    let (supersedes, _) = links(&projection, &mina, &other, None).expect("no contribution of hers");
+    assert_eq!(supersedes, None);
+    // A pair the room does not show is unknown; an item of neither contribution is refused.
+    assert_eq!(
+        links(&projection, &mina, &item, Some((a, a))),
+        Err(super::RoomRefusal::UnknownEntry)
+    );
+    assert_eq!(
+        links(
+            &projection,
+            &mina,
+            &s.x.hash(),
+            Some((hash_of(0xaa), hash_of(0xbb)))
+        ),
+        Err(super::RoomRefusal::UnknownEntry)
+    );
+    // A pair that was decided takes no candidate.
+    let keep = by_operator(
+        &mut s.w.kira,
+        &[&s.cx, &s.cy],
+        Kind::Decision,
+        decision_body(conflict_target(&s.cx, &s.cy), Outcome::KeepBoth),
+    );
+    let decided = s.project_with(&[&keep]);
+    assert_eq!(
+        links(&decided, &mina, &item, Some((a, b))),
+        Err(super::RoomRefusal::EntryRefused)
+    );
+}
+
+fn hash_of(seed: u8) -> EntryHash {
+    EntryHash::from_hash(super::Hash32::of(&[seed]))
 }

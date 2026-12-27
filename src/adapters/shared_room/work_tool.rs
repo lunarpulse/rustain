@@ -69,6 +69,8 @@ struct Call {
     contribution: Option<String>,
     /// bundle: the labels of the contributions that make up the feature.
     contributions: Option<Vec<String>>,
+    /// contribute: the labels of the two contributions of a conflict this one resolves.
+    conflict: Option<Vec<String>>,
 }
 
 impl Call {
@@ -88,6 +90,7 @@ impl Call {
                     | "product"
                     | "contribution"
                     | "contributions"
+                    | "conflict"
             )
         }) {
             return Err(invalid(&format!("unexpected field {field}")));
@@ -103,6 +106,18 @@ impl Call {
                     .collect::<Result<Vec<String>, ToolError>>()?,
             ),
             Some(_) => return Err(invalid("contributions must be a list of labels")),
+        };
+        let conflict = match object.remove("conflict") {
+            None => None,
+            Some(Value::Array(rows)) => Some(
+                rows.into_iter()
+                    .map(|row| match row {
+                        Value::String(text) => Ok(text),
+                        _ => Err(invalid("conflict must be a list of labels")),
+                    })
+                    .collect::<Result<Vec<String>, ToolError>>()?,
+            ),
+            Some(_) => return Err(invalid("conflict must be a list of labels")),
         };
         let mut string = |name: &str| -> Result<Option<String>, ToolError> {
             match object.remove(name) {
@@ -139,6 +154,7 @@ impl Call {
             product,
             contribution,
             contributions,
+            conflict,
         })
     }
 }
@@ -248,6 +264,11 @@ impl WorkTool {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "bundle: the labels of the contributions, such as C9b3c, one for each item"
+                        },
+                        "conflict": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "contribute: the labels of the two contributions of a conflict the room shows open, when this one resolves it"
                         }
                     },
                     "required": ["action"],
@@ -373,9 +394,22 @@ fn work(host: &RoomHost, session: &str, call: Call) -> Result<(String, bool), Re
             AgentWork::Take { item }
         }
         "contribute" => {
-            let (_, items, _) = tables(host, session)?;
+            let (_, items, contributions) = tables(host, session)?;
             let reference = need(call.item, "item")?;
+            let resolves = match call.conflict.as_deref() {
+                None | Some([]) => None,
+                Some([first, second]) => Some((
+                    pick(first, 'C', &contributions).map_err(Refused::Tool)?,
+                    pick(second, 'C', &contributions).map_err(Refused::Tool)?,
+                )),
+                Some(_) => {
+                    return Err(Refused::Tool(
+                        "conflict names exactly two contributions.".to_owned(),
+                    ));
+                }
+            };
             AgentWork::Contribute {
+                resolves,
                 item: pick(&reference, '#', &items).map_err(Refused::Tool)?,
                 artifact: call
                     .artifact

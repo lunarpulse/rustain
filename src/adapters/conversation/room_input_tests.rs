@@ -582,3 +582,23 @@ fn a_send_back_block_boxes_the_reason_and_names_the_revision_and_the_items_that_
         "only the host's own closing line"
     );
 }
+
+#[test]
+fn a_send_back_reason_reaches_the_agent_cut_at_4_kib_with_a_count() {
+    let long = format!("{}é{}", "a".repeat(4095), "b".repeat(9000));
+    let text = send_back_text(1, &["#4f2a".to_owned()], &long);
+    let reason = text.split("Reason:\n").nth(1).expect("a reason follows");
+    let (kept, note) = reason
+        .split_once('\n')
+        .expect("a host line follows the cut");
+    assert!(kept.len() <= 4096, "{} bytes", kept.len());
+    assert_eq!(
+        kept,
+        "a".repeat(4095),
+        "cut before the character that would cross 4 KiB"
+    );
+    assert_eq!(note, "[9002 more bytes of the reason are not shown]");
+    // A reason within the bound is whole.
+    let short = send_back_text(1, &["#4f2a".to_owned()], "fix it");
+    assert!(short.ends_with("Reason:\nfix it"));
+}

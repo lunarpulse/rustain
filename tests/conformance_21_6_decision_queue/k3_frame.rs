@@ -385,6 +385,7 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
         bundles: Vec::new(),
         disagreements: Vec::new(),
         may_decide: false,
+        conflicts_more: 0,
     };
     tweak(&mut view);
     state.rooms.apply(&DaemonFrame::RoomResult {

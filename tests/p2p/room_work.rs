@@ -294,6 +294,7 @@ fn contribute(item: &EntryHash, artifact: ArtifactId, product: Product) -> Agent
         artifact,
         summary: "a product".to_owned(),
         product,
+        resolves: None,
     }
 }
 
@@ -793,6 +794,7 @@ async fn touches_come_from_the_patch_not_the_words() {
                 artifact: patch,
                 summary: "touches docs/guide.md only".to_owned(),
                 product: Product::Patch,
+                resolves: None,
             },
         )
         .await

@@ -203,6 +203,8 @@ pub struct RoomDoor {
     answered: std::collections::HashSet<EntryHash>,
     /// The decisions sent that the host has not answered: their cards are hidden meanwhile.
     deciding: std::collections::HashSet<decide::DecideKey>,
+    /// The count of conflicts past the cards the operator was last told about.
+    pub(crate) noted_more: u32,
     /// The last sentence the host told this operator that the door showed: said once.
     told: Option<String>,
     /// A change that waits for its confirmation card.
@@ -277,6 +279,7 @@ impl RoomDoor {
             expect: VecDeque::new(),
             answered: std::collections::HashSet::new(),
             deciding: std::collections::HashSet::new(),
+            noted_more: 0,
             told: None,
             ask: None,
             actions: None,

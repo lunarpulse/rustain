@@ -72,7 +72,13 @@ pub struct DecideSet {
     pub conflicts: Vec<ConflictCard>,
     pub bundles: Vec<BundleCard>,
     pub disagreements: Vec<DisagreementCard>,
+    /// Conflicts that wait but have no card: past the cards one operator is shown at once and
+    /// past the ones the room lists.
+    pub more_conflicts: u32,
 }
+
+/// Most conflict cards raised at once; the rest is counted, never raised.
+pub const MAX_CONFLICT_CARDS: usize = 10;
 
 const NAME_MAX: usize = 40;
 
@@ -146,6 +152,11 @@ impl RoomDoor {
                 reads,
             });
         }
+        let beyond = set.conflicts.len().saturating_sub(MAX_CONFLICT_CARDS);
+        set.conflicts.truncate(MAX_CONFLICT_CARDS);
+        set.more_conflicts = u32::try_from(beyond)
+            .unwrap_or(u32::MAX)
+            .saturating_add(view.conflicts_more);
         for bundle in &view.bundles {
             if bundle.state != BundleStateView::Current
                 || self.deciding.contains(&DecideKey::Bundle(bundle.entry))

@@ -271,3 +271,30 @@ fn the_highest_revision_is_latest_and_a_tie_takes_the_lowest_hash() {
     );
     assert_eq!(latest_revision(&[(h[1], 2), (h[2], 2)]), Some(h[1]));
 }
+
+#[test]
+fn the_capped_pairs_are_the_lowest_ones_and_the_rest_is_counted() {
+    let h = hashes(6);
+    let one = vec!["a.rs".to_owned()];
+    let live: Vec<Facts<'_>> = (0..6)
+        .map(|index| Facts {
+            entry: h[index],
+            item: h[index],
+            repo: REPO,
+            touches: &one,
+        })
+        .collect();
+    let all = conflict_pairs(&live);
+    assert_eq!(all.len(), 15);
+    let capped = super::conflict::conflict_pairs_capped(&live, 4, |_, _| false);
+    assert_eq!(capped.pairs, all[..4].to_vec());
+    assert_eq!(capped.more, 11);
+    let mut reversed = live.clone();
+    reversed.reverse();
+    assert_eq!(
+        super::conflict::conflict_pairs_capped(&reversed, 4, |_, _| false),
+        capped
+    );
+    let skipped = super::conflict::conflict_pairs_capped(&live, 100, |a, b| (*a, *b) == all[0]);
+    assert_eq!(skipped.pairs, all[1..].to_vec());
+}

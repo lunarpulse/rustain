@@ -769,6 +769,7 @@ fn room_of(you: u8) -> RoomView {
         bundles: Vec::new(),
         disagreements: Vec::new(),
         may_decide: false,
+        conflicts_more: 0,
     }
 }
 
@@ -1399,6 +1400,43 @@ mod decide_cards {
             decisions: Vec::new(),
         }];
         room
+    }
+
+    /// At most ten conflict cards are raised however many the room lists; the rest, and what
+    /// the room could not list, is counted in one notice.
+    #[test]
+    fn conflict_cards_are_capped_and_the_rest_is_counted() {
+        let mut room = decide_room(1, true);
+        let template = room.contributions[1].clone();
+        for n in 0..14u8 {
+            let mut more = template.clone();
+            more.entry = hash(0x60 + n);
+            more.label = format!("C9{n:02}");
+            room.contributions.push(more);
+            room.conflicts.push(ConflictView {
+                a: hash(0x11),
+                b: hash(0x60 + n),
+                a_label: "C1a".to_owned(),
+                b_label: format!("C9{n:02}"),
+                shared: vec!["src/lib.rs".to_owned()],
+                state: ConflictStateView::Undecided,
+                decisions: Vec::new(),
+            });
+        }
+        room.conflicts_more = 7;
+        let (mut state, _clock) = in_a_room(1);
+        with_view(&mut state, room);
+        let cards = state
+            .decisions
+            .items()
+            .filter(|item| matches!(item.subject, DecisionSubject::RoomConflict(_)))
+            .count();
+        assert_eq!(cards, 10, "ten cards, never fourteen");
+        assert_eq!(
+            state.rooms.noted_more,
+            4 + 7,
+            "the cards past ten and the room's own count"
+        );
     }
 
     fn with_bundle(mut room: RoomView) -> RoomView {

@@ -33,12 +33,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::bundle_rules::latest_revision;
-use super::super::conflict::{Facts, conflict_pairs};
+use super::super::conflict::{Facts, MAX_CONFLICTS, conflict_pairs, conflict_pairs_capped};
 use super::super::decide::{Cand, Rank, effective, superseded};
+use super::super::fold_authority::{Effect, concurrent_steps};
 use super::super::fold_graph::Body;
 use super::super::object::EntryHash;
 use super::super::object_decide::{BundleBody, BundleRef, DecisionBody, Outcome, Target};
 use super::super::product::Product;
+use super::super::profile::{Kind, Profile};
 use super::items::{Contribution, Work};
 use super::talk::Past;
 use super::{EntryStatus, Projection, VoidReason, void};
@@ -134,10 +136,27 @@ pub struct Decision {
     pub superseded_by: Option<EntryHash>,
 }
 
+/// Whether `candidate` is the resolution of a pair that has `other` in it: a resolution is not
+/// in conflict with the originals it resolves.
+fn resolution_of(candidate: &Contribution, other: &Contribution) -> bool {
+    candidate.resolves.len() == 2 && candidate.resolves.contains(&other.entry)
+}
+
+/// Whether two contributions are a conflict: they share a path of one repository on different
+/// items, and neither resolves the pair the other is in.
+fn is_conflict(first: &Contribution, second: &Contribution) -> bool {
+    !conflict_pairs(&[facts_of(first), facts_of(second)]).is_empty()
+        && !resolution_of(first, second)
+        && !resolution_of(second, first)
+}
+
 /// What the decision rules found, kept in the projection.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Decided {
     conflicts: Vec<Conflict>,
+    conflicts_more: usize,
+    /// The authority each valid accept, send-back and decision was made under.
+    ranks: BTreeMap<EntryHash, Rank>,
     bundles: Vec<Bundle>,
     disagreements: Vec<Disagreement>,
     decisions: Vec<Decision>,
@@ -148,7 +167,42 @@ impl Projection {
     /// Every conflict of the room's valid contributions, in ascending order of the pair.
     #[must_use]
     pub fn conflicts(&self) -> &[Conflict] {
-        &self.talk.decided.conflicts
+        if self.decides() {
+            &self.talk.decided.conflicts
+        } else {
+            &[]
+        }
+    }
+
+    /// How many conflicts there are past the [`MAX_CONFLICTS`] the projection keeps (exact up
+    /// to a bound; see `conflict::MORE_LIMIT`).
+    #[must_use]
+    pub fn conflicts_more(&self) -> usize {
+        if self.decides() {
+            self.talk.decided.conflicts_more
+        } else {
+            0
+        }
+    }
+
+    /// The authority the accept, send-back or decision `entry` was made under, as its own past
+    /// had it: the creator's, or a co-operator's.
+    #[must_use]
+    pub fn decided_as(&self, entry: &EntryHash) -> Option<Rank> {
+        self.talk.decided.ranks.get(entry).copied()
+    }
+
+    /// The projection as a room of `version` shows it (tests of the profile gate).
+    #[cfg(test)]
+    pub(in crate::adapters::shared_room) fn at_version(mut self, version: u16) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Whether the room's profile has decisions: below it nobody could decide a conflict, so
+    /// none is shown.
+    fn decides(&self) -> bool {
+        Profile::for_genesis(self.version).is_ok_and(|profile| profile.has(Kind::Decision))
     }
 
     /// Every valid `bundle`, in room order.
@@ -160,7 +214,11 @@ impl Projection {
     /// Every item with positions of two or more members.
     #[must_use]
     pub fn disagreements(&self) -> &[Disagreement] {
-        &self.talk.decided.disagreements
+        if self.decides() {
+            &self.talk.decided.disagreements
+        } else {
+            &[]
+        }
     }
 
     /// Every valid `decision`, in room order.
@@ -316,6 +374,23 @@ impl<'w> State<'w> {
         }
     }
 
+    /// The withdrawal of the author's role that is concurrent with `node`, when the author is a
+    /// co-operator in its past: AD-2802 voids what a co-operator signs without having seen the
+    /// withdrawal that lands beside it.
+    fn withdrawn_beside(past: &Past<'_, '_>, node: usize, rank: Rank) -> Option<EntryHash> {
+        if rank != Rank::CoOperator {
+            return None;
+        }
+        let graph = past.graph;
+        let author = &graph.nodes[node].entry.entry().author;
+        concurrent_steps(graph, &past.walked.walk, node)
+            .iter()
+            .find(|step| {
+                matches!(step.effect, Effect::Withdraw) && step.member.as_ref() == Some(author)
+            })
+            .map(|step| graph.hash(step.node))
+    }
+
     /// The valid contribution `hash` that `node` has in its past, with its node.
     fn contribution(
         &self,
@@ -328,12 +403,27 @@ impl<'w> State<'w> {
         past.sees(node, found).then_some((found, held))
     }
 
-    /// Whether no contribution that supersedes `hash` is in the past of `node`.
-    fn live_in_past(&self, past: &Past<'_, '_>, node: usize, hash: &EntryHash) -> bool {
-        !self
-            .superseders
-            .get(hash)
-            .is_some_and(|later| later.iter().any(|&found| past.sees(node, found)))
+    /// Whether no contribution that supersedes `hash` is in the past of `node`. A candidate
+    /// that names `pair` in `resolves` does not take its member out of that pair (AD-2806).
+    fn live_in_past(
+        &self,
+        past: &Past<'_, '_>,
+        node: usize,
+        hash: &EntryHash,
+        pair: Option<[EntryHash; 2]>,
+    ) -> bool {
+        !self.superseders.get(hash).is_some_and(|later| {
+            later.iter().any(|&found| {
+                past.sees(node, found) && !pair.is_some_and(|pair| self.resolves_pair(found, pair))
+            })
+        })
+    }
+
+    /// Whether the contribution at `node` names exactly `pair` in `resolves`.
+    fn resolves_pair(&self, node: usize, pair: [EntryHash; 2]) -> bool {
+        self.work
+            .contribution_of(node)
+            .is_some_and(|found| found.resolves[..] == pair)
     }
 
     /// The latest revision of `lineage` in the past of `node`: the highest, the lowest hash
@@ -387,7 +477,7 @@ impl<'w> State<'w> {
                 .contribution(past, node, &reference.contribution)
                 .is_some_and(|(_, held)| {
                     held.item == reference.item
-                        && self.live_in_past(past, node, &reference.contribution)
+                        && self.live_in_past(past, node, &reference.contribution, None)
                 });
             if !live {
                 return Some(void(VoidReason::NotBundleRef, Some(reference.contribution)));
@@ -424,6 +514,9 @@ impl<'w> State<'w> {
         let Some(rank) = Self::rank_of(past, node) else {
             return Err(void(VoidReason::NotDecider, None));
         };
+        if let Some(by) = Self::withdrawn_beside(past, node, rank) {
+            return Err(void(VoidReason::CoopWithdrawn, Some(by)));
+        }
         let Some(index) = self.bundle_in_past(past, node, bundle) else {
             return Err(void(VoidReason::UnknownTarget, Some(*bundle)));
         };
@@ -493,7 +586,7 @@ impl<'w> State<'w> {
             .filter(|&&found| past.sees(node, found))
             .filter_map(|&found| {
                 let held = self.work.contribution_of(found)?;
-                self.live_in_past(past, node, &held.entry)
+                self.live_in_past(past, node, &held.entry, None)
                     .then(|| (held.entry, held.author.clone()))
             })
             .collect()
@@ -508,6 +601,9 @@ impl<'w> State<'w> {
         let Some(rank) = Self::rank_of(past, node) else {
             return Some(void(VoidReason::NotDecider, None));
         };
+        if let Some(by) = Self::withdrawn_beside(past, node, rank) {
+            return Some(void(VoidReason::CoopWithdrawn, Some(by)));
+        }
         let key = match body.target {
             Target::Conflict { a, b } => {
                 let (Some((_, first)), Some((_, second))) = (
@@ -516,13 +612,12 @@ impl<'w> State<'w> {
                 ) else {
                     return Some(void(VoidReason::UnknownTarget, Some(a)));
                 };
-                let live = self.live_in_past(past, node, &a) && self.live_in_past(past, node, &b);
+                let pair = Some([a.min(b), a.max(b)]);
+                let live = self.live_in_past(past, node, &a, pair)
+                    && self.live_in_past(past, node, &b, pair);
                 let work_only =
                     first.product != Product::Position && second.product != Product::Position;
-                if !live
-                    || !work_only
-                    || conflict_pairs(&[facts_of(first), facts_of(second)]).is_empty()
-                {
+                if !live || !work_only || !is_conflict(first, second) {
                     return Some(void(VoidReason::NotConflicting, Some(a)));
                 }
                 if let Outcome::Accept { resolution } = body.outcome {
@@ -530,7 +625,7 @@ impl<'w> State<'w> {
                         self.contribution(past, node, &resolution)
                             .is_some_and(|(_, held)| {
                                 held.resolves == [a, b]
-                                    && self.live_in_past(past, node, &resolution)
+                                    && self.live_in_past(past, node, &resolution, None)
                             });
                     if !resolves {
                         return Some(void(VoidReason::UnknownTarget, Some(resolution)));
@@ -572,6 +667,12 @@ impl<'w> State<'w> {
         let graph = past.graph;
         let mut decided = Decided::default();
         let mut returned = Vec::new();
+        for (pending, _) in self.about_bundle.values().flatten() {
+            decided.ranks.insert(graph.hash(pending.node), pending.rank);
+        }
+        for (pending, _) in self.about_target.values().flatten() {
+            decided.ranks.insert(graph.hash(pending.node), pending.rank);
+        }
 
         // Bundles: one acceptance or send-back per revision.
         let mut chosen: BTreeMap<usize, (EntryHash, Chose)> = BTreeMap::new();
@@ -686,20 +787,30 @@ impl<'w> State<'w> {
             }
         }
         // The contribution that took a member of the pair out of the live set: the lowest hash
-        // among the contributions that supersede it.
-        let broken_by = |member: &EntryHash| -> Option<EntryHash> {
+        // among the contributions that supersede it, other than a candidate for this pair.
+        let broken_by = |member: &EntryHash, pair: [EntryHash; 2]| -> Option<EntryHash> {
             self.superseders
                 .get(member)?
                 .iter()
+                .filter(|&&node| !self.resolves_pair(node, pair))
                 .map(|&node| past.graph.hash(node))
                 .min()
         };
-        for (a, b) in conflict_pairs(&facts) {
+        let found = conflict_pairs_capped(&facts, MAX_CONFLICTS, |first, second| {
+            match (by_entry.get(first), by_entry.get(second)) {
+                (Some(first), Some(second)) => {
+                    resolution_of(first, second) || resolution_of(second, first)
+                }
+                _ => false,
+            }
+        });
+        decided.conflicts_more = found.more;
+        for (a, b) in found.pairs {
             let live = |member: &EntryHash| by_entry.get(member).is_some_and(|found| found.live);
             let state = if let Some(by) = [a, b]
                 .iter()
                 .filter(|member| !live(member))
-                .find_map(broken_by)
+                .find_map(|member| broken_by(member, [a, b]))
             {
                 ConflictState::Withdrawn { by }
             } else if let Some((decision, Outcome::Accept { resolution })) =
