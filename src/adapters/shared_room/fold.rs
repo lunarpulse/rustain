@@ -44,12 +44,15 @@ use super::object::{
 use super::profile::{Kind, Profile};
 use crate::domain::models::PeerId;
 
+#[path = "fold_approval.rs"]
+mod approvals;
 #[path = "fold_decide.rs"]
 mod decided;
 #[path = "fold_items.rs"]
 mod items;
 #[path = "fold_talk.rs"]
 mod talk;
+pub use approvals::{FallbackSetting, RoomWait};
 pub use decided::{
     Bundle, BundleState, Conflict, ConflictOutcome, ConflictState, Decision, DecisionView,
     Disagreement,
@@ -337,6 +340,12 @@ pub enum VoidReason {
     NotDisagreement,
     /// A bundle ref, or a send-back item, that the bundle does not list as live.
     NotBundleRef,
+    /// A clear or an applied record that names no valid wait of its author's own feed before it.
+    UnknownWait,
+    /// An applied record for a wait whose class no other host may answer.
+    NotAnswerable,
+    /// A second applied record for one wait: the first stands.
+    AlreadyApplied,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.
@@ -523,9 +532,36 @@ pub struct Projection {
     statuses: BTreeMap<EntryHash, EntryStatus>,
     evidence: Evidence,
     talk: talk::Talk,
+    approvals: approvals::Approvals,
 }
 
 impl Projection {
+    /// Every valid `approval_wait`, in room order, cleared or not.
+    #[must_use]
+    pub fn approval_waits(&self) -> &[RoomWait] {
+        &self.approvals.waits
+    }
+
+    /// The latest `fallback_permission` of each membership that wrote one.
+    #[must_use]
+    pub fn fallback_settings(&self) -> &[FallbackSetting] {
+        &self.approvals.settings
+    }
+
+    /// Whether `peer`, a current member, allows the creator to answer for it: the latest
+    /// permission of its current membership is on. Off for anyone else and when none was
+    /// written. Replaying entries never changes it.
+    #[must_use]
+    pub fn fallback_allowed(&self, peer: &PeerId) -> bool {
+        let Some(member) = self.current_member(peer) else {
+            return false;
+        };
+        self.approvals
+            .settings
+            .iter()
+            .any(|held| held.peer == *peer && held.membership == member.membership && held.on)
+    }
+
     #[must_use]
     pub fn room(&self) -> &RoomId {
         &self.room
@@ -780,6 +816,8 @@ pub(super) fn fold_with(
     // Talk: who may speak, the mediator, summaries, proposals and wake evidence.
     let mut verdict = std::mem::take(&mut walked.verdict);
     let mut talk = talk::judge(&graph, profile, &walked, &mut verdict);
+    // Approvals: the fallback permissions, the waits and what their hosts recorded.
+    let approvals = approvals::judge(&graph, &mut verdict);
     let Walked { walk, leaves, .. } = walked;
 
     // Outputs, in room order.
@@ -1015,6 +1053,7 @@ pub(super) fn fold_with(
             statuses,
             evidence,
             talk,
+            approvals,
         },
         walks,
     )

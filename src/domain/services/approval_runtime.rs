@@ -134,6 +134,11 @@ struct PendingRecord {
     /// The call comes from another party or from a tainted turn: no standing grant answers it
     /// and an `Always*` given on its card counts as `Once`.
     restricted: bool,
+    /// The scheduler said the turn holds text another party wrote, apart from the call's own
+    /// origin. A room fallback never clears this (Story 28.5).
+    tainted: bool,
+    /// When the request entered the pending table: the age of a wait is measured from here.
+    inserted: std::time::Instant,
 }
 
 /// In-memory wrapper carrying the approved fingerprint alongside the outcome.
@@ -616,6 +621,8 @@ impl ApprovalRuntime {
                 fp,
                 seq,
                 restricted,
+                tainted,
+                inserted: std::time::Instant::now(),
             },
         );
         drop(pending);
@@ -831,47 +838,15 @@ impl ApprovalRuntime {
         expect: &GuestExpect<'_>,
         outcome: GuestOutcome,
     ) -> Result<(), ConsumeRefusal> {
-        let mut pending = self.pending.write().await;
-        let record = pending.get(id).ok_or(ConsumeRefusal::Gone)?;
-        if is_sender_consent(&record.request.tool, &record.request.source) {
-            return Err(ConsumeRefusal::NotEligible);
-        }
-        if record.fp != expect.fp || record.request.risk != expect.risk {
-            return Err(ConsumeRefusal::Changed);
-        }
-        let review = PendingReview {
-            id: record.request.id.clone(),
-            source: record.request.source.clone(),
-            tool: record.request.tool.clone(),
-            risk: record.request.risk,
-            input: Arc::clone(&record.request.input),
-        };
-        if !guest_eligible(&review) || record.restricted {
-            return Err(ConsumeRefusal::NotEligible);
-        }
-        if !(expect.fence_live)() {
-            return Err(ConsumeRefusal::Fenced);
-        }
-        let record = pending.remove(id).ok_or(ConsumeRefusal::Gone)?;
-        drop(pending);
-        let outcome = match outcome {
-            GuestOutcome::AllowOnce => ApprovalOutcome::Once,
-            GuestOutcome::Deny => {
-                self.rejected_count.fetch_add(1, Ordering::Relaxed);
-                ApprovalOutcome::Reject { feedback: None }
-            }
-        };
-        let _ = record.responder.send(ResolvedApproval {
-            channel: None,
-            resolution: PermissionResolution::Policy,
-            outcome: outcome.clone(),
-            fp: record.fp,
-        });
-        let _ = self.events.send(ApprovalRuntimeEvent::Resolved {
-            id: id.clone(),
+        self.resolve_guarded_as(
+            id,
+            &ConsumeAuthority::ControlLink {
+                routed_home: &|_| false,
+            },
+            expect,
             outcome,
-        });
-        Ok(())
+        )
+        .await
     }
 
     /// Cancel all pending approvals matching the given source.
@@ -2082,3 +2057,11 @@ mod tests {
 #[cfg(test)]
 #[path = "approval_guest_tests.rs"]
 mod guest_tests;
+
+#[path = "approval_room.rs"]
+mod room;
+pub use room::{ConsumeAuthority, PendingWait, RoomCall, RoomScope, WaitKind};
+
+#[cfg(test)]
+#[path = "approval_room_tests.rs"]
+mod room_tests;

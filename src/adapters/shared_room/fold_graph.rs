@@ -21,6 +21,9 @@ use super::object::{
     MediatorBodyV5, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody, TakeBody,
     TermsBody, VerifiedEntry, WakeBody,
 };
+use super::object_approval::{
+    ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackPermissionBody,
+};
 use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
 use super::profile::{Kind, Profile};
 
@@ -49,6 +52,10 @@ pub(super) enum Body {
     BundleAccept(BundleAcceptBody),
     SendBack(SendBackBody),
     Decision(DecisionBody),
+    FallbackPermission(FallbackPermissionBody),
+    ApprovalWait(ApprovalWaitBody),
+    ApprovalClear(ApprovalClearBody),
+    FallbackApplied(FallbackAppliedBody),
     Summary(SummaryBody),
     Proposal(CloseProposalBody),
     Wake(WakeBody),
@@ -108,6 +115,18 @@ impl Body {
                 .map(Self::BundleAccept),
             Kind::SendBack => SendBackBody::from_value(body).ok().map(Self::SendBack),
             Kind::Decision => DecisionBody::from_value(body).ok().map(Self::Decision),
+            Kind::FallbackPermission => FallbackPermissionBody::from_value(body)
+                .ok()
+                .map(Self::FallbackPermission),
+            Kind::ApprovalWait => ApprovalWaitBody::from_value(body)
+                .ok()
+                .map(Self::ApprovalWait),
+            Kind::ApprovalClear => ApprovalClearBody::from_value(body)
+                .ok()
+                .map(Self::ApprovalClear),
+            Kind::FallbackApplied => FallbackAppliedBody::from_value(body)
+                .ok()
+                .map(Self::FallbackApplied),
         }
     }
 

@@ -119,12 +119,20 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// `OwnWordsInvalid`. A v25 peer on either side does not know them; the exact-match version
 /// makes the combination fail at the handshake. Local IPC only: no peer wire changes.
 ///
-/// v27 (Story 26.5): `ClientFrame::Roster`, `DaemonFrame::Roster` and `DaemonFrame::RosterResult`,
+/// v28 also carries Story 26.5 (the daemon version 27 of that story is folded into 28 because neither
+/// story has shipped): `ClientFrame::Roster`, `DaemonFrame::Roster` and `DaemonFrame::RosterResult`,
 /// the daemon's roster of every agent (local children and paired hosts) with the exact targets
 /// that need the writer, and the writer's checked acts on them. A v25 or v26 peer on either
 /// side does not know them; the exact-match version makes the combination fail at the
 /// handshake. Local IPC only: the peer wire gains the status family of its own version.
-pub const PROTOCOL_VERSION: u32 = 27;
+///
+/// v28 (Story 28.5): `ClientFrame::ReviewFallback` and `AnswerFallback`, the
+/// creator-writer's review of a waiting host's call and its answer, with the answers
+/// `DaemonFrame::FallbackReview` and `FallbackAnswered`, each to the asking connection alone.
+/// A v26 peer on either side does not know them; the exact-match version makes the combination
+/// fail at the handshake. Local IPC only. The peer wire gains the room profile 7 operations
+/// `approval_detail` and `fallback`, which an older build refuses as unknown.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -925,6 +933,24 @@ pub enum ClientFrame {
     RoomInvite {
         action: crate::adapters::shared_room::InviteAction,
     },
+    /// The creator's writer asks to see the exact call of one wait of a waiting member's host
+    /// (Story 28.5). TrustedLocal, read-write, the connection holding the writer lease, checked
+    /// at dispatch and again before the answer is delivered. Answered with
+    /// [`DaemonFrame::FallbackReview`] to this connection alone; the call text is never sent to
+    /// any other connection and never part of a room view.
+    ReviewFallback {
+        room: crate::adapters::shared_room::RoomId,
+        wait: crate::adapters::shared_room::EntryHash,
+    },
+    /// The creator's writer answers one wait (Story 28.5): allow once, by the offer the exact
+    /// review came with, or deny. Same gate as `ReviewFallback`, asked again immediately before
+    /// the answer leaves. Answered with [`DaemonFrame::FallbackAnswered`] only after the waiting
+    /// host said it accepted or refused.
+    AnswerFallback {
+        room: crate::adapters::shared_room::RoomId,
+        wait: crate::adapters::shared_room::EntryHash,
+        choice: FallbackChoice,
+    },
     /// The rooms switch (Story 28.1, AD-2812): any trusted-local connection reads it (the
     /// configuration path is told to the writer only); turning it on or off is the current
     /// read-write writer's alone, with the lease asked again immediately before the user
@@ -1424,6 +1450,48 @@ pub enum InviteOutcome {
     },
     Refused {
         reason: crate::adapters::shared_room::RoomRefusal,
+    },
+}
+
+/// What the creator's writer answers to a waiting call (Story 28.5). No always-allow value
+/// exists to be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FallbackChoice {
+    /// Allow this one call, by the offer the review came with.
+    AllowOnce {
+        decision: GuestDecisionRef,
+    },
+    Deny,
+}
+
+/// The answer to a [`ClientFrame::ReviewFallback`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FallbackReviewOutcome {
+    /// The whole call, and the offer an allow must carry.
+    Exact {
+        text: crate::adapters::share::PrivateText,
+        decision: GuestDecisionRef,
+    },
+    /// The call exists and cannot be shown whole here, so it cannot be allowed from here.
+    Unavailable,
+    Refused {
+        reason: crate::adapters::shared_room::FallbackRefusal,
+    },
+}
+
+/// The answer to a [`ClientFrame::AnswerFallback`]: what the waiting host confirmed, or why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FallbackAnswerOutcome {
+    /// The waiting host accepted the answer.
+    Applied {
+        outcome: crate::adapters::shared_room::FallbackOutcome,
+    },
+    /// Nothing happened, or nothing is known to have: the reason in classes.
+    Refused {
+        reason: crate::adapters::shared_room::FallbackRefusal,
     },
 }
 
@@ -2126,6 +2194,19 @@ pub enum DaemonFrame {
     RoomInviteResult { outcome: InviteOutcome },
     /// The answer to a [`ClientFrame::RoomsSwitch`], to its connection alone.
     RoomsSwitchResult { outcome: SwitchOutcome },
+    /// The answer to a [`ClientFrame::ReviewFallback`], to its connection alone: the private
+    /// text of a call goes nowhere else.
+    FallbackReview {
+        room: crate::adapters::shared_room::RoomId,
+        wait: crate::adapters::shared_room::EntryHash,
+        outcome: FallbackReviewOutcome,
+    },
+    /// The answer to a [`ClientFrame::AnswerFallback`], to its connection alone.
+    FallbackAnswered {
+        room: crate::adapters::shared_room::RoomId,
+        wait: crate::adapters::shared_room::EntryHash,
+        outcome: FallbackAnswerOutcome,
+    },
     /// Pushed to the writer when an invite arrives, is voided, expires or is confirmed: the
     /// cards as they stand.
     RoomInvites {

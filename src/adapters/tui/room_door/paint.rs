@@ -536,6 +536,9 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
     if lifecycle::unreachable(view, member) {
         notes.push("not reachable from here".to_owned());
     }
+    if let Some(note) = super::fallback::member_note(view, member) {
+        notes.push(note);
+    }
     match member.state {
         MemberStateView::Current => {}
         MemberStateView::Left => notes.push("left the room".to_owned()),
@@ -630,6 +633,7 @@ fn room_sheet(
         _ => {}
     }
     head.extend(lifecycle::band_rows(view, width));
+    head.extend(super::fallback::band_rows(view, width));
     if current.len() >= MAX_MEMBERS {
         head.extend(wrap(
             &format!(

@@ -58,6 +58,9 @@ pub struct TaskCallContext {
     /// entered it or its lineage: its approvals keep the operator's standing grants. Read only
     /// together with an own-wake approval source.
     pub operators_own_wake: bool,
+    /// A room's turn is tainted by something besides the room's own text: its context before
+    /// the turn, or material that entered it since. Read only with a room approval source.
+    pub taint_apart_from_route: bool,
 }
 
 /// Tracking info for an in-progress or completed tool call.

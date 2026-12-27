@@ -398,6 +398,12 @@ impl AttachServer {
             }
             _ => {}
         }
+        // A local commit that may change who may answer (the fallback permission, a removal, a
+        // succession) is ordered against a final answer from another host (Story 28.5).
+        let _gate = match self.room_observer() {
+            Some(observer) => Some(observer.commit_gate().await),
+            None => None,
+        };
         let host_for_push = Arc::clone(&host);
         match tokio::task::spawn_blocking(move || host.apply(&lease, &session, action)).await {
             Ok(Ok(view)) => {
@@ -551,6 +557,15 @@ async fn run_invite(
             Ok(InviteOutcome::Cards { cards })
         }
         InviteAction::Invite { peer } => invite(host, lease, session, peer).await,
+        InviteAction::ChooseFallback { invite, on } => {
+            host.choose_invite_fallback(&lease, &invite, on).await?;
+            let host = Arc::clone(host);
+            let cards = on_worker(move || host.cards(&session)).await?;
+            Ok(InviteOutcome::Answered {
+                state: ReceivedState::Open,
+                cards,
+            })
+        }
         InviteAction::Answer {
             invite,
             choice: InviteChoice::Withdraw,

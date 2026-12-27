@@ -145,6 +145,29 @@ impl TurnHooks {
     }
 }
 
+/// Whether a call that waits for approval is recorded as tainted: its turn holds text another
+/// party wrote, apart from where the call came from.
+///
+/// A room's turn always runs on text another member wrote, so its route is `SelfOriginated`;
+/// that origin already restricts the call (no standing grant answers it, see
+/// `ApprovalRuntime::request_tainted`) and is not a taint of its own. What taints a room's call
+/// is what the turn says apart from its route (`apart_from_route`: the context it was handed,
+/// and anything that entered since) or what the hooks saw. The room fallback lifts the origin's
+/// restriction for one call and never a taint (Story 28.5).
+fn call_tainted(
+    source: &ApprovalSource,
+    provenance: crate::domain::models::ProvenanceTag,
+    operators_own_wake: bool,
+    apart_from_route: bool,
+    hooks_tainted: bool,
+) -> bool {
+    if matches!(source, ApprovalSource::Room { .. }) {
+        return apart_from_route || hooks_tainted;
+    }
+    provenance == crate::domain::models::ProvenanceTag::SelfOriginated
+        && !(operators_own_wake && source.is_operators_own_wake() && !hooks_tainted)
+}
+
 /// Schedules and executes tool calls with lifecycle event broadcast.
 pub struct ToolScheduler {
     security: Arc<dyn SecurityPort>,
@@ -527,10 +550,13 @@ impl ToolScheduler {
                         risk,
                         server_id.as_deref(),
                         path_hint.as_deref(),
-                        provenance == crate::domain::models::ProvenanceTag::SelfOriginated
-                            && !(task_context.operators_own_wake
-                                && source.is_operators_own_wake()
-                                && !hooks.as_ref().is_some_and(|h| h.tainted())),
+                        call_tainted(
+                            &source,
+                            provenance,
+                            task_context.operators_own_wake,
+                            task_context.taint_apart_from_route,
+                            hooks.as_ref().is_some_and(|h| h.tainted()),
+                        ),
                     )
                     .await;
 
@@ -1850,6 +1876,81 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("{name}: neither a card nor a result"));
             assert_eq!(asked, !runs, "{name}");
+            cancel.cancel();
+            let _ = task.await;
+        }
+    }
+
+    /// A room's call is restricted by where it came from, which is no taint: the room fallback
+    /// may decide it. Text that entered the turn afterwards taints it, and then nothing may.
+    #[tokio::test]
+    async fn a_room_call_waits_as_ordinary_until_something_else_taints_the_turn() {
+        use crate::domain::models::RoomPrincipal;
+        use crate::domain::services::approval_runtime::WaitKind;
+        let source = ApprovalSource::Room {
+            conversation_id: "c".into(),
+            principal: RoomPrincipal::new(&"a".repeat(64)).unwrap(),
+        };
+        // (context holds peer text from before the turn, hooks saw taint, what the wait is)
+        for (apart, hooks_tainted, kind) in [
+            (false, false, WaitKind::Ordinary),
+            (true, false, WaitKind::Elevated),
+            (false, true, WaitKind::Elevated),
+        ] {
+            let scheduler = make_scheduler(crate::domain::models::PermissionMode::Yolo, false, 0);
+            let mut transitions = scheduler.subscribe();
+            let hooks = TurnHooks::new(Scripted::new(&[]));
+            if hooks_tainted {
+                hooks.note_taint();
+            }
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn({
+                let (scheduler, cancel, hooks, source) = (
+                    scheduler.clone(),
+                    cancel.clone(),
+                    hooks.clone(),
+                    source.clone(),
+                );
+                async move {
+                    scheduler
+                        .schedule_with_provenance_and_restriction_until(
+                            source,
+                            vec![ToolCallRequest {
+                                id: "call".into(),
+                                tool_name: "Write".into(),
+                                input: serde_json::json!({"file_path": "a", "content": "b"}),
+                            }],
+                            cancel,
+                            None,
+                            None,
+                            crate::domain::models::ProvenanceTag::SelfOriginated,
+                            None,
+                            None,
+                            crate::domain::models::TaskCallContext {
+                                taint_apart_from_route: apart,
+                                ..Default::default()
+                            },
+                            Some(&hooks),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let transition = transitions.recv().await.expect("transition");
+                    if matches!(transition.call, ToolCall::AwaitingApproval { .. }) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the call waits for a card");
+            let waits = scheduler
+                .approval_runtime
+                .pending_room_waits("c", std::time::Instant::now())
+                .await;
+            assert_eq!(waits.len(), 1, "{apart} {hooks_tainted}");
+            assert_eq!(waits[0].kind, kind, "apart {apart}, hooks {hooks_tainted}");
             cancel.cancel();
             let _ = task.await;
         }

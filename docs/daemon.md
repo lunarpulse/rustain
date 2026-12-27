@@ -648,7 +648,7 @@ holds a writer connection to the daemon for the whole run, so `rustain attach` f
 terminal is read-only meanwhile; it never takes a lease another client holds. A standalone
 jump is one cycle over its own agents and the paired servers' asks, oldest wait first.
 
-The roster frames are protocol version 27. The daemon joins five sources, each replaced whole
+The roster frames are protocol version 28 (shared with the approval fallback frames). The daemon joins five sources, each replaced whole
 at its own watermark: the pairings that qualify now, its own children (priced from their own
 operations, never guessed), what paired hosts reported, the asks and held messages of the paired
 conversation, and the dialogs a guest link really offered the writer's reader. A reported

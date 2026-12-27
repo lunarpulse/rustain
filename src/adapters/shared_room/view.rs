@@ -526,6 +526,10 @@ pub enum EntryKind {
     BundleAccept,
     SendBack,
     Decision,
+    FallbackPermission,
+    ApprovalWait,
+    ApprovalClear,
+    FallbackApplied,
 }
 
 impl From<Kind> for EntryKind {
@@ -556,6 +560,10 @@ impl From<Kind> for EntryKind {
             Kind::BundleAccept => Self::BundleAccept,
             Kind::SendBack => Self::SendBack,
             Kind::Decision => Self::Decision,
+            Kind::FallbackPermission => Self::FallbackPermission,
+            Kind::ApprovalWait => Self::ApprovalWait,
+            Kind::ApprovalClear => Self::ApprovalClear,
+            Kind::FallbackApplied => Self::FallbackApplied,
         }
     }
 }
@@ -640,6 +648,12 @@ pub enum VoidWhy {
     NotDisagreement,
     /// A bundle or send-back that names a contribution or item the bundle does not list.
     NotBundleRef,
+    /// A clear or applied record that names no wait of its sender before it.
+    UnknownWait,
+    /// An applied record for a wait that no other host may answer.
+    NotAnswerable,
+    /// A second applied record for one wait.
+    AlreadyApplied,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -689,6 +703,9 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::NotConflicting => Self::NotConflicting,
             VoidReason::NotDisagreement => Self::NotDisagreement,
             VoidReason::NotBundleRef => Self::NotBundleRef,
+            VoidReason::UnknownWait => Self::UnknownWait,
+            VoidReason::NotAnswerable => Self::NotAnswerable,
+            VoidReason::AlreadyApplied => Self::AlreadyApplied,
         }
     }
 }
@@ -789,6 +806,10 @@ pub struct RoomView {
     /// Conflicts past the ones listed in `conflicts` (the room keeps the lowest 100).
     #[serde(default)]
     pub conflicts_more: u32,
+    /// Who allows the approval fallback, which calls wait, and what this host observed of the
+    /// room's deadlock clock. Public facts only: never a call.
+    #[serde(default)]
+    pub approvals: super::view_approval::ApprovalsView,
 }
 
 /// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
@@ -1236,6 +1257,7 @@ impl RoomView {
             may_decide: Profile::for_genesis(projection.version())
                 .is_ok_and(|profile| profile.has(Kind::Decision))
                 && projection.may_decide(you),
+            approvals: super::view_approval::ApprovalsView::of(projection),
         }
     }
 

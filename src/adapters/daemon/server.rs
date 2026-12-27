@@ -79,6 +79,9 @@ use crate::adapters::conversation::receiver::SenderConsent;
 pub use rap_inbound::{DaemonConversationHost, WorkspaceGrantAuthority, grant_id};
 mod reply_acts;
 mod retro_share;
+mod room_approval_journal;
+mod room_approvals;
+mod room_fallback;
 mod room_wake;
 mod share_surface;
 pub use share_surface::{NOT_WRITER, ShareControl};
@@ -626,6 +629,8 @@ impl TeamSendTestHooks {
             | DaemonFrame::RoomBody { .. }
             | DaemonFrame::RoomInviteResult { .. }
             | DaemonFrame::RoomsSwitchResult { .. }
+            | DaemonFrame::FallbackReview { .. }
+            | DaemonFrame::FallbackAnswered { .. }
             | DaemonFrame::RoomInvites { .. }
             | DaemonFrame::RoomInviteNotice { .. }
             | DaemonFrame::RoomNotice { .. }
@@ -1442,6 +1447,8 @@ pub struct AttachServer {
     /// The writer's room store (Story 28.1), bound once by the composition. Absent: `CreateRoom`
     /// is refused and nothing is created.
     shared_rooms: std::sync::OnceLock<Arc<crate::adapters::shared_room::RoomHost>>,
+    /// The creator's door to the approval fallback (Story 28.5), bound with the room link.
+    room_fallbacks: std::sync::OnceLock<Arc<room_fallback::Fallbacks>>,
     /// The sessions around this one, bound when local sessions are on.
     sessions_directory: std::sync::OnceLock<Arc<dyn sessions_surface::SessionsDirectory>>,
     /// The writer's guest-link control (Story 26.4). Empty by default: with nothing bound the
@@ -1525,6 +1532,8 @@ struct ApprovalGate {
     /// Story 26.4: the guest links' dialogs, bound only when sharing is composed. Unset =
     /// nothing is offered to anybody.
     guest: std::sync::OnceLock<Arc<dyn guest_dialogs::GuestDialogs>>,
+    /// Story 28.5: the room fallback's observer of this lifecycle, independent of `guest`.
+    room_observer: std::sync::OnceLock<Arc<dyn guest_dialogs::RoomApprovalObserver>>,
     /// Set only when channel approvals are configured: bumped at the single
     /// registry mutation that removes a trusted read-write registration. Shared
     /// with `ConnRegistry`; unset means channel-off, i.e. no wake exists at all.
@@ -1577,6 +1586,7 @@ impl Default for ApprovalGate {
             writer_removed: Arc::new(std::sync::OnceLock::new()),
             channel_approvals: std::sync::OnceLock::new(),
             guest: std::sync::OnceLock::new(),
+            room_observer: std::sync::OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             replay: watch::channel(0).0,
@@ -2091,6 +2101,7 @@ impl AttachServer {
             conversation_session: std::sync::OnceLock::new(),
             held_surface: std::sync::OnceLock::new(),
             shared_rooms: std::sync::OnceLock::new(),
+            room_fallbacks: std::sync::OnceLock::new(),
             sessions_directory: std::sync::OnceLock::new(),
             share: std::sync::OnceLock::new(),
             roster: roster_projection::RosterHub::default(),
@@ -4594,6 +4605,9 @@ impl AttachServer {
             | ClientFrame::RoomsSwitch { .. } => {
                 self.room_frame(conn_id, mode, tier, frame).await;
             }
+            ClientFrame::ReviewFallback { .. } | ClientFrame::AnswerFallback { .. } => {
+                self.fallback_frame(conn_id, mode, tier, frame).await;
+            }
             ClientFrame::SessionsAct { action } => {
                 let outcome = self.sessions_act(conn_id, mode, tier, action).await;
                 self.send_to(conn_id, DaemonFrame::SessionsResult { outcome })
@@ -5779,6 +5793,9 @@ async fn run_approval_gate(
                 if let Some(guest) = gate.guest.get() {
                     guest.requested(&approval, &id).await;
                 }
+                if let Some(room) = gate.room_observer.get() {
+                    room.requested(&approval, &id).await;
+                }
                 if tool != "a2a/sender-consent" {
                     if let Some(review) =
                         issue_tool_approval(&approval, &registry, &gate, &id).await
@@ -5851,6 +5868,9 @@ async fn run_approval_gate(
                 if let Some(guest) = gate.guest.get() {
                     guest.closed(&id).await;
                 }
+                if let Some(room) = gate.room_observer.get() {
+                    room.closed(&id).await;
+                }
                 pending_consent_cards.lock().await.remove(&id);
                 close_tool_approval(&gate, &registry, &id).await;
             }
@@ -5859,6 +5879,9 @@ async fn run_approval_gate(
                     missed = n,
                     "approval gate lagged — re-scanning pending approvals"
                 );
+                if let Some(room) = gate.room_observer.get() {
+                    room.reconcile(&approval).await;
+                }
                 let pending = approval.pending_tool_requests(ReviewScope::AllTools).await;
                 let pending_ids = gate.pending_tool_ids().await;
                 let stale: Vec<_> = gate
@@ -13422,7 +13445,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 27);
+                assert_eq!(daemon, 28);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }
