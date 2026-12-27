@@ -36,6 +36,7 @@ pub mod quit_confirm;
 pub mod refresh_tracker;
 pub mod room_door;
 pub mod room_record;
+pub mod roster_client;
 pub mod session_reader;
 #[cfg(feature = "session-visit")]
 pub mod session_visit;

@@ -55,6 +55,7 @@ mod conformance_p2p_relay_admission;
 mod data_root_parent;
 mod room_boundary;
 mod share_door;
+mod status_door;
 
 #[cfg(all(
     target_os = "linux",

@@ -240,12 +240,30 @@ pub fn open_first(state: &mut TuiState) -> bool {
     else {
         return false;
     };
+    focus(state, key);
+    true
+}
+
+/// Bring the one offer `decision` names in front, and no other. False when that offer is not
+/// queued or already has an answer on the wire: the card of another offer is never opened in
+/// its place.
+pub fn open_exact(state: &mut TuiState, decision: &GuestDecisionRef) -> bool {
+    let Some((key, _)) = queued(state)
+        .into_iter()
+        .find(|(_, payload)| payload.sent.is_none() && payload.decision == *decision)
+    else {
+        return false;
+    };
+    focus(state, key);
+    true
+}
+
+fn focus(state: &mut TuiState, key: DecisionKey) {
     if let Some(item) = state.decisions.item_mut(&key) {
         item.deferred = false;
     }
     crate::adapters::tui::presentation::reducer::focus_decision(state, key);
     state.needs_redraw = true;
-    true
 }
 
 /// One key on an offer's card. A key the card's kind does not offer, or any key once an answer
@@ -739,6 +757,32 @@ mod tests {
         withdraw_all(&mut state);
         assert_eq!(waiting(&state), 0);
         assert!(!open_first(&mut state));
+    }
+
+    #[test]
+    fn story26_5_the_exact_offer_opens_not_the_oldest_and_a_gone_offer_opens_nothing() {
+        let mut state = reader(true);
+        let first = tool("r1", "ls");
+        let second = tool("r2", "pwd");
+        show(&mut state, &first);
+        show(&mut state, &second);
+        assert!(open_exact(&mut state, &second.decision));
+        assert_eq!(
+            crate::adapters::tui::decision_queue::focused_key(&state),
+            Some(key_of(&second.decision, second.kind)),
+            "the offer the target names, not the oldest"
+        );
+        withdraw(&mut state, &second.decision);
+        assert!(
+            !open_exact(&mut state, &second.decision),
+            "a withdrawn offer opens nothing"
+        );
+        let (key, payload) = payload_of(&state, &first);
+        on_input(&mut state, &key, &payload, Input::Deny);
+        assert!(
+            !open_exact(&mut state, &first.decision),
+            "an answered offer takes no second answer"
+        );
     }
 
     #[test]

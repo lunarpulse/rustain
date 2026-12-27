@@ -667,6 +667,17 @@ mod visit_authority_tests {
 /// Replace the roster the surfaces read: kill confirmations whose agent left are moot, a tail
 /// of an agent that left is dropped, and the tab and the open window follow.
 pub fn apply_roster(state: &mut TuiState, entries: Vec<AgentRowView>) {
+    // What an agent's own accounting said goes with the agent; an inspected failure is only
+    // that attempt's, so an agent that is not failed any more (attached again, running) starts
+    // its next failure unsettled.
+    let panel = &mut state.agent_panel_state;
+    panel
+        .usage
+        .retain(|id, _| entries.iter().any(|entry| entry.agent_id == *id));
+    panel
+        .parent_finished
+        .retain(|id| entries.iter().any(|entry| entry.agent_id == *id));
+    state.attention.retain_failed(&entries);
     state.agent_panel_state.cached_entries = entries;
     retain_roster_tails(&mut state.agent_panel_state);
     decision_queue::withdraw_gone_agent_kills(state);
@@ -675,6 +686,14 @@ pub fn apply_roster(state: &mut TuiState, entries: Vec<AgentRowView>) {
 
 /// Read the roster from the registry and apply it.
 pub async fn refresh_roster_from(state: &mut TuiState, registry: &NodeTree) {
+    state.agent_panel_state.usage = registry.roster_usage().await;
+    state.agent_panel_state.parent_finished = registry
+        .terminal_attempts()
+        .await
+        .into_iter()
+        .filter(|attempt| attempt.parent_finished)
+        .map(|attempt| attempt.row.agent_id)
+        .collect();
     apply_roster(state, registry.roster_views().await);
 }
 

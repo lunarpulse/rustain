@@ -1,0 +1,723 @@
+//! The roster one operator reads (Story 26.5, U3): every agent, local and remote, and which of
+//! them needs the operator.
+//!
+//! A roster is a *join* of facts that different sources own: who is paired, what the local
+//! children are doing, what a paired host reported about its session (a word, never an
+//! authority), the asks and held messages the paired conversation holds for the operator, and
+//! the dialogs a guest link really offered. Each source is replaced as a whole at its own
+//! watermark, so one source resetting never erases or duplicates another's facts.
+//!
+//! Two rules decide everything the operator is told:
+//!
+//! * **Status is not authority.** A reported `blocked` is shown as waiting. Only a target the
+//!   operator can really act on (an ask, a held message, an offered dialog, an uninspected
+//!   failure, a local child's own ask) puts an agent under NEEDS YOU, and an agent counts once
+//!   however many targets it owns.
+//! * **Targets are exact.** A target names the one thing to open or answer, by a key that does
+//!   not move when rows reorder, with the generation it was seen at.
+//!
+//! This module is pure: no clock, no I/O, no wire. The daemon feeds it and sends its view.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::AgentId;
+
+/// The most rows a writer's view lists; the tally always counts everything.
+pub const MAX_ROWS: usize = 256;
+/// The most targets a view carries (so a target past the row cap can still be jumped to).
+pub const MAX_TARGETS: usize = 1024;
+
+/// Who a row is. A remote row is one paired host (its session instance when known).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum RosterKey {
+    Local {
+        agent_id: AgentId,
+    },
+    Remote {
+        peer: String,
+        incarnation: Option<u64>,
+    },
+}
+
+/// The stable identity of one thing to act on. It does not change when rows reorder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TargetKey(pub String);
+
+/// What a target is, exactly.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TargetRef {
+    /// A local child (its window), or one failed attempt of it.
+    Child {
+        agent_id: AgentId,
+        attempt: Option<String>,
+    },
+    /// An ask a paired peer is waiting on this operator to answer.
+    Thread { peer: String, ask: String },
+    /// A message a paired peer sent that waits for this operator's release or discard.
+    Held { peer: String, message: String },
+    /// One dialog a guest link really offered this operator (the ordinary offer, not a status).
+    Decision {
+        request_id: String,
+        offer_id: String,
+    },
+    /// A paired peer's conversation, opened from its row when nothing in it waits for the
+    /// operator.
+    Conversation { peer: String },
+}
+
+/// One part of a key, length first, so no two different part lists make the same key text
+/// whatever characters the parts hold.
+fn part(text: &str) -> String {
+    format!("{}:{text}", text.len())
+}
+
+impl TargetRef {
+    #[must_use]
+    pub fn key(&self) -> TargetKey {
+        TargetKey(match self {
+            Self::Child { agent_id, attempt } => format!(
+                "child|{}|{}",
+                part(agent_id.as_str()),
+                part(attempt.as_deref().unwrap_or(""))
+            ),
+            Self::Thread { peer, ask } => format!("ask|{}|{}", part(peer), part(ask)),
+            Self::Held { peer, message } => format!("held|{}|{}", part(peer), part(message)),
+            Self::Decision {
+                request_id,
+                offer_id,
+            } => format!("offer|{}|{}", part(request_id), part(offer_id)),
+            Self::Conversation { peer } => format!("talk|{}", part(peer)),
+        })
+    }
+}
+
+/// One thing an agent waits on the operator for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterTarget {
+    pub key: TargetKey,
+    pub target: TargetRef,
+    pub owner: RosterKey,
+    pub label: String,
+    /// Unix millis the wait began (not the last refresh).
+    pub since: Option<i64>,
+    /// The version the target was seen at; an act names it and is refused when it moved.
+    pub generation: u64,
+}
+
+/// The groups of the roster, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RosterGroup {
+    NeedsYou,
+    Waiting,
+    Working,
+    Finished,
+    /// A paired host that is not reporting (never did, or not heard from in time): listed
+    /// below the four groups, counted in none of them.
+    Unreported,
+}
+
+/// One agent of the roster.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterRow {
+    pub key: RosterKey,
+    pub label: String,
+    pub remote: bool,
+    pub group: RosterGroup,
+    /// One word: `working`, `waiting`, `finished`, `failed`, `blocked`, `paired`.
+    pub status: String,
+    /// A reported reason word, for a remote row; never an ask or a path.
+    pub reason: Option<String>,
+    pub spend: Option<String>,
+    pub waiting_since: Option<i64>,
+    /// A remote report no fresh subscription confirms: labelled history, asks for nothing.
+    pub stale: bool,
+    /// The targets this agent owns, in jump order. Empty when nothing is actionable.
+    pub targets: Vec<TargetKey>,
+    /// What Enter opens on this row: a local child's window, always; a remote row has none
+    /// unless it owns a target.
+    pub open: Option<TargetRef>,
+}
+
+/// How many agents stand in each group: always the whole roster's, never the listed rows'.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterTally {
+    pub needs_you: usize,
+    pub waiting: usize,
+    pub working: usize,
+    pub finished: usize,
+    pub total: usize,
+}
+
+/// The roster as one attachment may see it. A read-only mirror is sent the tally alone
+/// (`rows` and `targets` absent): it holds nothing it could name or act on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterView {
+    /// One per daemon run; a change tells a client its older frames are another run's.
+    pub epoch: u64,
+    /// Grows with every change of what is shown; a frame at or below the last seen is old.
+    pub seq: u64,
+    pub rows: Option<Vec<RosterRow>>,
+    pub targets: Option<Vec<RosterTarget>>,
+    pub tally: RosterTally,
+    /// How many agents the rows leave out (the tally is whole).
+    #[serde(default)]
+    pub omitted: usize,
+}
+
+impl RosterView {
+    /// What a read-only mirror is told: the counts, no row, key, label or target.
+    #[must_use]
+    pub fn for_mirror(&self) -> Self {
+        Self {
+            epoch: self.epoch,
+            seq: self.seq,
+            rows: None,
+            targets: None,
+            tally: self.tally,
+            omitted: 0,
+        }
+    }
+}
+
+// ---- the facts ----------------------------------------------------------------------------
+
+/// One paired peer, qualified to appear in the roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairFact {
+    pub peer: String,
+    pub label: String,
+}
+
+/// What a local child is doing, in the words the roster groups by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildState {
+    Working,
+    /// Parked on a question for the operator (or a peer's inbound ask).
+    Asking,
+    /// Waiting on something that is not the operator.
+    WaitingOther,
+    Finished,
+    /// A failed attempt; `settled` once this operator has inspected that attempt.
+    Failed {
+        settled: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildFact {
+    pub agent_id: AgentId,
+    pub label: String,
+    pub state: ChildState,
+    pub spend: Option<String>,
+    pub waiting_since: Option<i64>,
+    /// The failed attempt's key text, when `state` is `Failed`.
+    pub attempt: Option<String>,
+    pub generation: u64,
+}
+
+/// What a paired host reported about a session of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RemoteWord {
+    Finished,
+    Failed,
+    Blocked,
+    Working,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusFact {
+    pub peer: String,
+    pub incarnation: Option<u64>,
+    pub word: RemoteWord,
+    pub reason: Option<String>,
+    pub stale: bool,
+    pub spend: Option<String>,
+}
+
+/// An ask a paired peer put to this operator and waits on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskFact {
+    pub peer: String,
+    pub ask: String,
+    pub since: Option<i64>,
+    pub generation: u64,
+}
+
+/// A message a paired peer sent that waits for release or discard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldFact {
+    pub peer: String,
+    pub message: String,
+    pub since: Option<i64>,
+    pub generation: u64,
+}
+
+/// One dialog a guest link really offered this operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferFact {
+    pub peer: String,
+    pub request_id: String,
+    pub offer_id: String,
+    /// What the row says of the dialog: `permission (control link)`. Never its text.
+    pub summary: String,
+    pub since: Option<i64>,
+    pub generation: u64,
+}
+
+/// The facts of one source, replacing whatever that source held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceFacts {
+    Pairs(Vec<PairFact>),
+    Children(Vec<ChildFact>),
+    Status(Vec<StatusFact>),
+    Asks(Vec<AskFact>),
+    Held(Vec<HeldFact>),
+    Offers(Vec<OfferFact>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Pairs,
+    Children,
+    Status,
+    Asks,
+    Held,
+    Offers,
+}
+
+impl SourceFacts {
+    fn slot(&self) -> Slot {
+        match self {
+            Self::Pairs(_) => Slot::Pairs,
+            Self::Children(_) => Slot::Children,
+            Self::Status(_) => Slot::Status,
+            Self::Asks(_) => Slot::Asks,
+            Self::Held(_) => Slot::Held,
+            Self::Offers(_) => Slot::Offers,
+        }
+    }
+}
+
+/// One source's whole facts at its own watermark. A watermark below the source's last is old
+/// news and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedRosterEvent {
+    pub watermark: u64,
+    pub facts: SourceFacts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RosterChange {
+    /// The shown roster is the same as before.
+    Unchanged,
+    /// What the operator is shown changed.
+    Changed,
+    /// The event was older than its source's last and was dropped.
+    Old,
+}
+
+// ---- the projection -----------------------------------------------------------------------
+
+#[derive(Default)]
+struct Facts {
+    pairs: Vec<PairFact>,
+    children: Vec<ChildFact>,
+    status: Vec<StatusFact>,
+    asks: Vec<AskFact>,
+    held: Vec<HeldFact>,
+    offers: Vec<OfferFact>,
+}
+
+/// The join. Holds each source's last facts and the rows built from them.
+#[derive(Default)]
+pub struct RosterProjection {
+    marks: BTreeMap<Slot, u64>,
+    facts: Facts,
+    rows: Vec<RosterRow>,
+    targets: Vec<RosterTarget>,
+    tally: RosterTally,
+}
+
+fn group_rank(group: RosterGroup) -> u8 {
+    match group {
+        RosterGroup::NeedsYou => 0,
+        RosterGroup::Waiting => 1,
+        RosterGroup::Working => 2,
+        RosterGroup::Finished => 3,
+        RosterGroup::Unreported => 4,
+    }
+}
+
+impl RosterProjection {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the source `event` is about, when its watermark is not older than that
+    /// source's last. Other sources are never touched.
+    pub fn apply(&mut self, event: ScopedRosterEvent) -> RosterChange {
+        let slot = event.facts.slot();
+        if self
+            .marks
+            .get(&slot)
+            .is_some_and(|mark| event.watermark < *mark)
+        {
+            return RosterChange::Old;
+        }
+        self.marks.insert(slot, event.watermark);
+        match event.facts {
+            SourceFacts::Pairs(facts) => self.facts.pairs = facts,
+            SourceFacts::Children(facts) => self.facts.children = facts,
+            SourceFacts::Status(facts) => self.facts.status = facts,
+            SourceFacts::Asks(facts) => self.facts.asks = facts,
+            SourceFacts::Held(facts) => self.facts.held = facts,
+            SourceFacts::Offers(facts) => self.facts.offers = facts,
+        }
+        let (rows, targets, tally) = self.build();
+        if rows == self.rows && targets == self.targets && tally == self.tally {
+            return RosterChange::Unchanged;
+        }
+        (self.rows, self.targets, self.tally) = (rows, targets, tally);
+        RosterChange::Changed
+    }
+
+    /// The whole roster, in display order, bounded for a writer.
+    #[must_use]
+    pub fn view(&self, epoch: u64, seq: u64) -> RosterView {
+        let listed = self.rows.len().min(MAX_ROWS);
+        RosterView {
+            epoch,
+            seq,
+            rows: Some(self.rows[..listed].to_vec()),
+            targets: Some(self.targets.iter().take(MAX_TARGETS).cloned().collect()),
+            tally: self.tally,
+            omitted: self.rows.len() - listed,
+        }
+    }
+
+    #[must_use]
+    pub fn tally(&self) -> RosterTally {
+        self.tally
+    }
+
+    #[must_use]
+    pub fn target(&self, key: &TargetKey) -> Option<&RosterTarget> {
+        self.targets.iter().find(|target| &target.key == key)
+    }
+
+    /// The target after `after` in jump order, wrapping; the first when `after` is `None` or
+    /// is gone. `None` only when nothing is actionable.
+    #[must_use]
+    pub fn next_target(&self, after: Option<&TargetKey>) -> Option<&TargetKey> {
+        let at = after
+            .and_then(|key| self.targets.iter().position(|target| &target.key == key))
+            .map_or(0, |at| at + 1);
+        self.targets
+            .get(at)
+            .or_else(|| self.targets.first())
+            .map(|target| &target.key)
+    }
+
+    fn build(&self) -> (Vec<RosterRow>, Vec<RosterTarget>, RosterTally) {
+        let mut built: Vec<(RosterRow, Vec<RosterTarget>)> = Vec::new();
+        for child in &self.facts.children {
+            built.push(local_row(child));
+        }
+        for pair in &self.facts.pairs {
+            built.push(self.remote_row(pair));
+        }
+        built.sort_by(|(a, _), (b, _)| {
+            (
+                group_rank(a.group),
+                a.waiting_since.is_none(),
+                a.waiting_since,
+                &a.key,
+            )
+                .cmp(&(
+                    group_rank(b.group),
+                    b.waiting_since.is_none(),
+                    b.waiting_since,
+                    &b.key,
+                ))
+        });
+        let mut tally = RosterTally::default();
+        let mut rows = Vec::with_capacity(built.len());
+        let mut targets = Vec::new();
+        for (row, owned) in built {
+            let counted = match row.group {
+                RosterGroup::NeedsYou => &mut tally.needs_you,
+                RosterGroup::Waiting => &mut tally.waiting,
+                RosterGroup::Working => &mut tally.working,
+                RosterGroup::Finished => &mut tally.finished,
+                RosterGroup::Unreported => {
+                    targets.extend(owned);
+                    rows.push(row);
+                    continue;
+                }
+            };
+            *counted += 1;
+            tally.total += 1;
+            targets.extend(owned);
+            rows.push(row);
+        }
+        (rows, targets, tally)
+    }
+
+    /// One row for a paired peer: its report as a word, and every target of that peer. A
+    /// target of a peer that is no longer paired is never built (the caller only asks for
+    /// paired peers), so a revoked pairing takes its details with it.
+    fn remote_row(&self, pair: &PairFact) -> (RosterRow, Vec<RosterTarget>) {
+        let status = self
+            .facts
+            .status
+            .iter()
+            .filter(|fact| fact.peer == pair.peer)
+            .max_by_key(|fact| (!fact.stale, fact.word));
+        let key = RosterKey::Remote {
+            peer: pair.peer.clone(),
+            incarnation: status.and_then(|fact| fact.incarnation),
+        };
+        let mut owned: Vec<RosterTarget> = Vec::new();
+        for ask in self.facts.asks.iter().filter(|ask| ask.peer == pair.peer) {
+            let target = TargetRef::Thread {
+                peer: ask.peer.clone(),
+                ask: ask.ask.clone(),
+            };
+            owned.push(target_of(
+                target,
+                &key,
+                &pair.label,
+                ask.since,
+                ask.generation,
+            ));
+        }
+        for held in self.facts.held.iter().filter(|held| held.peer == pair.peer) {
+            let target = TargetRef::Held {
+                peer: held.peer.clone(),
+                message: held.message.clone(),
+            };
+            owned.push(target_of(
+                target,
+                &key,
+                &pair.label,
+                held.since,
+                held.generation,
+            ));
+        }
+        for offer in self
+            .facts
+            .offers
+            .iter()
+            .filter(|offer| offer.peer == pair.peer)
+        {
+            let target = TargetRef::Decision {
+                request_id: offer.request_id.clone(),
+                offer_id: offer.offer_id.clone(),
+            };
+            owned.push(target_of(
+                target,
+                &key,
+                &pair.label,
+                offer.since,
+                offer.generation,
+            ));
+        }
+        owned.sort_by(|a, b| {
+            (a.since.is_none(), a.since, &a.key).cmp(&(b.since.is_none(), b.since, &b.key))
+        });
+        let waiting_since = owned.iter().filter_map(|target| target.since).min();
+        let (group, word, reason, stale, spend) = match status {
+            Some(fact) if fact.stale => (
+                RosterGroup::Unreported,
+                format!("unreachable (last report: {})", last_word(fact.word)),
+                None,
+                true,
+                None,
+            ),
+            Some(fact) => match fact.word {
+                RemoteWord::Working => (
+                    RosterGroup::Working,
+                    "working".to_owned(),
+                    None,
+                    false,
+                    fact.spend.clone(),
+                ),
+                RemoteWord::Blocked => (
+                    RosterGroup::Waiting,
+                    waiting_words(fact.reason.as_deref()),
+                    fact.reason.clone(),
+                    false,
+                    fact.spend.clone(),
+                ),
+                RemoteWord::Failed => (
+                    RosterGroup::Finished,
+                    "failed".to_owned(),
+                    fact.reason.clone(),
+                    false,
+                    fact.spend.clone(),
+                ),
+                RemoteWord::Finished => (
+                    RosterGroup::Finished,
+                    "finished".to_owned(),
+                    None,
+                    false,
+                    fact.spend.clone(),
+                ),
+            },
+            None => (
+                RosterGroup::Unreported,
+                "state not reported".to_owned(),
+                None,
+                false,
+                None,
+            ),
+        };
+        let word = match self
+            .facts
+            .offers
+            .iter()
+            .find(|offer| offer.peer == pair.peer && !offer.summary.is_empty())
+        {
+            Some(offer) => offer.summary.clone(),
+            None => word,
+        };
+        // Only a real target moves a remote agent under NEEDS YOU; its reported word never does.
+        let group = if owned.is_empty() {
+            group
+        } else {
+            RosterGroup::NeedsYou
+        };
+        let row = RosterRow {
+            key,
+            label: pair.label.clone(),
+            remote: true,
+            group,
+            status: word,
+            reason,
+            spend,
+            waiting_since,
+            stale,
+            targets: owned.iter().map(|target| target.key.clone()).collect(),
+            open: Some(owned.first().map_or_else(
+                || TargetRef::Conversation {
+                    peer: pair.peer.clone(),
+                },
+                |target| target.target.clone(),
+            )),
+        };
+        (row, owned)
+    }
+}
+
+/// What a host that reported `blocked` is said to be waiting for. Its reason is the host's
+/// claim; no control link is implied.
+fn waiting_words(reason: Option<&str>) -> String {
+    match reason {
+        Some("permission") => "waiting for its operator: a permission (no control link)".to_owned(),
+        Some("question") => "waiting for its operator: a question".to_owned(),
+        Some("peer") => "waiting for its operator: another agent".to_owned(),
+        Some("error") => "waiting for its operator: an error".to_owned(),
+        _ => "waiting for its operator".to_owned(),
+    }
+}
+
+fn last_word(word: RemoteWord) -> &'static str {
+    match word {
+        RemoteWord::Finished => "finished",
+        RemoteWord::Failed => "failed",
+        RemoteWord::Blocked => "blocked",
+        RemoteWord::Working => "working",
+    }
+}
+
+fn target_of(
+    target: TargetRef,
+    owner: &RosterKey,
+    label: &str,
+    since: Option<i64>,
+    generation: u64,
+) -> RosterTarget {
+    RosterTarget {
+        key: target.key(),
+        target,
+        owner: owner.clone(),
+        label: label.to_owned(),
+        since,
+        generation,
+    }
+}
+
+fn local_row(child: &ChildFact) -> (RosterRow, Vec<RosterTarget>) {
+    let key = RosterKey::Local {
+        agent_id: child.agent_id.clone(),
+    };
+    let (group, status, target) = match child.state {
+        ChildState::Working => (RosterGroup::Working, "working", None),
+        ChildState::Asking => (
+            RosterGroup::NeedsYou,
+            "waiting",
+            Some(TargetRef::Child {
+                agent_id: child.agent_id.clone(),
+                attempt: None,
+            }),
+        ),
+        ChildState::WaitingOther => (RosterGroup::Waiting, "waiting", None),
+        ChildState::Finished => (RosterGroup::Finished, "finished", None),
+        ChildState::Failed { settled: false } => (
+            RosterGroup::NeedsYou,
+            "failed",
+            Some(TargetRef::Child {
+                agent_id: child.agent_id.clone(),
+                attempt: child.attempt.clone(),
+            }),
+        ),
+        ChildState::Failed { settled: true } => (RosterGroup::Finished, "failed", None),
+    };
+    let owned: Vec<RosterTarget> = target
+        .into_iter()
+        .map(|target| {
+            target_of(
+                target,
+                &key,
+                &child.label,
+                child.waiting_since,
+                child.generation,
+            )
+        })
+        .collect();
+    let row = RosterRow {
+        key,
+        label: child.label.clone(),
+        remote: false,
+        group,
+        status: status.to_owned(),
+        reason: None,
+        spend: child.spend.clone(),
+        waiting_since: child.waiting_since,
+        stale: false,
+        targets: owned.iter().map(|target| target.key.clone()).collect(),
+        open: Some(owned.first().map_or_else(
+            || TargetRef::Child {
+                agent_id: child.agent_id.clone(),
+                attempt: None,
+            },
+            |target| target.target.clone(),
+        )),
+    };
+    (row, owned)
+}
+
+#[cfg(test)]
+#[path = "roster_tests.rs"]
+mod tests;

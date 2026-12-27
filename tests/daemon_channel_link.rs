@@ -208,10 +208,16 @@ async fn trusted_local_attach_gets_the_late_snapshot_then_live_updates_and_peers
     // Late attach: the writer's first frame after its AttachAck is the current state, which
     // can only be the snapshot (the live fanout already happened). Starting is not connected.
     let mut writer = attach(&daemon.path, ConnectionTier::TrustedLocal, false, 42).await;
+    // The roster (Story 26.5) is written straight after the AttachAck; the queued snapshot
+    // follows it.
+    assert!(matches!(
+        next_frame(&mut writer).await,
+        DaemonFrame::Roster { .. }
+    ));
     assert_eq!(
         link_state(&next_frame(&mut writer).await),
         Some(ChannelLinkState::Connecting),
-        "the late snapshot is the first frame after the AttachAck"
+        "the late snapshot is the first link frame after the AttachAck"
     );
     // A Peer-tier attachment gets no snapshot and, below, no live update.
     let mut peer = attach(&daemon.path, ConnectionTier::Peer, true, 43).await;
@@ -228,6 +234,10 @@ async fn trusted_local_attach_gets_the_late_snapshot_then_live_updates_and_peers
 
     // A later trusted-local attach gets the latest state, not a stale one.
     let mut late = attach(&daemon.path, ConnectionTier::TrustedLocal, true, 44).await;
+    assert!(matches!(
+        next_frame(&mut late).await,
+        DaemonFrame::Roster { .. }
+    ));
     assert_eq!(
         link_state(&next_frame(&mut late).await),
         Some(ChannelLinkState::Offline)

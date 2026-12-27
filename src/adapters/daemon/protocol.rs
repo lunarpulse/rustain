@@ -31,6 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+pub use super::roster_wire::{RosterDetail, RosterOutcome, RosterRequest};
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};
@@ -118,7 +119,14 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// `OwnWordsInvalid`. A v25 peer on either side does not know them; the exact-match version
 /// makes the combination fail at the handshake. Local IPC only: no peer wire changes.
 ///
-/// v28 (Story 28.5; 27 belongs to 26.5): `ClientFrame::ReviewFallback` and `AnswerFallback`, the
+/// v28 also carries Story 26.5 (the daemon version 27 of that story is folded into 28 because neither
+/// story has shipped): `ClientFrame::Roster`, `DaemonFrame::Roster` and `DaemonFrame::RosterResult`,
+/// the daemon's roster of every agent (local children and paired hosts) with the exact targets
+/// that need the writer, and the writer's checked acts on them. A v25 or v26 peer on either
+/// side does not know them; the exact-match version makes the combination fail at the
+/// handshake. Local IPC only: the peer wire gains the status family of its own version.
+///
+/// v28 (Story 28.5): `ClientFrame::ReviewFallback` and `AnswerFallback`, the
 /// creator-writer's review of a waiting host's call and its answer, with the answers
 /// `DaemonFrame::FallbackReview` and `FallbackAnswered`, each to the asking connection alone.
 /// A v26 peer on either side does not know them; the exact-match version makes the combination
@@ -877,6 +885,14 @@ pub enum ClientFrame {
     /// again at the moment of the change. Every one is refused `Sharing is off.` until a later
     /// slice serves it.
     ShareAct { action: ShareAction },
+    /// An act on one thing of the roster (Story 26.5): open, send, stop or decide it. The
+    /// writer's alone: TrustedLocal, read-write **and** the connection holding the writer lease,
+    /// checked at dispatch and again at the moment of the effect, with the target and the
+    /// version the client saw. Answered by `RosterResult` carrying the same `request`.
+    Roster {
+        request: u32,
+        action: crate::adapters::daemon::roster_wire::RosterRequest,
+    },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
     /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
@@ -2206,6 +2222,17 @@ pub enum DaemonFrame {
     SessionsResult { outcome: SessionsOutcome },
     /// The answer to a [`ClientFrame::ShareAct`], to its connection alone.
     ShareResult { outcome: ShareOutcome },
+    /// The roster as this attachment may see it (Story 26.5): rows and targets for the
+    /// writer, the tally alone for a read-only mirror, nothing for a peer. A whole
+    /// replacement, empty included, never a patch.
+    Roster {
+        view: crate::domain::models::roster::RosterView,
+    },
+    /// The answer to a [`ClientFrame::Roster`], to its connection alone.
+    RosterResult {
+        request: u32,
+        outcome: crate::adapters::daemon::roster_wire::RosterOutcome,
+    },
     /// Pushed to the writer that opened a link: what its reader shows next. Never to a mirror
     /// or a peer attachment.
     ShareReader { event: ReaderEvent },

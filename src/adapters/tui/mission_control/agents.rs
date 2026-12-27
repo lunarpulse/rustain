@@ -9,13 +9,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::roster_rows::{self, Keyed};
 use super::{McRow, McTab, attention};
 use crate::adapters::tui::app::InputAction;
 use crate::adapters::tui::state::TuiState;
-use crate::adapters::tui::widgets::agent_panel;
-use crate::domain::models::AgentId;
+use crate::adapters::tui::widgets::agent_panel::{self, RowWords};
 use crate::domain::models::SentThreadOffer;
-use crate::domain::models::subagent_view::AgentRowView;
+use crate::domain::models::subagent_view::{AgentRowView, ChildUsage};
+use crate::domain::models::{AgentId, NodeState};
 
 /// What the tab shows: the rows and the words for an empty roster.
 pub struct AgentsList {
@@ -39,55 +40,112 @@ pub fn list(
     tails: &HashMap<AgentId, String>,
     settled: &HashSet<AgentId>,
 ) -> AgentsList {
+    list_with(entries, tails, settled, &Accounts::default(), Vec::new())
+}
+
+/// What the registry's own accounting says of the rows: each child's usage and which failed
+/// children outlived their parent.
+#[derive(Default)]
+pub struct Accounts<'a> {
+    usage: Option<&'a HashMap<AgentId, ChildUsage>>,
+    parent_finished: Option<&'a HashSet<AgentId>>,
+}
+
+impl<'a> Accounts<'a> {
+    #[must_use]
+    pub fn new(
+        usage: &'a HashMap<AgentId, ChildUsage>,
+        parent_finished: &'a HashSet<AgentId>,
+    ) -> Self {
+        Self {
+            usage: Some(usage),
+            parent_finished: Some(parent_finished),
+        }
+    }
+
+    /// The words of one row. A failed child whose parent finished says so; the spend is the
+    /// child's own accounting, else the tokens its row carries, else none: a row with no
+    /// measured spend keeps its pinned shape (state, owner, label, status, tail) and the
+    /// detail says `Spend: not reported`.
+    fn words(&self, entry: &AgentRowView) -> RowWords {
+        let finished = entry.current_status == NodeState::Failed
+            && self
+                .parent_finished
+                .is_some_and(|set| set.contains(&entry.agent_id));
+        let status = if finished {
+            format!("{} (its parent finished)", agent_panel::status_word(entry))
+        } else {
+            agent_panel::status_word(entry).to_owned()
+        };
+        let own = self
+            .usage
+            .and_then(|usage| usage.get(&entry.agent_id))
+            .and_then(ChildUsage::words);
+        RowWords {
+            status,
+            spend: own.or_else(|| agent_panel::spend_text(entry)),
+        }
+    }
+
+    /// What the detail says of spend.
+    fn spend_line(&self, entry: &AgentRowView) -> String {
+        self.words(entry)
+            .spend
+            .unwrap_or_else(|| "not reported".to_owned())
+    }
+}
+
+/// [`list`] with the paired peers' rows (Story 26.5) merged in: the same four groups, the
+/// oldest wait first, the local registry's rows before a peer's on a tie.
+#[must_use]
+pub fn list_with(
+    entries: &[AgentRowView],
+    tails: &HashMap<AgentId, String>,
+    settled: &HashSet<AgentId>,
+    accounts: &Accounts<'_>,
+    remote: Vec<Keyed>,
+) -> AgentsList {
     let order = attention::ordered(entries, settled);
-    let note = group_note(&order);
-    let rows = order
+    let mut keyed = order
         .into_iter()
         .map(|(index, group)| {
             let entry = &entries[index];
             let tail = tails.get(&entry.agent_id).map_or("", String::as_str);
+            let words = accounts.words(entry);
             let mut keep = vec![
-                agent_panel::status_word(entry).to_owned(),
+                words.status.clone(),
                 agent_panel::where_word(entry.ownership).to_owned(),
             ];
-            keep.extend(agent_panel::spend_text(entry));
-            let detail = format!(
-                "Group: {}\n{}",
-                group.word(),
-                agent_panel::detail_text(entry, entries, tail)
+            keep.extend(words.spend.clone());
+            // The spend line sits after the facts, so the head of the detail stays as pinned.
+            let body = agent_panel::detail_text(entry, entries, tail).replacen(
+                "\n\nRecent output:",
+                &format!("\nSpend: {}\n\nRecent output:", accounts.spend_line(entry)),
+                1,
             );
-            McRow::new(
+            let detail = format!("Group: {}\n{body}", group.word());
+            let row = McRow::new(
                 entry.agent_id.as_str(),
-                &agent_panel::row_text(entry, tail),
+                &agent_panel::row_text_with(entry, tail, &words),
                 &detail,
             )
-            .with_compact(agent_panel::compact_text(entry), keep)
+            .with_compact(agent_panel::compact_text_with(entry, &words), keep);
+            Keyed {
+                group,
+                wait: attention::wait_key(entry),
+                row,
+            }
         })
         .collect::<Vec<_>>();
+    keyed.extend(remote);
+    keyed.sort_by_key(|keyed| (keyed.group, keyed.wait));
+    let note = roster_rows::group_note(keyed.iter().map(|keyed| keyed.group));
+    let rows = keyed.into_iter().map(|keyed| keyed.row).collect::<Vec<_>>();
     AgentsList {
         empty: rows.is_empty().then(|| EMPTY.to_owned()),
         rows,
         note,
     }
-}
-
-/// `NEEDS YOU 1 · WORKING 2`: the groups present, in render order, with their sizes; `None`
-/// unless the roster spans at least two groups (one group needs no heading).
-fn group_note(order: &[(usize, attention::Group)]) -> Option<String> {
-    let mut parts: Vec<(attention::Group, usize)> = Vec::new();
-    for (_, group) in order {
-        match parts.last_mut() {
-            Some((last, count)) if last == group => *count += 1,
-            _ => parts.push((*group, 1)),
-        }
-    }
-    (parts.len() > 1).then(|| {
-        parts
-            .iter()
-            .map(|(group, count)| format!("{} {count}", group.word()))
-            .collect::<Vec<_>>()
-            .join(" \u{B7} ")
-    })
 }
 
 /// The agent a row id names.
@@ -138,11 +196,19 @@ pub fn thread_pending(state: &TuiState) -> bool {
 /// window from the same cache.
 pub fn sync(state: &mut TuiState) {
     let panel = &state.agent_panel_state;
-    let list = list(
-        &panel.cached_entries,
-        &panel.spool_tail_cache,
-        state.attention.settled(),
-    );
+    // The attached host shows the daemon's roster alone; the standalone host merges the paired
+    // peers' rows (Story 26.5) into its own registry's.
+    let list = if state.roster.attached() {
+        roster_rows::attached_list(&state.roster)
+    } else {
+        list_with(
+            &panel.cached_entries,
+            &panel.spool_tail_cache,
+            state.attention.settled(),
+            &Accounts::new(&panel.usage, &panel.parent_finished),
+            roster_rows::remote(&state.roster),
+        )
+    };
     state
         .mission_control
         .set_list(McTab::Agents, list.rows, list.empty, list.note);
@@ -190,7 +256,11 @@ mod tests {
         let built = list(std::slice::from_ref(&waiting), &tails, &HashSet::new());
         assert!(built.empty.is_none());
         assert_eq!(built.rows[0].id, waiting.agent_id.as_str());
-        assert!(built.rows[0].text.contains("awaiting your answer  asking"));
+        assert!(
+            built.rows[0].text.contains("awaiting your answer  asking"),
+            "{}",
+            built.rows[0].text
+        );
         assert!(built.rows[0].detail.contains("Recent output:\n  asking"));
         assert!(built.rows[0].detail.starts_with("Group: NEEDS YOU\n"));
         assert_eq!(built.note, None, "one group needs no heading");
@@ -344,5 +414,87 @@ mod tests {
         sync(&mut state);
         assert!(thread_offer(&state).is_none());
         assert!(!thread_pending(&state));
+    }
+
+    #[test]
+    fn story26_5_a_standalone_row_shows_the_childs_own_spend_its_unmeasured_charge_and_its_parent_finished()
+     {
+        use crate::domain::models::subagent_view::{
+            CostReading, EffectiveLimits, InconclusiveCharge, MeasuredUsage,
+        };
+        let priced = entry("priced", NodeState::Running);
+        let charged = entry("charged", NodeState::Running);
+        let bare = entry("bare", NodeState::Running);
+        let failed = entry("failed", NodeState::Failed);
+        let usage = HashMap::from([
+            (
+                priced.agent_id.clone(),
+                ChildUsage {
+                    measured: MeasuredUsage {
+                        operations: 2,
+                        tokens: 900,
+                        cost: CostReading::Known { micros: 420_000 },
+                    },
+                    limits: EffectiveLimits {
+                        tokens: None,
+                        cost_micros: Some(2_000_000),
+                    },
+                    ..ChildUsage::default()
+                },
+            ),
+            (
+                charged.agent_id.clone(),
+                ChildUsage {
+                    inconclusive: InconclusiveCharge {
+                        operations: 1,
+                        tokens: 0,
+                        cost_micros: 150_000,
+                    },
+                    ..ChildUsage::default()
+                },
+            ),
+        ]);
+        let finished = HashSet::from([failed.agent_id.clone()]);
+        let entries = [
+            priced.clone(),
+            charged.clone(),
+            bare.clone(),
+            failed.clone(),
+        ];
+        let built = list_with(
+            &entries,
+            &HashMap::new(),
+            &HashSet::new(),
+            &Accounts::new(&usage, &finished),
+            Vec::new(),
+        );
+        let text = |id: &AgentId| {
+            built
+                .rows
+                .iter()
+                .find(|row| row.id == id.as_str())
+                .map(|row| row.text.clone())
+                .expect("the row")
+        };
+        assert!(text(&priced.agent_id).contains("$0.42 of $2.00"));
+        assert!(
+            text(&charged.agent_id).contains("charged $0.15, not measured"),
+            "{}",
+            text(&charged.agent_id)
+        );
+        assert!(text(&failed.agent_id).contains("failed (its parent finished)"));
+        let detail = |id: &AgentId| {
+            built
+                .rows
+                .iter()
+                .find(|row| row.id == id.as_str())
+                .map(|row| row.detail.clone())
+                .expect("the row")
+        };
+        assert!(
+            detail(&bare.agent_id).contains("Spend: not reported"),
+            "a child with no accounting says so, never a guessed amount"
+        );
+        assert!(detail(&priced.agent_id).contains("Spend: $0.42 of $2.00"));
     }
 }

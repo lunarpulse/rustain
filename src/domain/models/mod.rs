@@ -81,6 +81,7 @@ pub mod redaction;
 pub mod relay;
 pub mod retro_contribution;
 pub mod room_role;
+pub mod roster;
 pub mod router;
 pub mod sandbox;
 pub mod search_hit;

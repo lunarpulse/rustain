@@ -15,6 +15,7 @@
 //! the connection never backs up and never answers a decision it was not asked.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -22,7 +23,12 @@ use tokio::sync::mpsc;
 use crate::adapters::daemon::attach_client::{OneShotAttachError, attach_one_shot_writer};
 use crate::adapters::daemon::protocol::{ClientFrame, DaemonFrame, read_frame, write_frame};
 use crate::adapters::tui::conversation_ui;
+use crate::adapters::tui::roster_client;
 use crate::adapters::tui::state::TuiState;
+
+/// After a roster connection ended, how long before the next try (a held writer lease or a
+/// stopped daemon is not asked again every tick).
+const ROSTER_RETRY: Duration = Duration::from_secs(15);
 
 /// What the connection task reports.
 enum HostEvent {
@@ -38,6 +44,8 @@ pub struct LocalConversationHost {
     to_daemon: Option<mpsc::UnboundedSender<ClientFrame>>,
     events_tx: mpsc::UnboundedSender<HostEvent>,
     events: mpsc::UnboundedReceiver<HostEvent>,
+    /// No roster connection is tried before this instant.
+    roster_retry_at: Option<Instant>,
 }
 
 fn down_words(error: &OneShotAttachError) -> String {
@@ -65,6 +73,7 @@ impl LocalConversationHost {
             to_daemon: None,
             events_tx,
             events,
+            roster_retry_at: None,
         }
     }
 
@@ -98,6 +107,8 @@ impl LocalConversationHost {
                         Ok(Some(
                             frame @ (DaemonFrame::HeldPeerMessages { .. }
                             | DaemonFrame::PeerOwnerResult { .. }
+                            | DaemonFrame::Roster { .. }
+                            | DaemonFrame::RosterResult { .. }
                             | DaemonFrame::Error(_)),
                         )) => {
                             let _ = events.send(HostEvent::Frame(frame));
@@ -125,6 +136,12 @@ impl LocalConversationHost {
                 HostEvent::Frame(DaemonFrame::PeerOwnerResult { outcome }) => {
                     conversation_ui::on_owner(state, outcome);
                 }
+                HostEvent::Frame(DaemonFrame::Roster { view }) => {
+                    roster_client::apply_view(state, view);
+                }
+                HostEvent::Frame(DaemonFrame::RosterResult { request, outcome }) => {
+                    roster_client::on_result(state, request, outcome);
+                }
                 HostEvent::Frame(DaemonFrame::Error(error)) => {
                     conversation_ui::on_down(state, &format!("The daemon refused: {error}."));
                     self.to_daemon = None;
@@ -132,19 +149,30 @@ impl LocalConversationHost {
                 HostEvent::Frame(_) => {}
                 HostEvent::Down(reason) => {
                     self.to_daemon = None;
-                    conversation_ui::on_down(state, &reason);
+                    // The roster is what its connection last said, now marked stale; the
+                    // conversation is told only when it was what the connection was for.
+                    roster_client::lost(state);
+                    self.roster_retry_at = Some(Instant::now() + ROSTER_RETRY);
+                    if conversation_ui::wants_connection(state) {
+                        conversation_ui::on_down(state, &reason);
+                    }
                 }
             }
         }
         conversation_ui::tick(state);
-        if conversation_ui::releases_connection(state) {
+        let roster = state.roster.wants_connection();
+        if conversation_ui::releases_connection(state) && !roster {
             // Dropping the sender detaches cleanly: the writer lease goes back to the
             // daemon, so an ordinary attach elsewhere is the writer again.
             self.to_daemon = None;
             return;
         }
-        let frames = conversation_ui::take_outbox(state);
-        if frames.is_empty() {
+        let mut frames = conversation_ui::take_outbox(state);
+        frames.extend(state.roster.take_outbox());
+        let roster_due = roster
+            && self.to_daemon.is_none()
+            && self.roster_retry_at.is_none_or(|at| Instant::now() >= at);
+        if frames.is_empty() && !roster_due {
             return;
         }
         if self.to_daemon.is_none() {

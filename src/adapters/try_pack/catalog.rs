@@ -35,11 +35,12 @@ macro_rules! embedded_scene {
 
 /// The approved scene files, embedded in the executable. A drift test fails when
 /// this list and the `scenes/` folder disagree.
-pub const EMBEDDED_SCENES: [SceneSource<'static>; 8] = [
+pub const EMBEDDED_SCENES: [SceneSource<'static>; 9] = [
     embedded_scene!("00-set-up.json"),
     embedded_scene!("01-pair.json"),
     embedded_scene!("02-ask.json"),
     embedded_scene!("03-reply-and-steer.json"),
+    embedded_scene!("04-notice.json"),
     embedded_scene!("05-watch.json"),
     embedded_scene!("06-take-the-wheel.json"),
     embedded_scene!("07-stranger.json"),

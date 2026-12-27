@@ -50,6 +50,20 @@ pub mod mcp_admission;
 mod pidfile;
 #[cfg(all(unix, feature = "p2p"))]
 mod room_compose;
+// Story 26.5 (U2): the roster-status host, composed beside the peer transport
+// (`roster_compose`) and off until the owner's configuration names a peer and a session. The
+// frames it sends and answers exist only with `p2p`; without it the roster reads what the host
+// holds and the rest of the module has no caller.
+#[cfg(unix)]
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
+mod roster_status;
+#[cfg(unix)]
+pub(crate) use roster_status::read_status_policy;
+#[cfg(all(unix, feature = "p2p"))]
+mod roster_compose;
+#[cfg(all(unix, feature = "p2p"))]
+mod roster_dispatch;
+pub mod roster_wire;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;
 #[cfg(all(unix, feature = "p2p"))]
@@ -1594,6 +1608,24 @@ async fn compose_p2p_listener(
     let conversation_link = conversation.as_ref().map(|composed| composed.link.clone());
     if let Some(composed) = conversation {
         ingress.bind_conversation(composed.wire);
+    }
+    // Story 26.5: the roster and, beside it, paired-host status (off until the owner turns it
+    // on). Composed after the conversation, whose changes the roster follows.
+    if let Some(server) = &share_server {
+        let signer = crate::adapters::rap::AgentSigner::from_signing_key(
+            ed25519_dalek::SigningKey::from_bytes(&transport_secret_key),
+        );
+        if let Some(composed) = roster_compose::compose(
+            server,
+            workspace,
+            signer,
+            transport.clone() as std::sync::Arc<dyn PeerTransport>,
+            std::sync::Arc::clone(&feeds),
+            shutdown.clone(),
+        ) && !ingress.bind_status(composed.local, composed.door)
+        {
+            tracing::warn!("roster status was already bound to this ingress");
+        }
     }
     // Default off: the room link, the authority and the handler exist only here, beside a
     // bound transport, and the ingress answers room frames only through them.

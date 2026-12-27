@@ -88,7 +88,31 @@ pub fn facts(state: &TuiState, host: Host, stage: Option<&Conversation>) -> Miss
         None
     };
     let (roster, agents) = agent_facts(state, host);
-    let asks = attention::strip_names(roster, state.attention.settled(), host == Host::Local);
+    // The daemon roster's asking agents (a paired peer's, or the daemon's own children), one
+    // name each however many things they ask.
+    let held: Vec<&str> = state
+        .roster
+        .asking()
+        .into_iter()
+        .map(|row| row.label.as_str())
+        .collect();
+    let asks = if host == Host::Attached && state.roster.view().is_some() {
+        attention::strip_names_with(&[], state.attention.settled(), false, &held)
+    } else {
+        let remote: Vec<&str> = state
+            .roster
+            .asking()
+            .into_iter()
+            .filter(|row| row.remote)
+            .map(|row| row.label.as_str())
+            .collect();
+        attention::strip_names_with(
+            roster,
+            state.attention.settled(),
+            host == Host::Local,
+            &remote,
+        )
+    };
     if host == Host::Attached {
         // The daemon's roster (a writer's rows, a mirror's counts) is the one agent fact the
         // attached host projects; tasks stay local (A20).

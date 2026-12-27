@@ -151,7 +151,7 @@ def test_the_pair_scene_replays_with_both_windows_open_and_ends_clean(world):
 @MARK
 @pytest.mark.timeout(2000)
 def test_every_scene_replays_in_order_and_the_run_ends_clean(world):
-    """AC1/AC5: `rustain try` plays scenes 0, 1, 2, 3, 5, 6, 7 and 8, one line each, exit 0."""
+    """AC1/AC5: `rustain try` plays scenes 0 to 8, one line each, exit 0."""
     root, runtime, env = world
     binary = _binary()
     launcher = _start(binary, env)
@@ -168,8 +168,8 @@ def test_every_scene_replays_in_order_and_the_run_ends_clean(world):
     held = [line.split(":")[0] for line in out.splitlines()
             if line.startswith("scene ") and ": held" in line]
     assert held == ["scene 0 set-up", "scene 1 pair", "scene 2 ask", "scene 3 reply-and-steer",
-                    "scene 5 watch", "scene 6 take-the-wheel", "scene 7 stranger",
-                    "scene 8 end-access"], out
+                    "scene 4 notice", "scene 5 watch", "scene 6 take-the-wheel",
+                    "scene 7 stranger", "scene 8 end-access"], out
     assert "queued yes, admitted yes, answered yes" in out
     assert list(runtime.iterdir()) == []
 

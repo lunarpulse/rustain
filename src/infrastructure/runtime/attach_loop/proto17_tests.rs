@@ -112,7 +112,7 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
         28,
-        "this build declares 28 in its Attach (28.5: the approval fallback; 26.5 takes 27)"
+        "this build declares 28 in its Attach (28.5: the approval fallback, with 26.5's roster frames sharing 28)"
     );
 }
 
