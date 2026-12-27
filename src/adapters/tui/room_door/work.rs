@@ -540,8 +540,18 @@ pub(super) fn work_rows(
             } else {
                 ""
             };
+            // A contribution of this item that conflicts with another and waits for a decision.
+            let conflicting = if view
+                .contributions
+                .iter()
+                .any(|work| work.item == item.entry && work.conflicting)
+            {
+                ", conflicting"
+            } else {
+                ""
+            };
             rows.push(format!(
-                "{marker}{}  {}  {state}{closed}  \"{}\"",
+                "{marker}{}  {}  {state}{closed}{conflicting}  \"{}\"",
                 item_label(item),
                 declared(&item.domain),
                 inert(&item.title, 100),

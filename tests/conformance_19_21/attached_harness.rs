@@ -1564,6 +1564,7 @@ impl AttachedClient {
             .await
             .expect("attached request write");
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_team(
         &mut self,
         request: impl Into<String>,

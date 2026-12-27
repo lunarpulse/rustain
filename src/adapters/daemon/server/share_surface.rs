@@ -160,7 +160,12 @@ impl AttachServer {
                 None => refused(SHARING_OFF),
             },
             ShareAction::Close => match control {
-                Some(control) => control.close(conn_id).await,
+                Some(control) => {
+                    let outcome = control.close(conn_id).await;
+                    // The grant is ended: the roster stops offering what it could have answered.
+                    self.roster_reader_closed(conn_id).await;
+                    outcome
+                }
                 None => ShareOutcome::Done,
             },
             ShareAction::Send { text, mode, say } => match control {

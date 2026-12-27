@@ -93,6 +93,8 @@ pub struct Contribution {
     pub touches: Vec<String>,
     pub repo: String,
     pub supersedes: Option<EntryHash>,
+    /// The pair of conflicting contributions it is a candidate for, or empty.
+    pub resolves: Vec<EntryHash>,
     /// No valid contribution supersedes it.
     pub live: bool,
 }
@@ -104,6 +106,9 @@ pub enum Concern {
     Named,
     /// A contribution of someone else on an item the agent holds.
     HeldItem,
+    /// A send-back that stands and returns an item the agent holds (Story 28.4). The reason
+    /// rides the agent's block; see [`Projection::sent_back_to`].
+    SentBack,
 }
 
 /// What the work rules found, kept in the projection.
@@ -177,6 +182,9 @@ impl Projection {
                 && post.author != *me
                 && post.names.binary_search(me).is_ok();
             return named.then_some(Concern::Named);
+        }
+        if self.sent_back_to(me, entry).is_some() {
+            return Some(Concern::SentBack);
         }
         let found = self
             .talk
@@ -374,8 +382,25 @@ impl Work {
         work
     }
 
+    /// Every valid contribution, in room order. Complete once the work entries are judged.
+    pub(super) fn contributions(&self) -> &[Contribution] {
+        &self.contributions
+    }
+
+    /// The valid contribution written at `node`.
+    pub(super) fn contribution_of(&self, node: usize) -> Option<&Contribution> {
+        self.contribution_at
+            .get(&node)
+            .and_then(|&at| self.contributions.get(at))
+    }
+
     /// The index of the valid item `hash` if `node` has it in its causal past.
-    fn known(&self, past: &Past<'_, '_>, node: usize, hash: &EntryHash) -> Option<usize> {
+    pub(super) fn known(
+        &self,
+        past: &Past<'_, '_>,
+        node: usize,
+        hash: &EntryHash,
+    ) -> Option<usize> {
         let &item = self.by_hash.get(hash)?;
         past.sees(node, self.recs[item].node).then_some(item)
     }
@@ -665,6 +690,7 @@ impl Work {
             touches: body.touches.clone(),
             repo: body.repo.clone(),
             supersedes: body.supersedes,
+            resolves: body.resolves.clone(),
             live: true,
         });
         None
@@ -710,8 +736,9 @@ impl Work {
         rec.first_closing.get_or_insert((node, reason));
     }
 
-    /// What the projection keeps.
-    pub(super) fn finish(self, past: &Past<'_, '_>) -> Items {
+    /// What the projection keeps. `returned` lists `(item, send-back)` pairs: a holder's
+    /// contribution that the effective send-back has in its past no longer counts as given.
+    pub(super) fn finish(self, past: &Past<'_, '_>, returned: &[(EntryHash, usize)]) -> Items {
         let graph = past.graph;
         let mut items = Items::default();
         for (index, rec) in self.recs.iter().enumerate() {
@@ -720,7 +747,13 @@ impl Work {
                 None => ItemState::Open,
                 Some(take) => {
                     let holder = graph.nodes[take].entry.entry().author.clone();
-                    match rec.holder_work.iter().rfind(|&&(epoch, _)| epoch == last) {
+                    let given = |&&(epoch, work): &&(usize, usize)| {
+                        epoch == last
+                            && !returned
+                                .iter()
+                                .any(|&(item, sent)| item == rec.entry && past.sees(sent, work))
+                    };
+                    match rec.holder_work.iter().rfind(given) {
                         Some(&(_, contribution)) => ItemState::Contributed {
                             holder,
                             contribution: graph.hash(contribution),

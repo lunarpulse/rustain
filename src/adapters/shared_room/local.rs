@@ -219,6 +219,25 @@ pub enum RoomRefusal {
     InviteBookFull,
     /// The invited host has rooms turned off.
     PeerRoomsOff,
+    /// Only the room's creator or a co-operator decides.
+    NotDecider,
+    /// A later revision of the bundle replaced the one asked about. The host's own operator is
+    /// told which one (`Replaced by r2.`); this variant carries the number.
+    BundleReplaced {
+        #[serde(rename = "latestRevision")]
+        latest_revision: u32,
+    },
+    /// A send-back names no item.
+    NothingSelected,
+    /// A send-back needs a reason.
+    ReasonEmpty,
+    /// The reason of a send-back is longer than 4 KiB.
+    ReasonTooLong,
+    /// Someone decided it first. The host's own operator is told who (`Kira (creator)`); the
+    /// refusal carries no name, so it stays one fixed sentence.
+    DecisionStale,
+    /// Own words are one plain line of at most 240 bytes.
+    OwnWordsInvalid,
 }
 
 impl RoomRefusal {
@@ -324,6 +343,13 @@ impl RoomRefusal {
             Self::BodyNotText => "Body type not supported here.",
             Self::InviteBookFull => "Too many invites are waiting; wait for some to be answered.",
             Self::PeerRoomsOff => "Rooms are off on their side.",
+            Self::NotDecider => "Only the creator or a co-operator can decide that.",
+            Self::BundleReplaced { .. } => "Replaced by a later revision. Nothing was changed.",
+            Self::NothingSelected => "Select at least one item to send back.",
+            Self::ReasonEmpty => "A send-back needs a reason.",
+            Self::ReasonTooLong => "The reason is longer than 4 KiB.",
+            Self::DecisionStale => "That decision was already made. Nothing was changed.",
+            Self::OwnWordsInvalid => "Your own words are one plain line of at most 240 bytes.",
         }
     }
 }
@@ -507,6 +533,18 @@ impl RoomHost {
     ///
     /// The [`RoomRefusal`] that says why no room was created.
     pub fn create(&self, lease: &WriterLease, new: NewRoom) -> Result<RoomView, RoomRefusal> {
+        self.create_at(lease, new, Profile::HIGHEST_VERSION)
+    }
+
+    /// Create a room that runs protocol `version`. Production creates at
+    /// [`Profile::HIGHEST_VERSION`] only; the argument lets a test make a room of a version
+    /// that is implemented but not yet the highest.
+    pub(super) fn create_at(
+        &self,
+        lease: &WriterLease,
+        new: NewRoom,
+        version: u16,
+    ) -> Result<RoomView, RoomRefusal> {
         let (labels, operator) = {
             let config = self.config.load();
             if !config.rooms.enabled {
@@ -526,7 +564,13 @@ impl RoomHost {
             operator_label: operator,
             home_relay: None,
             own_limit: new.own_limit,
-            supported_versions: Profile::SUPPORTED.to_vec(),
+            supported_versions: {
+                let mut versions = Profile::SUPPORTED.to_vec();
+                if !versions.contains(&version) {
+                    versions.push(version);
+                }
+                versions
+            },
         };
         let body = GenesisBody {
             name: new.name,
@@ -539,7 +583,7 @@ impl RoomHost {
         let signed = sign_entry(
             &signer,
             UnsignedEntry {
-                v: Profile::HIGHEST_VERSION,
+                v: version,
                 room: None,
                 author: signer.identity().peer_id.clone(),
                 membership: None,

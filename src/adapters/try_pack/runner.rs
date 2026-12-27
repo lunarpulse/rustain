@@ -195,8 +195,18 @@ pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
         "end" => b"\x1b[F",
         "ctrl_x_enter" => b"\x18\r",
         "ctrl_x_j" => b"\x18j",
+        "esc" => b"\x1b",
         _ => return None,
     })
+}
+
+/// Whether text may be typed into a pane in this state: not while a card is in front, because
+/// its letters are the card's keys. `Err` names the card's kind.
+fn text_allowed(state: &crate::adapters::run_port::PortState) -> Result<(), String> {
+    match &state.decision {
+        Some(card) => Err(card.kind.clone()),
+        None => Ok(()),
+    }
 }
 
 /// The answer a scene's choice stands for on a card.
@@ -333,6 +343,57 @@ pub fn link_on_screen(screen: &str, cols: usize) -> Option<String> {
         }
     }
     None
+}
+
+/// The guest link the share door shows: `rustain://watch/v1.<peer>.<link>.<secret>`, read only
+/// from the rows that follow the door's own line "New <role> link for <audience>. It is shown
+/// once and forgotten when this frame closes:". The door paints the link inside a frame over
+/// the transcript, wrapped over rows, so each framed row gives the text between its last two
+/// borders; the rows are joined and the link must start the first of them. All three parts are
+/// read at their fixed lengths (the next framed row's text follows the secret with nothing
+/// between), the peer part must be `peer` (the host that minted it, as the product derives its
+/// id) and `role` the word the door gave the link. `None` when no whole link of that host and
+/// role is there.
+#[must_use]
+pub fn guest_link_on_screen(screen: &str, peer: &str, role: &str) -> Option<String> {
+    const PREFIX: &str = "rustain://watch/v1.";
+    const NOTICE: &str = "It is shown once and forgotten when this frame closes:";
+    let framed = |row: &str| -> Option<String> {
+        let (_, inside) = row.trim_end().strip_suffix('│')?.rsplit_once('│')?;
+        Some(inside.trim().to_owned())
+    };
+    let rows: Vec<&str> = screen.lines().collect();
+    let notice = rows.iter().rposition(|row| {
+        framed(row).is_some_and(|text| {
+            text.starts_with(&format!("New {role} link for ")) && text.ends_with(NOTICE)
+        })
+    })?;
+    let joined: String = rows[notice + 1..]
+        .iter()
+        .map_while(|row| framed(row))
+        .take(6)
+        .collect();
+    let mut rest = joined.strip_prefix(PREFIX)?;
+    let mut link = String::from(PREFIX);
+    for (index, length) in [68_usize, 22, 43].into_iter().enumerate() {
+        let part = rest.get(..length)?;
+        let valid = if index == 0 {
+            part == peer
+        } else {
+            part.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        };
+        if !valid {
+            return None;
+        }
+        link.push_str(part);
+        rest = &rest[length..];
+        if index < 2 {
+            rest = rest.strip_prefix('.')?;
+            link.push('.');
+        }
+    }
+    Some(link)
 }
 
 // ─── the run ────────────────────────────────────────────────────────────────
@@ -856,11 +917,29 @@ impl Player<'_> {
                 self.links.insert(binding.clone(), link);
                 Ok(())
             }
-            Await::ViewLink { .. } | Await::ControlLink { .. } => Err(Fail::Step(
-                "this pack has no guest link to wait for; the control-centre pack's runner \
-                 does not play view or control links"
-                    .into(),
-            )),
+            Await::ViewLink { binding, .. } | Await::ControlLink { binding, .. } => {
+                let role = if matches!(await_, Await::ViewLink { .. }) {
+                    "view"
+                } else {
+                    "control"
+                };
+                let pane = Self::writer_pane(side)?;
+                let peer = self
+                    .run
+                    .endpoint_id(side.as_str())
+                    .and_then(peer_id)
+                    .ok_or_else(|| Fail::Step(format!("{} has no identity", side.as_str())))?;
+                let known: Vec<String> = self.links.values().cloned().collect();
+                let link = self
+                    .until("the guest link in the share door", bound, |me| {
+                        let screen = me.panes.get(&pane)?.screen_text();
+                        guest_link_on_screen(&screen, &peer, role)
+                            .filter(|link| !known.contains(link))
+                    })
+                    .await?;
+                self.links.insert(binding.clone(), link);
+                Ok(())
+            }
             Await::Ask { binding, .. } => {
                 let asker = side.as_str().to_owned();
                 let handle = self
@@ -995,6 +1074,19 @@ impl Player<'_> {
         })
     }
 
+    /// Typed text is never an answer: letters reach a card in front as its keys. Text is refused
+    /// while the pane shows a card, so only a `decide` step, which the port judges, answers one.
+    fn refuse_text_over_card(&self, pane: &str) -> Done {
+        let Some(client) = self.panes.get(pane).and_then(|pane| pane.port()) else {
+            return Ok(());
+        };
+        let state = client
+            .current()
+            .map_err(|error| Fail::Step(format!("{pane} did not answer: {error}")))?;
+        text_allowed(&state)
+            .map_err(|card| Fail::Step(format!("text was typed into {pane} over a {card} card")))
+    }
+
     async fn input(&mut self, side: Side, input: &Input) -> Done {
         let pane = Self::writer_pane(side)?;
         match input {
@@ -1007,6 +1099,7 @@ impl Player<'_> {
                         .cloned()
                         .ok_or_else(|| Fail::Step("a fact to type is not bound".into()))?,
                 };
+                self.refuse_text_over_card(&pane)?;
                 self.type_into(&pane, text.as_bytes())
             }
             Input::Key { value } => {
@@ -1312,7 +1405,9 @@ mod tests {
         }
         assert_eq!(key_bytes("ctrl_x_enter"), Some(&b"\x18\r"[..]));
         assert_eq!(key_bytes("y"), None, "a letter can never answer a decision");
-        assert_eq!(key_bytes("esc"), None);
+        // `esc` closes a frame or sets a card aside for later; it decides nothing.
+        assert_eq!(key_bytes("esc"), Some(&b"\x1b"[..]));
+        assert_eq!(key_bytes("d"), None);
     }
 
     #[test]
@@ -1365,6 +1460,81 @@ mod tests {
         let short = format!("    {}   works once\nafter", &token[..40]);
         assert_eq!(link_on_screen(&short, 130), Some(token[..40].to_owned()));
         assert_eq!(link_on_screen("nothing to see here", 130), None);
+    }
+
+    #[test]
+    fn a_guest_link_is_read_only_from_the_doors_own_rows_and_only_whole_and_of_that_host() {
+        let peer = "ab".repeat(34);
+        let link = format!(
+            "rustain://watch/v1.{peer}.{}.{}",
+            "A".repeat(22),
+            "b_-".repeat(14) + "c"
+        );
+        let framed = |text: &str| -> String {
+            text.as_bytes()
+                .chunks(50)
+                .map(|row| format!("│ log │ {:<50} │\n", std::str::from_utf8(row).unwrap()))
+                .collect()
+        };
+        let door = |role: &str, body: &str| {
+            format!(
+                "Share\n│ log │ New {role} link for agent-1. It is shown once and forgotten when \
+                 this frame closes: │\n{body}│ log │ The holder reads this session. │\n"
+            )
+        };
+        let screen = door("view", &framed(&link));
+        assert_eq!(
+            guest_link_on_screen(&screen, &peer, "view").as_deref(),
+            Some(link.as_str())
+        );
+        // The wrong role, another host's link, a cut link, and the same text outside the door's
+        // own rows (the transcript, a frame with no notice) are not it.
+        assert_eq!(guest_link_on_screen(&screen, &peer, "control"), None);
+        assert_eq!(
+            guest_link_on_screen(&screen, &"cd".repeat(34), "view"),
+            None
+        );
+        let cut = format!(
+            "│ log │ New view link for agent-1. It is shown once and forgotten when this frame \
+             closes: │\n{}",
+            framed(&link[..link.len() - 1])
+        );
+        assert_eq!(guest_link_on_screen(&cut, &peer, "view"), None);
+        assert_eq!(guest_link_on_screen(&framed(&link), &peer, "view"), None);
+        assert_eq!(guest_link_on_screen(&link, &peer, "view"), None);
+        let early = format!("{}{}", framed(&link), door("view", ""));
+        assert_eq!(guest_link_on_screen(&early, &peer, "view"), None);
+        // A link whose parts hold a character no link has is refused.
+        let bad = link.replace("AAAA", "AA A");
+        assert_eq!(
+            guest_link_on_screen(&door("view", &framed(&bad)), &peer, "view"),
+            None
+        );
+    }
+
+    #[test]
+    fn typed_text_is_refused_while_a_card_is_in_front_and_allowed_otherwise() {
+        use crate::adapters::run_port::{Answer, Decision, PortState};
+        let mut state = PortState {
+            incarnation: "i".into(),
+            lease: 1,
+            decision: None,
+            queued: 1,
+            released: false,
+        };
+        assert_eq!(
+            text_allowed(&state),
+            Ok(()),
+            "a queued card is not in front"
+        );
+        state.decision = Some(Decision {
+            kind: "permission".into(),
+            id: "c".into(),
+            digest: "d".into(),
+            armed: true,
+            answers: vec![Answer::Yes, Answer::No],
+        });
+        assert_eq!(text_allowed(&state), Err("permission".to_owned()));
     }
 
     #[test]

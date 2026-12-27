@@ -21,6 +21,10 @@
 //! - [`sync`]: head statements, catch-up by pull and the loop that drives them (AD-2801, AD-2805).
 
 mod act;
+mod act_bundle;
+mod act_decide;
+#[cfg(test)]
+mod act_decide_tests;
 mod act_items;
 #[cfg(test)]
 mod act_items_tests;
@@ -37,10 +41,19 @@ mod authority_perm_tests;
 mod authority_tests;
 mod binding;
 mod body;
+mod bundle_rules;
+mod conflict;
+mod decide;
+#[cfg(test)]
+mod decide_profile_tests;
+#[cfg(test)]
+mod decide_tests;
 mod evidence;
 mod feeds;
 mod fold;
 mod fold_authority;
+#[cfg(test)]
+mod fold_decide_tests;
 mod fold_graph;
 #[cfg(test)]
 mod fold_items_tests;
@@ -59,9 +72,13 @@ mod link;
 mod live;
 mod local;
 mod object;
+mod object_decide;
+#[cfg(test)]
+mod object_decide_tests;
 mod presence;
 mod product;
 mod profile;
+mod sent_back;
 mod setting;
 mod share_body;
 mod store;
@@ -73,9 +90,14 @@ mod talk_tests;
 mod tests;
 mod tool;
 mod view;
+mod view_decide;
+#[cfg(test)]
+mod view_decide_tests;
 pub mod wire;
 #[cfg(test)]
 mod wire_capture_tests;
+#[cfg(test)]
+mod work_bundle_tests;
 #[cfg(test)]
 mod work_flow_tests;
 mod work_tool;
@@ -84,6 +106,7 @@ pub use act::{
     AgentSay, InviteAction, InviteChoice, InviteDoor, MAX_CARDS, MAX_SHARED, PairedPeer,
     PairedPeers, Prepared, RoomAction,
 };
+pub use act_decide::{ConflictChoice, DisagreementChoice, MAX_SEND_BACK_REASON_BYTES};
 pub use act_items::{
     AgentWork, MAX_ITEM_TITLE_BYTES, MAX_ITEMS_PER_POST, MAX_READ_BYTES, NewItem, WorkReceipt,
     product_notice,
@@ -94,15 +117,19 @@ pub use body::{
     BODY_QUOTA_BYTES, BodyAsk, BodyError, BodyRead, BodyStream, Chunk, FETCH_DEADLINE,
     MAX_FETCHES_IN_FLIGHT, MAX_SERVES_IN_FLIGHT,
 };
+pub use bundle_rules::latest_revision;
+pub use conflict::{Facts, MAX_CONFLICTS, Pairs, conflict_pairs, conflict_pairs_capped};
+pub use decide::{Cand, Rank, effective, superseded};
 pub use evidence::{
     HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, covering, record_outcome,
     sign_heads, verify_heads,
 };
 pub use fold::{
-    CloseProposal, CloseReason, Concern, Contribution, DiscussionState, EntryStatus, Equivocation,
-    Invite, InviteState, Item, ItemState, Member, MemberState, Phase, Post, Projection, Refusal,
-    Restoration, Role, RoleChange, SetError, Summary, TermsChange, VerifiedSet, Void, VoidReason,
-    Wake, fold,
+    Bundle, BundleState, CloseProposal, CloseReason, Concern, Conflict, ConflictOutcome,
+    ConflictState, Contribution, Decision, DecisionView, Disagreement, DiscussionState,
+    EntryStatus, Equivocation, Invite, InviteState, Item, ItemState, Member, MemberState, Phase,
+    Post, Projection, Refusal, Restoration, Role, RoleChange, SetError, Summary, TermsChange,
+    VerifiedSet, Void, VoidReason, Wake, fold,
 };
 pub use invites::{
     BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
@@ -126,6 +153,10 @@ pub use object::{
     UnsignedAcceptance, UnsignedEntry, VerifiedEntry, WakeBody, WakeClass, check_label,
     check_leave_body, sign_acceptance, sign_entry, verify_entry,
 };
+pub use object_decide::{
+    BundleAcceptBody, BundleBody, BundleRef, DecisionBody, MAX_BUNDLE_REFS, MAX_OWN_WORDS_BYTES,
+    Outcome, SendBackBody, Target,
+};
 pub use presence::{
     FAILED_PROBES_TO_FLIP, PROBE_INTERVAL, Presence, Reach, Standing, authority_holders,
     has_attendance, standing, standing_for, unreachable_members,
@@ -140,7 +171,8 @@ pub use profile::{
     MAX_NOTE_BYTES, MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_REASON_BYTES, MAX_ROOM_BYTES,
     MAX_ROOM_ENTRIES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
 };
-pub use profile::{MAX_DOMAIN_BYTES, MAX_PATH_BYTES, MAX_RESOLVES};
+pub use profile::{MAX_DOMAIN_BYTES, MAX_PAIR_RESOLVES, MAX_PATH_BYTES, MAX_RESOLVES};
+pub use sent_back::{MAX_SHOWN_REASON_BYTES, SentBackNote, shown_reason};
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
 pub use share_body::MAX_SHARED_BODY_BYTES;
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
@@ -152,6 +184,10 @@ pub use view::{
     DiscussionView, EntryKind, INVITE_LIFETIME_MS, InviteCard, InviteView, ItemStateView, ItemView,
     MemberOutcome, MemberStateView, MemberView, OutcomeView, PhaseView, PostKind, PostView,
     RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
+};
+pub use view_decide::{
+    BundleRefView, BundleStateView, BundleView, ConflictStateView, ConflictView, DecidedView,
+    DisagreementView, PositionView,
 };
 pub use wire::{ChangedTerms, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};
 pub use work_tool::{WORK_TOOL_NAME, WorkTool};

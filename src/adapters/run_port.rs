@@ -497,7 +497,9 @@ impl RunPort {
 fn kind_name(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Pair => "pair",
-        DecisionKind::Permission => "permission",
+        // A guest's decision on the host's tool call is a permission card to the scene: the
+        // owner is the actor whose pane shows it, and the digest binds the exact call.
+        DecisionKind::Permission | DecisionKind::ServerPermission => "permission",
         DecisionKind::Consent => "consent",
         DecisionKind::PeerMessage => "peer_message",
         _ => "other",
@@ -518,7 +520,9 @@ fn answers_of(item: &DecisionItem) -> Vec<Answer> {
             &[Answer::Yes, Answer::Session, Answer::Always, Answer::No]
         }
         (DecisionKind::Consent, _) => &[Answer::Yes, Answer::Always, Answer::No],
-        (DecisionKind::PeerMessage, _) => &[Answer::Yes, Answer::No],
+        (DecisionKind::PeerMessage | DecisionKind::ServerPermission, _) => {
+            &[Answer::Yes, Answer::No]
+        }
         _ => &[],
     };
     // An answer is offered only if the card's own registry has a key for it: what is offered
@@ -541,13 +545,21 @@ fn command_of(kind: DecisionKind, answer: Answer) -> Option<CommandId> {
             CommandId::Permission(PermissionCmd::AllowAlways)
         }
         (DecisionKind::Permission, Answer::No) => CommandId::Permission(PermissionCmd::Deny),
-        (DecisionKind::Consent | DecisionKind::Pair | DecisionKind::PeerMessage, Answer::Yes) => {
-            CommandId::Card(CardCmd::Yes)
-        }
+        (
+            DecisionKind::Consent
+            | DecisionKind::Pair
+            | DecisionKind::PeerMessage
+            | DecisionKind::ServerPermission,
+            Answer::Yes,
+        ) => CommandId::Card(CardCmd::Yes),
         (DecisionKind::Consent, Answer::Always) => CommandId::Card(CardCmd::Always),
-        (DecisionKind::Consent | DecisionKind::Pair | DecisionKind::PeerMessage, Answer::No) => {
-            CommandId::Card(CardCmd::No)
-        }
+        (
+            DecisionKind::Consent
+            | DecisionKind::Pair
+            | DecisionKind::PeerMessage
+            | DecisionKind::ServerPermission,
+            Answer::No,
+        ) => CommandId::Card(CardCmd::No),
         _ => return None,
     })
 }
@@ -1027,7 +1039,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_the_key_of_the_cards_own_registry_row_and_only_if_it_has_one() {
-        use DecisionKind::{Budget, Consent, Pair, PeerMessage, Permission};
+        use DecisionKind::{Budget, Consent, Pair, PeerMessage, Permission, ServerPermission};
         let pressed = |kind, answer| char_of(key_for(kind, answer));
         assert_eq!(pressed(Permission, Answer::Yes), Some('y'));
         assert_eq!(pressed(Permission, Answer::Session), Some('s'));
@@ -1037,6 +1049,11 @@ mod tests {
         assert_eq!(pressed(Consent, Answer::Always), Some('a'));
         assert_eq!(pressed(Pair, Answer::Yes), Some('y'));
         assert_eq!(pressed(PeerMessage, Answer::No), Some('n'));
+        // A guest's card takes allow once and deny, and never the standing answers.
+        assert_eq!(pressed(ServerPermission, Answer::Yes), Some('y'));
+        assert_eq!(pressed(ServerPermission, Answer::No), Some('n'));
+        assert_eq!(pressed(ServerPermission, Answer::Session), None);
+        assert_eq!(pressed(ServerPermission, Answer::Always), None);
         // The card has no row for it, so it is not offered and nothing is pressed.
         assert_eq!(pressed(Consent, Answer::Session), None);
         assert_eq!(pressed(Pair, Answer::Always), None);

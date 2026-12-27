@@ -495,6 +495,10 @@ pub(super) fn walk(
             | Body::Release(_)
             | Body::Contribution(_)
             | Body::DiscussionClose(_)
+            | Body::Bundle(_)
+            | Body::BundleAccept(_)
+            | Body::SendBack(_)
+            | Body::Decision(_)
             | Body::Refused(_) => {}
             Body::Mediator(chosen) => {
                 if walk
@@ -905,7 +909,7 @@ pub(super) fn violations(graph: &Graph<'_>, walked: &Walked) -> BTreeMap<usize, 
 
 /// The steps of the chain concurrent with `node`: after the last it has in its past, up to the
 /// first that has it in theirs.
-fn concurrent_steps<'w>(graph: &Graph<'_>, walk: &'w Walk, node: usize) -> &'w [Step] {
+pub(super) fn concurrent_steps<'w>(graph: &Graph<'_>, walk: &'w Walk, node: usize) -> &'w [Step] {
     let start = graph
         .chain_pos(&walk.chain, node)
         .map_or(0, |position| position + 1);

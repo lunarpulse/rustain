@@ -224,7 +224,12 @@ fn payload_mut<'a>(
 /// while it is open (the Deny + feedback field, the question's answer field) and its byte
 /// bound. A frame's keys and paste edit this field and never `state.input_buffer`.
 fn edit_target(subject: &mut DecisionSubject) -> Option<(&mut TextField, usize)> {
-    if matches!(subject, DecisionSubject::RoomInvite(_)) {
+    if matches!(
+        subject,
+        DecisionSubject::RoomInvite(_)
+            | DecisionSubject::RoomBundle(_)
+            | DecisionSubject::RoomDisagreement(_)
+    ) {
         return super::room::edit_target(subject);
     }
     match subject {
@@ -392,6 +397,11 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
             ) =>
         {
             crate::adapters::tui::pair_ui::escape(state);
+            return PaneOutcome::Consumed;
+        }
+        // On the send-back step of a bundle Esc goes back to the overview.
+        Some(Cmd::Back | Cmd::Esc) if super::room_cards::esc_goes_back(state, &item_key) => {
+            super::room_cards::back(state, &item_key);
             return PaneOutcome::Consumed;
         }
         // An invite that is void only informs: Esc closes it, nothing is deferred.
@@ -854,6 +864,20 @@ fn field_key(
             super::room::commit_limit(state, item_key);
             PaneOutcome::Consumed
         }
+        // Enter in a reason or in own words keeps the text and ends the writing: it decides
+        // nothing, so it is never inert. The decision is a separate, confirmed key.
+        FieldKey::Send
+            if matches!(
+                kind,
+                DecisionKind::RoomBundle | DecisionKind::RoomDisagreement
+            ) =>
+        {
+            super::room_cards::after_edit(state, item_key);
+            if let Some(item) = state.decisions.item_mut(item_key) {
+                super::room::leave_field(&mut item.subject);
+            }
+            PaneOutcome::Consumed
+        }
         FieldKey::Send => {
             // An empty answer sends nothing; a send inside the inert window is dropped
             // like every deciding key (the field itself types at once).
@@ -889,7 +913,15 @@ fn field_key(
             PaneOutcome::Consumed
         }
         FieldKey::Quit => PaneOutcome::Quit,
-        FieldKey::Edited | FieldKey::Swallowed => PaneOutcome::Consumed,
+        FieldKey::Edited | FieldKey::Swallowed => {
+            if matches!(
+                kind,
+                DecisionKind::RoomBundle | DecisionKind::RoomDisagreement
+            ) {
+                super::room_cards::after_edit(state, item_key);
+            }
+            PaneOutcome::Consumed
+        }
     }
 }
 

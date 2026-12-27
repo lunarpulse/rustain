@@ -320,6 +320,15 @@ impl RosterHub {
         }
     }
 
+    /// The writer of `conn` closed its reader: its grant is ended at the issuer, so none of the
+    /// offers it held can be answered any more. Returns whether any was listed.
+    pub(super) fn forget_offers(&self, conn: u64) -> bool {
+        let mut hub = self.inner.lock();
+        let before = hub.offers.len();
+        hub.offers.retain(|o| o.conn != conn);
+        hub.offers.len() != before
+    }
+
     /// Replace every source with what was just gathered and return the view to send when
     /// anything shown changed (and, once, the first view, empty or not).
     #[allow(clippy::too_many_arguments)]
@@ -677,6 +686,13 @@ impl AttachServer {
             _ => None,
         };
         if self.roster.note_reader_event(conn, peer, event) {
+            self.refresh_roster().await;
+        }
+    }
+
+    /// The writer closed its reader: the offers of that link are no longer something to answer.
+    pub(super) async fn roster_reader_closed(&self, conn: u64) {
+        if self.roster.forget_offers(conn) {
             self.refresh_roster().await;
         }
     }

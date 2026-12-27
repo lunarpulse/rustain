@@ -105,6 +105,11 @@ pub(super) fn room(you: u8, items: Vec<ItemView>) -> RoomView {
         notice: None,
         items,
         contributions: Vec::new(),
+        conflicts: Vec::new(),
+        bundles: Vec::new(),
+        disagreements: Vec::new(),
+        may_decide: false,
+        conflicts_more: 0,
     }
 }
 

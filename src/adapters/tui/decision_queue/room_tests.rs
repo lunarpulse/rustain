@@ -116,6 +116,7 @@ fn send(state: &mut TuiState, key: PaneKey) {
         PaneKey::Char(c) => DomainInputEvent::KeyPress(c),
         PaneKey::Enter => DomainInputEvent::SpecialKey(DomainKey::Enter),
         PaneKey::Esc => DomainInputEvent::SpecialKey(DomainKey::Esc),
+        PaneKey::Down => DomainInputEvent::SpecialKey(DomainKey::Down),
         other => panic!("not a key these tests press: {other:?}"),
     };
     handle_domain_event(state, &event, &facts(), Host::Attached);
@@ -764,6 +765,11 @@ fn room_of(you: u8) -> RoomView {
         notice: None,
         items: Vec::new(),
         contributions: Vec::new(),
+        conflicts: Vec::new(),
+        bundles: Vec::new(),
+        disagreements: Vec::new(),
+        may_decide: false,
+        conflicts_more: 0,
     }
 }
 
@@ -1332,4 +1338,428 @@ fn a_discussion_of_no_item_has_nothing_to_close() {
     );
     assert!(press(&mut state, PaneKey::Char('y')).is_empty());
     assert!(state.decisions.contains_key(&key));
+}
+
+// ── Story 28.4: the conflict, bundle and disagreement cards of a decider ───────────────────
+
+mod decide_cards {
+    use super::*;
+    use crate::adapters::shared_room::{
+        BodyState, BundleRefView, BundleStateView, BundleView, ConflictChoice, ConflictStateView,
+        ConflictView, ContributionView, DisagreementChoice, DisagreementView, DiscussionView,
+        ItemStateView, ItemView, PositionView, Product,
+    };
+    use crate::adapters::tui::decision_queue::room_cards::{
+        bundle_key, conflict_key, disagreement_key,
+    };
+
+    /// A room of version 6 where `you` may decide, with two contributions of two items.
+    fn decide_room(you: u8, may_decide: bool) -> RoomView {
+        let mut room = room_of(you);
+        room.version = 6;
+        room.may_decide = may_decide;
+        for n in [1u8, 2] {
+            room.items.push(ItemView {
+                entry: hash(0x20 + n),
+                label: format!("#{n}a"),
+                domain: "test".to_owned(),
+                title: format!("item {n}"),
+                state: ItemStateView::Contributed,
+                holder: Some(peer(1 + n)),
+                discussion: DiscussionView::Open,
+                opener: peer(1),
+                mediator: peer(1),
+            });
+            room.contributions.push(ContributionView {
+                entry: hash(0x10 + n),
+                at_ms: 1_766_664_000_000 + u64::from(n) * 60_000,
+                label: format!("C{n}a"),
+                item: hash(0x20 + n),
+                item_label: format!("#{n}a"),
+                author: peer(1 + n),
+                summary: format!("patch {n}"),
+                size: 2048,
+                product: Product::Patch,
+                body: BodyState::NotFetched,
+                later: false,
+                conflicting: false,
+                earlier: false,
+            });
+        }
+        room
+    }
+
+    fn with_conflict(mut room: RoomView, state: ConflictStateView) -> RoomView {
+        room.conflicts = vec![ConflictView {
+            a: hash(0x11),
+            b: hash(0x12),
+            a_label: "C1a".to_owned(),
+            b_label: "C2a".to_owned(),
+            shared: vec!["src/lib.rs".to_owned()],
+            state,
+            decisions: Vec::new(),
+        }];
+        room
+    }
+
+    /// At most ten conflict cards are raised however many the room lists; the rest, and what
+    /// the room could not list, is counted in one notice.
+    #[test]
+    fn conflict_cards_are_capped_and_the_rest_is_counted() {
+        let mut room = decide_room(1, true);
+        let template = room.contributions[1].clone();
+        for n in 0..14u8 {
+            let mut more = template.clone();
+            more.entry = hash(0x60 + n);
+            more.label = format!("C9{n:02}");
+            room.contributions.push(more);
+            room.conflicts.push(ConflictView {
+                a: hash(0x11),
+                b: hash(0x60 + n),
+                a_label: "C1a".to_owned(),
+                b_label: format!("C9{n:02}"),
+                shared: vec!["src/lib.rs".to_owned()],
+                state: ConflictStateView::Undecided,
+                decisions: Vec::new(),
+            });
+        }
+        room.conflicts_more = 7;
+        let (mut state, _clock) = in_a_room(1);
+        with_view(&mut state, room);
+        let cards = state
+            .decisions
+            .items()
+            .filter(|item| matches!(item.subject, DecisionSubject::RoomConflict(_)))
+            .count();
+        assert_eq!(cards, 10, "ten cards, never fourteen");
+        assert_eq!(
+            state.rooms.noted_more,
+            4 + 7,
+            "the cards past ten and the room's own count"
+        );
+    }
+
+    fn with_bundle(mut room: RoomView) -> RoomView {
+        room.bundles = vec![BundleView {
+            entry: hash(0x40),
+            revision: 2,
+            author: peer(2),
+            refs: (1..=2)
+                .map(|n| BundleRefView {
+                    item: hash(0x20 + n),
+                    item_label: format!("#{n}a"),
+                    contribution: hash(0x10 + n),
+                    contribution_label: format!("C{n}a"),
+                    live: true,
+                })
+                .collect(),
+            state: BundleStateView::Current,
+            not_in: Vec::new(),
+            undecided: Vec::new(),
+        }];
+        room
+    }
+
+    fn ready(state: &mut TuiState, clock: &MockClock, key: &DecisionKey) {
+        assert!(open(state, key));
+        note_painted(state);
+        clock.advance(INERT_AFTER_PAINT);
+    }
+
+    fn only_frame(frames: &[ClientFrame]) -> serde_json::Value {
+        assert_eq!(frames.len(), 1, "one frame: {frames:?}");
+        wire(frames)
+    }
+
+    /// A writer that holds its room reads it again when the host says it changed, with the door
+    /// closed: a conflict is a card when it arrives, not when the door is next opened.
+    #[test]
+    fn a_writer_that_holds_a_room_keeps_it_current_with_the_door_closed() {
+        let (mut state, _clock) = in_a_room(1);
+        state.rooms.on_key(RoomCmd::Close);
+        room::pump(&mut state);
+        let _ = state.rooms.take_outbox();
+        state
+            .rooms
+            .apply(&DaemonFrame::RoomInvites { cards: Vec::new() });
+        let frames = room::pump(&mut state);
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ClientFrame::GetRoom)),
+            "the room is read again: {frames:?}"
+        );
+
+        // A watcher is not the one who decides: its closed door asks nothing.
+        let (mut watcher, _clock) = in_a_room(1);
+        watcher.rooms.on_key(RoomCmd::Close);
+        watcher.rooms.set_writer(false);
+        room::pump(&mut watcher);
+        let _ = watcher.rooms.take_outbox();
+        watcher
+            .rooms
+            .apply(&DaemonFrame::RoomInviteNotice { waiting: 0 });
+        assert!(room::pump(&mut watcher).is_empty());
+    }
+
+    #[test]
+    fn a_card_is_raised_for_a_decider_only() {
+        let key = conflict_key(&hash(0x11), &hash(0x12));
+        let room = |you, may| with_conflict(decide_room(you, may), ConflictStateView::Undecided);
+        let (mut state, _clock) = in_a_room(1);
+        with_view(&mut state, room(1, true));
+        assert!(state.decisions.contains_key(&key));
+        assert!(state.modal_stack.is_empty(), "an arrival takes no focus");
+
+        let (mut member, _clock) = in_a_room(2);
+        with_view(&mut member, room(2, false));
+        assert!(
+            !member.decisions.contains_key(&key),
+            "a member is not asked"
+        );
+
+        let (mut watcher, _clock) = in_a_room(1);
+        watcher.rooms.set_writer(false);
+        with_view(&mut watcher, room(1, true));
+        assert!(
+            !watcher.decisions.contains_key(&key),
+            "a watcher is not asked"
+        );
+
+        // The record decided it: the card goes.
+        with_view(
+            &mut state,
+            with_conflict(
+                decide_room(1, true),
+                ConflictStateView::Resolved {
+                    decision: hash(0x50),
+                },
+            ),
+        );
+        assert!(!state.decisions.contains_key(&key));
+    }
+
+    #[test]
+    fn keep_both_needs_a_choice_goes_once_and_a_refusal_brings_the_card_back() {
+        let key = conflict_key(&hash(0x11), &hash(0x12));
+        let (mut state, clock) = in_a_room(1);
+        with_view(
+            &mut state,
+            with_conflict(decide_room(1, true), ConflictStateView::Undecided),
+        );
+        ready(&mut state, &clock, &key);
+        let shown = squash(&draw(&state, 120, 30));
+        assert!(shown.contains("Keep both"), "{shown}");
+        assert!(
+            !shown.contains("Accept"),
+            "no candidate, no Accept: {shown}"
+        );
+        assert!(
+            press(&mut state, PaneKey::Char('y')).is_empty(),
+            "nothing is chosen for the operator"
+        );
+        assert!(press(&mut state, PaneKey::Char(' ')).is_empty());
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::DecideConflict {
+                    a: hash(0x11),
+                    b: hash(0x12),
+                    outcome: ConflictChoice::KeepBoth,
+                }
+            }])
+        );
+        assert!(
+            !state.decisions.contains_key(&key),
+            "the card goes when the frame is sent"
+        );
+        assert!(press(&mut state, PaneKey::Char('y')).is_empty(), "once");
+
+        // The host refused: the card is back, with the sentence.
+        state.rooms.apply(&DaemonFrame::RoomResult {
+            outcome: RoomOutcome::Refused {
+                reason: RoomRefusal::NotDecider,
+            },
+        });
+        room::pump(&mut state);
+        assert!(state.decisions.contains_key(&key), "nothing was decided");
+        assert!(
+            state
+                .notifications
+                .records()
+                .any(|record| format!("{record:?}").contains("Only the creator or a co-operator")),
+        );
+    }
+
+    #[test]
+    fn a_candidate_offers_accept_and_it_names_that_candidate() {
+        let key = conflict_key(&hash(0x11), &hash(0x12));
+        let (mut state, clock) = in_a_room(1);
+        let mut room = with_conflict(
+            decide_room(1, true),
+            ConflictStateView::Candidate {
+                resolution: hash(0x13),
+                label: "C3a".to_owned(),
+            },
+        );
+        room.contributions.push(ContributionView {
+            entry: hash(0x13),
+            at_ms: 1_766_664_300_000,
+            label: "C3a".to_owned(),
+            item: hash(0x22),
+            item_label: "#2a".to_owned(),
+            author: peer(3),
+            summary: "merged".to_owned(),
+            size: 100,
+            product: Product::Patch,
+            body: BodyState::NotFetched,
+            later: false,
+            conflicting: false,
+            earlier: false,
+        });
+        with_view(&mut state, room);
+        ready(&mut state, &clock, &key);
+        assert!(squash(&draw(&state, 120, 30)).contains("Accept"));
+        press(&mut state, PaneKey::Char(' '));
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::DecideConflict {
+                    a: hash(0x11),
+                    b: hash(0x12),
+                    outcome: ConflictChoice::Accept {
+                        resolution: hash(0x13)
+                    },
+                }
+            }])
+        );
+    }
+
+    #[test]
+    fn a_bundle_is_accepted_with_y_and_sent_back_with_items_and_a_typed_reason() {
+        let key = bundle_key(&hash(0x40));
+        let (mut state, clock) = in_a_room(1);
+        with_view(&mut state, with_bundle(decide_room(1, true)));
+        ready(&mut state, &clock, &key);
+        // The send-back needs an item and a reason; typing `y` in the reason confirms nothing.
+        assert!(press(&mut state, PaneKey::Char('b')).is_empty());
+        assert!(
+            press(&mut state, PaneKey::Char('y')).is_empty(),
+            "no item, no reason"
+        );
+        press(&mut state, PaneKey::Down);
+        press(&mut state, PaneKey::Char(' '));
+        assert!(
+            press(&mut state, PaneKey::Char('y')).is_empty(),
+            "no reason yet"
+        );
+        press(&mut state, PaneKey::Char('t'));
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert!(frames.is_empty(), "inside the reason a key is text");
+        type_text(&mut state, "es the retry");
+        press(&mut state, PaneKey::Enter);
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::SendBack {
+                    bundle: hash(0x40),
+                    items: vec![hash(0x22)],
+                    reason: "yes the retry".to_owned(),
+                }
+            }])
+        );
+    }
+
+    #[test]
+    fn accepting_a_bundle_sends_one_frame_and_esc_on_the_send_back_step_goes_back() {
+        let key = bundle_key(&hash(0x40));
+        let (mut state, clock) = in_a_room(1);
+        with_view(&mut state, with_bundle(decide_room(1, true)));
+        ready(&mut state, &clock, &key);
+        press(&mut state, PaneKey::Char('b'));
+        assert!(press(&mut state, PaneKey::Esc).is_empty());
+        assert!(
+            state.decisions.contains_key(&key),
+            "Esc went back, not away"
+        );
+        assert!(squash(&draw(&state, 120, 30)).contains("Send back..."));
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::AcceptBundle { bundle: hash(0x40) }
+            }])
+        );
+    }
+
+    #[test]
+    fn own_words_for_a_disagreement_stop_at_240_bytes_and_pick_names_the_position() {
+        let key = disagreement_key(&hash(0x21));
+        let (mut state, clock) = in_a_room(1);
+        let mut room = decide_room(1, true);
+        room.disagreements = vec![DisagreementView {
+            item: hash(0x21),
+            item_label: "#1a".to_owned(),
+            positions: (1..=2)
+                .map(|n| PositionView {
+                    entry: hash(0x10 + n),
+                    label: format!("C{n}a"),
+                    author: peer(1 + n),
+                })
+                .collect(),
+            decisions: Vec::new(),
+        }];
+        with_view(&mut state, room);
+        ready(&mut state, &clock, &key);
+        press(&mut state, PaneKey::Down);
+        press(&mut state, PaneKey::Char(' '));
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::DecideDisagreement {
+                    item: hash(0x21),
+                    outcome: DisagreementChoice::Pick {
+                        position: hash(0x12)
+                    },
+                }
+            }])
+        );
+
+        // Own words: choose the last row, write, and no more than 240 bytes are kept.
+        let (mut state, clock) = in_a_room(1);
+        let mut room = decide_room(1, true);
+        room.disagreements = vec![DisagreementView {
+            item: hash(0x21),
+            item_label: "#1a".to_owned(),
+            positions: vec![PositionView {
+                entry: hash(0x11),
+                label: "C1a".to_owned(),
+                author: peer(2),
+            }],
+            decisions: Vec::new(),
+        }];
+        with_view(&mut state, room);
+        ready(&mut state, &clock, &key);
+        press(&mut state, PaneKey::Down);
+        press(&mut state, PaneKey::Char(' '));
+        press(&mut state, PaneKey::Char('t'));
+        type_text(&mut state, &"x".repeat(300));
+        press(&mut state, PaneKey::Enter);
+        let frames = press(&mut state, PaneKey::Char('y'));
+        assert_eq!(
+            only_frame(&frames),
+            wire(&[ClientFrame::RoomAct {
+                action: RoomAction::DecideDisagreement {
+                    item: hash(0x21),
+                    outcome: DisagreementChoice::OwnWords {
+                        text: "x".repeat(240)
+                    },
+                }
+            }])
+        );
+    }
 }

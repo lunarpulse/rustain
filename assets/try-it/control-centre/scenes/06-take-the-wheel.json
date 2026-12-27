@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "id": 6,
+  "scene": "take-the-wheel",
+  "requires": [5],
+  "playbook": {
+    "type": "At srv open /share and press w twice for a control link with no dialogs, close the door (Esc) and paste the link into hq. On hq press s and send \"Please write the cleanup note.\". Deny the write on srv. Close hq's reader (Esc). At srv open /share, revoke that link (x twice), press d, then w twice for a control link with dialogs, and paste it into hq. At srv type \"Please write the cleanup note again.\". On hq press d when it says a dialog waits for your answer, and allow the write once, then close the card (Esc). At srv type /clear.",
+    "expect": "A message from hq makes the srv agent ask to write ops/note.md; with no dialogs hq reads only a count and srv's denial stands. With dialogs hq sees the exact call of srv's own turn, allows it once, srv's agent writes the note and says so, and after /clear the reader ends with \"the watched session ended\".",
+    "proves": "A control link steers the srv agent without owning it, a dialog on srv's own turn is decided only where the server operator allowed it, and a new session ends every link."
+  },
+  "steps": [
+    {"side": "srv", "input": {"kind": "text", "value": "/share"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "Sharing is on.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "d"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "ordinary dialogs: yes.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "d"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "ordinary dialogs: no.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "w"}},
+    {"side": "srv", "input": {"kind": "text", "value": "w"}},
+    {"side": "srv", "await": {"kind": "control_link", "as": "plain_link", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "key", "value": "esc"}},
+    {"side": "srv", "transfer": {"ref": "plain_link", "to": "hq"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "CONTROL", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Live.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "s"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Say (", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "Please write the cleanup note."}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "await": {"kind": "permission_decision", "as": "srv_plain", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "1 ordinary", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "decide", "ref": "srv_plain", "choice": "deny"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "I did not write the note.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "esc"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "/share"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "Sharing is on.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "d"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "ordinary dialogs: yes.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "x"}},
+    {"side": "srv", "input": {"kind": "text", "value": "x"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "No link yet.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "w"}},
+    {"side": "srv", "input": {"kind": "text", "value": "w"}},
+    {"side": "srv", "await": {"kind": "control_link", "as": "dialog_link", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "key", "value": "esc"}},
+    {"side": "srv", "transfer": {"ref": "dialog_link", "to": "hq"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "You may also answer its ordinary permission dialogs.", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Live.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "Please write the cleanup note again."}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "waits for your answer", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "d"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "The host's agent waits to run this exact call:", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "permission_decision", "as": "hq_write", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "decide", "ref": "hq_write", "choice": "allow_once"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "You allowed it once (control link).", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "esc"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "The note is written.", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "text", "value": "/clear"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Ended: the watched session ended.", "timeout_ms": 30000}}
+  ],
+  "personas": {
+    "srv": {
+      "turns": [
+        {
+          "expect": "Please write the cleanup note.",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "Write",
+              "input": {
+                "file_path": "ops/note.md",
+                "content": "Cleanup note: remove build caches, rotate logs."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 700,
+            "output_tokens": 44
+          }
+        },
+        {
+          "expect": "Permission denied by user",
+          "content": [
+            {
+              "type": "text",
+              "text": "I did not write the note."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 760,
+            "output_tokens": 8
+          }
+        },
+        {
+          "expect": "Please write the cleanup note again.",
+          "content": [
+            {
+              "type": "tool_use",
+              "name": "Write",
+              "input": {
+                "file_path": "ops/note.md",
+                "content": "Cleanup note: remove build caches, rotate logs."
+              }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage": {
+            "input_tokens": 800,
+            "output_tokens": 44
+          }
+        },
+        {
+          "expect": "Successfully wrote 47 bytes to ops/note.md",
+          "content": [
+            {
+              "type": "text",
+              "text": "The note is written."
+            }
+          ],
+          "stop_reason": "end_turn",
+          "usage": {
+            "input_tokens": 860,
+            "output_tokens": 6
+          }
+        }
+      ]
+    }
+  }
+}

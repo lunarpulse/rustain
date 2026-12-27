@@ -70,19 +70,23 @@ fn assert_rejects(file: &str, text: &str, needle: &str) {
 }
 
 #[test]
-fn shipped_pack_is_scenes_0_to_4_7_and_8_with_their_prerequisites() {
+fn shipped_pack_is_scenes_0_to_8_with_their_prerequisites() {
     let catalog = Catalog::embedded().expect("shipped scenes validate");
     assert_eq!(
         catalog.scenes().map(|s| s.id).collect::<Vec<_>>(),
-        [0, 1, 2, 3, 4, 7, 8],
-        "ship 0-4 and 7-8; 5-6 belong to the session-share story, no placeholders"
+        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        "ship 0-8, no placeholders"
     );
     let requires = |id: u8| catalog.get(id).unwrap().requires.clone();
     assert_eq!(requires(0), Vec::<u8>::new());
     assert_eq!(requires(1), [0]);
     assert_eq!(requires(2), [1]);
     assert_eq!(requires(3), [2]);
-    assert_eq!(requires(4), [2]);
+    // Scene 3 leaves a cleanup write waiting on srv: scene 4 settles it, so a scene that talks
+    // to the srv agent after 3 starts from 4.
+    assert_eq!(requires(4), [3]);
+    assert_eq!(requires(5), [4]);
+    assert_eq!(requires(6), [5]);
     for id in [7, 8] {
         assert!(
             catalog.scenes().all(|s| !s.requires.contains(&id)),
@@ -129,9 +133,12 @@ fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
             .all(|s| !(s["side"] == "hq" && s["input"]["value"] == "enter")),
         "the draft must stay unsent"
     );
-    // The srv reply the model sees is exactly the operator's answer.
+    // The srv reply the model sees is exactly the operator's answer (its last scripted turn;
+    // the first answers the denied cleanup write scene 3 left waiting).
+    let turns = scene["personas"]["srv"]["turns"].as_array().unwrap();
+    assert_eq!(turns[0]["expect"], "Permission denied by user");
     assert_eq!(
-        scene["personas"]["srv"]["turns"][2]["expect"],
+        turns.last().unwrap()["expect"],
         "Yes, send the weekly digest today."
     );
 }
@@ -476,8 +483,8 @@ fn pack_level_duplicates_names_and_missing_prerequisites_are_rejected() {
     let (file, text) = ok(9, "pair", json!([]));
     assert_rejects(&file, &text, "slug `pair` is also used by 01-pair.json");
     // A prerequisite that is lower but absent from the pack.
-    let (file, text) = ok(6, "lonely", json!([5]));
-    assert_rejects(&file, &text, "scene 5 is required but not in the pack");
+    let (file, text) = ok(46, "lonely", json!([45]));
+    assert_rejects(&file, &text, "scene 45 is required but not in the pack");
     // Later and self prerequisites.
     let (file, text) = ok(9, "later", json!([10]));
     assert_rejects(
@@ -540,7 +547,7 @@ fn selecting_a_scene_runs_each_transitive_prerequisite_once_in_numeric_order() {
     let catalog = Catalog::embedded().unwrap();
     assert_eq!(
         ids(&catalog.plan(Selection::Journey).unwrap()),
-        [0, 1, 2, 3, 4, 7, 8]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8]
     );
     assert_eq!(ids(&catalog.plan(Selection::Scene(0)).unwrap()), [0]);
     assert_eq!(
@@ -549,32 +556,40 @@ fn selecting_a_scene_runs_each_transitive_prerequisite_once_in_numeric_order() {
     );
     assert_eq!(
         ids(&catalog.plan(Selection::Scene(4)).unwrap()),
-        [0, 1, 2, 4]
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        ids(&catalog.plan(Selection::Scene(5)).unwrap()),
+        [0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        ids(&catalog.plan(Selection::Scene(6)).unwrap()),
+        [0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(ids(&catalog.plan(Selection::Scene(7)).unwrap()), [0, 7]);
     assert_eq!(ids(&catalog.plan(Selection::Scene(8)).unwrap()), [0, 1, 8]);
     assert_eq!(
-        catalog.plan(Selection::Scene(5)).unwrap_err(),
-        UnknownScene(5)
+        catalog.plan(Selection::Scene(15)).unwrap_err(),
+        UnknownScene(15)
     );
 }
 
 #[test]
 fn a_diamond_of_prerequisites_runs_the_shared_scene_once() {
     let steps = json!([visible("hq", "x")]);
-    let a = scene(5, "left", json!([2]), steps.clone(), json!({}));
-    let b = scene(6, "right", json!([2, 3]), steps.clone(), json!({}));
-    let c = scene(9, "join", json!([5, 6]), steps, json!({}));
+    let a = scene(40, "left", json!([2]), steps.clone(), json!({}));
+    let b = scene(41, "right", json!([2, 3]), steps.clone(), json!({}));
+    let c = scene(42, "join", json!([40, 41]), steps, json!({}));
     let mut files = embedded();
     files.extend([source(&a.0, &a.1), source(&b.0, &b.1), source(&c.0, &c.1)]);
     let catalog = Catalog::from_sources(&files).unwrap();
     assert_eq!(
-        ids(&catalog.plan(Selection::Scene(9)).unwrap()),
-        [0, 1, 2, 3, 5, 6, 9]
+        ids(&catalog.plan(Selection::Scene(42)).unwrap()),
+        [0, 1, 2, 3, 40, 41, 42]
     );
     assert_eq!(
-        ids(&catalog.plan(Selection::Scene(5)).unwrap()),
-        [0, 1, 2, 5]
+        ids(&catalog.plan(Selection::Scene(40)).unwrap()),
+        [0, 1, 2, 40]
     );
 }
 
@@ -999,7 +1014,7 @@ fn load_alone(file: &str, text: &str) -> Result<Catalog, String> {
 fn every_shipped_scene_and_the_example_satisfy_the_published_schema() {
     let example: Value = serde_json::from_str(SCENE_EXAMPLE_V1).unwrap();
     assert_eq!(published_schema_errors(&example), Vec::<String>::new());
-    assert_eq!(EMBEDDED_SCENES.len(), 7);
+    assert_eq!(EMBEDDED_SCENES.len(), 9);
     for scene in EMBEDDED_SCENES {
         let value: Value = serde_json::from_str(scene.json).unwrap();
         assert_eq!(
@@ -1530,8 +1545,8 @@ fn an_invalid_pack_is_refused_at_every_use_and_never_partly_served() {
         pack.catalog().unwrap()
     ));
     assert_eq!(
-        pack.render_page(5).unwrap_err(),
-        PackUseError::Unknown(UnknownScene(5))
+        pack.render_page(15).unwrap_err(),
+        PackUseError::Unknown(UnknownScene(15))
     );
 }
 

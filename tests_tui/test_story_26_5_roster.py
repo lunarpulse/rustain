@@ -108,7 +108,10 @@ def test_a_dialog_srv_really_offers_is_the_one_thing_that_needs_hq_and_the_jump_
         watch = Dialogs(run, evidence)
         watch.ask_srv_agent()
         _says(watch.hq, "waits for your answer", "the offer reaching hq's reader", 90)
-        watch.hq.send("\x1b")
+        # hq's operator looks elsewhere (the Agents tab) with the link still open. Closing the
+        # reader would end the grant, and with it every dialog srv offered: nothing could be
+        # answered and nothing would need hq.
+        watch.hq.send(CTRL_X_S)
         time.sleep(0.8)
         needs = _says(watch.hq, "Needs you", "hq's cue that something needs it", 60)
         (evidence / "hq.needs-you.screen.txt").write_text(needs)
@@ -150,14 +153,37 @@ def test_an_ask_to_hqs_operator_finds_hq_the_jump_opens_it_and_the_answer_reache
         _typed(srv, "Ask hq whether the weekly digest can go out today.")
         srv.send("\r")
         asked, last = [], {}
-        _wait(lambda: (_answer_cards(evidence, asked, last, "srv", srv),
-                       "Needs you" in _prose(_screen_of(hq)))[1],
+
+        def hq_cue():
+            # srv is a new sender to hq: hq's operator first decides the sender consent (the
+            # product's card, answered as a person would), then the ask arrives. The consent
+            # card also says "Needs you" (^X q); the roster's ask is the cue that names the jump.
+            screen = _screen_of(hq)
+            if "^X j next" in _prose(screen):
+                return True
+            if "Decision: Peer consent" in screen and time.monotonic() - last.get("hq", 0.0) > 0.7:
+                asked.append("hq: peer consent card -> a")
+                hq.send("a")
+                last["hq"] = time.monotonic()
+            elif "Needs you (1) ^X q" in screen and "Decision:" not in screen \
+                    and time.monotonic() - last.get("hq", 0.0) > 0.7:
+                asked.append("hq: open the decision queue")
+                hq.send("\x18q\r")
+                last["hq"] = time.monotonic()
+            return False
+
+        _wait(lambda: (_answer_cards(evidence, asked, last, "srv", srv), hq_cue())[1],
               "hq telling its operator that srv asks", 120)
         (evidence / "hq.needs-you.screen.txt").write_text(_screen_of(hq))
         hq.send(CTRL_X_J)
         opened = _says(hq, "Can the weekly digest go out today?", "the ask opened on hq", 60)
         (evidence / "hq.ask-open.screen.txt").write_text(opened)
+        time.sleep(0.8)  # a frame ignores keys for its first 500 ms, as every frame does
         _typed(hq, "Yes, send the weekly digest today.")
+        _says(hq, "> Yes, send the weekly digest today.", "the reply in the field", 30)
         hq.send(CTRL_X_ENTER)
-        _says(srv, "hq said yes.", "srv's agent reading the answer", 120)
+        # hq is a new sender to srv too: srv's operator decides that consent as a person would.
+        _wait(lambda: (_answer_cards(evidence, asked, last, "srv", srv),
+                       "hq said yes." in " ".join(_screen_of(srv).split()))[1],
+              "srv's agent reading the answer", 120)
         _says(hq, "Remind me to check the digest figures", "hq's half-typed note still there", 60)

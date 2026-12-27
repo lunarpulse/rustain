@@ -112,6 +112,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// know them; the exact-match version makes the combination fail at the handshake. Local IPC
 /// only: no peer wire changes.
 ///
+/// v26 (Story 28.4): `RoomAction` gains `AcceptBundle`, `SendBack`, `DecideConflict` and
+/// `DecideDisagreement`, and `RoomView` the room's `conflicts`, `bundles` and `disagreements`
+/// and whether this host's agent may decide (`mayDecide`). `RoomRefusal` gains `NotDecider`,
+/// `BundleReplaced`, `NothingSelected`, `ReasonEmpty`, `ReasonTooLong`, `DecisionStale` and
+/// `OwnWordsInvalid`. A v25 peer on either side does not know them; the exact-match version
+/// makes the combination fail at the handshake. Local IPC only: no peer wire changes.
+///
 /// v27 (Story 26.5): `ClientFrame::Roster`, `DaemonFrame::Roster` and `DaemonFrame::RosterResult`,
 /// the daemon's roster of every agent (local children and paired hosts) with the exact targets
 /// that need the writer, and the writer's checked acts on them. A v25 or v26 peer on either

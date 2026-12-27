@@ -979,6 +979,7 @@ async fn capture_refusals() -> Value {
         artifact,
         summary: "stop the loop one short".to_owned(),
         product: Product::Report,
+        resolves: None,
     })
     .await;
     let body_hash = host

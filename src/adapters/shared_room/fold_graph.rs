@@ -21,6 +21,7 @@ use super::object::{
     MediatorBodyV5, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody, TakeBody,
     TermsBody, VerifiedEntry, WakeBody,
 };
+use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
 use super::profile::{Kind, Profile};
 
 /// What a projected entry says, read once.
@@ -44,6 +45,10 @@ pub(super) enum Body {
     Release(ReleaseBody),
     Contribution(ContributionBody),
     DiscussionClose(DiscussionCloseBody),
+    Bundle(BundleBody),
+    BundleAccept(BundleAcceptBody),
+    SendBack(SendBackBody),
+    Decision(DecisionBody),
     Summary(SummaryBody),
     Proposal(CloseProposalBody),
     Wake(WakeBody),
@@ -97,6 +102,12 @@ impl Body {
             Kind::DiscussionClose => DiscussionCloseBody::from_value(body)
                 .ok()
                 .map(Self::DiscussionClose),
+            Kind::Bundle => BundleBody::from_value(body).ok().map(Self::Bundle),
+            Kind::BundleAccept => BundleAcceptBody::from_value(body)
+                .ok()
+                .map(Self::BundleAccept),
+            Kind::SendBack => SendBackBody::from_value(body).ok().map(Self::SendBack),
+            Kind::Decision => DecisionBody::from_value(body).ok().map(Self::Decision),
         }
     }
 

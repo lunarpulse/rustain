@@ -26,7 +26,7 @@ use super::turn_interrupt::TurnInput;
 use super::{AttachServer, ChannelKind, TurnOrigin};
 use crate::adapters::conversation::room_input::{
     Context, HeldContext, NamedInput, RoomItems, RoomRequestHook, contribution_block,
-    contribution_input, named_block, sender_of,
+    contribution_input, named_block, send_back_block, send_back_input, sender_of,
 };
 use crate::adapters::peer_authority::paired_with;
 use crate::adapters::rap::IdentityKeyStore;
@@ -260,9 +260,17 @@ fn marker() -> String {
     hex::encode(bytes)
 }
 
+/// What a naming turned out to be when it was read again.
+#[derive(Clone, Copy)]
+enum Delivery {
+    Named,
+    Contribution,
+    SendBack,
+}
+
 /// The block for `naming`, read from the room as it stands now: this host's agent still holds a
-/// place, and `naming` is a valid entry of another member that either names it or is a
-/// contribution on an item it holds. Blocking.
+/// place, and `naming` is a valid entry of another member that names it, is a contribution on
+/// an item it holds, or is the send-back that stands for an item it holds. Blocking.
 fn read_named(
     host: &RoomHost,
     workspace: &std::path::Path,
@@ -317,7 +325,7 @@ fn read_named(
             .posts()
             .iter()
             .find(|post| post.entry == *naming && post.status == EntryStatus::Valid);
-        let (input, contribution) = match chat {
+        let (input, delivery) = match chat {
             Some(post) => {
                 if post.author == me
                     || !post.names.contains(&me)
@@ -333,7 +341,20 @@ fn read_named(
                     reply_to: post.reply_to,
                     sender,
                 };
-                (input, false)
+                (input, Delivery::Named)
+            }
+            None if projection.concerns(&me, naming) == Some(Concern::SentBack) => {
+                let author = store
+                    .set()
+                    .get(naming)
+                    .map(|entry| &entry.entry().author)
+                    .ok_or("naming gone")?;
+                if *author == me || !projection.holds_place(author) {
+                    return Err("not your item any more");
+                }
+                let input = send_back_input(projection, store.set(), room, naming, &me, &alias)
+                    .ok_or("sender unknown")?;
+                (input, Delivery::SendBack)
             }
             None => {
                 let author = projection
@@ -350,17 +371,17 @@ fn read_named(
                 }
                 let input =
                     contribution_input(projection, room, naming, &alias).ok_or("sender unknown")?;
-                (input, true)
+                (input, Delivery::Contribution)
             }
         };
         let held = items.held(room, &me, naming);
         let mut context = Context::read(projection, naming, &selected, held, &alias)
             .with_shared_bodies(projection, &shared_text, &alias);
         context.unfetched_bodies = items.unfetched(&me, naming);
-        Ok(if contribution {
-            contribution_block(&input, &context, &marker())
-        } else {
-            named_block(&input, &context, &marker())
+        Ok(match delivery {
+            Delivery::Named => named_block(&input, &context, &marker()),
+            Delivery::Contribution => contribution_block(&input, &context, &marker()),
+            Delivery::SendBack => send_back_block(&input, &context, &marker()),
         })
     })
     .map_err(|_| "room unavailable")?

@@ -245,6 +245,7 @@ fn arrived_toast(toast: Toast) -> (bool, String) {
         Toast::Withdrawn { room } => (false, withdrawn_words(&room)),
         Toast::Succeeded { room } => (false, format!("You are now the creator of {room}.")),
         Toast::Told { text } => (true, text),
+        Toast::Decided { text } => (false, text),
         Toast::Voided { room } => (
             true,
             format!(
@@ -287,6 +288,7 @@ pub fn pump(state: &mut TuiState) -> Vec<ClientFrame> {
     sync_confirms(state);
     sync_cards(state);
     super::room_proposal::sync(state);
+    super::room_cards::sync(state);
     for (invite, reason) in state.rooms.take_answer_refusals() {
         refuse_answer(state, &invite, reason);
     }
@@ -469,13 +471,14 @@ pub(super) fn edit_target(subject: &mut DecisionSubject) -> Option<(&mut TextFie
             .editing
             .as_mut()
             .map(|field| (field, LIMIT_MAX_BYTES)),
-        _ => None,
+        _ => super::room_cards::edit_target(subject),
     }
 }
 
 /// Whether the card's limit field is open.
 pub(super) fn editing(subject: &DecisionSubject) -> bool {
     matches!(subject, DecisionSubject::RoomInvite(payload) if payload.editing.is_some())
+        || super::room_cards::writing(subject)
 }
 
 /// Leave the limit field: what was typed is dropped, the card is unchanged.
@@ -483,6 +486,7 @@ pub(super) fn leave_field(subject: &mut DecisionSubject) {
     if let DecisionSubject::RoomInvite(payload) = subject {
         payload.editing = None;
     }
+    super::room_cards::leave_field(subject);
 }
 
 /// The text of a limit as the card shows and the field edits it.
@@ -563,6 +567,9 @@ pub(super) fn on_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) 
             confirm_command(state, key, cmd);
         }
         DecisionKind::RoomProposal => super::room_proposal::on_command(state, key, cmd),
+        DecisionKind::RoomConflict | DecisionKind::RoomBundle | DecisionKind::RoomDisagreement => {
+            super::room_cards::on_command(state, key, cmd);
+        }
         _ => {}
     }
 }

@@ -58,7 +58,7 @@
     "key": {
       "enum": [
         "enter", "tab", "shift_tab", "up", "down", "left", "right",
-        "page_up", "page_down", "home", "end", "ctrl_x_enter", "ctrl_x_j"
+        "page_up", "page_down", "home", "end", "ctrl_x_enter", "ctrl_x_j", "esc"
       ]
     },
     "operand": {

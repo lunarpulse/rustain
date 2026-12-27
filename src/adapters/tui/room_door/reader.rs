@@ -87,7 +87,7 @@ impl RoomDoor {
         }
     }
 
-    fn start_fetch(&mut self, entry: EntryHash) {
+    pub(super) fn start_fetch(&mut self, entry: EntryHash) {
         let now = self.now_ms();
         self.cursor.start_fetch(entry, now);
         self.act(

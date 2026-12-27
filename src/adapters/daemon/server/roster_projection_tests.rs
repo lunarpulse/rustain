@@ -218,6 +218,30 @@ async fn story26_5_a_closed_offer_and_a_lost_lease_take_their_cards_away_and_an_
 }
 
 #[tokio::test]
+async fn story26_5_closing_the_reader_takes_its_offers_off_the_roster() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = bare_server(dir.path());
+    let mut writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.hold_writer_lease_for_test(1);
+    server
+        .roster
+        .note_reader_event(1, Some("p1".to_owned()), &offer("req-1", "off-1", "call"));
+    server.refresh_roster().await;
+    assert_eq!(next_roster(&mut writer).tally.needs_you, 1);
+    // The writer closes the reader: its grant ends, so nothing it offered can be answered and
+    // nothing of it may keep counting as something that needs the operator.
+    server.roster_reader_closed(1).await;
+    assert_eq!(next_roster(&mut writer).tally.needs_you, 0);
+    assert!(server.roster.offer("req-1", "off-1", 1).is_none());
+}
+
+#[tokio::test]
 async fn story26_5_a_roster_with_no_agent_is_still_sent_on_attach() {
     let dir = tempfile::tempdir().unwrap();
     let server = bare_server(dir.path());

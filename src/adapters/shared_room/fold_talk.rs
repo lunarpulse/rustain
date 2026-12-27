@@ -26,6 +26,7 @@ use super::super::fold_authority::{Effect, MemberRec, Walked};
 use super::super::fold_graph::{Body, Graph};
 use super::super::object::{Actor, ChatBodyV5, EntryHash, WakeClass};
 use super::super::profile::{Kind, Profile};
+use super::decided::{self, Decided};
 use super::items::{Items, Work};
 use super::{EntryStatus, Member, Projection, VoidReason, void};
 use crate::domain::models::PeerId;
@@ -81,6 +82,8 @@ pub(super) struct Talk {
     pub(super) wakes: Vec<Wake>,
     /// Items, holders, contributions and discussions: empty in a profile without items.
     pub(super) items: Items,
+    /// Bundles, conflicts, disagreements and what was decided about them.
+    pub(super) decided: Decided,
 }
 
 impl Talk {
@@ -316,6 +319,7 @@ pub(super) fn judge(
         proposals: Vec::new(),
         wakes: Vec::new(),
         items: Items::default(),
+        decided: Decided::default(),
     };
     if !profile.has(Kind::Mediator) {
         return talk;
@@ -351,6 +355,10 @@ pub(super) fn judge(
         | Body::Release(_)
         | Body::Contribution(_)
         | Body::DiscussionClose(_)
+        | Body::Bundle(_)
+        | Body::BundleAccept(_)
+        | Body::SendBack(_)
+        | Body::Decision(_)
         | Body::ItemMediator(_) => true,
         _ => false,
     };
@@ -479,7 +487,9 @@ pub(super) fn judge(
             _ => {}
         }
     }
-    talk.items = work.finish(&past);
+    let (found, returned) = decided::judge(&past, &work, verdict);
+    talk.decided = found;
+    talk.items = work.finish(&past, &returned);
     talk
 }
 

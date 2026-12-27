@@ -53,6 +53,10 @@ mod room_wire;
 #[path = "room_work.rs"]
 mod room_work;
 
+// Bundles, conflicts and decisions (Story 28.4) between real hosts.
+#[path = "room_decide.rs"]
+mod room_decide;
+
 const NOW_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -3196,7 +3200,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 6);
+        let text = newer_text(&server.id, room, 7);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3207,7 +3211,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 6)],
+            vec![(peer_of(PAT), room, 7)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");
@@ -3243,8 +3247,8 @@ mod outlives {
 
     /// The newest profile: the talking room that outlives its creator.
     const V4: u16 = 4;
-    /// The newest profile: the work of the room on top of everything of version 4.
-    const V5: u16 = 5;
+    /// The newest profile: bundles, conflicts and decisions on top of the work of version 5.
+    const V6: u16 = 6;
     const PEARL: u8 = 33;
     const OTHER: u8 = 99;
     /// What a room of the co-operator profile says of one entry.
@@ -4249,8 +4253,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, V5);
-        let profile = Profile::for_genesis(V5).expect("version 5");
+        assert_eq!(Profile::HIGHEST_VERSION, V6);
+        let profile = Profile::for_genesis(V6).expect("version 6");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

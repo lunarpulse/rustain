@@ -2319,8 +2319,8 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
 
     assert_eq!(
-        hint(text_of(&to, &room, 6, &["invite"])).map(|found| (found.room, found.version)),
-        Some((room, 6))
+        hint(text_of(&to, &room, 7, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 7))
     );
     assert_eq!(
         hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),
