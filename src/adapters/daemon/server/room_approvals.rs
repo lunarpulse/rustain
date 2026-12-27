@@ -97,6 +97,9 @@ struct State {
     offers: HashMap<(EntryHash, PeerId), Offer>,
     /// Requests whose answer is being consumed: their close publishes nothing of its own.
     consuming: HashSet<RequestId>,
+    /// The instant the deadlock clock will next reach its threshold, while it runs: the clients
+    /// are told when it passes.
+    boundary: Option<Instant>,
 }
 
 pub(super) struct RoomApprovals {
@@ -201,9 +204,49 @@ impl RoomApprovals {
     pub(super) async fn tick(&self, now: Instant) -> Option<Duration> {
         let _serial = self.serial.lock().await;
         let (session, room, scope) = self.binding().await?;
+        let boundary = self.watch_boundary(&room, now).await;
+        let publication = self.publish_due(now, session, room, scope).await;
+        match (boundary, publication) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Tell the attached clients when the deadlock clock of `room` reaches its threshold: the
+    /// view they hold was painted before it, and nothing else in a silent room would make them
+    /// read it again. Returns how long until the next such instant, if the clock runs.
+    async fn watch_boundary(&self, room: &RoomId, now: Instant) -> Option<Duration> {
+        let at = *room;
+        let boundary = self
+            .blocking(move |host| host.approval_boundary(&at, now))
+            .await?;
+        let crossed = {
+            let mut state = self.state.lock();
+            let crossed = state.boundary.is_some_and(|due| due <= now);
+            state.boundary = boundary;
+            crossed
+        };
+        if crossed {
+            self.host.invites_changed();
+        }
+        boundary.map(|due| due.saturating_duration_since(now))
+    }
+
+    async fn publish_due(
+        &self,
+        now: Instant,
+        session: String,
+        room: RoomId,
+        scope: RoomScope,
+    ) -> Option<Duration> {
         self.repair(&room).await;
-        let runtime = self.runtime()?;
-        let waits = runtime.pending_room_waits(&session, now).await;
+        // No runtime yet (a restart, before the first request) is nothing pending: what the
+        // record still holds of this host is cleared below.
+        let runtime = self.runtime();
+        let waits = match &runtime {
+            Some(runtime) => runtime.pending_room_waits(&session, now).await,
+            None => Vec::new(),
+        };
         let mut next: Option<Duration> = None;
         for wait in &waits {
             let published = self
@@ -226,7 +269,9 @@ impl RoomApprovals {
                 self.forget(&old);
                 self.clear(old.room, old.wait).await;
             }
-            let identity = if wait.kind == WaitKind::Ordinary {
+            let identity = if wait.kind == WaitKind::Ordinary
+                && let Some(runtime) = &runtime
+            {
                 runtime
                     .room_call(&wait.id, &scope)
                     .await

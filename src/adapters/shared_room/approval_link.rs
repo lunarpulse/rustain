@@ -113,6 +113,30 @@ pub struct ApprovalLink {
     backend: OnceLock<Arc<dyn FallbackBackend>>,
     reviews: Mutex<HashMap<Key, oneshot::Sender<DetailReply>>>,
     answers: Mutex<HashMap<Key, oneshot::Sender<Result<FallbackOutcome, FallbackRefusal>>>>,
+    /// Requests of each member being served now: a member cannot make this host do unbounded
+    /// work, and the others' frames are not starved.
+    serving: Mutex<HashMap<(RoomId, PeerId), usize>>,
+}
+
+/// Requests one member may have in flight at this host at once.
+const MAX_SERVING: usize = 4;
+
+/// A request being served; ends the count when dropped, however the work ends.
+struct Serving {
+    link: Arc<ApprovalLink>,
+    key: (RoomId, PeerId),
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let mut serving = self.link.serving.lock();
+        if let Some(count) = serving.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                serving.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// Removes a waiter when the call that registered it ends, whatever way.
@@ -136,6 +160,7 @@ impl ApprovalLink {
             backend: OnceLock::new(),
             reviews: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
+            serving: Mutex::new(HashMap::new()),
         })
     }
 
@@ -298,6 +323,20 @@ impl ApprovalLink {
 
     // ── the frames this host receives ────────────────────────────────────────────────────────
 
+    /// Take one place of `from`'s requests in flight, or `None` when it has them all.
+    fn serve(self: &Arc<Self>, room: RoomId, from: &PeerId) -> Option<Serving> {
+        let mut serving = self.serving.lock();
+        let count = serving.entry((room, from.clone())).or_insert(0);
+        if *count >= MAX_SERVING {
+            return None;
+        }
+        *count += 1;
+        Some(Serving {
+            link: Arc::clone(self),
+            key: (room, from.clone()),
+        })
+    }
+
     /// A member's `approval_detail` or `fallback` frame, after admission. A request is taken
     /// and answered by a frame of its own; a reply is delivered to the call that asked.
     pub(super) fn on_frame(
@@ -309,8 +348,12 @@ impl ApprovalLink {
     ) -> RoomReply {
         match op {
             RoomOp::ApprovalDetail(ApprovalDetail::Ask { wait }) => {
+                let Some(place) = self.serve(room, &from) else {
+                    return RoomReply::Refused(LinkRefusal::Busy);
+                };
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
+                    let _place = place;
                     let reply = match this.backend.get() {
                         None => DetailReply::Refused(FallbackRefusal::Unavailable),
                         Some(backend) => match backend.detail(&from, &room, wait).await {
@@ -343,8 +386,12 @@ impl ApprovalLink {
                 RoomReply::Accepted
             }
             RoomOp::Fallback(Fallback::Answer { wait, choice }) => {
+                let Some(place) = self.serve(room, &from) else {
+                    return RoomReply::Refused(LinkRefusal::Busy);
+                };
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
+                    let _place = place;
                     let answer = match choice {
                         WireChoice::AllowOnce { offer } => {
                             RoomAnswer::AllowOnce(GuestDecisionRef {

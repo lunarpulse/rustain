@@ -306,11 +306,12 @@ fn the_first_applied_record_stands_and_keeps_its_creator_after_a_succession() {
     let mut w = World7::new();
     let kira = w.kira.peer();
     let mina = w.mina.peer();
+    let on = permission(&mut w.mina, true);
     let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
     let first = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
     // A second record, even one that names another outcome and creator, changes nothing.
     let second = applied(&mut w.mina, &held, &mina, FallbackOutcome::Deny);
-    let projection = w.project(&[&held, &first, &second]);
+    let projection = w.project(&[&on, &held, &first, &second]);
     assert_eq!(status(&projection, &first), Some(EntryStatus::Valid));
     assert_eq!(
         status(&projection, &second),
@@ -323,14 +324,45 @@ fn the_first_applied_record_stands_and_keeps_its_creator_after_a_succession() {
     assert!(!found.cleared);
 }
 
+/// The record of an answer is its waiting host's word alone, so it may not name someone who never
+/// held the creator's authority, nor an answer its owner never allowed.
+#[test]
+fn an_applied_record_naming_no_creator_or_made_without_the_owners_permission_is_void() {
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let joon = w.joon.peer();
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    // No permission was ever written: the owner never allowed an answer.
+    let unallowed = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    let projection = w.project(&[&held, &unallowed]);
+    assert_eq!(
+        status(&projection, &unallowed),
+        voided(VoidReason::NotAuthority, &held)
+    );
+
+    let mut w = World7::new();
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let wrong = applied(&mut w.mina, &held, &joon, FallbackOutcome::AllowOnce);
+    let right = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    let projection = w.project(&[&on, &held, &wrong, &right]);
+    assert_eq!(
+        status(&projection, &wrong),
+        voided(VoidReason::NotAuthority, &held),
+        "Joon never held the creator's authority"
+    );
+    assert_eq!(status(&projection, &right), Some(EntryStatus::Valid));
+}
+
 #[test]
 fn nothing_is_applied_to_a_wait_that_only_its_own_host_may_resolve() {
     for class in [WaitClass::Elevated, WaitClass::Consent] {
         let mut w = World7::new();
         let kira = w.kira.peer();
+        let on = permission(&mut w.mina, true);
         let held = wait(&mut w.mina, "req", class);
         let record = applied(&mut w.mina, &held, &kira, FallbackOutcome::Deny);
-        let projection = w.project(&[&held, &record]);
+        let projection = w.project(&[&on, &held, &record]);
         assert_eq!(
             status(&projection, &record),
             voided(VoidReason::NotAnswerable, &held),
@@ -388,4 +420,23 @@ fn a_member_who_forked_its_feed_loses_what_it_wrote_from_the_fork() {
         projection.approval_waits().is_empty(),
         "no wait counts from the fork on"
     );
+}
+
+#[test]
+fn a_view_lists_a_bounded_number_of_waits_of_one_member() {
+    use super::view_approval::{ApprovalsView, MAX_WAITS_PER_MEMBER};
+    let mut w = World7::new();
+    let held: Vec<VerifiedEntry> = (0..MAX_WAITS_PER_MEMBER + 5)
+        .map(|n| wait(&mut w.mina, &format!("req-{n}"), WaitClass::Ordinary))
+        .collect();
+    let all: Vec<&VerifiedEntry> = held.iter().collect();
+    let projection = w.project(&all);
+    assert_eq!(
+        projection.approval_waits().len(),
+        held.len(),
+        "the record keeps them"
+    );
+    let view = ApprovalsView::of(&projection);
+    assert_eq!(view.waits.len(), MAX_WAITS_PER_MEMBER);
+    assert_eq!(view.waits[0].id, "req-0", "the oldest are the ones listed");
 }

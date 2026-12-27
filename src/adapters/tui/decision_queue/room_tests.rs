@@ -337,16 +337,25 @@ fn accept_sends_that_invite_with_the_typed_limit_once() {
     let frames = press(&mut state, PaneKey::Char('y'));
     assert_eq!(
         wire(&frames),
-        wire(&[ClientFrame::RoomInvite {
-            action: InviteAction::Answer {
-                invite: hash(9),
-                choice: InviteChoice::Accept,
-                own_limit: Some(Budget {
-                    tokens: Some(60_000),
-                    cost_micros: Some(2_000_000),
-                }),
+        wire(&[
+            // The card shows the fallback off, and the host is told so before the accept.
+            ClientFrame::RoomInvite {
+                action: InviteAction::ChooseFallback {
+                    invite: hash(9),
+                    on: false,
+                }
+            },
+            ClientFrame::RoomInvite {
+                action: InviteAction::Answer {
+                    invite: hash(9),
+                    choice: InviteChoice::Accept,
+                    own_limit: Some(Budget {
+                        tokens: Some(60_000),
+                        cost_micros: Some(2_000_000),
+                    }),
+                }
             }
-        }])
+        ])
     );
     assert!(
         press(&mut state, PaneKey::Char('y')).is_empty(),
@@ -354,7 +363,14 @@ fn accept_sends_that_invite_with_the_typed_limit_once() {
     );
     assert!(squash(&draw(&state, 120, 30)).contains("Joining..."));
 
-    // The host confirms: the card goes, the room is not opened, one toast says so.
+    // The host kept the choice first (the card stays open), then confirms the answer: the card
+    // goes, the room is not opened, one toast says so.
+    state.rooms.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Answered {
+            state: ReceivedState::Open,
+            cards: vec![card(9, ReceivedState::Open)],
+        },
+    });
     state.rooms.apply(&DaemonFrame::RoomInviteResult {
         outcome: InviteOutcome::Answered {
             state: ReceivedState::Joined,

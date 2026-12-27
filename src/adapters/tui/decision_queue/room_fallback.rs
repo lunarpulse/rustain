@@ -61,7 +61,13 @@ pub struct RoomCard {
     pub detail: Detail,
     /// What the host last refused, when the card is open still.
     pub refused: Option<&'static str>,
+    /// When the call is asked for again: a read ages, and a refusal that can pass is tried again.
+    pub reread_at: Option<std::time::Instant>,
 }
+
+/// How long the read of a call is trusted for an allow: the host keeps a review for ten minutes,
+/// and a card opened later reads the call again before it allows it.
+const READ_LIFE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 const SENT_WORDS: &str =
     "Answer sent. This is not the outcome: the card closes when the waiting host confirms it.";
@@ -90,7 +96,9 @@ fn why(reason: FallbackRefusal) -> &'static str {
             "That host has not yet seen every holder waiting for the full time."
         }
         FallbackRefusal::UnknownWait => "The call is no longer waiting.",
-        FallbackRefusal::Stale => "The call changed. Nothing was allowed.",
+        FallbackRefusal::Stale => {
+            "The call was read too long ago or it changed. Nothing was allowed. Read it again."
+        }
         FallbackRefusal::NotPermitted => "That call cannot be answered from the room.",
         FallbackRefusal::Fenced => "The room changed while the answer was judged.",
         FallbackRefusal::Unavailable => "That host cannot be reached.",
@@ -143,6 +151,7 @@ fn raise_card(state: &mut TuiState, wait: &FallbackWait) {
         room_name: inert(state.rooms.room_name().unwrap_or_default(), 40),
         detail: Detail::Reading,
         refused: None,
+        reread_at: None,
     };
     let payload = ServerOfferPayload {
         decision: GuestDecisionRef {
@@ -182,6 +191,9 @@ pub fn sync(state: &mut TuiState) -> Vec<ClientFrame> {
             wait: wait.wait,
         });
     }
+    frames.extend(reread_due(state, |wait| {
+        listed.iter().any(|found| found.wait == *wait)
+    }));
     for (key, wait) in queued(state) {
         if !listed.iter().any(|found| found.wait == wait) {
             let copy = match payload_of(state, &key).and_then(|payload| payload.decided) {
@@ -190,6 +202,42 @@ pub fn sync(state: &mut TuiState) -> Vec<ClientFrame> {
             };
             withdraw_key(state, &key, copy);
         }
+    }
+    frames
+}
+
+/// Ask again for the call of each card whose read has aged or whose refusal can pass, while the
+/// room still lists its wait. Returns the frames to send.
+fn reread_due(state: &mut TuiState, listed: impl Fn(&EntryHash) -> bool) -> Vec<ClientFrame> {
+    let now = state.notifications.now();
+    let mut frames = Vec::new();
+    for (key, wait) in queued(state) {
+        if !listed(&wait) {
+            continue;
+        }
+        let Some(payload) = payload_mut(state, &key) else {
+            continue;
+        };
+        if payload.sent.is_some() || payload.decided.is_some() {
+            continue;
+        }
+        let DecisionOrigin::RoomFallback(card) = &mut payload.origin else {
+            continue;
+        };
+        if card.reread_at.is_none_or(|at| at > now) {
+            continue;
+        }
+        card.reread_at = None;
+        card.detail = Detail::Reading;
+        card.refused = None;
+        frames.push(ClientFrame::ReviewFallback {
+            room: card.room,
+            wait,
+        });
+        payload.call = String::new();
+    }
+    if !frames.is_empty() {
+        state.needs_redraw = true;
     }
     frames
 }
@@ -205,10 +253,19 @@ pub fn on_review(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackRevie
         return;
     };
     match outcome {
+        FallbackReviewOutcome::Exact { text, .. }
+            if sanitize_tool_text_block(text.expose()) != text.expose() =>
+        {
+            // Text that had to be made safe is not what the host would run: nothing whole is
+            // shown, so nothing can be allowed on it.
+            payload.call = String::new();
+            card.detail = Detail::Unavailable;
+        }
         FallbackReviewOutcome::Exact { text, decision } => {
             payload.call = sanitize_tool_text_block(text.expose()).into_owned();
             payload.decision = decision.clone();
             card.detail = Detail::Exact { arrived: now };
+            card.reread_at = Some(now + READ_LIFE);
         }
         FallbackReviewOutcome::Unavailable => {
             payload.call = String::new();
@@ -217,14 +274,29 @@ pub fn on_review(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackRevie
         FallbackReviewOutcome::Refused { reason } => {
             payload.call = String::new();
             card.detail = Detail::Refused(why(*reason));
+            card.reread_at = retry_after(*reason, now);
         }
     }
     state.needs_redraw = true;
 }
 
+/// When a refusal that can pass is tried again: an expired read at once, a clock or a busy host
+/// in a few seconds. Nothing else is asked for again.
+fn retry_after(reason: FallbackRefusal, now: std::time::Instant) -> Option<std::time::Instant> {
+    match reason {
+        FallbackRefusal::Stale => Some(now),
+        FallbackRefusal::TooSoon
+        | FallbackRefusal::Busy
+        | FallbackRefusal::Fenced
+        | FallbackRefusal::Unavailable => Some(now + std::time::Duration::from_secs(5)),
+        _ => None,
+    }
+}
+
 /// The host said what became of an answer.
 pub fn on_answered(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackAnswerOutcome) {
     let key = key_of(wait);
+    let now = state.notifications.now();
     let Some(payload) = payload_mut(state, &key) else {
         return;
     };
@@ -253,6 +325,7 @@ pub fn on_answered(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackAns
             payload.unconfirmed = None;
             card.refused = Some(why(*reason));
             card.detail = Detail::Refused(why(*reason));
+            card.reread_at = retry_after(*reason, now);
         }
     }
     state.needs_redraw = true;
@@ -292,6 +365,10 @@ pub(super) fn on_input(
         let Detail::Exact { arrived } = card.detail else {
             return;
         };
+        // An old read is read again by the next pass (`sync`); it is not allowed on.
+        if now.saturating_duration_since(arrived) > READ_LIFE {
+            return;
+        }
         if now.saturating_duration_since(arrived) < INERT_AFTER_PAINT {
             return;
         }
@@ -467,6 +544,79 @@ mod tests {
         ));
         // On the wire: no second answer.
         assert!(press(&mut state, false).is_empty());
+    }
+
+    #[test]
+    fn an_old_read_and_an_expired_review_are_read_again_before_an_allow() {
+        let (mut state, clock) = clocked();
+        state.rooms.set_writer(true);
+        raise_card(&mut state, &wait());
+        exact(&mut state);
+        clock.advance(READ_LIFE + std::time::Duration::from_secs(1));
+        assert!(
+            press(&mut state, true).is_empty(),
+            "an old read is not allowed on"
+        );
+        let asked = reread_due(&mut state, |_| true);
+        assert!(matches!(
+            asked.as_slice(),
+            [ClientFrame::ReviewFallback { .. }]
+        ));
+        assert!(reread_due(&mut state, |_| true).is_empty(), "asked once");
+        exact(&mut state);
+        clock.advance(INERT_AFTER_PAINT);
+        assert_eq!(press(&mut state, true).len(), 1, "allowed on the new read");
+
+        // A review the host let expire is refused as stale, and read again at once.
+        let (mut state, _clock) = clocked();
+        raise_card(&mut state, &wait());
+        exact(&mut state);
+        on_answered(
+            &mut state,
+            &wait().wait,
+            &FallbackAnswerOutcome::Refused {
+                reason: FallbackRefusal::Stale,
+            },
+        );
+        assert_eq!(reread_due(&mut state, |_| true).len(), 1);
+        assert!(
+            reread_due(&mut state, |_| false).is_empty(),
+            "not for a wait gone"
+        );
+    }
+
+    #[test]
+    fn text_that_had_to_be_made_safe_is_not_shown_as_the_call_and_cannot_be_allowed() {
+        let (mut state, clock) = clocked();
+        state.rooms.set_writer(true);
+        raise_card(&mut state, &wait());
+        on_review(
+            &mut state,
+            &wait().wait,
+            &FallbackReviewOutcome::Exact {
+                text: PrivateText::new("Bash\n{\"cmd\":\"echo \u{1b}[2Jhi\"}"),
+                decision: GuestDecisionRef {
+                    request_id: String::new(),
+                    offer_id: "ab12".into(),
+                },
+            },
+        );
+        clock.advance(INERT_AFTER_PAINT);
+        assert!(press(&mut state, true).is_empty());
+        let key = key_of(&wait().wait);
+        let payload = payload_of(&state, &key).unwrap();
+        let DecisionOrigin::RoomFallback(card) = &payload.origin else {
+            panic!("a room card");
+        };
+        assert_eq!(card.detail, Detail::Unavailable);
+        assert!(payload.call.is_empty());
+        assert!(matches!(
+            press(&mut state, false).as_slice(),
+            [ClientFrame::AnswerFallback {
+                choice: FallbackChoice::Deny,
+                ..
+            }]
+        ));
     }
 
     #[test]

@@ -254,6 +254,17 @@ impl RoomHost {
             .is_some_and(|store| store.deadlock_eligible_at(now))
     }
 
+    /// The instant the deadlock rule of `room` next changes by itself, after `now`: when the
+    /// clock reaches its threshold. `None` while the clock does not run or the room is not open.
+    /// Takes the host's room lock.
+    pub fn approval_boundary(&self, room: &RoomId, now: Instant) -> Option<Instant> {
+        self.stores
+            .lock()
+            .get(room)
+            .and_then(|store| store.approval_boundary())
+            .filter(|boundary| *boundary > now)
+    }
+
     /// This host's own fallback setting for `room`, kept beside its binding. Missing is off.
     /// Takes the host's room lock and may open the room: never call it while holding that lock.
     pub fn local_fallback_on(&self, room: &RoomId) -> bool {

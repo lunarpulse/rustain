@@ -31,6 +31,10 @@ pub struct WaitView {
     pub applied: bool,
 }
 
+/// The waits of one member a view lists: the room's pages and a creator's cards stay readable
+/// whatever a member's host writes.
+pub const MAX_WAITS_PER_MEMBER: usize = 8;
+
 /// The approval part of a room view.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +59,7 @@ impl ApprovalsView {
     #[must_use]
     pub fn of(projection: &Projection) -> Self {
         let current = |peer: &PeerId| projection.current_member(peer).is_some();
+        let mut per_owner: std::collections::BTreeMap<PeerId, usize> = Default::default();
         Self {
             members: projection
                 .members()
@@ -69,6 +74,12 @@ impl ApprovalsView {
                 .approval_waits()
                 .iter()
                 .filter(|wait| !wait.cleared && current(&wait.owner))
+                .filter(|wait| {
+                    // A member that keeps opening waits fills no one's screen but its own.
+                    let held = per_owner.entry(wait.owner.clone()).or_insert(0_usize);
+                    *held += 1;
+                    *held <= MAX_WAITS_PER_MEMBER
+                })
                 .map(|wait| WaitView {
                     entry: wait.entry,
                     owner: wait.owner.clone(),

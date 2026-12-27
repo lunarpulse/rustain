@@ -435,6 +435,34 @@ async fn a_wait_whose_call_is_gone_is_cleared_and_a_protected_wait_cannot_be_ans
     assert!(pending(&mut elevated_rx), "nothing resolved the old call");
 }
 
+/// A restart is enough: the host's first tick, with no call ever requested since, clears the
+/// waits its record still holds, so the room is not held "stuck" by a call that is gone.
+#[tokio::test]
+async fn a_restart_clears_the_waits_of_calls_that_are_gone_by_itself() {
+    let rig = rig().await;
+    let (_id, _rx) = rig.room_call("Write", ToolRisk::Standard).await;
+    rig.advance(301).await;
+    assert_eq!(rig.waits().len(), 1);
+    let fresh = RoomApprovals::new(
+        Arc::clone(&rig.host),
+        Arc::new(tokio::sync::Mutex::new(Conversation {
+            id: SESSION.to_owned(),
+            ..Conversation::default()
+        })),
+        Arc::new(|_| {}),
+        {
+            let clock = Arc::clone(&rig.clock);
+            Arc::new(move || clock.now())
+        },
+    );
+    fresh.tick(rig.clock.now()).await;
+    assert!(
+        rig.waits().iter().all(|wait| wait.2),
+        "the wait of a call that is gone is cleared: {:?}",
+        rig.waits()
+    );
+}
+
 /// W3 on this host: the room is stuck only when every holder waits, and the host must have seen
 /// 1,800 s of it itself. 1,799 s refuses and 1,800 s opens.
 #[tokio::test]
@@ -471,6 +499,31 @@ async fn the_creator_is_refused_until_this_host_has_seen_the_room_stuck_for_1800
         .await
         .expect("1,800 s");
     assert!(matches!(offer.detail, Detail::Exact { .. }));
+}
+
+/// W3: nothing else wakes a silent room's clients when the clock reaches 1,800 s, so the host
+/// tells them itself, once, at the threshold and not before.
+#[tokio::test]
+async fn the_clients_are_told_when_the_clock_reaches_its_threshold() {
+    let rig = rig().await;
+    let (_id, _rx) = rig.room_call("Write", ToolRisk::Standard).await;
+    rig.advance(301).await;
+    rig.advance(1_798).await;
+    let mut told = rig.host.watch_invites();
+    told.borrow_and_update();
+    rig.advance(1).await;
+    assert!(
+        !told.has_changed().unwrap(),
+        "1,799 s after the condition began: nothing to say yet"
+    );
+    rig.advance(1).await;
+    assert!(
+        told.has_changed().unwrap(),
+        "1,800 s: the clients read the room again"
+    );
+    told.borrow_and_update();
+    rig.advance(60).await;
+    assert!(!told.has_changed().unwrap(), "said once");
 }
 
 /// W3: a break at 1,799 s restarts the count, and the older wait does not stand in for it.

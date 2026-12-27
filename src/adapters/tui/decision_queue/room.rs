@@ -663,9 +663,11 @@ fn invite_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
     let mut next = (*payload).clone();
     match cmd {
         RoomCmd::Accept if payload.can_accept() => {
-            if payload.fallback {
-                state.rooms.choose_fallback(payload.invite);
-            }
+            // What the card shows goes with every accept, off included: an earlier accept that
+            // was refused may have stored the other value.
+            state
+                .rooms
+                .choose_fallback(payload.invite, payload.fallback);
             state
                 .rooms
                 .answer(payload.invite, InviteChoice::Accept, payload.limit);

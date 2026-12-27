@@ -141,8 +141,11 @@ impl AttachServer {
             Ok(fallbacks) => fallbacks,
             Err(reason) => return refused(reason),
         };
-        if fallbacks.reviews.lock().len() >= MAX_REVIEWS {
-            return refused(FallbackRefusal::Busy);
+        {
+            let reviews = fallbacks.reviews.lock();
+            if reviews.len() >= MAX_REVIEWS && !reviews.contains_key(&(conn_id, room, wait)) {
+                return refused(FallbackRefusal::Busy);
+            }
         }
         let reviewed = fallbacks.link.review(room, wait).await;
         // Judged again at the moment of delivery: the lease may have moved while the waiting

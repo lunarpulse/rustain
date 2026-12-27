@@ -73,6 +73,20 @@ fn own_wait(
     (earlier.feed == later.feed && earlier.seq < later.seq).then_some(slot)
 }
 
+/// Whether `peer` is the founder or the successor of a valid `succession`: it held the
+/// creator's authority at some point of the room's life.
+fn had_authority(graph: &Graph<'_>, verdict: &[EntryStatus], peer: &PeerId) -> bool {
+    graph
+        .nodes
+        .iter()
+        .find(|node| node.feed == super::super::fold_graph::CREATOR_FEED)
+        .is_some_and(|node| node.entry.entry().author == *peer)
+        || graph.nodes.iter().enumerate().any(|(at, node)| {
+            verdict[at] == EntryStatus::Valid
+                && matches!(&node.body, Body::Succession(body) if body.successor == *peer)
+        })
+}
+
 /// Judge the approval entries of `graph`, voiding the ones that name no wait of their own.
 pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals {
     let mut out = Approvals::default();
@@ -126,6 +140,17 @@ pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals
                         verdict[node] = void(VoidReason::NotAnswerable, Some(body.wait));
                     } else if let Some(first) = held.applied_entry {
                         verdict[node] = void(VoidReason::AlreadyApplied, Some(first));
+                    } else if !had_authority(graph, verdict, &body.creator)
+                        || !out.settings.iter().any(|setting| {
+                            setting.peer == held.owner
+                                && setting.membership == held.membership
+                                && setting.on
+                        })
+                    {
+                        // The waiting host's word is the only witness of the answer; it may
+                        // name no one who never held the creator's authority, and no answer
+                        // the owner never allowed.
+                        verdict[node] = void(VoidReason::NotAuthority, Some(body.wait));
                     } else {
                         held.applied = Some((body.creator.clone(), body.outcome));
                         held.applied_entry = Some(this.hash);

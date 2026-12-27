@@ -445,15 +445,16 @@ impl RoomDoor {
         });
     }
 
-    /// Choose, on the open card `invite`, that the room it opens gets this host's approval
-    /// fallback once the join is confirmed. Sent before the accept; a refusal leaves it off.
-    pub(crate) fn choose_fallback(&mut self, invite: EntryHash) {
+    /// Choose, on the open card `invite`, whether the room it opens gets this host's approval
+    /// fallback once the join is confirmed. Sent before every accept, so the host holds what
+    /// the card shows and nothing else.
+    pub(crate) fn choose_fallback(&mut self, invite: EntryHash, on: bool) {
         if !self.writer {
             return;
         }
         self.pending.push_back(Pending::Choice);
         self.outbox.push(ClientFrame::RoomInvite {
-            action: InviteAction::ChooseFallback { invite, on: true },
+            action: InviteAction::ChooseFallback { invite, on },
         });
     }
 
