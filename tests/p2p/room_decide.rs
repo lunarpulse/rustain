@@ -646,6 +646,54 @@ async fn candidate_never_clears_pair() {
     .expect("finishes in bounded time");
 }
 
+/// The candidate is the holder's own fix: it supersedes the original it fixes and names the
+/// pair. The pair stays open on every host (it is not withdrawn, and the fix does not conflict
+/// with the original it resolves), and Kira's decision about it stands.
+#[tokio::test]
+async fn candidate_that_replaces_an_original_keeps_the_pair() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let (world, pair) = conflict_world();
+        let candidate = world.marker(
+            MINA,
+            &pair.item_a,
+            &["src/lib.rs"],
+            &[&pair.a, &pair.b],
+            Some(&pair.a),
+        );
+        let (low, high) = low_high(&pair.a, &pair.b);
+        let hosts = converged(&world).await;
+        for host in hosts_of(&hosts) {
+            assert_eq!(
+                conflict_states(host, &world.room),
+                vec![(
+                    low,
+                    high,
+                    ConflictState::Candidate {
+                        resolution: candidate.hash()
+                    }
+                )],
+                "the pair stays and nothing conflicts with the resolution"
+            );
+        }
+        stop3(hosts).await;
+        let keep = world.decide(KIRA, &pair.a, &pair.b, Outcome::KeepBoth);
+        let hosts = converged(&world).await;
+        for host in hosts_of(&hosts) {
+            assert_eq!(
+                status_of(host, &world.room, &keep.hash()),
+                Some(EntryStatus::Valid)
+            );
+            assert!(matches!(
+                conflict_states(host, &world.room)[0].2,
+                ConflictState::Resolved { .. }
+            ));
+        }
+        stop3(hosts).await;
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
 // ── who decides ──────────────────────────────────────────────────────────────────────────────
 
 fn keep_both(a: &VerifiedEntry, b: &VerifiedEntry) -> RoomAction {

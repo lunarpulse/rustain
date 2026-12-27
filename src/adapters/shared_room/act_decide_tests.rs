@@ -539,6 +539,13 @@ async fn a_send_back_concerns_its_holders_and_an_accept_concerns_nobody() {
         "only the host's own closing line"
     );
     assert!(!block.contains("the report"), "never a body: {block}");
+    // The fold counts a wake only for a message that names its author: a wake for a send-back
+    // is refused before anything is signed.
+    assert_eq!(
+        rig.host
+            .record_wake(&view.room, &by, super::WakeClass::Queued, None),
+        Err(RoomRefusal::NotAddressed)
+    );
 
     let rig = rig_at(6);
     let line = contributed(&rig, "Write it").await;
@@ -556,4 +563,122 @@ async fn a_send_back_concerns_its_holders_and_an_accept_concerns_nobody() {
         })
         .expect("the room reads");
     assert_eq!(concern, None, "an accept wakes nobody");
+}
+
+/// A lineage that had a send-back and was then accepted is done: the next bundle of the same
+/// agent is revision 1 of a new lineage, and the host takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_after_an_accepted_lineage_that_had_a_send_back_starts_a_new_lineage() {
+    let rig = rig_at(6);
+    let line = contributed(&rig, "Write it").await;
+    let first = rig.bundle(vec![line]).expect("r1");
+    rig.act(RoomAction::SendBack {
+        bundle: first,
+        items: vec![line.item],
+        reason: "once more".to_owned(),
+    })
+    .expect("sent back");
+    let second = rig.bundle(vec![line]).expect("r2 after the send-back");
+    rig.act(RoomAction::AcceptBundle { bundle: second })
+        .expect("r2 is accepted");
+
+    let third = rig
+        .bundle(vec![line])
+        .expect("the next feature is not refused for ever");
+    let view = rig.view();
+    let found = view
+        .bundles
+        .iter()
+        .find(|bundle| bundle.entry == third)
+        .expect("shown");
+    assert_eq!(found.revision, 1, "a new lineage starts at revision 1");
+    assert_eq!(found.state, BundleStateView::Current);
+}
+
+/// A fix replaces the author's own contribution to the item, written by the host: the model
+/// never names a hash. Below profile 6 nothing is linked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_contribution_replaces_the_authors_first_one_in_a_room_of_profile_6() {
+    for (version, replaced) in [(6, true), (5, false)] {
+        let rig = rig_at(version);
+        let first = contributed(&rig, "Write it").await;
+        let tool = WorkTool::new();
+        assert!(tool.bind_host(Arc::clone(&rig.host)));
+        let label = rig
+            .view()
+            .items
+            .into_iter()
+            .find(|item| item.entry == first.item)
+            .expect("shown")
+            .label;
+        call(
+            &tool,
+            serde_json::json!({
+                "action": "contribute", "item": label, "artifact": artifact(),
+                "summary": "the fix", "product": "report",
+            }),
+        )
+        .await;
+        let view = rig.view();
+        let old = view
+            .contributions
+            .iter()
+            .find(|found| found.entry == first.contribution)
+            .expect("the first is still shown");
+        assert_eq!(old.earlier, replaced, "profile {version}");
+        assert_eq!(
+            view.contributions
+                .iter()
+                .filter(|found| found.later)
+                .count(),
+            usize::from(replaced)
+        );
+    }
+}
+
+/// `conflict` names two contributions by label; the host takes them only when the room shows
+/// them as an open conflict, and refuses the rest in words.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conflict_a_contribution_resolves_is_checked_by_the_host() {
+    let rig = rig_at(6);
+    let first = contributed(&rig, "Write it").await;
+    let second = contributed(&rig, "Test it").await;
+    let tool = WorkTool::new();
+    assert!(tool.bind_host(Arc::clone(&rig.host)));
+    let view = rig.view();
+    let label_of = |entry: EntryHash| {
+        view.contributions
+            .iter()
+            .find(|found| found.entry == entry)
+            .expect("shown")
+            .label
+            .clone()
+    };
+    let item = view
+        .items
+        .iter()
+        .find(|item| item.entry == first.item)
+        .expect("shown")
+        .label
+        .clone();
+    for conflict in [
+        serde_json::json!([label_of(first.contribution), label_of(second.contribution)]),
+        serde_json::json!([label_of(first.contribution)]),
+    ] {
+        let outcome = tool
+            .execute(
+                "t1",
+                serde_json::json!({
+                    "action": "contribute", "item": item, "artifact": artifact(),
+                    "summary": "merge", "product": "report", "conflict": conflict,
+                }),
+                Some(TurnRoute::Interactive),
+                SESSION,
+            )
+            .await
+            .expect("a result");
+        assert!(outcome.is_error, "{}", outcome.content);
+    }
+    // Nothing was written by the refused calls.
+    assert_eq!(rig.view().contributions.len(), 2);
 }

@@ -1263,9 +1263,16 @@ impl RoomHost {
         if !store.profile().has(Kind::Wake) {
             return Err(RoomRefusal::EntryRefused.into());
         }
-        // A naming is a message that names this agent, a contribution on an item it holds, or a
-        // send-back of items it holds: the cases `concerns` knows.
-        if projection.concerns(me, naming).is_none() {
+        // The fold counts a wake only for a message that names its author, so this host signs
+        // nothing else: a wake for a held item's contribution or a send-back is not evidence
+        // anyone can verify yet (the register keeps that gap).
+        let named = projection.posts().iter().any(|post| {
+            post.entry == *naming
+                && post.status == EntryStatus::Valid
+                && post.author != *me
+                && post.names.contains(me)
+        });
+        if !named {
             return Err(RoomRefusal::NotAddressed.into());
         }
         let body = WakeBody {

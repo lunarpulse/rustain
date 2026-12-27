@@ -24,7 +24,7 @@ use crate::adapters::provider::request_evidence::Witness;
 use crate::adapters::shared_room::{
     Actor, Contribution, EntryHash, EntryStatus, Hash32, Item, ItemState, MAX_SHARED_BODY_BYTES,
     MemberDescriptor, Projection, RoomId, SendBackBody, VerifiedSet, WakeClass,
-    contribution_labels, item_labels,
+    contribution_labels, item_labels, shown_reason,
 };
 use crate::domain::models::PeerId;
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
@@ -361,6 +361,7 @@ pub fn contribution_input(
 /// escaped with the rest of the block.
 #[must_use]
 pub fn send_back_text(revision: u32, items: &[String], reason: &str) -> String {
+    let reason = shown_reason(reason);
     format!(
         "Bundle revision r{revision} was sent back. Items of yours that came back: {}.\nReason:\n{reason}",
         items.join(", ")

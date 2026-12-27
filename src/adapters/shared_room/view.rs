@@ -786,6 +786,9 @@ pub struct RoomView {
     /// are for it alone.
     #[serde(default)]
     pub may_decide: bool,
+    /// Conflicts past the ones listed in `conflicts` (the room keeps the lowest 100).
+    #[serde(default)]
+    pub conflicts_more: u32,
 }
 
 /// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
@@ -1227,6 +1230,7 @@ impl RoomView {
             items,
             contributions,
             conflicts: decided.conflicts,
+            conflicts_more: u32::try_from(projection.conflicts_more()).unwrap_or(u32::MAX),
             bundles: decided.bundles,
             disagreements: decided.disagreements,
             may_decide: Profile::for_genesis(projection.version())

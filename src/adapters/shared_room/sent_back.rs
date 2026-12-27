@@ -10,6 +10,28 @@ use super::fold::{BundleState, ItemState, Projection};
 use super::object::EntryHash;
 use crate::domain::models::PeerId;
 
+/// Most bytes of a send-back's reason a host shows or hands to an agent (O-4). The entry may
+/// carry more, up to its own bound; the rest is not shown, and the cut says how much.
+pub const MAX_SHOWN_REASON_BYTES: usize = 4 * 1024;
+
+/// `reason` as it is shown: whole up to [`MAX_SHOWN_REASON_BYTES`], else cut at a character
+/// boundary with a host line that counts what was left out.
+#[must_use]
+pub fn shown_reason(reason: &str) -> String {
+    if reason.len() <= MAX_SHOWN_REASON_BYTES {
+        return reason.to_owned();
+    }
+    let mut end = MAX_SHOWN_REASON_BYTES;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[{} more bytes of the reason are not shown]",
+        &reason[..end],
+        reason.len() - end
+    )
+}
+
 /// A send-back as one holder reads it: which revision, which of its own items.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentBackNote {

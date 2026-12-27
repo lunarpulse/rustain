@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::BodyRead;
 use super::act::{Act, phase_refusal, write_refusal};
 use super::act_bundle::bundle_body;
-use super::fold::{DiscussionState, EntryStatus, ItemState, Projection};
+use super::fold::{ConflictState, DiscussionState, EntryStatus, ItemState, Projection};
 use super::local::{RoomHost, RoomRefusal, load_signer};
 use super::object::{
     Actor, ContributionBody, DiscussionCloseBody, EntryHash, Hash32, ItemBody, ObjectError,
@@ -33,7 +33,7 @@ use super::object::{
 };
 use super::object_decide::BundleRef;
 use super::product::{MAX_PRODUCT_BYTES, Product, check_size, touched_paths};
-use super::profile::{Kind, MAX_SUMMARY_BYTES};
+use super::profile::{Kind, MAX_SUMMARY_BYTES, Profile};
 use super::store::{Draft, RoomStore, StoreError};
 use super::view::{RoomView, ViewAudience};
 use crate::domain::models::conversation_delivery::WriterLease;
@@ -71,10 +71,62 @@ pub enum AgentWork {
         artifact: ArtifactId,
         summary: String,
         product: Product,
+        /// The two contributions of a conflict this one resolves (a candidate). The host checks
+        /// that the room shows them as an open conflict; the model names them by label.
+        resolves: Option<(EntryHash, EntryHash)>,
     },
     /// Post a bundle: the contributions that make up one feature, by reference (any current
     /// member's agent; it decides nothing).
     Bundle { refs: Vec<BundleRef> },
+}
+
+/// What a contribution carries besides its product, derived by the host and never named by the
+/// model: it supersedes this author's own live contribution to the item (a fix replaces what it
+/// fixes), and it resolves the pair of a conflict only when the room shows that pair open and
+/// the item is one of the pair's. Below profile 6 nothing is linked, as before.
+pub(super) fn links(
+    projection: &Projection,
+    me: &PeerId,
+    item: &EntryHash,
+    pair: Option<(EntryHash, EntryHash)>,
+) -> Result<(Option<EntryHash>, Vec<EntryHash>), RoomRefusal> {
+    let decides =
+        Profile::for_genesis(projection.version()).is_ok_and(|profile| profile.has(Kind::Decision));
+    if !decides {
+        return match pair {
+            None => Ok((None, Vec::new())),
+            Some(_) => Err(RoomRefusal::EntryRefused),
+        };
+    }
+    let supersedes = projection
+        .contributions()
+        .iter()
+        .rev()
+        .find(|found| found.live && found.author == *me && found.item == *item)
+        .map(|found| found.entry);
+    let Some((first, second)) = pair else {
+        return Ok((supersedes, Vec::new()));
+    };
+    let (a, b) = (first.min(second), first.max(second));
+    let open = projection
+        .conflicts()
+        .iter()
+        .find(|found| found.a == a && found.b == b)
+        .ok_or(RoomRefusal::UnknownEntry)?;
+    if !matches!(
+        open.state,
+        ConflictState::Undecided | ConflictState::Candidate { .. }
+    ) {
+        return Err(RoomRefusal::EntryRefused);
+    }
+    let on_pair = projection
+        .contributions()
+        .iter()
+        .any(|found| (found.entry == a || found.entry == b) && found.item == *item);
+    if !on_pair {
+        return Err(RoomRefusal::EntryRefused);
+    }
+    Ok((supersedes, vec![a, b]))
 }
 
 /// What a successful piece of agent work wrote.
@@ -414,6 +466,7 @@ impl RoomHost {
                 item,
                 summary,
                 product: kind_of,
+                resolves,
                 ..
             } => {
                 let held = projection.item(item).ok_or(RoomRefusal::ItemUnknown)?;
@@ -448,6 +501,7 @@ impl RoomHost {
                 if kept != read.content_hash {
                     return Err(RoomRefusal::ArtifactUnreadable.into());
                 }
+                let (supersedes, resolves) = links(&projection, me, item, *resolves)?;
                 let body = ContributionBody {
                     item: *item,
                     content_hash: read.content_hash,
@@ -456,8 +510,8 @@ impl RoomHost {
                     product: *kind_of,
                     touches: read.touches.clone(),
                     repo: read.repo.clone(),
-                    supersedes: None,
-                    resolves: Vec::new(),
+                    supersedes,
+                    resolves,
                 }
                 .to_value();
                 (Kind::Contribution, body, Some(*item))

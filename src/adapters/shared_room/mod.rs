@@ -118,7 +118,7 @@ pub use body::{
     MAX_FETCHES_IN_FLIGHT, MAX_SERVES_IN_FLIGHT,
 };
 pub use bundle_rules::latest_revision;
-pub use conflict::{Facts, conflict_pairs};
+pub use conflict::{Facts, MAX_CONFLICTS, Pairs, conflict_pairs, conflict_pairs_capped};
 pub use decide::{Cand, Rank, effective, superseded};
 pub use evidence::{
     HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, covering, record_outcome,
@@ -172,7 +172,7 @@ pub use profile::{
     MAX_ROOM_ENTRIES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
 };
 pub use profile::{MAX_DOMAIN_BYTES, MAX_PAIR_RESOLVES, MAX_PATH_BYTES, MAX_RESOLVES};
-pub use sent_back::SentBackNote;
+pub use sent_back::{MAX_SHOWN_REASON_BYTES, SentBackNote, shown_reason};
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
 pub use share_body::MAX_SHARED_BODY_BYTES;
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};

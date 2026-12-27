@@ -216,6 +216,61 @@ def test_conflict_keep_both_and_later_writes_nothing(monkeypatch, short_root):
         assert ", conflicting" not in record, record
 
 
+PATCH_MERGED = (b"diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n"
+                b"@@ -1 +1 @@\n-a\n+merged\n")
+
+
+def resolve_turns(prompt):
+    """Mina's model hands in a merged patch that names the two contributions of the conflict
+    (the labels the operator's words carry); the host derives the rest."""
+    return [
+        tool_turn(prompt, {
+            "action": "contribute", "item": "{{item_label}}", "artifact": sha(PATCH_MERGED),
+            "summary": "SUMMARY-284 merged", "product": "patch",
+            "conflict": ["{{contribution_label_prev}}", "{{contribution_label}}"]}),
+        text_turn("Contributed C", "Contributed."),
+    ]
+
+
+@MARK
+def test_conflict_accept_keep_later(monkeypatch, short_root):
+    """A candidate that resolves the pair is written by a real model: the creator's frame then
+    offers Accept, and accepting is one decision every member reads; the conflict mark goes
+    and the candidate stays."""
+    doc = scene(mina_extra=resolve_turns("t284 resolve it"))
+    with talk_scenario(monkeypatch, short_root, "conflict-accept", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, mina = writers[KIRA], writers[MINA]
+        dev, test = conflict_world(run, writers)
+        work_line(kira, ", conflicting", "the conflict mark on Kira's screen", 150)
+        labels = conflict_labels(kira)
+        seed_artifact(run.world(MINA).ws, PATCH_MERGED)
+        ask(mina, f"t284 resolve it {dev} {labels}", "room_work", "Mina's resolution")
+
+        deadline = time.monotonic() + 150
+        frame = ""
+        while time.monotonic() < deadline:
+            frame = open_decision(kira, "Decision: Decide conflict", 150)
+            if "Accept" in flat(frame):
+                break
+            kira.send(ESC)
+            time.sleep(3)
+        assert "Accept" in flat(frame), frame
+        time.sleep(1.0)
+        kira.send(" ")
+        time.sleep(0.5)
+        kira.send("y")
+        absent(kira, "Decision: Decide conflict", "the card gone once it was decided", 60)
+        record = flat(ensure_door(mina))
+        for _ in range(40):
+            if "as the resolution" in record:
+                break
+            time.sleep(2)
+            leave_door(mina)
+            record = flat(ensure_door(mina))
+        assert "(Kira, creator) decided" in record and "as the resolution" in record, record
+
+
 def conflict_labels(kira) -> str:
     """The two contribution labels the conflict frame names, as the operator reads them."""
     frame = open_decision(kira, "Decision: Decide conflict", 150)
@@ -287,7 +342,7 @@ def test_replaced_revision_stale_text(monkeypatch, short_root):
 
 @MARK
 def test_sendback_selects_one_item(monkeypatch, short_root):
-    """`s` opens the send-back step; nothing is picked for the operator; a reason is typed with
+    """`b` opens the send-back step; nothing is picked for the operator; a reason is typed with
     `t` (every key is text, `y` included); the item picked returns to taken and the other stays
     contributed, on every screen."""
     doc = scene(mina_extra=[*bundle_turns("t284 bundle it"), WAKE])

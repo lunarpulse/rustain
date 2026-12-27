@@ -155,6 +155,21 @@ pub(super) fn sync(state: &mut TuiState) {
         DecideSet::default()
     };
 
+    // The conflicts that have no card are counted, once per change of the count.
+    if set.more_conflicts != state.rooms.noted_more {
+        state.rooms.noted_more = set.more_conflicts;
+        if set.more_conflicts > 0 {
+            notifications::info(
+                state,
+                NoticeSource::System,
+                format!(
+                    "And {} more conflicts wait in the room; decide the ones shown first",
+                    set.more_conflicts
+                ),
+            );
+        }
+    }
+
     let wanted: Vec<DecisionKey> = set
         .conflicts
         .iter()
