@@ -37,9 +37,9 @@ use rustain::domain::models::pricing::PricingConfig;
 use rustain::domain::models::usage::UsageInfo;
 use rustain::domain::models::{
     AgentId, AppConfig, CapabilityId, CapabilityToken, ChannelKind, CompletionOptions,
-    Conversation, FileOperation, NoticeLevel, Message, ModelCapability, ModelDescriptor, PathAccessType,
-    PermissionMode, ProviderDescriptor, RoomPrincipal, SandboxPolicy, StopReason, StreamChunk,
-    ToolDefinition, ToolResult, TrustTier, TurnOrigin,
+    Conversation, FileOperation, Message, ModelCapability, ModelDescriptor, NoticeLevel,
+    PathAccessType, PermissionMode, ProviderDescriptor, RoomPrincipal, SandboxPolicy, StopReason,
+    StreamChunk, ToolDefinition, ToolResult, TrustTier, TurnOrigin,
 };
 use rustain::domain::ports::{
     AuthorityProvider, ProbeOutcome, ProviderInfoPort, SecurityPort, StreamingProvider,
@@ -634,7 +634,7 @@ async fn a_request_the_own_limit_refuses_is_said_in_words() {
     let said = notices(&events);
     assert!(
         said.iter()
-            .any(|line| line.contains("Your own limit for this room is reached; nothing was sent.")),
+            .any(|line| line.contains("Your room limit is reached; nothing was sent.")),
         "{said:?} in {events:?}"
     );
 }
@@ -817,7 +817,11 @@ async fn a_refusal_on_a_route_with_a_replacement_still_says_so() {
     )
     .await;
     let events = rig.turn_events(TurnOrigin::Interactive).await;
-    assert_eq!((primary.count(), backup.count()), (0, 0), "nothing was sent");
+    assert_eq!(
+        (primary.count(), backup.count()),
+        (0, 0),
+        "nothing was sent"
+    );
     let said = notices(&events);
     assert!(!said.is_empty(), "the turn ended in silence: {events:?}");
     assert!(

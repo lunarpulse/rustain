@@ -534,3 +534,19 @@ async fn an_external_agent_is_not_started_in_a_metered_room_and_is_in_none() {
     let outside = RoomDispatch::new(host, "some-other-session".to_owned());
     assert_eq!(outside.admit_external().await, Ok(()));
 }
+
+/// A refusal is shown as a toast, which is half a 120-column pane: no sentence may be cut.
+#[test]
+fn every_refusal_sentence_fits_one_toast_whole() {
+    for stop in [
+        RoomStop::OwnLimit(Dimension::Tokens),
+        RoomStop::OwnLimit(Dimension::Cost),
+        RoomStop::Unpriced,
+        RoomStop::RoomStopped,
+        RoomStop::Unavailable,
+        RoomStop::ExternalAgent,
+    ] {
+        let cells = crate::adapters::tui::text_geometry::cells(stop.words());
+        assert!(cells <= 52, "{stop:?} is {cells} cells: {}", stop.words());
+    }
+}

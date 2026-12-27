@@ -23,6 +23,7 @@ from test_story_28_1_room import (
     accept as accept_invite, all_rooms_on, fronts_of, kira_creates, pair_both, row_with,
     settled_invite,
 )
+from test_story_28_2_requests import model_rows, named_say, say_scene
 from test_story_28_2_talk import scenario as talk_scenario
 
 BACKSPACE = "\x7f"
@@ -96,3 +97,27 @@ def test_the_limit_changes_from_the_door_and_every_operator_sees_it(monkeypatch,
         # The limit reaches the record; other operators' pages list it with the first report
         # (tests/p2p/room_spend.rs witnesses it on real hosts).
         assert "Spend unknown of" in room_page(mina)
+
+
+@MARK
+def test_a_wake_the_own_limit_refuses_is_said_and_ends_the_turn(monkeypatch, short_root):
+    """Mina's own limit cannot hold one request. Kira names her agent: the request is refused
+    before it leaves the host, Mina's screen says so in words and does not stay at Streaming,
+    and the model of her agent saw nothing."""
+    refusal = "Your room limit is reached; nothing was sent."
+    with talk_scenario(monkeypatch, short_root, "spend-refused", scene_doc=say_scene({})) as run:
+        pair_both(run)
+        writers, _ = fronts_of(run, with_observers=False)
+        all_rooms_on(writers)
+        kira_creates(run, writers)
+        mina = writers[MINA]
+        settled_invite(mina, 24)
+        accept_invite(mina, "10k")
+        kira = writers[KIRA]
+        _wait(lambda: row_with(kira, run.alias(MINA)), "Mina joined", 60)
+        ensure_door(kira)
+        named_say(kira, run.alias(MINA), "are you there")
+        shown = flat(seen(mina, "nothing was sent", "the refusal on Mina's screen", 90))
+        assert refusal in shown, shown
+        assert "Streaming" not in shown, shown
+        assert model_rows(run, "hq") == []

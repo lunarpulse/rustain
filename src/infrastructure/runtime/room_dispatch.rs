@@ -67,16 +67,16 @@ pub enum RoomStop {
 }
 
 impl RoomStop {
+    /// A toast is half a 120-column pane: each sentence fits one, whole (52 cells after the
+    /// severity word), so the refusal reads in full where the operator looks.
     #[must_use]
     pub const fn words(self) -> &'static str {
         match self {
-            Self::OwnLimit(_) => "Your own limit for this room is reached; nothing was sent.",
-            Self::Unpriced => "Your own money limit needs a priced model route; nothing was sent.",
+            Self::OwnLimit(_) => "Your room limit is reached; nothing was sent.",
+            Self::Unpriced => "Money limit set, model unpriced; nothing was sent.",
             Self::RoomStopped => "The room budget is reached; nothing was sent.",
-            Self::Unavailable => "This room's spend could not be checked; nothing was sent.",
-            Self::ExternalAgent => {
-                "An external agent's spend cannot be counted in this room; it was not started."
-            }
+            Self::Unavailable => "Room spend could not be checked; nothing was sent.",
+            Self::ExternalAgent => "An external agent cannot be metered; not started.",
         }
     }
 }
