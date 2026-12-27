@@ -30,10 +30,10 @@ use ratatui::style::Style;
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, ReaderAct, ReaderEvent, ReaderRow, ReaderState, SendState,
-    ShareAction,
+    ClientFrame, DaemonFrame, GuestDecisionRef, ReaderAct, ReaderEvent, ReaderRow, ReaderState,
+    SendState, ShareAction,
 };
-use crate::adapters::share::{EndReason, Role};
+use crate::adapters::share::{Decision, EndReason, Role};
 use crate::adapters::tui::keymap::model::Context;
 use crate::adapters::tui::keymap::render::rail_compact;
 use crate::adapters::tui::keymap::table_share::{ReaderCmd, labelled_key};
@@ -97,6 +97,8 @@ pub struct SessionReader {
     said: Option<(String, SendState)>,
     /// A sentence of the reader's own: what a key could not do and why.
     local_note: Option<String>,
+    /// How many of the host's dialogs wait for this holder's answer, as the queue counts them.
+    waiting: usize,
     outbox: Vec<ClientFrame>,
 }
 
@@ -210,7 +212,11 @@ impl SessionReader {
             ReaderEvent::NotDone { act, reason } => self.on_not_done(*act, reason),
             // Offers belong to the slice that serves dialogs; a control link without the
             // option is sent none.
-            ReaderEvent::Offer(_) | ReaderEvent::OfferClosed { .. } => return false,
+            // `Decided` is the host's to show (a toast on the issuer's word), and the card is
+            // closed by `OfferClosed`.
+            ReaderEvent::Offer(_)
+            | ReaderEvent::OfferClosed { .. }
+            | ReaderEvent::Decided { .. } => return false,
         }
         true
     }
@@ -250,6 +256,10 @@ impl SessionReader {
             ReaderAct::Stop => {
                 self.stop_armed = None;
                 self.local_note = Some(reason);
+            }
+            // The card keeps the reason too; a refused answer is closed by `OfferClosed`.
+            ReaderAct::Decide => {
+                self.local_note = Some(format!("Your answer was not confirmed: {reason}"));
             }
         }
     }
@@ -311,6 +321,46 @@ impl SessionReader {
     #[must_use]
     pub fn delivery(&self) -> DeliveryMode {
         self.delivery.unwrap_or(DeliveryMode::Steer)
+    }
+
+    /// Whether a dialog offered now may be shown: the link is open, holds the dialogs option
+    /// and is loading or live. Anything else is withdrawn.
+    #[must_use]
+    pub fn takes_offers(&self) -> bool {
+        self.open
+            && self.controls()
+            && self.dialogs
+            && matches!(
+                self.state,
+                Some(ReaderState::Loading { .. } | ReaderState::Live)
+            )
+    }
+
+    /// How many dialogs wait, as the decision queue counts them.
+    pub fn set_waiting(&mut self, waiting: usize) {
+        self.waiting = waiting;
+    }
+
+    /// Queue the answer to one offered dialog. The fence is checked here, at the effect: the
+    /// link must hold the option and be live now, or nothing is queued and the reason is
+    /// returned in words.
+    ///
+    /// # Errors
+    /// The sentence to show when no answer was queued.
+    pub fn queue_decide(
+        &mut self,
+        decision: GuestDecisionRef,
+        outcome: Decision,
+    ) -> Result<(), &'static str> {
+        if !(self.open && self.controls() && self.dialogs) {
+            return Err("This link does not allow answering the host's dialogs. Nothing was sent.");
+        }
+        if !matches!(self.state, Some(ReaderState::Live)) {
+            return Err("The link is not live now. Nothing was sent.");
+        }
+        self.outbox
+            .push(act(ShareAction::Decide { decision, outcome }));
+        Ok(())
     }
 
     /// Whether the reader steers: the issuer granted a control link.
@@ -422,6 +472,8 @@ impl SessionReader {
                 Some(ReaderState::Disconnected) => self.outbox.push(act(ShareAction::Resume)),
                 _ => {}
             },
+            // The host opens the oldest dialog: the queue is the host's, not the reader's.
+            ReaderCmd::Decide => {}
             ReaderCmd::Say => self.open_say(),
             ReaderCmd::Stop => self.ask_stop(),
             ReaderCmd::ConfirmStop => self.confirm_stop(),
@@ -515,6 +567,18 @@ impl SessionReader {
                 &format!(
                     "Decisions wait on the host: {ordinary} ordinary, {elevated} elevated, \
                      {consent} consent. They are decided there."
+                ),
+                width,
+            ));
+        }
+        if self.waiting > 0 {
+            rows.extend(wrap(
+                &format!(
+                    "{} dialog{} of the host's agent wait{} for your answer. Press {} to open the oldest.",
+                    self.waiting,
+                    if self.waiting == 1 { "" } else { "s" },
+                    if self.waiting == 1 { "s" } else { "" },
+                    rail_compact(Context::ShareReader, ReaderCmd::Decide)
                 ),
                 width,
             ));
@@ -653,6 +717,9 @@ impl SessionReader {
             Some(ReaderState::Failed { .. } | ReaderState::Disconnected)
         ) {
             items.push(key(Context::ShareReader, ReaderCmd::Retry, "Retry"));
+        }
+        if self.waiting > 0 {
+            items.push(key(Context::ShareReader, ReaderCmd::Decide, "Decide"));
         }
         if self.controls() {
             items.push(key(Context::ShareReader, ReaderCmd::Say, "Say"));
@@ -1529,5 +1596,94 @@ mod tests {
             shown.iter().any(|row| row.contains("row number 19")),
             "{shown:?}"
         );
+    }
+
+    fn dialogs_reader() -> SessionReader {
+        let mut reader = SessionReader::default();
+        reader.apply(&connecting());
+        reader.apply(&granted(Role::Control, true));
+        live(&mut reader);
+        reader
+    }
+
+    fn refusal(reader: &mut SessionReader) -> Result<(), &'static str> {
+        reader.queue_decide(
+            GuestDecisionRef {
+                request_id: "r".to_owned(),
+                offer_id: "o".to_owned(),
+            },
+            Decision::AllowOnce,
+        )
+    }
+
+    #[test]
+    fn an_answer_is_queued_only_where_the_link_is_open_controls_holds_the_option_and_is_live() {
+        let mut reader = dialogs_reader();
+        assert!(reader.takes_offers());
+        assert_eq!(refusal(&mut reader), Ok(()));
+        assert!(matches!(
+            actions(&mut reader).as_slice(),
+            [ShareAction::Decide { decision, outcome: Decision::AllowOnce }] if decision.request_id == "r"
+        ));
+        // Every one of the four conditions turns it off, each alone.
+        let mut view = opened();
+        live(&mut view);
+        assert!(!view.takes_offers());
+        assert!(refusal(&mut view).is_err());
+        let mut no_option = controlling(None);
+        assert!(!no_option.takes_offers());
+        assert!(refusal(&mut no_option).is_err());
+        let mut broken = dialogs_reader();
+        broken.apply(&event(ReaderEvent::State(ReaderState::Disconnected)));
+        assert!(!broken.takes_offers());
+        assert_eq!(
+            refusal(&mut broken),
+            Err("The link is not live now. Nothing was sent.")
+        );
+        let mut closed = dialogs_reader();
+        closed.close();
+        closed.take_outbox();
+        assert!(!closed.takes_offers());
+        assert!(refusal(&mut closed).is_err());
+        for outbox in [
+            view.take_outbox(),
+            no_option.take_outbox(),
+            broken.take_outbox(),
+        ] {
+            assert!(outbox.is_empty(), "a refused answer queues nothing");
+        }
+    }
+
+    #[test]
+    fn a_dialog_may_be_shown_while_loading_but_answered_only_when_live() {
+        let mut reader = dialogs_reader();
+        reader.apply(&event(ReaderEvent::State(ReaderState::Loading {
+            received: 1,
+        })));
+        assert!(reader.takes_offers());
+        assert!(refusal(&mut reader).is_err());
+    }
+
+    #[test]
+    fn waiting_dialogs_are_counted_on_the_reader_with_the_key_that_opens_them() {
+        let mut reader = dialogs_reader();
+        assert!(!text(&reader).contains("wait for your answer"));
+        assert!(!text(&reader).contains("[d] Decide"));
+        reader.set_waiting(1);
+        let shown = text(&reader).replace('\n', " ");
+        assert!(
+            shown.contains("1 dialog of the host's agent waits for your answer."),
+            "{shown}"
+        );
+        assert!(shown.contains("Press [d] to open the oldest."), "{shown}");
+        assert!(shown.contains("[d] Decide"), "{shown}");
+        reader.set_waiting(3);
+        assert!(
+            text(&reader)
+                .replace('\n', " ")
+                .contains("3 dialogs of the host's agent wait for your answer.")
+        );
+        reader.set_waiting(0);
+        assert!(!text(&reader).contains("[d] Decide"));
     }
 }

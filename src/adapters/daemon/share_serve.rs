@@ -22,7 +22,7 @@ use crate::adapters::share::clock::{ShareClock, Tick};
 use crate::adapters::share::feed::{Feed, HolderFeed, Pull};
 use crate::adapters::share::issuer::{Admitted, ClaimDecision};
 use crate::adapters::share::{
-    Cursor, GrantFacts, LinkId, Role, ShareOp, ShareRefusal, ShareReply, TurnBody,
+    Cursor, DecideBody, GrantFacts, LinkId, Role, ShareOp, ShareRefusal, ShareReply, TurnBody,
 };
 use crate::domain::models::PeerId;
 use crate::infrastructure::runtime::event_bus::RawEvent;
@@ -31,6 +31,8 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 struct ServedHolder {
     peer: PeerId,
     role: Role,
+    /// Whether the link may decide ordinary dialogs (control with the dialogs option).
+    dialogs: bool,
     feed: HolderFeed,
 }
 
@@ -41,6 +43,30 @@ pub(super) struct Serving {
     holders: HashMap<LinkId, ServedHolder>,
     /// When the issuer was last asked whether these grants still stand.
     swept: Option<Tick>,
+}
+
+impl Serving {
+    /// Every holder served: where to send what all links are told (the counts).
+    pub(super) fn all_holders(&self) -> Vec<(PeerId, LinkId)> {
+        self.holders
+            .iter()
+            .map(|(link, held)| (held.peer.clone(), *link))
+            .collect()
+    }
+
+    /// The holders offered ordinary dialogs: control links with the dialogs option.
+    pub(super) fn dialog_holders(&self) -> Vec<(PeerId, LinkId)> {
+        self.holders
+            .iter()
+            .filter(|(_, held)| held.role == Role::Control && held.dialogs)
+            .map(|(link, held)| (held.peer.clone(), *link))
+            .collect()
+    }
+
+    /// The paired host serving `link`, if it is still served.
+    pub(super) fn peer_of(&self, link: &LinkId) -> Option<PeerId> {
+        self.holders.get(link).map(|held| held.peer.clone())
+    }
 }
 
 /// How often, at most, a published entry first asks the issuer whether the grants it feeds
@@ -55,6 +81,8 @@ enum Judged {
     Pulled(Cursor, LinkId),
     /// A stop of this turn, from a link that may stop.
     Stop(u64, String),
+    /// An answer to an offered dialog, from a control link that may decide.
+    Decide(DecideBody, String),
 }
 
 fn facts(admitted: &Admitted) -> GrantFacts {
@@ -113,8 +141,22 @@ impl Inner {
                             Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
                         }
                     }
+                    // A decision is the holder's, judged as the holder's, and only for a
+                    // control link that was given the dialogs option.
                     ShareOp::Decide(body) => {
-                        not_served(issuer.check(&who, &body.link, &body.proof, body.generation))
+                        match issuer.check(&who, &body.link, &body.proof, body.generation) {
+                            Ok(admitted)
+                                if admitted.role == Role::Control && admitted.options.dialogs =>
+                            {
+                                let host = rows
+                                    .iter()
+                                    .find(|row| row.peer == who)
+                                    .map_or_else(|| who.to_string(), |row| row.alias.clone());
+                                Judged::Decide(body, host)
+                            }
+                            Ok(_) => Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted)),
+                            Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
+                        }
                     }
                     ShareOp::Revoke(body) => match issuer.revoke_as_holder(&who, &body) {
                         Ok(mut ended_now) => {
@@ -129,6 +171,7 @@ impl Inner {
                     | ShareOp::Delta(_)
                     | ShareOp::Counts(_)
                     | ShareOp::Offer(_)
+                    | ShareOp::Withdraw(_)
                     | ShareOp::Turn(_)
                     | ShareOp::End(_) => {
                         Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted))
@@ -156,11 +199,17 @@ impl Inner {
                 }
             }
             Some(Judged::Stop(turn, host)) => self.stop_guest_turn(turn, &host).await,
+            Some(Judged::Decide(body, host)) => self.decide(body, &host).await,
             Some(Judged::Resumed(admitted, cursor)) => {
                 match self.advance(from, admitted.link, cursor, true).await {
                     Ok(()) => {
                         if admitted.role == Role::Control {
                             self.send_turns(vec![(from.clone(), admitted.link)]);
+                        }
+                        if admitted.role == Role::Control && admitted.options.dialogs {
+                            self.resend_dialogs(from, admitted.link);
+                        } else {
+                            self.resend_counts(from, admitted.link);
                         }
                         ShareReply::Granted(facts(&admitted))
                     }
@@ -176,7 +225,7 @@ impl Inner {
         }
     }
 
-    fn prune(&self, serving: &mut Serving) {
+    pub(super) fn prune(&self, serving: &mut Serving) {
         for link in self.pruned.lock().drain(..) {
             serving.holders.remove(&link);
         }
@@ -201,6 +250,7 @@ impl Inner {
             ServedHolder {
                 peer: from.clone(),
                 role: admitted.role,
+                dialogs: admitted.options.dialogs,
                 feed,
             },
         );
@@ -208,6 +258,7 @@ impl Inner {
         if admitted.role == Role::Control {
             self.send_turns(vec![(from.clone(), link)]);
         }
+        self.send_counts_to(from, link);
         true
     }
 
@@ -380,7 +431,7 @@ impl Inner {
     }
 
     /// Send frames from a task of their own, in order: no caller waits on the network.
-    fn send_later(self: &Arc<Self>, frames: Vec<(PeerId, ShareOp)>) {
+    pub(super) fn send_later(self: &Arc<Self>, frames: Vec<(PeerId, ShareOp)>) {
         if frames.is_empty() {
             return;
         }
@@ -393,12 +444,4 @@ impl Inner {
             });
         }
     }
-}
-
-/// The answer to an operation of a bound holder that this slice does not serve: its own
-/// refusal when it is not the holder, `NotPermitted` when it is.
-fn not_served<T>(checked: Result<T, ShareRefusal>) -> Judged {
-    Judged::Done(ShareReply::Refused(
-        checked.err().unwrap_or(ShareRefusal::NotPermitted),
-    ))
 }

@@ -33,6 +33,7 @@ mod retract;
 pub mod room;
 pub mod room_proposal;
 mod room_succession;
+pub mod share;
 mod skill_trust;
 mod ticket;
 

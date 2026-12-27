@@ -32,11 +32,13 @@ use super::grant::Role;
 use super::link::{HolderProof, LinkId, LinkSecret, ShareLink};
 use super::projection::{PeerDelta, PeerRow, decode_delta, decode_snapshot};
 use super::wire::{
-    ChunkBody, ClaimBody, CountsBody, Cursor, DeltaBody, EndBody, EndReason, GrantFacts,
-    MAX_SNAPSHOT_BYTES, PullBody, ResumeBody, RevokeBody, ShareOp, ShareRefusal, StopBody,
-    TurnBody,
+    ChunkBody, ClaimBody, CountsBody, Cursor, DecideBody, Decision, DeltaBody, EndBody, EndReason,
+    GrantFacts, MAX_SNAPSHOT_BYTES, OfferBody, OfferKind, PullBody, ResumeBody, RevokeBody,
+    ShareOp, ShareRefusal, StopBody, TurnBody, WithdrawBody,
 };
-use crate::adapters::daemon::protocol::{ReaderEvent, ReaderRow, ReaderState, ReaderTool};
+use crate::adapters::daemon::protocol::{
+    GuestDecisionRef, ReaderEvent, ReaderOffer, ReaderRow, ReaderState, ReaderTool,
+};
 use crate::domain::models::PeerId;
 
 /// How long a first load may take, from the start of the attempt that asked for it.
@@ -117,6 +119,48 @@ impl StopRefused {
     }
 }
 
+/// Why an answer to an offered dialog is not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecideRefused {
+    /// The link grants no deciding: not control, or without the dialogs option.
+    NotGranted,
+    /// The reader is not following the session now.
+    Detached,
+    /// That dialog is not open here: decided, withdrawn, or never offered.
+    Closed,
+    /// The answer is not one this dialog takes.
+    NotOffered,
+}
+
+impl DecideRefused {
+    /// The sentence a person reads.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::NotGranted => "This link does not let you decide dialogs.",
+            Self::Detached => "The reader is not following the session right now.",
+            Self::Closed => "That dialog is no longer open. Nothing was decided.",
+            Self::NotOffered => "That is not an answer this dialog offers. Nothing was decided.",
+        }
+    }
+}
+
+/// The event that shows one open offer.
+fn offer_event(body: &OfferBody) -> ReaderEvent {
+    ReaderEvent::Offer(ReaderOffer {
+        decision: GuestDecisionRef {
+            request_id: body.request.clone(),
+            offer_id: body.offer.clone(),
+        },
+        kind: body.kind,
+        text: body.text.clone(),
+        choices: body.choices.clone(),
+    })
+}
+
+/// Offers one holder keeps open at once (the issuer offers no more than this to a link).
+const MAX_OPEN_OFFERS: usize = 16;
+
 /// An open live text row.
 struct OpenRow {
     speaker: String,
@@ -166,6 +210,8 @@ pub struct Holder {
     tools: VecDeque<(String, String)>,
     /// The turn the issuer last said the watched agent is running.
     turn: Option<u64>,
+    /// The dialogs offered to this holder and not yet decided or withdrawn, as offered.
+    offers: Vec<OfferBody>,
 }
 
 impl std::fmt::Debug for Holder {
@@ -222,6 +268,7 @@ impl Holder {
             open_row: None,
             tools: VecDeque::new(),
             turn: None,
+            offers: Vec::new(),
         })
     }
 
@@ -402,6 +449,9 @@ impl Holder {
                 received: self.loaded.len() as u64,
             },
         }));
+        // A resumed reader shows again the dialogs that are still open: the issuer offered
+        // them once, and a break took the cards away.
+        step.events.extend(self.offers.iter().map(offer_event));
         // A resumed load may already have been served (and pulled on) before this answer
         // was read: a pull for the same cursor again would be a second credit.
         if self.pulled != Some(self.cursor()) {
@@ -436,7 +486,22 @@ impl Holder {
         self.phase = Phase::Failed(cause.clone());
         self.awaiting = false;
         self.redo = false;
-        Step::state(ReaderState::Failed { cause })
+        let mut events = self.close_all_offers();
+        events.push(ReaderEvent::State(ReaderState::Failed { cause }));
+        Step { events, send: None }
+    }
+
+    /// Every open offer is over (the reader ended or failed): the events that close the cards.
+    fn close_all_offers(&mut self) -> Vec<ReaderEvent> {
+        std::mem::take(&mut self.offers)
+            .into_iter()
+            .map(|open| ReaderEvent::OfferClosed {
+                decision: GuestDecisionRef {
+                    request_id: open.request,
+                    offer_id: open.offer,
+                },
+            })
+            .collect()
     }
 
     /// The operation `sent` could not be delivered or answered: the connection broke. Never an
@@ -646,6 +711,109 @@ impl Holder {
         })
     }
 
+    /// Whether this link was granted the right to decide dialogs.
+    fn may_decide(&self) -> bool {
+        self.facts
+            .is_some_and(|facts| facts.role == Role::Control && facts.dialogs)
+    }
+
+    /// A dialog the issuer offers this holder. Taken only from a link that was granted
+    /// deciding: an offer on any other is the issuer's fault and is refused.
+    ///
+    /// # Errors
+    /// The refusal word the issuer is answered with.
+    pub fn apply_offer(&mut self, body: &OfferBody) -> Result<Step, ShareRefusal> {
+        self.owns(body.link)?;
+        if !self.takes_frames() || !self.may_decide() {
+            return Err(ShareRefusal::NotPermitted);
+        }
+        let known = self.offers.iter().any(|open| open.offer == body.offer);
+        if !known && self.offers.len() >= MAX_OPEN_OFFERS {
+            return Err(ShareRefusal::Overflow);
+        }
+        if !known {
+            self.offers.push(body.clone());
+        }
+        Ok(Step {
+            events: vec![offer_event(body)],
+            send: None,
+        })
+    }
+
+    /// The issuer closed an offer: decided elsewhere, gone, or fenced.
+    ///
+    /// # Errors
+    /// The refusal word the issuer is answered with.
+    pub fn apply_withdraw(&mut self, body: &WithdrawBody) -> Result<Step, ShareRefusal> {
+        self.owns(body.link)?;
+        if !self.takes_frames() {
+            return Err(ShareRefusal::NotPermitted);
+        }
+        Ok(Step {
+            events: self
+                .close_offer(&body.request, &body.offer)
+                .into_iter()
+                .collect(),
+            send: None,
+        })
+    }
+
+    /// Drop the open offer `offer` of `request`; the event that closes its card, if it was open.
+    pub fn close_offer(&mut self, request: &str, offer: &str) -> Option<ReaderEvent> {
+        let at = self
+            .offers
+            .iter()
+            .position(|open| open.request == request && open.offer == offer)?;
+        let closed = self.offers.remove(at);
+        Some(ReaderEvent::OfferClosed {
+            decision: GuestDecisionRef {
+                request_id: closed.request,
+                offer_id: closed.offer,
+            },
+        })
+    }
+
+    /// The answer to an open dialog, to send. The offer stays open until the issuer's answer
+    /// is known: a decision that did not arrive is not a decision that was made.
+    ///
+    /// # Errors
+    /// Why nothing is to be sent.
+    pub fn decide(
+        &mut self,
+        decision: &GuestDecisionRef,
+        outcome: &Decision,
+    ) -> Result<ShareOp, DecideRefused> {
+        if !self.may_decide() {
+            return Err(DecideRefused::NotGranted);
+        }
+        if !self.is_following() {
+            return Err(DecideRefused::Detached);
+        }
+        let open = self
+            .offers
+            .iter()
+            .find(|open| open.request == decision.request_id && open.offer == decision.offer_id)
+            .ok_or(DecideRefused::Closed)?;
+        let shaped = match (open.kind, outcome) {
+            (OfferKind::Tool, Decision::AllowOnce | Decision::Deny) => true,
+            (OfferKind::Question, Decision::Choose(id)) => {
+                open.choices.iter().any(|choice| &choice.id == id)
+            }
+            _ => false,
+        };
+        if !shaped {
+            return Err(DecideRefused::NotOffered);
+        }
+        Ok(ShareOp::Decide(DecideBody {
+            link: self.link,
+            proof: self.proof.clone(),
+            generation: self.generation,
+            request: decision.request_id.clone(),
+            offer: decision.offer_id.clone(),
+            decision: outcome.clone(),
+        }))
+    }
+
     /// The turn the watched agent is running now, or none.
     ///
     /// # Errors
@@ -701,8 +869,10 @@ impl Holder {
         if self.is_over() {
             return Ok(Step::default());
         }
+        let mut events = self.close_all_offers();
         self.finish(Phase::Ended(body.why));
-        Ok(Step::state(ReaderState::Ended { why: body.why }))
+        events.push(ReaderEvent::State(ReaderState::Ended { why: body.why }));
+        Ok(Step { events, send: None })
     }
 
     /// The person closes the reader. The operation returned ends the grant at the issuer, for
@@ -724,6 +894,7 @@ impl Holder {
 
     fn finish(&mut self, phase: Phase) {
         self.phase = phase;
+        self.offers.clear();
         self.secret = None;
         self.redo = false;
         self.loaded = Vec::new();

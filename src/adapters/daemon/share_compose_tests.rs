@@ -557,12 +557,19 @@ async fn minting_needs_the_switch_a_paired_host_and_a_role_that_is_on() {
     let none = rig.host.mint(Role::View, false, None, WRITER).await;
     assert!(refused_with(none).contains("No host is paired"));
 
-    // Answering dialogs is the next slice's: a link that promises it is not made.
-    let dialogs = rig
-        .host
-        .mint(Role::Control, true, Some("anyone".into()), WRITER)
-        .await;
-    assert_eq!(refused_with(dialogs), NO_DIALOGS);
+    // Deciding a dialog is an option of control: a view link that promises it is not made.
+    let paired = self::rig(&[1], control());
+    paired.inner().world.refresh(&[peer(1)]);
+    let view_with_dialogs = paired.host.mint(Role::View, true, None, WRITER).await;
+    assert_eq!(
+        refused_with(view_with_dialogs),
+        crate::adapters::share::issuer::MintRefusal::DialogsNeedControl.words()
+    );
+    let control_with_dialogs = paired.host.mint(Role::Control, true, None, WRITER).await;
+    assert!(
+        matches!(control_with_dialogs, ShareOutcome::Minted { ref grant, .. } if grant.dialogs),
+        "{control_with_dialogs:?}"
+    );
 
     // The production roles are the active ones: view and control.
     let production = self::rig(&[], ACTIVE_ROLES);
@@ -1573,3 +1580,6 @@ async fn a_stop_from_another_host_is_told_to_srvs_writers() {
     .expect("srv's writer is told");
     assert!(told.contains("host-"), "it names the host: {told}");
 }
+
+#[path = "share_dialogs_tests.rs"]
+mod dialogs;

@@ -333,6 +333,10 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
         DecisionSubject::PeerMessage(payload) => Some((**payload).clone()),
         _ => None,
     };
+    let server_offer = match &item.subject {
+        DecisionSubject::ServerOffer(payload) => Some((**payload).clone()),
+        _ => None,
+    };
     let recipient_ready = matches!(&item.subject, DecisionSubject::RecipientDraft(payload)
         if matches!(payload.stage, super::recipient::RecipientDraftStage::Ready(_)));
     let context = context_of(item);
@@ -446,6 +450,23 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
             }
             Cmd::No | Cmd::Card(CardCmd::No) => crate::adapters::tui::pair_ui::answer(state, false),
             _ => {}
+        }
+        return PaneOutcome::Consumed;
+    }
+    if let Some(offer) = server_offer {
+        // A server dialog answers through the reader, which refuses it unless the link is
+        // live and holds the option; never through a local effect.
+        use super::share::Input;
+        let input = match command {
+            Cmd::Yes | Cmd::Card(CardCmd::Yes) => Some(Input::AllowOnce),
+            Cmd::No | Cmd::Card(CardCmd::No) => Some(Input::Deny),
+            Cmd::Card(CardCmd::Up) => Some(Input::Up),
+            Cmd::Card(CardCmd::Down) => Some(Input::Down),
+            Cmd::Card(CardCmd::Confirm) => Some(Input::Choose),
+            _ => None,
+        };
+        if let Some(input) = input {
+            super::share::on_input(state, &item_key, &offer, input);
         }
         return PaneOutcome::Consumed;
     }

@@ -77,6 +77,10 @@ impl ShareControl for Recorder {
         self.pass()
     }
 
+    async fn decide(&self, _: GuestDecisionRef, _: Decision, _: u64) -> ShareOutcome {
+        self.pass()
+    }
+
     async fn on_event(&self, _: &crate::infrastructure::runtime::event_bus::RawEvent) {}
 
     async fn on_turn(&self, _: Option<u64>) {}
@@ -174,18 +178,23 @@ fn served() -> Vec<ShareAction> {
             say: 1,
         },
         ShareAction::Stop { turn: 1 },
+        decide_act(),
     ]
 }
 
-/// Every act no end of a link serves in this slice: deciding.
-fn not_served() -> Vec<ShareAction> {
-    vec![ShareAction::Decide {
+fn decide_act() -> ShareAction {
+    ShareAction::Decide {
         decision: GuestDecisionRef {
             request_id: "r".into(),
             offer_id: "o".into(),
         },
         outcome: Decision::AllowOnce,
-    }]
+    }
+}
+
+/// Every act that needs a control to be served at all: deciding.
+fn not_served() -> Vec<ShareAction> {
+    vec![decide_act()]
 }
 
 /// The tier is judged on its own, ahead of the lease: a peer-tier connection that happens to
@@ -255,7 +264,7 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(outcome, ShareOutcome::Done);
     }
-    assert_eq!(control.reached(), 10);
+    assert_eq!(control.reached(), 11);
 
     // A writer that left is nobody, even on the same connection.
     server.lose_writer_lease_for_test(1);
@@ -263,28 +272,7 @@ async fn a_read_only_attach_a_peer_tier_and_a_guest_cannot_mint_or_list() {
         let outcome = act(&server, &mut writer, action).await;
         assert_eq!(reason(&outcome), NOT_WRITER);
     }
-    assert_eq!(control.reached(), 10);
-}
-
-#[tokio::test]
-async fn deciding_is_refused_for_the_writer_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = bare_server(dir.path());
-    let control = Arc::new(Recorder::default());
-    assert!(server.bind_share(control.clone()));
-    let mut writer = attach(
-        &server,
-        1,
-        AttachMode::ReadWrite,
-        ConnectionTier::TrustedLocal,
-    )
-    .await;
-    server.hold_writer_lease_for_test(1);
-    for action in not_served() {
-        let outcome = act(&server, &mut writer, action).await;
-        assert_eq!(reason(&outcome), SHARING_OFF);
-    }
-    assert_eq!(control.reached(), 0);
+    assert_eq!(control.reached(), 11);
 }
 
 #[tokio::test]
