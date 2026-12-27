@@ -748,8 +748,12 @@ the pushed `ShareReader`; Story 26.4). The share frames between two paired hosts
 `MessageKind::Share` envelopes (an older build refuses the kind); the answer to a frame is one
 short token: `ok`, `refused:<word>`, or, for a claim or a resume, `granted:<role>:<d|->:<n>`
 (the role granted, whether it may answer dialogs, and the connection generation, at most 40
-bytes). The view and control roles are active in this build; a request to decide a dialog, or a
-link that promises dialogs, is answered `Sharing is off.` or refused in words. A `Stop` is
+bytes). The view and control roles are active in this build; a `Decide` is judged as the
+holder's own and only for a control link made with the dialogs option, and is answered `ok`,
+`refused:stale` (decided elsewhere, gone or changed), `refused:fenced` (the grant ended) or
+`refused:notpermitted`. The issuer also sends a control link with dialogs `Offer` and
+`Withdraw` frames and every link a `Counts` frame; each served link has one ordered sender for
+them, and a resume sends again the withdrawals owed, the offers still open and the counts. A `Stop` is
 answered `ok`, or `refused:stale` when the named turn is not the one running, and a `Turn`
 frame (issuer to holder, no answer owed) tells a control holder the turn a stop can name.
 
@@ -792,6 +796,31 @@ agent's step even where `can_interrupt` is refused: each half is allowed on its 
 from a link is never silent on the server: its writer is told which host's link stopped the
 turn, and the log says so. The reader is the attached writer's alone; the standalone TUI
 answers `Watching needs the daemon: attach with rustain daemon attach.`
+
+A control link made with the dialogs option (`d` in the door before the second press of `w`)
+also lets its holder decide the ordinary dialogs of the agent. The holder sees the exact input
+of each ordinary tool call that waits (for a write, its whole content; up to 16 KiB, a larger
+call is a count only), on a card of its own, and may allow it once or deny it. An allow is
+for that one call: the next call asks again, and nothing is remembered or added to any
+grant. A question with two to eight choices is answered by choosing one; the agent gets the
+label. Elevated and blocked calls, sender consent, other parties' and background agents' calls
+are never offered: the reader shows a count of them ("Decisions wait on the host") and they are
+decided on the server. A call that was already waiting when the link was claimed, the seventeenth
+open call of a link and a call the reader cannot show whole are counts too. What the option
+allows, said where the link is made: a later turn of the agent, one that follows something
+the holder said, may raise a call the link is then offered, and a call that waits on a server
+whose writer has detached may still be allowed by the link (the daemon's own rule still
+denies the next unattended call). Whoever answers first decides: the server's writer and any
+link answer one call once, and the late answer is refused as stale, in words, and never shown
+as done. A decision is checked again where it takes effect (still pending, the same call and
+risk, ordinary, the grant still live), so a revoke, `/clear`, a restart or turning sharing off
+closes the cards and leaves the call to the server's writer. A decision made from another
+host is never silent on the server: its writer is told which host's link allowed or denied
+which tool (or answered a question), and the log says so; the server's work record stores it
+as a policy resolution, not as the operator's. A question offered to a link waits only while a
+holder took the offer, for at most five minutes, after which the turn goes on as if it had not
+been offered; the server's writer is told it waits on that host and can stop the turn.
+
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.
 TrustedLocal attachments, including read-only mirrors, retain tool arguments in
@@ -806,6 +835,7 @@ in a Peer-tier AttachAck snapshot or History page also has send authorization
 reset to Unknown (omitted), including messages without tool calls. TrustedLocal
 writers and read-only mirrors retain that fact. Live peer-row updates remain
 TrustedLocal-only.
+
 
 The underlying public event projection still omits sender-local team
 action/settlement events and strips additive action references from legacy

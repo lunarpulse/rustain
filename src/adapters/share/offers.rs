@@ -159,6 +159,33 @@ impl OfferTable {
         self.open.values().any(|offer| offer.request == request)
     }
 
+    /// How many offers are open in all.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Whether no offer is open.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    /// The offers `link` holds open, as (offer id, request), in no order.
+    #[must_use]
+    pub fn open_of(&self, link: &LinkId) -> Vec<(String, String)> {
+        self.open
+            .iter()
+            .filter(|((open, _), _)| open == link)
+            .map(|((_, offer), open)| (offer.clone(), open.request.clone()))
+            .collect()
+    }
+
+    /// Close one offer of `link` that was never shown. `true` when it was open.
+    pub fn drop_offer(&mut self, link: &LinkId, offer: &str) -> bool {
+        self.open.remove(&(*link, offer.to_owned())).is_some()
+    }
+
     /// How many offers `link` has open.
     #[must_use]
     pub fn open_for(&self, link: &LinkId) -> usize {

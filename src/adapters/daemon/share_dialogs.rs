@@ -20,35 +20,70 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use super::server::guest_dialogs::{GuestDialogs, GuestQuestion};
 use super::share_compose::{Inner, ShareHost};
+use super::share_dialogs_out::Out;
 use crate::adapters::share::offers::{OfferRefusal, OfferTable, Subject};
 use crate::adapters::share::wire::{MAX_ID_BYTES, MAX_OFFER_TEXT_BYTES};
 use crate::adapters::share::{
     CountsBody, DecideBody, Decision, LinkId, OfferBody, OfferChoice, OfferKind, PrivateText,
-    ShareOp, ShareRefusal, ShareReply, WithdrawBody,
+    ShareOp, ShareRefusal, ShareReply,
 };
 use crate::domain::models::{PeerId, RequestId, ToolRisk};
 use crate::domain::services::approval_runtime::{
     ApprovalRuntime, ConsumeRefusal, GuestExpect, GuestOutcome, PendingReview, ReviewScope,
 };
 
+/// How long a kept question waits for an answer before its turn goes on without one.
+pub(super) const QUESTION_WAIT: Duration = Duration::from_secs(300);
+/// How often a kept question is looked at.
+pub(super) const QUESTION_POLL: Duration = Duration::from_secs(5);
+/// How long after its reply the holder that answered is told its offer is over.
+const DECIDER_WITHDRAW_AFTER: Duration = Duration::from_secs(1);
+
+/// What an offer shows, kept to offer it again to a holder that resumes.
+pub(super) struct Shown {
+    kind: OfferKind,
+    text: String,
+    choices: Vec<OfferChoice>,
+}
+
+impl Shown {
+    fn offer(&self, link: LinkId, request: &str, offer: String) -> ShareOp {
+        ShareOp::Offer(OfferBody {
+            link,
+            request: request.to_owned(),
+            offer,
+            kind: self.kind,
+            text: PrivateText::new(self.text.clone()),
+            choices: self.choices.clone(),
+        })
+    }
+}
+
 /// What this host holds of the dialogs it offered.
 #[derive(Default)]
 pub(super) struct Dialogs {
-    offers: OfferTable,
+    pub(super) offers: OfferTable,
     /// The runtime each offered tool request lives on.
     runtimes: HashMap<String, Weak<ApprovalRuntime>>,
     /// The answer channel of each offered question, by its request id.
     questions: HashMap<String, tokio::sync::oneshot::Sender<String>>,
+    /// What each open request showed.
+    shown: HashMap<String, Shown>,
     /// The runtime last seen, for the counts.
     runtime: Option<Weak<ApprovalRuntime>>,
     /// The counts last sent: ordinary, elevated, consent.
-    counts: Option<(u16, u16, u16)>,
+    pub(super) counts: Option<(u16, u16, u16)>,
+    /// The ordered sender of each served link.
+    pub(super) outbox: HashMap<LinkId, tokio::sync::mpsc::UnboundedSender<Out>>,
+    /// Withdrawals a holder could not be sent: (request, offer), by link.
+    pub(super) owed: HashMap<LinkId, Vec<(String, String)>>,
 }
 
 /// An identifier the wire can carry: non-empty, within its bound, printable.
@@ -99,32 +134,6 @@ fn saturating(count: usize) -> u16 {
 }
 
 impl Inner {
-    /// Tell the hosts holding these offers that they are over.
-    async fn tell_withdrawn(self: &Arc<Self>, request: &str, closed: Vec<(LinkId, String)>) {
-        if closed.is_empty() {
-            return;
-        }
-        let frames: Vec<(PeerId, ShareOp)> = {
-            let serving = self.serving.lock().await;
-            closed
-                .into_iter()
-                .filter_map(|(link, offer)| {
-                    serving.peer_of(&link).map(|peer| {
-                        (
-                            peer,
-                            ShareOp::Withdraw(WithdrawBody {
-                                link,
-                                request: request.to_owned(),
-                                offer,
-                            }),
-                        )
-                    })
-                })
-                .collect()
-        };
-        self.send_later(frames);
-    }
-
     /// An ordinary call was raised: offered to each control link with dialogs, privately, if
     /// it is one a guest may decide and can be shown whole; the counts follow either way.
     pub(super) async fn dialog_requested(
@@ -143,43 +152,35 @@ impl Inner {
                 self.prune(&mut serving);
                 serving.dialog_holders()
             };
-            let mut frames = Vec::new();
-            for (peer, link) in holders {
-                let offered = {
-                    let mut dialogs = self.dialogs.lock();
-                    let offered = dialogs.offers.offer(
+            {
+                let mut dialogs = self.dialogs.lock();
+                for (peer, link) in holders {
+                    let Some(offer) = dialogs.offers.offer(
                         link,
                         &id.0,
                         Subject::Tool {
                             fp: view.fp,
                             risk: view.review.risk,
                         },
-                    );
-                    if offered.is_some() {
-                        dialogs
-                            .runtimes
-                            .insert(id.0.clone(), Arc::downgrade(runtime));
-                    }
-                    offered
-                };
-                if let Some(offer) = offered {
-                    frames.push((
-                        peer,
-                        ShareOp::Offer(OfferBody {
-                            link,
-                            request: id.0.clone(),
-                            offer,
-                            kind: OfferKind::Tool,
-                            text: PrivateText::new(text.clone()),
-                            choices: Vec::new(),
-                        }),
-                    ));
+                    ) else {
+                        continue;
+                    };
+                    dialogs
+                        .runtimes
+                        .insert(id.0.clone(), Arc::downgrade(runtime));
+                    let shown = Shown {
+                        kind: OfferKind::Tool,
+                        text: text.clone(),
+                        choices: Vec::new(),
+                    };
+                    let op = shown.offer(link, &id.0, offer);
+                    dialogs.shown.insert(id.0.clone(), shown);
+                    dialogs.send(self, &peer, link, Out::Frame { op, taken: None });
                 }
             }
-            self.send_later(frames);
             // Decided between the read and the offer: the offer is over before it began.
             if runtime.guest_view(id).await.is_none() {
-                self.close_request(&id.0).await;
+                self.close_request(&id.0);
             }
         }
         self.publish_counts(runtime).await;
@@ -187,26 +188,29 @@ impl Inner {
 
     /// The request is decided or cancelled anywhere: its offers close and the counts follow.
     pub(super) async fn dialog_closed(self: &Arc<Self>, id: &RequestId) {
-        self.close_request(&id.0).await;
+        self.close_request(&id.0);
         let runtime = self.dialogs.lock().runtime.clone();
         if let Some(runtime) = runtime.and_then(|weak| weak.upgrade()) {
             self.publish_counts(&runtime).await;
         }
     }
 
-    async fn close_request(self: &Arc<Self>, request: &str) {
-        let closed = {
-            let mut dialogs = self.dialogs.lock();
-            dialogs.runtimes.remove(request);
-            dialogs.questions.remove(request);
-            dialogs.offers.withdraw_request(request)
-        };
-        self.tell_withdrawn(request, closed).await;
+    /// Every offer made for `request` closes, in order after the offers themselves.
+    fn close_request(&self, request: &str) {
+        let mut dialogs = self.dialogs.lock();
+        dialogs.runtimes.remove(request);
+        dialogs.questions.remove(request);
+        dialogs.shown.remove(request);
+        for (link, offer) in dialogs.offers.withdraw_request(request) {
+            dialogs.withdraw(link, request, offer);
+        }
     }
 
     /// A turn asked a question with a finite set of answers: offered, privately, to each
-    /// control link with dialogs. With none, or without a finite set, it is dropped: the turn
-    /// ends as it always did.
+    /// control link with dialogs. It is kept only while some holder took the offer; with none,
+    /// or without a finite set, it is dropped and the turn ends as it always did. A kept
+    /// question is dropped again after [`QUESTION_WAIT`], or when its turn went away, and the
+    /// operator is told it waits on another host.
     pub(super) async fn dialog_question(self: &Arc<Self>, question: GuestQuestion) {
         if question.choices.is_empty() {
             return;
@@ -217,48 +221,118 @@ impl Inner {
             serving.dialog_holders()
         };
         let request = question_request(&question.tool_use_id);
-        let choices: Vec<OfferChoice> = question
-            .choices
-            .iter()
-            .map(|choice| OfferChoice {
-                id: choice.id.clone(),
-                label: choice.label.clone(),
-            })
-            .collect();
-        let text = question_text(&question.question);
-        // The answer channel is kept before anything is offered: an answer cannot beat it.
-        self.dialogs
-            .lock()
-            .questions
-            .insert(request.clone(), question.answer);
-        let mut frames = Vec::new();
-        for (peer, link) in holders {
-            let offered = self.dialogs.lock().offers.offer(
-                link,
-                &request,
-                Subject::Question {
-                    choices: choices.clone(),
-                },
-            );
-            if let Some(offer) = offered {
-                frames.push((
-                    peer,
-                    ShareOp::Offer(OfferBody {
-                        link,
-                        request: request.clone(),
-                        offer,
-                        kind: OfferKind::Question,
-                        text: PrivateText::new(text.clone()),
-                        choices: choices.clone(),
-                    }),
-                ));
+        let shown = Shown {
+            kind: OfferKind::Question,
+            text: question_text(&question.question),
+            choices: question
+                .choices
+                .iter()
+                .map(|choice| OfferChoice {
+                    id: choice.id.clone(),
+                    label: choice.label.clone(),
+                })
+                .collect(),
+        };
+        let mut pending = Vec::new();
+        {
+            let mut dialogs = self.dialogs.lock();
+            // The answer channel is kept before anything is offered: an answer cannot beat it.
+            dialogs.questions.insert(request.clone(), question.answer);
+            for (peer, link) in holders {
+                let Some(offer) = dialogs.offers.offer(
+                    link,
+                    &request,
+                    Subject::Question {
+                        choices: shown.choices.clone(),
+                    },
+                ) else {
+                    continue;
+                };
+                let (taken, answered) = tokio::sync::oneshot::channel();
+                let op = shown.offer(link, &request, offer.clone());
+                dialogs.send(
+                    self,
+                    &peer,
+                    link,
+                    Out::Frame {
+                        op,
+                        taken: Some(taken),
+                    },
+                );
+                pending.push((peer, link, offer, answered));
+            }
+            dialogs.shown.insert(request.clone(), shown);
+        }
+        let mut hosts = Vec::new();
+        for (peer, link, offer, answered) in pending {
+            if answered.await == Ok(true) {
+                hosts.push(peer);
+            } else {
+                // Never shown: the offer is dropped, and its holder told if it can be.
+                let mut dialogs = self.dialogs.lock();
+                if dialogs.offers.drop_offer(&link, &offer) {
+                    dialogs.withdraw(link, &request, offer);
+                }
             }
         }
-        if frames.is_empty() {
-            self.dialogs.lock().questions.remove(&request);
+        if hosts.is_empty() {
+            self.close_request(&request);
             return;
         }
-        self.send_later(frames);
+        self.watch_question(request);
+        let mut names = Vec::new();
+        for peer in &hosts {
+            names.push(self.host_name(peer).await);
+        }
+        if let Some(server) = self.server() {
+            server
+                .notify_guest_dialog(format!(
+                    "The agent's question waits for {}. Stop the turn to drop it.",
+                    names.join(", ")
+                ))
+                .await;
+        }
+    }
+
+    /// End a kept question when its turn went away or [`QUESTION_WAIT`] has passed: dropping
+    /// its channel ends the turn's wait as a question never offered did.
+    fn watch_question(self: &Arc<Self>, request: String) {
+        let inner = Arc::downgrade(self);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(QUESTION_POLL).await;
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                let over = match inner.dialogs.lock().questions.get(&request) {
+                    None => return,
+                    Some(answer) => answer.is_closed() || started.elapsed() >= QUESTION_WAIT,
+                };
+                if over {
+                    inner.close_request(&request);
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The name this host calls a paired host.
+    async fn host_name(self: &Arc<Self>, peer: &PeerId) -> String {
+        let who = peer.clone();
+        self.with(vec![peer.clone()], move |_, _, rows| {
+            (
+                rows.iter()
+                    .find(|row| row.peer == who)
+                    .map_or_else(|| who.to_string(), |row| row.alias.clone()),
+                Vec::new(),
+            )
+        })
+        .await
+        .unwrap_or_else(|| peer.to_string())
     }
 
     /// The counts of what waits, by kind, to every link served, when they changed.
@@ -275,32 +349,46 @@ impl Inner {
             saturating(elevated),
             saturating(consent),
         );
-        {
-            let mut dialogs = self.dialogs.lock();
-            if dialogs.counts == Some(now) {
-                return;
-            }
-            dialogs.counts = Some(now);
-        }
         let holders = {
             let mut serving = self.serving.lock().await;
             self.prune(&mut serving);
             serving.all_holders()
         };
-        self.send_later(
-            holders
-                .into_iter()
-                .map(|(peer, link)| (peer, counts_frame(link, now)))
-                .collect(),
-        );
+        let mut dialogs = self.dialogs.lock();
+        if dialogs.counts == Some(now) {
+            return;
+        }
+        dialogs.counts = Some(now);
+        for (peer, link) in holders {
+            dialogs.send(self, &peer, link, Out::Counts);
+        }
     }
 
-    /// A holder that just claimed is told what waits now, if anything does.
+    /// A holder that just claimed or resumed is told what waits now, if anything does.
     pub(super) fn send_counts_to(self: &Arc<Self>, peer: &PeerId, link: LinkId) {
-        let counts = self.dialogs.lock().counts;
-        if let Some(counts) = counts.filter(|counts| *counts != (0, 0, 0)) {
-            self.send_later(vec![(peer.clone(), counts_frame(link, counts))]);
+        let mut dialogs = self.dialogs.lock();
+        if dialogs.counts.is_some_and(|counts| counts != (0, 0, 0)) {
+            dialogs.send(self, peer, link, Out::Counts);
         }
+    }
+
+    /// A holder that resumed hears again what it may have missed: the withdrawals it was owed,
+    /// then every offer still open for it, then the counts.
+    pub(super) fn resend_dialogs(self: &Arc<Self>, peer: &PeerId, link: LinkId) {
+        {
+            let mut dialogs = self.dialogs.lock();
+            for (request, offer) in dialogs.owed.remove(&link).unwrap_or_default() {
+                dialogs.withdraw(link, &request, offer);
+            }
+            for (offer, request) in dialogs.offers.open_of(&link) {
+                let Some(shown) = dialogs.shown.get(&request) else {
+                    continue;
+                };
+                let op = shown.offer(link, &request, offer);
+                dialogs.send(self, peer, link, Out::Frame { op, taken: None });
+            }
+        }
+        self.send_counts_to(peer, link);
     }
 
     /// These grants ended: their offers close, every answer on its way to an effect is
@@ -309,19 +397,33 @@ impl Inner {
     pub(super) fn dialogs_ended(&self, links: &[LinkId]) {
         let mut dialogs = self.dialogs.lock();
         for link in links {
+            dialogs.outbox.remove(link);
+            dialogs.owed.remove(link);
             for request in dialogs.offers.close_link(link) {
                 if !dialogs.offers.is_offered(&request) {
                     dialogs.questions.remove(&request);
                     dialogs.runtimes.remove(&request);
+                    dialogs.shown.remove(&request);
                 }
             }
         }
     }
 
+    /// What is held for the dialogs of grants: open offers, kept questions, remembered texts.
+    #[cfg(test)]
+    pub(super) fn dialogs_held(&self) -> (usize, usize, usize) {
+        let dialogs = self.dialogs.lock();
+        (
+            dialogs.offers.len(),
+            dialogs.questions.len(),
+            dialogs.shown.len(),
+        )
+    }
+
     /// One answer of a holder whose grant the issuer just judged live and able to decide
     /// (its audience, proof, connection, role and options are checked by the caller, under
-    /// the issuer's lock).
-    pub(super) async fn decide(self: &Arc<Self>, body: DecideBody) -> ShareReply {
+    /// the issuer's lock). `host` is what this host calls the holder, for the notice and log.
+    pub(super) async fn decide(self: &Arc<Self>, body: DecideBody, host: &str) -> ShareReply {
         let consumed = {
             let mut dialogs = self.dialogs.lock();
             dialogs.offers.consume(
@@ -340,6 +442,9 @@ impl Inner {
                 return ShareReply::Refused(ShareRefusal::NotPermitted);
             }
         };
+        // The decider hears the offer is over, a moment after its reply, whatever became of
+        // the reply on the way: a card whose answer was lost does not stay open for ever.
+        self.withdraw_for_decider(body.link, &consumed.request, &body.offer);
         let reply = match consumed.subject.clone() {
             Subject::Tool { fp, risk } => {
                 let runtime = self
@@ -356,21 +461,29 @@ impl Inner {
                 let Some(runtime) = runtime else {
                     return ShareReply::Refused(ShareRefusal::Stale);
                 };
+                let request = RequestId(consumed.request.clone());
+                let tool = runtime
+                    .guest_view(&request)
+                    .await
+                    .map(|view| view.review.tool);
                 let live = || consumed.fence_live();
                 let expect = GuestExpect {
                     fp,
                     risk,
                     fence_live: &live,
                 };
-                match runtime
-                    .resolve_guarded(&RequestId(consumed.request.clone()), &expect, outcome)
-                    .await
-                {
+                match runtime.resolve_guarded(&request, &expect, outcome).await {
                     Ok(()) => {
-                        tracing::info!(
-                            link = %body.link.display_id(),
-                            "a share link decided a tool call"
-                        );
+                        let tool = tool.unwrap_or_default();
+                        let tool: String = tool.chars().take(64).collect();
+                        let (word, note) = match consumed.decision {
+                            Decision::AllowOnce => {
+                                ("allowed", format!("{host}'s link allowed {tool} once."))
+                            }
+                            _ => ("denied", format!("{host}'s link denied {tool}.")),
+                        };
+                        tracing::info!(host, outcome = word, tool = %tool, "a share link decided a tool call");
+                        self.tell_operator(note).await;
                         ShareReply::Accepted
                     }
                     Err(ConsumeRefusal::Gone | ConsumeRefusal::Changed) => {
@@ -396,6 +509,13 @@ impl Inner {
                 } else if let (Some(label), Some(answer)) = (label, answer)
                     && answer.send(label).is_ok()
                 {
+                    tracing::info!(
+                        host,
+                        outcome = "answered",
+                        "a share link answered a question"
+                    );
+                    self.tell_operator(format!("{host}'s link answered the agent's question."))
+                        .await;
                     ShareReply::Accepted
                 } else {
                     ShareReply::Refused(ShareRefusal::Stale)
@@ -404,13 +524,36 @@ impl Inner {
         };
         // Answered or not, the dialog is not this holder's any longer: the others are told.
         if matches!(consumed.subject, Subject::Question { .. }) {
-            self.close_request(&consumed.request).await;
+            self.close_request(&consumed.request);
         }
         reply
     }
+
+    /// Tell the operator's writers something a link did.
+    async fn tell_operator(&self, text: String) {
+        if let Some(server) = self.server() {
+            server.notify_guest_dialog(text).await;
+        }
+    }
+
+    fn withdraw_for_decider(self: &Arc<Self>, link: LinkId, request: &str, offer: &str) {
+        let inner = Arc::downgrade(self);
+        let (request, offer) = (request.to_owned(), offer.to_owned());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(DECIDER_WITHDRAW_AFTER).await;
+                if let Some(inner) = inner.upgrade() {
+                    inner.dialogs.lock().withdraw(link, &request, offer);
+                }
+            });
+        }
+    }
 }
 
-fn counts_frame(link: LinkId, (ordinary, elevated, consent): (u16, u16, u16)) -> ShareOp {
+pub(super) fn counts_frame(
+    link: LinkId,
+    (ordinary, elevated, consent): (u16, u16, u16),
+) -> ShareOp {
     ShareOp::Counts(CountsBody {
         link,
         ordinary,

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::adapters::daemon::server::guest_dialogs::{GuestDialogs, GuestQuestion};
+use crate::adapters::daemon::share_dialogs::{QUESTION_POLL, QUESTION_WAIT};
 use crate::adapters::share::offers::MAX_OPEN_PER_LINK;
 use crate::adapters::share::{CountsBody, OfferKind, WithdrawBody};
 use crate::domain::events::QuestionChoice;
@@ -41,6 +42,10 @@ impl ApprovalPersistencePort for NoGrants {
 /// A holder's door: it takes every frame and keeps what the issuer sent it.
 struct Holder {
     seen: Mutex<Vec<ShareOp>>,
+    /// Refuse every `Offer`, as a reader that cannot show one does.
+    refuse_offers: std::sync::atomic::AtomicBool,
+    /// Wait this long (milliseconds) before taking an `Offer`, as a slow link does.
+    offer_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[async_trait]
@@ -49,12 +54,23 @@ impl ShareDoor for Holder {
         true
     }
     async fn handle(&self, _: &PeerId, frame: ShareFrame) -> ShareReply {
+        use std::sync::atomic::Ordering::SeqCst;
+        if matches!(frame.op, ShareOp::Offer(_)) {
+            let wait = self.offer_delay_ms.load(SeqCst);
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            if self.refuse_offers.load(SeqCst) {
+                return ShareReply::Refused(ShareRefusal::NotPermitted);
+            }
+        }
         self.seen.lock().push(frame.op);
         ShareReply::Accepted
     }
 }
 
 struct Fixture {
+    net: Arc<Net>,
     srv: Rig,
     runtime: Arc<ApprovalRuntime>,
     doors: HashMap<u8, Arc<Holder>>,
@@ -74,6 +90,8 @@ async fn dialogs() -> Fixture {
     ] {
         let door = Arc::new(Holder {
             seen: Mutex::new(Vec::new()),
+            refuse_offers: false.into(),
+            offer_delay_ms: 0.into(),
         });
         net.doors
             .lock()
@@ -103,6 +121,7 @@ async fn dialogs() -> Fixture {
         links.insert(seed, (minted, proof));
     }
     Fixture {
+        net,
         srv,
         runtime: ApprovalRuntime::new(64, Arc::new(NoGrants)),
         doors,
@@ -462,6 +481,15 @@ fn question(
     )
 }
 
+/// The turn's wait on a question ended without an answer, within a bound: a mutant that keeps
+/// the question fails here and does not hang the run.
+async fn dropped(rx: tokio::sync::oneshot::Receiver<String>) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), rx).await,
+        Ok(Err(_))
+    )
+}
+
 fn two_choices() -> Vec<QuestionChoice> {
     vec![
         QuestionChoice {
@@ -539,7 +567,7 @@ async fn a_question_nobody_can_answer_is_dropped_so_its_turn_ends_as_it_always_d
     // No choices: the free-text question every local card shows. Not offered.
     let (free, free_rx) = question("t1", Vec::new());
     GuestDialogs::question(rig.srv.host.as_ref(), free).await;
-    assert!(free_rx.await.is_err());
+    assert!(dropped(free_rx).await);
     assert!(offers(&rig.sent(HOLDER, |_| false, 0).await).is_empty());
 
     // Offered, then the only dialogs link ends: dropped.
@@ -555,7 +583,7 @@ async fn a_question_nobody_can_answer_is_dropped_so_its_turn_ends_as_it_always_d
         .into_iter()
         .collect::<Vec<_>>();
     rig.srv.inner().ended(&ended);
-    assert!(rx.await.is_err(), "the answer channel closed");
+    assert!(dropped(rx).await, "the answer channel closed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -564,7 +592,7 @@ async fn without_a_dialogs_link_nothing_is_offered_and_a_question_is_dropped() {
     let srv = rig_on(&net, 9, &[PLAIN], control());
     let (asked, rx) = question("t", two_choices());
     GuestDialogs::question(srv.host.as_ref(), asked).await;
-    assert!(rx.await.is_err());
+    assert!(dropped(rx).await);
     let runtime = ApprovalRuntime::new(8, Arc::new(NoGrants));
     let (id, _rx) = runtime
         .request(
@@ -827,5 +855,197 @@ async fn an_answer_srv_refuses_is_never_told_to_the_reader_as_decided() {
             .iter()
             .any(|event| matches!(event, ReaderEvent::Decided { .. })),
         "a refused answer is never told as decided: {events:?}"
+    );
+}
+
+// ── What the review asked to be true of the frames, the questions and the ends ──────────────
+
+fn kinds(seen: &[ShareOp]) -> Vec<&'static str> {
+    seen.iter()
+        .filter_map(|op| match op {
+            ShareOp::Offer(_) => Some("offer"),
+            ShareOp::Withdraw(_) => Some("withdraw"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_is_never_overtaken_by_its_withdrawal_and_the_counts_end_on_the_latest() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    // A slow link takes the offer late; the call is decided before it did.
+    rig.doors[&HOLDER].offer_delay_ms.store(150, SeqCst);
+    let (id, _rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    assert!(
+        rig.runtime
+            .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
+            .await
+    );
+    GuestDialogs::closed(rig.srv.host.as_ref(), &id).await;
+    let seen = rig.sent(HOLDER, is_withdraw, 1).await;
+    assert_eq!(
+        kinds(&seen),
+        ["offer", "withdraw"],
+        "a withdrawal is never sent before its offer"
+    );
+    assert_eq!(
+        last_counts(&seen),
+        Some((0, 0, 0)),
+        "the counts end on the latest"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_sends_again_the_withdrawals_owed_then_the_open_offers_then_the_counts() {
+    let rig = dialogs().await;
+    let link = rig.links[&HOLDER].0.id;
+    let (open, _open_rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    let first = offers(&rig.sent(HOLDER, is_offer, 1).await).remove(0);
+
+    // The link is cut: a second call is offered to nobody and decided, and its withdrawal does
+    // not arrive either.
+    let door = rig.net.doors.lock().remove(&peer(HOLDER)).unwrap();
+    let (gone, _gone_rx) = rig.raise(own_turn(), "Edit", ToolRisk::Standard).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        rig.runtime
+            .resolve(&gone, ApprovalOutcome::Once, PermissionResolution::Operator)
+            .await
+    );
+    GuestDialogs::closed(rig.srv.host.as_ref(), &gone).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    rig.net.doors.lock().insert(peer(HOLDER), door);
+    let before = rig.doors[&HOLDER].seen.lock().len();
+    rig.srv.inner().resend_dialogs(&peer(HOLDER), link);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after: Vec<ShareOp> = rig.doors[&HOLDER].seen.lock()[before..].to_vec();
+    match &after[..] {
+        [
+            ShareOp::Withdraw(withdrawn),
+            ShareOp::Offer(again),
+            ShareOp::Counts(counts),
+        ] => {
+            assert_eq!(withdrawn.request, gone.0);
+            assert_eq!(again.request, open.0);
+            assert_eq!(
+                again.offer, first.offer,
+                "the same offer, so its card is the same"
+            );
+            assert_eq!(again.text.expose(), first.text.expose());
+            assert_eq!(counts.ordinary, 1);
+        }
+        other => panic!("owed withdrawal, open offer, counts: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_no_holder_took_is_dropped_and_nothing_of_it_is_kept() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    rig.doors[&HOLDER].refuse_offers.store(true, SeqCst);
+    let (asked, rx) = question("t-refused", two_choices());
+    GuestDialogs::question(rig.srv.host.as_ref(), asked).await;
+    assert!(dropped(rx).await, "its turn ends as it did before");
+    assert_eq!(rig.srv.inner().dialogs_held(), (0, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_question_waits_a_fixed_time_and_then_its_turn_goes_on() {
+    let rig = dialogs().await;
+    let (asked, rx) = question("t-deadline", two_choices());
+    GuestDialogs::question(rig.srv.host.as_ref(), asked).await;
+    let _ = rig.sent(HOLDER, is_offer, 1).await;
+    assert_eq!(
+        rig.srv.inner().dialogs_held(),
+        (1, 1, 1),
+        "kept while it waits"
+    );
+
+    tokio::time::sleep(QUESTION_WAIT - Duration::from_secs(30)).await;
+    assert_eq!(
+        rig.srv.inner().dialogs_held(),
+        (1, 1, 1),
+        "not before its time"
+    );
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(dropped(rx).await, "its turn goes on without an answer");
+    assert_eq!(rig.srv.inner().dialogs_held(), (0, 0, 0));
+    let seen = rig.sent(HOLDER, is_withdraw, 1).await;
+    assert_eq!(
+        kinds(&seen),
+        ["offer", "withdraw"],
+        "the holder is told it is over"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_whose_turn_went_away_is_closed_and_withdrawn() {
+    let rig = dialogs().await;
+    let (asked, rx) = question("t-stopped", two_choices());
+    GuestDialogs::question(rig.srv.host.as_ref(), asked).await;
+    let _ = rig.sent(HOLDER, is_offer, 1).await;
+    drop(rx);
+    tokio::time::sleep(QUESTION_POLL * 2).await;
+    assert_eq!(rig.srv.inner().dialogs_held(), (0, 0, 0));
+    let seen = rig.sent(HOLDER, is_withdraw, 1).await;
+    assert_eq!(kinds(&seen), ["offer", "withdraw"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_that_ends_leaves_no_offer_question_or_text_behind() {
+    let rig = dialogs().await;
+    let (_call, _call_rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    let (asked, rx) = question("t-ends", two_choices());
+    GuestDialogs::question(rig.srv.host.as_ref(), asked).await;
+    let _ = rig.sent(HOLDER, is_offer, 2).await;
+    assert_eq!(rig.srv.inner().dialogs_held().0, 2);
+
+    rig.srv.inner().dialogs_ended(&[rig.links[&HOLDER].0.id]);
+    assert!(
+        dropped(rx).await,
+        "a question nobody can answer ends its turn's wait"
+    );
+    // The call still waits for the local writer, so only its offer and text are gone.
+    assert_eq!(
+        rig.srv.inner().dialogs_held().0,
+        0,
+        "no offer outlives its grant"
+    );
+    assert_eq!(rig.srv.inner().dialogs_held().1, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_that_resumes_is_offered_what_is_open_again_by_the_issuers_own_door() {
+    use crate::adapters::share::{Cursor, ResumeBody};
+    let rig = dialogs().await;
+    let (_open, _rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    let first = offers(&rig.sent(HOLDER, is_offer, 1).await).remove(0);
+    let before = rig.doors[&HOLDER].seen.lock().len();
+
+    let (minted, proof) = &rig.links[&HOLDER];
+    let resume = ShareOp::Resume(ResumeBody {
+        link: minted.id,
+        proof: proof.clone(),
+        generation: 1,
+        cursor: Cursor {
+            snapshot: 0,
+            seq: 0,
+        },
+    });
+    assert!(matches!(
+        rig.srv.handle(&peer(HOLDER), resume).await,
+        ShareReply::Granted(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after: Vec<ShareOp> = rig.doors[&HOLDER].seen.lock()[before..].to_vec();
+    let again = offers(&after);
+    assert_eq!(again.len(), 1, "the open call is offered again: {after:?}");
+    assert_eq!(again[0].offer, first.offer);
+    assert_eq!(
+        last_counts(&after),
+        Some((1, 0, 0)),
+        "and the counts are told again"
     );
 }

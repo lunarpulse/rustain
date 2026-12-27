@@ -97,8 +97,8 @@ impl Inner {
             }
             Err(_) => {
                 not_done(
-                    "srv did not answer. The decision may not have been made; the dialog stays \
-                     open."
+                    "srv did not answer. The decision may not have been made; the dialog closes \
+                     if it was."
                         .to_owned(),
                 );
             }

@@ -82,7 +82,7 @@ enum Judged {
     /// A stop of this turn, from a link that may stop.
     Stop(u64, String),
     /// An answer to an offered dialog, from a control link that may decide.
-    Decide(DecideBody),
+    Decide(DecideBody, String),
 }
 
 fn facts(admitted: &Admitted) -> GrantFacts {
@@ -148,7 +148,11 @@ impl Inner {
                             Ok(admitted)
                                 if admitted.role == Role::Control && admitted.options.dialogs =>
                             {
-                                Judged::Decide(body)
+                                let host = rows
+                                    .iter()
+                                    .find(|row| row.peer == who)
+                                    .map_or_else(|| who.to_string(), |row| row.alias.clone());
+                                Judged::Decide(body, host)
                             }
                             Ok(_) => Judged::Done(ShareReply::Refused(ShareRefusal::NotPermitted)),
                             Err(refusal) => Judged::Done(ShareReply::Refused(refusal)),
@@ -195,12 +199,17 @@ impl Inner {
                 }
             }
             Some(Judged::Stop(turn, host)) => self.stop_guest_turn(turn, &host).await,
-            Some(Judged::Decide(body)) => self.decide(body).await,
+            Some(Judged::Decide(body, host)) => self.decide(body, &host).await,
             Some(Judged::Resumed(admitted, cursor)) => {
                 match self.advance(from, admitted.link, cursor, true).await {
                     Ok(()) => {
                         if admitted.role == Role::Control {
                             self.send_turns(vec![(from.clone(), admitted.link)]);
+                        }
+                        if admitted.role == Role::Control && admitted.options.dialogs {
+                            self.resend_dialogs(from, admitted.link);
+                        } else {
+                            self.send_counts_to(from, admitted.link);
                         }
                         ShareReply::Granted(facts(&admitted))
                     }

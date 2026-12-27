@@ -40,15 +40,25 @@ SIZES = [(80, 24), (60, 16)]
 IDS = ["80x24", "60x16"]
 
 
+def _prose(screen):
+    """The words on a screen, without the frame and the line breaks."""
+    return " ".join(screen.replace("│", " ").split())
+
+
 def _mint_dialogs_link(tui, evidence, name):
     """srv's door: `d` chooses the dialogs option, the first `w` says what a control link does,
     the second mints it; the link is read off the screen."""
     _open_door(tui)
     tui.send("d")
     chosen = _says(tui, "may answer ordinary dialogs: yes", "the dialogs option chosen", 30)
+    flat = _prose(chosen)
+    # The door says what the option shows and allows, and does not say inputs are never shared.
+    assert "exact input of each ordinary call" in flat, flat
+    assert "never tool inputs" not in flat and "never shared" not in flat, flat
     (evidence / f"{name}.dialogs-chosen.screen.txt").write_text(chosen)
     tui.send("w")
-    _says(tui, "Press w again to mint it", "the control disclosure", 30)
+    armed = _says(tui, "Press w again to mint it", "the control disclosure", 30)
+    assert "a later turn raises after something it said" in _prose(armed), armed
     tui.send("w")
     screen = _says(tui, "It is shown once", "the minted link", 45)
     rows = [line.strip().strip("│").strip() for line in screen.splitlines() if "│" in line]
@@ -116,7 +126,7 @@ class Dialogs:
 
 def _told(tui, text, what, timeout=60):
     """The words, wherever they stand on the screen, in any case."""
-    return _wait(lambda: _screen_of(tui) if text in " ".join(_screen_of(tui).split()).lower() else None,
+    return _wait(lambda: _screen_of(tui) if text in _prose(_screen_of(tui)).lower() else None,
                  what, timeout)
 
 
@@ -164,6 +174,17 @@ def test_allow_once_runs_the_call_once_and_the_next_call_asks_again_and_deny_doe
         _press_until(watch.srv, "\x1b", lambda screen: "Decision:" not in screen,
                      "srv's writer closing its stale cards")
         _says(watch.srv, "That was everything.", "srv's agent finishing", 90)
+        # A decision made from another host is never silent on srv: its transcript says which
+        # link decided which tool.
+        screen = _screen_of(watch.srv)
+        for _ in range(3):
+            if "link allowed write once." in _prose(screen).lower():
+                break
+            watch.srv.send("\x1b[A")
+            time.sleep(0.3)
+            screen = _screen_of(watch.srv)
+        told = _told(watch.srv, "link allowed write once.", "srv told which link allowed the call", 30)
+        (evidence / "srv.allowed-notice.screen.txt").write_text(told)
         time.sleep(1.5)
         assert (run.srv.ws / "first.txt").exists()
         assert not (run.srv.ws / "second.txt").exists(), "a denied call ran"
@@ -238,6 +259,8 @@ def test_a_finite_question_is_answered_by_choice_and_srvs_model_gets_the_label(
         watch = Dialogs(run, evidence)
         watch.ask_srv_agent()
         card = watch.card_on_hq(words="Which environment?", what="hq's question card")
+        waiting = _told(watch.srv, "the agent's question waits for", "srv told the turn waits on hq", 60)
+        (evidence / "srv.question-waits.screen.txt").write_text(waiting)
         (evidence / "hq.question.screen.txt").write_text(card)
         flat = _flat_of(card)
         assert "Development" in flat and "Production" in flat
@@ -248,6 +271,7 @@ def test_a_finite_question_is_answered_by_choice_and_srvs_model_gets_the_label(
         _press_until(watch.hq, "\r", lambda screen: "[Enter] Choose" not in " ".join(screen.split()),
                      "hq answering the question")
         _told(watch.hq, "you answered the question (control link)", "the toast", 60)
+        _told(watch.srv, "link answered the agent's question.", "srv told who answered", 60)
         _says(watch.srv, "Using production.", "srv's agent got the label", 90)
         rows = _model_calls(evidence, "srv")
         assert len(rows) == 2, rows
