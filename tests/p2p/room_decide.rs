@@ -657,6 +657,39 @@ fn keep_both(a: &VerifiedEntry, b: &VerifiedEntry) -> RoomAction {
     }
 }
 
+/// A decision that arrives while the hosts are live wakes no agent: not the author of either
+/// side of the pair, and not any holder.
+#[tokio::test]
+async fn live_decision_wakes_nobody() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let (world, pair) = conflict_world();
+        let hosts = converged(&world).await;
+        let (mina_told, joon_told) = (listen(&hosts.1), listen(&hosts.2));
+        hosts
+            .0
+            .host
+            .apply(&lease(), "session-kira", keep_both(&pair.a, &pair.b))
+            .expect("the creator decides");
+        quiesce(&hosts_of(&hosts)).await;
+        for host in hosts_of(&hosts) {
+            assert!(
+                matches!(
+                    conflict_states(host, &world.room)[0].2,
+                    ConflictState::Resolved { .. }
+                ),
+                "the decision arrived live on every host"
+            );
+        }
+        assert!(
+            mina_told.0.lock().is_empty() && joon_told.0.lock().is_empty(),
+            "a decision wakes nobody"
+        );
+        stop3(hosts).await;
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
 /// A member's signed decision is void on every host, and its own host refuses before signing.
 #[tokio::test]
 async fn member_decision_void() {
