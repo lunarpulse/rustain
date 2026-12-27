@@ -88,6 +88,7 @@ pub(super) fn links(
     projection: &Projection,
     me: &PeerId,
     item: &EntryHash,
+    product: Product,
     pair: Option<(EntryHash, EntryHash)>,
 ) -> Result<(Option<EntryHash>, Vec<EntryHash>), RoomRefusal> {
     let decides =
@@ -98,16 +99,24 @@ pub(super) fn links(
             Some(_) => Err(RoomRefusal::EntryRefused),
         };
     }
+    // Like for like: a position replaces a position and work replaces work, and a candidate
+    // replaces nothing of the pair it resolves (both originals stay live for the decision).
+    let named = pair.map(|(first, second)| (first.min(second), first.max(second)));
     let supersedes = projection
         .contributions()
         .iter()
         .rev()
-        .find(|found| found.live && found.author == *me && found.item == *item)
+        .find(|found| {
+            found.live
+                && found.author == *me
+                && found.item == *item
+                && (found.product == Product::Position) == (product == Product::Position)
+                && named.is_none_or(|(a, b)| found.entry != a && found.entry != b)
+        })
         .map(|found| found.entry);
-    let Some((first, second)) = pair else {
+    let Some((a, b)) = named else {
         return Ok((supersedes, Vec::new()));
     };
-    let (a, b) = (first.min(second), first.max(second));
     let open = projection
         .conflicts()
         .iter()
@@ -495,13 +504,14 @@ impl RoomHost {
                         return Err(RoomRefusal::NotNamedHere.into());
                     }
                 }
+                // Refused before the body is kept: a refusal leaves no file behind.
+                let (supersedes, resolves) = links(&projection, me, item, *kind_of, *resolves)?;
                 // The body is kept under its hash before the marker exists, so that the first
                 // member to read the marker can be served.
                 let kept = self.keep_body(store.room(), &read.bytes)?;
                 if kept != read.content_hash {
                     return Err(RoomRefusal::ArtifactUnreadable.into());
                 }
-                let (supersedes, resolves) = links(&projection, me, item, *resolves)?;
                 let body = ContributionBody {
                     item: *item,
                     content_hash: read.content_hash,

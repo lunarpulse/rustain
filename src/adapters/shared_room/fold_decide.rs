@@ -796,18 +796,9 @@ impl<'w> State<'w> {
                 .map(|&node| past.graph.hash(node))
                 .min()
         };
-        let found = conflict_pairs_capped(&facts, MAX_CONFLICTS, |first, second| {
-            match (by_entry.get(first), by_entry.get(second)) {
-                (Some(first), Some(second)) => {
-                    resolution_of(first, second) || resolution_of(second, first)
-                }
-                _ => false,
-            }
-        });
-        decided.conflicts_more = found.more;
-        for (a, b) in found.pairs {
+        let state_of = |a: EntryHash, b: EntryHash| -> ConflictState {
             let live = |member: &EntryHash| by_entry.get(member).is_some_and(|found| found.live);
-            let state = if let Some(by) = [a, b]
+            if let Some(by) = [a, b]
                 .iter()
                 .filter(|member| !live(member))
                 .find_map(|member| broken_by(member, [a, b]))
@@ -833,9 +824,44 @@ impl<'w> State<'w> {
                 ConflictState::Candidate { resolution }
             } else {
                 ConflictState::Undecided
-            };
-            decided.conflicts.push(Conflict { a, b, state });
+            }
+        };
+        let resolves_each_other = |first: &EntryHash, second: &EntryHash| match (
+            by_entry.get(first),
+            by_entry.get(second),
+        ) {
+            (Some(first), Some(second)) => {
+                resolution_of(first, second) || resolution_of(second, first)
+            }
+            _ => false,
+        };
+        // Open pairs first, then resolved, then withdrawn: the places go to what still needs
+        // a decision, and only open pairs are counted past the bound.
+        let class = |state: &ConflictState| match state {
+            ConflictState::Undecided | ConflictState::Candidate { .. } => 0,
+            ConflictState::Resolved { .. } => 1,
+            ConflictState::Withdrawn { .. } => 2,
+        };
+        let mut kept: Vec<Conflict> = Vec::new();
+        for wanted in 0..3 {
+            let room = MAX_CONFLICTS - kept.len();
+            if room == 0 && wanted > 0 {
+                break;
+            }
+            let found = conflict_pairs_capped(&facts, room, |first, second| {
+                resolves_each_other(first, second) || class(&state_of(*first, *second)) != wanted
+            });
+            if wanted == 0 {
+                decided.conflicts_more = found.more;
+            }
+            kept.extend(found.pairs.into_iter().map(|(a, b)| Conflict {
+                a,
+                b,
+                state: state_of(a, b),
+            }));
         }
+        kept.sort_by_key(|found| (found.a, found.b));
+        decided.conflicts = kept;
     }
 
     fn disagreements(

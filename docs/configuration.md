@@ -930,7 +930,7 @@ holders of the items it names, through the same rules that wake an agent that is
 - **Conflict.** Two contributions of different items that name the same file of one repository
   conflict as soon as the second marker arrives; no body is needed. Both are marked
   `conflicting` on every member's screen. The card offers *Keep both*, and *Accept* only when a
-  contribution names both in `resolves`. Nothing is chosen for you: a row is chosen with
+  contribution names both in `resolves`: the agent's `contribute` call takes a `conflict` list of the two contribution labels the room shows, and the host checks that they are an open conflict of the item. A fix replaces the agent's own earlier contribution of the same kind (a position never replaces work); a candidate replaces nothing of the pair it resolves. A room lists at most 100 conflicts (open ones first) and raises 10 cards at once; the rest is counted in one notice. Nothing is chosen for you: a row is chosen with
   `Space` and decided with `y`; `Esc` is Later and writes nothing. A decision names the one who
   made it, and when two were made apart the creator's stands, between co-operators the lower
   hash, and the other says `Superseded by Kira (creator).`

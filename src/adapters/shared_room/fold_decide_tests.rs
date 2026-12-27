@@ -1536,22 +1536,26 @@ fn the_host_links_a_fix_to_the_authors_own_contribution_and_to_an_open_pair() {
     let (a, b) = (s.cx.hash().min(s.cy.hash()), s.cx.hash().max(s.cy.hash()));
     let projection = s.project_with(&[]);
 
-    let (supersedes, resolves) =
-        links(&projection, &mina, &item, Some((b, a))).expect("an open pair of this item");
-    assert_eq!(
-        supersedes,
-        Some(s.cx.hash()),
-        "the fix replaces her own contribution"
-    );
+    let (supersedes, resolves) = links(&projection, &mina, &item, Product::Patch, Some((b, a)))
+        .expect("an open pair of this item");
+    assert_eq!(supersedes, None, "a candidate replaces nothing of its pair");
     assert_eq!(resolves, vec![a, b], "the pair is written lowest first");
-    let (supersedes, resolves) = links(&projection, &mina, &item, None).expect("a plain fix");
+    // Work replaces work, a position replaces no work.
+    let (patch_after, _) = links(&projection, &mina, &item, Product::Patch, None).expect("a fix");
+    assert_eq!(patch_after, Some(s.cx.hash()));
+    let (position_after, _) =
+        links(&projection, &mina, &item, Product::Position, None).expect("a position");
+    assert_eq!(position_after, None, "a position never replaces her patch");
+    let (supersedes, resolves) =
+        links(&projection, &mina, &item, Product::Patch, None).expect("a plain fix");
     assert_eq!((supersedes, resolves), (Some(s.cx.hash()), Vec::new()));
     // Another member's contribution is never replaced.
-    let (supersedes, _) = links(&projection, &mina, &other, None).expect("no contribution of hers");
+    let (supersedes, _) =
+        links(&projection, &mina, &other, Product::Patch, None).expect("no contribution of hers");
     assert_eq!(supersedes, None);
     // A pair the room does not show is unknown; an item of neither contribution is refused.
     assert_eq!(
-        links(&projection, &mina, &item, Some((a, a))),
+        links(&projection, &mina, &item, Product::Patch, Some((a, a))),
         Err(super::RoomRefusal::UnknownEntry)
     );
     assert_eq!(
@@ -1559,6 +1563,7 @@ fn the_host_links_a_fix_to_the_authors_own_contribution_and_to_an_open_pair() {
             &projection,
             &mina,
             &s.x.hash(),
+            Product::Patch,
             Some((hash_of(0xaa), hash_of(0xbb)))
         ),
         Err(super::RoomRefusal::UnknownEntry)
@@ -1572,11 +1577,80 @@ fn the_host_links_a_fix_to_the_authors_own_contribution_and_to_an_open_pair() {
     );
     let decided = s.project_with(&[&keep]);
     assert_eq!(
-        links(&decided, &mina, &item, Some((a, b))),
+        links(&decided, &mina, &item, Product::Patch, Some((a, b))),
         Err(super::RoomRefusal::EntryRefused)
     );
 }
 
 fn hash_of(seed: u8) -> EntryHash {
     EntryHash::from_hash(super::Hash32::of(&[seed]))
+}
+
+/// Eleven fixes on each of two items leave 121 pairs ever and one open: the open pair is listed
+/// and decidable in every arrival order, and nothing open is counted as left out.
+#[test]
+fn the_open_pair_is_kept_when_closed_ones_fill_the_bound() {
+    let mut s = Scene::new();
+    let (mut mina_last, mut lena_last) = (s.cx.clone(), s.cy.clone());
+    let mut more = Vec::new();
+    for round in 0..11 {
+        let mut marker = contribution(&s.x, Product::Patch, &format!("m{round}"), Some(&mina_last));
+        marker.touches = vec!["src/lib.rs".to_owned()];
+        let next = by_agent(
+            &mut s.w.mina,
+            &[],
+            Kind::Contribution,
+            contribution_body(&marker),
+        );
+        mina_last = next.clone();
+        more.push(next);
+        let marker = contribution(&s.y, Product::Patch, &format!("l{round}"), Some(&lena_last));
+        let next = by_agent(
+            &mut s.w.lena,
+            &[],
+            Kind::Contribution,
+            contribution_body(&marker),
+        );
+        lena_last = next.clone();
+        more.push(next);
+    }
+    let refs: Vec<&VerifiedEntry> = more.iter().collect();
+    let projection = s.project_with(&refs);
+    let (low, high) = (
+        mina_last.hash().min(lena_last.hash()),
+        mina_last.hash().max(lena_last.hash()),
+    );
+    let open: Vec<_> = projection
+        .conflicts()
+        .iter()
+        .filter(|found| found.state == ConflictState::Undecided)
+        .collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!((open[0].a, open[0].b), (low, high));
+    assert_eq!(
+        projection.conflicts().len(),
+        100,
+        "closed pairs fill the rest"
+    );
+    assert_eq!(
+        projection.conflicts_more(),
+        0,
+        "only open pairs are counted as left out"
+    );
+    let mut reversed = refs.clone();
+    reversed.reverse();
+    assert_eq!(
+        s.project_with(&reversed).conflicts(),
+        projection.conflicts()
+    );
+    // The host takes the decision about it (the fold finds it).
+    let keep = by_operator(
+        &mut s.w.kira,
+        &[&mina_last, &lena_last],
+        Kind::Decision,
+        decision_body(conflict_target(&mina_last, &lena_last), Outcome::KeepBoth),
+    );
+    let mut all = refs.clone();
+    all.push(&keep);
+    assert_eq!(status(&s.project_with(&all), &keep), valid());
 }

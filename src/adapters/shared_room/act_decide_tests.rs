@@ -682,3 +682,68 @@ async fn the_conflict_a_contribution_resolves_is_checked_by_the_host() {
     // Nothing was written by the refused calls.
     assert_eq!(rig.view().contributions.len(), 2);
 }
+
+/// A revision number that cannot count higher is not continued: the agent starts a new lineage
+/// instead of building the same revision again.
+#[test]
+fn an_exhausted_revision_number_starts_a_new_lineage() {
+    use super::act_bundle::next_revision_after;
+    assert_eq!(next_revision_after(u32::MAX, false), None);
+    assert_eq!(next_revision_after(3, false), Some(4));
+    assert_eq!(next_revision_after(3, true), None);
+}
+
+/// The host supersedes like for like: a position after a report leaves the report live, and a
+/// report after a position leaves the position (a disagreement does not vanish unseen).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_position_and_a_work_product_never_replace_each_other() {
+    let rig = rig_at(6);
+    let first = contributed(&rig, "Write it").await;
+    let tool = WorkTool::new();
+    assert!(tool.bind_host(Arc::clone(&rig.host)));
+    let label = rig
+        .view()
+        .items
+        .into_iter()
+        .find(|item| item.entry == first.item)
+        .expect("shown")
+        .label;
+    let send = |product: &'static str| {
+        let tool = &tool;
+        let label = label.clone();
+        async move {
+            call(
+                tool,
+                serde_json::json!({
+                    "action": "contribute", "item": label, "artifact": artifact(),
+                    "summary": product, "product": product,
+                }),
+            )
+            .await;
+        }
+    };
+    send("position").await;
+    let view = rig.view();
+    assert!(
+        view.contributions.iter().all(|found| !found.earlier),
+        "a position replaced no work"
+    );
+    send("report").await;
+    let view = rig.view();
+    let position = view
+        .contributions
+        .iter()
+        .find(|found| found.product == crate::adapters::shared_room::Product::Position)
+        .expect("the position is still shown");
+    assert!(!position.earlier, "work replaced no position");
+    let work: Vec<_> = view
+        .contributions
+        .iter()
+        .filter(|found| found.product != crate::adapters::shared_room::Product::Position)
+        .collect();
+    assert_eq!(
+        work.iter().filter(|found| found.earlier).count(),
+        1,
+        "the report replaced the report"
+    );
+}

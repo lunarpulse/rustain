@@ -27,8 +27,8 @@ pub struct Facts<'a> {
 /// the square of them (everywhere: fold time, the projection, the view, the queue).
 pub const MAX_CONFLICTS: usize = 100;
 
-/// How many pairs past [`MAX_CONFLICTS`] are counted: the count stops here (and reads "at
-/// least" beyond it), so counting is bounded as well.
+/// How many pairs a scan looks at: it stops here (and the count reads "at least" beyond it),
+/// so the work is bounded as well.
 pub const MORE_LIMIT: usize = 100_000;
 
 /// The pairs kept, in ascending order, and how many more there were (exact up to
@@ -76,6 +76,7 @@ pub fn conflict_pairs_capped(
     }
     let mut kept = Vec::new();
     let mut more = 0;
+    let mut scanned = 0usize;
     for (index, lower) in sorted.iter().enumerate() {
         let mut partners = BTreeSet::new();
         for path in lower.touches.iter().collect::<BTreeSet<_>>() {
@@ -91,6 +92,11 @@ pub fn conflict_pairs_capped(
             );
         }
         for other in partners {
+            // Every pair looked at counts, kept, counted or left out: the scan is bounded too.
+            scanned += 1;
+            if scanned >= MORE_LIMIT {
+                return Pairs { pairs: kept, more };
+            }
             if excluded(&lower.entry, &sorted[other].entry) {
                 continue;
             }

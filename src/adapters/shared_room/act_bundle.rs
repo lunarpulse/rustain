@@ -70,9 +70,17 @@ fn next_revision(projection: &Projection, me: &PeerId) -> (Option<EntryHash>, u3
         .filter(|bundle| bundle.lineage == mine.lineage)
         .min_by_key(|bundle| (std::cmp::Reverse(bundle.revision), bundle.entry))
         .unwrap_or(mine);
-    if matches!(latest.state, BundleState::Accepted { .. }) {
-        (None, 1)
-    } else {
-        (Some(latest.lineage), latest.revision.saturating_add(1))
+    match next_revision_after(
+        latest.revision,
+        matches!(latest.state, BundleState::Accepted { .. }),
+    ) {
+        Some(next) => (Some(latest.lineage), next),
+        None => (None, 1),
     }
+}
+
+/// The revision after `latest`, or `None` for a new lineage: an accepted lineage is done, and one
+/// that cannot count higher is not continued.
+pub(super) fn next_revision_after(latest: u32, accepted: bool) -> Option<u32> {
+    latest.checked_add(1).filter(|_| !accepted)
 }
