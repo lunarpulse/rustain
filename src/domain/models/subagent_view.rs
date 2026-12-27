@@ -112,6 +112,103 @@ impl AgentRowView {
     }
 }
 
+/// What one local child's own operations used (Story 26.5, AC2). Measured spend is what
+/// settled operations established; a reservation held for work in flight is never in it. An
+/// operation charged its whole reservation because its usage was unknown is reported apart, as
+/// a charge against the allowance, never as a measurement. Descendants are not included, so a
+/// roster's rows can be summed without counting a nested child twice. No field is a guess:
+/// absent usage is `Default`, and a missing price is [`CostReading::Unpriced`], never zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildUsage {
+    pub measured: MeasuredUsage,
+    pub inconclusive: InconclusiveCharge,
+    pub limits: EffectiveLimits,
+}
+
+/// Settled operations whose usage was established.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredUsage {
+    pub operations: u32,
+    /// Input, output and cache tokens of those operations.
+    pub tokens: u64,
+    pub cost: CostReading,
+}
+
+/// What the measured operations cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CostReading {
+    /// Nothing was measured, so there is no cost to state.
+    #[default]
+    None,
+    /// Operations were measured but no usable price applied to any of them.
+    Unpriced,
+    /// Every measured operation was priced.
+    Known { micros: u64 },
+    /// Some measured operations had no price: the micro-dollars are a lower bound.
+    AtLeast { micros: u64 },
+}
+
+/// Operations charged their whole reservation because their usage was not established (an
+/// abandoned stream, a missing counter, a failed open, a dropped attempt), plus the reserved
+/// cost of a measured operation whose price could not be applied. Not a measurement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InconclusiveCharge {
+    pub operations: u32,
+    pub tokens: u64,
+    pub cost_micros: u64,
+}
+
+/// The allowance this child runs under, one field per unit; `None` is no cap in that unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveLimits {
+    pub tokens: Option<u64>,
+    pub cost_micros: Option<u64>,
+}
+
+/// One terminal attempt: its agent id and the order in which the tree saw it end. An id that
+/// is reused by a later attempt that also fails is a different key, so settling one never
+/// settles the other. Minted only by the node tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttemptKey {
+    agent_id: AgentId,
+    ordinal: u64,
+}
+
+impl AttemptKey {
+    pub(crate) fn new(agent_id: AgentId, ordinal: u64) -> Self {
+        Self { agent_id, ordinal }
+    }
+
+    #[must_use]
+    pub fn agent_id(&self) -> &AgentId {
+        &self.agent_id
+    }
+
+    pub(crate) fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+}
+
+/// Whose inspection settles an attempt's cue: one operator in one session. The same attempt
+/// is still unsettled for another scope.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InspectionScope {
+    pub session: String,
+    pub operator: String,
+}
+
+/// A failed attempt as the roster keeps it after its parent may be gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalAttempt {
+    pub key: AttemptKey,
+    pub row: AgentRowView,
+    /// The usage retained with the attempt, when its child had an allowance.
+    pub usage: Option<ChildUsage>,
+    /// Its parent is no longer running: it finished, or the node is gone.
+    pub parent_finished: bool,
+}
+
 /// The permitted counts of a daemon's roster: all a read-only mirror is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterCounts {

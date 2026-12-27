@@ -50,6 +50,11 @@ pub mod mcp_admission;
 mod pidfile;
 #[cfg(all(unix, feature = "p2p"))]
 mod room_compose;
+// Story 26.5 (U2): the roster-status host. Inert until the wiring units bind it to the
+// ingress and a sender loop; nothing in the default composition constructs it.
+#[cfg(unix)]
+#[allow(dead_code)]
+mod roster_status;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;
 #[cfg(all(unix, feature = "p2p"))]

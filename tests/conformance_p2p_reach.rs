@@ -839,11 +839,13 @@ fn exactly_one_production_caller_reaches_send_to() {
         callers,
         vec![
             "src/adapters/rap/conversation.rs".to_owned(),
+            "src/adapters/rap/roster_status.rs".to_owned(),
             "src/adapters/share/lane.rs".to_owned(),
             "src/infrastructure/runtime/peer_bridge.rs".to_owned(),
         ],
-        "the peer transport has exactly three production callers: `peer ping`, the \
-         conversation sender link (26.3) and the share lane (26.4)"
+        "the peer transport has exactly four production callers: `peer ping`, the \
+         conversation sender link (26.3), the share lane (26.4) and the roster status \
+         lane (26.5)"
     );
 }
 

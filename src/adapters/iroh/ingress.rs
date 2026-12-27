@@ -13,7 +13,8 @@ use super::IrohPeerTransport;
 use crate::adapters::peer_authority;
 use crate::adapters::rap::{
     ConversationWire, FrameSettlement, PeerDeliveryError, ReplayReservation, ReplayWindow, Settle,
-    VerifiedPeerFrameHandler, VerifyError, verify_envelope_reserved,
+    StatusDoor, StatusRefusal, StatusReply, VerifiedPeerFrameHandler, VerifyError, read_status,
+    verify_envelope_reserved,
 };
 use crate::adapters::share::door::{ShareDoor, read_share};
 use crate::adapters::share::{ShareRefusal, ShareReply};
@@ -92,6 +93,9 @@ pub struct IrohPeerIngress {
     /// The guest-link front door (Story 26.4). Empty by default: with nothing bound a share
     /// frame is refused exactly like a kind this build has never heard of.
     shares: std::sync::OnceLock<ShareFrontDoor>,
+    /// The roster-status front door (Story 26.5). Empty by default: with nothing bound a status
+    /// frame is refused exactly like a kind this build has never heard of.
+    status: std::sync::OnceLock<StatusFrontDoor>,
     /// Set while a rebuild of the room authority's member hint runs on a blocking thread.
     hint_refreshing: std::sync::atomic::AtomicBool,
 }
@@ -109,6 +113,13 @@ struct RoomFrontDoor {
 struct ShareFrontDoor {
     local: PeerId,
     door: Arc<dyn ShareDoor>,
+}
+
+/// What ingress needs to dispatch a status frame: this host's own identity for the signed
+/// destination, and the door that judges and serves it.
+struct StatusFrontDoor {
+    local: PeerId,
+    door: Arc<dyn StatusDoor>,
 }
 
 /// One peer's worker and how it was admitted.
@@ -245,6 +256,7 @@ impl IrohPeerIngress {
             conversation: std::sync::OnceLock::new(),
             rooms: std::sync::OnceLock::new(),
             shares: std::sync::OnceLock::new(),
+            status: std::sync::OnceLock::new(),
             hint_refreshing: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -255,6 +267,14 @@ impl IrohPeerIngress {
     /// frame is refused like any other kind this ingress does not carry.
     pub fn bind_shares(&self, local: PeerId, door: Arc<dyn ShareDoor>) -> bool {
         self.shares.set(ShareFrontDoor { local, door }).is_ok()
+    }
+
+    /// Bind the roster-status front door. `local` is this host's own `PeerId`: a status frame's
+    /// signed destination must be it. Single-shot: a second binding is refused, never swapped
+    /// in. Nothing in the default composition calls this, and with status unbound a status
+    /// frame is refused like any other kind this ingress does not carry.
+    pub fn bind_status(&self, local: PeerId, door: Arc<dyn StatusDoor>) -> bool {
+        self.status.set(StatusFrontDoor { local, door }).is_ok()
     }
 
     /// Bind the shared-room front door. `local` is this host's own `PeerId`: a room frame's
@@ -687,6 +707,15 @@ impl IrohPeerIngress {
             return self.admit_share(door, frame).await;
         }
 
+        // A status frame goes to the roster-status door, and only from a paired peer, like a
+        // share frame: a sender that is not paired meets the allowlist refusal below.
+        if frame.envelope.header.kind == MessageKind::Status
+            && let Some(door) = self.status.get()
+            && matches!(verdict, PeerDialVerdict::Admit)
+        {
+            return self.admit_status(door, frame).await;
+        }
+
         match verdict {
             PeerDialVerdict::Admit => {}
             PeerDialVerdict::Refuse(reason) => return Err(refusal_error(reason).into()),
@@ -823,6 +852,41 @@ impl IrohPeerIngress {
         let reply = match read_share(&frame.envelope, &door.local) {
             Err(refusal) => ShareReply::Refused(refusal),
             Ok(_) if !door.door.enabled().await => ShareReply::Refused(ShareRefusal::Off),
+            Ok(read) => door.door.handle(&frame.peer_id, read).await,
+        };
+        let committed = self.replay.lock().await.commit(reservation);
+        debug_assert!(committed, "owned replay reservation must still be pending");
+        Ok(Admitted {
+            sequence,
+            answer: Some(reply.token()),
+        })
+    }
+
+    /// Admit one frame of `MessageKind::Status` from a paired peer, in this order and no other:
+    /// the envelope signature and that its signer is the connection's endpoint, the replay
+    /// window, the strict decode with the signed destination, the live switch, then the door's
+    /// judgment on fresh state. As for a share frame, the feed position is spent once the
+    /// envelope is verified, whatever the door says; the sender hears the door's answer.
+    async fn admit_status(
+        &self,
+        door: &StatusFrontDoor,
+        frame: InboundFrame,
+    ) -> Result<Admitted, PeerIngressError> {
+        if frame.envelope.signer.peer_id != frame.peer_id {
+            return Err(PeerTransportError::SignatureInvalid(
+                "envelope signer does not match the transport endpoint".to_owned(),
+            )
+            .into());
+        }
+        let reservation = {
+            let mut replay = self.replay.lock().await;
+            verify_envelope_reserved(&frame.envelope, (self.now)(), &mut replay)
+                .map_err(verification_error)?
+        };
+        let sequence = frame.envelope.header.sequence;
+        let reply = match read_status(&frame.envelope, &door.local) {
+            Err(refusal) => StatusReply::Refused(refusal),
+            Ok(_) if !door.door.enabled().await => StatusReply::Refused(StatusRefusal::Off),
             Ok(read) => door.door.handle(&frame.peer_id, read).await,
         };
         let committed = self.replay.lock().await.commit(reservation);
