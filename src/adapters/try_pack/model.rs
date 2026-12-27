@@ -14,9 +14,10 @@ pub const SCENE_VERSION: u32 = 1;
 pub const MAX_SCENE_ID: u8 = 99;
 /// Longest wait a step may request. A wait is a positive number of milliseconds up to this.
 pub const MAX_TIMEOUT_MS: u64 = 30_000;
-/// Closed set of key names an `input` step may press. Navigation and submit only:
-/// no letter, no `esc`, nothing that can answer a decision.
-pub const ALLOWED_KEYS: [&str; 13] = [
+/// Closed set of key names an `input` step may press. Navigation, submit and `esc` (which
+/// closes a frame and sets a card aside for later): no letter, nothing that can answer a
+/// decision.
+pub const ALLOWED_KEYS: [&str; 14] = [
     "enter",
     "tab",
     "shift_tab",
@@ -30,6 +31,7 @@ pub const ALLOWED_KEYS: [&str; 13] = [
     "end",
     "ctrl_x_enter",
     "ctrl_x_j",
+    "esc",
 ];
 /// Every `await` kind, in the order of the ADR's operation table.
 pub const AWAIT_KINDS: [&str; 10] = [
