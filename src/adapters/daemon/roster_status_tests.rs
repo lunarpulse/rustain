@@ -808,7 +808,8 @@ async fn the_door_serves_a_paired_opted_in_peer_and_is_off_for_everyone_else() {
     );
     assert_eq!(
         door.handle(&peer(9), subscribe(5)).await,
-        StatusReply::Refused(StatusRefusal::NotPermitted)
+        StatusReply::Refused(StatusRefusal::Off),
+        "a peer with no grant of its own is told `off`, not that others are permitted"
     );
     let end = StatusFrame {
         to: peer(1),
@@ -823,5 +824,113 @@ async fn the_door_serves_a_paired_opted_in_peer_and_is_off_for_everyone_else() {
     assert!(
         !door.enabled().await,
         "off when the owner has opted nothing in"
+    );
+}
+
+fn scope(rig: &Rig, epoch: u64) -> StatusScope {
+    StatusScope {
+        session: rig.s.clone(),
+        epoch,
+        cost: false,
+    }
+}
+
+fn snapshot_seq(reply: StatusReply) -> u64 {
+    match reply {
+        StatusReply::Snapshot(snapshot) => snapshot.seq,
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_subscription_made_again_never_numbers_backwards() {
+    let rig = rig(false, false);
+    rig.reporter
+        .publish(rig.s.clone(), 1, summary(StatusState::Working, None));
+    let first = snapshot_seq(rig.reporter.subscribe(&rig.c, &scope(&rig, 1), at(1)));
+    let renewal = snapshot_seq(rig.reporter.subscribe(&rig.c, &scope(&rig, 1), at(2)));
+    let remade = snapshot_seq(rig.reporter.subscribe(&rig.c, &scope(&rig, 2), at(3)));
+    assert!(
+        first < renewal && renewal < remade,
+        "{first} {renewal} {remade}"
+    );
+}
+
+#[test]
+fn a_report_overtaken_by_a_renewals_snapshot_is_sent_again_and_the_row_catches_up() {
+    let mut rig = rig(false, false);
+    let s = rig.s.clone();
+    rig.reporter
+        .publish(s.clone(), 1, summary(StatusState::Working, None));
+    rig.pump(at(1));
+    // The session blocks; the report is made but delayed behind other frames.
+    let waiting = summary(StatusState::Blocked, Some(StatusReason::Permission));
+    rig.reporter.publish(s.clone(), 1, waiting);
+    let delayed = rig.queued_report(at(2));
+    // Meanwhile the collector's renewal is answered, and holds the newer snapshot.
+    rig.pump(at(12));
+    assert_eq!(rig.live(at(12)), waiting);
+    // The delayed report arrives: refused as old, and the reporter keeps the subscription.
+    let reply = rig.deliver(StatusOp::Report(delayed), at(12));
+    assert_eq!(reply, StatusReply::Refused(StatusRefusal::Stale));
+    // The next state change reaches the collector: the row is not frozen on the snapshot.
+    let done = summary(StatusState::Finished, None);
+    rig.reporter.publish(s, 1, done);
+    rig.pump(at(13));
+    assert_eq!(rig.live(at(13)), done);
+}
+
+#[test]
+fn a_price_the_collector_no_longer_allows_goes_with_the_next_tick_not_the_next_snapshot() {
+    let mut rig = rig(true, true);
+    let s = rig.s.clone();
+    rig.reporter
+        .publish(s, 1, priced(Some(420_000), Some(2_000_000)));
+    rig.pump(at(1));
+    assert_eq!(rig.live(at(1)).spend, Some(420_000), "priced while allowed");
+    rig.collector_ground.policy.lock().collect[0].cost = false;
+    let _ = rig.collector.due(at(2));
+    let held = rig.live(at(2));
+    assert_eq!(
+        (held.spend, held.allowance),
+        (None, None),
+        "withdrawn at once; the agent stays"
+    );
+    assert_eq!(held.state, StatusState::Working);
+}
+
+#[tokio::test]
+async fn a_peer_with_no_grant_of_its_own_cannot_tell_whether_status_is_on_for_others() {
+    let rig = rig(false, false);
+    let s = rig.s.clone();
+    rig.reporter
+        .publish(s.clone(), 1, summary(StatusState::Working, None));
+    let door = StatusService::new(Arc::new(rig.reporter), Arc::new(FixedClock(at(1))));
+    let frame = |to: u8| StatusFrame {
+        to: peer(to),
+        op: StatusOp::Subscribe(StatusScope {
+            session: s.clone(),
+            epoch: 1,
+            cost: false,
+        }),
+    };
+    // Nobody is granted this session but `c`: another peer is told what it would be told if
+    // nothing at all were set.
+    assert_eq!(
+        door.handle(&peer(9), frame(1)).await,
+        StatusReply::Refused(StatusRefusal::Off)
+    );
+    // A granted peer asking for a session it has no grant for is a different answer.
+    let other = StatusFrame {
+        to: peer(1),
+        op: StatusOp::Subscribe(StatusScope {
+            session: session("elsewhere"),
+            epoch: 1,
+            cost: false,
+        }),
+    };
+    assert_eq!(
+        door.handle(&rig.c, other).await,
+        StatusReply::Refused(StatusRefusal::NotPermitted)
     );
 }

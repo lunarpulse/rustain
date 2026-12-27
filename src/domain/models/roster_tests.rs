@@ -32,6 +32,7 @@ fn offer(peer: &str, offer: &str, since: i64) -> OfferFact {
         peer: peer.to_owned(),
         request_id: format!("req-{offer}"),
         offer_id: offer.to_owned(),
+        summary: String::new(),
         since: Some(since),
         generation: 1,
     }
@@ -65,7 +66,10 @@ fn a_blocked_status_alone_is_waiting_with_no_target_and_never_needs_you() {
     let row = &view.rows.as_ref().expect("rows")[0];
     assert_eq!(
         (row.group, row.status.as_str()),
-        (RosterGroup::Waiting, "blocked")
+        (
+            RosterGroup::Waiting,
+            "waiting for its operator: a permission (no control link)"
+        )
     );
     assert!(row.targets.is_empty(), "nothing to act on");
     assert_eq!(view.tally.needs_you, 0);
@@ -92,7 +96,7 @@ fn an_agent_with_two_asks_and_a_real_offer_counts_once_and_the_jump_visits_all_t
         .collect();
     assert_eq!(
         order,
-        ["ask|p1|a1", "ask|p1|a2", "offer|req-o1|o1"],
+        ["ask|2:p1|2:a1", "ask|2:p1|2:a2", "offer|6:req-o1|2:o1"],
         "oldest wait first"
     );
     let first = roster.next_target(None).cloned().expect("first");
@@ -101,7 +105,7 @@ fn an_agent_with_two_asks_and_a_real_offer_counts_once_and_the_jump_visits_all_t
     let wrapped = roster.next_target(Some(&third)).cloned().expect("wrapped");
     assert_eq!(
         (first.0.as_str(), second.0.as_str(), third.0.as_str()),
-        ("ask|p1|a1", "ask|p1|a2", "offer|req-o1|o1")
+        ("ask|2:p1|2:a1", "ask|2:p1|2:a2", "offer|6:req-o1|2:o1")
     );
     assert_eq!(wrapped, first);
 }
@@ -165,7 +169,7 @@ fn a_revoked_pairing_takes_its_row_and_every_target_with_it_but_not_others() {
     let view = roster.view(1, 2);
     let targets = view.targets.expect("targets");
     assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].key.0, "ask|p2|b1");
+    assert_eq!(targets[0].key.0, "ask|2:p2|2:b1");
     assert_eq!(view.tally.total, 1);
 }
 
@@ -179,7 +183,99 @@ fn a_stale_report_is_history_and_asks_for_nothing() {
     let view = roster.view(1, 1);
     let row = &view.rows.as_ref().expect("rows")[0];
     assert!(row.stale);
-    assert_eq!(row.group, RosterGroup::Finished);
+    assert_eq!(
+        row.group,
+        RosterGroup::Unreported,
+        "a last report of blocking is not a current wait, and not a finished agent"
+    );
+    assert_eq!(row.status, "unreachable (last report: blocked)");
+    assert_eq!(view.tally, RosterTally::default(), "counted in no group");
+}
+
+#[test]
+fn a_paired_host_that_never_reported_is_listed_below_the_groups_and_counted_in_none() {
+    let mut roster = RosterProjection::new();
+    roster.apply(event(1, SourceFacts::Pairs(vec![pair("p1"), pair("p2")])));
+    roster.apply(event(
+        1,
+        SourceFacts::Status(vec![status("p2", RemoteWord::Working)]),
+    ));
+    let view = roster.view(1, 1);
+    let rows = view.rows.as_ref().expect("rows");
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["p2-host", "p1-host"],
+        "the reporting host first, the silent one last"
+    );
+    assert_eq!(rows[1].status, "state not reported");
+    assert_eq!(
+        (view.tally.working, view.tally.finished, view.tally.total),
+        (1, 0, 1)
+    );
+}
+
+#[test]
+fn enter_on_a_quiet_paired_row_opens_its_conversation_and_an_ask_opens_that_ask() {
+    let mut roster = RosterProjection::new();
+    roster.apply(event(1, SourceFacts::Pairs(vec![pair("p1"), pair("p2")])));
+    roster.apply(event(1, SourceFacts::Asks(vec![ask("p2", "t/a1", 10)])));
+    let view = roster.view(1, 1);
+    let rows = view.rows.expect("rows");
+    let open = |label: &str| {
+        rows.iter()
+            .find(|row| row.label == label)
+            .and_then(|row| row.open.clone())
+    };
+    assert_eq!(
+        open("p1-host"),
+        Some(TargetRef::Conversation {
+            peer: "p1".to_owned()
+        })
+    );
+    assert_eq!(
+        open("p2-host"),
+        Some(TargetRef::Thread {
+            peer: "p2".to_owned(),
+            ask: "t/a1".to_owned()
+        })
+    );
+}
+
+#[test]
+fn two_different_ids_never_make_one_target_key() {
+    let a = TargetRef::Thread {
+        peer: "a|b".to_owned(),
+        ask: "c".to_owned(),
+    };
+    let b = TargetRef::Thread {
+        peer: "a".to_owned(),
+        ask: "b|c".to_owned(),
+    };
+    assert_ne!(a.key(), b.key());
+    let x = TargetRef::Decision {
+        request_id: "a|b".to_owned(),
+        offer_id: "c".to_owned(),
+    };
+    let y = TargetRef::Decision {
+        request_id: "a".to_owned(),
+        offer_id: "b|c".to_owned(),
+    };
+    assert_ne!(x.key(), y.key());
+}
+
+#[test]
+fn a_dialog_the_guest_link_offered_is_worded_as_a_permission_over_a_control_link() {
+    let mut roster = RosterProjection::new();
+    roster.apply(event(1, SourceFacts::Pairs(vec![pair("p1")])));
+    let mut asked = offer("p1", "o1", 10);
+    asked.summary = "permission (control link)".to_owned();
+    roster.apply(event(1, SourceFacts::Offers(vec![asked])));
+    let view = roster.view(1, 1);
+    let row = &view.rows.as_ref().expect("rows")[0];
+    assert_eq!(row.group, RosterGroup::NeedsYou);
+    assert_eq!(row.status, "permission (control link)");
 }
 
 #[test]

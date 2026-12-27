@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub use super::roster_wire::{RosterAnswer, RosterDetail, RosterOutcome, RosterRequest};
+pub use super::roster_wire::{RosterDetail, RosterOutcome, RosterRequest};
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};

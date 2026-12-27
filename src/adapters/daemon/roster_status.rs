@@ -255,6 +255,10 @@ struct Inner {
     subs: HashMap<(PeerId, StatusSession), Subscription>,
     collected: HashMap<(PeerId, StatusSession), Collected>,
     next_epoch: u64,
+    /// One order for every report and snapshot this host makes, across subscriptions: a
+    /// subscription made again never numbers backwards for a collector that still holds an
+    /// older one.
+    next_seq: u64,
 }
 
 pub struct StatusHost {
@@ -286,6 +290,7 @@ impl StatusHost {
                 subs: HashMap::new(),
                 collected: HashMap::new(),
                 next_epoch: rand_core::RngCore::next_u64(&mut rand_core::OsRng),
+                next_seq: 0,
             }),
         }
     }
@@ -306,9 +311,10 @@ impl StatusHost {
         }
     }
 
-    /// The session is gone: its subscriptions end with the next [`StatusHost::due`].
-    pub fn end_session(&self, session: &StatusSession) {
-        self.inner.lock().facts.remove(session);
+    /// Whether the owner's configuration lets any peer see prices from this host.
+    #[must_use]
+    pub fn reports_prices(&self) -> bool {
+        self.ground.policy().report.iter().any(|grant| grant.cost)
     }
 
     /// Answer a subscription: the full current summary, or a refusal. A repeated epoch is a
@@ -335,6 +341,8 @@ impl StatusHost {
         }
         let priced = grant.cost && scope.cost;
         let sent = project(current, priced);
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
         let sub = inner.subs.entry(key).or_insert(Subscription {
             epoch: scope.epoch,
             incarnation,
@@ -355,7 +363,7 @@ impl StatusHost {
         }
         sub.cost = scope.cost;
         sub.expires = deadline;
-        sub.seq += 1;
+        sub.seq = seq;
         sub.sent = Some(sent);
         StatusReply::Snapshot(StatusSnapshot {
             incarnation,
@@ -388,7 +396,12 @@ impl StatusHost {
         now: Tick,
         out: &mut Vec<Outgoing>,
     ) {
-        let Inner { facts, subs, .. } = inner;
+        let Inner {
+            facts,
+            subs,
+            next_seq,
+            ..
+        } = inner;
         subs.retain(|(peer, session), sub| {
             let paired = self.ground.paired(peer);
             let grant = policy.reports(peer, session);
@@ -415,7 +428,8 @@ impl StatusHost {
             };
             let projected = project(fact.summary, grant.cost && sub.cost);
             if sub.sent != Some(projected) {
-                sub.seq += 1;
+                *next_seq += 1;
+                sub.seq = *next_seq;
                 sub.sent = Some(projected);
                 out.push(Outgoing {
                     to: peer.clone(),
@@ -432,14 +446,22 @@ impl StatusHost {
         });
     }
 
-    /// What the peer answered to a report: any refusal ends the subscription.
+    /// What the peer answered to a report. A refusal ends the subscription, except `stale`:
+    /// the report was overtaken (a renewal's snapshot got there first), so the latest state is
+    /// sent again, numbered after it.
     pub fn reported(&self, peer: &PeerId, session: &StatusSession, epoch: u64, reply: StatusReply) {
-        if matches!(reply, StatusReply::Refused(_)) {
-            let mut inner = self.inner.lock();
-            let key = (peer.clone(), session.clone());
-            if inner.subs.get(&key).is_some_and(|sub| sub.epoch == epoch) {
-                inner.subs.remove(&key);
-            }
+        let StatusReply::Refused(why) = reply else {
+            return;
+        };
+        let mut inner = self.inner.lock();
+        let key = (peer.clone(), session.clone());
+        let Some(sub) = inner.subs.get_mut(&key).filter(|sub| sub.epoch == epoch) else {
+            return;
+        };
+        if why == StatusRefusal::Stale {
+            sub.sent = None;
+        } else {
+            inner.subs.remove(&key);
         }
     }
 
@@ -477,6 +499,13 @@ impl StatusHost {
                 live: false,
                 held: None,
             });
+            // The price switch is read fresh each tick: switched off, a held price goes now,
+            // not with the next snapshot.
+            if !grant.cost
+                && let Some(held) = entry.held.as_mut()
+            {
+                held.summary = held.summary.without_cost();
+            }
             if entry.live
                 && !entry
                     .held
@@ -721,15 +750,28 @@ impl StatusDoor for StatusService {
         let host = Arc::clone(&self.host);
         let from = from.clone();
         let now = self.clock.now();
-        tokio::task::spawn_blocking(move || match frame.op {
-            StatusOp::Subscribe(scope) => host.subscribe(&from, &scope, now),
-            StatusOp::Report(update) => match host.apply(&from, update, now) {
-                StatusEffect::Held(_) => StatusReply::Accepted,
-                StatusEffect::Refused(why) => StatusReply::Refused(why),
-            },
-            StatusOp::End(end) => {
-                host.end(&from, &end, now);
-                StatusReply::Accepted
+        tokio::task::spawn_blocking(move || {
+            // A peer with no grant of its own is told `off`, as when nothing is granted: it
+            // learns nothing of what is set for others.
+            let policy = host.ground.policy();
+            if !policy
+                .report
+                .iter()
+                .chain(&policy.collect)
+                .any(|grant| grant.peer == from)
+            {
+                return StatusReply::Refused(StatusRefusal::Off);
+            }
+            match frame.op {
+                StatusOp::Subscribe(scope) => host.subscribe(&from, &scope, now),
+                StatusOp::Report(update) => match host.apply(&from, update, now) {
+                    StatusEffect::Held(_) => StatusReply::Accepted,
+                    StatusEffect::Refused(why) => StatusReply::Refused(why),
+                },
+                StatusOp::End(end) => {
+                    host.end(&from, &end, now);
+                    StatusReply::Accepted
+                }
             }
         })
         .await

@@ -1,29 +1,23 @@
-//! The writer's checked acts on the roster (Story 26.5, U4).
+//! The writer's checked open on the roster (Story 26.5, U4).
 //!
-//! An act names one target exactly and the version it was seen at. It is refused unless, at the
+//! An open names one target exactly and the version it was seen at. It is refused unless, at the
 //! moment it takes effect, all of these still hold: the connection is trusted-local, read-write
 //! and holds the writer lease *now*; the roster still shows that very target at that version
 //! (a revoked pairing, a settled ask, a closed offer or a replaced reader are all gone from it);
-//! and the owning dispatcher agrees (the pairing is decided afresh, the offer belongs to this
-//! writer's own reader). Answers go through the dispatchers that already own them: the guest
-//! link control for an offered dialog, the held-message surface for a held message, the node
-//! tree for stopping a child. Nothing here sends a key press, and nothing is sent to a
-//! connection that did not ask.
+//! and the owner agrees (the pairing is decided afresh, the offer belongs to this writer's own
+//! reader). Opening only shows; answering goes through the surfaces that already own it (the
+//! guest-link control for an offered dialog, the held-message surface for a held message, the
+//! thread for a reply), each of which judges the lease again. Nothing here sends a key press,
+//! and nothing is sent to a connection that did not ask.
 
 use super::roster_projection::attempt_key;
 use super::{AttachMode, AttachServer, ConnectionTier};
-use crate::adapters::daemon::protocol::{
-    DaemonFrame, GuestDecisionRef, HeldPeerAction, HeldPeerOutcome, ShareOutcome,
-};
+use crate::adapters::daemon::protocol::DaemonFrame;
 use crate::adapters::daemon::roster_wire::{
-    NOT_WRITER_WORDS, PEER_WORDS, RosterAnswer, RosterDetail, RosterOutcome, RosterRequest,
+    NOT_WRITER_WORDS, PEER_WORDS, RosterDetail, RosterOutcome, RosterRequest,
 };
-use crate::adapters::share::{Decision, OfferKind};
-use crate::domain::models::roster::{TargetKey, TargetRef};
+use crate::domain::models::roster::TargetRef;
 use crate::domain::models::{AgentId, PeerId};
-
-const NO_SEND: &str = "This host cannot instruct a child or answer for you from an attached view; open the thread to reply.";
-const WRONG_ANSWER: &str = "That answer does not fit what was asked.";
 
 fn refused(reason: &str) -> RosterOutcome {
     RosterOutcome::Refused {
@@ -95,18 +89,6 @@ impl AttachServer {
             RosterRequest::Open { target, generation } => {
                 self.roster_open(conn_id, target, generation).await
             }
-            RosterRequest::Send { .. } => refused(NO_SEND),
-            RosterRequest::Revoke { target, generation } => {
-                self.roster_revoke(conn_id, target, generation).await
-            }
-            RosterRequest::Decide {
-                target,
-                generation,
-                answer,
-            } => {
-                self.roster_decide(conn_id, target, generation, answer)
-                    .await
-            }
         }
     }
 
@@ -121,16 +103,18 @@ impl AttachServer {
         }
         let key = target.key();
         let detail = match &target {
-            TargetRef::Child { agent_id, .. } => match self.child_page(agent_id).await {
-                Some(page) => RosterDetail::Child { page },
-                None => return RosterOutcome::Stale,
-            },
-            TargetRef::Thread { peer, .. } | TargetRef::Held { peer, .. } => {
-                match self.paired_alias(peer).await {
-                    Some(alias) => RosterDetail::Thread { alias },
+            TargetRef::Child { agent_id, attempt } => {
+                match self.child_page(agent_id, attempt.as_deref()).await {
+                    Some(page) => RosterDetail::Child { page },
                     None => return RosterOutcome::Stale,
                 }
             }
+            TargetRef::Thread { peer, .. }
+            | TargetRef::Held { peer, .. }
+            | TargetRef::Conversation { peer } => match self.paired_alias(peer).await {
+                Some(alias) => RosterDetail::Thread { alias },
+                None => return RosterOutcome::Stale,
+            },
             TargetRef::Decision {
                 request_id,
                 offer_id,
@@ -146,139 +130,52 @@ impl AttachServer {
                 None => return RosterOutcome::Stale,
             },
         };
+        // The final check, immediately before the detail leaves.
+        if !self.writer_lease_live(conn_id) {
+            return refused(NOT_WRITER_WORDS);
+        }
         RosterOutcome::Opened {
             target: key,
             detail,
         }
     }
 
-    /// Stop a local child. The target must be that child's own (not an attempt of it).
-    async fn roster_revoke(&self, conn_id: u64, key: TargetKey, generation: u64) -> RosterOutcome {
-        let Some(TargetRef::Child {
-            agent_id,
-            attempt: None,
-        }) = self.roster.resolve(&key, generation)
-        else {
-            return RosterOutcome::Stale;
-        };
-        // The final check, immediately before the effect.
-        if !self.writer_lease_live(conn_id) {
-            return refused(NOT_WRITER_WORDS);
-        }
-        match self
-            .node_tree
-            .cascade_kill(&agent_id, std::time::Duration::from_secs(2))
-            .await
-        {
-            Ok(_) => {
-                self.refresh_roster().await;
-                RosterOutcome::Done { target: key }
-            }
-            Err(_) => refused("That child could not be stopped."),
-        }
-    }
-
-    async fn roster_decide(
-        &self,
-        conn_id: u64,
-        key: TargetKey,
-        generation: u64,
-        answer: RosterAnswer,
-    ) -> RosterOutcome {
-        match self.roster.resolve(&key, generation) {
-            Some(TargetRef::Decision {
-                request_id,
-                offer_id,
-            }) => {
-                let Some(offer) = self.roster.offer(&request_id, &offer_id, conn_id) else {
-                    return RosterOutcome::Stale;
-                };
-                let decision = match answer {
-                    RosterAnswer::Allow if offer.kind == OfferKind::Tool => Decision::AllowOnce,
-                    RosterAnswer::Deny => Decision::Deny,
-                    RosterAnswer::Choose(id)
-                        if offer.kind == OfferKind::Question
-                            && offer.choices.iter().any(|choice| choice.id == id) =>
-                    {
-                        Decision::Choose(id)
-                    }
-                    _ => return refused(WRONG_ANSWER),
-                };
-                let Some(control) = self.share.get() else {
-                    return refused(crate::adapters::share::SHARING_OFF);
-                };
-                // The final check, immediately before the answer leaves.
-                if !self.writer_lease_live(conn_id) {
-                    return refused(NOT_WRITER_WORDS);
-                }
-                let outcome = control
-                    .decide(
-                        GuestDecisionRef {
-                            request_id,
-                            offer_id,
-                        },
-                        decision,
-                        conn_id,
-                    )
-                    .await;
-                match outcome {
-                    ShareOutcome::Refused { reason } => RosterOutcome::Refused { reason },
-                    _ => RosterOutcome::Done { target: key },
-                }
-            }
-            Some(TargetRef::Held { peer, message }) => {
-                let release = match answer {
-                    RosterAnswer::Release => true,
-                    RosterAnswer::Discard => false,
-                    _ => return refused(WRONG_ANSWER),
-                };
-                let Some(surface) = self.held_surface.get() else {
-                    return RosterOutcome::Stale;
-                };
-                // The held-message surface asks the lease again at the moment of the effect.
-                let outcome = self
-                    .held_peer_messages(
-                        conn_id,
-                        AttachMode::ReadWrite,
-                        ConnectionTier::TrustedLocal,
-                        HeldPeerAction::Decide {
-                            peer,
-                            message,
-                            incarnation: surface.incarnation(),
-                            generation,
-                            release,
-                        },
-                    )
-                    .await;
-                match outcome {
-                    HeldPeerOutcome::Released | HeldPeerOutcome::Discarded => {
-                        self.refresh_roster().await;
-                        RosterOutcome::Done { target: key }
-                    }
-                    HeldPeerOutcome::Refused { reason } => RosterOutcome::Refused { reason },
-                    _ => refused("That message could not be decided."),
-                }
-            }
-            Some(_) => refused(WRONG_ANSWER),
-            None => RosterOutcome::Stale,
-        }
-    }
-
     /// What a child is, in one short page: its name, state, model, turns and spend. Never its
-    /// output or its tools' arguments.
-    async fn child_page(&self, agent_id: &AgentId) -> Option<String> {
-        let view = self
-            .node_tree
-            .roster_views()
-            .await
-            .into_iter()
-            .find(|view| view.agent_id == *agent_id)?;
-        let spend = self
-            .node_tree
-            .roster_usage()
-            .await
-            .get(agent_id)
-            .and_then(super::roster_projection::spend_text);
+    /// output or its tools' arguments. A failed attempt's page is that attempt's own (its row
+    /// and the usage retained with it), never the live node that later took the same agent id;
+    /// an attempt the tree no longer keeps has no page.
+    async fn child_page(&self, agent_id: &AgentId, attempt: Option<&str>) -> Option<String> {
+        let (view, spend) = match attempt {
+            Some(text) => {
+                let key = attempt_key(agent_id, text)?;
+                let kept = self
+                    .node_tree
+                    .terminal_attempts()
+                    .await
+                    .into_iter()
+                    .find(|kept| kept.key == key)?;
+                let spend = kept
+                    .usage
+                    .as_ref()
+                    .and_then(super::roster_projection::spend_text);
+                (kept.row, spend)
+            }
+            None => {
+                let view = self
+                    .node_tree
+                    .roster_views()
+                    .await
+                    .into_iter()
+                    .find(|view| view.agent_id == *agent_id)?;
+                let spend = self
+                    .node_tree
+                    .roster_usage()
+                    .await
+                    .get(agent_id)
+                    .and_then(super::roster_projection::spend_text);
+                (view, spend)
+            }
+        };
         let mut page = format!(
             "{}\nstate: {:?}\nmodel: {}\nturns: {}\ntokens: {} in, {} out",
             crate::domain::services::peer_text::sanitize_display_line(&view.subagent_type),

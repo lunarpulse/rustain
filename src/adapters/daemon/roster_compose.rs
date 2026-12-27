@@ -9,11 +9,10 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::roster_dispatch::Dispatcher;
 use super::roster_status::{StatusHost, StatusService};
 use super::server::AttachServer;
-use crate::adapters::rap::{
-    AgentSigner, FeedLanes, StatusDoor, StatusLane, StatusOp, StatusReply, StatusSession,
-};
+use crate::adapters::rap::{AgentSigner, FeedLanes, StatusDoor, StatusLane, StatusSession};
 use crate::adapters::share::clock::{BoottimeClock, ShareClock};
 use crate::domain::clock::Clock;
 use crate::domain::models::PeerId;
@@ -21,8 +20,6 @@ use crate::domain::ports::PeerTransport;
 
 /// How often owed reports are found and sent.
 const DUE_EVERY: Duration = Duration::from_secs(1);
-/// How long one delivery may take before it is given up (and sent again with the next report).
-const DELIVER_WITHIN: Duration = Duration::from_secs(10);
 
 /// What the ingress binds.
 pub(super) struct Composed {
@@ -88,10 +85,16 @@ pub(super) fn compose(
     let wall_clock = crate::domain::clock::SystemClock::default();
     let wall: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(move || wall_clock.wall_now_ms());
     let lane = StatusLane::new(signer.clone(), transport, wall, lanes);
+    let dispatcher = Dispatcher::new(
+        Arc::clone(&host),
+        Arc::new(lane),
+        Arc::clone(&clock),
+        shutdown.clone(),
+    );
     tokio::spawn(report_loop(
         Arc::downgrade(server),
         Arc::clone(&host),
-        lane,
+        dispatcher,
         Arc::clone(&clock),
         session_name(workspace),
         shutdown,
@@ -104,11 +107,11 @@ pub(super) fn compose(
 }
 
 /// Publish this host's own session state, find the frames owed (renewals, new subscriptions,
-/// replacements, ends) and send them, handing each answer back to the host.
+/// replacements, ends) and hand them to the dispatcher, which sends each peer's in its own task.
 async fn report_loop(
     server: Weak<AttachServer>,
     host: Arc<StatusHost>,
-    lane: StatusLane,
+    dispatcher: Dispatcher,
     clock: Arc<dyn ShareClock>,
     session: StatusSession,
     shutdown: tokio_util::sync::CancellationToken,
@@ -140,35 +143,7 @@ async fn report_loop(
                 .await
                 .unwrap_or_default()
         };
-        for outgoing in owed {
-            deliver(&host, &lane, &clock, outgoing.to, outgoing.op).await;
-        }
+        dispatcher.dispatch(owed);
         server.refresh_roster().await;
-    }
-}
-
-async fn deliver(
-    host: &Arc<StatusHost>,
-    lane: &StatusLane,
-    clock: &Arc<dyn ShareClock>,
-    to: PeerId,
-    op: StatusOp,
-) {
-    let answered = tokio::time::timeout(DELIVER_WITHIN, lane.deliver(&to, op.clone())).await;
-    let answer: Result<StatusReply, ()> = match answered {
-        Ok(Ok(reply)) => Ok(reply),
-        _ => Err(()),
-    };
-    match (op, answer) {
-        (StatusOp::Subscribe(scope), Ok(reply)) => {
-            let (host, now) = (Arc::clone(host), clock.now());
-            let _ =
-                tokio::task::spawn_blocking(move || host.snapshot(&to, &scope, reply, now)).await;
-        }
-        (StatusOp::Report(update), Ok(reply)) => {
-            host.reported(&to, &update.session, update.epoch, reply);
-        }
-        (StatusOp::Report(update), Err(())) => host.unsent(&to, &update.session, update.epoch),
-        _ => {}
     }
 }

@@ -50,15 +50,19 @@ pub mod mcp_admission;
 mod pidfile;
 #[cfg(all(unix, feature = "p2p"))]
 mod room_compose;
-// Story 26.5 (U2): the roster-status host. Inert until the wiring units bind it to the
-// ingress and a sender loop; nothing in the default composition constructs it.
+// Story 26.5 (U2): the roster-status host, composed beside the peer transport
+// (`roster_compose`) and off until the owner's configuration names a peer and a session. The
+// frames it sends and answers exist only with `p2p`; without it the roster reads what the host
+// holds and the rest of the module has no caller.
 #[cfg(unix)]
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
 mod roster_status;
 #[cfg(unix)]
 pub(crate) use roster_status::read_status_policy;
 #[cfg(all(unix, feature = "p2p"))]
 mod roster_compose;
+#[cfg(all(unix, feature = "p2p"))]
+mod roster_dispatch;
 pub mod roster_wire;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;

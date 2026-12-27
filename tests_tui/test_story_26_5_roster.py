@@ -79,7 +79,7 @@ def test_a_blocked_report_alone_is_waiting_and_there_is_nothing_to_jump_to(monke
         # srv's agent asks its own writer for a permission nobody is offered: a status, no card.
         _typed(srv, "Run it please")
         srv.send("\r")
-        blocked = _says(hq, "blocked", "hq's row for srv saying blocked", 90)
+        blocked = _says(hq, "waiting for its operator", "hq row for srv waiting for its operator", 90)
         (evidence / "hq.agents-blocked.screen.txt").write_text(blocked)
         flat = _flat_of(blocked)
         assert "remote" in flat and "NEEDS YOU" not in flat, flat

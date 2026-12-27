@@ -11,6 +11,7 @@ use super::attention::Group;
 use super::{McRow, agents::AgentsList};
 use crate::adapters::tui::room_door::inert;
 use crate::adapters::tui::roster_client::{RosterClient, row_id};
+use crate::adapters::tui::widgets::agent_panel;
 use crate::domain::models::roster::{RosterGroup, RosterRow};
 
 /// A row with what orders it among the rows of its group.
@@ -22,6 +23,8 @@ pub struct Keyed {
 
 /// Cells of a peer's label, status or price in a row.
 const WORD_CHARS: usize = 40;
+/// Cells of a status in a row: the longest sentence the model writes for it.
+const STATUS_CHARS: usize = 90;
 /// Cells of a peer's reason in the detail.
 const REASON_CHARS: usize = 240;
 
@@ -39,23 +42,25 @@ pub fn group_of(group: RosterGroup) -> Group {
         RosterGroup::Waiting => Group::WaitingOnOthers,
         RosterGroup::Working => Group::Working,
         RosterGroup::Finished => Group::Finished,
+        RosterGroup::Unreported => Group::NotReporting,
     }
 }
 
 /// One row of the roster as the tab paints it.
 fn build(row: &RosterRow, page: Option<&str>) -> McRow {
     let label = inert(&row.label, WORD_CHARS);
-    let status = inert(&row.status, WORD_CHARS);
+    let status = inert(&row.status, STATUS_CHARS);
     let whose = if row.remote { "remote" } else { "local" };
     let spend = row.spend.as_deref().map(|spend| inert(spend, WORD_CHARS));
-    let stale = if row.stale { " \u{B7} stale" } else { "" };
-    let spent = spend
+    // A row that says nothing of cost says so, in the words of AC2 (narrow: `spend n/r`).
+    let spent_words = spend.as_deref().unwrap_or(agent_panel::SPEND_UNKNOWN);
+    let narrow_words = spend
         .as_deref()
-        .map_or_else(String::new, |spend| format!(" \u{B7} {spend}"));
-    let text = format!("{label} {whose} {status}{spent}{stale}");
-    let compact = format!("{status} {whose}{spent}{stale} {label}");
-    let mut keep = vec![status.clone(), whose.to_owned()];
-    keep.extend(spend);
+        .unwrap_or(agent_panel::SPEND_UNKNOWN_NARROW);
+    let stale = if row.stale { " \u{B7} stale" } else { "" };
+    let text = format!("{label} {whose} {status} \u{B7} {spent_words}{stale}");
+    let compact = format!("{status} {whose} \u{B7} {narrow_words}{stale} {label}");
+    let keep = vec![status.clone(), whose.to_owned(), narrow_words.to_owned()];
     let mut detail = format!("Group: {}\n", group_of(row.group).word());
     if row.remote {
         detail.push_str(&format!("{label} \u{B7} remote \u{B7} peer, not owned\n"));
@@ -199,6 +204,7 @@ mod tests {
             &entries,
             &HashMap::new(),
             &HashSet::new(),
+            &agents::Accounts::default(),
             remote(&state.roster),
         );
         let ids: Vec<&str> = built.rows.iter().map(|r| r.id.as_str()).collect();

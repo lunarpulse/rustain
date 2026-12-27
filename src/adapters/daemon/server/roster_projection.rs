@@ -30,11 +30,16 @@ use crate::domain::models::roster::{
     RosterProjection, RosterView, ScopedRosterEvent, SourceFacts, StatusFact, TargetKey, TargetRef,
 };
 use crate::domain::models::subagent_view::{AttemptKey, InspectionScope};
-use crate::domain::models::subagent_view::{ChildUsage, CostReading};
+use crate::domain::models::subagent_view::{ChildUsage, dollars};
 use crate::domain::models::{NodeState, WaitReason};
 
 /// The longest label a row carries.
 const LABEL_CLIP: usize = 120;
+/// How long the session's measured spend is believed before the ledger is read again.
+#[cfg(not(test))]
+const SPEND_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const SPEND_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 /// How long the pairing list is believed before it is read from disk again.
 #[cfg(not(test))]
 const PAIRS_TTL: std::time::Duration = std::time::Duration::from_millis(900);
@@ -71,7 +76,11 @@ struct Hub {
     onsets: HashMap<TargetKey, i64>,
     offers: Vec<LiveOffer>,
     next_offer_generation: u64,
+    /// The watermark of the newest gather applied; an older one changes nothing.
+    applied: u64,
     pairs: Option<(std::time::Instant, Vec<PairFact>)>,
+    /// The session's measured spend as last read, and when.
+    spend: Option<(std::time::Instant, Option<u64>)>,
 }
 
 /// Everything the roster keeps of one daemon run.
@@ -105,41 +114,32 @@ fn clip(text: &str) -> String {
         .collect()
 }
 
-fn dollars(micros: u64) -> String {
-    format!(
-        "${}.{:02}",
-        micros / 1_000_000,
-        (micros % 1_000_000) / 10_000
-    )
+/// The words a row says of a dialog a guest link really offered: its kind and that a control
+/// link carries it. Never the call or the question: those are read only by opening the card.
+fn offer_summary(offer: &LiveOffer) -> String {
+    match offer.kind {
+        OfferKind::Tool => "permission (control link)".to_owned(),
+        OfferKind::Question => "question (control link)".to_owned(),
+    }
 }
 
-/// A child's spend in the words a row shows: dollars when its operations were priced, its
-/// tokens when they were not, nothing when nothing was measured. Never a guessed zero.
+/// A child's spend in the words a row shows (see [`ChildUsage::words`]).
 pub(super) fn spend_text(usage: &ChildUsage) -> Option<String> {
-    let of_cost = usage
-        .limits
-        .cost_micros
-        .map(|limit| format!(" of {}", dollars(limit)));
-    match usage.measured.cost {
-        CostReading::Known { micros } => Some(format!(
-            "{}{}",
-            dollars(micros),
-            of_cost.unwrap_or_default()
-        )),
-        CostReading::AtLeast { micros } => Some(format!(
-            "at least {}{}",
-            dollars(micros),
-            of_cost.unwrap_or_default()
-        )),
-        CostReading::Unpriced | CostReading::None => (usage.measured.tokens > 0).then(|| {
-            let of = usage
-                .limits
-                .tokens
-                .map(|limit| format!(" of {limit}"))
-                .unwrap_or_default();
-            format!("{} tokens{of}", usage.measured.tokens)
-        }),
+    usage.words()
+}
+
+/// What a session's ledger rows cost, in micro-dollars: priced rows only. `None` when any row
+/// has no price (the total would be a lower bound, and a lower bound is not a measurement) or
+/// the sum is not a finite amount. No rows is a known zero.
+pub(super) fn session_spend_micros(
+    entries: &[crate::domain::models::UsageLedgerEntry],
+    pricing: &std::collections::HashMap<String, crate::domain::models::pricing::PricingConfig>,
+) -> Option<u64> {
+    let mut total = 0.0_f64;
+    for entry in entries {
+        total += crate::domain::services::cost_calculator::cost_for_entry(entry, pricing)?;
     }
+    (total.is_finite() && total >= 0.0).then(|| (total * 1_000_000.0).round() as u64)
 }
 
 fn reported_spend(spend: Option<u64>, allowance: Option<u64>) -> Option<String> {
@@ -234,40 +234,6 @@ impl RosterHub {
         }
     }
 
-    /// The target `key` at `generation`, if the roster still shows exactly that.
-    pub(super) fn target(
-        &self,
-        key: &TargetKey,
-        generation: u64,
-    ) -> Option<crate::domain::models::roster::RosterTarget> {
-        let hub = self.inner.lock();
-        hub.projection
-            .target(key)
-            .filter(|target| target.generation == generation)
-            .cloned()
-    }
-
-    /// The thing `key` names at `generation`: a target the roster shows at exactly that
-    /// version, or a row's own `open` (a local child, always version 1).
-    pub(super) fn resolve(&self, key: &TargetKey, generation: u64) -> Option<TargetRef> {
-        let hub = self.inner.lock();
-        if let Some(target) = hub.projection.target(key) {
-            return (target.generation == generation).then(|| target.target.clone());
-        }
-        let view = hub.projection.view(self.epoch, hub.seq);
-        view.rows
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row.open)
-            .find(|open| open.key() == *key && generation == 1)
-    }
-
-    /// The next target to jump to after `after`.
-    #[allow(dead_code)]
-    pub(super) fn next_target(&self, after: Option<&TargetKey>) -> Option<TargetKey> {
-        self.inner.lock().projection.next_target(after).cloned()
-    }
-
     /// One dialog the reader of writer connection `conn` was offered, or closed.
     pub(super) fn note_reader_event(
         &self,
@@ -344,6 +310,12 @@ impl RosterHub {
         now: i64,
     ) -> Option<RosterView> {
         let mut hub = self.inner.lock();
+        // A gather overtaken by a newer one is dropped whole: it must not move a wait's onset
+        // or retain/forget targets the newer gather already settled.
+        if watermark < hub.applied {
+            return None;
+        }
+        hub.applied = watermark;
         hub.offers.retain(|offer| live(offer.conn));
         let offers: Vec<OfferFact> = hub
             .offers
@@ -352,6 +324,7 @@ impl RosterHub {
                 peer: offer.peer.clone(),
                 request_id: offer.request_id.clone(),
                 offer_id: offer.offer_id.clone(),
+                summary: offer_summary(offer),
                 since: None,
                 generation: offer.generation,
             })
@@ -524,6 +497,7 @@ impl AttachServer {
     pub(in crate::adapters::daemon) async fn roster_session_summary(
         &self,
     ) -> crate::adapters::rap::StatusSummary {
+        let spend = self.roster_session_spend().await;
         let blocked = !self.approval_gate.pending_tool_ids().await.is_empty();
         let working = self.registry.lock().await.active_turn().is_some();
         let (state, reason) = if blocked {
@@ -536,9 +510,41 @@ impl AttachServer {
         crate::adapters::rap::StatusSummary {
             state,
             reason,
-            spend: None,
+            spend,
+            // The session has no allowance of its own: none is invented.
             allowance: None,
         }
+    }
+
+    /// What this session has cost, measured from its own usage ledger and the configured
+    /// prices, when (and only when) the owner's configuration lets some peer see prices. The
+    /// switch is also applied when the report is made, per peer; this just avoids reading the
+    /// ledger for nobody. `None`: no peer may see a price, the ledger is not at hand or not
+    /// readable, or a row is unpriced.
+    async fn roster_session_spend(&self) -> Option<u64> {
+        let host = self.roster.world()?.status.as_ref()?;
+        if !host.reports_prices() {
+            return None;
+        }
+        if let Some((at, spend)) = self.roster.inner.lock().spend
+            && at.elapsed() < SPEND_TTL
+        {
+            return spend;
+        }
+        let runtime = self.core.built_runtime()?;
+        let id = {
+            let conversation = self.conversation.lock().await;
+            conversation
+                .session_id
+                .clone()
+                .unwrap_or_else(|| conversation.id.clone())
+        };
+        let spend = match runtime.usage_ledger.read_session(&id).await {
+            Ok(entries) => session_spend_micros(&entries, &runtime.app_config.load_full().pricing),
+            Err(_) => None,
+        };
+        self.roster.inner.lock().spend = Some((std::time::Instant::now(), spend));
+        spend
     }
 
     /// The pairings qualified now, read from disk at most once per [`PAIRS_TTL`].

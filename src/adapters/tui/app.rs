@@ -876,11 +876,23 @@ pub(crate) fn handle_leader_key(
         }
         LeaderCmd::Decisions => InputAction::FocusDecisions,
         LeaderCmd::NextAttention => {
-            use crate::adapters::tui::mission_control::attention;
-            match attention::next_target(state) {
-                Some(id) => InputAction::JumpAttention(id),
-                // A paired peer's ask has an exact target of its own (Story 26.5).
-                None if crate::adapters::tui::roster_client::jump_wrapping(state) => {
+            use crate::adapters::tui::mission_control::attention::{self, Jump};
+            // Attached, the daemon's roster is the one order. Standalone, the host's own
+            // agents and the paired peers' asks are one order (Story 26.5).
+            let picked = if state.roster.attached() {
+                attention::next_target(state).map(Jump::Local)
+            } else {
+                attention::next_merged(state)
+            };
+            match picked {
+                Some(Jump::Local(id)) => InputAction::JumpAttention(id),
+                Some(Jump::Remote(key)) => {
+                    crate::adapters::tui::roster_client::open_target(state, &key);
+                    InputAction::Consumed
+                }
+                None if state.roster.attached()
+                    && crate::adapters::tui::roster_client::jump_wrapping(state) =>
+                {
                     InputAction::Consumed
                 }
                 None => {

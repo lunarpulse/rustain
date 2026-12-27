@@ -163,6 +163,9 @@ pub struct ConversationUi {
     /// Decisions on held results of this session's own background tasks, for the host that
     /// holds their mailbox: the card's message and whether the writer released it.
     owned_decisions: VecDeque<(PeerMessagePayload, bool)>,
+    /// The exact ask a jump named: `(alias, message)`. The next read of that thread selects
+    /// it (or says it is gone) instead of the newest.
+    wanted_ask: Option<(String, MessageId)>,
 }
 
 /// What the writer's front keeps of its agent's sends to paired peers.
@@ -198,6 +201,7 @@ impl Default for ConversationUi {
             sent: BTreeMap::new(),
             sent_seen: false,
             limit_episode: None,
+            wanted_ask: None,
             sends_off: false,
             sends_due: false,
             agent: AgentSends::default(),
@@ -383,6 +387,17 @@ pub fn open(state: &mut TuiState, alias: &str) {
     ui.last_thread_poll = None;
     ui.pending.push_back(Request::Thread(alias.to_owned()));
     reducer::open_peer_thread(state, format!("Conversation · {alias}"));
+}
+
+/// Open `alias`'s conversation for one exact ask (`thread/message`, as the roster names it).
+/// When the thread is read, that ask is the reply target; if it is gone the operator is told
+/// and nothing is selected.
+pub fn open_at_ask(state: &mut TuiState, alias: &str, ask: &str) {
+    let message = ask.rsplit_once('/').map_or(ask, |(_, message)| message);
+    state.conversation.wanted_ask = MessageId::parse(message)
+        .ok()
+        .map(|message| (alias.to_owned(), message));
+    open(state, alias);
 }
 
 /// Whether the thread frame is the one on top.
@@ -786,9 +801,20 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
             }
             model.set_open_asks(open_asks, now_ms);
             ui.asks.insert(alias.clone(), model.open_asks().len());
+            // A jump named one ask: that one, or an honest word that it is gone.
+            let named = ui
+                .wanted_ask
+                .take_if(|(wanted, _)| *wanted == alias)
+                .map(|(_, message)| message);
+            let jumped = named.is_some();
+            let mut gone = false;
+            if let Some(message) = named {
+                gone = !ui.compose.select_ask(model, &message);
+            }
             // An ask waiting for a reply is selected the first time the thread is read, never
             // after the operator chose otherwise.
             if first
+                && !jumped
                 && ui.compose.reply_target().is_none()
                 && ui.compose.active_peer() == Some(&alias)
                 && let Some(newest) = model
@@ -797,6 +823,13 @@ pub fn on_held(state: &mut TuiState, outcome: HeldPeerOutcome) {
                     .map(|ask| ask.handle.message.clone())
             {
                 ui.compose.select_ask(model, &newest);
+            }
+            if gone {
+                notifications::info(
+                    state,
+                    NoticeSource::Peer,
+                    "That ask is no longer waiting. Nothing was selected.",
+                );
             }
             state.needs_redraw = true;
         }

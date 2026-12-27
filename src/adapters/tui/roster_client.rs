@@ -154,11 +154,21 @@ impl RosterClient {
             .find(|target| &target.key == key)
     }
 
-    fn targets(&self) -> &[RosterTarget] {
-        self.held
-            .as_ref()
-            .and_then(|view| view.targets.as_deref())
-            .unwrap_or(&[])
+    /// What a jump may open: on the attached host every target of the daemon's roster; on the
+    /// standalone host only those a paired peer owns (the daemon's own children are not rows
+    /// there, so a jump must never open or settle one).
+    pub(crate) fn targets(&self) -> Vec<&RosterTarget> {
+        let Some(view) = self.held.as_ref() else {
+            return Vec::new();
+        };
+        let all = view.targets.as_deref().unwrap_or(&[]);
+        if self.attached {
+            return all.iter().collect();
+        }
+        let rows = view.rows.as_deref().unwrap_or(&[]);
+        all.iter()
+            .filter(|target| rows.iter().any(|row| row.remote && row.key == target.owner))
+            .collect()
     }
 
     /// Agents that need the operator, once each however many targets they own, in the
@@ -182,6 +192,7 @@ fn what_it_is(target: &TargetRef) -> &'static str {
         TargetRef::Held { .. } => "sent you a message to review",
         TargetRef::Decision { .. } => "asks for your decision",
         TargetRef::Child { .. } => "needs you",
+        TargetRef::Conversation { .. } => "is paired",
     }
 }
 
@@ -329,9 +340,28 @@ fn next_target(client: &RosterClient, wrap: bool) -> Option<&RosterTarget> {
         .as_ref()
         .and_then(|key| targets.iter().position(|target| &target.key == key));
     match after {
-        Some(index) => targets.get(index + 1).or_else(|| wrap.then(|| &targets[0])),
-        None => targets.first(),
+        Some(index) => targets
+            .get(index + 1)
+            .or_else(|| wrap.then(|| &targets[0]))
+            .copied(),
+        None => targets.first().copied(),
     }
+}
+
+/// Open the target `key` names (the standalone host's merged `Ctrl+X j` picked it).
+pub fn open_target(state: &mut TuiState, key: &TargetKey) -> bool {
+    let Some(target) = state.roster.target(key).cloned() else {
+        return false;
+    };
+    request_open(
+        state,
+        row_id(&target.owner),
+        &target.label,
+        Some(target.key.clone()),
+        target.target,
+        Some(target.generation),
+    );
+    true
 }
 
 /// Open the next thing that needs the operator.
@@ -387,7 +417,6 @@ pub fn on_result(state: &mut TuiState, request: u32, outcome: RosterOutcome) {
             }
             show(state, pending, detail);
         }
-        RosterOutcome::Done { .. } => {}
         RosterOutcome::Refused { reason } => notifications::warning(
             state,
             NoticeSource::Peer,
@@ -407,6 +436,9 @@ pub fn on_result(state: &mut TuiState, request: u32, outcome: RosterOutcome) {
 
 fn show(state: &mut TuiState, pending: Pending, detail: RosterDetail) {
     if let Some(key) = pending.key {
+        // One cursor for the jump across local and remote agents (standalone host).
+        let since = state.roster.target(&key).and_then(|t| t.since);
+        crate::adapters::tui::mission_control::attention::note_remote_jump(state, since, &key);
         state.roster.last_jump = Some(key);
     }
     match detail {
@@ -436,7 +468,12 @@ fn show(state: &mut TuiState, pending: Pending, detail: RosterDetail) {
             if crate::adapters::tui::conversation_ui::needs_writer(state) {
                 crate::adapters::tui::conversation_ui::set_writer(state, true);
             }
-            crate::adapters::tui::conversation_ui::open(state, &alias);
+            match &pending.target {
+                TargetRef::Thread { ask, .. } => {
+                    crate::adapters::tui::conversation_ui::open_at_ask(state, &alias, ask);
+                }
+                _ => crate::adapters::tui::conversation_ui::open(state, &alias),
+            }
         }
         RosterDetail::Decision { .. } => {
             let opened = match &pending.target {
@@ -748,5 +785,77 @@ mod tests {
         open_row(&mut state, "peer:srv");
         assert!(state.roster.take_outbox().is_empty());
         assert_eq!(toasts(&state, "Nothing to open for srv"), 1);
+    }
+
+    #[test]
+    fn story26_5_the_standalone_jump_never_opens_a_target_of_the_daemons_own_child() {
+        use super::fixtures::row;
+        use crate::domain::models::AgentId;
+        use crate::domain::models::roster::{RosterGroup, RosterKey};
+        let mut state = TuiState::new(80, 24);
+        let srv = peer("srv");
+        let mut local_row = row(
+            RosterKey::Local {
+                agent_id: AgentId::new(),
+            },
+            "child",
+            false,
+            RosterGroup::NeedsYou,
+        );
+        let failed = RosterTarget {
+            key: TargetKey("child|failed".to_owned()),
+            target: TargetRef::Child {
+                agent_id: AgentId::new(),
+                attempt: Some("1".to_owned()),
+            },
+            owner: local_row.key.clone(),
+            label: "child".to_owned(),
+            since: Some(1),
+            generation: 1,
+        };
+        local_row.targets = vec![failed.key.clone()];
+        let mut roster = view(1, 1, vec![ask(&srv, "t1", "a1", 20)]);
+        roster.rows.as_mut().unwrap().push(local_row);
+        roster.targets.as_mut().unwrap().insert(0, failed);
+        assert!(apply_view(&mut state, roster));
+        // Standalone: the daemon's child is no row of the tab, so no jump and no `n` opens it.
+        let keys: Vec<_> = state
+            .roster
+            .targets()
+            .iter()
+            .map(|t| t.key.0.clone())
+            .collect();
+        assert_eq!(keys, ["t1"]);
+        next_ask(&mut state);
+        assert!(matches!(
+            state.roster.take_outbox().as_slice(),
+            [ClientFrame::Roster {
+                action: RosterRequest::Open {
+                    target: TargetRef::Thread { .. },
+                    ..
+                },
+                ..
+            }]
+        ));
+        // Attached, the daemon's roster is the whole list.
+        let mut attached = TuiState::new(80, 24);
+        attached.roster.set_attached();
+        let mut roster = view(1, 1, vec![ask(&srv, "t1", "a1", 20)]);
+        roster.targets.as_mut().unwrap().insert(
+            0,
+            RosterTarget {
+                key: TargetKey("child|failed".to_owned()),
+                target: TargetRef::Child {
+                    agent_id: AgentId::new(),
+                    attempt: None,
+                },
+                owner: peer("srv"),
+                label: "child".to_owned(),
+                since: Some(1),
+                generation: 1,
+            },
+        );
+        assert!(apply_view(&mut attached, roster));
+        assert_eq!(attached.roster.targets().len(), 2);
     }
 }

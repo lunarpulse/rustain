@@ -633,20 +633,27 @@ someone else, working, finished; oldest wait first), each row saying `local` or 
 paired peer's row says `peer, not owned`: status is only what the peer reports, and it gives no
 authority. `Enter` asks the daemon to open the row's exact ask (a paired thread, or the
 server's dialog card), or the child's page; `n` and `Ctrl+X j` open the next ask (`n` stops at
-the last, `Ctrl+X j` wraps). Every request names one target and the generation the operator
-saw, and the daemon checks the connection's writer lease and that target again before it acts:
-a read-only attachment is sent counts only, so it has nothing to open, answer or send. An
-agent that asks twice counts once; a daemon connection that ends leaves the last report
-marked stale and opens nothing from it. A standalone session follows the same roster only
-when its owner has turned status collection on in the user configuration (off by default);
-it then holds a writer connection to the daemon for it and never takes a lease another client
-holds.
+the last, `Ctrl+X j` wraps). `Enter` on a paired row with nothing waiting opens its
+conversation. Every request names one target and the generation the operator saw, and the
+daemon checks the connection's writer lease and that target again before it shows it: a
+read-only attachment is sent counts only, so it has nothing to open. The roster only opens;
+a reply, a dialog's answer and a held message's release go through the thread, the dialog
+card and the held-message card, each of which checks the lease itself. An agent that asks
+twice counts once; a daemon connection that ends leaves the last report marked stale and
+opens nothing from it. A standalone session follows the same roster only when its owner has
+turned status collection on in the user configuration (off by default): with it off, a
+standalone session shows no paired row and `Ctrl+X j` visits only its own agents (a paired
+server's question still arrives in its conversation). With it on, the standalone session
+holds a writer connection to the daemon for the whole run, so `rustain attach` from another
+terminal is read-only meanwhile; it never takes a lease another client holds. A standalone
+jump is one cycle over its own agents and the paired servers' asks, oldest wait first.
 
 The roster frames are protocol version 27. The daemon joins five sources, each replaced whole
 at its own watermark: the pairings that qualify now, its own children (priced from their own
 operations, never guessed), what paired hosts reported, the asks and held messages of the paired
 conversation, and the dialogs a guest link really offered the writer's reader. A reported
-`blocked` is shown as waiting and is never a card: only an ask, a held message, an offered
+`blocked` is shown as waiting (`waiting for its operator: a permission (no control link)`, or
+`waiting for its operator` when no reason was sent) and is never a card: only an ask, a held message, an offered
 dialog or an uninspected failure puts an agent under NEEDS YOU, and a revoked pairing, a closed
 offer or a lost writer lease takes its targets away. `DaemonFrame::Roster` is a whole
 replacement (the first one after attach is sent even when empty); the writer gets rows and
@@ -655,7 +662,16 @@ carries a request number, and its answer `RosterResult` the same number to that 
 alone. Opening a failed child's page is what settles that failure, once the page was queued. A
 row's control (`control.nodeId`, the card's actions) in a peer-row frame goes to the writer
 only; a read-only attachment is sent the row without it, live and in the attach snapshot.
-Status reporting stays off until the owner turns it on in the user configuration.
+A paired host that has not reported, or was not heard from in time, is listed below the four
+groups as `state not reported` or `unreachable (last report: ...)` and counted in none of
+them. A price travels only when both owners switch `cost` on for that session: this host
+reports the session's measured spend (its own usage ledger at the configured prices; nothing
+at all when a row is unpriced, and no allowance), and the collecting host shows it as
+`peer-reported` and drops it at the next tick when its own switch goes off. A child's row
+shows its own spend against its own allowance (`$0.42 of $2.00`), what the allowance was
+charged for work whose usage was not established (`charged ..., not measured`), and
+`spend not reported` (`spend n/r` at narrow widths) when nothing was measured. Status
+reporting stays off until the owner turns it on in the user configuration.
 
 ### Lazy runtime (NFR46)
 

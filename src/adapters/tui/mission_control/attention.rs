@@ -32,6 +32,8 @@ pub enum Group {
     WaitingOnOthers,
     Working,
     Finished,
+    /// Paired hosts that are not reporting: listed below the four groups, counted in none.
+    NotReporting,
 }
 
 impl Group {
@@ -43,6 +45,7 @@ impl Group {
             Self::WaitingOnOthers => "WAITING ON SOMEONE ELSE",
             Self::Working => "WORKING",
             Self::Finished => "FINISHED",
+            Self::NotReporting => "NOT REPORTING",
         }
     }
 }
@@ -61,6 +64,16 @@ impl AttentionState {
     /// Settle one terminal attempt; `true` when it was not settled before.
     pub fn settle(&mut self, id: &AgentId) -> bool {
         self.settled.insert(id.clone())
+    }
+
+    /// Forget the inspection of an agent that is no longer a failed one in `entries`: the next
+    /// failure of the same agent id is another attempt and needs inspecting again.
+    pub fn retain_failed(&mut self, entries: &[AgentRowView]) {
+        self.settled.retain(|id| {
+            entries
+                .iter()
+                .any(|entry| entry.agent_id == *id && entry.current_status == NodeState::Failed)
+        });
     }
 
     #[must_use]
@@ -176,6 +189,58 @@ pub fn next_target(state: &TuiState) -> Option<AgentId> {
         })
         .unwrap_or(first);
     Some(pick.agent_id.clone())
+}
+
+/// Where the standalone host's `Ctrl+X j` goes next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Jump {
+    Local(AgentId),
+    Remote(crate::domain::models::roster::TargetKey),
+}
+
+/// The next target across the host's own agents and the paired peers' asks as one order
+/// (oldest wait first, then identity), after the one opened last, wrapping. A peer's ask never
+/// waits behind a local agent that keeps asking.
+#[must_use]
+pub fn next_merged(state: &TuiState) -> Option<Jump> {
+    let mut list: Vec<((i64, String), Jump)> = needs_you(
+        &state.agent_panel_state.cached_entries,
+        state.attention.settled(),
+        true,
+    )
+    .into_iter()
+    .filter(|entry| routable(state, entry))
+    .map(|entry| {
+        (
+            (wait_key(entry), entry.agent_id.as_str().to_owned()),
+            Jump::Local(entry.agent_id.clone()),
+        )
+    })
+    .collect();
+    list.extend(state.roster.targets().into_iter().map(|target| {
+        (
+            (target.since.unwrap_or(i64::MAX), target.key.0.clone()),
+            Jump::Remote(target.key.clone()),
+        )
+    }));
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let after = state.attention.last_jump.as_ref();
+    let at = after
+        .and_then(|cursor| list.iter().position(|(key, _)| key > cursor))
+        .unwrap_or(0);
+    if list.is_empty() {
+        return None;
+    }
+    Some(list.swap_remove(at).1)
+}
+
+/// Remember that `Ctrl+X j` opened the paired peer's target `key`, which waited since `since`.
+pub fn note_remote_jump(
+    state: &mut TuiState,
+    since: Option<i64>,
+    key: &crate::domain::models::roster::TargetKey,
+) {
+    state.attention.last_jump = Some((since.unwrap_or(i64::MAX), key.0.clone()));
 }
 
 /// Remember that `Ctrl+X j` opened `id`.
@@ -465,5 +530,74 @@ mod tests {
         let names = names(&hostile).expect("one name");
         assert!(!names.contains(['\n', '\u{1b}', '\u{202e}']), "{names:?}");
         assert!(geom::cells(&names) <= NAME_CELLS, "{names:?}");
+    }
+
+    #[test]
+    fn story26_5_a_peers_ask_is_reached_in_one_cycle_with_the_local_agents_that_need_you() {
+        use crate::adapters::tui::roster_client::fixtures::{ask, peer, view};
+        let mut state = state_with(vec![
+            entry("early", NodeState::Failed, 5),
+            entry("late", NodeState::Failed, 50),
+        ]);
+        let srv = peer("srv");
+        assert!(crate::adapters::tui::roster_client::apply_view(
+            &mut state,
+            view(1, 1, vec![ask(&srv, "t1", "a1", 20)]),
+        ));
+        let mut visited = Vec::new();
+        for _ in 0..4 {
+            let jump = next_merged(&state).expect("something needs you");
+            match &jump {
+                Jump::Local(id) => {
+                    note_jump(&mut state, id);
+                    visited.push(
+                        state
+                            .agent_panel_state
+                            .cached_entries
+                            .iter()
+                            .find(|e| &e.agent_id == id)
+                            .map(|e| e.subagent_type.clone())
+                            .unwrap(),
+                    );
+                }
+                Jump::Remote(key) => {
+                    let since = state
+                        .roster
+                        .targets()
+                        .iter()
+                        .find(|t| &t.key == key)
+                        .and_then(|t| t.since);
+                    note_remote_jump(&mut state, since, key);
+                    visited.push(format!("remote {}", key.0));
+                }
+            }
+        }
+        assert_eq!(
+            visited,
+            ["early", "remote t1", "late", "early"],
+            "oldest wait first across both kinds, then wrapping: the peer's ask is not starved"
+        );
+    }
+
+    #[test]
+    fn story26_5_a_failure_inspected_once_is_new_again_when_the_agent_fails_again() {
+        let failed = entry("worker", NodeState::Failed, 5);
+        let id = failed.agent_id.clone();
+        let mut state = state_with(vec![failed.clone()]);
+        assert!(state.attention.settle(&id));
+        state
+            .attention
+            .retain_failed(&state.agent_panel_state.cached_entries);
+        assert!(
+            state.attention.settled().contains(&id),
+            "still the same failure"
+        );
+        // The agent is attached again and runs: its next failure is another attempt.
+        let running = AgentRowView {
+            current_status: NodeState::Running,
+            ..failed
+        };
+        state.attention.retain_failed(&[running]);
+        assert!(!state.attention.settled().contains(&id));
     }
 }

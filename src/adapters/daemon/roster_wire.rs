@@ -1,30 +1,17 @@
 //! The roster's requests and answers on the attach wire (Story 26.5, U4).
 //!
-//! The roster itself (`RosterView`) is pushed by the daemon; these are the writer's acts on one
-//! thing in it. Every act names its target exactly and the version it was seen at, and the
-//! daemon re-reads both, and the writer lease, at the moment of the effect. The frames that carry
-//! them are `ClientFrame::Roster` and `DaemonFrame::RosterResult`.
+//! The roster itself (`RosterView`) is pushed by the daemon; the one act on it is to open a
+//! thing in it. The act names its target exactly and the version it was seen at, and the
+//! daemon re-reads both, and the writer lease, at the moment of the effect. Answering is not
+//! here: a dialog is answered through the guest-link surface, a held message through the held
+//! surface, and a reply through the thread, each of which judges the lease itself. The frames
+//! that carry it are `ClientFrame::Roster` and `DaemonFrame::RosterResult`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::models::roster::{TargetKey, TargetRef};
 
-/// How the writer answers one offered dialog or held message.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RosterAnswer {
-    /// Allow the exact call once (a tool offer).
-    Allow,
-    Deny,
-    /// One of the answers a question offered, by its id.
-    Choose(String),
-    /// Release a held peer message.
-    Release,
-    /// Discard a held peer message.
-    Discard,
-}
-
-/// One act of the writer on the roster.
+/// The writer's act on the roster.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum RosterRequest {
@@ -33,20 +20,6 @@ pub enum RosterRequest {
     Open {
         target: TargetRef,
         generation: Option<u64>,
-    },
-    /// Instruct a local child, or send to one thread.
-    Send {
-        target: TargetKey,
-        generation: u64,
-        body: String,
-    },
-    /// Stop a local child.
-    Revoke { target: TargetKey, generation: u64 },
-    /// Answer an offered dialog or decide a held message.
-    Decide {
-        target: TargetKey,
-        generation: u64,
-        answer: RosterAnswer,
     },
 }
 
@@ -72,10 +45,6 @@ pub enum RosterOutcome {
     Opened {
         target: TargetKey,
         detail: RosterDetail,
-    },
-    /// The act was handed to the owning dispatcher, which accepted it.
-    Done {
-        target: TargetKey,
     },
     Refused {
         reason: String,

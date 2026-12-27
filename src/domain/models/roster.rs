@@ -65,21 +65,33 @@ pub enum TargetRef {
         request_id: String,
         offer_id: String,
     },
+    /// A paired peer's conversation, opened from its row when nothing in it waits for the
+    /// operator.
+    Conversation { peer: String },
+}
+
+/// One part of a key, length first, so no two different part lists make the same key text
+/// whatever characters the parts hold.
+fn part(text: &str) -> String {
+    format!("{}:{text}", text.len())
 }
 
 impl TargetRef {
     #[must_use]
     pub fn key(&self) -> TargetKey {
         TargetKey(match self {
-            Self::Child { agent_id, attempt } => {
-                format!("child|{agent_id}|{}", attempt.as_deref().unwrap_or(""))
-            }
-            Self::Thread { peer, ask } => format!("ask|{peer}|{ask}"),
-            Self::Held { peer, message } => format!("held|{peer}|{message}"),
+            Self::Child { agent_id, attempt } => format!(
+                "child|{}|{}",
+                part(agent_id.as_str()),
+                part(attempt.as_deref().unwrap_or(""))
+            ),
+            Self::Thread { peer, ask } => format!("ask|{}|{}", part(peer), part(ask)),
+            Self::Held { peer, message } => format!("held|{}|{}", part(peer), part(message)),
             Self::Decision {
                 request_id,
                 offer_id,
-            } => format!("offer|{request_id}|{offer_id}"),
+            } => format!("offer|{}|{}", part(request_id), part(offer_id)),
+            Self::Conversation { peer } => format!("talk|{}", part(peer)),
         })
     }
 }
@@ -106,6 +118,9 @@ pub enum RosterGroup {
     Waiting,
     Working,
     Finished,
+    /// A paired host that is not reporting (never did, or not heard from in time): listed
+    /// below the four groups, counted in none of them.
+    Unreported,
 }
 
 /// One agent of the roster.
@@ -253,6 +268,8 @@ pub struct OfferFact {
     pub peer: String,
     pub request_id: String,
     pub offer_id: String,
+    /// What the row says of the dialog: `permission (control link)`. Never its text.
+    pub summary: String,
     pub since: Option<i64>,
     pub generation: u64,
 }
@@ -337,6 +354,7 @@ fn group_rank(group: RosterGroup) -> u8 {
         RosterGroup::Waiting => 1,
         RosterGroup::Working => 2,
         RosterGroup::Finished => 3,
+        RosterGroup::Unreported => 4,
     }
 }
 
@@ -437,13 +455,19 @@ impl RosterProjection {
         let mut rows = Vec::with_capacity(built.len());
         let mut targets = Vec::new();
         for (row, owned) in built {
+            let counted = match row.group {
+                RosterGroup::NeedsYou => &mut tally.needs_you,
+                RosterGroup::Waiting => &mut tally.waiting,
+                RosterGroup::Working => &mut tally.working,
+                RosterGroup::Finished => &mut tally.finished,
+                RosterGroup::Unreported => {
+                    targets.extend(owned);
+                    rows.push(row);
+                    continue;
+                }
+            };
+            *counted += 1;
             tally.total += 1;
-            match row.group {
-                RosterGroup::NeedsYou => tally.needs_you += 1,
-                RosterGroup::Waiting => tally.waiting += 1,
-                RosterGroup::Working => tally.working += 1,
-                RosterGroup::Finished => tally.finished += 1,
-            }
             targets.extend(owned);
             rows.push(row);
         }
@@ -515,43 +539,58 @@ impl RosterProjection {
         let waiting_since = owned.iter().filter_map(|target| target.since).min();
         let (group, word, reason, stale, spend) = match status {
             Some(fact) if fact.stale => (
-                RosterGroup::Finished,
-                "finished",
-                fact.reason.clone(),
+                RosterGroup::Unreported,
+                format!("unreachable (last report: {})", last_word(fact.word)),
+                None,
                 true,
                 None,
             ),
             Some(fact) => match fact.word {
                 RemoteWord::Working => (
                     RosterGroup::Working,
-                    "working",
+                    "working".to_owned(),
                     None,
                     false,
                     fact.spend.clone(),
                 ),
                 RemoteWord::Blocked => (
                     RosterGroup::Waiting,
-                    "blocked",
+                    waiting_words(fact.reason.as_deref()),
                     fact.reason.clone(),
                     false,
                     fact.spend.clone(),
                 ),
                 RemoteWord::Failed => (
                     RosterGroup::Finished,
-                    "failed",
+                    "failed".to_owned(),
                     fact.reason.clone(),
                     false,
                     fact.spend.clone(),
                 ),
                 RemoteWord::Finished => (
                     RosterGroup::Finished,
-                    "finished",
+                    "finished".to_owned(),
                     None,
                     false,
                     fact.spend.clone(),
                 ),
             },
-            None => (RosterGroup::Finished, "paired", None, false, None),
+            None => (
+                RosterGroup::Unreported,
+                "state not reported".to_owned(),
+                None,
+                false,
+                None,
+            ),
+        };
+        let word = match self
+            .facts
+            .offers
+            .iter()
+            .find(|offer| offer.peer == pair.peer && !offer.summary.is_empty())
+        {
+            Some(offer) => offer.summary.clone(),
+            None => word,
         };
         // Only a real target moves a remote agent under NEEDS YOU; its reported word never does.
         let group = if owned.is_empty() {
@@ -564,15 +603,41 @@ impl RosterProjection {
             label: pair.label.clone(),
             remote: true,
             group,
-            status: word.to_owned(),
+            status: word,
             reason,
             spend,
             waiting_since,
             stale,
             targets: owned.iter().map(|target| target.key.clone()).collect(),
-            open: owned.first().map(|target| target.target.clone()),
+            open: Some(owned.first().map_or_else(
+                || TargetRef::Conversation {
+                    peer: pair.peer.clone(),
+                },
+                |target| target.target.clone(),
+            )),
         };
         (row, owned)
+    }
+}
+
+/// What a host that reported `blocked` is said to be waiting for. Its reason is the host's
+/// claim; no control link is implied.
+fn waiting_words(reason: Option<&str>) -> String {
+    match reason {
+        Some("permission") => "waiting for its operator: a permission (no control link)".to_owned(),
+        Some("question") => "waiting for its operator: a question".to_owned(),
+        Some("peer") => "waiting for its operator: another agent".to_owned(),
+        Some("error") => "waiting for its operator: an error".to_owned(),
+        _ => "waiting for its operator".to_owned(),
+    }
+}
+
+fn last_word(word: RemoteWord) -> &'static str {
+    match word {
+        RemoteWord::Finished => "finished",
+        RemoteWord::Failed => "failed",
+        RemoteWord::Blocked => "blocked",
+        RemoteWord::Working => "working",
     }
 }
 

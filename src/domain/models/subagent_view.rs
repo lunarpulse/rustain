@@ -125,6 +125,67 @@ pub struct ChildUsage {
     pub limits: EffectiveLimits,
 }
 
+/// Whole dollars and cents of `micros`; a measured amount under one cent is `<$0.01`, so only
+/// a known zero reads `$0.00`.
+#[must_use]
+pub fn dollars(micros: u64) -> String {
+    if micros > 0 && micros < 10_000 {
+        return "<$0.01".to_owned();
+    }
+    format!(
+        "${}.{:02}",
+        micros / 1_000_000,
+        (micros % 1_000_000) / 10_000
+    )
+}
+
+impl ChildUsage {
+    /// A child's spend in the words a row shows: dollars when its operations were priced (with
+    /// the cost cap, when it has one), its tokens when they were not, then what the allowance
+    /// was charged for operations whose usage was not established, said apart (`charged ... not
+    /// measured`). `None` when nothing was measured or charged. Never a guessed zero, and
+    /// never a reservation.
+    #[must_use]
+    pub fn words(&self) -> Option<String> {
+        let of_cost = self
+            .limits
+            .cost_micros
+            .map(|limit| format!(" of {}", dollars(limit)));
+        let measured = match self.measured.cost {
+            CostReading::Known { micros } => Some(format!(
+                "{}{}",
+                dollars(micros),
+                of_cost.unwrap_or_default()
+            )),
+            CostReading::AtLeast { micros } => Some(format!(
+                "at least {}{}",
+                dollars(micros),
+                of_cost.unwrap_or_default()
+            )),
+            CostReading::Unpriced | CostReading::None => (self.measured.tokens > 0).then(|| {
+                let of = self
+                    .limits
+                    .tokens
+                    .map(|limit| format!(" of {limit}"))
+                    .unwrap_or_default();
+                format!("{} tokens{of}", self.measured.tokens)
+            }),
+        };
+        let charged = (self.inconclusive.operations > 0).then(|| {
+            let what = if self.inconclusive.cost_micros > 0 {
+                dollars(self.inconclusive.cost_micros)
+            } else {
+                format!("{} tokens", self.inconclusive.tokens)
+            };
+            format!("charged {what}, not measured")
+        });
+        match (measured, charged) {
+            (Some(measured), Some(charged)) => Some(format!("{measured} \u{B7} {charged}")),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
 /// Settled operations whose usage was established.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasuredUsage {
@@ -518,5 +579,54 @@ mod tests {
         let self_kind = OwnershipKind::self_root();
         assert_ne!(self_kind, OwnershipKind::Owned);
         assert_ne!(self_kind, OwnershipKind::Peer);
+    }
+
+    #[test]
+    fn spend_words_say_what_was_measured_what_was_only_charged_and_never_a_false_zero() {
+        let measured = |micros| MeasuredUsage {
+            operations: 1,
+            tokens: 10,
+            cost: CostReading::Known { micros },
+        };
+        let priced = |micros| ChildUsage {
+            measured: measured(micros),
+            ..ChildUsage::default()
+        };
+        assert_eq!(priced(0).words().as_deref(), Some("$0.00"), "a known zero");
+        assert_eq!(
+            priced(4_000).words().as_deref(),
+            Some("<$0.01"),
+            "a measured sub-cent amount is not zero"
+        );
+        let capped = ChildUsage {
+            limits: EffectiveLimits {
+                tokens: None,
+                cost_micros: Some(2_000_000),
+            },
+            ..priced(420_000)
+        };
+        assert_eq!(capped.words().as_deref(), Some("$0.42 of $2.00"));
+        // An operation charged its reservation for want of usage is said apart.
+        let both = ChildUsage {
+            inconclusive: InconclusiveCharge {
+                operations: 2,
+                tokens: 0,
+                cost_micros: 300_000,
+            },
+            ..capped
+        };
+        assert_eq!(
+            both.words().as_deref(),
+            Some("$0.42 of $2.00 \u{B7} charged $0.30, not measured")
+        );
+        let only_charged = ChildUsage {
+            inconclusive: both.inconclusive,
+            ..ChildUsage::default()
+        };
+        assert_eq!(
+            only_charged.words().as_deref(),
+            Some("charged $0.30, not measured")
+        );
+        assert_eq!(ChildUsage::default().words(), None, "nothing known");
     }
 }

@@ -3,12 +3,14 @@
 //! registry of `server.rs`.
 
 use super::super::*;
+use super::RosterHub;
+use super::session_spend_micros;
 use crate::adapters::daemon::protocol::{GuestDecisionRef, ReaderEvent, ReaderOffer};
 use crate::adapters::noop::{NoOpMemory, NoOpPersona, NoOpSecurity, NoOpStorage};
 use crate::adapters::share::clock::BoottimeClock;
 use crate::adapters::share::{OfferKind, PrivateText};
 use crate::domain::errors::AdapterCompositionError;
-use crate::domain::models::roster::{PairFact, RosterView, TargetRef};
+use crate::domain::models::roster::{AskFact, PairFact, RosterView, TargetRef};
 use crate::domain::models::{AppConfig, PortDimension};
 use arc_swap::ArcSwap;
 
@@ -214,7 +216,9 @@ async fn story26_5_a_closed_offer_and_a_lost_lease_take_their_cards_away_and_an_
     let Some(DaemonFrame::Roster { view }) = snapshot else {
         panic!("a trusted-local attachment is sent the retained roster");
     };
-    assert_eq!(view.tally.total, 1);
+    // The paired host that has reported nothing is listed, below the groups, and counted in none.
+    assert_eq!(view.tally.total, 0);
+    assert_eq!(view.rows.expect("rows").len(), 1);
 }
 
 #[tokio::test]
@@ -319,4 +323,110 @@ async fn story26_5_a_row_control_goes_to_the_writer_only() {
         "the mirror holds the row and not its control: {mirrored}"
     );
     assert!(peer.try_recv().is_err(), "a peer is sent no row");
+}
+
+fn ledger_row(
+    model: &str,
+    tokens_in: u32,
+    tokens_out: u32,
+) -> crate::domain::models::UsageLedgerEntry {
+    use crate::domain::models::{EscalationReason, ModelTier, TokenUsage};
+    crate::domain::models::UsageLedgerEntry {
+        child: None,
+        timestamp_ms: 0,
+        session_id: "s".into(),
+        conversation_id: "c".into(),
+        provider_id: "p".into(),
+        model: model.to_owned(),
+        tier: ModelTier::Flagship,
+        step_kind: None,
+        escalation_reason: EscalationReason::None,
+        usage: TokenUsage {
+            tokens_in,
+            tokens_out,
+            parent_ctx: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
+        },
+        provenance: None,
+    }
+}
+
+#[test]
+fn story26_5_a_sessions_reported_spend_is_its_measured_priced_rows_and_never_a_lower_bound() {
+    use crate::domain::models::pricing::PricingConfig;
+    let pricing = std::collections::HashMap::from([(
+        "priced".to_owned(),
+        PricingConfig {
+            input_per_million: 1.0,
+            output_per_million: 2.0,
+            cache_creation_per_million: None,
+            cache_read_per_million: None,
+            reasoning_per_million: None,
+        },
+    )]);
+    // 1M in at $1 and 0.5M out at $2: $2.00 exactly, in micro-dollars.
+    let rows = [
+        ledger_row("priced", 1_000_000, 0),
+        ledger_row("priced", 0, 500_000),
+    ];
+    assert_eq!(session_spend_micros(&rows, &pricing), Some(2_000_000));
+    // A session that has not spent yet knows its zero.
+    assert_eq!(session_spend_micros(&[], &pricing), Some(0));
+    // One unpriced row makes the total a lower bound: not reported at all.
+    let mixed = [
+        ledger_row("priced", 1_000_000, 0),
+        ledger_row("unknown", 5, 5),
+    ];
+    assert_eq!(session_spend_micros(&mixed, &pricing), None);
+}
+
+#[test]
+fn story26_5_an_older_gather_never_moves_the_start_of_a_wait() {
+    let hub = RosterHub::default();
+    let pair = || {
+        vec![PairFact {
+            peer: "p1".to_owned(),
+            label: "srv".to_owned(),
+        }]
+    };
+    let ask = || {
+        vec![AskFact {
+            peer: "p1".to_owned(),
+            ask: "t/a1".to_owned(),
+            since: None,
+            generation: 1,
+        }]
+    };
+    let gather = |watermark, asks, now| {
+        hub.apply_all(
+            watermark,
+            pair(),
+            Vec::new(),
+            Vec::new(),
+            asks,
+            Vec::new(),
+            |_| true,
+            now,
+        )
+    };
+    let since = |view: Option<RosterView>| {
+        view.expect("a view")
+            .targets
+            .expect("targets")
+            .first()
+            .and_then(|target| target.since)
+    };
+    // The newer gather (watermark 5) sees the ask first, at 100.
+    assert_eq!(since(gather(5, ask(), 100)), Some(100));
+    // An older gather (4), started before the ask and applied after, is dropped whole.
+    assert!(gather(4, Vec::new(), 200).is_none());
+    // The next gather sees the ask again: its wait still began at 100.
+    // (Nothing shown changed, so no new view is sent; the held roster is what is read.)
+    assert!(gather(6, ask(), 300).is_none());
+    assert_eq!(
+        since(Some(hub.inner.lock().projection.view(0, 0))),
+        Some(100)
+    );
 }

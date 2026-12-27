@@ -1045,6 +1045,14 @@ pub struct AgentPanelState {
     /// Agents whose cached tail is a lossy rendering of bytes that were not valid text (their
     /// window shows it but refuses to copy it as "the original").
     pub lossy_tails: std::collections::HashSet<crate::domain::models::AgentId>,
+    /// What each child's own accounting says it used (its allowance), by agent id. An agent
+    /// without an entry has no accounting: its spend is not reported.
+    pub usage: std::collections::HashMap<
+        crate::domain::models::AgentId,
+        crate::domain::models::subagent_view::ChildUsage,
+    >,
+    /// Failed children whose parent already finished.
+    pub parent_finished: std::collections::HashSet<crate::domain::models::AgentId>,
 }
 
 /// Story 6.4: user's choice on the skip cascade card.

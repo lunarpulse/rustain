@@ -2,14 +2,15 @@
 //!
 //! The guest link control is a recorder: what it does has its own tests. What these prove is
 //! that only the writer who holds the lease *at the moment of the effect*, naming a target the
-//! roster still shows at the version it was seen at, reaches it.
+//! roster still shows at the version it was seen at, is shown what the target is; and that
+//! opening answers nothing.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::roster_projection::tests::{attach, bare_server, next_roster, offer};
 use super::super::*;
 use crate::adapters::daemon::protocol::{
-    GuestDecisionRef, RosterAnswer, RosterDetail, RosterOutcome, RosterRequest, ShareOutcome,
+    GuestDecisionRef, RosterDetail, RosterOutcome, RosterRequest, ShareOutcome,
 };
 use crate::adapters::share::{Decision, LinkText, PrivateText, Role};
 use crate::domain::models::conversation_delivery::DeliveryMode;
@@ -126,30 +127,20 @@ async fn world() -> (World, Vec<mpsc::Receiver<DaemonFrame>>) {
     )
 }
 
-fn decide(world: &World, generation: u64, answer: RosterAnswer) -> RosterRequest {
-    RosterRequest::Decide {
-        target: world.key.clone(),
-        generation,
-        answer,
+fn open(generation: u64) -> RosterRequest {
+    RosterRequest::Open {
+        target: TargetRef::Decision {
+            request_id: "req-1".to_owned(),
+            offer_id: "off-1".to_owned(),
+        },
+        generation: Some(generation),
     }
 }
 
 #[tokio::test]
-async fn story26_5_opening_the_offer_shows_its_exact_call_and_the_same_writer_answers_it_once() {
+async fn story26_5_opening_the_offer_shows_its_exact_call_and_answers_nothing() {
     let (world, _conns) = world().await;
-    let opened = world
-        .server
-        .roster_action(
-            1,
-            RosterRequest::Open {
-                target: TargetRef::Decision {
-                    request_id: "req-1".to_owned(),
-                    offer_id: "off-1".to_owned(),
-                },
-                generation: Some(world.generation),
-            },
-        )
-        .await;
+    let opened = world.server.roster_action(1, open(world.generation)).await;
     assert_eq!(
         opened,
         RosterOutcome::Opened {
@@ -160,36 +151,19 @@ async fn story26_5_opening_the_offer_shows_its_exact_call_and_the_same_writer_an
             }
         }
     );
-    let done = world
-        .server
-        .roster_action(1, decide(&world, world.generation, RosterAnswer::Allow))
-        .await;
-    assert_eq!(
-        done,
-        RosterOutcome::Done {
-            target: world.key.clone()
-        }
-    );
-    assert_eq!(
-        world.control.decided(),
-        vec![(
-            GuestDecisionRef {
-                request_id: "req-1".to_owned(),
-                offer_id: "off-1".to_owned()
-            },
-            Decision::AllowOnce,
-            1
-        )]
+    assert!(
+        world.control.decided().is_empty(),
+        "opening a dialog never answers it"
     );
 }
 
 #[tokio::test]
-async fn story26_5_a_mirror_a_peer_and_a_stale_version_reach_nothing() {
+async fn story26_5_a_mirror_a_peer_and_a_stale_version_are_shown_nothing() {
     let (world, _conns) = world().await;
     for conn in [2, 3] {
         let outcome = world
             .server
-            .roster_action(conn, decide(&world, world.generation, RosterAnswer::Allow))
+            .roster_action(conn, open(world.generation))
             .await;
         assert!(
             matches!(outcome, RosterOutcome::Refused { .. }),
@@ -198,18 +172,10 @@ async fn story26_5_a_mirror_a_peer_and_a_stale_version_reach_nothing() {
     }
     let stale = world
         .server
-        .roster_action(1, decide(&world, world.generation + 1, RosterAnswer::Allow))
+        .roster_action(1, open(world.generation + 1))
         .await;
     assert_eq!(stale, RosterOutcome::Stale);
-    let wrong = world
-        .server
-        .roster_action(1, decide(&world, world.generation, RosterAnswer::Release))
-        .await;
-    assert!(matches!(wrong, RosterOutcome::Refused { .. }));
-    assert!(
-        world.control.decided().is_empty(),
-        "no answer left the daemon"
-    );
+    assert!(world.control.decided().is_empty());
 }
 
 #[tokio::test]
@@ -219,7 +185,7 @@ async fn story26_5_a_request_held_before_its_effect_is_refused_when_the_lease_mo
     *world.server.roster.gate.lock() = Some(Arc::clone(&gate));
     let held = {
         let server = Arc::clone(&world.server);
-        let request = decide(&world, world.generation, RosterAnswer::Allow);
+        let request = open(world.generation);
         tokio::spawn(async move { server.roster_action(1, request).await })
     };
     // The request passed its first check and is held; the writer leaves.
@@ -234,6 +200,10 @@ async fn story26_5_a_request_held_before_its_effect_is_refused_when_the_lease_mo
     assert!(
         world.control.decided().is_empty(),
         "an answer left after the lease was gone"
+    );
+    assert!(
+        !matches!(outcome, RosterOutcome::Opened { .. }),
+        "the exact call is not shown to a writer that lost the lease meanwhile"
     );
 }
 
@@ -250,10 +220,85 @@ async fn story26_5_an_offer_that_closed_meanwhile_is_stale_and_answers_nothing()
             },
         },
     );
-    let outcome = world
-        .server
-        .roster_action(1, decide(&world, world.generation, RosterAnswer::Allow))
-        .await;
+    let outcome = world.server.roster_action(1, open(world.generation)).await;
     assert_eq!(outcome, RosterOutcome::Stale);
     assert!(world.control.decided().is_empty());
+}
+
+fn handle(id: &AgentId) -> crate::infrastructure::subagent::AgentHandle {
+    let (commands, _receiver) = mpsc::channel(1);
+    let (status, _) = tokio::sync::watch::channel(NodeState::Created);
+    let (_, metrics) = tokio::sync::watch::channel(crate::domain::models::AgentMetrics::default());
+    crate::infrastructure::subagent::AgentHandle {
+        agent_id: id.clone(),
+        token: crate::domain::models::CapabilityTokenId::nil(),
+        command_tx: commands,
+        cancel_token: tokio_util::sync::CancellationToken::new(),
+        depth: 1,
+        subagent_type: "worker".into(),
+        spawned_at: 0,
+        status,
+        metrics,
+        isolated: false,
+        mailbox_budget: crate::infrastructure::subagent::MailboxBudget::new(),
+    }
+}
+
+#[tokio::test]
+async fn story26_5_a_failed_attempts_page_is_that_attempts_and_settles_only_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = bare_server(dir.path());
+    let mut writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.hold_writer_lease_for_test(1);
+    let child = AgentId::new();
+    let tree = &server.node_tree;
+    // Attempt 1 fails and its node goes; the same agent is attached again and runs.
+    tree.register(child.clone(), AgentId::root(), handle(&child))
+        .await
+        .unwrap();
+    tree.try_set_state(&child, NodeState::Running)
+        .await
+        .unwrap();
+    tree.try_set_state(&child, NodeState::Failed).await.unwrap();
+    tree.deregister(&child).await;
+    let first = tree.terminal_attempts().await.remove(0).key;
+    tree.register(child.clone(), AgentId::root(), handle(&child))
+        .await
+        .unwrap();
+    tree.try_set_state(&child, NodeState::Running)
+        .await
+        .unwrap();
+    let attempt = |ordinal: &str| RosterRequest::Open {
+        target: TargetRef::Child {
+            agent_id: child.clone(),
+            attempt: Some(ordinal.to_owned()),
+        },
+        generation: None,
+    };
+    server.refresh_roster().await;
+    let _ = next_roster(&mut writer);
+
+    // The page of attempt 1 says it failed, though a live node now holds the same id.
+    let text = first.ordinal().to_string();
+    let RosterOutcome::Opened {
+        detail: RosterDetail::Child { page },
+        ..
+    } = server.roster_action(1, attempt(&text)).await
+    else {
+        panic!("the kept attempt opens");
+    };
+    assert!(page.contains("Failed"), "{page}");
+    assert!(!page.contains("Running"), "{page}");
+    // An attempt the tree does not keep has no page, and shows no other attempt's.
+    let missing = (first.ordinal() + 50).to_string();
+    assert_eq!(
+        server.roster_action(1, attempt(&missing)).await,
+        RosterOutcome::Stale
+    );
 }
