@@ -23,7 +23,8 @@ use parking_lot::Mutex;
 use crate::adapters::provider::request_evidence::Witness;
 use crate::adapters::shared_room::{
     Actor, Contribution, EntryHash, EntryStatus, Hash32, Item, ItemState, MAX_SHARED_BODY_BYTES,
-    MemberDescriptor, Projection, RoomId, WakeClass, contribution_labels,
+    MemberDescriptor, Projection, RoomId, SendBackBody, VerifiedSet, WakeClass,
+    contribution_labels, item_labels,
 };
 use crate::domain::models::PeerId;
 use crate::infrastructure::runtime::tui_turn_lifecycle::{
@@ -355,6 +356,55 @@ pub fn contribution_input(
     })
 }
 
+/// What the model reads of a send-back: the revision, the items it holds that came back, then
+/// the reason. The labels are the host's; the reason is another member's text and is boxed and
+/// escaped with the rest of the block.
+#[must_use]
+pub fn send_back_text(revision: u32, items: &[String], reason: &str) -> String {
+    format!(
+        "Bundle revision r{revision} was sent back. Items of yours that came back: {}.\nReason:\n{reason}",
+        items.join(", ")
+    )
+}
+
+/// The input for the send-back `entry` that concerns `me` (see [`Projection::sent_back_to`]):
+/// the revision, the labels of the items it returned to `me` and the reason, attributed to the
+/// deciding member by the projection. Never a body. `None` when the entry is no send-back that
+/// stands for `me`, or its author holds no place.
+#[must_use]
+pub fn send_back_input(
+    projection: &Projection,
+    set: &VerifiedSet,
+    room: &RoomId,
+    entry: &EntryHash,
+    me: &PeerId,
+    alias: &dyn Fn(&PeerId) -> Option<String>,
+) -> Option<NamedInput> {
+    let note = projection.sent_back_to(me, entry)?;
+    let verified = set.get(entry)?;
+    let body = SendBackBody::from_value(&verified.entry().body).ok()?;
+    let author = &verified.entry().author;
+    let member = projection.current_member(author)?;
+    let labels = item_labels(&projection.items().iter().map(|item| item.entry).collect());
+    let names: Vec<String> = note
+        .items
+        .iter()
+        .map(|item| labels.get(item).cloned().unwrap_or_default())
+        .collect();
+    Some(NamedInput {
+        room: *room,
+        naming: *entry,
+        text: send_back_text(note.revision, &names, &body.reason),
+        reply_to: None,
+        sender: sender_from(
+            &member.descriptor,
+            member.invited_by.is_some(),
+            verified.entry().actor,
+            alias(author),
+        ),
+    })
+}
+
 /// Everything around the naming message that may ride the same block.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
@@ -589,6 +639,22 @@ pub fn contribution_block(input: &NamedInput, context: &Context, marker: &str) -
             what: "A contribution was added to an item of a shared room that you hold.",
             tag: "contributed by",
             noun: "contribution",
+        },
+    )
+}
+
+/// The model block for a send-back (`input` from [`send_back_input`]): the same delimited
+/// form, said to be a send-back by a decider, which approves nothing and is not a command.
+#[must_use]
+pub fn send_back_block(input: &NamedInput, context: &Context, marker: &str) -> NamedBlock {
+    block(
+        input,
+        context,
+        marker,
+        &Lead {
+            what: "Items of a shared room that you hold were sent back to you.",
+            tag: "sent back by",
+            noun: "send-back",
         },
     )
 }

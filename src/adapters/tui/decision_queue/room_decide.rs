@@ -12,8 +12,8 @@ use ratatui::text::{Line, Span};
 
 use crate::adapters::tui::keymap::table_room::RoomCmd;
 use crate::adapters::tui::room_door::decide_paint::{
-    BundleAsk, BundleStep, BundleView, ConflictAsk, ConflictOption, ConflictView,
-    DisagreementAsk, DisagreementOutcome, DisagreementView, Page,
+    BundleAsk, BundleStep, BundleView, ConflictAsk, ConflictOption, ConflictView, DisagreementAsk,
+    DisagreementOutcome, DisagreementView, Page,
 };
 use crate::adapters::tui::theme::Theme;
 
@@ -23,7 +23,10 @@ pub enum Sent {
     Conflict(ConflictOption),
     AcceptBundle,
     /// The indexes of the picked items (ascending, into the view's items) and the reason.
-    SendBack { items: Vec<usize>, reason: String },
+    SendBack {
+        items: Vec<usize>,
+        reason: String,
+    },
     Disagreement(DisagreementOutcome),
 }
 
@@ -52,7 +55,11 @@ fn changed<T: PartialEq + Clone>(ask: &mut T, act: impl FnOnce(&mut T)) -> Step 
 /// A command on the conflict frame: move, choose, decide the option chosen.
 pub fn conflict_command(view: &ConflictView, ask: &mut ConflictAsk, cmd: RoomCmd) -> Step {
     if view.decided.is_some() {
-        return if cmd == RoomCmd::Later { Step::Later } else { Step::Nothing };
+        return if cmd == RoomCmd::Later {
+            Step::Later
+        } else {
+            Step::Nothing
+        };
     }
     match cmd {
         RoomCmd::Up => changed(ask, ConflictAsk::up),
@@ -78,7 +85,11 @@ pub fn bundle_command(view: &BundleView, ask: &mut BundleAsk, cmd: RoomCmd) -> S
         };
     }
     if view.replaced_by.is_some() {
-        return if cmd == RoomCmd::Later { Step::Later } else { Step::Nothing };
+        return if cmd == RoomCmd::Later {
+            Step::Later
+        } else {
+            Step::Nothing
+        };
     }
     match cmd {
         RoomCmd::Up => changed(ask, BundleAsk::up),
@@ -123,15 +134,19 @@ pub fn disagreement_command(
         };
     }
     if view.decided.is_some() {
-        return if cmd == RoomCmd::Later { Step::Later } else { Step::Nothing };
+        return if cmd == RoomCmd::Later {
+            Step::Later
+        } else {
+            Step::Nothing
+        };
     }
     match cmd {
         RoomCmd::Up => changed(ask, DisagreementAsk::up),
         RoomCmd::Down => changed(ask, |ask| ask.down(view)),
         RoomCmd::Toggle => changed(ask, DisagreementAsk::choose),
-        RoomCmd::Confirm => ask
-            .decision(view)
-            .map_or(Step::Nothing, |outcome| Step::Send(Sent::Disagreement(outcome))),
+        RoomCmd::Confirm => ask.decision(view).map_or(Step::Nothing, |outcome| {
+            Step::Send(Sent::Disagreement(outcome))
+        }),
         RoomCmd::Later => Step::Later,
         _ => Step::Nothing,
     }
@@ -146,7 +161,10 @@ pub fn lines(page: &Page, theme: &Theme) -> Vec<Line<'static>> {
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            Line::from(Span::styled(row.clone(), if index == 0 { head } else { normal }))
+            Line::from(Span::styled(
+                row.clone(),
+                if index == 0 { head } else { normal },
+            ))
         })
         .collect()
 }

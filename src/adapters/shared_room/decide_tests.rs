@@ -25,10 +25,23 @@ const REPO: &str = "0123456789012345678901234567890123456789";
 #[test]
 fn a_shared_path_on_different_items_is_one_pair_lower_hash_first() {
     let h = hashes(4);
-    let (a, b) = (paths(&["src/a.rs", "src/b.rs"]), paths(&["src/b.rs", "src/c.rs"]));
+    let (a, b) = (
+        paths(&["src/a.rs", "src/b.rs"]),
+        paths(&["src/b.rs", "src/c.rs"]),
+    );
     let facts = |first: bool| {
-        let one = Facts { entry: h[3], item: h[0], repo: REPO, touches: &a };
-        let two = Facts { entry: h[2], item: h[1], repo: REPO, touches: &b };
+        let one = Facts {
+            entry: h[3],
+            item: h[0],
+            repo: REPO,
+            touches: &a,
+        };
+        let two = Facts {
+            entry: h[2],
+            item: h[1],
+            repo: REPO,
+            touches: &b,
+        };
         if first { [one, two] } else { [two, one] }
     };
     assert_eq!(conflict_pairs(&facts(true)), vec![(h[2], h[3])]);
@@ -43,28 +56,78 @@ fn the_same_item_disjoint_paths_empty_paths_and_other_repos_make_no_pair() {
     let none: Vec<String> = Vec::new();
     let elsewhere = "ffffffffffffffffffffffffffffffffffffffff";
     let same_item = [
-        Facts { entry: h[0], item: h[4], repo: REPO, touches: &one },
-        Facts { entry: h[1], item: h[4], repo: REPO, touches: &one },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: REPO,
+            touches: &one,
+        },
+        Facts {
+            entry: h[1],
+            item: h[4],
+            repo: REPO,
+            touches: &one,
+        },
     ];
     assert!(conflict_pairs(&same_item).is_empty());
     let disjoint = [
-        Facts { entry: h[0], item: h[4], repo: REPO, touches: &one },
-        Facts { entry: h[1], item: h[5], repo: REPO, touches: &other },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: REPO,
+            touches: &one,
+        },
+        Facts {
+            entry: h[1],
+            item: h[5],
+            repo: REPO,
+            touches: &other,
+        },
     ];
     assert!(conflict_pairs(&disjoint).is_empty());
     let empty = [
-        Facts { entry: h[0], item: h[4], repo: REPO, touches: &none },
-        Facts { entry: h[1], item: h[5], repo: REPO, touches: &none },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: REPO,
+            touches: &none,
+        },
+        Facts {
+            entry: h[1],
+            item: h[5],
+            repo: REPO,
+            touches: &none,
+        },
     ];
     assert!(conflict_pairs(&empty).is_empty());
     let repos = [
-        Facts { entry: h[0], item: h[4], repo: REPO, touches: &one },
-        Facts { entry: h[1], item: h[5], repo: elsewhere, touches: &one },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: REPO,
+            touches: &one,
+        },
+        Facts {
+            entry: h[1],
+            item: h[5],
+            repo: elsewhere,
+            touches: &one,
+        },
     ];
     assert!(conflict_pairs(&repos).is_empty());
     let no_repo = [
-        Facts { entry: h[0], item: h[4], repo: "", touches: &one },
-        Facts { entry: h[1], item: h[5], repo: "", touches: &one },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: "",
+            touches: &one,
+        },
+        Facts {
+            entry: h[1],
+            item: h[5],
+            repo: "",
+            touches: &one,
+        },
     ];
     assert!(conflict_pairs(&no_repo).is_empty());
 }
@@ -74,9 +137,24 @@ fn three_contributions_on_one_path_pair_each_two_once() {
     let h = hashes(6);
     let one = paths(&["README.md"]);
     let live = [
-        Facts { entry: h[2], item: h[3], repo: REPO, touches: &one },
-        Facts { entry: h[0], item: h[4], repo: REPO, touches: &one },
-        Facts { entry: h[1], item: h[5], repo: REPO, touches: &one },
+        Facts {
+            entry: h[2],
+            item: h[3],
+            repo: REPO,
+            touches: &one,
+        },
+        Facts {
+            entry: h[0],
+            item: h[4],
+            repo: REPO,
+            touches: &one,
+        },
+        Facts {
+            entry: h[1],
+            item: h[5],
+            repo: REPO,
+            touches: &one,
+        },
     ];
     assert_eq!(
         conflict_pairs(&live),
@@ -97,12 +175,24 @@ fn the_creator_beats_a_co_operator_whatever_the_hashes_and_the_order() {
     let none = order(Vec::new());
     for cands in [
         [
-            Cand { entry: h[0], rank: Rank::CoOperator },
-            Cand { entry: h[1], rank: Rank::Creator },
+            Cand {
+                entry: h[0],
+                rank: Rank::CoOperator,
+            },
+            Cand {
+                entry: h[1],
+                rank: Rank::Creator,
+            },
         ],
         [
-            Cand { entry: h[1], rank: Rank::Creator },
-            Cand { entry: h[0], rank: Rank::CoOperator },
+            Cand {
+                entry: h[1],
+                rank: Rank::Creator,
+            },
+            Cand {
+                entry: h[0],
+                rank: Rank::CoOperator,
+            },
         ],
     ] {
         assert_eq!(effective(&cands, &none), Some(h[1]));
@@ -116,13 +206,19 @@ fn co_operators_resolve_to_the_lowest_hash_in_either_arrival_order() {
     let none = order(Vec::new());
     let cands: Vec<Cand> = h
         .iter()
-        .map(|entry| Cand { entry: *entry, rank: Rank::CoOperator })
+        .map(|entry| Cand {
+            entry: *entry,
+            rank: Rank::CoOperator,
+        })
         .collect();
     let mut reversed = cands.clone();
     reversed.reverse();
     assert_eq!(effective(&cands, &none), Some(h[0]));
     assert_eq!(effective(&reversed, &none), Some(h[0]));
-    assert_eq!(superseded(&reversed, &none), vec![(h[1], h[0]), (h[2], h[0])]);
+    assert_eq!(
+        superseded(&reversed, &none),
+        vec![(h[1], h[0]), (h[2], h[0])]
+    );
 }
 
 #[test]
@@ -132,8 +228,14 @@ fn a_decision_that_saw_an_earlier_one_is_void_even_from_the_creator() {
     // and decided over it, so it is void and the first one stands.
     let precedes = order(vec![(h[1], h[0])]);
     let cands = [
-        Cand { entry: h[0], rank: Rank::Creator },
-        Cand { entry: h[1], rank: Rank::CoOperator },
+        Cand {
+            entry: h[0],
+            rank: Rank::Creator,
+        },
+        Cand {
+            entry: h[1],
+            rank: Rank::CoOperator,
+        },
     ];
     assert_eq!(effective(&cands, &precedes), Some(h[1]));
     assert_eq!(superseded(&cands, &precedes), vec![(h[0], h[1])]);
@@ -145,7 +247,10 @@ fn nothing_decided_and_a_lone_decision() {
     let none = order(Vec::new());
     assert_eq!(effective(&[], &none), None);
     assert!(superseded(&[], &none).is_empty());
-    let lone = [Cand { entry: h[0], rank: Rank::CoOperator }];
+    let lone = [Cand {
+        entry: h[0],
+        rank: Rank::CoOperator,
+    }];
     assert_eq!(effective(&lone, &none), Some(h[0]));
     assert!(superseded(&lone, &none).is_empty());
 }
@@ -156,7 +261,13 @@ fn nothing_decided_and_a_lone_decision() {
 fn the_highest_revision_is_latest_and_a_tie_takes_the_lowest_hash() {
     let h = hashes(3);
     assert_eq!(latest_revision(&[]), None);
-    assert_eq!(latest_revision(&[(h[2], 1), (h[0], 3), (h[1], 2)]), Some(h[0]));
-    assert_eq!(latest_revision(&[(h[0], 1), (h[2], 2), (h[1], 2)]), Some(h[1]));
+    assert_eq!(
+        latest_revision(&[(h[2], 1), (h[0], 3), (h[1], 2)]),
+        Some(h[0])
+    );
+    assert_eq!(
+        latest_revision(&[(h[0], 1), (h[2], 2), (h[1], 2)]),
+        Some(h[1])
+    );
     assert_eq!(latest_revision(&[(h[1], 2), (h[2], 2)]), Some(h[1]));
 }

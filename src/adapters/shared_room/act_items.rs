@@ -24,12 +24,14 @@ use serde_json::Value;
 
 use super::BodyRead;
 use super::act::{Act, phase_refusal, write_refusal};
+use super::act_bundle::bundle_body;
 use super::fold::{DiscussionState, EntryStatus, ItemState, Projection};
 use super::local::{RoomHost, RoomRefusal, load_signer};
 use super::object::{
     Actor, ContributionBody, DiscussionCloseBody, EntryHash, Hash32, ItemBody, ObjectError,
     ReleaseBody, RoomId, TakeBody, VerifiedEntry, check_label,
 };
+use super::object_decide::BundleRef;
 use super::product::{MAX_PRODUCT_BYTES, Product, check_size, touched_paths};
 use super::profile::{Kind, MAX_SUMMARY_BYTES};
 use super::store::{Draft, RoomStore, StoreError};
@@ -70,6 +72,9 @@ pub enum AgentWork {
         summary: String,
         product: Product,
     },
+    /// Post a bundle: the contributions that make up one feature, by reference (any current
+    /// member's agent; it decides nothing).
+    Bundle { refs: Vec<BundleRef> },
 }
 
 /// What a successful piece of agent work wrote.
@@ -290,7 +295,7 @@ impl RoomHost {
                 check_new_item(item)?;
                 None
             }
-            AgentWork::Take { .. } => None,
+            AgentWork::Take { .. } | AgentWork::Bundle { .. } => None,
             AgentWork::Contribute {
                 artifact,
                 summary,
@@ -377,6 +382,13 @@ impl RoomHost {
             return Err(refusal.into());
         }
         let (kind, body, item) = match work {
+            AgentWork::Bundle { refs } => {
+                if !store.profile().has(Kind::Bundle) {
+                    return Err(RoomRefusal::EntryRefused.into());
+                }
+                let body = bundle_body(&projection, me, refs)?;
+                (Kind::Bundle, body.to_value(), None)
+            }
             AgentWork::PostItem(new) => {
                 if projection.mediator() != me {
                     return Err(RoomRefusal::NotMediator.into());

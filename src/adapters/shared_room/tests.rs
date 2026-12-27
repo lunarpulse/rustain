@@ -459,8 +459,8 @@ fn the_profile_is_closed() {
         ObjectError::UnsupportedVersion(0)
     );
     assert_eq!(
-        Profile::for_genesis(6).unwrap_err(),
-        ObjectError::UnsupportedVersion(6)
+        Profile::for_genesis(7).unwrap_err(),
+        ObjectError::UnsupportedVersion(7)
     );
 }
 
@@ -471,11 +471,11 @@ fn an_entry_of_an_unimplemented_version_or_an_unknown_kind_is_refused() {
     let first = chat(&kira, &genesis.room_id(), &genesis, "hello");
 
     let newer = edited(first.bytes(), |e| {
-        e.insert("v".to_owned(), json!(6));
+        e.insert("v".to_owned(), json!(7));
     });
     assert_eq!(
         verify_entry(&newer).unwrap_err(),
-        ObjectError::UnsupportedVersion(6)
+        ObjectError::UnsupportedVersion(7)
     );
 
     for kind in ["archive", "wake", "Chat", ""] {

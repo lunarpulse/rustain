@@ -20,21 +20,44 @@ fn hashes(n: usize) -> Vec<EntryHash> {
 fn refs(n: usize) -> Vec<BundleRef> {
     let h = hashes(2 * n);
     (0..n)
-        .map(|i| BundleRef { item: h[i], contribution: h[n + i] })
+        .map(|i| BundleRef {
+            item: h[i],
+            contribution: h[n + i],
+        })
         .collect()
 }
 
 fn bundle(lineage: Option<EntryHash>, revision: u32, refs: Vec<BundleRef>) -> Value {
-    BundleBody { lineage, revision, refs }.to_value().expect("write")
+    BundleBody {
+        lineage,
+        revision,
+        refs,
+    }
+    .to_value()
+    .expect("write")
 }
 
 #[test]
 fn a_bundle_round_trips_and_keeps_its_lineage_rule() {
     let h = hashes(1);
-    let first = BundleBody { lineage: None, revision: 1, refs: refs(3) };
-    assert_eq!(BundleBody::from_value(&first.to_value().expect("write")), Ok(first));
-    let second = BundleBody { lineage: Some(h[0]), revision: 2, refs: refs(3) };
-    assert_eq!(BundleBody::from_value(&second.to_value().expect("write")), Ok(second));
+    let first = BundleBody {
+        lineage: None,
+        revision: 1,
+        refs: refs(3),
+    };
+    assert_eq!(
+        BundleBody::from_value(&first.to_value().expect("write")),
+        Ok(first)
+    );
+    let second = BundleBody {
+        lineage: Some(h[0]),
+        revision: 2,
+        refs: refs(3),
+    };
+    assert_eq!(
+        BundleBody::from_value(&second.to_value().expect("write")),
+        Ok(second)
+    );
 
     for bad in [
         bundle(Some(h[0]), 1, refs(1)),
@@ -61,21 +84,31 @@ fn a_bundle_has_at_most_sixteen_refs_ascending_by_item() {
 fn bodies_refuse_a_field_they_do_not_define_and_a_missing_one() {
     let h = hashes(1);
     let accept = BundleAcceptBody { bundle: h[0] }.to_value().expect("write");
-    assert_eq!(BundleAcceptBody::from_value(&accept), Ok(BundleAcceptBody { bundle: h[0] }));
+    assert_eq!(
+        BundleAcceptBody::from_value(&accept),
+        Ok(BundleAcceptBody { bundle: h[0] })
+    );
     let mut extra = accept.clone();
     extra["more"] = json!(1);
     assert!(BundleAcceptBody::from_value(&extra).is_err());
     assert!(BundleAcceptBody::from_value(&json!({})).is_err());
     let mut lineage = bundle(None, 1, refs(1));
     lineage.as_object_mut().expect("object").remove("lineage");
-    assert_eq!(BundleBody::from_value(&lineage), Err(ObjectError::Noncanonical));
+    assert_eq!(
+        BundleBody::from_value(&lineage),
+        Err(ObjectError::Noncanonical)
+    );
 }
 
 fn send_back(items: Vec<EntryHash>, reason: &str) -> Value {
     let h = hashes(1);
-    SendBackBody { bundle: h[0], items, reason: reason.to_owned() }
-        .to_value()
-        .expect("write")
+    SendBackBody {
+        bundle: h[0],
+        items,
+        reason: reason.to_owned(),
+    }
+    .to_value()
+    .expect("write")
 }
 
 #[test]
@@ -86,7 +119,10 @@ fn a_send_back_names_ascending_items_and_a_plain_reason() {
         items: vec![h[1], h[2]],
         reason: "The test misses the empty case.\n\tPlease add it.".to_owned(),
     };
-    assert_eq!(SendBackBody::from_value(&good.to_value().expect("write")), Ok(good));
+    assert_eq!(
+        SendBackBody::from_value(&good.to_value().expect("write")),
+        Ok(good)
+    );
 
     assert!(SendBackBody::from_value(&send_back(vec![], "why")).is_err());
     assert!(SendBackBody::from_value(&send_back(vec![h[2], h[1]], "why")).is_err());
@@ -118,17 +154,25 @@ fn a_decision_round_trips_in_every_shape_it_can_take() {
             target: Target::Conflict { a: h[0], b: h[1] },
             outcome: Outcome::Accept { resolution: h[2] },
         },
-        DecisionBody { target: Target::Conflict { a: h[0], b: h[1] }, outcome: Outcome::KeepBoth },
+        DecisionBody {
+            target: Target::Conflict { a: h[0], b: h[1] },
+            outcome: Outcome::KeepBoth,
+        },
         DecisionBody {
             target: Target::Disagreement { item: h[0] },
             outcome: Outcome::Pick { position: h[1] },
         },
         DecisionBody {
             target: Target::Disagreement { item: h[0] },
-            outcome: Outcome::OwnWords { text: "Ship the smaller one.".to_owned() },
+            outcome: Outcome::OwnWords {
+                text: "Ship the smaller one.".to_owned(),
+            },
         },
     ] {
-        assert_eq!(DecisionBody::from_value(&body.to_value().expect("write")), Ok(body));
+        assert_eq!(
+            DecisionBody::from_value(&body.to_value().expect("write")),
+            Ok(body)
+        );
     }
 }
 
@@ -143,7 +187,12 @@ fn a_conflict_names_its_lower_hash_first_and_an_outcome_fits_its_target() {
     let disagreement = Target::Disagreement { item: h[0] };
     for (target, outcome) in [
         (conflict, Outcome::Pick { position: h[2] }),
-        (conflict, Outcome::OwnWords { text: "x".to_owned() }),
+        (
+            conflict,
+            Outcome::OwnWords {
+                text: "x".to_owned(),
+            },
+        ),
         (disagreement, Outcome::KeepBoth),
         (disagreement, Outcome::Accept { resolution: h[2] }),
     ] {
@@ -155,7 +204,10 @@ fn a_conflict_names_its_lower_hash_first_and_an_outcome_fits_its_target() {
 fn own_words_are_counted_in_bytes_and_stay_on_one_visible_line() {
     let h = hashes(1);
     let words = |text: String| {
-        decision(Target::Disagreement { item: h[0] }, Outcome::OwnWords { text })
+        decision(
+            Target::Disagreement { item: h[0] },
+            Outcome::OwnWords { text },
+        )
     };
     assert!(DecisionBody::from_value(&words("x".repeat(MAX_OWN_WORDS_BYTES))).is_ok());
     assert!(DecisionBody::from_value(&words("x".repeat(MAX_OWN_WORDS_BYTES + 1))).is_err());
@@ -163,6 +215,9 @@ fn own_words_are_counted_in_bytes_and_stay_on_one_visible_line() {
     assert!(DecisionBody::from_value(&words("\u{20ac}".repeat(80))).is_ok());
     assert!(DecisionBody::from_value(&words("\u{20ac}".repeat(81))).is_err());
     for bad in ["", "   ", "two\nlines", "bell\u{7}", "a\u{202e}b"] {
-        assert!(DecisionBody::from_value(&words(bad.to_owned())).is_err(), "{bad:?}");
+        assert!(
+            DecisionBody::from_value(&words(bad.to_owned())).is_err(),
+            "{bad:?}"
+        );
     }
 }

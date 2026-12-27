@@ -106,6 +106,12 @@ pub(super) enum Expect {
         kept: bool,
         proposal: EntryHash,
     },
+    /// An operator's decision about a conflict, a bundle or a disagreement (Story 28.4):
+    /// `done` is what the operator reads once the host took it.
+    Decide {
+        key: super::decide::DecideKey,
+        done: String,
+    },
 }
 
 /// A change the operator asked for that waits for its confirmation card.
@@ -593,8 +599,9 @@ impl RoomDoor {
                 self.notice = Some(Notice::Refused(reason));
             }
             (expected, refused) => {
-                if !self.work_answered(expected, refused) {
-                    self.fetch_answered(expected, refused);
+                if !self.work_answered(expected, refused) && !self.fetch_answered(expected, refused)
+                {
+                    self.decide_answered(expected, refused);
                 }
             }
         }

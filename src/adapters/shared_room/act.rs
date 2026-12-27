@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::act_decide::{ConflictChoice, DisagreementChoice, check_decide};
 use super::act_items::{NewItem, close_parts, discussion_of, open_discussion, release_parts};
 use super::binding::bound_room;
 use super::fold::{EntryStatus, Phase, Projection, Role};
@@ -116,6 +117,27 @@ pub enum RoomAction {
     /// Open the details of one post: the answer is the room view, where the post carries each
     /// member's own record outcome. Nothing is written.
     Details { entry: EntryHash },
+    /// Accept one revision of a bundle: the feature is done, the room goes on (the creator or a
+    /// co-operator).
+    AcceptBundle { bundle: EntryHash },
+    /// Return some items of one bundle revision to their holders, with a reason they will read
+    /// (the creator or a co-operator).
+    SendBack {
+        bundle: EntryHash,
+        items: Vec<EntryHash>,
+        reason: String,
+    },
+    /// Decide a conflict between two contributions (the creator or a co-operator).
+    DecideConflict {
+        a: EntryHash,
+        b: EntryHash,
+        outcome: ConflictChoice,
+    },
+    /// Decide a disagreement of positions on one item (the creator or a co-operator).
+    DecideDisagreement {
+        item: EntryHash,
+        outcome: DisagreementChoice,
+    },
 }
 
 /// What this host's agent says through its tool (never typed by the operator).
@@ -335,6 +357,8 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
             check_topic(topic)?;
             check_terms_budget(budget, config)
         }
+        RoomAction::SendBack { .. } | RoomAction::DecideDisagreement { .. } => check_decide(action),
+        RoomAction::AcceptBundle { .. } | RoomAction::DecideConflict { .. } => Ok(()),
         RoomAction::Leave
         | RoomAction::Remove { .. }
         | RoomAction::Appoint { .. }
@@ -919,6 +943,12 @@ impl RoomHost {
                 )
             }
             RoomAction::Details { .. } => return Err(RoomRefusal::Internal.into()),
+            RoomAction::AcceptBundle { .. }
+            | RoomAction::SendBack { .. }
+            | RoomAction::DecideConflict { .. }
+            | RoomAction::DecideDisagreement { .. } => {
+                self.decide_parts(store, &projection, me, action)?
+            }
         };
         let body = body.map_err(|_| RoomRefusal::Internal)?;
         // A room of an older profile has no such kind: nothing is signed for it.
@@ -1233,13 +1263,9 @@ impl RoomHost {
         if !store.profile().has(Kind::Wake) {
             return Err(RoomRefusal::EntryRefused.into());
         }
-        let named = projection.posts().iter().any(|post| {
-            post.entry == *naming
-                && post.status == EntryStatus::Valid
-                && post.author != *me
-                && post.names.contains(me)
-        });
-        if !named {
+        // A naming is a message that names this agent, a contribution on an item it holds, or a
+        // send-back of items it holds: the cases `concerns` knows.
+        if projection.concerns(me, naming).is_none() {
             return Err(RoomRefusal::NotAddressed.into());
         }
         let body = WakeBody {

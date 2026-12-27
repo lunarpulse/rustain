@@ -136,7 +136,9 @@ impl SendBackBody {
     /// bidirectional character.
     pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
         let parsed: Self = parse(body, "not a send back body")?;
-        if parsed.items.is_empty() || parsed.items.len() > MAX_BUNDLE_REFS || !ascending(&parsed.items)
+        if parsed.items.is_empty()
+            || parsed.items.len() > MAX_BUNDLE_REFS
+            || !ascending(&parsed.items)
         {
             return Err(invalid("items", "not a short strictly ascending list"));
         }

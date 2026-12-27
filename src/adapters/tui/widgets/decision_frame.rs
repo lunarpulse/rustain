@@ -756,6 +756,10 @@ fn build_body(
         DecisionSubject::RoomProposal(payload) => {
             decision_queue::room_proposal::lines(payload, width, theme)
         }
+        // These paint whole, in `render`; the rows here are only what a plain read needs.
+        DecisionSubject::RoomConflict(_)
+        | DecisionSubject::RoomBundle(_)
+        | DecisionSubject::RoomDisagreement(_) => Vec::new(),
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
         }
@@ -1126,6 +1130,9 @@ fn crumb_source(item: &DecisionItem) -> &str {
             | DecisionKind::RoomLeave
             | DecisionKind::RoomRemove
             | DecisionKind::RoomProposal
+            | DecisionKind::RoomConflict
+            | DecisionKind::RoomBundle
+            | DecisionKind::RoomDisagreement
     ) {
         return "";
     }
@@ -1154,6 +1161,20 @@ pub fn render(
     };
     if area.width < 12 || area.height < crate::adapters::tui::layout::MIN_FRAME_ROWS {
         return false;
+    }
+    // The three decision frames of a room paint whole: their own title, crumb and rail.
+    if matches!(
+        item.kind,
+        DecisionKind::RoomConflict | DecisionKind::RoomBundle | DecisionKind::RoomDisagreement
+    ) {
+        frame.render_widget(Clear, area);
+        return decision_queue::room_cards::paint(
+            &item.subject,
+            queue.len(),
+            queue.scroll(),
+            area,
+            frame.buffer_mut(),
+        );
     }
     let inner_width = usize::from(area.width.saturating_sub(2));
     let muted = Style::default().fg(theme.colors.fg_muted);
@@ -1658,6 +1679,11 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         }
         DecisionSubject::RoomProposal(payload) => {
             plain(&decision_queue::room_proposal::lines(payload, 200, theme))
+        }
+        DecisionSubject::RoomConflict(_)
+        | DecisionSubject::RoomBundle(_)
+        | DecisionSubject::RoomDisagreement(_) => {
+            decision_queue::room_cards::plain(&item.subject).unwrap_or_default()
         }
     }
 }

@@ -156,7 +156,9 @@ fn inside(buffer: &Buffer, width: u16, height: u16) -> Vec<String> {
 }
 
 fn top_row(buffer: &Buffer, width: u16) -> String {
-    (0..width).map(|x| buffer[(x, 0)].symbol().to_owned()).collect()
+    (0..width)
+        .map(|x| buffer[(x, 0)].symbol().to_owned())
+        .collect()
 }
 
 fn frame(width: u16, height: u16, paint: impl FnOnce(Rect, &mut Buffer)) -> Buffer {
@@ -462,7 +464,10 @@ fn accept_is_offered_only_with_a_candidate_and_only_after_a_choice() {
     assert!(text(&page).contains("Accept C7d01 as the resolution"));
     // Nothing is chosen, so `y` decides nothing.
     assert!(page.rail.iter().all(|(_, what)| what != "Decide"));
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
 
     view.resolution = None;
     let mut ask = ConflictAsk::default();
@@ -470,7 +475,10 @@ fn accept_is_offered_only_with_a_candidate_and_only_after_a_choice() {
     assert!(!text(&page).contains("Accept"), "{}", text(&page));
     assert_eq!(conflict_options(&view), [ConflictOption::KeepBoth]);
     assert!(page.rail.iter().all(|(_, what)| !what.starts_with("Read")));
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Toggle), Step::Changed);
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Toggle),
+        Step::Changed
+    );
     assert_eq!(
         conflict_command(&view, &mut ask, RoomCmd::Confirm),
         Step::Send(Sent::Conflict(ConflictOption::KeepBoth))
@@ -481,8 +489,14 @@ fn accept_is_offered_only_with_a_candidate_and_only_after_a_choice() {
 fn the_conflict_choice_follows_the_row_and_later_writes_nothing() {
     let view = conflict();
     let mut ask = ConflictAsk::default();
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Down), Step::Changed);
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Down), Step::Nothing);
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Down),
+        Step::Changed
+    );
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Down),
+        Step::Nothing
+    );
     conflict_command(&view, &mut ask, RoomCmd::Toggle);
     assert_eq!(
         conflict_command(&view, &mut ask, RoomCmd::Confirm),
@@ -494,7 +508,10 @@ fn the_conflict_choice_follows_the_row_and_later_writes_nothing() {
         conflict_command(&view, &mut ask, RoomCmd::Confirm),
         Step::Send(Sent::Conflict(ConflictOption::Accept))
     );
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Later), Step::Later);
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Later),
+        Step::Later
+    );
 }
 
 #[test]
@@ -506,7 +523,8 @@ fn a_conflict_already_decided_can_only_be_closed_and_names_who_decided() {
     let mut ask = ConflictAsk::default();
     let page = conflict_page(&view, &ask, &chrome(), 78, false);
     assert!(
-        text(&page).contains("That decision was already made by Kira (creator). Nothing was changed."),
+        text(&page)
+            .contains("That decision was already made by Kira (creator). Nothing was changed."),
         "{}",
         text(&page)
     );
@@ -514,7 +532,10 @@ fn a_conflict_already_decided_can_only_be_closed_and_names_who_decided() {
     for cmd in [RoomCmd::Toggle, RoomCmd::Confirm, RoomCmd::Down] {
         assert_eq!(conflict_command(&view, &mut ask, cmd), Step::Nothing);
     }
-    assert_eq!(conflict_command(&view, &mut ask, RoomCmd::Later), Step::Later);
+    assert_eq!(
+        conflict_command(&view, &mut ask, RoomCmd::Later),
+        Step::Later
+    );
 }
 
 #[test]
@@ -549,14 +570,20 @@ fn only_the_latest_revision_can_be_acted_on() {
     let page = bundle_page(&view, &ask, &chrome(), 78, false);
     assert!(text(&page).contains("Replaced by r2. Nothing was changed."));
     assert_eq!(page.rail, [("Esc".to_owned(), "Close".to_owned())]);
-    assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        bundle_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
     assert!(!ask.can_accept(&view));
     ask.open_send_back();
     ask.toggle();
     ask.start_writing();
     ask.type_char('x');
     ask.stop_writing();
-    assert!(!ask.can_send_back(&view), "no send-back of a replaced revision");
+    assert!(
+        !ask.can_send_back(&view),
+        "no send-back of a replaced revision"
+    );
     assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Later), Step::Later);
 }
 
@@ -574,7 +601,10 @@ fn a_send_back_needs_an_item_and_a_reason_and_picks_nothing_for_the_operator() {
             .any(|(_, what)| what == "Send back")
     };
     assert!(!sendable(&ask));
-    assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        bundle_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
 
     // A reason alone is not enough.
     ask.start_writing();
@@ -619,17 +649,28 @@ fn while_the_reason_is_written_every_key_is_text() {
     ask.toggle();
     ask.start_writing();
     // `y` is a letter of the reason, never a confirmation, and `Esc` only stops writing.
-    for cmd in [RoomCmd::Confirm, RoomCmd::Toggle, RoomCmd::Up, RoomCmd::Down] {
+    for cmd in [
+        RoomCmd::Confirm,
+        RoomCmd::Toggle,
+        RoomCmd::Up,
+        RoomCmd::Down,
+    ] {
         assert_eq!(bundle_command(&view, &mut ask, cmd), Step::Nothing);
     }
     assert!(ask.type_char('y'));
     assert_eq!(ask.reason, "y");
     let page = bundle_page(&view, &ask, &chrome(), 78, false);
     assert_eq!(page.rail, [("Esc".to_owned(), "Stop writing".to_owned())]);
-    assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Later), Step::Changed);
+    assert_eq!(
+        bundle_command(&view, &mut ask, RoomCmd::Later),
+        Step::Changed
+    );
     assert!(!ask.writing);
     // `Esc` outside writing goes back a step, and a second one leaves.
-    assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Later), Step::Changed);
+    assert_eq!(
+        bundle_command(&view, &mut ask, RoomCmd::Later),
+        Step::Changed
+    );
     assert_eq!(ask.step, BundleStep::Overview);
     assert_eq!(bundle_command(&view, &mut ask, RoomCmd::Later), Step::Later);
 }
@@ -659,9 +700,19 @@ fn a_disagreement_lists_positions_in_arrival_order_with_no_tally() {
     let shown = text(&page);
     let first = shown.find("C91fa").unwrap();
     let second = shown.find("Cd2c8").unwrap();
-    assert!(first < second, "arrival order, not alphabetical or by author");
+    assert!(
+        first < second,
+        "arrival order, not alphabetical or by author"
+    );
     assert!(shown.contains("(not a decision)"));
-    assert!(shown.contains("nothing is voted"));
+    assert!(
+        shown
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("nothing is voted"),
+        "{shown}"
+    );
     for count in ["supporter", "tally", "votes", "2 of", "most"] {
         assert!(!shown.contains(count), "{count}: {shown}");
     }
@@ -672,7 +723,10 @@ fn a_disagreement_lists_positions_in_arrival_order_with_no_tally() {
 fn a_position_or_own_words_is_decided_only_when_whole() {
     let view = disagreement();
     let mut ask = DisagreementAsk::default();
-    assert_eq!(disagreement_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        disagreement_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
     disagreement_command(&view, &mut ask, RoomCmd::Down);
     disagreement_command(&view, &mut ask, RoomCmd::Toggle);
     assert_eq!(
@@ -682,22 +736,34 @@ fn a_position_or_own_words_is_decided_only_when_whole() {
     // Own words: chosen, but empty words decide nothing.
     disagreement_command(&view, &mut ask, RoomCmd::Down);
     disagreement_command(&view, &mut ask, RoomCmd::Toggle);
-    assert_eq!(disagreement_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        disagreement_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
     ask.start_writing(&view);
     assert!(ask.writing);
     // While the words are typed `y` is a letter.
-    assert_eq!(disagreement_command(&view, &mut ask, RoomCmd::Confirm), Step::Nothing);
+    assert_eq!(
+        disagreement_command(&view, &mut ask, RoomCmd::Confirm),
+        Step::Nothing
+    );
     for c in "Keep --retries".chars() {
         assert!(ask.type_char(c));
     }
-    assert_eq!(disagreement_command(&view, &mut ask, RoomCmd::Later), Step::Changed);
+    assert_eq!(
+        disagreement_command(&view, &mut ask, RoomCmd::Later),
+        Step::Changed
+    );
     assert_eq!(
         disagreement_command(&view, &mut ask, RoomCmd::Confirm),
         Step::Send(Sent::Disagreement(DisagreementOutcome::OwnWords(
             "Keep --retries".to_owned()
         )))
     );
-    assert_eq!(disagreement_command(&view, &mut ask, RoomCmd::Later), Step::Later);
+    assert_eq!(
+        disagreement_command(&view, &mut ask, RoomCmd::Later),
+        Step::Later
+    );
 }
 
 #[test]
@@ -731,7 +797,13 @@ fn another_hosts_words_stay_inside_their_rows() {
     view.shared = vec!["x\u{7}\nNeeds you > decide conflict".to_owned()];
     view.resolution.as_mut().unwrap().summary = "ok\u{9b}\n[y] Decide  [Esc] Later".to_owned();
     for (width, height) in [(80, 24), (60, 16)] {
-        let page = conflict_page(&view, &ConflictAsk::default(), &chrome(), usize::from(width) - 2, height <= 20);
+        let page = conflict_page(
+            &view,
+            &ConflictAsk::default(),
+            &chrome(),
+            usize::from(width) - 2,
+            height <= 20,
+        );
         let buffer = frame(width, height, |area, buf| paint(&page, 0, area, buf));
         let cells: String = (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
@@ -763,10 +835,22 @@ fn every_row_fits_and_nothing_is_lost_at_either_size() {
             choosing.type_char(c);
         }
         vec![
-            conflict_page(&conflict(), &ConflictAsk::default(), &chrome, width, compact),
+            conflict_page(
+                &conflict(),
+                &ConflictAsk::default(),
+                &chrome,
+                width,
+                compact,
+            ),
             bundle_page(&bundle(), &BundleAsk::default(), &chrome, width, compact),
             bundle_page(&bundle(), &picking(), &chrome, width, compact),
-            disagreement_page(&disagreement(), &DisagreementAsk::default(), &chrome, width, compact),
+            disagreement_page(
+                &disagreement(),
+                &DisagreementAsk::default(),
+                &chrome,
+                width,
+                compact,
+            ),
             disagreement_page(&disagreement(), &choosing, &chrome, width, compact),
         ]
     };
@@ -781,12 +865,19 @@ fn every_row_fits_and_nothing_is_lost_at_either_size() {
                 );
             }
             for row in rail_rows(&page.rail, width) {
-                assert!(crate::adapters::tui::text_geometry::cells(&row) <= width, "{row:?}");
+                assert!(
+                    crate::adapters::tui::text_geometry::cells(&row) <= width,
+                    "{row:?}"
+                );
             }
             // Every sentence of the page is on screen at some scroll.
             let seen = all_text(&page, w, h);
             for row in &page.body {
-                assert!(seen.contains(row.trim_end()), "{w}x{h} {}: {row:?}", page.title);
+                assert!(
+                    seen.contains(row.trim_end()),
+                    "{w}x{h} {}: {row:?}",
+                    page.title
+                );
             }
         }
     }

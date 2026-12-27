@@ -1400,3 +1400,7 @@ mod outlives_capture;
 // The work of the room (Story 28.3) is captured in a directory of its own.
 #[path = "room_wire_items.rs"]
 mod items_capture;
+
+// Bundles, conflicts and decisions (Story 28.4) are captured in a directory of their own.
+#[path = "room_wire_decide.rs"]
+mod decide_capture;

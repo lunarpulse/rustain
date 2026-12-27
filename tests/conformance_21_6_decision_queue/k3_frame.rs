@@ -10,8 +10,10 @@ use std::time::Duration;
 use ratatui::layout::Rect;
 use rustain::adapters::daemon::protocol::{DaemonFrame, RoomOutcome, SwitchOutcome};
 use rustain::adapters::shared_room::{
-    Actor, Budget, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryHash,
-    InviteCard, MemberStateView, MemberView, PostKind, PostView, ReceivedState, RoomId,
+    Actor, BodyState, Budget, BundleRefView, BundleStateView, BundleView, CardInviter, CardMember,
+    CardShares, ChangedTerms, ConflictStateView, ConflictView, ContributionView, DeclaredLabels,
+    DisagreementView, DiscussionView, EntryHash, InviteCard, ItemStateView, ItemView,
+    MemberStateView, MemberView, PositionView, PostKind, PostView, Product, ReceivedState, RoomId,
     RoomRefusal, RoomView, RoomsLayer, RoomsSwitch, ViewAudience,
 };
 use rustain::adapters::tui::app::{InputAction, handle_input};
@@ -228,6 +230,65 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
                 &decision_queue::room_proposal::proposal_key(&hash(2))
             ));
         }
+        DecisionKind::RoomConflict => {
+            in_a_room_with(state, 1, |room| decide_room(room, &[1, 2], &[]));
+            room_pump(state);
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room_cards::conflict_key(&hash(0x11), &hash(0x12))
+            ));
+        }
+        DecisionKind::RoomBundle => {
+            in_a_room_with(state, 1, |room| {
+                decide_room(room, &[1, 2], &[]);
+                room.conflicts.clear();
+                room.bundles = vec![BundleView {
+                    entry: hash(0x40),
+                    revision: 1,
+                    author: peer(2),
+                    refs: (1..=2)
+                        .map(|n| BundleRefView {
+                            item: hash(0x20 + n),
+                            item_label: format!("#{n}a"),
+                            contribution: hash(0x10 + n),
+                            contribution_label: format!("C{n}a"),
+                            live: true,
+                        })
+                        .collect(),
+                    state: BundleStateView::Current,
+                    not_in: Vec::new(),
+                    undecided: Vec::new(),
+                }];
+            });
+            room_pump(state);
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room_cards::bundle_key(&hash(0x40))
+            ));
+        }
+        DecisionKind::RoomDisagreement => {
+            in_a_room_with(state, 1, |room| {
+                decide_room(room, &[1, 2], &[]);
+                room.conflicts.clear();
+                room.disagreements = vec![DisagreementView {
+                    item: hash(0x21),
+                    item_label: "#1a".to_owned(),
+                    positions: (1..=2)
+                        .map(|n| PositionView {
+                            entry: hash(0x10 + n),
+                            label: format!("C{n}a"),
+                            author: peer(1 + n),
+                        })
+                        .collect(),
+                    decisions: Vec::new(),
+                }];
+            });
+            room_pump(state);
+            assert!(decision_queue::open(
+                state,
+                &decision_queue::room_cards::disagreement_key(&hash(0x21))
+            ));
+        }
         DecisionKind::RoomInvite => {
             state.rooms.apply(&DaemonFrame::RoomInvites {
                 cards: vec![invite_card()],
@@ -320,6 +381,10 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
         notice: None,
         items: Vec::new(),
         contributions: Vec::new(),
+        conflicts: Vec::new(),
+        bundles: Vec::new(),
+        disagreements: Vec::new(),
+        may_decide: false,
     };
     tweak(&mut view);
     state.rooms.apply(&DaemonFrame::RoomResult {
@@ -330,7 +395,56 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
     state.rooms.on_key(RoomCmd::Open);
 }
 
-const ALL: [DecisionKind; 12] = [
+fn room_pump(state: &mut TuiState) {
+    decision_queue::room::pump(state);
+}
+
+/// A room of version 6 whose viewer may decide, with two items each holding a contribution
+/// (`n` is 1 and 2: items at `0x21`, `0x22`, contributions at `0x11`, `0x12`) and the conflict
+/// between the two contributions.
+fn decide_room(room: &mut RoomView, items: &[u8], _unused: &[u8]) {
+    room.version = 6;
+    room.may_decide = true;
+    for &n in items {
+        room.items.push(ItemView {
+            entry: hash(0x20 + n),
+            label: format!("#{n}a"),
+            domain: "dev".to_owned(),
+            title: format!("item {n}"),
+            state: ItemStateView::Contributed,
+            holder: Some(peer(n)),
+            discussion: DiscussionView::Open,
+            opener: peer(1),
+            mediator: peer(1),
+        });
+        room.contributions.push(ContributionView {
+            entry: hash(0x10 + n),
+            at_ms: 1_766_664_000_000 + u64::from(n) * 60_000,
+            label: format!("C{n}a"),
+            item: hash(0x20 + n),
+            item_label: format!("#{n}a"),
+            author: peer(n),
+            summary: format!("patch {n}"),
+            size: 2048,
+            product: Product::Patch,
+            body: BodyState::NotFetched,
+            later: false,
+            conflicting: true,
+            earlier: false,
+        });
+    }
+    room.conflicts = vec![ConflictView {
+        a: hash(0x11),
+        b: hash(0x12),
+        a_label: "C1a".to_owned(),
+        b_label: "C2a".to_owned(),
+        shared: vec!["src/lib.rs".to_owned()],
+        state: ConflictStateView::Undecided,
+        decisions: Vec::new(),
+    }];
+}
+
+const ALL: [DecisionKind; 15] = [
     DecisionKind::Recovery,
     DecisionKind::Carryover,
     DecisionKind::Budget,
@@ -342,6 +456,9 @@ const ALL: [DecisionKind; 12] = [
     DecisionKind::RoomLeave,
     DecisionKind::RoomRemove,
     DecisionKind::RoomProposal,
+    DecisionKind::RoomConflict,
+    DecisionKind::RoomBundle,
+    DecisionKind::RoomDisagreement,
     DecisionKind::RoomInvite,
 ];
 

@@ -495,6 +495,10 @@ pub(super) fn walk(
             | Body::Release(_)
             | Body::Contribution(_)
             | Body::DiscussionClose(_)
+            | Body::Bundle(_)
+            | Body::BundleAccept(_)
+            | Body::SendBack(_)
+            | Body::Decision(_)
             | Body::Refused(_) => {}
             Body::Mediator(chosen) => {
                 if walk

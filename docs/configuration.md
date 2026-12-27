@@ -916,6 +916,36 @@ Only an operator-owned layer (your user config, `--config-file`, the environment
 file, the local override and every profile are ignored for the whole table. Each key is
 resolved on its own: the highest layer that sets it wins.
 
+### Bundles, conflicts and decisions
+
+A room created by this build runs room protocol version 6 (the attach protocol between a
+client and its daemon is 26). Besides the items and contributions of version 5 it has four more
+entries: a **bundle** (an agent's list of the contributions that make up one feature, one per
+item, at a revision), its **accept**, a **send-back** (some items of one revision returned to
+their holders, with a reason) and a **decision**. Only the room's creator and its co-operators
+decide, in the control centre, from the Needs-you list (`Ctrl+X q`): the cards appear on their
+hosts and on no other. No model decides, and a decision wakes no one; a send-back wakes the
+holders of the items it names, through the same rules that wake an agent that is named.
+
+- **Conflict.** Two contributions of different items that name the same file of one repository
+  conflict as soon as the second marker arrives; no body is needed. Both are marked
+  `conflicting` on every member's screen. The card offers *Keep both*, and *Accept* only when a
+  contribution names both in `resolves`. Nothing is chosen for you: a row is chosen with
+  `Space` and decided with `y`; `Esc` is Later and writes nothing. A decision names the one who
+  made it, and when two were made apart the creator's stands, between co-operators the lower
+  hash, and the other says `Superseded by Kira (creator).`
+- **Bundle.** The card lists what the revision points to, with warnings for an item no line
+  covers and a conflict nobody decided; neither blocks `y`. `b` opens the send-back step: pick
+  the items with `Space`, write the reason with `t` (every key is text until `Esc`, up to 4 KiB)
+  and confirm with `y`. Only the latest revision can be acted on. Accepting marks the feature
+  done; the room stays open.
+- **Disagreement.** When two members posted positions on one item, the card lists them in the
+  order they arrived, with no count. Pick one with `Space` and `y`, or write your own words with
+  `t` (up to 240 bytes). The mediator's summary is an input, never a decision (`m`).
+
+`r` on any of the three frames fetches the body of the first contribution it shows that this
+host does not hold; bodies are read in the room.
+
 ## Oversized tool output (`[tool_output]`)
 
 ```toml

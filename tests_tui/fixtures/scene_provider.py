@@ -487,6 +487,9 @@ _ROOM_HEADER = re.compile(
 # returned. The newest one wins; unbound, the placeholder stays and the product refuses it.
 _ITEM_LABEL = re.compile(r"\{\{item_label\}\}")
 _CONTRIBUTION_LABEL = re.compile(r"\{\{contribution_label\}\}")
+# `{{contribution_label_prev}}`: the newest contribution label that is not the newest one: a
+# second contribution a bundle names (Story 28.4).
+_CONTRIBUTION_LABEL_PREV = re.compile(r"\{\{contribution_label_prev\}\}")
 _ITEM_SEEN = re.compile(r"#[0-9a-f]{4,12}\b")
 _CONTRIBUTION_SEEN = re.compile(r"\bC[0-9a-f]{4,12}\b")
 
@@ -534,7 +537,13 @@ def _bind_peer_refs(turn: dict, request_text: str) -> dict:
         text = _ROOM_REF.sub(
             resolve_room, _ECHOED_REF.sub(resolve_echo, _PEER_REF.sub(resolve, text))
         )
+        def previous(match: "re.Match[str]") -> str:
+            found = _CONTRIBUTION_SEEN.findall(request_text)
+            others = [label for label in found if found and label != found[-1]]
+            return others[-1] if others else match.group(0)
+
         text = _ITEM_LABEL.sub(newest(_ITEM_SEEN), text)
+        text = _CONTRIBUTION_LABEL_PREV.sub(previous, text)
         return _CONTRIBUTION_LABEL.sub(newest(_CONTRIBUTION_SEEN), text)
 
     def walk(value):

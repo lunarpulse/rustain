@@ -104,6 +104,12 @@ pub enum DecisionKind {
     RoomRemove,
     /// A mediator proposes closing a discussion the operator opened (Story 28.2).
     RoomProposal,
+    /// Two contributions change the same file and a decider must say what stands (Story 28.4).
+    RoomConflict,
+    /// A bundle revision waits to be accepted or to have items sent back (Story 28.4).
+    RoomBundle,
+    /// Members posted different positions on one item and a decider must decide (Story 28.4).
+    RoomDisagreement,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -143,7 +149,10 @@ impl DecisionKind {
             | Self::RoomsOff
             | Self::RoomLeave
             | Self::RoomRemove
-            | Self::RoomProposal => Context::RoomsOn,
+            | Self::RoomProposal
+            | Self::RoomConflict
+            | Self::RoomBundle
+            | Self::RoomDisagreement => Context::RoomsOn,
             Self::RoomInvite => Context::RoomInvite,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
@@ -201,6 +210,9 @@ impl DecisionKind {
             Self::RoomLeave => "Leave the room",
             Self::RoomRemove => "Remove member",
             Self::RoomProposal => "Close discussion",
+            Self::RoomConflict => "Decide conflict",
+            Self::RoomBundle => "Decide bundle",
+            Self::RoomDisagreement => "Decide disagreement",
         }
     }
 
@@ -247,6 +259,24 @@ impl DecisionKind {
             Self::RoomLeave => "Decision: Leave the room",
             Self::RoomRemove => "Decision: Remove member",
             Self::RoomProposal => "Decision: Close discussion",
+            Self::RoomConflict => "Decision: Decide conflict",
+            Self::RoomBundle => "Decision: Decide bundle",
+            Self::RoomDisagreement => "Decision: Decide disagreement",
+        }
+    }
+
+    /// Where the room's decision cards sort among themselves (Story 28.6 orders the whole queue
+    /// with it): your own approval first, then a bundle, a conflict, a disagreement, a fallback,
+    /// a proposal, an invite. `None` for a kind of no room rank. Lower comes first.
+    #[must_use]
+    pub const fn rank(self) -> Option<u8> {
+        match self {
+            Self::RoomBundle => Some(1),
+            Self::RoomConflict => Some(2),
+            Self::RoomDisagreement => Some(3),
+            Self::RoomProposal => Some(5),
+            Self::RoomInvite => Some(6),
+            _ => None,
         }
     }
 
@@ -559,6 +589,9 @@ impl DecisionKind {
             Self::RoomsOn => super::room::rooms_on_rail(),
             Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => super::room::confirm_rail(self),
             Self::RoomProposal => super::room_proposal::rail(false),
+            Self::RoomConflict | Self::RoomBundle | Self::RoomDisagreement => {
+                super::room_cards::rail()
+            }
             Self::RoomInvite => vec![(
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
@@ -680,6 +713,9 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::RoomProposal(payload) => {
                 super::room_proposal::rail(payload.facts.item.is_some())
             }
+            DecisionSubject::RoomConflict(_)
+            | DecisionSubject::RoomBundle(_)
+            | DecisionSubject::RoomDisagreement(_) => super::room_cards::rail(),
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
@@ -927,6 +963,12 @@ pub enum DecisionSubject {
     RoomConfirm(Box<super::room::RoomConfirmPayload>),
     /// A mediator's proposal to close a discussion; the card can only wait.
     RoomProposal(Box<super::room_proposal::RoomProposalPayload>),
+    /// A conflict between two contributions, with the frame's own state.
+    RoomConflict(Box<super::room_cards::RoomConflictPayload>),
+    /// A bundle revision, with the frame's own state.
+    RoomBundle(Box<super::room_cards::RoomBundlePayload>),
+    /// A disagreement of positions, with the frame's own state.
+    RoomDisagreement(Box<super::room_cards::RoomDisagreementPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

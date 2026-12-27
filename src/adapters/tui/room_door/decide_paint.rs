@@ -313,8 +313,14 @@ pub fn conflict_page(
     width: usize,
     compact: bool,
 ) -> Page {
-    let (a, b) = (inert(&view.a.label, NAME_MAX), inert(&view.b.label, NAME_MAX));
-    let mut rows = wrap(&chrome.crumb(&format!("decide conflict | {a} and {b}")), width);
+    let (a, b) = (
+        inert(&view.a.label, NAME_MAX),
+        inert(&view.b.label, NAME_MAX),
+    );
+    let mut rows = wrap(
+        &chrome.crumb(&format!("decide conflict | {a} and {b}")),
+        width,
+    );
     let keys = &chrome.keys;
     if let Some(decided) = &view.decided {
         say(
@@ -348,7 +354,11 @@ pub fn conflict_page(
     gap(&mut rows, compact);
     match &view.resolution {
         Some(resolution) => {
-            say(&mut rows, "Resolving contribution from the integrator:", width);
+            say(
+                &mut rows,
+                "Resolving contribution from the integrator:",
+                width,
+            );
             rows.extend(wrap_hanging(
                 &format!(
                     "{}  {}",
@@ -697,7 +707,12 @@ fn send_back_page(
 ) -> Page {
     let keys = &chrome.keys;
     let revision = view.revision;
-    let mut rows = wrap(&chrome.crumb(&format!("send back bundle r{revision} | pick the items to fix")), width);
+    let mut rows = wrap(
+        &chrome.crumb(&format!(
+            "send back bundle r{revision} | pick the items to fix"
+        )),
+        width,
+    );
     say(
         &mut rows,
         "Each picked item returns to taken with the same holder. Items you do not pick stay contributed.",
@@ -732,7 +747,12 @@ fn send_back_page(
         );
     } else {
         for line in ask.reason.split('\n') {
-            rows.extend(wrap_hanging(&inert(line, REASON_MAX_BYTES), "  ", "  ", width));
+            rows.extend(wrap_hanging(
+                &inert(line, REASON_MAX_BYTES),
+                "  ",
+                "  ",
+                width,
+            ));
         }
     }
     gap(&mut rows, compact);
@@ -838,9 +858,7 @@ impl DisagreementAsk {
 
     /// Add one character to the words; false when it would pass 240 bytes.
     pub fn type_char(&mut self, c: char) -> bool {
-        if !self.writing
-            || c.is_control()
-            || self.words.len() + c.len_utf8() > OWN_WORDS_MAX_BYTES
+        if !self.writing || c.is_control() || self.words.len() + c.len_utf8() > OWN_WORDS_MAX_BYTES
         {
             return false;
         }
@@ -880,7 +898,10 @@ pub fn disagreement_page(
 ) -> Page {
     let keys = &chrome.keys;
     let item = inert(&view.item_label, NAME_MAX);
-    let mut rows = wrap(&chrome.crumb(&format!("decide disagreement | item {item}")), width);
+    let mut rows = wrap(
+        &chrome.crumb(&format!("decide disagreement | item {item}")),
+        width,
+    );
     if let Some(decided) = &view.decided {
         say(
             &mut rows,
@@ -930,7 +951,9 @@ pub fn disagreement_page(
     rows.extend(choice_row(
         ask.cursor == own,
         ask.chosen == Some(own),
-        &format!("Neither: write the decision in your own words (up to {OWN_WORDS_MAX_BYTES} bytes)"),
+        &format!(
+            "Neither: write the decision in your own words (up to {OWN_WORDS_MAX_BYTES} bytes)"
+        ),
         width,
     ));
     if ask.chosen == Some(own) {
@@ -948,7 +971,12 @@ pub fn disagreement_page(
                 }
             ));
         } else {
-            rows.extend(wrap_hanging(&inert(&ask.words, OWN_WORDS_MAX_BYTES), "    ", "    ", width));
+            rows.extend(wrap_hanging(
+                &inert(&ask.words, OWN_WORDS_MAX_BYTES),
+                "    ",
+                "    ",
+                width,
+            ));
         }
     }
     gap(&mut rows, compact);
@@ -1066,7 +1094,12 @@ pub fn paint_conflict(
     buf: &mut Buffer,
 ) {
     let (width, compact) = setup(area);
-    paint(&conflict_page(view, ask, chrome, width, compact), scroll, area, buf);
+    paint(
+        &conflict_page(view, ask, chrome, width, compact),
+        scroll,
+        area,
+        buf,
+    );
 }
 
 /// Paint the bundle frame (either step) in `area`.
@@ -1079,7 +1112,12 @@ pub fn paint_bundle(
     buf: &mut Buffer,
 ) {
     let (width, compact) = setup(area);
-    paint(&bundle_page(view, ask, chrome, width, compact), scroll, area, buf);
+    paint(
+        &bundle_page(view, ask, chrome, width, compact),
+        scroll,
+        area,
+        buf,
+    );
 }
 
 /// Paint the disagreement frame in `area`.

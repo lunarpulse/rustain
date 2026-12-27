@@ -110,7 +110,14 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// each post and each void the `item` it is about. A v23 or v24 peer on either side does not
 /// know them; the exact-match version makes the combination fail at the handshake. Local IPC
 /// only: no peer wire changes.
-pub const PROTOCOL_VERSION: u32 = 25;
+///
+/// v26 (Story 28.4): `RoomAction` gains `AcceptBundle`, `SendBack`, `DecideConflict` and
+/// `DecideDisagreement`, and `RoomView` the room's `conflicts`, `bundles` and `disagreements`
+/// and whether this host's agent may decide (`mayDecide`). `RoomRefusal` gains `NotDecider`,
+/// `BundleReplaced`, `NothingSelected`, `ReasonEmpty`, `ReasonTooLong`, `DecisionStale` and
+/// `OwnWordsInvalid`. A v25 peer on either side does not know them; the exact-match version
+/// makes the combination fail at the handshake. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force

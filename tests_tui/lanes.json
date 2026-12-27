@@ -65,6 +65,8 @@
     "test_story_28_2_requests.py": "native_nightly",
     "test_story_28_3_requests.py": "native_nightly",
     "test_story_28_3_work.py": "native_nightly",
+    "test_story_28_4_decide.py": "native_nightly",
+    "test_story_28_4_requests.py": "native_nightly",
     "test_story_28_8_lifecycle.py": "native_nightly",
     "test_story_27_1_sessions.py": "native_nightly",
     "test_story_23_3_offload_tui.py": "core",

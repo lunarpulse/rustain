@@ -27,7 +27,11 @@ pub struct Cand {
 /// A decision that sees an earlier one was made over it and is void (there is no re-decide).
 fn competing(cands: &[Cand], precedes: &dyn Fn(&EntryHash, &EntryHash) -> bool) -> Vec<Cand> {
     let mut seen = BTreeSet::new();
-    let unique: Vec<Cand> = cands.iter().filter(|c| seen.insert(c.entry)).copied().collect();
+    let unique: Vec<Cand> = cands
+        .iter()
+        .filter(|c| seen.insert(c.entry))
+        .copied()
+        .collect();
     unique
         .iter()
         .filter(|c| {
