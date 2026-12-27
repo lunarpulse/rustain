@@ -309,7 +309,7 @@ pub fn current() -> Option<RoomScope> {
 ///
 /// # Errors
 ///
-/// The provider's own error, or a body-free [`ProviderError::Other`] with the sentence of the
+/// The provider's own error, or a body-free [`ProviderError::RoomRefused`] with the sentence of the
 /// [`RoomStop`] when the request was not admitted: nothing reached the provider then.
 pub async fn open(
     provider: &dyn StreamingProvider,
@@ -330,7 +330,7 @@ pub async fn open(
             u64::from(options.max_tokens),
         )
         .await
-        .map_err(|stop| ProviderError::Other(stop.words().to_owned()))?;
+        .map_err(|stop| ProviderError::RoomRefused(stop.words()))?;
     let Some(grant) = grant else {
         return provider.stream_completion(messages, options).await;
     };

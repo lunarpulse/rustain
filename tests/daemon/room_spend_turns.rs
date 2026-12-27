@@ -29,6 +29,7 @@ use rustain::adapters::shared_room::{Budget, EntryHash, Hash32, NewRoom, RoomHos
 use rustain::adapters::subagent::{InProcessSubagentRunner, SubagentProvider};
 use rustain::domain::clock::{MockClock, SystemClock};
 use rustain::domain::errors::{PermissionError, ProviderError};
+use rustain::domain::events::AppEvent;
 use rustain::domain::models::capability_registry::RegisteredCapability;
 use rustain::domain::models::conversation_delivery::WriterLease;
 use rustain::domain::models::failover::{FailoverRouteConfig, ModelTarget};
@@ -36,7 +37,7 @@ use rustain::domain::models::pricing::PricingConfig;
 use rustain::domain::models::usage::UsageInfo;
 use rustain::domain::models::{
     AgentId, AppConfig, CapabilityId, CapabilityToken, ChannelKind, CompletionOptions,
-    Conversation, FileOperation, Message, ModelCapability, ModelDescriptor, PathAccessType,
+    Conversation, FileOperation, NoticeLevel, Message, ModelCapability, ModelDescriptor, PathAccessType,
     PermissionMode, ProviderDescriptor, RoomPrincipal, SandboxPolicy, StopReason, StreamChunk,
     ToolDefinition, ToolResult, TrustTier, TurnOrigin,
 };
@@ -481,7 +482,12 @@ async fn rig(
 impl Rig {
     /// One turn through the daemon's own spawn site, run to its end.
     async fn turn(&self, origin: TurnOrigin) {
-        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        drop(self.turn_events(origin).await);
+    }
+
+    /// The same, and every event the turn published, in order.
+    async fn turn_events(&self, origin: TurnOrigin) -> Vec<AppEvent> {
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut conversation = self.conversation.lock().await;
         let handle = self
             .runtime
@@ -498,6 +504,12 @@ impl Rig {
             .await
             .expect("the turn ends")
             .expect("the turn task does not panic");
+        drop(tx);
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(event);
+        }
+        seen
     }
 
     fn account(&self) -> std::sync::Arc<rustain::adapters::shared_room::RoomAccount> {
@@ -585,6 +597,70 @@ async fn a_direct_turn_through_the_router_is_priced_by_its_serving_provider_and_
         "an empty request log, not an absent receipt"
     );
     assert_eq!(rig.settled().0, 36_000, "a refused request spends nothing");
+}
+
+/// The sentences a refused turn showed the operator.
+fn notices(events: &[AppEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::SystemNotice {
+                level: NoticeLevel::Error,
+                message,
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A request the own limit refuses ends the turn with the sentence that says so, not with an
+/// empty page.
+///
+/// Red when: the refusal is swallowed, or replaced by a failover sentence that does not name
+/// the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_own_limit_refuses_is_said_in_words() {
+    let endpoint = Endpoint::new("p", vec![]);
+    let rig = rig(
+        std::slice::from_ref(&endpoint),
+        tokens(1_000_000),
+        tokens(10),
+        |_| {},
+    )
+    .await;
+    let events = rig.turn_events(TurnOrigin::Interactive).await;
+    assert_eq!(endpoint.count(), 0, "nothing was sent");
+    let said = notices(&events);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("Your own limit for this room is reached; nothing was sent.")),
+        "{said:?} in {events:?}"
+    );
+}
+
+/// A wake the room's stop refuses ends with the sentence that says the room stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_the_room_stop_refuses_is_said_in_words() {
+    let endpoint = Endpoint::new("p", vec![Reply::Say(observed(5_000, 1_000))]);
+    let rig = rig(
+        std::slice::from_ref(&endpoint),
+        tokens(6_000),
+        tokens(1_000_000),
+        |_| {},
+    )
+    .await;
+    rig.turn(TurnOrigin::Interactive).await;
+    rig.reported().await;
+    let origin = room_turn(&rig);
+    let events = with_cause(RoomWork::Named(a_naming()), rig.turn_events(origin)).await;
+    assert_eq!(endpoint.count(), 1, "nothing more was sent");
+    let said = notices(&events);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("The room budget is reached; nothing was sent.")),
+        "{said:?} in {events:?}"
+    );
 }
 
 // ── the turn a naming set going ─────────────────────────────────────────────────────────────
@@ -717,5 +793,35 @@ async fn a_failover_attempt_is_metered_like_the_first() {
         spent >= 777_000 + 8_192,
         "the failed attempt is charged its whole reservation and the replacement what it \
          measured: {spent}"
+    );
+}
+
+/// The same refusal on a route that has a replacement: the replacement is the same member's
+/// request and is refused for the same reason, so the turn ends with a sentence that says what
+/// was refused, never silently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_on_a_route_with_a_replacement_still_says_so() {
+    let primary = Endpoint::new("p", vec![]);
+    let backup = Endpoint::new("q", vec![]);
+    let rig = rig(
+        &[primary.clone(), backup.clone()],
+        tokens(1_000_000),
+        tokens(10),
+        |config| {
+            config.failover.routes.push(FailoverRouteConfig {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                alternatives: vec![ModelTarget::new("q", "m")],
+            });
+        },
+    )
+    .await;
+    let events = rig.turn_events(TurnOrigin::Interactive).await;
+    assert_eq!((primary.count(), backup.count()), (0, 0), "nothing was sent");
+    let said = notices(&events);
+    assert!(!said.is_empty(), "the turn ended in silence: {events:?}");
+    assert!(
+        said.iter().any(|line| line.contains("nothing was sent")),
+        "{said:?}"
     );
 }

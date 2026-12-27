@@ -66,7 +66,7 @@ impl RoomHost {
         // The switch does not end the account: a session bound to a metered room keeps
         // counting while rooms are off, and only the publication waits for the switch.
         // A session in no room never reads the identity: a daemon without rooms has none.
-        let (room, me, feed, limit, totals, budget, reported) = {
+        let (room, feed, limit, totals, budget, reported) = {
             let mut stores = self.stores.lock();
             let room = match self.room_of(&stores, session) {
                 Ok(room) => room,
@@ -88,7 +88,6 @@ impl RoomHost {
                 .map(|report| (report.tokens, report.cost_micros));
             (
                 room,
-                me,
                 feed,
                 limit,
                 spend.totals(),

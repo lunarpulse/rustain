@@ -1695,7 +1695,7 @@ fn addressed_provider_failure(error: &crate::domain::errors::ProviderError) -> &
         ProviderError::Cancelled => "request cancelled",
         ProviderError::Offline(_) | ProviderError::ConnectFailed(_) => "provider unreachable",
         ProviderError::EndpointUnsupported(_) => "endpoint unsupported",
-        ProviderError::Other(_) => "request rejected",
+        ProviderError::Other(_) | ProviderError::RoomRefused(_) => "request rejected",
     }
 }
 

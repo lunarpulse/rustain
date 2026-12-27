@@ -2837,7 +2837,12 @@ async fn run_turn_body(
                 }
             }
             Ok(Err(e)) => {
-                if let Some(plan) = &plan {
+                // A request the room refused is not a provider failure: no replacement is
+                // tried (it would be refused for the same reason) and the turn ends with the
+                // sentence that says nothing was sent.
+                if !matches!(e, crate::domain::errors::ProviderError::RoomRefused(_))
+                    && let Some(plan) = &plan
+                {
                     // The attempt is settled (ledger row, span, limits). Only now may
                     // the next permitted candidate be considered; the loop top
                     // rechecks cancellation and every limit before it is admitted.
