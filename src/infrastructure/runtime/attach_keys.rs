@@ -473,6 +473,7 @@ pub(super) async fn handle_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> 
     let flow = route_attached_key(ctx, key).await;
     AttachedRoom::pump(ctx.state, ctx.frame_tx);
     attach_share::pump(ctx.state, ctx.frame_tx);
+    crate::infrastructure::runtime::attach_agents::pump(ctx.state, ctx.frame_tx);
     flow
 }
 
@@ -1347,6 +1348,8 @@ async fn leader_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
         LeaderCmd::Help => {
             presentation::reducer::open(ctx.state, Surface::Help);
         }
+        LeaderCmd::Agents => crate::infrastructure::runtime::attach_agents::open_agents(ctx.state),
+        LeaderCmd::NextAttention => crate::infrastructure::runtime::attach_agents::jump(ctx.state),
         LeaderCmd::A2aLog => {
             // The existing attached `/team log` local read.
             let args = crate::adapters::tui::handlers::team_command::TeamLogArgs::default();
@@ -2194,7 +2197,7 @@ pub(crate) mod tests {
         use crate::adapters::tui::handlers::team_command::log_blocks;
         use crate::adapters::tui::keymap::table::CLOSE_WINDOW_FIRST;
         for read_only in [false, true] {
-            for key in ['s', 't', 'r', 'e', 'h', 'w'] {
+            for key in ['t', 'r', 'e', 'h', 'w'] {
                 let mut rig = Rig::new(read_only);
                 crate::adapters::tui::mission_control::open_messages(
                     &mut rig.state,
@@ -2209,7 +2212,7 @@ pub(crate) mod tests {
                 let message = rig
                     .notice(NoticeSource::Chord)
                     .unwrap_or_else(|| panic!("{read_only} {key}: no chord notice"));
-                assert!(message.contains("shows Messages only"), "{key}: {message}");
+                assert!(message.contains("Messages only"), "{key}: {message}");
                 assert_ne!(message, CLOSE_WINDOW_FIRST, "{key}");
                 assert!(rig.frames().is_empty(), "{key}: nothing sent");
                 assert_eq!(
@@ -2229,17 +2232,16 @@ pub(crate) mod tests {
 
         // Capability-qualified unavailable chords: the same logical command's
         // explicit result with its real remedy, shown as a store notice.
-        let unavailable: [(char, NoticeSource, &str); 10] = [
+        let unavailable: [(char, NoticeSource, &str); 9] = [
             ('p', NoticeSource::Chord, "rustain profile"),
             ('m', NoticeSource::Login, "rustain auth login"),
             ('i', NoticeSource::Login, "rustain auth login"),
-            ('s', NoticeSource::Chord, "shows Messages only"),
-            ('r', NoticeSource::Chord, "shows Messages only"),
-            ('e', NoticeSource::Chord, "shows Messages only"),
-            ('t', NoticeSource::Chord, "shows Messages only"),
+            ('r', NoticeSource::Chord, "Messages only"),
+            ('e', NoticeSource::Chord, "Messages only"),
+            ('t', NoticeSource::Chord, "Messages only"),
             ('u', NoticeSource::Chord, "/team status"),
-            ('w', NoticeSource::Chord, "shows Messages only"),
-            ('h', NoticeSource::Chord, "shows Messages only"),
+            ('w', NoticeSource::Chord, "Messages only"),
+            ('h', NoticeSource::Chord, "Messages only"),
         ];
         for (key, source, remedy) in unavailable {
             let mut rig = Rig::new(false);
@@ -2423,8 +2425,7 @@ pub(crate) mod tests {
         assert_eq!(rig.state.input_buffer, "keep me");
         exercised.insert("A".to_owned());
 
-        // `J`: the jump needs a window the attached host cannot open, so it answers with the
-        // Mission Control remedy and sends nothing.
+        // `J`: with no roster target waiting it says so, sends nothing and leaves the draft.
         let mut rig = Rig::new(false);
         rig.type_text("keep me").await;
         rig.ctrl('x').await;
@@ -2433,9 +2434,22 @@ pub(crate) mod tests {
         assert_eq!(rig.state.input_buffer, "keep me");
         assert!(
             rig.notice(NoticeSource::Chord)
-                .is_some_and(|text| text.contains("Messages only"))
+                .is_some_and(|text| text.contains("Nothing needs you"))
         );
         exercised.insert("J".to_owned());
+
+        // `S` (Story 26.5): Mission Control opens on the daemon's Agents tab and sends nothing.
+        let mut rig = Rig::new(false);
+        rig.type_text("keep me").await;
+        rig.ctrl('x').await;
+        assert_eq!(rig.ch('s').await, KeyFlow::Continue);
+        assert!(rig.frames().is_empty());
+        assert_eq!(rig.state.input_buffer, "keep me");
+        assert_eq!(
+            rig.state.mission_control.title(),
+            "Mission Control · Agents"
+        );
+        exercised.insert("S".to_owned());
 
         // `O`: the door opens over the composer and keeps its draft and focus; `Esc` closes it.
         let mut rig = Rig::new(false);
@@ -5533,11 +5547,26 @@ pub(crate) mod tests {
             };
             assert_eq!(flow, expected_flow, "{label}");
             match cmd {
+                LeaderCmd::Agents => {
+                    assert_eq!(
+                        rig.state.mission_control.title(),
+                        "Mission Control · Agents",
+                        "{label}"
+                    );
+                    assert!(rig.frames().is_empty(), "{label}: sends nothing");
+                }
+                LeaderCmd::NextAttention => {
+                    assert_eq!(
+                        rig.notice(NoticeSource::Chord),
+                        Some("Nothing needs you right now."),
+                        "{label}"
+                    );
+                    assert!(rig.frames().is_empty(), "{label}: sends nothing");
+                    assert_eq!(rig.state.input_buffer, "draft", "{label}");
+                }
                 LeaderCmd::Profile
                 | LeaderCmd::Model
                 | LeaderCmd::SignIn
-                | LeaderCmd::Agents
-                | LeaderCmd::NextAttention
                 | LeaderCmd::Room
                 | LeaderCmd::Artifacts
                 | LeaderCmd::Tasks
@@ -7021,10 +7050,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// A20: the attached hub is Messages only. Its keys act by value: Esc closes (dropping the
-    /// page), `Left`/`Right` are inert (one tab), `/` opens the filter field, `e` (export, a
-    /// local row) is inert and sends nothing, and the Ctrl+X leader reaches its frame and
-    /// returns to the same page.
+    /// A20 (Story 26.5: two tabs, the daemon's Agents and Messages): the attached hub's keys act
+    /// by value: Esc closes (dropping the page), `Left`/`Right` step between the two tabs
+    /// without sending anything, `/` opens the filter field, `e` (export, a local row) is inert
+    /// and sends nothing, and the Ctrl+X leader reaches its frame and returns to the same page.
     #[tokio::test]
     async fn story21_7_attached_mission_control_messages_keys_act_by_value() {
         use crate::adapters::tui::mission_control::McTab;
@@ -7038,12 +7067,12 @@ pub(crate) mod tests {
             rig
         };
 
-        // Left/Right: one tab, so nothing moves.
+        // Left/Right: two tabs; each step is state-only and Right comes back to the page.
         let mut rig = open().await;
-        for key in [Key::Left, Key::Right] {
+        for (key, tab) in [(Key::Left, McTab::Agents), (Key::Right, McTab::Messages)] {
             assert_eq!(rig.key(key).await, KeyFlow::Continue, "{key:?}");
             assert_eq!(top(&rig), Some(Surface::MissionControl), "{key:?}");
-            assert_eq!(rig.state.mission_control.tab, McTab::Messages, "{key:?}");
+            assert_eq!(rig.state.mission_control.tab, tab, "{key:?}");
             assert!(rig.state.mission_control.messages.is_some(), "{key:?}");
             assert!(rig.frames().is_empty(), "{key:?}");
             assert_eq!(rig.state.input_buffer, "draft", "{key:?}");

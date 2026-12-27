@@ -631,7 +631,10 @@ fn test_import_site_count_pinned() {
     // 38 -> 40 (Story 28.2): `adapters/acp_client/broker.rs` asks the owning node whether its
     // turn is another party's before an external agent's call is judged, and
     // `adapters/subagent/external_child.rs` hands it the tree. No new tree instance.
-    const EXPECTED: usize = 40;
+    // 40 -> 41 (Story 26.5 review round): `adapters/daemon/roster_dispatch_tests.rs` builds the
+    // verified-peer frame handler of two real daemons, which takes a tree. Test only; no new
+    // production coupling.
+    const EXPECTED: usize = 41;
 
     let src_files = collect_rs_files("src");
     assert!(!src_files.is_empty());

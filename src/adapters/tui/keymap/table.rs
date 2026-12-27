@@ -60,11 +60,11 @@ pub fn attached_panel_remedy() -> &'static str {
     TEXT.as_str()
 }
 /// The one remedy of every chord the attached host does not carry (A20): the attached hub
-/// shows Messages only; the detach chord is the registry's own.
+/// shows the daemon's Agents and Messages only; the detach chord is the registry's own.
 pub fn attached_mission_remedy() -> &'static str {
     static TEXT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "Mission Control in an attached session shows Messages only; agents, tasks, the Room, artifacts, History and the monitor are local to a standalone session. Detach ({}) and run rustain for them.",
+            "Mission Control in an attached session shows Agents and Messages only; tasks, the Room, artifacts, History and the monitor are local to a standalone session. Detach ({}) and run rustain for them.",
             super::render::leader_follow_up_long(LeaderCmd::Detach)
         )
     });
@@ -338,7 +338,7 @@ const LEADER: &[Binding] = &[
     l(&[Key::Char('m')], LeaderCmd::Model, "Model").avail(attached_sign_in).help(C, "Ctrl+X, M", "Model selector").witness("Select Model"),
     l(&[Key::Char('i')], LeaderCmd::SignIn, "Sign in").avail(attached_sign_in).help(C, "Ctrl+X, I", "Sign in to a model provider (/login)").witness("Sign in"),
     l(&[Key::Char('a')], LeaderCmd::Adapters, "Adapters").help(C, "Ctrl+X, A", "Adapters window (port and MCP health, read-only; attached: the daemon channel link)").witness("Adapters"),
-    l(&[Key::Char('s')], LeaderCmd::Agents, "Agents").avail(attached_mission).help(C, "Ctrl+X, S", "Mission Control: Agents tab (subagents; Enter opens the agent window)").witness("Mission Control · Agents"),
+    l(&[Key::Char('s')], LeaderCmd::Agents, "Agents").help(C, "Ctrl+X, S", "Mission Control: Agents tab (subagents; Enter opens the agent window)").witness("Mission Control · Agents"),
     l(&[Key::Char('l')], LeaderCmd::A2aLog, "A2A log").slash("/team").help(C, "Ctrl+X, L", "Mission Control: Messages tab (the A2A log, read-only; both hosts)").witness("Mission Control · Messages"),
     l(&[Key::Char('r')], LeaderCmd::Room, "Room").slash("/room").avail(attached_mission).help(C, "Ctrl+X, R", "Mission Control: Room tab (durable room replay, read-only)").witness("Mission Control · Room"),
     l(&[Key::Char('e')], LeaderCmd::Artifacts, "Artifacts").slash("/artifacts").avail(attached_mission).help(C, "Ctrl+X, E", "Mission Control: Artifacts tab (durable artifacts, read-only replay)").witness("Mission Control · Artifacts"),
@@ -351,7 +351,7 @@ const LEADER: &[Binding] = &[
     l(&[Key::Char('n')], LeaderCmd::Notifications, "Notifications").slash("/notifications").help(C, "Ctrl+X, N", "Notification Log (also /notifications); Log !N counts unseen warnings and errors").witness("Notifications"),
     l(&[Key::Char('x')], LeaderCmd::ClearToasts, "Clear toasts").help(C, "Ctrl+X, X", "Clear toasts (hides every visible toast; the log keeps them)"),
     l(&[Key::Char('q')], LeaderCmd::Decisions, "Decisions").help(C, "Ctrl+X, Q", "Decisions: open the Needs-you queue (status cue: Needs you)").witness("No decisions waiting"),
-    l(&[Key::Char('j')], LeaderCmd::NextAttention, "Jump").avail(attached_mission).help(C, "Ctrl+X, J", "Jump to the next agent that needs you (opens its window)").witness("Nothing needs you"),
+    l(&[Key::Char('j')], LeaderCmd::NextAttention, "Jump").help(C, "Ctrl+X, J", "Jump to the next agent that needs you (opens its window)").witness("Nothing needs you"),
     l(&[Key::Char('f')], LeaderCmd::Effort, "Effort").slash("/effort").avail(attached_effort).help(C, "Ctrl+X, F", "Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel)"),
     super::table_room::leader_row(),
     l(&[Key::Enter], LeaderCmd::Send, "Send").help(C, "Ctrl+X, Enter", "Send the composer from any terminal (multi-line safe send)"),

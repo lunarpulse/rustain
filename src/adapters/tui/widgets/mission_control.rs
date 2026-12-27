@@ -447,7 +447,7 @@ fn rail_text(state: &TuiState, fit: &Fit, host: Host, width: usize) -> (String, 
     }
     // Row actions come before the filter and the export: the narrow rail drops from the right.
     if matches!(mission.tab, McTab::Artifacts | McTab::Agents | McTab::Tasks)
-        && host == Host::Local
+        && (host == Host::Local || mission.tab == McTab::Agents)
         && mission.selected_id().is_some()
     {
         items.push((

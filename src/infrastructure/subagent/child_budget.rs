@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::domain::models::pricing::PricingConfig;
+use crate::domain::models::subagent_view::{
+    ChildUsage, CostReading, EffectiveLimits, InconclusiveCharge, MeasuredUsage,
+};
 use crate::domain::models::usage::TokenUsage;
 
 /// The operator's per-child allowance and the price table that converts tokens
@@ -80,6 +83,38 @@ struct Account {
     unmeasured_operations: u32,
     /// The first attempt that used this allowance: the logical child's name.
     first_attempt: Option<String>,
+    /// What THIS child's own operations measured (never a descendant's, never a reservation):
+    /// the roster's figures (Story 26.5). `used_*` above stay the enforcement totals, which
+    /// include descendants and inconclusive charges.
+    own: Attribution,
+}
+
+/// The roster's view of one child's own operations, kept apart from the enforcement totals.
+#[derive(Default)]
+struct Attribution {
+    /// Operations whose usage was established.
+    measured_operations: u32,
+    measured_tokens: u64,
+    /// Micro-dollars of the measured operations that had a usable price, and how many did.
+    priced_operations: u32,
+    priced_micros: u64,
+    /// Operations charged their whole reservation because usage was not established.
+    inconclusive_operations: u32,
+    inconclusive_tokens: u64,
+    /// Micro-dollars charged without a measurement: whole reservations, and the reserved cost
+    /// of a measured operation whose price could not be applied.
+    inconclusive_micros: u64,
+}
+
+/// How one operation settled on the child that issued it.
+#[derive(Clone, Copy)]
+enum Settled {
+    /// Released with nothing used (a refused request that held other allowances).
+    Released,
+    /// Usage was established; `priced` says whether a usable price turned it into cost.
+    Measured { priced: bool },
+    /// Usage was not established: the whole reservation was charged.
+    Inconclusive,
 }
 
 /// A point-in-time reading of one allowance.
@@ -190,15 +225,39 @@ impl ChildSpend {
         Ok(())
     }
 
-    /// Replace a reservation on THIS allowance with what was charged.
-    fn settle_here(&self, reserved: (u64, u64), charged: (u64, u64), measured: bool) {
+    /// Replace a reservation on THIS allowance with what was charged. `own` is true only on the
+    /// child that issued the operation: ancestors are debited but never credited with
+    /// attribution, so a parent's own figures never include its children's.
+    fn settle_here(&self, reserved: (u64, u64), charged: (u64, u64), settled: Settled, own: bool) {
         let mut account = self.account.lock();
         account.reserved_tokens = account.reserved_tokens.saturating_sub(reserved.0);
         account.reserved_cost = account.reserved_cost.saturating_sub(reserved.1);
         account.used_tokens = account.used_tokens.saturating_add(charged.0);
         account.used_cost = account.used_cost.saturating_add(charged.1);
-        if !measured {
+        if matches!(settled, Settled::Inconclusive) {
             account.unmeasured_operations = account.unmeasured_operations.saturating_add(1);
+        }
+        if !own {
+            return;
+        }
+        let own = &mut account.own;
+        match settled {
+            Settled::Released => {}
+            Settled::Measured { priced } => {
+                own.measured_operations = own.measured_operations.saturating_add(1);
+                own.measured_tokens = own.measured_tokens.saturating_add(charged.0);
+                if priced {
+                    own.priced_operations = own.priced_operations.saturating_add(1);
+                    own.priced_micros = own.priced_micros.saturating_add(charged.1);
+                } else {
+                    own.inconclusive_micros = own.inconclusive_micros.saturating_add(charged.1);
+                }
+            }
+            Settled::Inconclusive => {
+                own.inconclusive_operations = own.inconclusive_operations.saturating_add(1);
+                own.inconclusive_tokens = own.inconclusive_tokens.saturating_add(charged.0);
+                own.inconclusive_micros = own.inconclusive_micros.saturating_add(charged.1);
+            }
         }
     }
 
@@ -214,17 +273,23 @@ impl ChildSpend {
         max_output: u64,
     ) -> Result<Reservation, BudgetStop> {
         let tokens = input_ceiling.saturating_add(max_output);
-        let mut price = None;
-        let mut cost = 0;
-        if let Some(limit) = self.account.lock().cost_limit {
+        let cost_limit = self.account.lock().cost_limit;
+        let (price, cost) = if let Some(limit) = cost_limit {
             let unpriced = BudgetStop {
                 dimension: "cost (the serving route has no usable price)",
                 limit,
             };
             let rate = lookup(&self.pricing, provider_id, model).ok_or(unpriced)?;
-            cost = worst_case_micros(rate, input_ceiling, max_output).ok_or(unpriced)?;
-            price = Some(rate.clone());
-        }
+            let cost = worst_case_micros(rate, input_ceiling, max_output).ok_or(unpriced)?;
+            (Some(rate.clone()), cost)
+        } else {
+            // No cost cap: nothing is reserved, but a usable price still turns what the
+            // operation measures into cost. A route without one stays unpriced, never free.
+            let price = lookup(&self.pricing, provider_id, model)
+                .filter(|rate| worst_case_micros(rate, 0, 0).is_some())
+                .cloned();
+            (price, 0)
+        };
         // The same worst case is reserved on every allowance up the chain; one
         // that cannot cover it refuses the request and releases the others.
         let mut held: Vec<Arc<ChildSpend>> = Vec::new();
@@ -233,7 +298,7 @@ impl ChildSpend {
                 Ok(()) => held.push(node),
                 Err(stop) => {
                     for done in held {
-                        done.settle_here((tokens, cost), (0, 0), true);
+                        done.settle_here((tokens, cost), (0, 0), Settled::Released, false);
                     }
                     return Err(stop);
                 }
@@ -260,6 +325,49 @@ impl ChildSpend {
             .lock()
             .first_attempt
             .get_or_insert_with(|| attempt.to_owned());
+    }
+
+    /// What the roster may say about this child's own work (Story 26.5). Measured figures
+    /// count only settled operations whose usage was established: a reservation held for an
+    /// operation in flight is not spend. An operation charged its whole reservation without a
+    /// measurement is reported apart, as a charge. Descendants' spend is not included (it is
+    /// debited from this allowance too, but belongs to their rows), so summing a roster never
+    /// counts a nested child twice. The limits are the effective ones, with their units.
+    ///
+    /// An owned child's allowance outlives its attempts, so for it these are the logical
+    /// child's figures across attempts.
+    pub fn roster_usage(&self) -> ChildUsage {
+        let account = self.account.lock();
+        let own = &account.own;
+        let cost = if own.measured_operations == 0 {
+            CostReading::None
+        } else if own.priced_operations == 0 {
+            CostReading::Unpriced
+        } else if own.priced_operations == own.measured_operations {
+            CostReading::Known {
+                micros: own.priced_micros,
+            }
+        } else {
+            CostReading::AtLeast {
+                micros: own.priced_micros,
+            }
+        };
+        ChildUsage {
+            measured: MeasuredUsage {
+                operations: own.measured_operations,
+                tokens: own.measured_tokens,
+                cost,
+            },
+            inconclusive: InconclusiveCharge {
+                operations: own.inconclusive_operations,
+                tokens: own.inconclusive_tokens,
+                cost_micros: own.inconclusive_micros,
+            },
+            limits: EffectiveLimits {
+                tokens: account.token_limit,
+                cost_micros: account.cost_limit,
+            },
+        }
     }
 
     /// The allowance as it stands now.
@@ -313,12 +421,12 @@ pub(crate) fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -
 
 /// What one measured operation is charged: every counted token, and its cost at `price`
 /// rounded up to a micro-dollar (`ceil(usd × 1_000_000)`). Without a usable price the
-/// reserved cost stands. Shared by a child's allowance and a room account.
+/// reserved cost stands; the last element says whether a price applied. Shared by a child's allowance and a room account.
 pub(crate) fn measured_charge(
     price: Option<&PricingConfig>,
     reserved_cost: u64,
     usage: &TokenUsage,
-) -> (u64, u64) {
+) -> (u64, u64, bool) {
     let tokens = [
         Some(usage.tokens_in),
         Some(usage.tokens_out),
@@ -328,15 +436,11 @@ pub(crate) fn measured_charge(
     .into_iter()
     .flatten()
     .fold(0u64, |total, count| total.saturating_add(u64::from(count)));
-    let cost = price.map_or(reserved_cost, |price| {
+    let priced = price.and_then(|price| {
         let usd = crate::domain::services::cost_calculator::cost_for_pricing(price, usage);
-        if usd.is_finite() && usd >= 0.0 {
-            (usd * 1_000_000.0).ceil() as u64
-        } else {
-            reserved_cost
-        }
+        (usd.is_finite() && usd >= 0.0).then_some((usd * 1_000_000.0).ceil() as u64)
     });
-    (tokens, cost)
+    (tokens, priced.unwrap_or(reserved_cost), priced.is_some())
 }
 
 /// One operation's reserved worst case. Settled exactly once: by
@@ -356,13 +460,21 @@ impl Reservation {
         if self.chain.is_empty() {
             return;
         }
-        let established = measured.is_some();
-        let (tokens, cost) = match measured {
-            Some(usage) => measured_charge(self.price.as_ref(), self.cost, usage),
-            None => (self.tokens, self.cost),
+        let (tokens, cost, settled) = match measured {
+            Some(usage) => {
+                let (tokens, cost, priced) = measured_charge(self.price.as_ref(), self.cost, usage);
+                (tokens, cost, Settled::Measured { priced })
+            }
+            None => (self.tokens, self.cost, Settled::Inconclusive),
         };
-        for node in std::mem::take(&mut self.chain) {
-            node.settle_here((self.tokens, self.cost), (tokens, cost), established);
+        // The chain is nearest first: the first allowance is the issuing child's own.
+        for (index, node) in std::mem::take(&mut self.chain).into_iter().enumerate() {
+            node.settle_here(
+                (self.tokens, self.cost),
+                (tokens, cost),
+                settled,
+                index == 0,
+            );
         }
     }
 }
@@ -511,5 +623,148 @@ mod tests {
             .settle(Some(&usage(60, 0)));
         let child = ChildSpend::new(&policy, Some(parent.clone()));
         assert_eq!(child.remaining().0, Some(40));
+    }
+
+    /// Half a micro-dollar per input token, so a priced figure is never an integer that float
+    /// rounding could push over (`ceil` of `x.5` is stable).
+    fn half_micro_policy(tokens: Option<u64>, cost: Option<u64>) -> ChildBudgetPolicy {
+        let table = HashMap::from([("m".to_string(), price(0.5, 2.0))]);
+        ChildBudgetPolicy::new(tokens, cost, table).expect("a dimension is configured")
+    }
+
+    #[test]
+    fn story26_5_a_capped_child_reports_what_it_measured_against_its_effective_cap() {
+        // $2.00 allowance; 840 001 input tokens at half a micro-dollar each is 420 000.5, which
+        // settles as 420 001 micro-dollars.
+        let spend = ChildSpend::new(&half_micro_policy(None, Some(2_000_000)), None);
+        spend
+            .reserve("p", "m", 840_001, 0)
+            .expect("fits")
+            .settle(Some(&usage(840_001, 0)));
+        assert_eq!(
+            spend.roster_usage(),
+            ChildUsage {
+                measured: MeasuredUsage {
+                    operations: 1,
+                    tokens: 840_001,
+                    cost: CostReading::Known { micros: 420_001 },
+                },
+                inconclusive: InconclusiveCharge::default(),
+                limits: EffectiveLimits {
+                    tokens: None,
+                    cost_micros: Some(2_000_000),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn story26_5_a_child_with_no_cost_cap_is_priced_from_its_own_operations() {
+        // Only a token cap: nothing is reserved in dollars, yet the measured work is priced.
+        let spend = ChildSpend::new(&half_micro_policy(Some(10_000_000), None), None);
+        spend
+            .reserve("p", "m", 360_001, 0)
+            .expect("fits")
+            .settle(Some(&usage(360_001, 0)));
+        let reading = spend.roster_usage();
+        assert_eq!(
+            reading.measured.cost,
+            CostReading::Known { micros: 180_001 }
+        );
+        assert_eq!(
+            reading.limits,
+            EffectiveLimits {
+                tokens: Some(10_000_000),
+                cost_micros: None,
+            },
+            "the unit of each limit is its own field"
+        );
+    }
+
+    #[test]
+    fn story26_5_a_missing_price_is_unpriced_never_zero_dollars() {
+        let table = ChildBudgetPolicy::new(Some(1_000), None, HashMap::new()).expect("a cap");
+        let spend = ChildSpend::new(&table, None);
+        spend
+            .reserve("p", "m", 40, 10)
+            .expect("fits")
+            .settle(Some(&usage(40, 10)));
+        let reading = spend.roster_usage();
+        assert_eq!(reading.measured.tokens, 50);
+        assert_eq!(reading.measured.cost, CostReading::Unpriced);
+
+        // One priced and one unpriced operation: the dollars are a lower bound, not the total.
+        let mixed = ChildSpend::new(&half_micro_policy(Some(1_000), None), None);
+        mixed
+            .reserve("p", "m", 11, 0)
+            .expect("fits")
+            .settle(Some(&usage(11, 0)));
+        mixed
+            .reserve("p", "unpriced-model", 10, 0)
+            .expect("fits")
+            .settle(Some(&usage(10, 0)));
+        assert_eq!(
+            mixed.roster_usage().measured.cost,
+            CostReading::AtLeast { micros: 6 }
+        );
+    }
+
+    #[test]
+    fn story26_5_a_held_reservation_is_not_spend_and_an_unknown_charge_is_not_a_measurement() {
+        let spend = ChildSpend::new(&policy(None, Some(1_000)), None);
+        let before = spend.roster_usage();
+        assert_eq!(before.measured, MeasuredUsage::default(), "absent usage");
+        assert_eq!(before.inconclusive, InconclusiveCharge::default());
+
+        // Worst case 40 in at the 1.25 cache-write rate + 10 out * 2 = 70 micro-dollars, held for
+        // an operation in flight.
+        let mut held = spend.reserve("p", "m", 40, 10).expect("fits");
+        assert!(spend.remaining().1 < Some(1_000), "the hold is real");
+        assert_eq!(spend.roster_usage(), before, "a reservation is not spend");
+
+        // Its usage never established: the whole reservation is charged, and says so.
+        held.settle(None);
+        let after = spend.roster_usage();
+        assert_eq!(
+            after.measured,
+            MeasuredUsage::default(),
+            "still no measurement"
+        );
+        assert_eq!(
+            after.inconclusive,
+            InconclusiveCharge {
+                operations: 1,
+                tokens: 50,
+                cost_micros: 70,
+            }
+        );
+    }
+
+    #[test]
+    fn story26_5_a_parents_own_figures_exclude_what_its_children_spent() {
+        let policy = policy(Some(1_000), None);
+        let parent = ChildSpend::new(&policy, None);
+        let child = ChildSpend::new(&policy, Some(parent.clone()));
+        child
+            .reserve("p", "m", 50, 0)
+            .expect("fits")
+            .settle(Some(&usage(50, 0)));
+        assert_eq!(
+            parent.remaining().0,
+            Some(950),
+            "the parent's allowance paid for it"
+        );
+        assert_eq!(child.roster_usage().measured.tokens, 50);
+        assert_eq!(
+            parent.roster_usage().measured,
+            MeasuredUsage::default(),
+            "but the child's row is the only one that shows it"
+        );
+        parent
+            .reserve("p", "m", 30, 0)
+            .expect("fits")
+            .settle(Some(&usage(30, 0)));
+        assert_eq!(parent.roster_usage().measured.tokens, 30);
+        assert_eq!(child.roster_usage().measured.tokens, 50);
     }
 }

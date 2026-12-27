@@ -24,7 +24,7 @@ Reach: *portable* keys work in every terminal; *extended keyboard* keys need a k
 | `Ctrl+X, M` | Model selector | local, attached | portable | not available in an attached session |
 | `Ctrl+X, I` | Sign in to a model provider (/login) | local, attached | portable | not available in an attached session |
 | `Ctrl+X, A` | Adapters window (port and MCP health, read-only; attached: the daemon channel link) | local, attached | portable |  |
-| `Ctrl+X, S` | Mission Control: Agents tab (subagents; Enter opens the agent window) | local, attached | portable | not available in an attached session |
+| `Ctrl+X, S` | Mission Control: Agents tab (subagents; Enter opens the agent window) | local, attached | portable |  |
 | `Ctrl+X, L` | Mission Control: Messages tab (the A2A log, read-only; both hosts) | local, attached | portable |  |
 | `Ctrl+X, R` | Mission Control: Room tab (durable room replay, read-only) | local, attached | portable | not available in an attached session |
 | `Ctrl+X, E` | Mission Control: Artifacts tab (durable artifacts, read-only replay) | local, attached | portable | not available in an attached session |
@@ -37,7 +37,7 @@ Reach: *portable* keys work in every terminal; *extended keyboard* keys need a k
 | `Ctrl+X, N` | Notification Log (also /notifications); Log !N counts unseen warnings and errors | local, attached | portable |  |
 | `Ctrl+X, X` | Clear toasts (hides every visible toast; the log keeps them) | local, attached | portable |  |
 | `Ctrl+X, Q` | Decisions: open the Needs-you queue (status cue: Needs you) | local, attached | portable |  |
-| `Ctrl+X, J` | Jump to the next agent that needs you (opens its window) | local, attached | portable | not available in an attached session |
+| `Ctrl+X, J` | Jump to the next agent that needs you (opens its window) | local, attached | portable |  |
 | `Ctrl+X, F` | Cycle the reasoning effort of this conversation through the model's supported levels (the next turn uses it; /effort opens the panel) | local, attached | portable | not available in an attached session |
 | `Ctrl+X, O` | Open the room, or the door to turn rooms on and create one; a standalone session answers that rooms live in the daemon | local, attached | portable |  |
 | `Ctrl+X, Enter` | Send the composer from any terminal (multi-line safe send) | local, attached | portable |  |
@@ -423,7 +423,8 @@ Also inherits: Inspector body.
 | `Left` | Select the previous Mission Control tab (inert while only one tab exists) | local, attached | portable |  |
 | `Right` | Select the next Mission Control tab (inert while only one tab exists) | local, attached | portable |  |
 | `Tab` | Move between the list and its detail preview (only where the frame shows both) | local, attached | portable |  |
-| `Enter` | Open the selected row's window (Agents, Tasks, Artifacts) | local | portable |  |
+| `Enter` | Open the selected row's window (Agents, Tasks, Artifacts); attached, a row's exact ask or page (Agents) | local, attached | portable |  |
+| `n` | Open the next thing that needs you after the last one opened; at the end it says nothing else needs you (Agents) | local, attached | portable |  |
 | `t` | Open the exact peer thread of the selected delegation (Agents; only where this host verified it) | local | portable |  |
 | `e` | Export the unfiltered A2A log snapshot the Messages view was read from | local | portable |  |
 | `p` | Pause the selected running agent or task, or resume a suspended agent or a paused task (Agents, Tasks) | local | portable |  |

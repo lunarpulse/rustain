@@ -640,7 +640,7 @@ async fn the_attached_empty_log_paints_its_row_and_offers_no_export() {
     assert!(tab_row.contains("Messages"), "{tab_row}");
     assert!(
         !tab_row.contains("Room") && !tab_row.contains("Artifacts"),
-        "the attached host delivers Messages only: {tab_row}"
+        "the attached host delivers Agents and Messages only: {tab_row}"
     );
     let rail = rail_line(&rig);
     assert!(!rail.contains("Export"), "attached: no export hint: {rail}");

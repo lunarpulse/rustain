@@ -548,3 +548,59 @@ async fn a_peer_delivery_receipt_from_the_production_handler_reaches_the_writer_
     }
     daemon.stop().await;
 }
+
+/// The next joined roster (Story 26.5 U4) on a stream, with the frame's own bytes.
+async fn next_joined_roster(
+    stream: &mut UnixStream,
+) -> (rustain::domain::models::roster::RosterView, String) {
+    loop {
+        let frame = next_frame(stream).await;
+        if let DaemonFrame::Roster { view } = &frame {
+            return (
+                view.clone(),
+                serde_json::to_string(&frame).expect("encode frame"),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_attach_is_sent_the_joined_roster_even_empty_the_writer_rows_the_mirror_a_tally_and_peers_nothing()
+ {
+    let daemon = Daemon::start().await;
+    // Nothing exists yet: the writer is still sent a roster, and it is empty.
+    let mut early = attach(&daemon.path, ConnectionTier::TrustedLocal, false, 101).await;
+    let (empty, _) = next_joined_roster(&mut early).await;
+    assert_eq!(empty.tally.total, 0);
+    assert!(empty.rows.expect("the writer holds rows").is_empty());
+
+    let asker = daemon.spawn("asker-s265", NodeState::Waiting).await;
+    // The live change reaches the attached writer without any request.
+    let (live, _) = next_joined_roster(&mut early).await;
+    assert_eq!(live.tally.needs_you, 1);
+    let rows = live.rows.expect("rows");
+    assert_eq!(rows[0].label, "asker-s265");
+    assert_eq!(rows[0].targets.len(), 1);
+
+    // A mirror attached now, and again after a reconnect, is told a count and nothing else.
+    let mut peer = attach(&daemon.path, ConnectionTier::Peer, true, 103).await;
+    for seed in [102, 104] {
+        let mut mirror = attach(&daemon.path, ConnectionTier::TrustedLocal, true, seed).await;
+        let (view, bytes) = next_joined_roster(&mut mirror).await;
+        assert_eq!(view.tally.needs_you, 1);
+        assert!(view.rows.is_none() && view.targets.is_none());
+        for canary in ["asker-s265", asker.as_str()] {
+            assert!(
+                !bytes.contains(canary),
+                "the mirror was sent {canary}: {bytes}"
+            );
+        }
+    }
+    daemon.witness();
+    let peer_bytes = bytes_until_witness(&mut peer).await;
+    assert!(
+        !peer_bytes.contains("asker-s265") && !peer_bytes.contains("needsYou"),
+        "the peer was sent roster bytes: {peer_bytes}"
+    );
+    daemon.stop().await;
+}

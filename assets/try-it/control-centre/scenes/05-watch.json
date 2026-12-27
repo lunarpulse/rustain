@@ -2,16 +2,13 @@
   "version": 1,
   "id": 5,
   "scene": "watch",
-  "requires": [3],
+  "requires": [4],
   "playbook": {
-    "type": "On srv, deny the cleanup write that still waits, then give the srv agent two requests. Turn sharing on at srv and hq (/share, then t, then Esc). At srv open /share, press v for a view link, and paste it into hq. Type a few letters (hellohq) on hq. Give the srv agent a third request. At srv revoke the link (/share, then x twice).",
+    "type": "On srv, give the srv agent two requests. Turn sharing on at srv and hq (/share, then t, then Esc). At srv open /share, press v for a view link, and paste it into hq. Type a few letters (hellohq) on hq. Give the srv agent a third request. At srv revoke the link (/share, then x twice).",
     "expect": "hq shows VIEW ONLY and srv's earlier answer once, answers the letters with \"typing sends nothing\" and nothing of them reaches srv's agent or hq's draft, shows the third answer once as it happens, and ends with \"the host revoked this link\".",
     "proves": "A view link lets hq read srv's session live and nothing more, and the server operator can end it on its own."
   },
   "steps": [
-    {"side": "srv", "await": {"kind": "permission_decision", "as": "cleanup_wait", "timeout_ms": 30000}},
-    {"side": "srv", "input": {"kind": "decide", "ref": "cleanup_wait", "choice": "deny"}},
-    {"side": "srv", "await": {"kind": "visible", "text": "I left ops/cleanup.md alone.", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "text", "value": "Where does the server stand?"}},
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},
     {"side": "srv", "await": {"kind": "visible", "text": "The server has 41 GB free and is idle.", "timeout_ms": 30000}},
@@ -53,20 +50,6 @@
   "personas": {
     "srv": {
       "turns": [
-        {
-          "expect": "Permission denied by user",
-          "content": [
-            {
-              "type": "text",
-              "text": "I left ops/cleanup.md alone."
-            }
-          ],
-          "stop_reason": "end_turn",
-          "usage": {
-            "input_tokens": 620,
-            "output_tokens": 10
-          }
-        },
         {
           "expect": "Where does the server stand?",
           "content": [

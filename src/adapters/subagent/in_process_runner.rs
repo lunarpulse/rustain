@@ -788,6 +788,10 @@ impl SubagentRunner for InProcessSubagentRunner {
         let deadlines_for_spawn = self.child_deadlines.clone();
         let deadline_key = agent_id.clone();
         let spends_for_spawn = self.child_spends.clone();
+        // Story 26.5: what the child used is published to the roster once its work settles.
+        let usage_for_roster = child_spend
+            .clone()
+            .map(|spend| (self.registry.clone(), agent_id.clone(), spend));
         let notice_agent = agent_id.clone();
         let acks_for_spawn = self.capture_acks.clone();
         let ack_bound = self.capture_ack_bound;
@@ -802,6 +806,8 @@ impl SubagentRunner for InProcessSubagentRunner {
                 .lock()
                 .await
                 .insert(agent_id.clone(), spend.clone());
+            // Readable by the roster from the first operation on, whenever the node registers.
+            self.registry.attach_spend(&agent_id, spend.clone()).await;
         }
         #[cfg(feature = "session-visit")]
         let visit = self
@@ -930,6 +936,12 @@ impl SubagentRunner for InProcessSubagentRunner {
                 // one that was never taken over learns that nothing happened.
                 if let Some(park) = &park_for_close {
                     park.close();
+                }
+                // Every operation has settled (or been charged in full): publish the figure the
+                // terminal attempt keeps, however the child ended.
+                if let Some((tree, attempt, spend)) = &usage_for_roster {
+                    tree.publish_settled_usage(attempt, spend.roster_usage())
+                        .await;
                 }
                 #[cfg(feature = "local-engage")]
                 if result.is_err()
@@ -1118,6 +1130,7 @@ impl SubagentRunner for InProcessSubagentRunner {
             // successful register, so it cannot perform this refund.
             child_cancel.cancel();
             let _ = self.authority.settle(&child_token.id).await;
+            self.registry.detach_spend(&agent_id).await;
             return Err(err);
         }
 
@@ -4521,6 +4534,8 @@ mod tests {
     /// Bound for a wait whose only failure is a hang (a deadlock or a lost wake-up).
     /// It detects a hang; it is never a performance bound.
     const HANG_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(60);
+
+    mod usage;
 
     #[test]
     fn launch_path_contains_no_production_agent_id_mint() {

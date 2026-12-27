@@ -1,15 +1,19 @@
-use super::{AttachServer, PeerRowMutation, commit_peer_rows};
+use super::{
+    AttachMode, AttachServer, ConnRegistry, ConnectionTier, DaemonFrame, PeerRowMutation,
+    commit_peer_rows,
+};
 use crate::adapters::daemon::response_modes::{
     DRAFT_INTERRUPTED_NOTICE, DraftPhase, PendingDraftController, rap_one_way_notice,
 };
 use crate::domain::models::{
     AgentId, ChatMessage, Conversation, InteractionPolicySnapshot, ItemAddress, MessageRole,
-    PeerId, PeerRowControl, PeerRowStage, ReceivedSelection, ResponseMode, SelectionSummary,
-    StopReason, StorySummary, StreamChunk, generate_message_id,
+    PeerId, PeerRowControl, PeerRowOperation, PeerRowStage, ReceivedSelection, ResponseMode,
+    SelectionSummary, StopReason, StorySummary, StreamChunk, generate_message_id,
 };
 #[cfg(feature = "a2a")]
 use crate::domain::models::{SemanticMessageType, carries_story_list, story_summary};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 /// A refused peer-row save that may still have left the new rows visible on disk (partial or
 /// unprovable publication): the caller keeps its rows, reports the failure and fans out nothing.
@@ -124,6 +128,55 @@ pub(super) async fn snapshot_peer_row_controls(
 
 pub(super) fn rap_rooted_peer(node: &AgentId) -> Option<PeerId> {
     PeerId::parse(node.as_str().split('/').next()?).ok()
+}
+
+impl ConnRegistry {
+    /// Fan a committed peer-row operation to trusted-local attachments. Only the writer is sent
+    /// the row's control: it names a local agent (`control.nodeId`) and carries the card's
+    /// actions, which a read-only mirror can neither name nor act on. The mirror is sent the
+    /// same row without it.
+    pub(super) fn fanout_peer_row(&self, frame: &DaemonFrame) -> Vec<u64> {
+        let mut dead = Vec::new();
+        let redacted = redact_control(frame);
+        for conn in self
+            .conns
+            .iter()
+            .filter(|conn| conn.tier == ConnectionTier::TrustedLocal)
+        {
+            let sent = if conn.mode == AttachMode::ReadWrite {
+                frame
+            } else {
+                redacted.as_ref().unwrap_or(frame)
+            };
+            match conn.tx.try_send(sent.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_))
+                | Err(mpsc::error::TrySendError::Closed(_)) => dead.push(conn.id),
+            }
+        }
+        dead
+    }
+}
+
+/// `frame` without the control of its row, when it has one.
+fn redact_control(frame: &DaemonFrame) -> Option<DaemonFrame> {
+    let DaemonFrame::PeerRowOperation(operation) = frame else {
+        return None;
+    };
+    match operation.as_ref() {
+        PeerRowOperation::Upsert {
+            revision,
+            message,
+            control: Some(_),
+        } => Some(DaemonFrame::PeerRowOperation(Arc::new(
+            PeerRowOperation::Upsert {
+                revision: *revision,
+                message: message.clone(),
+                control: None,
+            },
+        ))),
+        _ => None,
+    }
 }
 
 impl AttachServer {

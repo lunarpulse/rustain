@@ -443,11 +443,12 @@ impl RoomAccount {
     ) -> Result<(), SpendError> {
         let (tokens, cost, established) = match (measured, price) {
             (Some(usage), Some(price)) => {
-                let (tokens, cost) = measured_charge(Some(price), reserved.1.unwrap_or(0), usage);
+                let (tokens, cost, _) =
+                    measured_charge(Some(price), reserved.1.unwrap_or(0), usage);
                 (tokens, Some(cost), true)
             }
             (Some(usage), None) => {
-                let (tokens, _) = measured_charge(None, 0, usage);
+                let (tokens, _, _) = measured_charge(None, 0, usage);
                 (tokens, None, true)
             }
             (None, _) => (reserved.0, reserved.1, false),

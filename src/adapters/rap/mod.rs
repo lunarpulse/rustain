@@ -3,6 +3,7 @@ mod conversation_tool;
 pub mod feed_lanes;
 mod key_store;
 mod peer_delivery;
+mod roster_status;
 mod topic;
 mod transport;
 mod wire;
@@ -25,6 +26,13 @@ pub use peer_delivery::{
     TOPIC_RECIPIENT_SUFFIX, TOPIC_SENDER_SUFFIX, TopicEffects, VerifiedPeerConsent,
     VerifiedPeerConsumer, VerifiedPeerFrameHandler, recipient_rooted_at, topic_frame,
     translate_verified_peer_envelope,
+};
+pub use roster_status::{
+    MAX_MICROS, MAX_SESSION_BYTES, MAX_STATUS_BODY_BYTES, STATUS_FRAME_TTL_MS, STATUS_WIRE_VERSION,
+    StatusDoor, StatusEnd, StatusError, StatusFrame, StatusLane, StatusLaneFailure, StatusOp,
+    StatusReason, StatusRefusal, StatusReply, StatusScope, StatusSession, StatusSnapshot,
+    StatusState, StatusSummary, StatusUpdate, decode_status, encode_status, read_status,
+    seal_status, seal_status_with_nonce,
 };
 pub use topic::{
     MAX_HEADS_PER_FRAME, PeerTopicStore, TOPIC_HEAD_DOMAIN, TopicAdmission, TopicDivergence,

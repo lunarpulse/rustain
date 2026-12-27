@@ -10,9 +10,9 @@ use crate::domain::clock::MockClock;
 use crate::domain::models::NotificationsConfig;
 use crate::domain::models::PeerId;
 use crate::domain::models::conversation_delivery::{
-    ConversationItem, Cursor, DeliveryIntent, DestinationBinding, ItemParts, LocalPrincipal,
-    MessageId, Origin, Principal, ReadScope, SessionIncarnation, Snapshot, SnapshotItem, ThreadId,
-    WatchResult,
+    AskAddressee, AskHandle, ConversationItem, Cursor, DeliveryIntent, DestinationBinding,
+    ItemParts, LocalPrincipal, MessageId, Origin, Principal, ReadScope, SessionIncarnation,
+    Snapshot, SnapshotItem, ThreadId, WatchResult,
 };
 
 fn rig() -> TuiState {
@@ -1302,4 +1302,80 @@ fn the_stage_shows_the_newer_of_the_operators_send_and_the_models_send() {
         "{:?}",
         stage_receipt(&state)
     );
+}
+
+fn open_ask(message: &str) -> (AskHandle, AskAddressee) {
+    (
+        AskHandle {
+            asker: Principal::Paired {
+                peer: PeerId::from_public_key(&[2; 32]).expect("peer id"),
+                pair_generation: 1,
+            },
+            asker_incarnation: SessionIncarnation::from_bytes([2; 16]),
+            addressee: Principal::Local(LocalPrincipal::parse("hq").unwrap()),
+            addressee_incarnation: SessionIncarnation::from_bytes([1; 16]),
+            thread: ThreadId::parse("t1").unwrap(),
+            message: MessageId::parse(message).unwrap(),
+        },
+        AskAddressee::Operator,
+    )
+}
+
+/// The thread of `srv` read with these asks open, oldest first.
+fn thread_with_asks(asks: &[&str]) -> HeldPeerOutcome {
+    let HeldPeerOutcome::Thread {
+        alias, host, watch, ..
+    } = empty_thread("srv")
+    else {
+        panic!("a thread");
+    };
+    HeldPeerOutcome::Thread {
+        alias,
+        host,
+        watch,
+        open_asks: asks.iter().map(|message| open_ask(message)).collect(),
+    }
+}
+
+#[test]
+fn a_jump_to_the_older_ask_makes_that_ask_the_reply_target_not_the_newest() {
+    let mut state = rig();
+    open_at_ask(&mut state, "srv", "t1/m1");
+    tick(&mut state);
+    on_held(&mut state, thread_with_asks(&["m1", "m2"]));
+    let target = state
+        .conversation
+        .compose
+        .reply_target()
+        .expect("an ask is the reply target");
+    assert_eq!(target.message.as_str(), "m1", "the ask the jump named");
+}
+
+#[test]
+fn a_jump_to_an_ask_that_is_gone_selects_no_other_ask_and_says_so() {
+    let mut state = rig();
+    open_at_ask(&mut state, "srv", "t1/m9");
+    tick(&mut state);
+    on_held(&mut state, thread_with_asks(&["m1", "m2"]));
+    assert!(
+        state.conversation.compose.reply_target().is_none(),
+        "a reply must never go to an ask the operator did not choose"
+    );
+    assert!(
+        state
+            .notifications
+            .visible()
+            .any(|notice| notice.message.contains("no longer waiting")),
+        "the operator is told"
+    );
+}
+
+#[test]
+fn opening_a_thread_without_a_jump_still_selects_the_newest_ask() {
+    let mut state = rig();
+    open(&mut state, "srv");
+    tick(&mut state);
+    on_held(&mut state, thread_with_asks(&["m1", "m2"]));
+    let target = state.conversation.compose.reply_target().expect("selected");
+    assert_eq!(target.message.as_str(), "m2");
 }

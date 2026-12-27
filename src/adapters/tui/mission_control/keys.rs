@@ -69,7 +69,19 @@ pub(crate) fn on_key(state: &mut TuiState, key: Key, host: Host) -> InputAction 
             {
                 match mission.tab {
                     McTab::Artifacts => return InputAction::OpenArtifactWindow(id.to_owned()),
-                    McTab::Agents => return super::agents::open_action(id),
+                    McTab::Agents => {
+                        // A row of the daemon's roster (every row attached, a paired peer's
+                        // row standalone) opens through its exact target; a local child's
+                        // row opens its window.
+                        if host == Host::Attached
+                            || crate::adapters::tui::roster_client::is_remote_id(id)
+                        {
+                            let id = id.to_owned();
+                            crate::adapters::tui::roster_client::open_row(state, &id);
+                            return InputAction::Consumed;
+                        }
+                        return super::agents::open_action(id);
+                    }
                     McTab::Tasks => {
                         if let Some(task) = super::tasks::selected_ref(state) {
                             return InputAction::OpenTaskWindow(task);
@@ -77,6 +89,11 @@ pub(crate) fn on_key(state: &mut TuiState, key: Key, host: Host) -> InputAction 
                     }
                     _ => {}
                 }
+            }
+        }
+        CommandId::Mission(MissionCmd::NextAsk) => {
+            if state.mission_control.tab == McTab::Agents {
+                crate::adapters::tui::roster_client::next_ask(state);
             }
         }
         // The peer thread of a delegation row, only where the rail painted the hint whole (so
@@ -214,6 +231,19 @@ fn step_tab(state: &mut TuiState, forward: bool, host: Host) -> InputAction {
         (at + tabs.len() - 1) % tabs.len()
     };
     reducer::set_mission_tab(state, tabs[next]);
+    if host == Host::Attached {
+        // The attached hub has no host effect (its Agents tab is the daemon's roster, already
+        // held); the A2A log is read where the leader reads it, and this says so.
+        if tabs[next] == McTab::Messages && state.mission_control.messages.is_none() {
+            state.mission_control.messages_failed = Some(format!(
+                "The A2A log is read with {}.",
+                keymap::render::leader_follow_up_long(
+                    crate::adapters::tui::keymap::table::LeaderCmd::A2aLog
+                )
+            ));
+        }
+        return InputAction::Consumed;
+    }
     InputAction::OpenMissionControl(tabs[next])
 }
 
@@ -451,5 +481,47 @@ mod tests {
         );
         assert_eq!(state.mission_control.selected_id(), Some(a.as_str()));
         assert!(!agents::thread_pending(&state));
+    }
+    /// Story 26.5: over an attachment `Enter` asks the daemon to open the selected row's exact
+    /// ask with the generation the operator saw (never the child of the same name), and only
+    /// where the rail painted the hint.
+    #[test]
+    fn story26_5_attached_enter_asks_for_the_exact_target_and_the_keys_stay_state_only() {
+        use crate::adapters::daemon::protocol::{ClientFrame, RosterRequest};
+        use crate::adapters::tui::roster_client::{self, fixtures};
+        use crate::domain::models::roster::TargetRef;
+        let mut state = TuiState::new(80, 24);
+        state.roster.set_attached();
+        let srv = fixtures::peer("srv");
+        roster_client::apply_view(
+            &mut state,
+            fixtures::view(1, 1, vec![fixtures::ask(&srv, "t1", "a1", 10)]),
+        );
+        reducer::open_mission_control(&mut state, McTab::Agents);
+        state.mission_control.move_selection(ViewerCmd::Top);
+        state.mission_control.set_fit(Fit {
+            open: true,
+            ..Fit::default()
+        });
+        assert_eq!(state.mission_control.selected_id(), Some("peer:srv"));
+        assert_eq!(
+            on_key(&mut state, Key::Enter, Host::Attached),
+            InputAction::Consumed,
+            "the attached hub has no host effect"
+        );
+        assert!(matches!(
+            state.roster.take_outbox().as_slice(),
+            [ClientFrame::Roster {
+                action: RosterRequest::Open {
+                    target: TargetRef::Thread { ask, .. },
+                    generation: Some(7),
+                },
+                ..
+            }] if ask == "a1"
+        ));
+        // Without the painted hint the key is dead.
+        state.mission_control.set_fit(Fit::default());
+        on_key(&mut state, Key::Enter, Host::Attached);
+        assert!(state.roster.take_outbox().is_empty());
     }
 }

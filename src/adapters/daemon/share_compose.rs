@@ -563,6 +563,10 @@ impl ShareControl for ShareHost {
         self.inner.publish(event).await;
     }
 
+    async fn reader_host(&self, lease_generation: u64) -> Option<String> {
+        self.inner.reader_issuer(lease_generation)
+    }
+
     async fn on_turn(&self, generation: Option<u64>) {
         self.inner.turn_changed(generation).await;
     }

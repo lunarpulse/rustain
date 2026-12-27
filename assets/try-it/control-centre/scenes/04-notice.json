@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "id": 4,
+  "scene": "notice",
+  "requires": [3],
+  "playbook": {
+    "type": "On srv, deny the cleanup write that still waits. On hq, leave a half-typed note in the hq prompt without sending it. Then tell the srv agent to ask hq whether the weekly digest can go out. Allow the send on srv. On hq, press Ctrl+X j when it says Needs you, type your answer in the thread and send it with Ctrl+X Enter.",
+    "expect": "hq tells you, without a pull, that srv asks you. Ctrl+X j opens that ask, your answer reaches srv once, and your half-typed note is still there; sending it then leaves the prompt empty.",
+    "proves": "A question from a paired server agent finds the operator on its own, one jump reaches it, and answering it costs the operator nothing they were doing."
+  },
+  "steps": [
+    {"side": "srv", "await": {"kind": "permission_decision", "as": "cleanup_wait", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "decide", "ref": "cleanup_wait", "choice": "deny"}},
+    {"side": "srv", "await": {"kind": "visible", "text": "I left ops/cleanup.md alone.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "Remind me to check the digest figures"}},
+    {"side": "srv", "input": {"kind": "text", "value": "Ask hq whether the weekly digest can go out today."}},
+    {"side": "srv", "input": {"kind": "key", "value": "enter"}},
+    {"side": "srv", "await": {"kind": "permission_decision", "as": "srv_send", "timeout_ms": 30000}},
+    {"side": "srv", "input": {"kind": "decide", "ref": "srv_send", "choice": "allow_once"}},
+    {"side": "srv", "await": {"kind": "ask", "as": "digest_ask", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Needs you (1)", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "ctrl_x_j"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Can the weekly digest go out today?", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "Yes, send the weekly digest today."}},
+    {"side": "hq", "input": {"kind": "key", "value": "ctrl_x_enter"}},
+    {"side": "srv", "await": {"kind": "answered", "ref": "digest_ask", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Remind me to check the digest figures", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "esc"}},
+    {"side": "hq", "input": {"kind": "key", "value": "esc"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Noted: check the digest figures.", "timeout_ms": 30000}}
+  ],
+  "personas": {
+    "hq": {
+      "turns": [
+        {
+          "expect": "A message from a paired peer",
+          "content": [
+            {"type": "text", "text": "srv asked whether the weekly digest can go out; the operator decides."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 340, "output_tokens": 16}
+        },
+        {
+          "expect": "Remind me to check the digest figures",
+          "content": [
+            {"type": "text", "text": "Noted: check the digest figures."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 380, "output_tokens": 9}
+        }
+      ]
+    },
+    "srv": {
+      "turns": [
+        {
+          "expect": "Permission denied by user",
+          "content": [
+            {"type": "text", "text": "I left ops/cleanup.md alone."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 620, "output_tokens": 10}
+        },
+        {
+          "expect": "Ask hq whether the weekly digest can go out today.",
+          "content": [
+            {"type": "tool_use", "name": "converse_with_peer", "input": {"intent": "ask_operator", "peer": "hq", "text": "Can the weekly digest go out today?"}}
+          ],
+          "stop_reason": "tool_use",
+          "usage": {"input_tokens": 402, "output_tokens": 38}
+        },
+        {
+          "expect": "Handed over",
+          "content": [
+            {"type": "text", "text": "I asked hq whether the weekly digest can go out today."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 455, "output_tokens": 14}
+        },
+        {
+          "expect": "Yes, send the weekly digest today.",
+          "content": [
+            {"type": "text", "text": "hq said yes: the weekly digest goes out today."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 520, "output_tokens": 16}
+        }
+      ]
+    }
+  }
+}

@@ -112,7 +112,7 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
         29,
-        "this build declares 29 in its Attach (28.6: spend and stop; 28.5 took 28, 26.5 takes 27)"
+        "this build declares 29 in its Attach (28.6: spend and stop; 28.5 and 26.5's roster frames share 28)"
     );
 }
 

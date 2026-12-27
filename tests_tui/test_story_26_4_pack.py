@@ -33,7 +33,7 @@ from test_story_26_7_try_pack import (
 )
 
 SCENES = ["scene 0 set-up", "scene 1 pair", "scene 2 ask", "scene 3 reply-and-steer",
-          "scene 5 watch", "scene 6 take-the-wheel"]
+          "scene 4 notice", "scene 5 watch", "scene 6 take-the-wheel"]
 LINK_PREFIX = b"rustain://watch/v1."
 
 

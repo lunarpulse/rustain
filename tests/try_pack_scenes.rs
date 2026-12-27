@@ -70,19 +70,22 @@ fn assert_rejects(file: &str, text: &str, needle: &str) {
 }
 
 #[test]
-fn shipped_pack_is_scenes_0_to_3_5_to_8_with_their_prerequisites() {
+fn shipped_pack_is_scenes_0_to_8_with_their_prerequisites() {
     let catalog = Catalog::embedded().expect("shipped scenes validate");
     assert_eq!(
         catalog.scenes().map(|s| s.id).collect::<Vec<_>>(),
-        [0, 1, 2, 3, 5, 6, 7, 8],
-        "ship 0-3, 5-6 and 7-8; 4 belongs to the roster story, no placeholders"
+        [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        "ship 0-8, no placeholders"
     );
     let requires = |id: u8| catalog.get(id).unwrap().requires.clone();
     assert_eq!(requires(0), Vec::<u8>::new());
     assert_eq!(requires(1), [0]);
     assert_eq!(requires(2), [1]);
     assert_eq!(requires(3), [2]);
-    assert_eq!(requires(5), [3]);
+    // Scene 3 leaves a cleanup write waiting on srv: scene 4 settles it, so a scene that talks
+    // to the srv agent after 3 starts from 4.
+    assert_eq!(requires(4), [3]);
+    assert_eq!(requires(5), [4]);
     assert_eq!(requires(6), [5]);
     for id in [7, 8] {
         assert!(
@@ -90,6 +93,54 @@ fn shipped_pack_is_scenes_0_to_3_5_to_8_with_their_prerequisites() {
             "stranger and revocation checks are not implicit prerequisites"
         );
     }
+}
+
+/// Scene 4 is the notice: the draft is typed and never sent, the ask is on srv's side before
+/// hq is told, the jump comes after the notice and the reply after the jump, and srv is
+/// waited on for that one reply last.
+#[test]
+fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
+    let file = EMBEDDED_SCENES
+        .iter()
+        .find(|s| s.file == "04-notice.json")
+        .expect("scene 4 is embedded");
+    let scene: Value = serde_json::from_str(file.json).unwrap();
+    let steps = scene["steps"].as_array().unwrap();
+    let at = |pred: &dyn Fn(&Value) -> bool| steps.iter().position(pred).unwrap();
+    let typed = |side: &'static str, text: &'static str| {
+        move |s: &Value| {
+            s["side"] == side && s["input"]["kind"] == "text" && s["input"]["value"] == text
+        }
+    };
+    let draft = at(&typed("hq", "Remind me to check the digest figures"));
+    let asked = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "ask");
+    let notice = sees_at(&scene, "hq", "Needs you (1)").expect("hq waits for the notice");
+    let jump = press_at(&scene, "hq", "ctrl_x_j").expect("hq jumps");
+    let reply = at(&typed("hq", "Yes, send the weekly digest today."));
+    let send = press_at(&scene, "hq", "ctrl_x_enter").expect("hq sends the reply");
+    let answered = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "answered");
+    let kept = sees_at(&scene, "hq", "Remind me to check the digest figures")
+        .expect("hq sees the draft again");
+    assert!(asked < notice && notice < jump && jump < reply && reply < send && send < answered);
+    assert!(
+        draft < asked && answered < kept,
+        "the draft outlives the jump"
+    );
+    // The draft is never submitted: no enter on hq between typing it and the jump.
+    assert!(
+        steps[draft..jump]
+            .iter()
+            .all(|s| !(s["side"] == "hq" && s["input"]["value"] == "enter")),
+        "the draft must stay unsent"
+    );
+    // The srv reply the model sees is exactly the operator's answer (its last scripted turn;
+    // the first answers the denied cleanup write scene 3 left waiting).
+    let turns = scene["personas"]["srv"]["turns"].as_array().unwrap();
+    assert_eq!(turns[0]["expect"], "Permission denied by user");
+    assert_eq!(
+        turns.last().unwrap()["expect"],
+        "Yes, send the weekly digest today."
+    );
 }
 
 #[test]
@@ -496,7 +547,7 @@ fn selecting_a_scene_runs_each_transitive_prerequisite_once_in_numeric_order() {
     let catalog = Catalog::embedded().unwrap();
     assert_eq!(
         ids(&catalog.plan(Selection::Journey).unwrap()),
-        [0, 1, 2, 3, 5, 6, 7, 8]
+        [0, 1, 2, 3, 4, 5, 6, 7, 8]
     );
     assert_eq!(ids(&catalog.plan(Selection::Scene(0)).unwrap()), [0]);
     assert_eq!(
@@ -504,12 +555,16 @@ fn selecting_a_scene_runs_each_transitive_prerequisite_once_in_numeric_order() {
         [0, 1, 2, 3]
     );
     assert_eq!(
+        ids(&catalog.plan(Selection::Scene(4)).unwrap()),
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(
         ids(&catalog.plan(Selection::Scene(5)).unwrap()),
-        [0, 1, 2, 3, 5]
+        [0, 1, 2, 3, 4, 5]
     );
     assert_eq!(
         ids(&catalog.plan(Selection::Scene(6)).unwrap()),
-        [0, 1, 2, 3, 5, 6]
+        [0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(ids(&catalog.plan(Selection::Scene(7)).unwrap()), [0, 7]);
     assert_eq!(ids(&catalog.plan(Selection::Scene(8)).unwrap()), [0, 1, 8]);
@@ -959,7 +1014,7 @@ fn load_alone(file: &str, text: &str) -> Result<Catalog, String> {
 fn every_shipped_scene_and_the_example_satisfy_the_published_schema() {
     let example: Value = serde_json::from_str(SCENE_EXAMPLE_V1).unwrap();
     assert_eq!(published_schema_errors(&example), Vec::<String>::new());
-    assert_eq!(EMBEDDED_SCENES.len(), 8);
+    assert_eq!(EMBEDDED_SCENES.len(), 9);
     for scene in EMBEDDED_SCENES {
         let value: Value = serde_json::from_str(scene.json).unwrap();
         assert_eq!(
@@ -2910,8 +2965,8 @@ fn shipped_conversation_calls_name_actors_and_write_their_keys_sorted() {
         }
     }
     assert_eq!(
-        calls, 4,
-        "scene 2 has one ask and one reply, scene 3 two steers"
+        calls, 5,
+        "scene 2 has one ask and one reply, scene 3 two steers, scene 4 one ask"
     );
 }
 

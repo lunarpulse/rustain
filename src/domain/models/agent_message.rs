@@ -66,6 +66,15 @@ pub enum MessageKind {
     /// `PeerMessage`, and nothing materializes a peer node for it. An older build cannot decode
     /// the kind (no `#[serde(other)]`) and refuses the frame, the intended direction.
     Share,
+    /// A roster status frame (Story 26.5, U2): one signed operation of the closed set in
+    /// `adapters::rap::roster_status`: a session's state, never its content or any authority.
+    ///
+    /// ⛔ **Never a `PeerMessage`, a conversation frame or a room entry.** It goes to the status
+    /// dispatcher or is refused: `translate_verified_peer_envelope` refuses every kind but
+    /// `PeerMessage`, and nothing materializes a peer node for it. An older build cannot decode
+    /// the kind (no `#[serde(other)]`) and refuses the frame, the intended direction: pairing
+    /// and ordinary messages are untouched.
+    Status,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +331,7 @@ mod tests {
             (MessageKind::Conversation, "\"Conversation\""),
             (MessageKind::Room, "\"Room\""),
             (MessageKind::Share, "\"Share\""),
+            (MessageKind::Status, "\"Status\""),
         ] {
             assert_eq!(serde_json::to_string(&kind).unwrap(), encoded);
             assert_eq!(serde_json::from_str::<MessageKind>(encoded).unwrap(), kind);

@@ -88,6 +88,8 @@ impl AttachServer {
             reg.publish_agent_roster(roster)
         };
         self.drop_dead(dead).await;
+        // Story 26.5 U3: the joined roster follows the same change.
+        self.refresh_roster().await;
     }
 }
 

@@ -12,11 +12,14 @@ use crate::domain::models::agent_node::{
 };
 use crate::domain::models::capability_id::CapabilityId;
 use crate::domain::models::node_state::NodeState;
-use crate::domain::models::subagent_view::OwnershipKind;
+use crate::domain::models::subagent_view::{
+    AttemptKey, ChildUsage, InspectionScope, OwnershipKind, TerminalAttempt,
+};
 use crate::domain::models::{
     AgentId, CapabilityTokenId, CorrelationId, HostBinding, JournalRecord, Op,
     RegisteredCapability, RoomEvent, SpawnLimitKind, SubagentError,
 };
+use crate::infrastructure::subagent::child_budget::ChildSpend;
 #[cfg(feature = "local-engage")]
 use crate::infrastructure::subagent::local_engagement::ENGAGE_SETTLE_HEADROOM;
 use crate::infrastructure::subagent::node_handle::{NodeHandle, NodeHandleError};
@@ -238,8 +241,55 @@ struct NodeTreeInner {
     wait_reasons: HashMap<AgentId, crate::domain::models::WaitReason>,
     /// Story 26.5: the newest failed attempts, kept after their node is removed so a failure
     /// can still ask for the operator's inspection (bounded, oldest dropped first).
-    failed_outcomes: std::collections::VecDeque<crate::domain::models::subagent_view::AgentRowView>,
+    failed_outcomes: std::collections::VecDeque<RetainedAttempt>,
+    /// The order in which live nodes reached `Failed`: the attempt key's ordinal, minted once
+    /// per failure and moved into the retained attempt when the node is removed.
+    failed_ordinals: HashMap<AgentId, u64>,
+    next_ordinal: u64,
+    /// What each in-process child with an allowance has used (Story 26.5).
+    usage: HashMap<AgentId, UsageSlot>,
+    /// The attempts an operator in a session has inspected.
+    inspected: std::collections::HashSet<(InspectionScope, AttemptKey)>,
 }
+
+/// A failed attempt kept after its node was removed.
+struct RetainedAttempt {
+    key: AttemptKey,
+    row: crate::domain::models::subagent_view::AgentRowView,
+    usage: Option<ChildUsage>,
+}
+
+/// A child's usage: read live from its allowance until the runner publishes the settled figure.
+enum UsageSlot {
+    Live(Arc<ChildSpend>),
+    Settled(ChildUsage),
+}
+
+impl UsageSlot {
+    fn read(&self) -> ChildUsage {
+        match self {
+            Self::Live(spend) => spend.roster_usage(),
+            Self::Settled(usage) => usage.clone(),
+        }
+    }
+}
+
+impl NodeTreeInner {
+    fn ordinal_of(&mut self, agent_id: &AgentId) -> u64 {
+        if let Some(ordinal) = self.failed_ordinals.get(agent_id) {
+            return *ordinal;
+        }
+        self.next_ordinal += 1;
+        self.failed_ordinals
+            .insert(agent_id.clone(), self.next_ordinal);
+        self.next_ordinal
+    }
+}
+
+/// An inspection named an attempt the tree no longer keeps (it aged out, or never failed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("that failed attempt is no longer kept")]
+pub struct AttemptGone;
 
 /// Lock-free linearization point between an operator instruction's first provider poll and
 /// a kill: `Armed` until the runner's `try_dispatch` (at the actual first poll) or the
@@ -683,6 +733,10 @@ impl NodeTree {
             operator_obligations: HashMap::new(),
             wait_reasons: HashMap::new(),
             failed_outcomes: std::collections::VecDeque::new(),
+            failed_ordinals: HashMap::new(),
+            next_ordinal: 0,
+            usage: HashMap::new(),
+            inspected: std::collections::HashSet::new(),
         })
     }
 
@@ -1957,11 +2011,157 @@ impl NodeTree {
             .collect();
         let guard = self.inner.read().await;
         for outcome in &guard.failed_outcomes {
-            if !views.iter().any(|view| view.agent_id == outcome.agent_id) {
-                views.push(outcome.clone());
+            if !views
+                .iter()
+                .any(|view| view.agent_id == outcome.row.agent_id)
+            {
+                views.push(outcome.row.clone());
             }
         }
         views
+    }
+
+    /// Let a child's usage be read from its allowance (Story 26.5). Called before the child
+    /// can run, so nothing it settles is missed; the slot goes when its node is removed.
+    pub async fn attach_spend(&self, agent_id: &AgentId, spend: Arc<ChildSpend>) {
+        self.inner
+            .write()
+            .await
+            .usage
+            .insert(agent_id.clone(), UsageSlot::Live(spend));
+    }
+
+    /// Drop the usage slot of a child that never registered.
+    pub async fn detach_spend(&self, agent_id: &AgentId) {
+        self.inner.write().await.usage.remove(agent_id);
+    }
+
+    /// The runner's last word on a child's usage, once its work has settled: retained with the
+    /// terminal attempt (a node already removed keeps it on its failed attempt). An attempt
+    /// that holds no usage slot and is not kept is ignored: there is nothing to attach it to.
+    pub async fn publish_settled_usage(&self, agent_id: &AgentId, usage: ChildUsage) {
+        {
+            let mut guard = self.inner.write().await;
+            if let Some(slot) = guard.usage.get_mut(agent_id) {
+                *slot = UsageSlot::Settled(usage);
+            } else if let Some(kept) = guard
+                .failed_outcomes
+                .iter_mut()
+                .rev()
+                .find(|kept| kept.key.agent_id() == agent_id)
+            {
+                kept.usage = Some(usage);
+            } else {
+                return;
+            }
+        }
+        self.emit_status_updated(agent_id).await;
+    }
+
+    /// Each agent's usage: live children read from their allowance, failed attempts as they
+    /// were retained. An agent without an allowance has no entry (absent, not zero).
+    pub async fn roster_usage(&self) -> HashMap<AgentId, ChildUsage> {
+        let guard = self.inner.read().await;
+        let mut all: HashMap<AgentId, ChildUsage> = guard
+            .failed_outcomes
+            .iter()
+            .filter_map(|kept| Some((kept.key.agent_id().clone(), kept.usage.clone()?)))
+            .collect();
+        all.extend(
+            guard
+                .usage
+                .iter()
+                .map(|(id, slot)| (id.clone(), slot.read())),
+        );
+        all
+    }
+
+    /// Every failed attempt the tree still knows: the kept ones, then failed nodes not yet
+    /// removed. Each carries its key, the usage retained with it and whether its parent has
+    /// finished (a parent that is not a running node, the root session excepted).
+    pub async fn terminal_attempts(&self) -> Vec<TerminalAttempt> {
+        let unnumbered: Vec<AgentId> = {
+            let guard = self.inner.read().await;
+            guard
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    node.state == NodeState::Failed && !guard.failed_ordinals.contains_key(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if !unnumbered.is_empty() {
+            let mut guard = self.inner.write().await;
+            for id in &unnumbered {
+                guard.ordinal_of(id);
+            }
+        }
+        let live = self.list().await;
+        let guard = self.inner.read().await;
+        let root = AgentId::root();
+        let parent_finished = |parent: &AgentId| {
+            *parent != root
+                && guard
+                    .nodes
+                    .get(parent)
+                    .is_none_or(|node| node.state.is_terminal())
+        };
+        let mut attempts: Vec<TerminalAttempt> = guard
+            .failed_outcomes
+            .iter()
+            .map(|kept| TerminalAttempt {
+                key: kept.key.clone(),
+                row: kept.row.clone(),
+                usage: kept.usage.clone(),
+                parent_finished: parent_finished(&kept.row.parent_id),
+            })
+            .collect();
+        for entry in live
+            .iter()
+            .filter(|entry| entry.current_status == NodeState::Failed)
+        {
+            let Some(ordinal) = guard.failed_ordinals.get(&entry.agent_id) else {
+                continue;
+            };
+            attempts.push(TerminalAttempt {
+                key: AttemptKey::new(entry.agent_id.clone(), *ordinal),
+                row: entry.to_view(),
+                usage: guard.usage.get(&entry.agent_id).map(UsageSlot::read),
+                parent_finished: parent_finished(&entry.parent_id),
+            });
+        }
+        attempts
+    }
+
+    /// Record that `scope` inspected the attempt `key`: call it only once the inspection
+    /// succeeded (an open that failed settles nothing). Only that attempt settles, for that
+    /// scope; the failure itself stays in the roster. `Ok(true)` when it was not settled before.
+    pub async fn settle_attempt(
+        &self,
+        scope: &InspectionScope,
+        key: &AttemptKey,
+    ) -> Result<bool, AttemptGone> {
+        let mut guard = self.inner.write().await;
+        let kept = guard.failed_outcomes.iter().any(|kept| kept.key == *key)
+            || (guard
+                .nodes
+                .get(key.agent_id())
+                .is_some_and(|node| node.state == NodeState::Failed)
+                && guard.failed_ordinals.get(key.agent_id()).copied() == Some(key.ordinal()));
+        if !kept {
+            return Err(AttemptGone);
+        }
+        Ok(guard.inspected.insert((scope.clone(), key.clone())))
+    }
+
+    /// Whether `scope` has inspected the attempt `key`.
+    pub async fn attempt_settled(&self, scope: &InspectionScope, key: &AttemptKey) -> bool {
+        self.inner
+            .read()
+            .await
+            .inspected
+            .contains(&(scope.clone(), key.clone()))
     }
 
     /// Remove a single node from every map. No cascade, no event emission.
@@ -1972,7 +2172,16 @@ impl NodeTree {
         let Some(node) = guard.nodes.remove(agent_id) else {
             return false;
         };
+        let usage = guard.usage.remove(agent_id).map(|slot| slot.read());
+        let ordinal = guard.failed_ordinals.remove(agent_id);
         if node.state == NodeState::Failed {
+            let ordinal = match ordinal {
+                Some(ordinal) => ordinal,
+                None => {
+                    guard.next_ordinal += 1;
+                    guard.next_ordinal
+                }
+            };
             let outcome = crate::domain::models::subagent_view::AgentRowView {
                 agent_id: agent_id.clone(),
                 parent_id: guard
@@ -2001,10 +2210,16 @@ impl NodeTree {
                 wait_reason: None,
                 waiting_since: None,
             };
-            if guard.failed_outcomes.len() >= FAILED_OUTCOMES_KEPT {
-                guard.failed_outcomes.pop_front();
+            if guard.failed_outcomes.len() >= FAILED_OUTCOMES_KEPT
+                && let Some(aged) = guard.failed_outcomes.pop_front()
+            {
+                guard.inspected.retain(|(_, key)| *key != aged.key);
             }
-            guard.failed_outcomes.push_back(outcome);
+            guard.failed_outcomes.push_back(RetainedAttempt {
+                key: AttemptKey::new(agent_id.clone(), ordinal),
+                row: outcome,
+                usage,
+            });
         }
         guard.handles.remove(agent_id);
         guard.recovered_inboxes.remove(agent_id);
@@ -2607,6 +2822,9 @@ impl NodeTree {
         // deliberately after a fresh entry into `Waiting` (Task 3 ordering).
         if target != NodeState::Waiting {
             guard.wait_reasons.remove(agent_id);
+        }
+        if target == NodeState::Failed {
+            guard.ordinal_of(agent_id);
         }
         let sender_opt = guard.status_senders.get(agent_id).cloned();
         drop(guard);
@@ -5850,4 +6068,222 @@ mod tests {
     // t4 (release-on-turn-dispatch) and t6 (consent-receipt correlation)
     // require the full run_child streaming provider + command loop;
     // covered by the in_process_runner integration test suite.
+
+    async fn started(tree: &NodeTree, id: &AgentId, parent: &AgentId, depth: usize) {
+        tree.register(id.clone(), parent.clone(), dummy_handle(id.clone(), depth))
+            .await
+            .unwrap();
+        tree.try_set_state(id, NodeState::Running).await.unwrap();
+    }
+
+    fn attempt_of<'a>(attempts: &'a [TerminalAttempt], id: &AgentId) -> Vec<&'a TerminalAttempt> {
+        attempts
+            .iter()
+            .filter(|attempt| attempt.row.agent_id == *id)
+            .collect()
+    }
+
+    fn scope(session: &str, operator: &str) -> InspectionScope {
+        InspectionScope {
+            session: session.into(),
+            operator: operator.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn story26_5_two_failed_attempts_outlive_their_parent_and_only_the_inspected_one_settles()
+    {
+        let tree = NodeTree::new();
+        let (parent, a, b) = (AgentId::new(), AgentId::new(), AgentId::new());
+        started(&tree, &parent, &AgentId::root(), 1).await;
+        started(&tree, &a, &parent, 2).await;
+        started(&tree, &b, &parent, 2).await;
+        tree.try_set_state(&a, NodeState::Failed).await.unwrap();
+        tree.try_set_state(&b, NodeState::Failed).await.unwrap();
+
+        // Positive control: while the parent runs, its failed children are not orphans.
+        let running = tree.terminal_attempts().await;
+        assert_eq!(running.len(), 2);
+        assert!(running.iter().all(|attempt| !attempt.parent_finished));
+
+        tree.try_set_state(&parent, NodeState::Completed)
+            .await
+            .unwrap();
+        let finished = tree.terminal_attempts().await;
+        assert!(finished.iter().all(|attempt| attempt.parent_finished));
+
+        // Removing the whole subtree keeps both failures, under the same keys.
+        tree.deregister(&parent).await;
+        let kept = tree.terminal_attempts().await;
+        assert_eq!(kept.len(), 2, "both failures stay: {kept:?}");
+        assert!(kept.iter().all(|attempt| attempt.parent_finished));
+        let key_of =
+            |attempts: &[TerminalAttempt], id: &AgentId| attempt_of(attempts, id)[0].key.clone();
+        assert_eq!(key_of(&kept, &a), key_of(&finished, &a));
+        assert_eq!(key_of(&kept, &b), key_of(&finished, &b));
+        assert_ne!(key_of(&kept, &a), key_of(&kept, &b));
+
+        // Inspecting one settles that one, for that operator in that session only.
+        let (me, other) = (scope("s1", "op"), scope("s2", "op"));
+        let (key_a, key_b) = (key_of(&kept, &a), key_of(&kept, &b));
+        assert_eq!(tree.settle_attempt(&me, &key_a).await, Ok(true));
+        assert_eq!(tree.settle_attempt(&me, &key_a).await, Ok(false));
+        assert!(tree.attempt_settled(&me, &key_a).await);
+        assert!(!tree.attempt_settled(&me, &key_b).await, "the sibling");
+        assert!(!tree.attempt_settled(&other, &key_a).await, "another scope");
+        assert!(
+            !tree
+                .attempt_settled(&scope("s1", "someone-else"), &key_a)
+                .await,
+            "another operator"
+        );
+
+        // A key the tree does not hold settles nothing.
+        let forged = AttemptKey::new(a.clone(), key_a.ordinal() + 100);
+        assert_eq!(tree.settle_attempt(&me, &forged).await, Err(AttemptGone));
+        let stranger = AttemptKey::new(AgentId::new(), 1);
+        assert_eq!(tree.settle_attempt(&me, &stranger).await, Err(AttemptGone));
+        assert!(!tree.attempt_settled(&me, &forged).await);
+
+        // The same id attached again that fails again is a new attempt: unsettled.
+        started(&tree, &a, &AgentId::root(), 1).await;
+        tree.try_set_state(&a, NodeState::Failed).await.unwrap();
+        tree.deregister(&a).await;
+        let again = tree.terminal_attempts().await;
+        let both = attempt_of(&again, &a);
+        assert_eq!(both.len(), 2);
+        let fresh = both
+            .iter()
+            .find(|attempt| attempt.key != key_a)
+            .expect("a second key");
+        assert!(
+            !fresh.parent_finished,
+            "this one has no parent but the root"
+        );
+        assert!(!tree.attempt_settled(&me, &fresh.key).await);
+        assert!(
+            tree.attempt_settled(&me, &key_a).await,
+            "the first stays settled"
+        );
+        assert!(!tree.attempt_settled(&me, &key_b).await);
+    }
+
+    #[tokio::test]
+    async fn story26_5_a_failed_node_that_is_still_registered_is_inspectable_under_its_final_key() {
+        let tree = NodeTree::new();
+        let id = AgentId::new();
+        started(&tree, &id, &AgentId::root(), 1).await;
+        assert!(
+            tree.terminal_attempts().await.is_empty(),
+            "running is not terminal"
+        );
+        tree.try_set_state(&id, NodeState::Failed).await.unwrap();
+        let live = tree.terminal_attempts().await;
+        let key = live[0].key.clone();
+        let me = scope("s", "op");
+        assert_eq!(tree.settle_attempt(&me, &key).await, Ok(true));
+        tree.deregister(&id).await;
+        let kept = tree.terminal_attempts().await;
+        assert_eq!(
+            kept[0].key, key,
+            "removal does not change the attempt's key"
+        );
+        assert!(tree.attempt_settled(&me, &key).await);
+    }
+
+    fn token_usage(tokens_in: u32) -> crate::domain::models::usage::TokenUsage {
+        crate::domain::models::usage::TokenUsage {
+            tokens_in,
+            tokens_out: 0,
+            parent_ctx: 0,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
+
+    fn cost_capped_spend(cap_micros: u64) -> Arc<ChildSpend> {
+        let rate = crate::domain::models::pricing::PricingConfig {
+            input_per_million: 0.5,
+            output_per_million: 2.0,
+            cache_creation_per_million: None,
+            cache_read_per_million: None,
+            reasoning_per_million: None,
+        };
+        let policy = crate::infrastructure::subagent::ChildBudgetPolicy::new(
+            None,
+            Some(cap_micros),
+            HashMap::from([("m".to_string(), rate)]),
+        )
+        .expect("a cap");
+        ChildSpend::new(&policy, None)
+    }
+
+    #[tokio::test]
+    async fn story26_5_usage_is_read_live_and_kept_with_the_failed_attempt() {
+        let tree = NodeTree::new();
+        let id = AgentId::new();
+        started(&tree, &id, &AgentId::root(), 1).await;
+        let spend = cost_capped_spend(2_000_000);
+        tree.attach_spend(&id, spend.clone()).await;
+        assert_eq!(
+            tree.roster_usage().await[&id].measured.operations,
+            0,
+            "absent usage, not a guess"
+        );
+
+        spend
+            .reserve("p", "m", 840_001, 0)
+            .unwrap()
+            .settle(Some(&token_usage(840_001)));
+        let live = tree.roster_usage().await[&id].clone();
+        assert_eq!(
+            live.measured.cost,
+            crate::domain::models::subagent_view::CostReading::Known { micros: 420_001 }
+        );
+
+        tree.try_set_state(&id, NodeState::Failed).await.unwrap();
+        tree.deregister(&id).await;
+        let kept = tree.terminal_attempts().await;
+        assert_eq!(
+            kept[0].usage,
+            Some(live.clone()),
+            "the attempt keeps its usage"
+        );
+
+        // The runner's settled figure reaches an attempt whose node is already gone.
+        let mut late = live;
+        late.inconclusive.operations = 1;
+        tree.publish_settled_usage(&id, late.clone()).await;
+        assert_eq!(tree.terminal_attempts().await[0].usage, Some(late.clone()));
+        assert_eq!(tree.roster_usage().await[&id], late);
+    }
+
+    #[tokio::test]
+    async fn story26_5_a_settled_publication_replaces_the_live_reading_and_a_finished_child_leaves_none()
+     {
+        let tree = NodeTree::new();
+        let (done, absent) = (AgentId::new(), AgentId::new());
+        started(&tree, &done, &AgentId::root(), 1).await;
+        let spend = cost_capped_spend(1_000);
+        tree.attach_spend(&done, spend.clone()).await;
+        let mut published = spend.roster_usage();
+        published.measured.operations = 7;
+        tree.publish_settled_usage(&done, published.clone()).await;
+        assert_eq!(
+            tree.roster_usage().await[&done],
+            published,
+            "not the live 0"
+        );
+
+        // A child that completed leaves no usage behind, and a late publish for it or for a
+        // child that never existed attaches to nothing.
+        tree.try_set_state(&done, NodeState::Completed)
+            .await
+            .unwrap();
+        tree.deregister(&done).await;
+        tree.publish_settled_usage(&done, published.clone()).await;
+        tree.publish_settled_usage(&absent, published).await;
+        assert!(tree.roster_usage().await.is_empty());
+    }
 }

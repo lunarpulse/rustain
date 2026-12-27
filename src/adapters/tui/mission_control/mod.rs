@@ -21,6 +21,7 @@ pub mod artifacts;
 pub mod attention;
 pub mod keys;
 pub mod messages;
+pub mod roster_rows;
 pub mod tabs;
 pub mod tasks;
 
@@ -224,6 +225,11 @@ impl MissionControlState {
     pub fn delivered(&self, host: Host) -> Delivered {
         let mut tabs = [McTab::Messages; 6];
         let mut len = 1;
+        if host == Host::Attached {
+            // Story 26.5: the daemon's roster, then the A2A log.
+            tabs[0] = McTab::Agents;
+            len = 2;
+        }
         if host == Host::Local {
             tabs[0] = McTab::Agents;
             tabs[1] = McTab::Tasks;

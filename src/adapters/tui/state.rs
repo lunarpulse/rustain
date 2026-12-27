@@ -1045,6 +1045,14 @@ pub struct AgentPanelState {
     /// Agents whose cached tail is a lossy rendering of bytes that were not valid text (their
     /// window shows it but refuses to copy it as "the original").
     pub lossy_tails: std::collections::HashSet<crate::domain::models::AgentId>,
+    /// What each child's own accounting says it used (its allowance), by agent id. An agent
+    /// without an entry has no accounting: its spend is not reported.
+    pub usage: std::collections::HashMap<
+        crate::domain::models::AgentId,
+        crate::domain::models::subagent_view::ChildUsage,
+    >,
+    /// Failed children whose parent already finished.
+    pub parent_finished: std::collections::HashSet<crate::domain::models::AgentId>,
 }
 
 /// Story 6.4: user's choice on the skip cascade card.
@@ -2439,6 +2447,9 @@ pub struct TuiState {
     /// rows for a writer, the counts alone for a read-only mirror. `None` until the daemon
     /// publishes one and in a standalone session. Never the local registry's roster.
     pub attached_agents: Option<crate::adapters::tui::attached_roster::AttachedAgents>,
+    /// Story 26.5 (U5) — the daemon's roster projection (paired peers' rows and the exact
+    /// targets that need the operator), as the daemon last said it, and the requests to open one.
+    pub roster: crate::adapters::tui::roster_client::RosterClient,
     /// The History window's payload (Story 21.7 A21): a snapshot of the session index, set by
     /// the reducer's opener, cleared when the frame closes.
     pub history_window: Option<crate::adapters::tui::history_window::HistoryWindowState>,
@@ -2909,6 +2920,7 @@ impl TuiState {
             adapters_window: None,
             attached_channel_link: None,
             attached_agents: None,
+            roster: Default::default(),
             history_window: None,
             daily_budget: None,
             budget_acknowledged: None,

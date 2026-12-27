@@ -112,6 +112,164 @@ impl AgentRowView {
     }
 }
 
+/// What one local child's own operations used (Story 26.5, AC2). Measured spend is what
+/// settled operations established; a reservation held for work in flight is never in it. An
+/// operation charged its whole reservation because its usage was unknown is reported apart, as
+/// a charge against the allowance, never as a measurement. Descendants are not included, so a
+/// roster's rows can be summed without counting a nested child twice. No field is a guess:
+/// absent usage is `Default`, and a missing price is [`CostReading::Unpriced`], never zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildUsage {
+    pub measured: MeasuredUsage,
+    pub inconclusive: InconclusiveCharge,
+    pub limits: EffectiveLimits,
+}
+
+/// Whole dollars and cents of `micros`; a measured amount under one cent is `<$0.01`, so only
+/// a known zero reads `$0.00`.
+#[must_use]
+pub fn dollars(micros: u64) -> String {
+    if micros > 0 && micros < 10_000 {
+        return "<$0.01".to_owned();
+    }
+    format!(
+        "${}.{:02}",
+        micros / 1_000_000,
+        (micros % 1_000_000) / 10_000
+    )
+}
+
+impl ChildUsage {
+    /// A child's spend in the words a row shows: dollars when its operations were priced (with
+    /// the cost cap, when it has one), its tokens when they were not, then what the allowance
+    /// was charged for operations whose usage was not established, said apart (`charged ... not
+    /// measured`). `None` when nothing was measured or charged. Never a guessed zero, and
+    /// never a reservation.
+    #[must_use]
+    pub fn words(&self) -> Option<String> {
+        let of_cost = self
+            .limits
+            .cost_micros
+            .map(|limit| format!(" of {}", dollars(limit)));
+        let measured = match self.measured.cost {
+            CostReading::Known { micros } => Some(format!(
+                "{}{}",
+                dollars(micros),
+                of_cost.unwrap_or_default()
+            )),
+            CostReading::AtLeast { micros } => Some(format!(
+                "at least {}{}",
+                dollars(micros),
+                of_cost.unwrap_or_default()
+            )),
+            CostReading::Unpriced | CostReading::None => (self.measured.tokens > 0).then(|| {
+                let of = self
+                    .limits
+                    .tokens
+                    .map(|limit| format!(" of {limit}"))
+                    .unwrap_or_default();
+                format!("{} tokens{of}", self.measured.tokens)
+            }),
+        };
+        let charged = (self.inconclusive.operations > 0).then(|| {
+            let what = if self.inconclusive.cost_micros > 0 {
+                dollars(self.inconclusive.cost_micros)
+            } else {
+                format!("{} tokens", self.inconclusive.tokens)
+            };
+            format!("charged {what}, not measured")
+        });
+        match (measured, charged) {
+            (Some(measured), Some(charged)) => Some(format!("{measured} \u{B7} {charged}")),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Settled operations whose usage was established.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredUsage {
+    pub operations: u32,
+    /// Input, output and cache tokens of those operations.
+    pub tokens: u64,
+    pub cost: CostReading,
+}
+
+/// What the measured operations cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CostReading {
+    /// Nothing was measured, so there is no cost to state.
+    #[default]
+    None,
+    /// Operations were measured but no usable price applied to any of them.
+    Unpriced,
+    /// Every measured operation was priced.
+    Known { micros: u64 },
+    /// Some measured operations had no price: the micro-dollars are a lower bound.
+    AtLeast { micros: u64 },
+}
+
+/// Operations charged their whole reservation because their usage was not established (an
+/// abandoned stream, a missing counter, a failed open, a dropped attempt), plus the reserved
+/// cost of a measured operation whose price could not be applied. Not a measurement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InconclusiveCharge {
+    pub operations: u32,
+    pub tokens: u64,
+    pub cost_micros: u64,
+}
+
+/// The allowance this child runs under, one field per unit; `None` is no cap in that unit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveLimits {
+    pub tokens: Option<u64>,
+    pub cost_micros: Option<u64>,
+}
+
+/// One terminal attempt: its agent id and the order in which the tree saw it end. An id that
+/// is reused by a later attempt that also fails is a different key, so settling one never
+/// settles the other. Minted only by the node tree.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AttemptKey {
+    agent_id: AgentId,
+    ordinal: u64,
+}
+
+impl AttemptKey {
+    pub(crate) fn new(agent_id: AgentId, ordinal: u64) -> Self {
+        Self { agent_id, ordinal }
+    }
+
+    #[must_use]
+    pub fn agent_id(&self) -> &AgentId {
+        &self.agent_id
+    }
+
+    pub(crate) fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+}
+
+/// Whose inspection settles an attempt's cue: one operator in one session. The same attempt
+/// is still unsettled for another scope.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InspectionScope {
+    pub session: String,
+    pub operator: String,
+}
+
+/// A failed attempt as the roster keeps it after its parent may be gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalAttempt {
+    pub key: AttemptKey,
+    pub row: AgentRowView,
+    /// The usage retained with the attempt, when its child had an allowance.
+    pub usage: Option<ChildUsage>,
+    /// Its parent is no longer running: it finished, or the node is gone.
+    pub parent_finished: bool,
+}
+
 /// The permitted counts of a daemon's roster: all a read-only mirror is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterCounts {
@@ -421,5 +579,54 @@ mod tests {
         let self_kind = OwnershipKind::self_root();
         assert_ne!(self_kind, OwnershipKind::Owned);
         assert_ne!(self_kind, OwnershipKind::Peer);
+    }
+
+    #[test]
+    fn spend_words_say_what_was_measured_what_was_only_charged_and_never_a_false_zero() {
+        let measured = |micros| MeasuredUsage {
+            operations: 1,
+            tokens: 10,
+            cost: CostReading::Known { micros },
+        };
+        let priced = |micros| ChildUsage {
+            measured: measured(micros),
+            ..ChildUsage::default()
+        };
+        assert_eq!(priced(0).words().as_deref(), Some("$0.00"), "a known zero");
+        assert_eq!(
+            priced(4_000).words().as_deref(),
+            Some("<$0.01"),
+            "a measured sub-cent amount is not zero"
+        );
+        let capped = ChildUsage {
+            limits: EffectiveLimits {
+                tokens: None,
+                cost_micros: Some(2_000_000),
+            },
+            ..priced(420_000)
+        };
+        assert_eq!(capped.words().as_deref(), Some("$0.42 of $2.00"));
+        // An operation charged its reservation for want of usage is said apart.
+        let both = ChildUsage {
+            inconclusive: InconclusiveCharge {
+                operations: 2,
+                tokens: 0,
+                cost_micros: 300_000,
+            },
+            ..capped
+        };
+        assert_eq!(
+            both.words().as_deref(),
+            Some("$0.42 of $2.00 \u{B7} charged $0.30, not measured")
+        );
+        let only_charged = ChildUsage {
+            inconclusive: both.inconclusive,
+            ..ChildUsage::default()
+        };
+        assert_eq!(
+            only_charged.words().as_deref(),
+            Some("charged $0.30, not measured")
+        );
+        assert_eq!(ChildUsage::default().words(), None, "nothing known");
     }
 }

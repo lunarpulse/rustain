@@ -81,9 +81,39 @@ fn last_line(tail: &str) -> &str {
         .unwrap_or("")
 }
 
+/// What a roster row reads when the host knows nothing of its spend, and its narrow form.
+pub const SPEND_UNKNOWN: &str = "spend not reported";
+pub const SPEND_UNKNOWN_NARROW: &str = "spend n/r";
+
+/// The two words of a row the registry alone cannot give: its status (a failed child whose
+/// parent already finished says so) and its spend (the child's own accounting, never an
+/// estimate).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowWords {
+    pub status: String,
+    pub spend: Option<String>,
+}
+
+impl RowWords {
+    /// The words the entry itself carries: its status and its measured token count.
+    #[must_use]
+    pub fn of(entry: &AgentRowView) -> Self {
+        Self {
+            status: status_word(entry).to_owned(),
+            spend: spend_text(entry),
+        }
+    }
+}
+
 /// The one-line row of an agent.
 #[must_use]
 pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
+    row_text_with(entry, tail, &RowWords::of(entry))
+}
+
+/// [`row_text`] with the given status and spend words.
+#[must_use]
+pub fn row_text_with(entry: &AgentRowView, tail: &str, words: &RowWords) -> String {
     let mut text = format!(
         "{} {} {}{}",
         node_state_glyph(entry.current_status),
@@ -98,10 +128,10 @@ pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
         text.push_str(isolation_glyph());
     }
     text.push(' ');
-    text.push_str(status_word(entry));
-    if let Some(spend) = spend_text(entry) {
+    text.push_str(&words.status);
+    if let Some(spend) = &words.spend {
         text.push_str(" \u{B7} ");
-        text.push_str(&spend);
+        text.push_str(spend);
     }
     let tail = last_line(tail);
     if !tail.is_empty() {
@@ -115,12 +145,21 @@ pub fn row_text(entry: &AgentRowView, tail: &str) -> String {
 /// status (a parked agent's typed reason must survive 60 columns).
 #[must_use]
 pub fn compact_text(entry: &AgentRowView) -> String {
+    compact_text_with(entry, &RowWords::of(entry))
+}
+
+/// [`compact_text`] with the given status and spend words.
+#[must_use]
+pub fn compact_text_with(entry: &AgentRowView, words: &RowWords) -> String {
     // Status, whose agent it is and what it spent first; the label, which is untrusted and may
     // be long, comes last and is what a narrow list cuts.
-    let spend = spend_text(entry).map_or_else(String::new, |spend| format!(" \u{B7} {spend}"));
+    let spend = words
+        .spend
+        .as_deref()
+        .map_or_else(String::new, |spend| format!(" \u{B7} {spend}"));
     format!(
         "{} \u{B7} {}{spend} \u{B7} {} {} {}",
-        status_word(entry),
+        words.status,
         where_word(entry.ownership),
         node_state_glyph(entry.current_status),
         ownership_glyph(entry.ownership),
@@ -137,7 +176,8 @@ pub const fn where_word(kind: OwnershipKind) -> &'static str {
     }
 }
 
-/// The measured cost of an agent from its own reported usage, when its model is priced.
+/// The measured cost of an agent from its own reported usage, when its model is priced. The
+/// agent window's facts only; a row's spend is the child's own accounting (see [`RowWords`]).
 fn priced_cost(entry: &AgentRowView) -> Option<f64> {
     static PRICING: std::sync::LazyLock<
         HashMap<String, crate::domain::models::pricing::PricingConfig>,
@@ -160,17 +200,11 @@ fn priced_cost(entry: &AgentRowView) -> Option<f64> {
     )
 }
 
-/// What this agent has spent, for its row: dollars when its model is priced, else its token
-/// count; nothing while it has reported no usage. Never a guess and never a session total.
+/// What this agent has used, from the counts its own row carries: its tokens, nothing while it
+/// has reported none. Dollars come only from the child's own accounting (its allowance), never
+/// from a price guessed here, and never from a session total.
 #[must_use]
 pub fn spend_text(entry: &AgentRowView) -> Option<String> {
-    if let Some(cost) = priced_cost(entry)
-        && (cost > 0.0 || entry.tokens_in > 0 || entry.tokens_out > 0)
-    {
-        return Some(crate::adapters::tui::widgets::usage_panel::format_cost(
-            cost,
-        ));
-    }
     let tokens = u64::from(entry.tokens_in) + u64::from(entry.tokens_out);
     (tokens > 0).then(|| format!("{tokens} tok"))
 }

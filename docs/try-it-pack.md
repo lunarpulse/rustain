@@ -40,6 +40,11 @@ What you see in a window:
   receipt, a real round trip through the relay.
 * The real conversation: hq's model asks srv's agent a question through the paired relay, srv's
   agent reads a file in its own workspace, and hq continues with the fact srv returned.
+* The notice (scene 4): srv's agent asks hq a question while hq's operator has a half-typed note.
+  hq says it needs you, `Ctrl+X j` opens that ask, the answer goes back to srv once, and the note
+  is still in hq's prompt (the scene then sends it, so the next scene starts with an empty
+  prompt). It first denies the cleanup write scene 3 left waiting on srv, so it follows scene 3.
+  The replay starts no child agent, so the scene shows no running worker.
 
 What is recorded, and what is real, is also printed when the command starts. The recorded model
 replies of each scene are on its page; the rest is real: two rustain daemons, the relay and its
