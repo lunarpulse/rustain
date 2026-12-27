@@ -93,6 +93,12 @@ pub(super) enum Expect {
     Items,
     /// Release the item this agent holds.
     Release,
+    /// Set the own limit of this writer's membership.
+    OwnLimit,
+    /// Reopen a closed discussion this writer opened.
+    Reopen,
+    /// Release the wake hold on this writer's agent.
+    Unhold,
     /// Name a mediator, for the room or for one item.
     Mediator,
     /// Fetch the body of this contribution.

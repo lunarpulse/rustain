@@ -1,0 +1,466 @@
+{
+  "closes": [
+    {
+      "entry": "force_close.length",
+      "epoch": 0,
+      "item": "item.parser",
+      "reason": "length"
+    }
+  ],
+  "creator": "kira",
+  "firings": [
+    "OwnLimit",
+    "LengthClose",
+    "WakeHold"
+  ],
+  "holds": [
+    {
+      "entry": "hold.mina",
+      "naming": "chat.kira.names.mina",
+      "released_by": "hold_release.mina",
+      "target": "mina",
+      "waker": "kira"
+    }
+  ],
+  "invites": [
+    {
+      "invitee": "mina",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "joon",
+      "inviter": "kira",
+      "state": "joined"
+    }
+  ],
+  "items": [
+    {
+      "chats": 0,
+      "discussion": "open",
+      "entry": "item.parser",
+      "epoch": 1
+    }
+  ],
+  "limits": [
+    {
+      "cost_micros": null,
+      "entry": null,
+      "member": "kira",
+      "tokens": 5000
+    },
+    {
+      "cost_micros": null,
+      "entry": "limit.mina",
+      "member": "mina",
+      "tokens": 500
+    },
+    {
+      "cost_micros": null,
+      "entry": null,
+      "member": "joon",
+      "tokens": 5000
+    }
+  ],
+  "members": [
+    {
+      "creator": true,
+      "invited_by": null,
+      "operator_label": "kira",
+      "role": "kira",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "mina",
+      "role": "mina",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "joon",
+      "role": "joon",
+      "state": "current"
+    }
+  ],
+  "posts": [
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 0"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 1"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 2"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 3"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 4"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 5"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 6"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 7"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 8"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 9"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 10"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 11"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 12"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 13"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 14"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 15"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 16"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 17"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 18"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 19"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 20"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 21"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 22"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 23"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 24"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 25"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 26"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 27"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 28"
+    },
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "a word 29"
+    },
+    {
+      "author": "kira",
+      "status": "valid",
+      "text": "mina, a look at the parser"
+    }
+  ],
+  "reached": [
+    {
+      "dimension": "tokens",
+      "entry": "limit_reached.mina",
+      "limit": 500,
+      "member": "mina"
+    }
+  ],
+  "reports": [
+    {
+      "cost_micros": 740000,
+      "entry": "spend.kira.second",
+      "member": "kira",
+      "tokens": 740
+    },
+    {
+      "cost_micros": null,
+      "entry": "spend.mina",
+      "member": "mina",
+      "tokens": 700
+    }
+  ],
+  "statuses": [
+    {
+      "entry": "genesis",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "join.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "join.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "item.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "spend.kira.first",
+      "status": "valid"
+    },
+    {
+      "entry": "spend.kira.second",
+      "status": "valid"
+    },
+    {
+      "entry": "spend.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "limit.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "limit_reached.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.00",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.01",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.02",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.03",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.04",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.05",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.06",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.07",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.08",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.09",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.10",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.11",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.12",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.13",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.14",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.15",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.16",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.17",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.18",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.19",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.20",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.21",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.22",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.23",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.24",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.25",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.26",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.27",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.28",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.joon.29",
+      "status": "valid"
+    },
+    {
+      "entry": "force_close.length",
+      "status": "valid"
+    },
+    {
+      "entry": "reopen.opener",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.kira.names.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "hold.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "hold_release.mina",
+      "status": "valid"
+    }
+  ],
+  "terms": {
+    "cost_micros": 5000000,
+    "name": "Docs room",
+    "tokens": 100000,
+    "topic": "ship the docs"
+  },
+  "totals": {
+    "cost_micros": "740000",
+    "cost_unknown": true,
+    "tokens": "1440",
+    "tokens_unknown": true
+  },
+  "version": 8
+}

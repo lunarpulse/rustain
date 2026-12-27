@@ -1413,3 +1413,7 @@ mod decide_capture;
 // The approvals that stay home (Story 28.5) are captured in a directory of their own.
 #[path = "room_wire_approval.rs"]
 mod approval_capture;
+
+// Spend and stop (Story 28.6).
+#[path = "room_wire_spend.rs"]
+mod spend_capture;

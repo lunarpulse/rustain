@@ -1610,7 +1610,11 @@ async fn run_turn_body(
                     );
                 }
                 span.start();
-                let opened = dispatch.stream_completion(call_messages, call_options);
+                // A turn started from a room is admitted against the room's allowance at the
+                // one place the stream is opened (Story 28.6); outside a room this is the
+                // plain call.
+                let opened =
+                    super::room_dispatch::open(dispatch.as_ref(), call_messages, call_options);
                 let stream = match &carried {
                     Some(carried) => {
                         crate::adapters::provider::request_evidence::scope(carried.sink(), opened)

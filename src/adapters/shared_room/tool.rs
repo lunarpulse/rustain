@@ -152,6 +152,12 @@ impl RoomTool {
         self.host.set(host).is_ok()
     }
 
+    /// The host the tool speaks through, once bound.
+    #[must_use]
+    pub fn host(&self) -> Option<Arc<RoomHost>> {
+        self.host.get().cloned()
+    }
+
     /// Whether the model is offered the tool now: the host is bound and the live switch is on.
     /// Read on every tool listing, so a switch turned on or off at runtime shows at the next turn.
     #[must_use]

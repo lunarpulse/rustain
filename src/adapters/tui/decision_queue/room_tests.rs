@@ -787,6 +787,7 @@ fn room_of(you: u8) -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 

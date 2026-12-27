@@ -454,6 +454,8 @@ fn summary5(projection: &Projection, labels: &[(String, EntryHash)]) -> Value {
                             "reason": match reason {
                                 CloseReason::Opener => "opener",
                                 CloseReason::Contribution => "contribution",
+                                CloseReason::Length => "length",
+                                CloseReason::Budget => "budget",
                             },
                         }
                     }),

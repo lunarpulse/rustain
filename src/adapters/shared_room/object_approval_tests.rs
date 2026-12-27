@@ -136,8 +136,8 @@ fn profile_seven_adds_exactly_four_kinds_to_profile_six_and_nothing_else_has_the
     );
     assert_eq!(seven.kinds().len(), six.kinds().len() + 4);
     assert_eq!(
-        Profile::for_genesis(8).unwrap_err(),
-        ObjectError::UnsupportedVersion(8)
+        Profile::for_genesis(9).unwrap_err(),
+        ObjectError::UnsupportedVersion(9)
     );
 }
 

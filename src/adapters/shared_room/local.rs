@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::act::{InviteDoor, PairedPeers};
 use super::admission::AdmissionCache;
 use super::object::{
-    Actor, Budget, EntryHash, GenesisBody, MAX_LABEL_BYTES, MemberDescriptor, RoomId,
+    Actor, Budget, EntryHash, GenesisBody, Hash32, MAX_LABEL_BYTES, MemberDescriptor, RoomId,
     UnsignedEntry, check_label, sign_entry, verify_entry,
 };
 use super::presence::Presence;
@@ -238,6 +238,16 @@ pub enum RoomRefusal {
     DecisionStale,
     /// Own words are one plain line of at most 240 bytes.
     OwnWordsInvalid,
+    /// This writer's draft names a member the room holds a wake limit against.
+    WakeHeld,
+    /// The discussion cannot be reopened.
+    ReopenRefused,
+    /// The wake hold named is not in this room.
+    HoldUnknown,
+    /// A wake hold is released by the operator of the held member only.
+    NotHoldTarget,
+    /// The room budget is reached.
+    BudgetStopped,
 }
 
 impl RoomRefusal {
@@ -350,6 +360,11 @@ impl RoomRefusal {
             Self::ReasonTooLong => "The reason is longer than 4 KiB.",
             Self::DecisionStale => "That decision was already made. Nothing was changed.",
             Self::OwnWordsInvalid => "Your own words are one plain line of at most 240 bytes.",
+            Self::WakeHeld => "Held on this machine: not published (wake limit).",
+            Self::ReopenRefused => "That discussion cannot be reopened.",
+            Self::HoldUnknown => "That wake hold is not in this room.",
+            Self::NotHoldTarget => "Only the operator of the held member can release that.",
+            Self::BudgetStopped => "The room budget is reached; nothing was sent.",
         }
     }
 }
@@ -402,6 +417,12 @@ pub struct RoomHost {
     /// feed this copy does not: the newest head each named. Memory only, at most one row per
     /// member; what the creator reads as a refused post (`RoomHost::note_refused`).
     pub(super) refused_posts: Mutex<HashMap<RoomId, HashMap<PeerId, (EntryHash, u64)>>>,
+    /// This host's own allowance in each room it meters, by room and membership: opened and
+    /// recovered on first use (Story 28.6).
+    pub(super) accounts: Mutex<HashMap<(RoomId, Hash32), Arc<super::spend_journal::RoomAccount>>>,
+    /// This host's own peer ID, read from its identity key once: asked on every provider
+    /// request of a metered session.
+    pub(super) own_peer: OnceLock<PeerId>,
     /// Where a product is read from when this host's agent contributes.
     pub(super) artifacts: OnceLock<Arc<dyn ArtifactStore>>,
     /// The workspace a contribution's `repo` is read from.
@@ -440,6 +461,8 @@ impl RoomHost {
             live: super::live::LiveGate::default(),
             named_sink: OnceLock::new(),
             refused_posts: Mutex::new(HashMap::new()),
+            accounts: Mutex::new(HashMap::new()),
+            own_peer: OnceLock::new(),
             artifacts: OnceLock::new(),
             workspace: OnceLock::new(),
             bodies: Mutex::new(super::body::Fetches::default()),
@@ -537,8 +560,8 @@ impl RoomHost {
     }
 
     /// Create a room that runs protocol `version`. Production creates at
-    /// [`Profile::HIGHEST_VERSION`] only; the argument lets a test make a room of a version
-    /// that is implemented but not yet the highest.
+    /// [`Profile::HIGHEST_VERSION`] only; the argument lets a test make a room of an older
+    /// version.
     pub(super) fn create_at(
         &self,
         lease: &WriterLease,
@@ -737,7 +760,11 @@ pub(super) fn check_terms_budget(budget: &Budget, config: &AppConfig) -> Result<
     Ok(())
 }
 
-fn check_budget(budget: &Budget, empty: RoomRefusal, zero: RoomRefusal) -> Result<(), RoomRefusal> {
+pub(super) fn check_budget(
+    budget: &Budget,
+    empty: RoomRefusal,
+    zero: RoomRefusal,
+) -> Result<(), RoomRefusal> {
     if budget.tokens.is_none() && budget.cost_micros.is_none() {
         return Err(empty);
     }

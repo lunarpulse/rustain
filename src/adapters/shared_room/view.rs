@@ -21,8 +21,8 @@ use super::act::PairedPeer;
 use super::act_items::body_item;
 use super::evidence::{RecordOutcome, record_outcome};
 use super::fold::{
-    DiscussionState, EntryStatus, InviteState, ItemState, MemberState, Phase, Projection, Role,
-    VerifiedSet, VoidReason, fold,
+    CloseReason, DiscussionState, EntryStatus, InviteState, ItemState, MemberState, Phase,
+    Projection, Role, VerifiedSet, VoidReason, fold,
 };
 use super::labels::{contribution_labels, item_labels};
 use super::object::{
@@ -435,6 +435,10 @@ pub enum DiscussionView {
     #[default]
     Open,
     Closed,
+    /// Closed because it took as many chats as a discussion may.
+    ClosedLength,
+    /// Closed because the room's budget was reached.
+    ClosedBudget,
 }
 
 /// One item of the room as the Work block shows it. The domain and the title are what the
@@ -530,6 +534,13 @@ pub enum EntryKind {
     ApprovalWait,
     ApprovalClear,
     FallbackApplied,
+    Spend,
+    Limit,
+    LimitReached,
+    ForceClose,
+    Reopen,
+    Hold,
+    HoldRelease,
 }
 
 impl From<Kind> for EntryKind {
@@ -564,6 +575,13 @@ impl From<Kind> for EntryKind {
             Kind::ApprovalWait => Self::ApprovalWait,
             Kind::ApprovalClear => Self::ApprovalClear,
             Kind::FallbackApplied => Self::FallbackApplied,
+            Kind::Spend => Self::Spend,
+            Kind::Limit => Self::Limit,
+            Kind::LimitReached => Self::LimitReached,
+            Kind::ForceClose => Self::ForceClose,
+            Kind::Reopen => Self::Reopen,
+            Kind::Hold => Self::Hold,
+            Kind::HoldRelease => Self::HoldRelease,
         }
     }
 }
@@ -654,6 +672,18 @@ pub enum VoidWhy {
     NotAnswerable,
     /// A second applied record for one wait.
     AlreadyApplied,
+    /// A spend report that made a known number smaller or a cost known again.
+    SpendRegressed,
+    /// A `limit_reached` the author's own report does not support.
+    ReachUnfounded,
+    /// A `hold` that names no waker or no naming of it.
+    HoldUnfounded,
+    /// A `hold_release` that names no hold of its author.
+    UnknownHold,
+    /// A `force_close` whose ground is not in its causal past.
+    StopUnfounded,
+    /// A `reopen` of a close that cannot be reopened.
+    NotReopenable,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -706,6 +736,12 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::UnknownWait => Self::UnknownWait,
             VoidReason::NotAnswerable => Self::NotAnswerable,
             VoidReason::AlreadyApplied => Self::AlreadyApplied,
+            VoidReason::SpendRegressed => Self::SpendRegressed,
+            VoidReason::ReachUnfounded => Self::ReachUnfounded,
+            VoidReason::HoldUnfounded => Self::HoldUnfounded,
+            VoidReason::UnknownHold => Self::UnknownHold,
+            VoidReason::StopUnfounded => Self::StopUnfounded,
+            VoidReason::NotReopenable => Self::NotReopenable,
         }
     }
 }
@@ -810,6 +846,9 @@ pub struct RoomView {
     /// room's deadlock clock. Public facts only: never a call.
     #[serde(default)]
     pub approvals: super::view_approval::ApprovalsView,
+    /// What the room spent, each member's account and state, and the stops (profile 8).
+    #[serde(default)]
+    pub spend: super::view_spend::SpendView,
 }
 
 /// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
@@ -866,6 +905,14 @@ fn items_of(
                 holder,
                 discussion: match item.discussion {
                     DiscussionState::Open => DiscussionView::Open,
+                    DiscussionState::Closed {
+                        reason: CloseReason::Length,
+                        ..
+                    } => DiscussionView::ClosedLength,
+                    DiscussionState::Closed {
+                        reason: CloseReason::Budget,
+                        ..
+                    } => DiscussionView::ClosedBudget,
                     DiscussionState::Closed { .. } => DiscussionView::Closed,
                 },
                 opener: item.opener.clone(),
@@ -1258,6 +1305,7 @@ impl RoomView {
                 .is_ok_and(|profile| profile.has(Kind::Decision))
                 && projection.may_decide(you),
             approvals: super::view_approval::ApprovalsView::of(projection),
+            spend: super::view_spend::spend_view(projection, you),
         }
     }
 

@@ -89,6 +89,7 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 

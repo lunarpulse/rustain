@@ -113,15 +113,15 @@ fn version_six_is_version_five_and_the_four_kinds_of_decision() {
         ["bundle", "bundle_accept", "send_back", "decision"]
     );
     assert_eq!(
-        Profile::for_genesis(8).unwrap_err(),
-        ObjectError::UnsupportedVersion(8)
+        Profile::for_genesis(9).unwrap_err(),
+        ObjectError::UnsupportedVersion(9)
     );
 }
 
 #[test]
-fn version_six_is_still_advertised_beside_the_newest() {
-    assert_eq!(Profile::HIGHEST_VERSION, 7);
-    assert_eq!(Profile::SUPPORTED, &[1, 2, 3, 4, 5, 6, 7]);
+fn older_versions_are_still_advertised_beside_the_newest() {
+    assert_eq!(Profile::HIGHEST_VERSION, 8);
+    assert_eq!(Profile::SUPPORTED, &[1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]

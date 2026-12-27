@@ -61,6 +61,10 @@ mod room_decide;
 #[path = "room_approval.rs"]
 mod room_approval;
 
+// Spend and stop (Story 28.6) between real hosts.
+#[path = "room_spend.rs"]
+mod room_spend;
+
 const NOW_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -1673,6 +1677,11 @@ struct Host {
 }
 
 async fn boot(disk: &Disk) -> Host {
+    boot_with(disk, rooms_config(true)).await
+}
+
+/// [`boot`] over the live configuration `config`.
+async fn boot_with(disk: &Disk, config: Arc<ArcSwap<AppConfig>>) -> Host {
     let transport = Arc::new(
         IrohPeerTransport::bind(
             signing_key(disk.seed).to_bytes(),
@@ -1683,7 +1692,6 @@ async fn boot(disk: &Disk) -> Host {
         .expect("bind host"),
     );
     let id = peer_of(disk.seed);
-    let config = rooms_config(true);
     let clock = Arc::new(MockClock::at_wall_ms(NOW_MS));
     let host = Arc::new(RoomHost::new(
         disk.data(),
@@ -3214,7 +3222,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 8);
+        let text = newer_text(&server.id, room, 9);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3225,7 +3233,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 8)],
+            vec![(peer_of(PAT), room, 9)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");
@@ -4265,8 +4273,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, 7);
-        let profile = Profile::for_genesis(Profile::HIGHEST_VERSION).expect("version 7");
+        assert_eq!(Profile::HIGHEST_VERSION, 8);
+        let profile = Profile::for_genesis(Profile::HIGHEST_VERSION).expect("version 8");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

@@ -124,7 +124,17 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// A v26 peer on either side does not know them; the exact-match version makes the combination
 /// fail at the handshake. Local IPC only. The peer wire gains the room profile 7 operations
 /// `approval_detail` and `fallback`, which an older build refuses as unknown.
-pub const PROTOCOL_VERSION: u32 = 28;
+///
+/// v29 (Story 28.6): `RoomAction` gains `SetOwnLimit`, `Reopen` and `ReleaseWakeHold`, and
+/// `RoomView` the room's `spend` (the spend by dimension, each member's account and state, the
+/// accepted work's cost, the stops and the wake holds); `DiscussionView` gains `closedLength`
+/// and `closedBudget`. `RoomRefusal` gains `WakeHeld`, `ReopenRefused`, `HoldUnknown`,
+/// `NotHoldTarget` and `BudgetStopped`. A v28 peer on either side does not know them; the
+/// exact-match version makes the combination fail at the handshake, before any payload is
+/// decoded. Local IPC only. The peer wire gains the room profile 8 operations `spend`, `limit`,
+/// `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`, which an older build
+/// refuses as unknown.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force

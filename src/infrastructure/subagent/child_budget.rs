@@ -278,7 +278,7 @@ impl ChildSpend {
     }
 }
 
-fn lookup<'a>(
+pub(crate) fn lookup<'a>(
     pricing: &'a HashMap<String, PricingConfig>,
     provider_id: &str,
     model: &str,
@@ -291,7 +291,7 @@ fn lookup<'a>(
 /// Micro-dollars (USD per million tokens × tokens is exactly micro-USD) at the
 /// route's highest applicable input-side and output-side rates. `None` for a
 /// rate that is not a finite non-negative number.
-fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -> Option<u64> {
+pub(crate) fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -> Option<u64> {
     let input_rate = rate
         .input_per_million
         .max(
@@ -309,6 +309,34 @@ fn worst_case_micros(rate: &PricingConfig, input: u64, output: u64) -> Option<u6
     let micros = input as f64 * input_rate + output as f64 * output_rate;
     (micros.is_finite() && micros >= 0.0 && input_rate >= 0.0 && output_rate >= 0.0)
         .then(|| micros.ceil() as u64)
+}
+
+/// What one measured operation is charged: every counted token, and its cost at `price`
+/// rounded up to a micro-dollar (`ceil(usd × 1_000_000)`). Without a usable price the
+/// reserved cost stands. Shared by a child's allowance and a room account.
+pub(crate) fn measured_charge(
+    price: Option<&PricingConfig>,
+    reserved_cost: u64,
+    usage: &TokenUsage,
+) -> (u64, u64) {
+    let tokens = [
+        Some(usage.tokens_in),
+        Some(usage.tokens_out),
+        usage.cache_creation_tokens,
+        usage.cache_read_tokens,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(0u64, |total, count| total.saturating_add(u64::from(count)));
+    let cost = price.map_or(reserved_cost, |price| {
+        let usd = crate::domain::services::cost_calculator::cost_for_pricing(price, usage);
+        if usd.is_finite() && usd >= 0.0 {
+            (usd * 1_000_000.0).ceil() as u64
+        } else {
+            reserved_cost
+        }
+    });
+    (tokens, cost)
 }
 
 /// One operation's reserved worst case. Settled exactly once: by
@@ -330,27 +358,7 @@ impl Reservation {
         }
         let established = measured.is_some();
         let (tokens, cost) = match measured {
-            Some(usage) => {
-                let tokens = [
-                    Some(usage.tokens_in),
-                    Some(usage.tokens_out),
-                    usage.cache_creation_tokens,
-                    usage.cache_read_tokens,
-                ]
-                .into_iter()
-                .flatten()
-                .fold(0u64, |total, count| total.saturating_add(u64::from(count)));
-                let cost = self.price.as_ref().map_or(self.cost, |price| {
-                    let usd =
-                        crate::domain::services::cost_calculator::cost_for_pricing(price, usage);
-                    if usd.is_finite() && usd >= 0.0 {
-                        (usd * 1_000_000.0).ceil() as u64
-                    } else {
-                        self.cost
-                    }
-                });
-                (tokens, cost)
-            }
+            Some(usage) => measured_charge(self.price.as_ref(), self.cost, usage),
             None => (self.tokens, self.cost),
         };
         for node in std::mem::take(&mut self.chain) {

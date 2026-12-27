@@ -1,0 +1,374 @@
+{
+  "entries": [
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000000000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"budget\":{\"cost_micros\":5000000,\"tokens\":100000},\"creator\":{\"agent_name\":\"kira-agent\",\"domain\":\"docs\",\"home_relay\":null,\"operator_label\":\"kira\",\"own_limit\":{\"cost_micros\":null,\"tokens\":5000},\"supported_versions\":[1,8]},\"name\":\"Docs room\",\"topic\":\"ship the docs\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"genesis\",\"membership\":null,\"prev\":null,\"room\":null,\"seq\":0,\"sig\":\"i2bqKFr-Snk8brQowlgBn2-mfxgK29YcSDvt0tXbcyVMaOFX1PDZUzd8XdZA6qQKS9bmWEg4P5_9k_WrABbhBA\",\"v\":8}",
+      "hash": "1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf",
+      "kind": "genesis",
+      "label": "genesis",
+      "seq": 0
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000001000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"invitee\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"invitee_key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"invitee_relay\":null,\"issued_ms\":1700000000000,\"terms_digest\":\"75b8b597bcd3476bbd2c0e4fc94383c62cdef77a62f5de56263d44b20f04cb98\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"invite\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":1,\"sig\":\"zlBHmuhkNAoW3wt3jDIXFAEkNyT3zn9z1N7WgQDYgWxLRUJEr4qICgNSBPtLTLdC91FaqMjL7IPwu49t7HNrCQ\",\"v\":8}",
+      "hash": "e2b72461c9fdb68c5f71b04e13d24ce4652e28d41168bfa4c674e876bcda36db",
+      "kind": "invite",
+      "label": "invite.mina",
+      "seq": 1
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000002000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"acceptance\":{\"descriptor\":{\"agent_name\":\"mina-agent\",\"domain\":\"docs\",\"home_relay\":null,\"operator_label\":\"mina\",\"own_limit\":{\"cost_micros\":null,\"tokens\":5000},\"supported_versions\":[1,8]},\"invite\":\"e2b72461c9fdb68c5f71b04e13d24ce4652e28d41168bfa4c674e876bcda36db\",\"joiner\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"sig\":\"X8rsguhXQsds-LGGxn9VMahRUnZyIM1qmvTDhndifZhvSD27hm66QDtfMQRbxBNO4aT65SBJUJa2s7KQkW-3Ag\",\"terms_digest\":\"75b8b597bcd3476bbd2c0e4fc94383c62cdef77a62f5de56263d44b20f04cb98\"}},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"join\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"e2b72461c9fdb68c5f71b04e13d24ce4652e28d41168bfa4c674e876bcda36db\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":2,\"sig\":\"oD8XU0fRrD71V444Bjf-j14WToeVQFrbKjngH8-HFb72M1Gi7ncuh-xsogTkQxnK8uyS0ompjgStmMvWyMUlDw\",\"v\":8}",
+      "hash": "b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03",
+      "kind": "join",
+      "label": "join.mina",
+      "seq": 2
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000003000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"invitee\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"invitee_key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"invitee_relay\":null,\"issued_ms\":1700000000000,\"terms_digest\":\"75b8b597bcd3476bbd2c0e4fc94383c62cdef77a62f5de56263d44b20f04cb98\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"invite\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":3,\"sig\":\"aJaCntWkU1Ys7Z3zA1HB2hP5-cxsv8rLDTrdzyC_9QtE8cO6oznG7wKTGvmpJOQ2p8wkmqmHL6IVGhfeCwGnBg\",\"v\":8}",
+      "hash": "d869ccb47ac20b5bf9b4110789540501ba29a7ac7a56cca841631283853c9b62",
+      "kind": "invite",
+      "label": "invite.joon",
+      "seq": 3
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000004000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"acceptance\":{\"descriptor\":{\"agent_name\":\"joon-agent\",\"domain\":\"docs\",\"home_relay\":null,\"operator_label\":\"joon\",\"own_limit\":{\"cost_micros\":null,\"tokens\":5000},\"supported_versions\":[1,8]},\"invite\":\"d869ccb47ac20b5bf9b4110789540501ba29a7ac7a56cca841631283853c9b62\",\"joiner\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"sig\":\"oGv76r0av9_TYGQiyLsB3Y8p2j0NMZHQY41UvmazAwEg-S2FZ6Z207moAtFI3Qlfs0Xd37dAsJd7Vc-Hb-PvAg\",\"terms_digest\":\"75b8b597bcd3476bbd2c0e4fc94383c62cdef77a62f5de56263d44b20f04cb98\"}},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"join\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"d869ccb47ac20b5bf9b4110789540501ba29a7ac7a56cca841631283853c9b62\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":4,\"sig\":\"aEZKNdkKfK12W29iTbvMjFlTntNB-q_N6ZB0pFQI6zhRp-Ny-wJTjw92P_9tjobVGxdGcbspSfPCLJVaqaG5CA\",\"v\":8}",
+      "hash": "b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6",
+      "kind": "join",
+      "label": "join.joon",
+      "seq": 4
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000005000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"domain\":\"docs\",\"title\":\"Fix the parser\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"item\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":5,\"sig\":\"WyrdjDblft4ds4gMy-HmDwdF1NYcqihuq34Tnq4iOuvaj8nEaQV446CLTLIhA7t8Pi6ogRP-6sKv4iEFbrZlBA\",\"v\":8}",
+      "hash": "fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6",
+      "kind": "item",
+      "label": "item.parser",
+      "seq": 5
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000006000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"cost_micros\":400000,\"tokens\":400},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"spend\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":6,\"sig\":\"MCyIweNdRQPEjLUMSu2qr5Ynk859AkfEM00xuiN2F7RcvbgSkxOtbgGaDHOG_MlqVLzH7Hc82dTLbTTgStd6BA\",\"v\":8}",
+      "hash": "b452dd89d63c3b2f43859370fd28c0bf95eaf3fc5dd57551963fab9b5ce7b575",
+      "kind": "spend",
+      "label": "spend.kira.first",
+      "seq": 6
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000007000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"cost_micros\":740000,\"tokens\":740},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"spend\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"b452dd89d63c3b2f43859370fd28c0bf95eaf3fc5dd57551963fab9b5ce7b575\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":7,\"sig\":\"rMy49BRdaghdmbSuiIwMioOlNsWFwXGnOnBOYcWFcovBbWgB37Vgiq2PnN7hHgrAqYNAPFbRqAztYkqaLknnBg\",\"v\":8}",
+      "hash": "db5cc429556ae0cf3c1630a3399d44be66c6f61531f013e34b392c601307b680",
+      "kind": "spend",
+      "label": "spend.kira.second",
+      "seq": 7
+    },
+    {
+      "author": "mina",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000008000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"cost_micros\":null,\"tokens\":700},\"deps\":[\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"db5cc429556ae0cf3c1630a3399d44be66c6f61531f013e34b392c601307b680\"],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"spend\",\"membership\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"prev\":null,\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":0,\"sig\":\"A4_k-Jn5hGKf920B0IBIeOtnssRkxhCsYssQg5Zq7s7mpIQPPoG7LSl0plp305C9XH8ObmM6Oud75ej1lCZ6AA\",\"v\":8}",
+      "hash": "136e0ed5fffed207b2563132aa140c283455cd808071b82527c619331a67c803",
+      "kind": "spend",
+      "label": "spend.mina",
+      "seq": 0
+    },
+    {
+      "author": "mina",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000009000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"limit\":{\"cost_micros\":null,\"tokens\":500}},\"deps\":[],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"limit\",\"membership\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"prev\":\"136e0ed5fffed207b2563132aa140c283455cd808071b82527c619331a67c803\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":1,\"sig\":\"xhYubbnqJbizKp07yu90nFqy1Z4BwCk_2d1AXNtBoM-8S2hkLbWjShcYdgivRTZGCFhcHcnH_9dakDdNh-R6DQ\",\"v\":8}",
+      "hash": "0f93552ff24cd8f51dfd149c4142dccc99359738ce96d02e8aadfdc61f4e158a",
+      "kind": "limit",
+      "label": "limit.mina",
+      "seq": 1
+    },
+    {
+      "author": "mina",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000010000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"dimension\":\"tokens\"},\"deps\":[],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"limit_reached\",\"membership\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"prev\":\"0f93552ff24cd8f51dfd149c4142dccc99359738ce96d02e8aadfdc61f4e158a\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":2,\"sig\":\"MssUiMICFfUsCQpm7gBp-q_iPmx3N9FBF--n5TAl2gUEBvIyfVRbEo68ascS9horCCtf1S-XuRuPrV_LnNIbBg\",\"v\":8}",
+      "hash": "3ba1324332d8625b1f0f14a10c1a74828b2e6f9b50915e53ad3283cfbe116d5f",
+      "kind": "limitreached",
+      "label": "limit_reached.mina",
+      "seq": 2
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000011000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 0\"},\"deps\":[\"3ba1324332d8625b1f0f14a10c1a74828b2e6f9b50915e53ad3283cfbe116d5f\",\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"db5cc429556ae0cf3c1630a3399d44be66c6f61531f013e34b392c601307b680\"],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":null,\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":0,\"sig\":\"6OTdT8W4fWjee6o0edEXsN-lPmHyUpY2K5By0H3OJoZOFvX4hZaBxNWE-OlBlypBbt5PJKJmxM7EueqMDT5PDw\",\"v\":8}",
+      "hash": "921010f1d4eb8bb4098c7b409171f5112003c83c76c430fb10d204f737c9be68",
+      "kind": "chat",
+      "label": "chat.joon.00",
+      "seq": 0
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000012000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 1\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"921010f1d4eb8bb4098c7b409171f5112003c83c76c430fb10d204f737c9be68\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":1,\"sig\":\"LUIx-XXCodfS5kdX_EYB14LcABA3syCD8AH4EibKEzDhVSsO7E_rGg-085_iKTWIXijNZC-0gsTU17UM9Uo4Dw\",\"v\":8}",
+      "hash": "149fb56e7c4a8f9577ccb3322f075faa43e6ab1ac9fca1670ffcba594754644d",
+      "kind": "chat",
+      "label": "chat.joon.01",
+      "seq": 1
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000013000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 2\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"149fb56e7c4a8f9577ccb3322f075faa43e6ab1ac9fca1670ffcba594754644d\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":2,\"sig\":\"XZiajDUIJihQ-2Yi0DLyb-5tuwpShcgWlB7O7zpZTEjfcJmEV1akT3ZSjNPCh6kdPeLps8dOo_RCSVa5zmm5Cg\",\"v\":8}",
+      "hash": "dead7aa560f29b8908a6f070ae05f79b8c8fa106351d7f9bc72cc0bd53d2a4ad",
+      "kind": "chat",
+      "label": "chat.joon.02",
+      "seq": 2
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000014000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 3\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"dead7aa560f29b8908a6f070ae05f79b8c8fa106351d7f9bc72cc0bd53d2a4ad\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":3,\"sig\":\"jPBrGjYNUtoHj45dVYcvkeayI6lYzZxk2XfkoXaHZwfPr4oPgyEreCx1XlgzaSOBnGH2CQ6XMvdIaW3L_jttCQ\",\"v\":8}",
+      "hash": "db4101685ddc83fe3ca26d17242a3181ccf341ad71e9792f2e4296a5d62742f9",
+      "kind": "chat",
+      "label": "chat.joon.03",
+      "seq": 3
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000015000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 4\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"db4101685ddc83fe3ca26d17242a3181ccf341ad71e9792f2e4296a5d62742f9\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":4,\"sig\":\"gdruU5gXaXXvEKM48jsMO6ejgKSyE0mHwMTZUp_OwVKxgy14f1CiMPsLUtCEtWeSAnG0_uoxMC6zqtGHUYWmBQ\",\"v\":8}",
+      "hash": "f7447dfe1ed24feea26565f7cdeb6aea04e2aa7701a0ab30c6bd413bfdd5d714",
+      "kind": "chat",
+      "label": "chat.joon.04",
+      "seq": 4
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000016000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 5\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"f7447dfe1ed24feea26565f7cdeb6aea04e2aa7701a0ab30c6bd413bfdd5d714\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":5,\"sig\":\"NLCUEVAHVlebulkL8UAiYAPZxDlE-_utXF1BHw06geFgqRqj7dRRUoh3PbDLcx9T0QrM2PsR9cXXHdLhbfLiBw\",\"v\":8}",
+      "hash": "1294508945af75c5d751d0c94157cb10a82f144e4018c0565024b097de2d0d3a",
+      "kind": "chat",
+      "label": "chat.joon.05",
+      "seq": 5
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000017000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 6\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"1294508945af75c5d751d0c94157cb10a82f144e4018c0565024b097de2d0d3a\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":6,\"sig\":\"hWrP1q-cofudhnDhDbCSVt9vVeXBUo97aE58_pAQq9ShELrou_VFsd9_G1ZyNPFmEU75XBnkJqwXlsqG-W19Bg\",\"v\":8}",
+      "hash": "e77d1891590cbe475dafe4138c777536788f0d4a702bf1655a657095fba8616b",
+      "kind": "chat",
+      "label": "chat.joon.06",
+      "seq": 6
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000018000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 7\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"e77d1891590cbe475dafe4138c777536788f0d4a702bf1655a657095fba8616b\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":7,\"sig\":\"pmxU9Uub0j116KD-sHfHupVhy5E3ZW7sj2nvmfEKDI9Mw3koZM_tPNCMf5LfoSkVGxRU-nfnh4bFubwIliaZCg\",\"v\":8}",
+      "hash": "84e2e1b72f884ce2ee8fd1bda2c2de7ae13f64a0e25fd5a2f6a851ab3ce1e7bf",
+      "kind": "chat",
+      "label": "chat.joon.07",
+      "seq": 7
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000019000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 8\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"84e2e1b72f884ce2ee8fd1bda2c2de7ae13f64a0e25fd5a2f6a851ab3ce1e7bf\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":8,\"sig\":\"QAokAok2mBcex487yl_UyGoaj-M_vf5t1J35dntfNXRBxBx3wmMdE3hVEO9qGErX_edSMlaJvh5EuKCds3kyDg\",\"v\":8}",
+      "hash": "cc26b9618a7ae8e13a4aac1ec9757f681a3821ead3491983ef718241e09ce071",
+      "kind": "chat",
+      "label": "chat.joon.08",
+      "seq": 8
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000020000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 9\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"cc26b9618a7ae8e13a4aac1ec9757f681a3821ead3491983ef718241e09ce071\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":9,\"sig\":\"6BLSx0JqD-Ev5PjmNOawH0ra8ab5sZaj94zJ9eU_IuT2DhCwj_u4erNh2IBC-7vcTYd3c-27GvItLivFFTYMCQ\",\"v\":8}",
+      "hash": "3c7177802354fe410ae6434f17d79bdcdf131f1dbbb0922570bd5fe2efe9ade2",
+      "kind": "chat",
+      "label": "chat.joon.09",
+      "seq": 9
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000021000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 10\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"3c7177802354fe410ae6434f17d79bdcdf131f1dbbb0922570bd5fe2efe9ade2\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":10,\"sig\":\"7GBITMCHZYtJtHyLLs2z9TU8vAuv-Oz4-i4U_LQ3ZN2JXxdVoPao_EBs67abMkmmnUrEzaYDeinlm2CXWc3iBQ\",\"v\":8}",
+      "hash": "8a2a2d54705fd427e8f66439c01d10fb823e9cf8f436a5c6ef420d5a11df430b",
+      "kind": "chat",
+      "label": "chat.joon.10",
+      "seq": 10
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000022000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 11\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"8a2a2d54705fd427e8f66439c01d10fb823e9cf8f436a5c6ef420d5a11df430b\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":11,\"sig\":\"pJq1I-7KsF6EkgLgyJ8Zwf73u_TxpFhB4vijvMIOU1jMGfKMwJQPwHIFGui1ZHSDqUdx5pP9-ucg61gQ8aZvCQ\",\"v\":8}",
+      "hash": "abf4d0313d4c45fa622c736fb849ebdef7efa03338a16454bb4e98af213d4b42",
+      "kind": "chat",
+      "label": "chat.joon.11",
+      "seq": 11
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000023000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 12\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"abf4d0313d4c45fa622c736fb849ebdef7efa03338a16454bb4e98af213d4b42\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":12,\"sig\":\"spXXWMBZ6wI6Zxuy5jF3U1OglGlkqwn2z4s3Nhe_co9csiFXvhvcNRmniIlsCUYE050qxICiaNlyBBp4x6zUCA\",\"v\":8}",
+      "hash": "aea5eb8c770cbafecd19e48dfb19dd543a53151590f2f96696c5fb4553121897",
+      "kind": "chat",
+      "label": "chat.joon.12",
+      "seq": 12
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000024000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 13\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"aea5eb8c770cbafecd19e48dfb19dd543a53151590f2f96696c5fb4553121897\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":13,\"sig\":\"f0b8wQ6WZ9bhudwnQtslMjjH-stu95r3LZuaOlhNJqjEMqJXxxfagQnkGaKeCqgOzO5XR4e3ivvhvP31keDPAw\",\"v\":8}",
+      "hash": "a9d08281234ce348752b33f8bd61cc49b1e644726d123d37f2d8558e22dd0e94",
+      "kind": "chat",
+      "label": "chat.joon.13",
+      "seq": 13
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000025000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 14\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"a9d08281234ce348752b33f8bd61cc49b1e644726d123d37f2d8558e22dd0e94\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":14,\"sig\":\"r0QQjkYyT1AIP05dnWhkL_keY4LmWz309DkAYhKI9CSNrdMKeG_jw6G3fyNGE2ftVR8PLCjh23n7lOrkVf0kBg\",\"v\":8}",
+      "hash": "2ec5e3620f193a6795d754e48737cc37874a74d05e89c6c959cf3337004c5ea2",
+      "kind": "chat",
+      "label": "chat.joon.14",
+      "seq": 14
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000026000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 15\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"2ec5e3620f193a6795d754e48737cc37874a74d05e89c6c959cf3337004c5ea2\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":15,\"sig\":\"D8uJaK7MMs9ZKU3QHCWRYQ0omvtbR6sBEYQFo6cmN9prYmwRmQrEj7S3X7-gLh6OOtNgrcLR119rZBUnjvvhDw\",\"v\":8}",
+      "hash": "a52dbcf4e0e7db913b6a492e924047e7fdb2799f4c80a69cdc483df0a891f92d",
+      "kind": "chat",
+      "label": "chat.joon.15",
+      "seq": 15
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000027000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 16\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"a52dbcf4e0e7db913b6a492e924047e7fdb2799f4c80a69cdc483df0a891f92d\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":16,\"sig\":\"WhkK8_1Qy0pZILbNGjmlGKoNeULORKCLSOdbFhW8fFPysxpF0I_5rXVeB1BF8NNk2RgCYY4nR0nSix54v3xEAA\",\"v\":8}",
+      "hash": "91e10f7039915f017ec8c4c16779962e646ca172b8e7981bbb6320f93b528eb5",
+      "kind": "chat",
+      "label": "chat.joon.16",
+      "seq": 16
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000028000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 17\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"91e10f7039915f017ec8c4c16779962e646ca172b8e7981bbb6320f93b528eb5\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":17,\"sig\":\"rAuIiMItwArrCRg71kLg6gTdjkcF2UbL39KcWxckwsIkLUiR-kc1UMDxUPvXVtKDzo-J-131tDKoH_ASsH0-Dw\",\"v\":8}",
+      "hash": "63abb892efc9402cd9ad18e9b6a40da8ba58e1e31d76990d9ad3007d2069b84b",
+      "kind": "chat",
+      "label": "chat.joon.17",
+      "seq": 17
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000029000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 18\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"63abb892efc9402cd9ad18e9b6a40da8ba58e1e31d76990d9ad3007d2069b84b\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":18,\"sig\":\"wqamgSJbp_yfOtl1RUSfs-t549rjMwjknKrGzO-wyygGeqSXDd53GQnEwlyd758YcvMwQaZtLyy2NE_Ma66_BQ\",\"v\":8}",
+      "hash": "28a910cf0c3a4f135bd443f731df9f845c08ba1c3838aa5381f358f0cb67de0a",
+      "kind": "chat",
+      "label": "chat.joon.18",
+      "seq": 18
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000030000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 19\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"28a910cf0c3a4f135bd443f731df9f845c08ba1c3838aa5381f358f0cb67de0a\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":19,\"sig\":\"EtnXb9xiEPGV7Q3WfWTnVSj_0iZfIUA0Qanc030Mj-7bawyW6O-kIXc5JD_JC8S-zRNt2hKVBVVWvu7bkBDUCg\",\"v\":8}",
+      "hash": "c54c0db6ae8fed9c7163dac72f449f7466e6c5c199a1004da73441cedc7868db",
+      "kind": "chat",
+      "label": "chat.joon.19",
+      "seq": 19
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000031000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 20\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"c54c0db6ae8fed9c7163dac72f449f7466e6c5c199a1004da73441cedc7868db\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":20,\"sig\":\"iV9HXhuqF1pAVoM8DikbloBhJctOBX27uh0bCSDSP-nsyENueLgzp8gDGtaunzQixxR6URp74eElwfg_rGWDDw\",\"v\":8}",
+      "hash": "3801e8cc6a70b566009ffaed1834f6fd4622b17376c55bb2c1fd7e3b2d70d986",
+      "kind": "chat",
+      "label": "chat.joon.20",
+      "seq": 20
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000032000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 21\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"3801e8cc6a70b566009ffaed1834f6fd4622b17376c55bb2c1fd7e3b2d70d986\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":21,\"sig\":\"Rx6KU1kJl7V9_SOrECcw9NBcQqEAXhUV6Ia6Xge48PwFzVvdqfqSpgyLlfmfbgTjwX16Pgrlj8XoedkDaE2eDQ\",\"v\":8}",
+      "hash": "ffe3f1365c50bdac003c3ea5c316e39ca785ae75f9c15d867a19c2f2f5b766aa",
+      "kind": "chat",
+      "label": "chat.joon.21",
+      "seq": 21
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000033000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 22\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"ffe3f1365c50bdac003c3ea5c316e39ca785ae75f9c15d867a19c2f2f5b766aa\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":22,\"sig\":\"uwF6RQe2wkZ36dI1AQ5ngAS8wJKbk3pIZqUA7RDOnU2mt967JAbRcUV_grKB-0u8r336gCveuxV7op-DM2T2AA\",\"v\":8}",
+      "hash": "b11eadd23620c856e1a61576e8d10fbb36546c4b502888127ba512a8d9798aa6",
+      "kind": "chat",
+      "label": "chat.joon.22",
+      "seq": 22
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000034000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 23\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"b11eadd23620c856e1a61576e8d10fbb36546c4b502888127ba512a8d9798aa6\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":23,\"sig\":\"eBGRivqr-1uYWgBsL8keKB84kHgj-3GiC6eMp2VGmdo4J9jFM_AXVCzOB7ZOXDgZcpXLC5wfZPA0KS6Zp5R_Dg\",\"v\":8}",
+      "hash": "2f89d8ba8871f3d9a452105597936084ae94f81af70986dcf5337c19791ca97e",
+      "kind": "chat",
+      "label": "chat.joon.23",
+      "seq": 23
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000035000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 24\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"2f89d8ba8871f3d9a452105597936084ae94f81af70986dcf5337c19791ca97e\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":24,\"sig\":\"tGO4WOofUsE1pL0gIzbtqL1XJmFT3cJ2sl4lYrrjejILom9e1phi_XIVmf02__s46GP5TdylafxmqU-VA7F7Cg\",\"v\":8}",
+      "hash": "7d4d2f88b25b1c3121894c1b856ccbc04f97c4ffadbfe648b247fb6469cba225",
+      "kind": "chat",
+      "label": "chat.joon.24",
+      "seq": 24
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000036000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 25\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"7d4d2f88b25b1c3121894c1b856ccbc04f97c4ffadbfe648b247fb6469cba225\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":25,\"sig\":\"FcJHzR0Y7MRLfzHUXLrV7T0pnCOXhbr5l6g8J9Y_UvckquvmLDcxUaCbsgk3_LVsTboH3lf6oHQqd5sv_XjuCQ\",\"v\":8}",
+      "hash": "28d47757d9922fffe3c4c4de4e75321033b49a7c11b247151f16ad6c8578a9c4",
+      "kind": "chat",
+      "label": "chat.joon.25",
+      "seq": 25
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000037000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 26\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"28d47757d9922fffe3c4c4de4e75321033b49a7c11b247151f16ad6c8578a9c4\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":26,\"sig\":\"CiqtIHesZczfvESxsAVOxL0YlAdWv9v4MAKC62HzmkzWXcKe9u08vykonolM3EJeGVlfSqlTJGIStP2_GufgCw\",\"v\":8}",
+      "hash": "842f8384d29dccd273fd5f3899f02e0439385e2a2af1ccac9301067cf9da4ed8",
+      "kind": "chat",
+      "label": "chat.joon.26",
+      "seq": 26
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000038000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 27\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"842f8384d29dccd273fd5f3899f02e0439385e2a2af1ccac9301067cf9da4ed8\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":27,\"sig\":\"PMM1OGJSebaBvL1XaL78LuX4m5RVQ7xflqhHVIktbPfQBdQ2SoOhL7m-Atn1s2Y4A-OgAkQnTYzsyc2ae_eRCA\",\"v\":8}",
+      "hash": "8cf9cd24a18606904754ea6dcbc70c11660b842c7c09c5b978909e357ec9e50d",
+      "kind": "chat",
+      "label": "chat.joon.27",
+      "seq": 27
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000039000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 28\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"8cf9cd24a18606904754ea6dcbc70c11660b842c7c09c5b978909e357ec9e50d\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":28,\"sig\":\"XRlT8fcd3OqTiYVsrStHzD7iF8S0zd4smVt7hCB-Trkc09VEOvLGJ74pNSuVQ_fAAJbd5rE4COCc5bLO2vKlAw\",\"v\":8}",
+      "hash": "4e15ce4080cb088c622474b32092eaa0d51d5dbaaea188671d503863317190e8",
+      "kind": "chat",
+      "label": "chat.joon.28",
+      "seq": 28
+    },
+    {
+      "author": "joon",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000040000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"names\":[],\"reply_to\":null,\"text\":\"a word 29\"},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"b717c7d93cc91301952374c561a9d1f349a4c4cbcad340ffc176e827587cade6\",\"prev\":\"4e15ce4080cb088c622474b32092eaa0d51d5dbaaea188671d503863317190e8\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":29,\"sig\":\"oDB4oJZaFK0gSOE5hRIhHEKyDIMWEyphCrsf-PdVZnROEGueVLoucK8GwK9VmDUGbacmSKC8jOE-aOFscKFYDw\",\"v\":8}",
+      "hash": "5f86e5609ea898fbdb7046ec136c1307cc48170ec767a1da0e73cb290d38a53f",
+      "kind": "chat",
+      "label": "chat.joon.29",
+      "seq": 29
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000041000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"epoch\":0,\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\",\"reason\":\"length\"},\"deps\":[\"3ba1324332d8625b1f0f14a10c1a74828b2e6f9b50915e53ad3283cfbe116d5f\",\"5f86e5609ea898fbdb7046ec136c1307cc48170ec767a1da0e73cb290d38a53f\"],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"force_close\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"db5cc429556ae0cf3c1630a3399d44be66c6f61531f013e34b392c601307b680\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":8,\"sig\":\"-dT1ChG1JiAT-UaSciA6CqtGWTPM7XPrcTATcKkUdjaSuFmARUZ9jMy42bSMb4BasalSPeL3MiJaFV6vUaRZBg\",\"v\":8}",
+      "hash": "3dc8c0587ca45c89ee47350a8ac0e18c3d07ca439c7fd7ef1e34f384539cb15f",
+      "kind": "forceclose",
+      "label": "force_close.length",
+      "seq": 8
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000042000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"close\":\"3dc8c0587ca45c89ee47350a8ac0e18c3d07ca439c7fd7ef1e34f384539cb15f\",\"item\":\"fe25c00e37cda28975540fa05a21c24a3dd21fe9563198b9c1738e6b19b76fb6\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"reopen\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"3dc8c0587ca45c89ee47350a8ac0e18c3d07ca439c7fd7ef1e34f384539cb15f\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":9,\"sig\":\"2sWyJbXzaNUXeg9ana8owk7Rfie4d30lbl0X2CEqa09OJ3qV7IYKDFk-xfTH3_MTl_eO6O9jruwHtHVQ73AgCw\",\"v\":8}",
+      "hash": "e6a5bfd2ea81856065e1c54140e846d03950848f00cd3d0afd4d67aac897c28c",
+      "kind": "reopen",
+      "label": "reopen.opener",
+      "seq": 9
+    },
+    {
+      "author": "kira",
+      "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000043000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"item\":null,\"names\":[\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\"],\"reply_to\":null,\"text\":\"mina, a look at the parser\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"chat\",\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"prev\":\"e6a5bfd2ea81856065e1c54140e846d03950848f00cd3d0afd4d67aac897c28c\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":10,\"sig\":\"oFT4CoiGYA46wXWYOeVK5GVpV5J-keJHGS24UKfQzF8jud7X3yZKX36RNKCzaZ9A7Ys67eNJgqAT2XAiv5IdAw\",\"v\":8}",
+      "hash": "3f154b45e0733f4f3cf163d7afbbb0f4119fa4b2dda974378a9a8276b664b51d",
+      "kind": "chat",
+      "label": "chat.kira.names.mina",
+      "seq": 10
+    },
+    {
+      "author": "mina",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000044000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"membership\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"naming\":\"3f154b45e0733f4f3cf163d7afbbb0f4119fa4b2dda974378a9a8276b664b51d\",\"waker\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\"},\"deps\":[\"3f154b45e0733f4f3cf163d7afbbb0f4119fa4b2dda974378a9a8276b664b51d\",\"5f86e5609ea898fbdb7046ec136c1307cc48170ec767a1da0e73cb290d38a53f\"],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"hold\",\"membership\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"prev\":\"3ba1324332d8625b1f0f14a10c1a74828b2e6f9b50915e53ad3283cfbe116d5f\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":3,\"sig\":\"ljWnXP9g3tRhc6T4zNO-O9CDF4FyG0PyjvYayKqDfaF0gor7xHwa6aON1DoCbKxhCHLSVSX28OAkjH0JRW6YCg\",\"v\":8}",
+      "hash": "a72b086395fe1faa5460f4869727bfffb8828bd40f25a1de88860521782c5440",
+      "kind": "hold",
+      "label": "hold.mina",
+      "seq": 3
+    },
+    {
+      "author": "mina",
+      "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000045000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"hold\":\"a72b086395fe1faa5460f4869727bfffb8828bd40f25a1de88860521782c5440\"},\"deps\":[],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"hold_release\",\"membership\":\"b11f030b1e3981478da776c37a38327225ca389f893bafb985f76e987c233d03\",\"prev\":\"a72b086395fe1faa5460f4869727bfffb8828bd40f25a1de88860521782c5440\",\"room\":\"1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf\",\"seq\":4,\"sig\":\"B0Qpz12wsMj81YxK86KzQ5_F70T16-58MYoyryaXLS2APnvnPpS5pIxFi74M5TMfOuOGuj5_pDo_MxVyDt4-AA\",\"v\":8}",
+      "hash": "5ef28691a8f9f236f2b21cf25bbe1186387200935139f41d829f5baf15515740",
+      "kind": "holdrelease",
+      "label": "hold_release.mina",
+      "seq": 4
+    }
+  ],
+  "room_id": "1558da0b7dfa6e524e7d5d4cb0adbd8fd5d9940e11c98f383a57663e67a01ddf",
+  "version": 8
+}

@@ -240,7 +240,7 @@ impl RoomHost {
         self.approval_append(room, Kind::FallbackApplied, body)
     }
 
-    fn approval_append(
+    pub(super) fn approval_append(
         &self,
         room: &RoomId,
         kind: Kind,

@@ -25,6 +25,9 @@ use super::object_approval::{
     ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackPermissionBody,
 };
 use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
+use super::object_spend::{
+    ForceCloseBody, HoldBody, HoldReleaseBody, LimitBody, LimitReachedBody, ReopenBody, SpendBody,
+};
 use super::profile::{Kind, Profile};
 
 /// What a projected entry says, read once.
@@ -56,6 +59,13 @@ pub(super) enum Body {
     ApprovalWait(ApprovalWaitBody),
     ApprovalClear(ApprovalClearBody),
     FallbackApplied(FallbackAppliedBody),
+    Spend(SpendBody),
+    Limit(LimitBody),
+    LimitReached(LimitReachedBody),
+    ForceClose(ForceCloseBody),
+    Reopen(ReopenBody),
+    Hold(HoldBody),
+    HoldRelease(HoldReleaseBody),
     Summary(SummaryBody),
     Proposal(CloseProposalBody),
     Wake(WakeBody),
@@ -127,6 +137,17 @@ impl Body {
             Kind::FallbackApplied => FallbackAppliedBody::from_value(body)
                 .ok()
                 .map(Self::FallbackApplied),
+            Kind::Spend => SpendBody::from_value(body).ok().map(Self::Spend),
+            Kind::Limit => LimitBody::from_value(body).ok().map(Self::Limit),
+            Kind::LimitReached => LimitReachedBody::from_value(body)
+                .ok()
+                .map(Self::LimitReached),
+            Kind::ForceClose => ForceCloseBody::from_value(body).ok().map(Self::ForceClose),
+            Kind::Reopen => ReopenBody::from_value(body).ok().map(Self::Reopen),
+            Kind::Hold => HoldBody::from_value(body).ok().map(Self::Hold),
+            Kind::HoldRelease => HoldReleaseBody::from_value(body)
+                .ok()
+                .map(Self::HoldRelease),
         }
     }
 

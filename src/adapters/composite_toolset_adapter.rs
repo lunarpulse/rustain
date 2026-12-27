@@ -223,6 +223,12 @@ impl CompositeToolsetAdapter {
         self.conversation_tool.set(tool).is_ok()
     }
 
+    /// The room host the room tool is bound to, if any (Story 28.6: the request boundary).
+    #[must_use]
+    pub fn room_host(&self) -> Option<Arc<crate::adapters::shared_room::RoomHost>> {
+        self.room_tool.get().and_then(|tool| tool.host())
+    }
+
     /// Advertise and serve `room_say` (Story 28.2). Once.
     pub fn set_room_tool(&self, tool: Arc<crate::adapters::shared_room::RoomTool>) -> bool {
         self.room_tool.set(tool).is_ok()

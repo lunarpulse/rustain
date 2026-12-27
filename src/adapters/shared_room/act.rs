@@ -29,11 +29,12 @@ use serde_json::{Value, json};
 
 use super::act_decide::{ConflictChoice, DisagreementChoice, check_decide};
 use super::act_items::{NewItem, close_parts, discussion_of, open_discussion, release_parts};
+use super::act_stops::{hold_release_parts, reopen_parts, wake_hold_refusal};
 use super::binding::bound_room;
 use super::fold::{EntryStatus, Phase, Projection, Role};
 use super::local::{
-    RoomHost, RoomRefusal, check_terms_budget, check_topic, load_signer, operator_label,
-    route_is_priced,
+    RoomHost, RoomRefusal, check_budget, check_terms_budget, check_topic, load_signer,
+    operator_label, route_is_priced,
 };
 use super::object::{
     Actor, Budget, ChatBody, ChatBodyV2, ChatBodyV5, CloseProposalBody, CoopBody, EntryHash,
@@ -41,6 +42,7 @@ use super::object::{
     VerifiedEntry, WakeBody, WakeClass, check_label, is_plain_chat,
 };
 use super::object_approval::FallbackPermissionBody;
+use super::object_spend::LimitBody;
 use super::profile::{
     Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_COVERS, MAX_NAMES, MAX_NOTE_BYTES, MAX_REASON_BYTES,
     MAX_SUMMARY_BYTES, Profile,
@@ -142,6 +144,19 @@ pub enum RoomAction {
     /// Allow or stop the approval fallback for this host's membership of `room` (profile 7
     /// only; off until turned on). Turning it off takes effect here before any entry replicates.
     SetFallbackPermission { room: RoomId, on: bool },
+    /// Change the own limit of this host's membership of `room` (profile 8 only). Spend stays;
+    /// the new limit counts for the next request. Everyone in the room sees it.
+    SetOwnLimit { room: RoomId, limit: Budget },
+    /// Open `item`'s discussion again after the close the room shows now, a manual or a length
+    /// close (only the operator of the one who opened the item; profile 8).
+    Reopen {
+        room: RoomId,
+        item: EntryHash,
+        close: EntryHash,
+    },
+    /// End the wake hold this host's agent published on a member who named it too often (only
+    /// this agent's operator; profile 8).
+    ReleaseWakeHold { room: RoomId, hold: EntryHash },
 }
 
 /// What this host's agent says through its tool (never typed by the operator).
@@ -376,7 +391,20 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
         }
         RoomAction::SendBack { .. } | RoomAction::DecideDisagreement { .. } => check_decide(action),
         RoomAction::AcceptBundle { .. } | RoomAction::DecideConflict { .. } => Ok(()),
+        RoomAction::SetOwnLimit { limit, .. } => {
+            check_budget(
+                limit,
+                RoomRefusal::OwnLimitNoDimension,
+                RoomRefusal::OwnLimitZero,
+            )?;
+            if limit.cost_micros.is_some() && !route_is_priced(config) {
+                return Err(RoomRefusal::MoneyUnpriced);
+            }
+            Ok(())
+        }
         RoomAction::SetFallbackPermission { .. }
+        | RoomAction::Reopen { .. }
+        | RoomAction::ReleaseWakeHold { .. }
         | RoomAction::Leave
         | RoomAction::Remove { .. }
         | RoomAction::Appoint { .. }
@@ -549,6 +577,7 @@ pub(super) fn write_refusal(error: StoreError) -> RoomRefusal {
             Void::NotMediator => RoomRefusal::NotMediator,
             Void::UnknownReply => RoomRefusal::UnknownEntry,
             Void::UnknownDiscussion => RoomRefusal::UnknownDiscussion,
+            Void::NotReopenable => RoomRefusal::ReopenRefused,
             _ => RoomRefusal::EntryRefused,
         },
         StoreError::OutsideRoom | StoreError::BadChain(_) => RoomRefusal::EntryRefused,
@@ -616,7 +645,13 @@ impl RoomHost {
                 }
                 Ok(held.into_mut())
             }
-            Entry::Vacant(slot) => Ok(slot.insert(open()?)),
+            Entry::Vacant(slot) => {
+                // A room read from the disk is the boot of its record: what it says must stop
+                // stops now.
+                let store = slot.insert(open()?);
+                self.stops_after(store);
+                Ok(store)
+            }
         }
     }
 
@@ -665,6 +700,7 @@ impl RoomHost {
                     ) {
                         self.admission().invalidate();
                         self.record_changed();
+                        self.issue_notices(store);
                     }
                     return Ok(view);
                 }
@@ -684,6 +720,8 @@ impl RoomHost {
         signer: &AgentSigner,
         action: &RoomAction,
     ) -> Result<RoomView, Act> {
+        // What the record says must stop has stopped before anything here is judged.
+        self.stops_in(store, signer)?;
         let projection = store.projection();
         let me = &signer.identity().peer_id;
         if let RoomAction::Details { entry } = action {
@@ -773,6 +811,9 @@ impl RoomHost {
             } => {
                 if talk {
                     let names = named_members(names, &projection)?;
+                    if let Some(refusal) = wake_hold_refusal(&projection, me, &names) {
+                        return Err(refusal.into());
+                    }
                     if let Some(reply) = reply_to
                         && !is_valid_entry(store, reply)
                     {
@@ -980,6 +1021,21 @@ impl RoomHost {
                     .to_value(),
                 )
             }
+            RoomAction::SetOwnLimit { room, limit } => {
+                if room != store.room() {
+                    return Err(RoomRefusal::NotInRoom.into());
+                }
+                if !store.profile().has(Kind::Limit) {
+                    return Err(RoomRefusal::EntryRefused.into());
+                }
+                (Kind::Limit, LimitBody { limit: *limit }.to_value())
+            }
+            RoomAction::Reopen { room, item, close } => {
+                reopen_parts(store, &projection, me, room, item, close)?
+            }
+            RoomAction::ReleaseWakeHold { room, hold } => {
+                hold_release_parts(store, &projection, me, room, hold)?
+            }
             RoomAction::Details { .. } => return Err(RoomRefusal::Internal.into()),
             RoomAction::AcceptBundle { .. }
             | RoomAction::SendBack { .. }
@@ -1010,6 +1066,9 @@ impl RoomHost {
             Ok(_) => {}
             Err(StoreError::Stale) => return Err(Act::Stale),
             Err(error) => return Err(write_refusal(error).into()),
+        }
+        if let RoomAction::SetOwnLimit { limit, .. } = action {
+            self.account_limit_changed(store.room(), *limit);
         }
         let projection = store.projection();
         Ok(RoomView::project(
@@ -1097,6 +1156,7 @@ impl RoomHost {
         say: &AgentSay,
     ) -> Result<EntryHash, Act> {
         let me = &signer.identity().peer_id;
+        self.stops_in(store, signer)?;
         let projection = store.projection();
         if projection.current_member(me).is_none() {
             return Err(RoomRefusal::NotCurrentMember.into());
@@ -1159,6 +1219,9 @@ impl RoomHost {
                     return Err(RoomRefusal::NotMediator.into());
                 }
                 let names = named_members(names, &projection)?;
+                if let Some(refusal) = wake_hold_refusal(&projection, me, &names) {
+                    return Err(refusal.into());
+                }
                 if store.profile().has(Kind::Item) {
                     let item = discussion_of(store, &projection, reply_to.as_ref());
                     (
@@ -1786,7 +1849,7 @@ impl RoomHost {
                             self.admission().invalidate();
                             self.record_changed();
                         }
-                        let named = self.namings(store, &delta.stored);
+                        let named = self.heard(store, &delta.stored);
                         done = Some((delta, named));
                         break;
                     }
@@ -1798,7 +1861,7 @@ impl RoomHost {
             }
             done.ok_or(RoomRefusal::StoreBusy)?
         };
-        self.tell_named(room, named);
+        self.tell_heard(room, named);
         Ok(delta)
     }
 }
@@ -1830,7 +1893,7 @@ impl RoomHost {
                             self.admission().invalidate();
                             self.record_changed();
                         }
-                        let named = self.namings(store, &batch.stored);
+                        let named = self.heard(store, &batch.stored);
                         done = Some((batch, named));
                         break;
                     }
@@ -1847,7 +1910,7 @@ impl RoomHost {
             }
             done.ok_or(RoomRefusal::StoreBusy)?
         };
-        self.tell_named(room, named);
+        self.tell_heard(room, named);
         Ok(batch)
     }
 }

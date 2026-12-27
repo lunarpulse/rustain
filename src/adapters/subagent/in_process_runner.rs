@@ -841,244 +841,250 @@ impl SubagentRunner for InProcessSubagentRunner {
         let park_for_close = park;
         // From here the child exists: its work unit stays debited.
         launch_unit.spent();
-        let _handle = tokio::spawn(async move {
-            // Declared first, dropped last: the live-child slot spans the
-            // child's whole life through workspace teardown.
-            let _live_permit = live_permit;
-            // Dropped after teardown: stops the deadline watchdog.
-            let _finish_guard = finish_guard;
-            let result = match external_admission {
-                // Story 24.5: the same admitted child, whose work is an external ACP agent.
-                Some(admission) => {
-                    std::panic::AssertUnwindSafe(run_external(
-                        admission,
-                        ExternalArgs {
-                            prompt: external_prompt,
-                            tier: external_tier,
-                            scheduler: external_scheduler,
-                            approval: approval.clone(),
-                            tree: registry_for_spawn.clone(),
-                            security: external_security,
-                            authority: external_authority,
-                            token: child_token_for_spawn.clone(),
-                            agent_id: child_agent_id.clone(),
-                            task_id: child_task_id.clone(),
-                            subagent_type: subagent_type_for_spawn.clone(),
+        // Story 28.6: a task-local does not cross a spawn, so the child is handed the room
+        // scope of the work that spawned it, with that work's cause.
+        let room_scope = crate::infrastructure::runtime::room_dispatch::current();
+        let _handle = tokio::spawn(crate::infrastructure::runtime::room_dispatch::scoped(
+            room_scope,
+            async move {
+                // Declared first, dropped last: the live-child slot spans the
+                // child's whole life through workspace teardown.
+                let _live_permit = live_permit;
+                // Dropped after teardown: stops the deadline watchdog.
+                let _finish_guard = finish_guard;
+                let result = match external_admission {
+                    // Story 24.5: the same admitted child, whose work is an external ACP agent.
+                    Some(admission) => {
+                        std::panic::AssertUnwindSafe(run_external(
+                            admission,
+                            ExternalArgs {
+                                prompt: external_prompt,
+                                tier: external_tier,
+                                scheduler: external_scheduler,
+                                approval: approval.clone(),
+                                tree: registry_for_spawn.clone(),
+                                security: external_security,
+                                authority: external_authority,
+                                token: child_token_for_spawn.clone(),
+                                agent_id: child_agent_id.clone(),
+                                task_id: child_task_id.clone(),
+                                subagent_type: subagent_type_for_spawn.clone(),
+                                started_at_ms,
+                                workspace: external_workspace,
+                                cancel: child_cancel_for_spawn.clone(),
+                                remaining: external_cancel_remaining,
+                                spool: child_spool,
+                                status_tx: status_tx.clone(),
+                                bridge_tx: bridge_tx_for_spawn.clone(),
+                                child_state: child_state_for_spawn.clone(),
+                                yield_tx: yield_tx.clone(),
+                                dispatch: dispatch_task,
+                                held: (command_rx, parent_disconnect_rx),
+                                #[cfg(all(target_os = "linux", feature = "sandbox"))]
+                                limits: external_limits,
+                            },
+                        ))
+                        .catch_unwind()
+                        .await
+                    }
+                    None => {
+                        std::panic::AssertUnwindSafe(run_child(
+                            spec,
+                            provider,
+                            scheduler,
+                            approval,
+                            event_bus,
+                            registry_for_spawn,
+                            spool,
+                            tools,
+                            security,
+                            status_tx,
+                            bridge_tx_for_spawn,
+                            command_rx,
+                            child_cancel_for_spawn.clone(),
+                            OwnershipKind::Owned,
+                            parent_disconnect_rx,
+                            child_agent_id,
+                            child_task_id,
+                            subagent_type_for_spawn.clone(),
                             started_at_ms,
-                            workspace: external_workspace,
-                            cancel: child_cancel_for_spawn.clone(),
-                            remaining: external_cancel_remaining,
-                            spool: child_spool,
-                            status_tx: status_tx.clone(),
-                            bridge_tx: bridge_tx_for_spawn.clone(),
-                            child_state: child_state_for_spawn.clone(),
-                            yield_tx: yield_tx.clone(),
-                            dispatch: dispatch_task,
-                            held: (command_rx, parent_disconnect_rx),
-                            #[cfg(all(target_os = "linux", feature = "sandbox"))]
-                            limits: external_limits,
-                        },
-                    ))
-                    .catch_unwind()
-                    .await
-                }
-                None => {
-                    std::panic::AssertUnwindSafe(run_child(
-                        spec,
-                        provider,
-                        scheduler,
-                        approval,
-                        event_bus,
-                        registry_for_spawn,
-                        spool,
-                        tools,
-                        security,
-                        status_tx,
-                        bridge_tx_for_spawn,
-                        command_rx,
-                        child_cancel_for_spawn.clone(),
-                        OwnershipKind::Owned,
-                        parent_disconnect_rx,
-                        child_agent_id,
-                        child_task_id,
-                        subagent_type_for_spawn.clone(),
-                        started_at_ms,
-                        child_state_for_spawn,
-                        child_token_for_spawn,
-                        authority_for_spawn,
-                        yield_tx,
-                        mailbox_budget_for_spawn,
-                        ledger_for_spawn,
-                        trace_for_spawn,
-                        child_spend,
-                        effort_config_for_spawn,
-                        child_lineage,
-                        park_for_spawn,
-                        #[cfg(feature = "session-visit")]
-                        visit,
-                    ))
-                    .catch_unwind()
-                    .await
-                }
-            };
-            // The child is over, however it ended: no follow-up can claim it any more, and
-            // one that was never taken over learns that nothing happened.
-            if let Some(park) = &park_for_close {
-                park.close();
-            }
-            #[cfg(feature = "local-engage")]
-            if result.is_err()
-                && let Some((history, attempt)) = engagement_on_panic
-                && let Err(error) = history.engage_attempt_closed(&attempt).await
-            {
-                tracing::debug!(%error, "Could not close engagement after runner panic");
-            }
-
-            // P1 (DD3 teardown ordering): the child has reached a terminal
-            // state — capture its delta and tear down the scratch dir
-            // explicitly. `diff()` is read-only vs the parent tree; `stop()`
-            // runs the §3.7 #6 canonical guard then `TempDir`'s hardened
-            // `remove_dir_all`. The captured `UnifiedDiff` is delivered to the
-            // orchestrator for `delta_store` (NFR68 seam; write-only in R1).
-            // Best-effort: capture/teardown failures are logged, never fatal.
-            // A panic is published as Failed BEFORE the teardown waits for a
-            // capture acknowledgement: the collector acknowledges only after it
-            // has seen a terminal status.
-            if let Err(panic_payload) = result {
-                let msg = format!("{:?}", panic_payload);
-                tracing::error!(%msg, "Subagent task panicked");
-                let _ = status_tx_for_panic.send(NodeState::Failed).await;
-                let _ = bridge_tx_for_panic.send(NodeState::Failed).await;
-                child_cancel_for_spawn.cancel();
-                // Story 14-4a (F4): release budget on panic — drain_mailbox is
-                // async and unavailable here (catch_unwind sits outside the
-                // async context), but the budget must not leak permanently. The
-                // agent is already Failed; receipts for individual messages are
-                // lost (acceptable: panic is an abnormal path), but every
-                // reserved slot is released so future deliveries to other agents
-                // are not starved by a ghost reservation.
-                let leaked = mailbox_budget_for_panic.current();
-                for _ in 0..leaked {
-                    mailbox_budget_for_panic.release();
-                }
-            }
-            if let Some(handle) = isolation_handle.take() {
-                let scratch_path = handle.path().to_path_buf();
-                let backend = handle.backend();
-                let notice = |level: crate::domain::models::NoticeLevel, message: String| {
-                    let _ = notice_event_bus.emit_domain(
-                        crate::domain::events::AppEvent::SystemNotice {
-                            conversation_id: None,
-                            level,
-                            message,
-                        },
-                    );
+                            child_state_for_spawn,
+                            child_token_for_spawn,
+                            authority_for_spawn,
+                            yield_tx,
+                            mailbox_budget_for_spawn,
+                            ledger_for_spawn,
+                            trace_for_spawn,
+                            child_spend,
+                            effort_config_for_spawn,
+                            child_lineage,
+                            park_for_spawn,
+                            #[cfg(feature = "session-visit")]
+                            visit,
+                        ))
+                        .catch_unwind()
+                        .await
+                    }
                 };
-                let captured = tokio::time::timeout(
-                    crate::domain::ports::CAPTURE_DEADLINE,
-                    isolation_provider.diff(&handle),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(crate::domain::models::IsolationError::FailClosed {
-                        reason: "capture exceeded its deadline".to_string(),
-                    })
-                });
-                match captured {
-                    Ok(d) => {
-                        // Handoff before release: the checkout of a worktree
-                        // child is the only other copy of its change, so an
-                        // undelivered patch keeps it.
-                        let handed_off = match diff_deliver {
-                            Some(tx)
-                                if backend
-                                    == crate::domain::models::ProvisioningTier::GitWorktree =>
-                            {
-                                // Delivery proves only that a receiver existed. The
-                                // checkout is released after the caller confirms the
-                                // change is durably stored (or discarded).
-                                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                                acks_for_spawn
-                                    .lock()
-                                    .await
-                                    .insert(notice_agent.clone(), ack_tx);
-                                let delivered = tx.send(d).is_ok();
-                                let acked = delivered
-                                    && tokio::time::timeout(ack_bound, ack_rx)
+                // The child is over, however it ended: no follow-up can claim it any more, and
+                // one that was never taken over learns that nothing happened.
+                if let Some(park) = &park_for_close {
+                    park.close();
+                }
+                #[cfg(feature = "local-engage")]
+                if result.is_err()
+                    && let Some((history, attempt)) = engagement_on_panic
+                    && let Err(error) = history.engage_attempt_closed(&attempt).await
+                {
+                    tracing::debug!(%error, "Could not close engagement after runner panic");
+                }
+
+                // P1 (DD3 teardown ordering): the child has reached a terminal
+                // state — capture its delta and tear down the scratch dir
+                // explicitly. `diff()` is read-only vs the parent tree; `stop()`
+                // runs the §3.7 #6 canonical guard then `TempDir`'s hardened
+                // `remove_dir_all`. The captured `UnifiedDiff` is delivered to the
+                // orchestrator for `delta_store` (NFR68 seam; write-only in R1).
+                // Best-effort: capture/teardown failures are logged, never fatal.
+                // A panic is published as Failed BEFORE the teardown waits for a
+                // capture acknowledgement: the collector acknowledges only after it
+                // has seen a terminal status.
+                if let Err(panic_payload) = result {
+                    let msg = format!("{:?}", panic_payload);
+                    tracing::error!(%msg, "Subagent task panicked");
+                    let _ = status_tx_for_panic.send(NodeState::Failed).await;
+                    let _ = bridge_tx_for_panic.send(NodeState::Failed).await;
+                    child_cancel_for_spawn.cancel();
+                    // Story 14-4a (F4): release budget on panic — drain_mailbox is
+                    // async and unavailable here (catch_unwind sits outside the
+                    // async context), but the budget must not leak permanently. The
+                    // agent is already Failed; receipts for individual messages are
+                    // lost (acceptable: panic is an abnormal path), but every
+                    // reserved slot is released so future deliveries to other agents
+                    // are not starved by a ghost reservation.
+                    let leaked = mailbox_budget_for_panic.current();
+                    for _ in 0..leaked {
+                        mailbox_budget_for_panic.release();
+                    }
+                }
+                if let Some(handle) = isolation_handle.take() {
+                    let scratch_path = handle.path().to_path_buf();
+                    let backend = handle.backend();
+                    let notice = |level: crate::domain::models::NoticeLevel, message: String| {
+                        let _ = notice_event_bus.emit_domain(
+                            crate::domain::events::AppEvent::SystemNotice {
+                                conversation_id: None,
+                                level,
+                                message,
+                            },
+                        );
+                    };
+                    let captured = tokio::time::timeout(
+                        crate::domain::ports::CAPTURE_DEADLINE,
+                        isolation_provider.diff(&handle),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::domain::models::IsolationError::FailClosed {
+                            reason: "capture exceeded its deadline".to_string(),
+                        })
+                    });
+                    match captured {
+                        Ok(d) => {
+                            // Handoff before release: the checkout of a worktree
+                            // child is the only other copy of its change, so an
+                            // undelivered patch keeps it.
+                            let handed_off = match diff_deliver {
+                                Some(tx)
+                                    if backend
+                                        == crate::domain::models::ProvisioningTier::GitWorktree =>
+                                {
+                                    // Delivery proves only that a receiver existed. The
+                                    // checkout is released after the caller confirms the
+                                    // change is durably stored (or discarded).
+                                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                                    acks_for_spawn
+                                        .lock()
                                         .await
-                                        .is_ok_and(|ack| ack.is_ok());
-                                acks_for_spawn.lock().await.remove(&notice_agent);
-                                acked
+                                        .insert(notice_agent.clone(), ack_tx);
+                                    let delivered = tx.send(d).is_ok();
+                                    let acked = delivered
+                                        && tokio::time::timeout(ack_bound, ack_rx)
+                                            .await
+                                            .is_ok_and(|ack| ack.is_ok());
+                                    acks_for_spawn.lock().await.remove(&notice_agent);
+                                    acked
+                                }
+                                Some(tx) => tx.send(d).is_ok(),
+                                None => true,
+                            };
+                            if !handed_off
+                                && backend == crate::domain::models::ProvisioningTier::GitWorktree
+                            {
+                                notice(
+                                    crate::domain::models::NoticeLevel::Warning,
+                                    format!(
+                                        "The change of {} was not confirmed as durably stored for review; its {} is retained at {} for recovery.",
+                                        notice_agent.as_str(),
+                                        backend.label(),
+                                        scratch_path.display()
+                                    ),
+                                );
+                                std::mem::forget(handle);
+                            } else {
+                                match isolation_provider.stop(handle).await {
+                                    Ok(()) => notice(
+                                        crate::domain::models::NoticeLevel::Info,
+                                        format!(
+                                            "Isolated workspace ({}) of {} was cleaned up.",
+                                            backend.label(),
+                                            notice_agent.as_str()
+                                        ),
+                                    ),
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "isolation stop failed");
+                                        notice(
+                                            crate::domain::models::NoticeLevel::Warning,
+                                            format!(
+                                                "Cleanup of the isolated workspace ({}) of {} failed ({e}); it is retained at {} and recovered on the next start.",
+                                                backend.label(),
+                                                notice_agent.as_str(),
+                                                scratch_path.display()
+                                            ),
+                                        );
+                                    }
+                                }
                             }
-                            Some(tx) => tx.send(d).is_ok(),
-                            None => true,
-                        };
-                        if !handed_off
-                            && backend == crate::domain::models::ProvisioningTier::GitWorktree
-                        {
+                        }
+                        Err(e) => {
+                            // P7: a diff-capture failure (disk/git, or the new
+                            // fail-closed non-UTF-8 path) must NOT silently vanish a
+                            // write-producing child. Surface it to the user and RETAIN
+                            // the workspace (forget the handle) so its edits stay
+                            // recoverable instead of being cleaned away; the liveness
+                            // reaper reclaims the orphan after this process exits.
+                            tracing::error!(
+                                error = %e,
+                                path = %scratch_path.display(),
+                                "isolation diff capture failed; delta not stored, workspace retained for recovery"
+                            );
                             notice(
                                 crate::domain::models::NoticeLevel::Warning,
                                 format!(
-                                    "The change of {} was not confirmed as durably stored for review; its {} is retained at {} for recovery.",
+                                    "An isolated child ({}) completed but its edits could not be captured for review ({e}); its {} is retained at {} for manual recovery.",
                                     notice_agent.as_str(),
                                     backend.label(),
                                     scratch_path.display()
                                 ),
                             );
                             std::mem::forget(handle);
-                        } else {
-                            match isolation_provider.stop(handle).await {
-                                Ok(()) => notice(
-                                    crate::domain::models::NoticeLevel::Info,
-                                    format!(
-                                        "Isolated workspace ({}) of {} was cleaned up.",
-                                        backend.label(),
-                                        notice_agent.as_str()
-                                    ),
-                                ),
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "isolation stop failed");
-                                    notice(
-                                        crate::domain::models::NoticeLevel::Warning,
-                                        format!(
-                                            "Cleanup of the isolated workspace ({}) of {} failed ({e}); it is retained at {} and recovered on the next start.",
-                                            backend.label(),
-                                            notice_agent.as_str(),
-                                            scratch_path.display()
-                                        ),
-                                    );
-                                }
-                            }
                         }
                     }
-                    Err(e) => {
-                        // P7: a diff-capture failure (disk/git, or the new
-                        // fail-closed non-UTF-8 path) must NOT silently vanish a
-                        // write-producing child. Surface it to the user and RETAIN
-                        // the workspace (forget the handle) so its edits stay
-                        // recoverable instead of being cleaned away; the liveness
-                        // reaper reclaims the orphan after this process exits.
-                        tracing::error!(
-                            error = %e,
-                            path = %scratch_path.display(),
-                            "isolation diff capture failed; delta not stored, workspace retained for recovery"
-                        );
-                        notice(
-                            crate::domain::models::NoticeLevel::Warning,
-                            format!(
-                                "An isolated child ({}) completed but its edits could not be captured for review ({e}); its {} is retained at {} for manual recovery.",
-                                notice_agent.as_str(),
-                                backend.label(),
-                                scratch_path.display()
-                            ),
-                        );
-                        std::mem::forget(handle);
-                    }
                 }
-            }
-            deadlines_for_spawn.lock().await.remove(&deadline_key);
-            spends_for_spawn.lock().await.remove(&deadline_key);
-        });
+                deadlines_for_spawn.lock().await.remove(&deadline_key);
+                spends_for_spawn.lock().await.remove(&deadline_key);
+            },
+        ));
 
         // 7. Register with registry
         let (watch_tx, _watch_rx) = tokio::sync::watch::channel(NodeState::Created);
@@ -2203,7 +2209,8 @@ async fn run_child(
                     spec.parent_ctx_tokens,
                     tools_needed,
                 )
-                .with_child(agent_id.as_str(), child_spend.clone());
+                .with_child(agent_id.as_str(), child_spend.clone())
+                .with_room(crate::infrastructure::runtime::room_dispatch::current());
                 if let Some(recorder) = trace_recorder.clone() {
                     planned = planned.with_trace(
                         recorder,
@@ -2999,7 +3006,11 @@ async fn run_child(
                         _ = cancel.cancelled() => Err(OpenFail::Cancelled),
                         result = crate::adapters::provider::NO_AMBIGUOUS_RESEND.scope(
                             addressed_request,
-                            open_target.stream_completion(request_messages, options),
+                            crate::infrastructure::runtime::room_dispatch::open(
+                                open_target.as_ref(),
+                                request_messages,
+                                options,
+                            ),
                         ) => {
                             match result {
                                 Ok(stream) => Ok((stream, None)),
@@ -6174,6 +6185,139 @@ mod tests {
             root_authority.clone(),
         );
         (runner, tmp, root_authority.id)
+    }
+
+    /// Counts the requests that reach it, and answers like `UsageOnceProvider`.
+    struct CountingEndpoint(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for CountingEndpoint {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            options: CompletionOptions,
+        ) -> Result<BoxStream<'static, StreamChunk>, crate::domain::errors::ProviderError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            UsageOnceProvider.stream_completion(messages, options).await
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "counting".into()
+        }
+        fn list_models(&self) -> Vec<ModelDescriptor> {
+            vec![]
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// Story 28.6 (W1, child): a child launched under the room scope of a session at its own
+    /// limit sends nothing to the endpoint; the same child launched outside any scope does.
+    #[tokio::test]
+    async fn a_child_inherits_the_room_scope_of_the_work_that_launched_it() {
+        use crate::adapters::shared_room::{Budget, NewRoom, RoomHost};
+        use crate::infrastructure::runtime::room_dispatch::{
+            RoomDispatch, RoomScope, RoomWork, scoped,
+        };
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let key = data.path().join("peer-identity.pkcs8.der");
+        std::fs::write(
+            &key,
+            ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+                .to_pkcs8_der()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = crate::domain::models::AppConfig::default();
+        config.rooms.enabled = true;
+        config.rooms.operator = Some("Kira".to_owned());
+        let host = Arc::new(RoomHost::new(
+            data.path().to_path_buf(),
+            Arc::new(ArcSwap::from_pointee(config)),
+            Arc::new(crate::domain::clock::MockClock::at_wall_ms(1_000)),
+            Arc::new(|_| true),
+        ));
+        let tokens = |count| Budget {
+            tokens: Some(count),
+            cost_micros: None,
+        };
+        host.create(
+            &crate::domain::models::conversation_delivery::WriterLease::authenticated(1),
+            NewRoom {
+                session: "session-kira".to_owned(),
+                name: "Spend room".to_owned(),
+                topic: "keep count".to_owned(),
+                budget: tokens(1_000_000),
+                // Less than one request of a child can reserve.
+                own_limit: tokens(10),
+            },
+        )
+        .unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spec = || AgentLaunchSpec {
+            prompt: "test child".to_string(),
+            effective_model: "test-model".to_string(),
+            tier: crate::domain::models::ModelTier::Flagship,
+            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+            parent_ctx_tokens: 0,
+            sandbox_override: None,
+            parent_trace: None,
+            isolated: false,
+            delegation: crate::domain::models::launch_spec::DelegationProfile::Child,
+            inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
+            effort: None,
+        };
+        async fn finish(mut handle: TaskHandle) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(state) = handle.status_rx.recv().await {
+                    if matches!(
+                        state,
+                        NodeState::Completed | NodeState::Failed | NodeState::Cancelled
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the child ends");
+        }
+        let (runner, _tmp, _root) =
+            make_usage_runner_with(Arc::new(CountingEndpoint(count.clone()))).await;
+        let scope = RoomScope {
+            dispatch: RoomDispatch::new(host, "session-kira".to_owned()),
+            work: RoomWork::Operator,
+        };
+        let handle = scoped(
+            Some(scope),
+            runner.launch(spec(), CancellationToken::new(), None, AgentId::new()),
+        )
+        .await
+        .expect("launch");
+        finish(handle).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let handle = runner
+            .launch(spec(), CancellationToken::new(), None, AgentId::new())
+            .await
+            .expect("launch");
+        finish(handle).await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

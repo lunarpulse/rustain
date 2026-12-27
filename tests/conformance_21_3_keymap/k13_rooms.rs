@@ -122,7 +122,7 @@ fn the_room_keys_conflict_with_nothing() {
 #[test]
 fn the_row_counts_are_pinned() {
     let count = |context: Context| table().iter().filter(|row| row.context == context).count();
-    assert_eq!(count(Context::RoomDoor), 27);
+    assert_eq!(count(Context::RoomDoor), 28);
     assert_eq!(count(Context::RoomForm), 11);
     assert_eq!(count(Context::RoomsOn), 9);
     assert_eq!(count(Context::RoomInvite), 4);
@@ -243,6 +243,7 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         RoomCmd::Release,
         RoomCmd::Mediator,
         RoomCmd::Fallback,
+        RoomCmd::Limit,
         RoomCmd::Submit,
     ];
     let writer = AvailCtx::attached(80, false);

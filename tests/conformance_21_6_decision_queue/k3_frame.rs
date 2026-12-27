@@ -392,6 +392,7 @@ fn in_a_room_with(state: &mut TuiState, you: u8, tweak: impl FnOnce(&mut RoomVie
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     };
     tweak(&mut view);
     state.rooms.apply(&DaemonFrame::RoomResult {

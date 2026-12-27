@@ -18,7 +18,8 @@
 //!   contribution of the same item and author.
 //! - A `discussion_close` is valid from the item's opener. With `kept` it answers a proposal and
 //!   changes nothing; without it, it closes the discussion. A chat that has a closing in its
-//!   past is void.
+//!   past, which no valid `reopen` in that past undid, is void. A `force_close` and a `reopen`
+//!   (Story 28.6) are judged in `fold_stops.rs`.
 //!
 //! The tables are as small as the room's members: every question about an epoch is a binary
 //! search over what each admitted feed wrote, and a feed nobody was admitted into has no
@@ -34,6 +35,15 @@ use super::super::product::Product;
 use super::talk::Past;
 use super::{EntryStatus, Member, Projection, VoidReason, void};
 use crate::domain::models::PeerId;
+
+#[path = "fold_stops.rs"]
+mod stops;
+#[cfg(test)]
+#[path = "fold_stops_tests.rs"]
+mod stops_tests;
+
+/// Valid chats of a discussion, since it opened, that close it when no holder contributed.
+const LENGTH_LIMIT: usize = 30;
 
 /// Where an item stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +68,26 @@ pub enum CloseReason {
     Opener,
     /// Its holder contributed.
     Contribution,
+    /// The discussion took as many messages as a discussion may without a contribution.
+    Length,
+    /// The room's budget was reached.
+    Budget,
+}
+
+impl CloseReason {
+    /// A closing that no `reopen` may undo.
+    #[must_use]
+    pub const fn sticky(self) -> bool {
+        matches!(self, Self::Contribution | Self::Budget)
+    }
+}
+
+/// A valid closing of one discussion and the valid reopenings that undid it.
+#[derive(Debug)]
+struct Closing {
+    node: usize,
+    reason: CloseReason,
+    reopened_by: Vec<usize>,
 }
 
 /// Whether an item's discussion still takes messages.
@@ -77,6 +107,19 @@ pub struct Item {
     pub title: String,
     pub state: ItemState,
     pub discussion: DiscussionState,
+    /// How many times the discussion was reopened: the epoch it is in.
+    pub epoch: u32,
+    /// The valid chats of the discussion since it last opened, whoever they named.
+    pub chats: u32,
+}
+
+impl Item {
+    /// Whether the discussion is open and has taken as many chats as it may.
+    #[must_use]
+    pub fn length_reached(&self) -> bool {
+        matches!(self.discussion, DiscussionState::Open)
+            && usize::try_from(self.chats).is_ok_and(|chats| chats >= LENGTH_LIMIT)
+    }
 }
 
 /// A valid `contribution`: the marker of a product. Never edited; a fix is a new one that
@@ -221,10 +264,12 @@ struct Rec {
     mediations: Vec<(usize, usize)>,
     /// The valid holder contributions: (epoch, node), in room order.
     holder_work: Vec<(usize, usize)>,
-    /// The first valid closing of each feed, which is enough to know whether any is in a past.
-    closings: BTreeMap<usize, usize>,
-    /// The first closing in room order.
-    first_closing: Option<(usize, CloseReason)>,
+    /// Every valid closing that was not redundant, in room order.
+    closings: Vec<Closing>,
+    /// The valid reopenings, in room order.
+    reopens: Vec<usize>,
+    /// Per feed, every valid chat of the discussion, whoever it named, in `seq` order.
+    chats: BTreeMap<usize, Vec<usize>>,
     /// Per feed, the valid chats that named members: (node, bit mask of the members named),
     /// only those that named a member no earlier chat of the feed named.
     named: BTreeMap<usize, Vec<(usize, u64)>>,
@@ -243,6 +288,15 @@ pub(super) struct Work {
 
 /// A feed's entries of one item, in `seq` order.
 type ByFeed = BTreeMap<usize, Vec<usize>>;
+
+/// Whether `closing` is in the past of `node` and no reopening in that past undid it.
+fn standing_in(past: &Past<'_, '_>, closing: &Closing, node: usize) -> bool {
+    past.sees(node, closing.node)
+        && !closing
+            .reopened_by
+            .iter()
+            .any(|&reopen| past.sees(node, reopen))
+}
 
 impl Work {
     /// Judge what does not depend on a chat: the items, their mediators, the takes and the
@@ -294,8 +348,9 @@ impl Work {
                         epochs: Vec::new(),
                         mediations: Vec::new(),
                         holder_work: Vec::new(),
-                        closings: BTreeMap::new(),
-                        first_closing: None,
+                        closings: Vec::new(),
+                        reopens: Vec::new(),
+                        chats: BTreeMap::new(),
                         named: BTreeMap::new(),
                     });
                 }
@@ -539,13 +594,14 @@ impl Work {
         Ok(Some(found))
     }
 
-    /// A closing of `item`'s discussion that `node` has in its causal past.
+    /// A closing of `item`'s discussion that `node` has in its causal past and that no
+    /// reopening in that past undid.
     fn closed_in_past(&self, past: &Past<'_, '_>, item: usize, node: usize) -> Option<usize> {
         self.recs[item]
             .closings
-            .values()
-            .copied()
-            .find(|&closing| past.sees(node, closing))
+            .iter()
+            .find(|closing| standing_in(past, closing, node))
+            .map(|closing| closing.node)
     }
 
     /// The valid item `hash` that a close proposal names, when `node` has it in its past.
@@ -591,6 +647,9 @@ impl Work {
         item: usize,
         names: &[PeerId],
     ) {
+        let feed = past.graph.nodes[node].feed;
+        // Every valid chat of the discussion counts toward its length, naming nobody included.
+        self.recs[item].chats.entry(feed).or_default().push(node);
         let mask = names
             .iter()
             .filter_map(|name| self.bit_of.get(name))
@@ -598,7 +657,6 @@ impl Work {
         if mask == 0 {
             return;
         }
-        let feed = past.graph.nodes[node].feed;
         let list = self.recs[item].named.entry(feed).or_default();
         let known = list.iter().fold(0u64, |known, &(_, bits)| known | bits);
         if mask & !known != 0 {
@@ -728,12 +786,21 @@ impl Work {
         None
     }
 
-    /// Note that `node` closes the discussion of `item`.
+    /// Note that `node` closes the discussion of `item`. A closing that adds nothing to one
+    /// already standing in its past is not kept: a contribution or a budget stop is kept unless
+    /// the same reason stands there, so that no reopening can hide it.
     fn close(&mut self, past: &Past<'_, '_>, item: usize, node: usize, reason: CloseReason) {
-        let feed = past.graph.nodes[node].feed;
         let rec = &mut self.recs[item];
-        rec.closings.entry(feed).or_insert(node);
-        rec.first_closing.get_or_insert((node, reason));
+        let redundant = rec.closings.iter().any(|closing| {
+            standing_in(past, closing, node) && (closing.reason == reason || !reason.sticky())
+        });
+        if !redundant {
+            rec.closings.push(Closing {
+                node,
+                reason,
+                reopened_by: Vec::new(),
+            });
+        }
     }
 
     /// What the projection keeps. `returned` lists `(item, send-back)` pairs: a holder's
@@ -765,14 +832,16 @@ impl Work {
                     }
                 }
             };
+            // The first closing in room order that no reopening undid.
             let discussion = rec
-                .first_closing
-                .map_or(DiscussionState::Open, |(node, reason)| {
-                    DiscussionState::Closed {
-                        by: graph.hash(node),
-                        reason,
-                    }
+                .closings
+                .iter()
+                .find(|closing| closing.reopened_by.is_empty())
+                .map_or(DiscussionState::Open, |closing| DiscussionState::Closed {
+                    by: graph.hash(closing.node),
+                    reason: closing.reason,
                 });
+            let (epoch, chats) = self.length_of(past, index);
             items.by_entry.insert(rec.entry, index);
             items.items.push(Item {
                 entry: rec.entry,
@@ -781,6 +850,8 @@ impl Work {
                 title: rec.title.clone(),
                 state,
                 discussion,
+                epoch,
+                chats,
             });
             items.chosen.push(
                 rec.mediations

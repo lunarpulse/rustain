@@ -276,6 +276,12 @@ impl RoomDoor {
         let Room::In(view) = &self.room else {
             return;
         };
+        if self.releasable(view).is_none() && self.stop_release() {
+            return;
+        }
+        let Room::In(view) = &self.room else {
+            return;
+        };
         let Some(item) = self.releasable(view) else {
             self.notice = Some(Notice::Plain(
                 "Nothing to release here. Open the work items and select an item your agent holds."
@@ -481,7 +487,7 @@ impl RoomDoor {
                     "You closed the discussion. The room sees it.".to_owned()
                 }));
             }
-            _ => return false,
+            (expected, refused) => return self.spend_answered(expected, refused),
         }
         true
     }
@@ -535,10 +541,11 @@ pub(super) fn work_rows(
                 ItemStateView::Taken => format!("taken by {}", holder(item)),
                 ItemStateView::Contributed => format!("contributed by {}", holder(item)),
             };
-            let closed = if item.discussion == DiscussionView::Closed {
-                ", discussion closed"
-            } else {
-                ""
+            let closed = match item.discussion {
+                DiscussionView::Open => "",
+                DiscussionView::Closed => ", discussion closed",
+                DiscussionView::ClosedLength => ", discussion closed (30 messages)",
+                DiscussionView::ClosedBudget => ", discussion closed (room budget)",
             };
             // A contribution of this item that conflicts with another and waits for a decision.
             let conflicting = if view

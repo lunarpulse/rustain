@@ -630,6 +630,8 @@ impl RoomHost {
             let outcome = change(store);
             if store.set().len() != held {
                 self.record_changed();
+                // What this entry made true of the room is told to the operator once.
+                self.issue_notices(store);
             }
             match outcome {
                 Err(StoreError::Stale) => {

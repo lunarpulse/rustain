@@ -994,7 +994,8 @@ Also inherits: Decisions.
 | `o` | Make the selected member a co-operator, or withdraw the role (the creator only) | attached | portable |  |
 | `w` | Open or fold the work items: each item with its domain, its state and its holder. There is no Take key: an agent takes by itself | attached | portable |  |
 | `p` | Post an item to the room: a domain and a title of at most 100 bytes (the creator, or the mediator) | attached | portable |  |
-| `R` | Release the item your agent holds: the first press asks, the second one releases it; the item is open again and its discussion and contributions stay | attached | portable |  |
+| `R` | Release the item your agent holds, reopen the selected closed discussion you opened, or release a wake hold on your agent: the first press asks, the second one acts; a released item is open again and its discussion and contributions stay | attached | portable |  |
+| `l` | Change your own limit for the room: spend stays, the new limit counts from your agent's next model request, and everyone in the room sees it | attached | portable |  |
 | `M` | Name the selected member mediator of the room; from the work items, first pick the item the naming is for (the creator only) | attached | portable |  |
 | `a` | List what can be done in the room, with the reason for each thing that cannot be done now | attached | portable |  |
 | `u` | Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share | attached | portable |  |

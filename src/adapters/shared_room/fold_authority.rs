@@ -503,6 +503,13 @@ pub(super) fn walk(
             | Body::ApprovalWait(_)
             | Body::ApprovalClear(_)
             | Body::FallbackApplied(_)
+            | Body::Spend(_)
+            | Body::Limit(_)
+            | Body::LimitReached(_)
+            | Body::ForceClose(_)
+            | Body::Reopen(_)
+            | Body::Hold(_)
+            | Body::HoldRelease(_)
             | Body::Refused(_) => {}
             Body::Mediator(chosen) => {
                 if walk

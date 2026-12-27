@@ -25,6 +25,7 @@ use serde_json::Value;
 use super::BodyRead;
 use super::act::{Act, phase_refusal, write_refusal};
 use super::act_bundle::bundle_body;
+use super::act_stops::budget_reached;
 use super::fold::{ConflictState, DiscussionState, EntryStatus, ItemState, Projection};
 use super::local::{RoomHost, RoomRefusal, load_signer};
 use super::object::{
@@ -432,6 +433,7 @@ impl RoomHost {
         product: Option<&ReadProduct>,
     ) -> Result<WorkReceipt, Act> {
         let me = &signer.identity().peer_id;
+        self.stops_in(store, signer)?;
         let projection = store.projection();
         let member = projection
             .current_member(me)
@@ -462,6 +464,10 @@ impl RoomHost {
                 (Kind::Item, body, None)
             }
             AgentWork::Take { item } => {
+                // A room at its budget starts no work, whatever the discussions say.
+                if budget_reached(&projection) {
+                    return Err(RoomRefusal::BudgetStopped.into());
+                }
                 let held = projection.item(item).ok_or(RoomRefusal::ItemUnknown)?;
                 if !matches!(held.state, ItemState::Open) {
                     return Err(RoomRefusal::ItemHeld.into());
