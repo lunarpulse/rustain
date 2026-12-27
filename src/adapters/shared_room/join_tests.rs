@@ -46,6 +46,8 @@ fn op_name(op: &RoomOp) -> &'static str {
         RoomOp::Pull(_) => "pull",
         RoomOp::Entries { .. } => "entries",
         RoomOp::Push { .. } => "push",
+        RoomOp::Fetch { .. } => "fetch",
+        RoomOp::Body { .. } => "body",
     }
 }
 
@@ -2317,8 +2319,8 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
 
     assert_eq!(
-        hint(text_of(&to, &room, 3, &["invite"])).map(|found| (found.room, found.version)),
-        Some((room, 3))
+        hint(text_of(&to, &room, 6, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 6))
     );
     assert_eq!(
         hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),
@@ -2909,4 +2911,25 @@ async fn a_decline_nobody_takes_is_given_up_at_the_cards_own_deadline() {
     }
 
     assert_eq!(net.count(&kira.peer, "answer"), after, "no more tries");
+}
+
+#[test]
+fn the_new_void_reasons_of_the_record_refuse_a_join_with_the_words_the_closed_sets_have() {
+    // A co-operator withdrawn, or a creator succeeded, is a join whose author lacked the role.
+    assert_eq!(
+        void_refusal(VoidReason::CoopWithdrawn),
+        Some(JoinRefusal::NotAuthority)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::Succeeded),
+        Some(JoinRefusal::NotAuthority)
+    );
+    assert_eq!(
+        void_refusal(VoidReason::Archived),
+        Some(JoinRefusal::Archived)
+    );
+    assert_eq!(void_refusal(VoidReason::NotSuccessor), None);
+    // The refusals of an archived or ended room are told, never signed into a closed record.
+    assert_eq!(refusal_reason(JoinRefusal::Archived), None);
+    assert_eq!(refusal_reason(JoinRefusal::Ended), None);
 }

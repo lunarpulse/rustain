@@ -24,9 +24,9 @@ use super::fold::{MemberState, Projection};
 use super::invites::{InviteBook, ReceivedState};
 use super::local::{RoomHost, RoomRefusal};
 use super::object::{EntryHash, FeedKey, InviteBody, RoomId, verify_entry};
-use super::profile::Kind;
+use super::profile::{Kind, Profile};
 use super::store::ROOMS_DIR;
-use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop};
+use super::wire::{Invite, LinkRefusal, RoomOp, RoomRequest, VerifiedHop, bodies_known};
 use crate::domain::models::PeerId;
 
 /// How old the member hint may get before it is due for a rebuild.
@@ -313,6 +313,16 @@ fn judge(
         RoomOp::Heads { .. } | RoomOp::Pull(_) | RoomOp::Entries { .. } | RoomOp::Push { .. } => {
             member_scope(source, sender, request)
         }
+        // A body moves only between current members of a room whose profile has contributions;
+        // in any other room the operation does not exist.
+        RoomOp::Fetch { .. } | RoomOp::Body { .. } => {
+            // Standing first, as everywhere: a stranger is told nothing of the room's profile.
+            let scope = member_scope(source, sender, request)?;
+            if !bodies_known(request.version) {
+                return Err(LinkRefusal::Malformed);
+            }
+            Ok(scope)
+        }
         RoomOp::Invite(invite) => invite_scope(source, sender, request, invite),
         RoomOp::Answer { invite, .. } => answer_scope(source, sender, request, invite),
         // These two are judged against the invitee's own held invite: the inviter that sent
@@ -356,10 +366,19 @@ fn member_scope(
     request: &RoomRequest,
 ) -> Result<PermitScope, LinkRefusal> {
     let (version, sender_in, host_in) = source.with_room(&request.room, |projection| {
+        // A push is stored and judged, never served: a host whose own copy shows it removed from the
+        // room still takes it from a current member, since that is how a removal a withdrawal
+        // voided reaches the member it gives back. Nothing else is told or asked of it.
+        let host_known = matches!(request.op, RoomOp::Push { .. })
+            && Profile::for_genesis(projection.version())
+                .is_ok_and(|profile| profile.has(Kind::CoopAppoint))
+            && projection.members().iter().any(|member| {
+                member.peer == request.to && matches!(member.state, MemberState::Removed { .. })
+            });
         (
             projection.version(),
             projection.current_member(sender).is_some(),
-            projection.current_member(&request.to).is_some(),
+            host_known || projection.current_member(&request.to).is_some(),
         )
     })?;
     // Standing first: a sender that is not a member is told nothing about the room's version.

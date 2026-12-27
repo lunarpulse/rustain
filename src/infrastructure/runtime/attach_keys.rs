@@ -441,6 +441,7 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
                     | DecisionKind::RoomsOff
                     | DecisionKind::RoomLeave
                     | DecisionKind::RoomRemove
+                    | DecisionKind::RoomProposal
             ) && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N'))
             || item.kind == DecisionKind::RoomInvite
                 && matches!(key.code, KeyCode::Char('y' | 'Y' | 'n' | 'N' | 'l' | 'L'))

@@ -834,6 +834,12 @@ impl RoomStore {
             .get_or_init(|| fold(self.feeds.set(), self.profile))
     }
 
+    /// How many feeds this copy stores: a test hook for the bound on feeds.
+    #[cfg(test)]
+    pub(super) fn feed_count(&self) -> usize {
+        self.feeds.keys().count()
+    }
+
     /// Whether the fold is cached: a test hook for "a repeat does not drop it".
     #[cfg(test)]
     pub(super) fn is_folded(&self) -> bool {
@@ -1032,16 +1038,19 @@ impl RoomStore {
     ) -> Result<VerifiedEntry, StoreError> {
         let _guard = self.begin()?;
         let author = signer.identity().peer_id.clone();
-        let (membership, join) = if author == self.genesis.entry().author {
-            (*self.room.as_hash(), None)
-        } else {
-            let member = self
-                .projected()
-                .current_member(&author)
-                .ok_or(StoreError::NotMember)?;
-            let join = member.joined.ok_or(StoreError::NotMember)?;
-            (*join.as_hash(), Some(join))
-        };
+        // The founder writes its own feed while its membership stands. After a `succession`, or
+        // a `leave` of an archived room, only a join it is invited to again gives it a feed.
+        let (membership, join) =
+            if author == self.genesis.entry().author && self.projected().creator_feed_open() {
+                (*self.room.as_hash(), None)
+            } else {
+                let member = self
+                    .projected()
+                    .current_member(&author)
+                    .ok_or(StoreError::NotMember)?;
+                let join = member.joined.ok_or(StoreError::NotMember)?;
+                (*join.as_hash(), Some(join))
+            };
         let key = FeedKey {
             author: author.clone(),
             membership,
@@ -1598,12 +1607,13 @@ fn load_heads(room_dir: &Path, feeds: &mut Feeds, room: &RoomId) -> Result<(), S
         let number = index + 1;
         let heads =
             verify_heads(line).map_err(|error| corrupt(HEADS_FILE, number, error.to_string()))?;
-        if heads.room() != room || !feeds.knows(heads.attester()) {
-            return Err(corrupt(
-                HEADS_FILE,
-                number,
-                "a statement of another room or of a stranger",
-            ));
+        if heads.room() != room {
+            return Err(corrupt(HEADS_FILE, number, "a statement of another room"));
+        }
+        // Written when its attester was a member by the fold; the fold may have changed since
+        // (a join a withdrawal voided). The statement then counts for nothing and is dropped.
+        if !feeds.knows(heads.attester()) {
+            continue;
         }
         feeds
             .set_mut()

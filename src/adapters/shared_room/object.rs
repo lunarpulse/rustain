@@ -19,9 +19,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::product::{MAX_PRODUCT_BYTES, MAX_TOUCHED_PATHS, Product};
 use super::profile::{
-    Kind, MAX_CHAT_TEXT_WIRE_BYTES, MAX_COVERS, MAX_ENTRY_BYTES, MAX_NAME_BYTES, MAX_NAMES,
-    MAX_NOTE_BYTES, MAX_REASON_BYTES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
+    Kind, MAX_CHAT_TEXT_WIRE_BYTES, MAX_COVERS, MAX_DOMAIN_BYTES, MAX_ENTRY_BYTES,
+    MAX_ITEM_TITLE_BYTES, MAX_NAME_BYTES, MAX_NAMES, MAX_NOTE_BYTES, MAX_PATH_BYTES,
+    MAX_REASON_BYTES, MAX_RESOLVES, MAX_SUMMARY_BYTES, MAX_TOPIC_BYTES, Profile,
 };
 use crate::adapters::cli::session::work_record::is_display_control;
 use crate::adapters::rap::AgentSigner;
@@ -729,6 +731,74 @@ impl RefusedBody {
     }
 }
 
+/// The body of `coop_appoint` and `coop_withdraw` (profile 3): the member whose co-operator
+/// role the creator grants or takes back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoopBody {
+    pub member: PeerId,
+}
+
+impl CoopBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{member}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a co-operator body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of `succession` (profile 3): the current member who becomes the creator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessionBody {
+    pub successor: PeerId,
+}
+
+impl SuccessionBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{successor}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a succession body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of `archive` (profile 3): exactly `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveBody {}
+
+impl ArchiveBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "an archive has no fields")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
 /// The body of a v1 `chat`: text only. No addressing, no model delivery, no wake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -907,6 +977,262 @@ impl WakeBody {
             label("reason", reason, MAX_REASON_BYTES, false)?;
         }
         Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `chat` in a profile with items: a version 2 chat that may belong to one item's
+/// discussion. Always all four fields, so one message has one encoding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBodyV5 {
+    pub text: String,
+    /// The members whose agents the message names: ascending, no duplicate, at most
+    /// [`MAX_NAMES`].
+    pub names: Vec<PeerId>,
+    pub reply_to: Option<EntryHash>,
+    /// The item whose discussion the message belongs to; `None` for the room's.
+    pub item: Option<EntryHash>,
+}
+
+impl ChatBodyV5 {
+    /// # Errors
+    ///
+    /// The body is not exactly `{text, names, reply_to, item}`, the text is empty or above the
+    /// wire bound, or `names` is not a short, strictly ascending list.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a chat body")?;
+        check_chat_text(&parsed.text)?;
+        if parsed.names.len() > MAX_NAMES || !parsed.names.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid("names", "not a short strictly ascending list"));
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+impl From<ChatBodyV2> for ChatBodyV5 {
+    /// A room chat: the discussion of no item.
+    fn from(chat: ChatBodyV2) -> Self {
+        Self {
+            text: chat.text,
+            names: chat.names,
+            reply_to: chat.reply_to,
+            item: None,
+        }
+    }
+}
+
+/// The body of a `mediator` in a profile with items: the member whose agent mediates the room
+/// (`item` absent) or one item's discussion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediatorBodyV5 {
+    pub member: PeerId,
+    pub item: Option<EntryHash>,
+}
+
+impl MediatorBodyV5 {
+    /// # Errors
+    ///
+    /// The body is not exactly `{member, item}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a mediator body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of an `item`: a piece of work of one domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemBody {
+    pub domain: String,
+    pub title: String,
+}
+
+impl ItemBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{domain, title}`, or either breaks the label rule or its bound
+    /// ([`MAX_DOMAIN_BYTES`], [`MAX_ITEM_TITLE_BYTES`]).
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not an item body")?;
+        label("domain", &parsed.domain, MAX_DOMAIN_BYTES, false)?;
+        label("title", &parsed.title, MAX_ITEM_TITLE_BYTES, false)?;
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `take`: the author's agent claims `item`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeBody {
+    pub item: EntryHash,
+}
+
+impl TakeBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{item}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a take body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `release`: the holder's operator gives `item` back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBody {
+    pub item: EntryHash,
+}
+
+impl ReleaseBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{item}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a release body")
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// The body of a `contribution`: the marker of a product the author's host holds. The body of
+/// the product never enters the record; the marker names it by its hash and is never edited.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionBody {
+    pub item: EntryHash,
+    pub content_hash: Hash32,
+    pub size: u64,
+    pub summary: String,
+    pub product: Product,
+    /// Repository-relative paths the product touches: normalised, ascending, no duplicate.
+    pub touches: Vec<String>,
+    /// The workspace's root commit, or empty when it has none.
+    pub repo: String,
+    pub supersedes: Option<EntryHash>,
+    /// Ascending, no duplicate, at most [`MAX_RESOLVES`]. A profile says whether it may be used.
+    pub resolves: Vec<EntryHash>,
+}
+
+impl ContributionBody {
+    /// # Errors
+    ///
+    /// The body is not exactly its nine fields, the size is above [`MAX_PRODUCT_BYTES`], the
+    /// summary breaks the label rule or [`MAX_SUMMARY_BYTES`], a path is not plain and
+    /// repository-relative, `touches` is not a short strictly ascending list, `repo` is neither
+    /// empty nor a hexadecimal commit hash, or `resolves` is not a short strictly ascending list.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        let parsed: Self = parse_body(body, "not a contribution body")?;
+        if parsed.size > MAX_PRODUCT_BYTES {
+            return Err(invalid("size", "above the product bound"));
+        }
+        label("summary", &parsed.summary, MAX_SUMMARY_BYTES, false)?;
+        if parsed.touches.len() > MAX_TOUCHED_PATHS
+            || !parsed.touches.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid("touches", "not a short strictly ascending list"));
+        }
+        if !parsed.touches.iter().all(|path| plain_path(path)) {
+            return Err(invalid(
+                "touches",
+                "a path is not plain and repository-relative",
+            ));
+        }
+        let commit = matches!(parsed.repo.len(), 40 | 64)
+            && parsed
+                .repo
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !(parsed.repo.is_empty() || commit) {
+            return Err(invalid("repo", "neither empty nor a commit hash"));
+        }
+        if parsed.resolves.len() > MAX_RESOLVES
+            || !parsed.resolves.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid("resolves", "not a short strictly ascending list"));
+        }
+        Ok(parsed)
+    }
+
+    /// # Errors
+    ///
+    /// The body cannot be written as JSON.
+    pub fn to_value(&self) -> Result<Value, ObjectError> {
+        serde_json::to_value(self).map_err(|_| ObjectError::Malformed)
+    }
+}
+
+/// A repository-relative path as a patch names it: not empty, within [`MAX_PATH_BYTES`], no
+/// control or hidden character, no leading or trailing slash, and no empty, `.` or `..`
+/// component.
+fn plain_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_PATH_BYTES
+        && !path.starts_with('/')
+        && !path
+            .chars()
+            .any(|c| c.is_control() || hidden(c) || c == '\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The body of a `discussion_close`: the opener's operator answers a close proposal, or closes
+/// an item's discussion unasked. `kept` is the answer "keep it open" and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscussionCloseBody {
+    pub item: EntryHash,
+    pub proposal: Option<EntryHash>,
+    pub kept: bool,
+}
+
+impl DiscussionCloseBody {
+    /// # Errors
+    ///
+    /// The body is not exactly `{item, proposal, kept}`.
+    pub fn from_value(body: &Value) -> Result<Self, ObjectError> {
+        parse_body(body, "not a discussion close body")
     }
 
     /// # Errors

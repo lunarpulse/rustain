@@ -18,9 +18,11 @@
 //! with an error and stays the sender's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
-use super::fold::{SetError, VerifiedSet};
+use super::fold::{Projection, Role, SetError, VerifiedSet, fold};
 use super::object::{EntryHash, FeedKey, JoinBody, RoomId, VerifiedEntry};
+use super::profile::Profile;
 use super::profile::{
     FEED_RESERVE_BYTES, FEED_RESERVE_ENTRIES, Kind, MAX_DEPS, MAX_FEED_BYTES, MAX_FEED_ENTRIES,
     MAX_PENDING_BYTES, MAX_PENDING_OBJECTS, MAX_PENDING_PER_AUTHOR, MAX_ROOM_BYTES,
@@ -108,14 +110,28 @@ pub(super) struct Feeds {
     pending_bytes: u64,
     per_feed: BTreeMap<FeedKey, Count>,
     total: Count,
-    /// The creator and every key a join on the creator's feed names: who may attest heads.
+    /// The creator and every key a join by the creator names: who may attest heads, in a
+    /// profile with one authority holder.
     peers: BTreeSet<PeerId>,
+    /// The genesis author, the only author of a join that starts a feed in a profile with one
+    /// authority holder.
+    founder: PeerId,
+    /// Whether the profile has co-operators and succession. Then the fold, not an order in which
+    /// entries were stored, says who may back a feed, claim the reserve or attest heads: a key
+    /// the creator named once never counts for good, and the feeds a withdrawn co-operator can
+    /// start are only those of joins the fold finds valid.
+    multi: bool,
+    /// The fold of the stored entries, made when first asked for and dropped when an entry is
+    /// stored. Only a profile with co-operators asks.
+    standing: OnceLock<Projection>,
+    profile: Profile,
 }
 
 impl Feeds {
     /// A room holding its genesis.
     pub(super) fn new(genesis: &VerifiedEntry, limits: Limits) -> Result<Self, SetError> {
         let set = VerifiedSet::new(genesis)?;
+        let profile = Profile::for_genesis(genesis.entry().v).map_err(|_| SetError::NotGenesis)?;
         let key = genesis.feed_key();
         let size = line_size(genesis);
         let mut main = BTreeMap::new();
@@ -146,6 +162,10 @@ impl Feeds {
                 bytes: size,
             },
             peers,
+            founder: genesis.entry().author.clone(),
+            multi: profile.has(Kind::CoopAppoint),
+            standing: OnceLock::new(),
+            profile,
         })
     }
 
@@ -157,9 +177,23 @@ impl Feeds {
         &mut self.set
     }
 
-    /// Whether `peer` is the creator or named by a held join.
+    /// The fold of the entries held now (profile with co-operators only).
+    fn standing(&self) -> &Projection {
+        self.standing.get_or_init(|| fold(&self.set, self.profile))
+    }
+
+    /// Whether `peer` is the creator or named by a held join: someone whose head statement
+    /// counts. With co-operators it is someone the fold gave a membership, in any order the
+    /// entries were read.
     pub(super) fn knows(&self, peer: &PeerId) -> bool {
-        self.peers.contains(peer)
+        if self.multi {
+            self.standing()
+                .members()
+                .iter()
+                .any(|member| member.peer == *peer)
+        } else {
+            self.peers.contains(peer)
+        }
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &FeedKey> {
@@ -281,13 +315,13 @@ impl Feeds {
             }
         }
         if head.seq == 0 && head.kind != Kind::Genesis {
-            // A feed starts at a join of the creator's feed that names its author. While that
-            // join is not held the entry waits like for any missing cause.
+            // A feed starts at a join by an issuer that names its author. While that join is not
+            // held the entry waits like for any missing cause.
             match self.backed(&key) {
                 None => waiting = true,
                 Some(false) => {
                     return Err(StoreError::BadChain(
-                        "a feed starts at a join of the creator's feed that names its author",
+                        "a feed starts at a join by an issuer that names its author",
                     ));
                 }
                 Some(true) => {}
@@ -309,12 +343,17 @@ impl Feeds {
     }
 
     /// Whether the feed `key` stands on a join: `None` while the join its membership names is
-    /// not held, `Some(true)` for a `join` of the creator's feed that names the feed's author.
+    /// not held, `Some(true)` for a `join` that names the feed's author and, in a profile with
+    /// one authority holder, is the creator's.
     fn backed(&self, key: &FeedKey) -> Option<bool> {
         let join = self.set.get(&EntryHash::from_hash(key.membership))?;
+        // Whatever the fold makes of the join: its verdict changes as entries arrive (a
+        // withdrawal, an archive or a joiner for the last place can come later), and a host
+        // stores every structurally valid entry. What a feed costs the fold is bounded there.
+        let standing = self.multi || join.entry().author == self.founder;
         Some(
             join.entry().kind == Kind::Join
-                && join.feed_key() == self.creator
+                && standing
                 && JoinBody::from_verified(&join.entry().body)
                     .is_ok_and(|body| body.acceptance.joiner == key.author),
         )
@@ -358,7 +397,19 @@ impl Feeds {
         Ok(())
     }
 
-    /// The entries some pending entry of the creator's feed waits on, and what those wait on in
+    /// Whether `entry` is an authority entry of a holder: the creator's feed, or the authority
+    /// kinds of someone the fold gives the creator's or a co-operator's role.
+    fn issuer_authority(&self, entry: &VerifiedEntry) -> bool {
+        entry.feed_key() == self.creator
+            || (self.multi
+                && entry.entry().kind.is_authority()
+                && matches!(
+                    self.standing().role_of(&entry.entry().author),
+                    Some(Role::Creator | Role::CoOperator)
+                ))
+    }
+
+    /// The entries some pending authority entry of an issuer waits on, and what those wait on in
     /// turn: the causal dependencies that share the authority reserve.
     fn needed(&self) -> BTreeSet<EntryHash> {
         let mut needed = BTreeSet::new();
@@ -366,7 +417,7 @@ impl Feeds {
         while grew {
             grew = false;
             for (hash, entry) in &self.pending {
-                if entry.feed_key() == self.creator || needed.contains(hash) {
+                if self.issuer_authority(entry) || needed.contains(hash) {
                     let head = entry.entry();
                     for cause in head.prev.iter().chain(head.deps.iter()) {
                         grew |= needed.insert(*cause);
@@ -390,12 +441,12 @@ impl Feeds {
             && !self.pending.values().any(|other| leaves(other))
     }
 
-    /// Whether `entry` may use the reserve: it is on the creator's feed, it is the first
-    /// `leave` of a feed that stands on a join, or a pending creator entry waits on it. No
-    /// member can use up the room of a removal.
+    /// Whether `entry` may use the reserve: it is on the creator's feed, it is an authority kind
+    /// of an issuer, it is the first `leave` of a feed that stands on a join, or a pending
+    /// authority entry waits on it. No member can use up the room of a removal.
     fn claims_reserve(&self, entry: &VerifiedEntry) -> bool {
         let key = entry.feed_key();
-        if key == self.creator {
+        if self.issuer_authority(entry) {
             return true;
         }
         if entry.entry().kind == Kind::Leave
@@ -472,7 +523,6 @@ impl Feeds {
     pub(super) fn commit(&mut self, entry: VerifiedEntry, place: Place) -> Result<(), StoreError> {
         self.check(&entry)?;
         let key = entry.feed_key();
-        let on_creator_feed = key == self.creator;
         let hash = entry.hash();
         let size = line_size(&entry);
         let count = self.per_feed.entry(key.clone()).or_default();
@@ -486,12 +536,13 @@ impl Feeds {
                 self.off_chain.insert(hash);
             }
         }
-        if on_creator_feed
+        if entry.entry().author == self.founder
             && entry.entry().kind == Kind::Join
             && let Ok(join) = JoinBody::from_verified(&entry.entry().body)
         {
             self.peers.insert(join.acceptance.joiner);
         }
+        self.standing = OnceLock::new();
         self.set
             .insert(entry)
             .map_err(|_| StoreError::OutsideRoom)?;

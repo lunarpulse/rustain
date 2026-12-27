@@ -745,7 +745,7 @@ fn an_unsupported_version_is_its_own_refusal() {
         .to_string()
     };
     assert_eq!(fixture.decode(&at(json!(1))), Err(LinkError::UnknownField));
-    for unsupported in [json!(3), json!(0), json!(65_536), json!(u64::MAX)] {
+    for unsupported in [json!(6), json!(0), json!(65_536), json!(u64::MAX)] {
         assert_eq!(
             fixture.decode(&at(unsupported)),
             Err(LinkError::UnsupportedVersion)
@@ -762,7 +762,7 @@ fn an_unsupported_version_is_its_own_refusal() {
     );
 
     let mut request = fixture.request(fixture.every_operation().remove(1));
-    request.version = 3;
+    request.version = 6;
     assert!(matches!(
         encode_link(&fixture.sender, &request, &FeedPosition::start(), NOW_MS),
         Err(EncodeError::Link(LinkError::UnsupportedVersion))
@@ -870,6 +870,7 @@ fn a_reply_is_a_short_token_and_an_unknown_class_is_still_a_refusal() {
         RoomReply::Refused(LinkRefusal::UnsupportedVersion),
         RoomReply::Refused(LinkRefusal::Malformed),
         RoomReply::Refused(LinkRefusal::TooLarge),
+        RoomReply::Refused(LinkRefusal::UnknownBody),
     ] {
         let answer = reply.to_answer();
         assert!(answer.len() <= MAX_FRAME_ANSWER_BYTES);
@@ -893,7 +894,7 @@ fn a_future_version_for_another_host_is_not_for_this_host() {
     let fixture = Fixture::new();
     let other = signer(3).identity().peer_id.clone();
     let future = json!({
-        "v": 3,
+        "v": 6,
         "room": fixture.room,
         "to": other,
         "op": {"from_the_future": {}}
@@ -1001,5 +1002,227 @@ fn a_void_frame_names_the_terms_that_changed_from_a_closed_list_or_none() {
         named(void(Some(json!("topic")))),
         Err(LinkError::Malformed),
         "a list, not a word"
+    );
+}
+
+#[test]
+fn an_ended_void_is_said_and_read_only_in_a_room_whose_profile_can_be_archived() {
+    let fixture = Fixture::new();
+    let void = json!({"invite_void": {"invite": hash("invite"), "reason": "ended"}});
+    assert_eq!(
+        fixture.decode(&fixture.text(&void)),
+        Err(LinkError::Malformed),
+        "a room of version 1 has no archive, so it has no end to void an invite with"
+    );
+
+    let said = RoomOp::InviteVoid {
+        invite: hash("invite"),
+        reason: VoidReason::Ended,
+        changed: ChangedTerms::default(),
+    }
+    .to_value(&fixture.room)
+    .expect("encodes");
+    assert_eq!(said["invite_void"]["reason"], json!("ended"));
+}
+
+// ── Story 28.3, I5: `fetch` and `body` ────────────────────────────────────────────────────────
+
+fn body_args(hash: Hash32, seq: u32, last: bool, bytes: &[u8]) -> String {
+    json!({"hash": hash, "seq": seq, "last": last, "bytes": b64(bytes)}).to_string()
+}
+
+fn decode_chunk(text: &str) -> Result<RoomOp, LinkError> {
+    decode_body(parse_fields(text).expect("an object"))
+}
+
+#[test]
+fn the_body_operations_do_not_exist_in_a_room_whose_profile_has_no_contributions() {
+    let fixture = Fixture::new();
+    let the_hash = Hash32::of(b"body");
+    let without: Vec<u16> = Profile::SUPPORTED
+        .iter()
+        .copied()
+        .filter(|version| !bodies_known(*version))
+        .collect();
+    assert!(without.contains(&1), "the first profile has no bodies");
+    for version in without {
+        for op in [
+            RoomOp::Fetch { hash: the_hash },
+            RoomOp::Body {
+                hash: the_hash,
+                seq: 0,
+                last: true,
+                bytes: vec![1],
+            },
+        ] {
+            let request = RoomRequest {
+                version,
+                room: fixture.room,
+                to: fixture.local.clone(),
+                op,
+            };
+            assert_eq!(
+                request.to_text(),
+                Err(LinkError::UnknownOperation),
+                "the sender builds nothing a receiver would not know (version {version})"
+            );
+        }
+        for (name, args) in [
+            ("fetch", json!({"hash": the_hash})),
+            (
+                "body",
+                serde_json::from_str(&body_args(the_hash, 0, true, b"x")).expect("json"),
+            ),
+        ] {
+            let text =
+                json!({"v": version, "room": fixture.room, "to": fixture.local, "op": {name: args}})
+                    .to_string();
+            assert_eq!(
+                fixture.decode(&text),
+                Err(LinkError::UnknownOperation),
+                "{name} at version {version}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fetch_names_one_hash_and_nothing_else() {
+    let hash = Hash32::of(b"body");
+    let args = |text: &str| decode_fetch(parse_fields(text).expect("an object"));
+    assert_eq!(
+        args(&json!({"hash": hash}).to_string()),
+        Ok(RoomOp::Fetch { hash })
+    );
+    // A path, a listing, a second field and a missing hash are not fetches.
+    for text in [
+        r#"{"hash":"../../etc/passwd"}"#,
+        r#"{"hash":"/etc/passwd"}"#,
+        r#"{"hash":"ABCDEF"}"#,
+        r#"{"path":"/etc/passwd"}"#,
+        r"{}",
+    ] {
+        assert!(args(text).is_err(), "{text}");
+    }
+    assert_eq!(
+        args(&json!({"hash": hash, "path": "x"}).to_string()),
+        Err(LinkError::UnknownField)
+    );
+}
+
+#[test]
+fn a_chunk_is_judged_against_its_bounds_before_and_after_it_is_read() {
+    let hash = Hash32::of(b"body");
+    let whole = vec![7_u8; MAX_CHUNK_BYTES];
+    assert_eq!(
+        decode_chunk(&body_args(hash, 3, false, &whole)),
+        Ok(RoomOp::Body {
+            hash,
+            seq: 3,
+            last: false,
+            bytes: whole
+        }),
+        "a chunk of exactly the bound passes"
+    );
+    assert_eq!(
+        decode_chunk(&body_args(hash, 0, false, &vec![7_u8; MAX_CHUNK_BYTES + 1])),
+        Err(LinkError::ObjectTooLarge)
+    );
+    assert_eq!(
+        decode_chunk(&body_args(hash, 0, false, &[])),
+        Err(LinkError::Malformed),
+        "only the last chunk may be empty"
+    );
+    assert!(decode_chunk(&body_args(hash, 0, true, &[])).is_ok());
+    assert!(decode_chunk(&body_args(hash, MAX_BODY_CHUNKS - 1, true, b"x")).is_ok());
+    assert_eq!(
+        decode_chunk(&body_args(hash, MAX_BODY_CHUNKS, true, b"x")),
+        Err(LinkError::Malformed),
+        "no body has so many chunks"
+    );
+    // A declared length far above the bound is refused unread.
+    let huge = format!(
+        r#"{{"hash":"{hash}","seq":0,"last":true,"bytes":"{}"}}"#,
+        "A".repeat(encoded_len(MAX_CHUNK_BYTES) + 16)
+    );
+    assert_eq!(decode_chunk(&huge), Err(LinkError::ObjectTooLarge));
+    for text in [
+        format!(r#"{{"hash":"{hash}","seq":0,"last":true,"bytes":"!!"}}"#),
+        format!(r#"{{"hash":"{hash}","seq":-1,"last":true,"bytes":"AA"}}"#),
+        format!(r#"{{"hash":"{hash}","seq":0,"bytes":"AA"}}"#),
+    ] {
+        assert!(decode_chunk(&text).is_err(), "{text}");
+    }
+    assert_eq!(
+        decode_chunk(&format!(
+            r#"{{"hash":"{hash}","seq":0,"last":true,"bytes":"AA","path":"x"}}"#
+        )),
+        Err(LinkError::UnknownField)
+    );
+}
+
+#[test]
+fn the_encoder_refuses_the_chunk_the_decoder_would() {
+    let fixture = Fixture::new();
+    let hash = Hash32::of(b"body");
+    for (seq, last, bytes) in [
+        (0, false, vec![0_u8; MAX_CHUNK_BYTES + 1]),
+        (0, false, Vec::new()),
+        (MAX_BODY_CHUNKS, true, vec![1]),
+    ] {
+        let op = RoomOp::Body {
+            hash,
+            seq,
+            last,
+            bytes,
+        };
+        assert!(op.to_value(&fixture.room).is_err());
+    }
+}
+
+#[test]
+fn a_body_frame_has_a_bound_of_its_own_and_no_other_frame_borrows_it() {
+    let fixture = Fixture::new();
+    let hash = Hash32::of(b"body");
+    let op = RoomOp::Body {
+        hash,
+        seq: 0,
+        last: false,
+        bytes: vec![0xA5; MAX_CHUNK_BYTES],
+    };
+    let text = json!({
+        "v": Profile::HIGHEST_VERSION + 1,
+        "room": fixture.room,
+        "to": fixture.local,
+        "op": op.to_value(&fixture.room).expect("a chunk of the bound"),
+    })
+    .to_string();
+    assert!(text.starts_with(BODY_FRAME_PREFIX), "{}", &text[..40]);
+    assert!(
+        text.len() > MAX_LINK_BODY_BYTES && text.len() <= MAX_BODY_FRAME_BYTES,
+        "a whole chunk does not fit the ordinary bound, and fits its own: {}",
+        text.len()
+    );
+    // Past the size check the version is the next thing judged: this build has no such room.
+    assert_eq!(
+        decode_link_text(&text, &fixture.local),
+        Err(LinkError::UnsupportedVersion)
+    );
+    // The same size under any other operation is oversized, and so is a body frame above its
+    // own bound.
+    let padded = format!(
+        r#"{{"op":{{"push":{{"entries":["{}"]}}}},"room":"{}","to":"{}","v":1}}"#,
+        "A".repeat(MAX_LINK_BODY_BYTES),
+        fixture.room,
+        fixture.local
+    );
+    assert_eq!(
+        decode_link_text(&padded, &fixture.local),
+        Err(LinkError::Oversized)
+    );
+    let over = format!("{BODY_FRAME_PREFIX}{}", " ".repeat(MAX_BODY_FRAME_BYTES));
+    assert_eq!(
+        decode_link_text(&over, &fixture.local),
+        Err(LinkError::Oversized)
     );
 }

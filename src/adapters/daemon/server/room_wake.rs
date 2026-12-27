@@ -25,12 +25,14 @@ use tokio::sync::{Notify, mpsc};
 use super::turn_interrupt::TurnInput;
 use super::{AttachServer, ChannelKind, TurnOrigin};
 use crate::adapters::conversation::room_input::{
-    Context, HeldContext, NamedInput, NoItems, RoomRequestHook, named_block, sender_of,
+    Context, HeldContext, NamedInput, RoomItems, RoomRequestHook, contribution_block,
+    contribution_input, named_block, sender_of,
 };
 use crate::adapters::peer_authority::paired_with;
 use crate::adapters::rap::IdentityKeyStore;
 use crate::adapters::shared_room::{
-    EntryHash, EntryStatus, NamedSink, RoomHost, RoomId, WakeClass,
+    Concern, EntryHash, EntryStatus, Hash32, MAX_SHARED_BODY_BYTES, NamedSink, RoomHost, RoomId,
+    WakeClass,
 };
 use crate::domain::models::{PeerId, RoomPrincipal};
 use crate::infrastructure::runtime::tui_turn_lifecycle::ConversationRequestHook;
@@ -259,7 +261,8 @@ fn marker() -> String {
 }
 
 /// The block for `naming`, read from the room as it stands now: this host's agent still holds a
-/// place, and `naming` is a valid entry of another member that names it. Blocking.
+/// place, and `naming` is a valid entry of another member that either names it or is a
+/// contribution on an item it holds. Blocking.
 fn read_named(
     host: &RoomHost,
     workspace: &std::path::Path,
@@ -275,31 +278,90 @@ fn read_named(
     // Read before the room is: the selection is the host's own, and must not be asked under
     // the room's lock.
     let selected = host.shared_for(room);
+    // What the operator shared of a contribution is its verified body. Reading one takes the
+    // room's lock, so they are read before the room is, whole, and only a body that fits.
+    let shared: Vec<(EntryHash, Hash32)> = host
+        .read_room(room, |store| {
+            store
+                .projected()
+                .contributions()
+                .iter()
+                .filter(|contribution| selected.contains(&contribution.entry))
+                .map(|contribution| (contribution.entry, contribution.content_hash))
+                .collect()
+        })
+        .unwrap_or_default();
+    let shared_text: Vec<(EntryHash, String)> = shared
+        .into_iter()
+        .filter_map(|(entry, hash)| {
+            let body = host.read_body(room, &hash, MAX_SHARED_BODY_BYTES).ok()?;
+            (!body.truncated).then_some((entry, body.text))
+        })
+        .collect();
     let alias = |peer: &PeerId| paired_with(workspace, peer).map(|(alias, _)| alias);
+    // A verified body is renamed into place whole, so its presence is the answer; the check
+    // reads no room state and takes no lock.
+    let bodies = host
+        .data_dir()
+        .join("shared-rooms")
+        .join(room.to_hex())
+        .join("bodies");
+    let fetched = |hash: &Hash32| bodies.join(hash.to_hex()).is_file();
     host.read_room(room, |store| {
         let projection = store.projected();
         if !projection.holds_place(&me) {
             return Err("not a member");
         }
-        let post = projection
+        let items = RoomItems::new(projection, &alias, &fetched);
+        let chat = projection
             .posts()
             .iter()
-            .find(|post| post.entry == *naming && post.status == EntryStatus::Valid)
-            .ok_or("naming gone")?;
-        if post.author == me || !post.names.contains(&me) || !projection.holds_place(&post.author) {
-            return Err("not named any more");
-        }
-        let sender = sender_of(projection, naming, &alias).ok_or("sender unknown")?;
-        let input = NamedInput {
-            room: *room,
-            naming: *naming,
-            text: post.text.clone(),
-            reply_to: post.reply_to,
-            sender,
+            .find(|post| post.entry == *naming && post.status == EntryStatus::Valid);
+        let (input, contribution) = match chat {
+            Some(post) => {
+                if post.author == me
+                    || !post.names.contains(&me)
+                    || !projection.holds_place(&post.author)
+                {
+                    return Err("not named any more");
+                }
+                let sender = sender_of(projection, naming, &alias).ok_or("sender unknown")?;
+                let input = NamedInput {
+                    room: *room,
+                    naming: *naming,
+                    text: post.text.clone(),
+                    reply_to: post.reply_to,
+                    sender,
+                };
+                (input, false)
+            }
+            None => {
+                let author = projection
+                    .contributions()
+                    .iter()
+                    .find(|contribution| contribution.entry == *naming)
+                    .map(|contribution| &contribution.author)
+                    .ok_or("naming gone")?;
+                if *author == me
+                    || !projection.holds_place(author)
+                    || projection.concerns(&me, naming) != Some(Concern::HeldItem)
+                {
+                    return Err("not your item any more");
+                }
+                let input =
+                    contribution_input(projection, room, naming, &alias).ok_or("sender unknown")?;
+                (input, true)
+            }
         };
-        let held = NoItems.held(room, &me, naming);
-        let context = Context::read(projection, naming, &selected, held, &alias);
-        Ok(named_block(&input, &context, &marker()))
+        let held = items.held(room, &me, naming);
+        let mut context = Context::read(projection, naming, &selected, held, &alias)
+            .with_shared_bodies(projection, &shared_text, &alias);
+        context.unfetched_bodies = items.unfetched(&me, naming);
+        Ok(if contribution {
+            contribution_block(&input, &context, &marker())
+        } else {
+            named_block(&input, &context, &marker())
+        })
     })
     .map_err(|_| "room unavailable")?
 }

@@ -34,11 +34,78 @@ const HANDLE_PREFIX: &str = "tout1-";
 const HANDLE_HEX_LEN: usize = 32;
 const RECEIPT_VERSION: u32 = 1;
 
-/// Whether a completed result raises the turn's context taint (peer or web content).
-pub fn result_taints_context(tool_name: &str, is_error: bool) -> bool {
-    !is_error
-        && (tool_name.starts_with("a2a__")
-            || (cfg!(feature = "web-fetch") && tool_name == "WebFetch"))
+/// The tools whose every successful result is another party's content (peer or web).
+fn name_taints_context(tool_name: &str) -> bool {
+    tool_name.starts_with("a2a__") || (cfg!(feature = "web-fetch") && tool_name == "WebFetch")
+}
+
+/// Whether a completed result raises the turn's context taint (peer, web or room content). A
+/// room's `read` returns a body another member wrote, as `WebFetch` returns a page; the same
+/// tool's `post_item`, `take` and `contribute` return only what this host wrote.
+pub fn result_taints_context(tool_name: &str, input: &serde_json::Value, is_error: bool) -> bool {
+    !is_error && (name_taints_context(tool_name) || is_room_read(tool_name, input))
+}
+
+/// A call of the room tool that reads a body another member wrote.
+fn is_room_read(tool_name: &str, input: &serde_json::Value) -> bool {
+    tool_name == super::permission::WORK_TOOL_NAME
+        && input.get("action").and_then(serde_json::Value::as_str) == Some("read")
+}
+
+/// Whether the rows given to the provider still hold a successful result of a room `read`.
+/// Every turn asks it at its start, whoever began it: the body stays in the replayed history
+/// until compaction or a rewrite drops it, and the turn that replays it is no more the
+/// operator's own text than the turn that read it. Web and peer results keep their own rules.
+pub fn rows_hold_room_read(messages: &[super::Message]) -> bool {
+    use std::collections::HashSet;
+    let mut reads: HashSet<&str> = HashSet::new();
+    for message in messages {
+        for tool in &message.tool_uses {
+            if is_room_read(&tool.name, &tool.input) {
+                reads.insert(tool.id.as_str());
+            }
+        }
+        if message
+            .tool_results
+            .iter()
+            .any(|result| !result.is_error && reads.contains(result.tool_use_id.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the rows given to the provider already hold material the operator did not write,
+/// whatever the store says: a successful result of a tainting tool, or a block the host
+/// delivered for a peer, another session or a room (every line of such a block's body starts with
+/// `| `, so only the host's own header can open a line). The one block that is not foreign is the
+/// operator's own owned children's: its header names an owned child.
+pub fn rows_hold_foreign_material(messages: &[super::Message]) -> bool {
+    use std::collections::HashMap;
+    let mut names: HashMap<&str, (&str, &serde_json::Value)> = HashMap::new();
+    for message in messages {
+        for tool in &message.tool_uses {
+            names.insert(tool.id.as_str(), (tool.name.as_str(), &tool.input));
+        }
+        let tainting_result = message.tool_results.iter().any(|result| {
+            names
+                .get(result.tool_use_id.as_str())
+                .is_some_and(|(name, input)| result_taints_context(name, input, result.is_error))
+        });
+        if tainting_result || message.content.lines().any(foreign_header) {
+            return true;
+        }
+    }
+    false
+}
+
+fn foreign_header(line: &str) -> bool {
+    if let Some(header) = line.strip_prefix("[peer message from ") {
+        let author = header.split(" | ").next().unwrap_or(header);
+        return !author.ends_with(" (owned child)");
+    }
+    line.starts_with("[room delivery ")
 }
 
 /// Results that never enter the store: the reader's own pages (a page must not recursively
@@ -195,8 +262,10 @@ impl OffloadReceipt {
             cut_generation,
             body_kind: BodyKind::Text,
             is_error: request.is_error,
+            // A result whose taint depends on the call's input (a room read) reaches here as
+            // `origin_tainted`, decided by the caller that holds the input.
             tainted: request.origin_tainted
-                || result_taints_context(request.tool_name, request.is_error),
+                || (!request.is_error && name_taints_context(request.tool_name)),
             byte_len: request.body.len() as u64,
             sha256,
         }
@@ -468,5 +537,178 @@ mod tests {
             assert!(ReadRequest::parse(&bad).is_err(), "{bad}");
         }
         const { assert!(READ_PAGE_MAX_BYTES + 1024 <= READ_PAGE_ENCODED_CAP) };
+    }
+}
+
+#[cfg(test)]
+mod foreign_rows_tests {
+    use super::*;
+    use crate::domain::models::{Message, MessageRole, ToolResultMessage, ToolUseMessage};
+
+    fn user(content: &str) -> Message {
+        Message {
+            role: MessageRole::User,
+            content: content.to_owned(),
+            images: vec![],
+            tool_results: vec![],
+            tool_uses: vec![],
+            context_prefix: None,
+            reasoning_content: None,
+            provider_replay: vec![],
+        }
+    }
+
+    #[test]
+    fn a_peer_session_or_room_block_is_foreign_and_the_operators_own_children_are_not() {
+        let own = "[conversation delivery conv.1.ab]\n[peer message from work_A-1 (owned child) | thread t | message m | text | mode Queue]\n| hello\n[end of peer message m]";
+        assert!(!rows_hold_foreign_material(&[user(own)]));
+        for foreign in [
+            "[peer message from kira (peer, unverified) | thread t | message m | text | mode Queue]",
+            "[peer message from local mina (peer, unverified) | thread t | message m | text | mode Queue]",
+            "[room delivery 00112233445566778899aabbccddeeff]\nsomething",
+        ] {
+            assert!(rows_hold_foreign_material(&[user(foreign)]), "{foreign}");
+        }
+        // A body line cannot pose as a header: it carries the `| ` prefix.
+        assert!(!rows_hold_foreign_material(&[user(
+            "| [peer message from x (peer, unverified) | thread"
+        )]));
+    }
+
+    #[cfg(feature = "web-fetch")]
+    #[test]
+    fn a_successful_result_of_a_tainting_tool_is_foreign_and_a_failed_one_is_not() {
+        let call = |id: &str, name: &str| {
+            let mut message = user("");
+            message.role = MessageRole::Assistant;
+            message.tool_uses.push(ToolUseMessage {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({}),
+            });
+            message
+        };
+        let result = |id: &str, is_error: bool| {
+            let mut message = user("");
+            message.tool_results.push(ToolResultMessage {
+                tool_use_id: id.into(),
+                content: "page".into(),
+                is_error,
+                images: vec![],
+            });
+            message
+        };
+        assert!(rows_hold_foreign_material(&[
+            call("1", "WebFetch"),
+            result("1", false)
+        ]));
+        assert!(!rows_hold_foreign_material(&[
+            call("1", "WebFetch"),
+            result("1", true)
+        ]));
+        assert!(!rows_hold_foreign_material(&[
+            call("1", "Read"),
+            result("1", false)
+        ]));
+    }
+
+    /// A room's `read` brings in text another member wrote, as a web fetch does: the turn that
+    /// reads it, the history scan of the next turn and the stored reference all count it. The
+    /// same tool's other actions return only what this host wrote and taint nothing.
+    #[test]
+    fn a_room_read_in_the_replayed_rows_taints_every_turn_that_replays_it() {
+        use crate::domain::models::permission::WORK_TOOL_NAME;
+
+        let call = |name: &str, input: serde_json::Value, is_error: bool| {
+            let mut asked = user("");
+            asked.role = MessageRole::Assistant;
+            asked.tool_uses.push(ToolUseMessage {
+                id: "1".into(),
+                name: name.into(),
+                input,
+            });
+            let mut answered = user("");
+            answered.tool_results.push(ToolResultMessage {
+                tool_use_id: "1".into(),
+                content: "x".into(),
+                is_error,
+                images: vec![],
+            });
+            vec![asked, answered, user("go on")]
+        };
+        let read = serde_json::json!({"action": "read", "contribution": "C9b3c"});
+        assert!(rows_hold_room_read(&call(
+            WORK_TOOL_NAME,
+            read.clone(),
+            false
+        )));
+        assert!(!rows_hold_room_read(&call(WORK_TOOL_NAME, read, true)));
+        let take = serde_json::json!({"action": "take", "item": "#4f2a"});
+        assert!(!rows_hold_room_read(&call(WORK_TOOL_NAME, take, false)));
+        assert!(
+            !rows_hold_room_read(&call("WebFetch", serde_json::json!({}), false)),
+            "a web page keeps today's rule"
+        );
+        assert!(!rows_hold_room_read(&[user("go on")]));
+    }
+
+    #[test]
+    fn a_room_read_taints_and_the_other_room_actions_do_not() {
+        use crate::domain::models::permission::WORK_TOOL_NAME;
+
+        let read = serde_json::json!({"action": "read", "contribution": "C9b3c"});
+        assert!(result_taints_context(WORK_TOOL_NAME, &read, false));
+        assert!(
+            !result_taints_context(WORK_TOOL_NAME, &read, true),
+            "a refused read returned nothing"
+        );
+        for action in ["post_item", "take", "contribute"] {
+            let input = serde_json::json!({ "action": action });
+            assert!(
+                !result_taints_context(WORK_TOOL_NAME, &input, false),
+                "{action}"
+            );
+        }
+        assert!(!result_taints_context("Read", &read, false));
+        assert!(!result_taints_context(
+            WORK_TOOL_NAME,
+            &serde_json::json!({}),
+            false
+        ));
+
+        let mut asked = user("");
+        asked.role = MessageRole::Assistant;
+        asked.tool_uses.push(ToolUseMessage {
+            id: "1".into(),
+            name: WORK_TOOL_NAME.into(),
+            input: read,
+        });
+        let mut answered = user("");
+        answered.tool_results.push(ToolResultMessage {
+            tool_use_id: "1".into(),
+            content: "Body of contribution C9b3c".into(),
+            is_error: false,
+            images: vec![],
+        });
+        assert!(rows_hold_foreign_material(&[asked, answered]));
+
+        let request = OffloadRequest {
+            tool_use_id: "1",
+            tool_name: WORK_TOOL_NAME,
+            is_error: false,
+            origin_tainted: true,
+            body: "x",
+        };
+        let receipt = OffloadReceipt::new(
+            &OffloadHandle::from_random([1; 16]),
+            "s",
+            "i",
+            &request,
+            String::new(),
+            vec![],
+            String::new(),
+            0,
+        );
+        assert!(receipt.tainted, "the caller that holds the input marks it");
     }
 }

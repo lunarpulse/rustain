@@ -1,0 +1,245 @@
+{
+  "contributions": [
+    {
+      "author": "mina",
+      "content_hash": "9ef63dbb05c256d2cbcec46581c7ee8b0a7d24bcf98c59d181d0991611afb7ae",
+      "entry": "contribution.parser",
+      "item": "item.parser",
+      "live": true,
+      "product": "patch",
+      "size": 105,
+      "summary": "stop the loop one short",
+      "supersedes": null,
+      "touches": [
+        "src/parser.rs"
+      ]
+    },
+    {
+      "author": "joon",
+      "content_hash": "233ee9c95443018b9a3c8e58c4df892500208fd3967a74cd5588888fe51d4f8f",
+      "entry": "contribution.lexer",
+      "item": "item.lexer",
+      "live": false,
+      "product": "report",
+      "size": 71,
+      "summary": "the lexer drops a token",
+      "supersedes": null,
+      "touches": []
+    },
+    {
+      "author": "joon",
+      "content_hash": "c2c17b45f5ea4aa1e2c868838b19cb30e588eb32c187bbf8f3b604c2d66bce78",
+      "entry": "contribution.lexer.again",
+      "item": "item.lexer",
+      "live": true,
+      "product": "report",
+      "size": 68,
+      "summary": "the lexer drops a token, a better account",
+      "supersedes": "contribution.lexer",
+      "touches": []
+    }
+  ],
+  "creator": "kira",
+  "invites": [
+    {
+      "invitee": "mina",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "joon",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "sam",
+      "inviter": "kira",
+      "state": "joined"
+    }
+  ],
+  "items": [
+    {
+      "discussion": {
+        "closed": {
+          "by": "contribution.parser",
+          "reason": "contribution"
+        }
+      },
+      "domain": "docs",
+      "entry": "item.parser",
+      "opener": "kira",
+      "state": "open",
+      "title": "Fix the parser"
+    },
+    {
+      "discussion": {
+        "closed": {
+          "by": "close.lexer",
+          "reason": "opener"
+        }
+      },
+      "domain": "docs",
+      "entry": "item.lexer",
+      "opener": "kira",
+      "state": {
+        "contributed": {
+          "contribution": "contribution.lexer.again",
+          "holder": "joon"
+        }
+      },
+      "title": "Fix the lexer"
+    },
+    {
+      "discussion": "open",
+      "domain": "docs",
+      "entry": "item.old",
+      "opener": "kira",
+      "state": "open",
+      "title": "Retire the old tokenizer"
+    }
+  ],
+  "mediator": "kira",
+  "members": [
+    {
+      "creator": true,
+      "invited_by": null,
+      "operator_label": "kira",
+      "role": "kira",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "mina",
+      "role": "mina",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "joon",
+      "role": "joon",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "sam",
+      "role": "sam",
+      "state": "removed"
+    }
+  ],
+  "phase": "active",
+  "posts": [
+    {
+      "author": "joon",
+      "status": "valid",
+      "text": "the failing case is on line 40"
+    }
+  ],
+  "restorations": [],
+  "roles": {
+    "joon": "member",
+    "kira": "creator",
+    "mina": "member",
+    "sam": "none"
+  },
+  "statuses": [
+    {
+      "entry": "genesis",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "join.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "join.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "join.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "item.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "item.lexer",
+      "status": "valid"
+    },
+    {
+      "entry": "item.old",
+      "status": "valid"
+    },
+    {
+      "entry": "take.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "take.sam",
+      "status": "valid"
+    },
+    {
+      "entry": "chat.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "proposal.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "keep.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "contribution.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "release.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "take.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "close.lexer",
+      "status": "valid"
+    },
+    {
+      "entry": "contribution.lexer",
+      "status": "valid"
+    },
+    {
+      "entry": "contribution.lexer.again",
+      "status": "valid"
+    },
+    {
+      "entry": "remove.sam",
+      "status": "valid"
+    }
+  ],
+  "summaries": [],
+  "terms": {
+    "cost_micros": null,
+    "name": "Docs room",
+    "tokens": 100000,
+    "topic": "ship the docs"
+  },
+  "version": 5
+}

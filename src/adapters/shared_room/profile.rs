@@ -7,9 +7,10 @@
 //! projection.
 
 use super::object::{
-    Actor, ChatBody, ChatBodyV2, CloseProposalBody, GenesisBody, InviteBody, JoinBody,
-    MediatorBody, ObjectError, RefusedBody, RemoveBody, SummaryBody, TermsBody, UnsignedEntry,
-    WakeBody, check_leave_body, invalid,
+    Actor, ArchiveBody, ChatBody, ChatBodyV2, ChatBodyV5, CloseProposalBody, ContributionBody,
+    CoopBody, DiscussionCloseBody, GenesisBody, InviteBody, ItemBody, JoinBody, MediatorBody,
+    MediatorBodyV5, ObjectError, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody,
+    TakeBody, TermsBody, UnsignedEntry, WakeBody, check_leave_body, invalid,
 };
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -65,6 +66,14 @@ pub const MAX_COVERS: usize = 16;
 pub const MAX_NOTE_BYTES: usize = 100;
 /// A wake entry's reason, in bytes.
 pub const MAX_REASON_BYTES: usize = 64;
+/// An item's domain, in bytes.
+pub const MAX_DOMAIN_BYTES: usize = 40;
+/// An item's title, in bytes.
+pub const MAX_ITEM_TITLE_BYTES: usize = 100;
+/// One path a contribution touches, in bytes.
+pub const MAX_PATH_BYTES: usize = 512;
+/// Entries one contribution may resolve (a profile says whether it may resolve any).
+pub const MAX_RESOLVES: usize = 16;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -81,10 +90,28 @@ pub enum Kind {
     Terms,
     Refused,
     Chat,
+    /// Profile 3: the creator makes a member a co-operator.
+    CoopAppoint,
+    /// Profile 3: the creator takes a co-operator's role back.
+    CoopWithdraw,
+    /// Profile 3: the creator hands the room to a current member and leaves.
+    Succession,
+    /// Profile 3: the creator ends the room's activity.
+    Archive,
     Mediator,
     Summary,
     CloseProposal,
     Wake,
+    /// Profile 5: a piece of work of one domain.
+    Item,
+    /// Profile 5: an agent claims an item.
+    Take,
+    /// Profile 5: the holder's operator gives an item back.
+    Release,
+    /// Profile 5: the marker of a product an agent made for an item.
+    Contribution,
+    /// Profile 5: the opener answers a close proposal, or closes a discussion.
+    DiscussionClose,
 }
 
 impl Kind {
@@ -100,6 +127,10 @@ impl Kind {
                 | Self::Leave
                 | Self::Remove
                 | Self::Terms
+                | Self::CoopAppoint
+                | Self::CoopWithdraw
+                | Self::Succession
+                | Self::Archive
                 | Self::Mediator
         )
     }
@@ -116,10 +147,19 @@ impl Kind {
             Self::Terms => "terms",
             Self::Refused => "refused",
             Self::Chat => "chat",
+            Self::CoopAppoint => "coop_appoint",
+            Self::CoopWithdraw => "coop_withdraw",
+            Self::Succession => "succession",
+            Self::Archive => "archive",
             Self::Mediator => "mediator",
             Self::Summary => "summary",
             Self::CloseProposal => "close_proposal",
             Self::Wake => "wake",
+            Self::Item => "item",
+            Self::Take => "take",
+            Self::Release => "release",
+            Self::Contribution => "contribution",
+            Self::DiscussionClose => "discussion_close",
         }
     }
 }
@@ -154,6 +194,70 @@ const V2_KINDS: &[Kind] = &[
     Kind::Wake,
 ];
 
+/// Version 3 (Story 28.8): version 1 and the room outliving its creator: the creator's
+/// `coop_appoint` and `coop_withdraw`, the `succession` and the `archive`.
+const V3_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
+/// Version 4: everything of versions 2 and 3, the talking room and the room that outlives its
+/// creator, in one room. Rooms are created at it.
+const V4_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+];
+
+/// Version 5 (Story 28.3): everything of version 4, and the work of the room: `item`, `take`,
+/// `release`, `contribution` and `discussion_close`. Its `chat` and `mediator` may name an item.
+const V5_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+    Kind::Item,
+    Kind::Take,
+    Kind::Release,
+    Kind::Contribution,
+    Kind::DiscussionClose,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -163,7 +267,10 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 2;
+    pub const HIGHEST_VERSION: u16 = 5;
+
+    /// Every version this host implements, ascending: what a member declares it can serve.
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -180,14 +287,20 @@ impl Profile {
                 version,
                 kinds: V2_KINDS,
             }),
+            3 => Ok(Self {
+                version,
+                kinds: V3_KINDS,
+            }),
+            4 => Ok(Self {
+                version,
+                kinds: V4_KINDS,
+            }),
+            5 => Ok(Self {
+                version,
+                kinds: V5_KINDS,
+            }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
-    }
-
-    /// Whether this profile has `kind`.
-    #[must_use]
-    pub fn has(&self, kind: Kind) -> bool {
-        self.kinds.contains(&kind)
     }
 
     #[must_use]
@@ -205,6 +318,12 @@ impl Profile {
     #[must_use]
     pub fn max_members(&self) -> usize {
         MAX_MEMBERS
+    }
+
+    /// Whether `kind` is one of this profile's.
+    #[must_use]
+    pub fn has(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
     }
 
     /// The kinds of this profile, and no others.
@@ -299,6 +418,9 @@ impl Profile {
             Kind::Refused => {
                 RefusedBody::from_value(body)?;
             }
+            Kind::Chat if self.has(Kind::Item) => {
+                ChatBodyV5::from_value(body)?;
+            }
             Kind::Chat if self.has(Kind::Mediator) => {
                 ChatBodyV2::from_value(body)?;
             }
@@ -312,7 +434,11 @@ impl Profile {
                 if entry.actor != Actor::Operator {
                     return Err(invalid("actor", "a mediator is named by the operator"));
                 }
-                MediatorBody::from_value(body)?;
+                if self.has(Kind::Item) {
+                    MediatorBodyV5::from_value(body)?;
+                } else {
+                    MediatorBody::from_value(body)?;
+                }
             }
             Kind::Summary => {
                 SummaryBody::from_value(body)?;
@@ -326,7 +452,62 @@ impl Profile {
                 }
                 WakeBody::from_value(body)?;
             }
+            Kind::Item => {
+                ItemBody::from_value(body)?;
+            }
+            Kind::Take => {
+                agent_only(entry)?;
+                TakeBody::from_value(body)?;
+            }
+            Kind::Release => {
+                operator_only(entry)?;
+                ReleaseBody::from_value(body)?;
+            }
+            Kind::Contribution => {
+                agent_only(entry)?;
+                if !ContributionBody::from_value(body)?.resolves.is_empty() {
+                    return Err(invalid("resolves", "nothing is resolved in this profile"));
+                }
+            }
+            Kind::DiscussionClose => {
+                operator_only(entry)?;
+                DiscussionCloseBody::from_value(body)?;
+            }
+            Kind::CoopAppoint | Kind::CoopWithdraw => {
+                operator_only(entry)?;
+                CoopBody::from_value(body)?;
+            }
+            Kind::Succession => {
+                operator_only(entry)?;
+                SuccessionBody::from_value(body)?;
+            }
+            Kind::Archive => {
+                operator_only(entry)?;
+                ArchiveBody::from_value(body)?;
+            }
         }
         Ok(())
+    }
+}
+
+/// The authority kinds of profile 3 are written by the operator, never by the agent.
+fn operator_only(entry: &UnsignedEntry) -> Result<(), ObjectError> {
+    if entry.actor == Actor::Operator {
+        Ok(())
+    } else {
+        Err(invalid(
+            "actor",
+            "an authority entry is written by the operator",
+        ))
+    }
+}
+
+/// A `take` and a `contribution` are written by the agent: the author's host attests that the
+/// agent did it.
+fn agent_only(entry: &UnsignedEntry) -> Result<(), ObjectError> {
+    if entry.actor == Actor::Agent {
+        Ok(())
+    } else {
+        Err(invalid("actor", "this entry is written by the agent"))
     }
 }

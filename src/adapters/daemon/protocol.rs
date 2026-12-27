@@ -89,17 +89,28 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// does not know them; the exact-match version makes the combination fail at the handshake.
 /// Local IPC only: no peer wire changes.
 /// v22 (Story 28.2): `RoomAction` gains `Mediator`, `Share` and `Unshare`, and `Post` carries
-/// the members it names and the entry it answers; the room view carries the names, the
-/// wake evidence, the mediator, the kind of each post and what the operator shares. A v21 peer
-/// on either side does not know them; the exact-match version makes the combination fail at
-/// the handshake. Local IPC only: no peer wire changes.
-/// v23 is reserved for Story 28.8.
+/// the members it names and the entry it answers; the room view carries the names, the wake
+/// evidence, the mediator, the kind of each post and what the operator shares.
+///
+/// v23 (Story 28.8): `RoomAction` gains `Appoint`, `Withdraw` and `LeaveForGood`, and `RoomView`
+/// the room's `phase`, the `restored` members, the `standing` and `unreachable` members of this
+/// host's view, and a co-operator mark on each member. A v21 or v22 peer on either side does not
+/// know them; the exact-match version makes the combination fail at the handshake. Local IPC
+/// only: no peer wire changes.
+///
 /// v24 (Story 26.4): `ClientFrame::ShareAct`, `DaemonFrame::ShareResult` and
 /// `DaemonFrame::ShareReader`, the writer's controls over guest links and what the reader
 /// shows, with their types. A v22 peer on either side does not know them; the exact-match
 /// version makes the combination fail at the handshake. Local IPC only: the peer wire gains
 /// `MessageKind::Share`, which an older build refuses.
-pub const PROTOCOL_VERSION: u32 = 24;
+///
+/// v25 (Story 28.3): `RoomAction` gains `PostItems`, `Release`, `CloseDiscussion`, `Fetch`,
+/// `CancelFetch` and `ReadBody`, and `Mediator` an optional `item`; the answer to `ReadBody`
+/// is the new `RoomBody` frame. `RoomView` gains the room's `items` and `contributions`, and
+/// each post and each void the `item` it is about. A v23 or v24 peer on either side does not
+/// know them; the exact-match version makes the combination fail at the handshake. Local IPC
+/// only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -2082,6 +2093,13 @@ pub enum DaemonFrame {
     /// The answer to a [`ClientFrame::RoomAct`] or [`ClientFrame::GetRoom`], to its connection
     /// alone.
     RoomResult { outcome: RoomOutcome },
+    /// The answer to a `RoomAct` that asked to read a body: the verified body as text, at most
+    /// 64 KiB, and whether it was cut. A refusal is a `RoomResult`.
+    RoomBody {
+        contribution: crate::adapters::shared_room::EntryHash,
+        text: String,
+        truncated: bool,
+    },
     /// The answer to a [`ClientFrame::RoomInvite`], to its connection alone.
     RoomInviteResult { outcome: InviteOutcome },
     /// The answer to a [`ClientFrame::RoomsSwitch`], to its connection alone.
@@ -2094,6 +2112,9 @@ pub enum DaemonFrame {
     /// Pushed to a read-only mirror: how many invites wait for the writer's decision, nothing
     /// else. A peer attachment is sent neither.
     RoomInviteNotice { waiting: usize },
+    /// Pushed to the writer: a sentence this host tells its own operator and no other member
+    /// (a body too large to post). Never part of the record.
+    RoomNotice { text: String },
     /// The answer to a [`ClientFrame::SessionsAct`], to its connection alone.
     SessionsResult { outcome: SessionsOutcome },
     /// The answer to a [`ClientFrame::ShareAct`], to its connection alone.
@@ -2468,9 +2489,8 @@ mod tests {
     use crate::infrastructure::runtime::event_bus::RawEventKind;
 
     #[test]
-    fn the_protocol_version_is_24_and_the_share_frames_round_trip_without_a_secret() {
+    fn the_share_frames_of_protocol_24_round_trip_without_a_secret() {
         use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
-        assert_eq!(PROTOCOL_VERSION, 24);
         let peer = crate::domain::models::PeerId::from_public_key(&[8; 32]).unwrap();
         let link = ShareLink::new(
             peer,

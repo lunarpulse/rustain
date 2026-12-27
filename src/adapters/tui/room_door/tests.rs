@@ -13,8 +13,8 @@ use crate::adapters::daemon::protocol::{
 };
 use crate::adapters::shared_room::{
     CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryKind, InviteDecline,
-    InviteRefusal, InviteVoid, MAX_MEMBERS, MemberStateView, MemberView, PairedPeer, RoomId,
-    SentInviteView, SentState, ViewAudience, VoidView, VoidWhy,
+    InviteRefusal, InviteVoid, MAX_MEMBERS, MemberStateView, MemberView, PairedPeer, PhaseView,
+    RoomId, SentInviteView, SentState, Standing, ViewAudience, VoidView, VoidWhy,
 };
 use crate::domain::clock::MockClock;
 
@@ -50,6 +50,7 @@ fn member(n: u8, name: &str, operator: &str, creator: bool) -> MemberView {
         operator_label: operator.to_owned(),
         own_limit: tokens_budget(60_000),
         creator,
+        coop: false,
         state: MemberStateView::Current,
         introduced_by: (!creator).then(|| peer(1)),
         alias: None,
@@ -72,9 +73,16 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         sent: Vec::new(),
         posts: Vec::new(),
         voids: Vec::new(),
+        phase: PhaseView::Active,
+        restored: Vec::new(),
+        standing: Standing::Normal,
+        unreachable: Vec::new(),
         named_away: 0,
         named: Vec::new(),
         shared: Vec::new(),
+        notice: None,
+        items: Vec::new(),
+        contributions: Vec::new(),
     }
 }
 
@@ -551,6 +559,7 @@ fn the_members_block_says_where_each_invite_stands_in_its_own_words() {
         by: None,
         agent_name: None,
         operator_label: None,
+        item: None,
     }];
     let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
     door.on_key(RoomCmd::Members);
@@ -889,6 +898,7 @@ fn post(n: u8, author: u8, minute: u64, text: &str) -> PostView {
         names: Vec::new(),
         reply_to: None,
         kind: PostKind::Chat,
+        item: None,
     }
 }
 
@@ -1609,6 +1619,7 @@ fn a_creator_reads_each_refused_post_with_its_sender_and_the_reason() {
         author: peer(9),
         why: VoidWhy::NotAMember,
         by: None,
+        item: None,
         agent_name: Some("qa".to_owned()),
         operator_label: Some("Sam".to_owned()),
     }];

@@ -1231,6 +1231,22 @@ async fn run_turn_body(
     let route_taint = turn_origin.provenance() == ProvenanceTag::SelfOriginated;
     let mut foreign_taint = context_tainted || (route_taint && own_wake_lineage.is_none());
     let mut context_tainted = context_tainted || route_taint;
+    // The wake of the operator's own task is the one turn that starts clean by itself, so it is
+    // the one that must read what its history already holds: a page fetched or a block
+    // delivered earlier is in this request. Every other turn keeps its own rule.
+    if own_wake_lineage.is_some()
+        && !foreign_taint
+        && crate::domain::models::tool_output::rows_hold_foreign_material(&messages)
+    {
+        foreign_taint = true;
+        context_tainted = true;
+    }
+    // A room's body that is still in the replayed rows (typed turn, goal loop, any turn after the
+    // one that read it) makes this turn foreign too, until the result has left the history.
+    if !foreign_taint && crate::domain::models::tool_output::rows_hold_room_read(&messages) {
+        foreign_taint = true;
+        context_tainted = true;
+    }
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
     if !foreign_taint && storage.tool_output_threshold().is_some() {
@@ -2572,6 +2588,7 @@ async fn run_turn_body(
                                     ToolCall::Success { request, result, .. }
                                         if crate::domain::models::tool_output::result_taints_context(
                                             &request.tool_name,
+                                            &request.input,
                                             result.is_error,
                                         )
                                 )

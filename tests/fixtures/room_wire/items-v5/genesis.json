@@ -1,0 +1,18 @@
+{
+  "author": "kira",
+  "domain": "rustain.room.entry.",
+  "domain_separator_hex": "01",
+  "entry_hash": "a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442",
+  "first_reference": {
+    "entry": "invite.mina",
+    "prev_hex": "a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442",
+    "room_hex": "a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442"
+  },
+  "preimage_hex": "7275737461696e2e726f6f6d2e656e7472792e0100000000000002187b226163746f72223a226f70657261746f72222c2261745f6d73223a313730303030303030303030302c22617574686f72223a223132323031306261363832633861643133353133393731653862353638383161616238626437303262623830373739366563613831393332633733356139346436653664222c22626f6479223a7b22627564676574223a7b22636f73745f6d6963726f73223a6e756c6c2c22746f6b656e73223a3130303030307d2c2263726561746f72223a7b226167656e745f6e616d65223a226b6972612d6167656e74222c22646f6d61696e223a22646f6373222c22686f6d655f72656c6179223a6e756c6c2c226f70657261746f725f6c6162656c223a226b697261222c226f776e5f6c696d6974223a7b22636f73745f6d6963726f73223a6e756c6c2c22746f6b656e73223a353030307d2c22737570706f727465645f76657273696f6e73223a5b312c355d7d2c226e616d65223a22446f637320726f6f6d222c22746f706963223a22736869702074686520646f6373227d2c2264657073223a5b5d2c226b6579223a22304571794d6e5172744b7336453269395268586b3574416953726361415775766853436a4d736c33687a63222c226b696e64223a2267656e65736973222c226d656d62657273686970223a6e756c6c2c2270726576223a6e756c6c2c22726f6f6d223a6e756c6c2c22736571223a302c22736967223a6e756c6c2c2276223a357d",
+  "public_key": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+  "room_id": "a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442",
+  "signature": "WG8ljJ5ygR0h14NFex5eMCmysfenuIwkBLqhBnsVsW9mxcTgYcAjdFk8x0qv1i_9PMbUXAZvvxiVZTDCDYIZDQ",
+  "signed_bytes": "{\"actor\":\"operator\",\"at_ms\":1700000000000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"budget\":{\"cost_micros\":null,\"tokens\":100000},\"creator\":{\"agent_name\":\"kira-agent\",\"domain\":\"docs\",\"home_relay\":null,\"operator_label\":\"kira\",\"own_limit\":{\"cost_micros\":null,\"tokens\":5000},\"supported_versions\":[1,5]},\"name\":\"Docs room\",\"topic\":\"ship the docs\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"genesis\",\"membership\":null,\"prev\":null,\"room\":null,\"seq\":0,\"sig\":\"WG8ljJ5ygR0h14NFex5eMCmysfenuIwkBLqhBnsVsW9mxcTgYcAjdFk8x0qv1i_9PMbUXAZvvxiVZTDCDYIZDQ\",\"v\":5}",
+  "unsigned_canonical": "{\"actor\":\"operator\",\"at_ms\":1700000000000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"budget\":{\"cost_micros\":null,\"tokens\":100000},\"creator\":{\"agent_name\":\"kira-agent\",\"domain\":\"docs\",\"home_relay\":null,\"operator_label\":\"kira\",\"own_limit\":{\"cost_micros\":null,\"tokens\":5000},\"supported_versions\":[1,5]},\"name\":\"Docs room\",\"topic\":\"ship the docs\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"genesis\",\"membership\":null,\"prev\":null,\"room\":null,\"seq\":0,\"sig\":null,\"v\":5}",
+  "version": 5
+}

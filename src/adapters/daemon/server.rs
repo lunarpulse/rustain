@@ -619,10 +619,12 @@ impl TeamSendTestHooks {
             | DaemonFrame::HeldPeerMessages { .. }
             | DaemonFrame::CreateRoomResult { .. }
             | DaemonFrame::RoomResult { .. }
+            | DaemonFrame::RoomBody { .. }
             | DaemonFrame::RoomInviteResult { .. }
             | DaemonFrame::RoomsSwitchResult { .. }
             | DaemonFrame::RoomInvites { .. }
             | DaemonFrame::RoomInviteNotice { .. }
+            | DaemonFrame::RoomNotice { .. }
             | DaemonFrame::SessionsResult { .. }
             | DaemonFrame::ShareResult { .. }
             | DaemonFrame::ShareReader { .. }
@@ -13413,7 +13415,7 @@ mod tests {
             Some(DaemonFrame::Error(ProtocolError::VersionMismatch { daemon, client })) => {
                 assert_eq!(daemon, PROTOCOL_VERSION);
                 assert_eq!(client, 15);
-                assert_eq!(daemon, 24);
+                assert_eq!(daemon, 25);
             }
             other => panic!("expected VersionMismatch error, got {other:?}"),
         }

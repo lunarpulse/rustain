@@ -46,6 +46,8 @@ struct Holder {
     refuse_offers: std::sync::atomic::AtomicBool,
     /// Wait this long (milliseconds) before taking an `Offer`, as a slow link does.
     offer_delay_ms: std::sync::atomic::AtomicU64,
+    /// How many `Offer`s the door has begun to take.
+    offers_begun: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
@@ -56,6 +58,7 @@ impl ShareDoor for Holder {
     async fn handle(&self, _: &PeerId, frame: ShareFrame) -> ShareReply {
         use std::sync::atomic::Ordering::SeqCst;
         if matches!(frame.op, ShareOp::Offer(_)) {
+            self.offers_begun.fetch_add(1, SeqCst);
             let wait = self.offer_delay_ms.load(SeqCst);
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -92,6 +95,7 @@ async fn dialogs() -> Fixture {
             seen: Mutex::new(Vec::new()),
             refuse_offers: false.into(),
             offer_delay_ms: 0.into(),
+            offers_begun: 0.into(),
         });
         net.doors
             .lock()
@@ -877,6 +881,10 @@ async fn an_offer_is_never_overtaken_by_its_withdrawal_and_the_counts_end_on_the
     // A slow link takes the offer late; the call is decided before it did.
     rig.doors[&HOLDER].offer_delay_ms.store(150, SeqCst);
     let (id, _rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    // The slow link has begun to take the offer when the call is decided.
+    while rig.doors[&HOLDER].offers_begun.load(SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         rig.runtime
             .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
@@ -1118,7 +1126,17 @@ async fn a_question_that_was_closed_while_the_hook_waited_is_not_announced() {
     // the roster read waits on the issuer's lock, which the test holds.
     let (asked, _rx) = question("t-gone", two_choices());
     let (request, pending) = inner.offer_question(asked, holders).unwrap();
-    let guard = inner.issuer.lock();
+    let (locked_tx, locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let blocker = std::thread::spawn({
+        let inner = Arc::clone(inner);
+        move || {
+            let _issuer = inner.issuer.lock();
+            let _ = locked_tx.send(());
+            let _ = released.recv();
+        }
+    });
+    locked.recv().expect("the issuer's lock is held");
     let settling = tokio::spawn({
         let inner = Arc::clone(inner);
         async move { inner.settle_question(request, pending).await }
@@ -1139,7 +1157,8 @@ async fn a_question_that_was_closed_while_the_hook_waited_is_not_announced() {
         )
         .await;
     assert_eq!(reply, ShareReply::Accepted);
-    drop(guard);
+    release.send(()).expect("the blocker is waiting");
+    blocker.join().expect("the blocker ends");
     assert_eq!(
         settling.await.unwrap(),
         None,

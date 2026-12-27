@@ -1,0 +1,494 @@
+{
+  "races": [
+    {
+      "concurrent": [
+        {
+          "author": "mina",
+          "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000100000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"item\":\"774aabe27250f8e8f4a943b1a1545bf38bec4c90828f05488801ace4e7389a8c\"},\"deps\":[\"55f3b97b1877dade35578de3fc269930e76417cf644160086b4339d85bc23813\"],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"take\",\"membership\":\"76b5a381992d34a88850dae8ccd00662aec65159e4d02cfe8e05d37867a03267\",\"prev\":\"f0087943f4e8106d5e5ad675b9d268f422304bd7465a20da81f0ceb7284f20b0\",\"room\":\"a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442\",\"seq\":1,\"sig\":\"SMd60AqT-xDNKTIzcrR8gmhlhLhK-FbUnxlXFssSQ4GslmT3YrF1R8zBQWl4QlAoH6RJpigIDx86ygPUaPgtCQ\",\"v\":5}",
+          "hash": "d1faf522ec00aac1c8f079c9772154d86f32344c88e1a46f9fac310973a0141a",
+          "kind": "take",
+          "label": "take.lexer.mina"
+        },
+        {
+          "author": "joon",
+          "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000100000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"item\":\"774aabe27250f8e8f4a943b1a1545bf38bec4c90828f05488801ace4e7389a8c\"},\"deps\":[\"55f3b97b1877dade35578de3fc269930e76417cf644160086b4339d85bc23813\",\"bc92f98a3c392b443973938fc9f88c1f73a8736c0065906abd98131809c389a5\",\"f0087943f4e8106d5e5ad675b9d268f422304bd7465a20da81f0ceb7284f20b0\",\"fb82464ffa01c58e8d4747a267b7bf85afc384d78f6c4305edff330b8bf403bc\"],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"take\",\"membership\":\"fb82464ffa01c58e8d4747a267b7bf85afc384d78f6c4305edff330b8bf403bc\",\"prev\":null,\"room\":\"a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442\",\"seq\":0,\"sig\":\"n1bDxb1DVxKrU6VKDNK7TmlnUnAXMDyNvejOUbzo9jvWh-Rra2eZspXfLlHuPKtyXTrE92ud--bJNPs0JPZUDg\",\"v\":5}",
+          "hash": "dbb672b748331bcfc2da3426851de3c8f47c0e7c9f792bb3ad5f38e394472b92",
+          "kind": "take",
+          "label": "take.lexer.joon"
+        }
+      ],
+      "name": "concurrent_takes",
+      "orders": [
+        [
+          "take.lexer.mina",
+          "take.lexer.joon"
+        ],
+        [
+          "take.lexer.joon",
+          "take.lexer.mina"
+        ]
+      ],
+      "prefix": [
+        "genesis",
+        "invite.mina",
+        "join.mina",
+        "invite.joon",
+        "join.joon",
+        "invite.sam",
+        "join.sam",
+        "item.parser",
+        "item.lexer",
+        "item.old",
+        "take.mina",
+        "take.sam"
+      ],
+      "projection": {
+        "contributions": [],
+        "creator": "kira",
+        "invites": [
+          {
+            "invitee": "mina",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "joon",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "sam",
+            "inviter": "kira",
+            "state": "joined"
+          }
+        ],
+        "items": [
+          {
+            "discussion": "open",
+            "domain": "docs",
+            "entry": "item.parser",
+            "opener": "kira",
+            "state": {
+              "taken": {
+                "holder": "mina",
+                "take": "take.mina"
+              }
+            },
+            "title": "Fix the parser"
+          },
+          {
+            "discussion": "open",
+            "domain": "docs",
+            "entry": "item.lexer",
+            "opener": "kira",
+            "state": {
+              "taken": {
+                "holder": "mina",
+                "take": "take.lexer.mina"
+              }
+            },
+            "title": "Fix the lexer"
+          },
+          {
+            "discussion": "open",
+            "domain": "docs",
+            "entry": "item.old",
+            "opener": "kira",
+            "state": {
+              "taken": {
+                "holder": "sam",
+                "take": "take.sam"
+              }
+            },
+            "title": "Retire the old tokenizer"
+          }
+        ],
+        "mediator": "kira",
+        "members": [
+          {
+            "creator": true,
+            "invited_by": null,
+            "operator_label": "kira",
+            "role": "kira",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "mina",
+            "role": "mina",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "joon",
+            "role": "joon",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "sam",
+            "role": "sam",
+            "state": "current"
+          }
+        ],
+        "phase": "active",
+        "posts": [],
+        "restorations": [],
+        "roles": {
+          "joon": "member",
+          "kira": "creator",
+          "mina": "member",
+          "sam": "member"
+        },
+        "statuses": [
+          {
+            "entry": "genesis",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "join.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "join.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "join.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "item.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "item.lexer",
+            "status": "valid"
+          },
+          {
+            "entry": "item.old",
+            "status": "valid"
+          },
+          {
+            "entry": "take.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "take.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "take.lexer.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "take.lexer.joon",
+            "status": "void:TakeLost { winner: EntryHash(d1faf522ec00aac1c8f079c9772154d86f32344c88e1a46f9fac310973a0141a) }"
+          }
+        ],
+        "summaries": [],
+        "terms": {
+          "cost_micros": null,
+          "name": "Docs room",
+          "tokens": 100000,
+          "topic": "ship the docs"
+        },
+        "version": 5
+      }
+    },
+    {
+      "concurrent": [
+        {
+          "author": "kira",
+          "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000100000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"item\":\"774aabe27250f8e8f4a943b1a1545bf38bec4c90828f05488801ace4e7389a8c\",\"kept\":false,\"proposal\":null},\"deps\":[\"3296b6e15c26394843be1a11c8b7a5232e330b0a9b889d6754865ce35eb898e1\",\"b3378fffd1f10dcb5c6017cc0a8dea214ec08c923e3b26cd56162ac03312dad3\"],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"discussion_close\",\"membership\":\"a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442\",\"prev\":\"e77366b43a1f1f1c5d221faa5f7dfe67eee7c891b06ff37c2dba1c3399397a02\",\"room\":\"a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442\",\"seq\":12,\"sig\":\"-aC7BWHDyXID6H0dGgGOUg2COabWEy3Ubd_HKuLiUAnfw8uT1PIBRmR8nPF_o5CcysGffIsnaydKu-AEppWqBw\",\"v\":5}",
+          "hash": "215341fcfd22ed37e276ad06939961970dc0ae98373f5e72e8839cff5d17f3af",
+          "kind": "discussionclose",
+          "label": "close.lexer.race"
+        },
+        {
+          "author": "joon",
+          "bytes": "{\"actor\":\"agent\",\"at_ms\":1700000100000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"content_hash\":\"233ee9c95443018b9a3c8e58c4df892500208fd3967a74cd5588888fe51d4f8f\",\"item\":\"774aabe27250f8e8f4a943b1a1545bf38bec4c90828f05488801ace4e7389a8c\",\"product\":\"report\",\"repo\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"resolves\":[],\"size\":71,\"summary\":\"the lexer drops a token\",\"supersedes\":null,\"touches\":[]},\"deps\":[],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"contribution\",\"membership\":\"fb82464ffa01c58e8d4747a267b7bf85afc384d78f6c4305edff330b8bf403bc\",\"prev\":\"3296b6e15c26394843be1a11c8b7a5232e330b0a9b889d6754865ce35eb898e1\",\"room\":\"a425e8fccd47f6cdc562edd00261ff57bd2d4385ee9bb189169920b5dbf1f442\",\"seq\":2,\"sig\":\"W_3GF3hyu4Mqgb2-_tQIxDKSViee6RB9SHfaLS5XZxGIjJu7cyaSWhqr2FaWOMFud083hs5nJRIQNcqQQzi3Ag\",\"v\":5}",
+          "hash": "9746075a296a6a8df619b37085ec706de0775c9af79a851928c863ccbfc0d48f",
+          "kind": "contribution",
+          "label": "contribution.lexer.race"
+        }
+      ],
+      "name": "close_against_contribution",
+      "orders": [
+        [
+          "close.lexer.race",
+          "contribution.lexer.race"
+        ],
+        [
+          "contribution.lexer.race",
+          "close.lexer.race"
+        ]
+      ],
+      "prefix": [
+        "genesis",
+        "invite.mina",
+        "join.mina",
+        "invite.joon",
+        "join.joon",
+        "invite.sam",
+        "join.sam",
+        "item.parser",
+        "item.lexer",
+        "item.old",
+        "take.mina",
+        "take.sam",
+        "chat.parser",
+        "proposal.parser",
+        "keep.parser",
+        "contribution.parser",
+        "release.parser",
+        "take.joon"
+      ],
+      "projection": {
+        "contributions": [
+          {
+            "author": "mina",
+            "content_hash": "9ef63dbb05c256d2cbcec46581c7ee8b0a7d24bcf98c59d181d0991611afb7ae",
+            "entry": "contribution.parser",
+            "item": "item.parser",
+            "live": true,
+            "product": "patch",
+            "size": 105,
+            "summary": "stop the loop one short",
+            "supersedes": null,
+            "touches": [
+              "src/parser.rs"
+            ]
+          },
+          {
+            "author": "joon",
+            "content_hash": "233ee9c95443018b9a3c8e58c4df892500208fd3967a74cd5588888fe51d4f8f",
+            "entry": "contribution.lexer.race",
+            "item": "item.lexer",
+            "live": true,
+            "product": "report",
+            "size": 71,
+            "summary": "the lexer drops a token",
+            "supersedes": null,
+            "touches": []
+          }
+        ],
+        "creator": "kira",
+        "invites": [
+          {
+            "invitee": "mina",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "joon",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "sam",
+            "inviter": "kira",
+            "state": "joined"
+          }
+        ],
+        "items": [
+          {
+            "discussion": {
+              "closed": {
+                "by": "contribution.parser",
+                "reason": "contribution"
+              }
+            },
+            "domain": "docs",
+            "entry": "item.parser",
+            "opener": "kira",
+            "state": "open",
+            "title": "Fix the parser"
+          },
+          {
+            "discussion": {
+              "closed": {
+                "by": "close.lexer.race",
+                "reason": "opener"
+              }
+            },
+            "domain": "docs",
+            "entry": "item.lexer",
+            "opener": "kira",
+            "state": {
+              "contributed": {
+                "contribution": "contribution.lexer.race",
+                "holder": "joon"
+              }
+            },
+            "title": "Fix the lexer"
+          },
+          {
+            "discussion": "open",
+            "domain": "docs",
+            "entry": "item.old",
+            "opener": "kira",
+            "state": {
+              "taken": {
+                "holder": "sam",
+                "take": "take.sam"
+              }
+            },
+            "title": "Retire the old tokenizer"
+          }
+        ],
+        "mediator": "kira",
+        "members": [
+          {
+            "creator": true,
+            "invited_by": null,
+            "operator_label": "kira",
+            "role": "kira",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "mina",
+            "role": "mina",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "joon",
+            "role": "joon",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "sam",
+            "role": "sam",
+            "state": "current"
+          }
+        ],
+        "phase": "active",
+        "posts": [
+          {
+            "author": "joon",
+            "status": "valid",
+            "text": "the failing case is on line 40"
+          }
+        ],
+        "restorations": [],
+        "roles": {
+          "joon": "member",
+          "kira": "creator",
+          "mina": "member",
+          "sam": "member"
+        },
+        "statuses": [
+          {
+            "entry": "genesis",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "join.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "join.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "join.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "item.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "item.lexer",
+            "status": "valid"
+          },
+          {
+            "entry": "item.old",
+            "status": "valid"
+          },
+          {
+            "entry": "take.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "take.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "chat.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "proposal.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "keep.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "contribution.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "release.parser",
+            "status": "valid"
+          },
+          {
+            "entry": "take.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "close.lexer.race",
+            "status": "valid"
+          },
+          {
+            "entry": "contribution.lexer.race",
+            "status": "valid"
+          }
+        ],
+        "summaries": [],
+        "terms": {
+          "cost_micros": null,
+          "name": "Docs room",
+          "tokens": 100000,
+          "topic": "ship the docs"
+        },
+        "version": 5
+      }
+    }
+  ]
+}

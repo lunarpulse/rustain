@@ -84,6 +84,8 @@ pub struct DaemonCore {
     /// Story 28.2: the room tool, once the daemon holds rooms. Attached like the conversation
     /// tool, whichever of the runtime build and the binding comes second.
     room_tool: std::sync::OnceLock<Arc<crate::adapters::shared_room::RoomTool>>,
+    /// Story 28.3: the room's work tool, attached the same way.
+    work_tool: std::sync::OnceLock<Arc<crate::adapters::shared_room::WorkTool>>,
     /// Hook admission gate shared with every runtime the factory builds (2br).
     hook_gate: crate::infrastructure::hooks::HookGate,
     factory: TurnRuntimeFactory,
@@ -119,6 +121,7 @@ impl DaemonCore {
             runtime: OnceCell::new(),
             conversation_tool: std::sync::OnceLock::new(),
             room_tool: std::sync::OnceLock::new(),
+            work_tool: std::sync::OnceLock::new(),
             hook_gate: Default::default(),
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
@@ -157,6 +160,7 @@ impl DaemonCore {
         // attached here, before any turn can list tools.
         self.attach_conversation_tool(rt);
         self.attach_room_tool(rt);
+        self.attach_work_tool(rt);
         Ok(rt.clone())
     }
 
@@ -192,6 +196,26 @@ impl DaemonCore {
             self.attach_room_tool(runtime);
         }
         first
+    }
+
+    /// Make `room_work` visible to the model: advertised and executable only once bound. Once.
+    pub fn bind_work_tool(&self, tool: Arc<crate::adapters::shared_room::WorkTool>) -> bool {
+        let first = self.work_tool.set(tool).is_ok();
+        if let Some(runtime) = self.runtime.get() {
+            self.attach_work_tool(runtime);
+        }
+        first
+    }
+
+    fn attach_work_tool(&self, runtime: &DaemonTurnRuntime) {
+        if let Some(tool) = self.work_tool.get()
+            && let Some(composite) = runtime
+                .tools
+                .as_any()
+                .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+        {
+            let _ = composite.set_work_tool(Arc::clone(tool));
+        }
     }
 
     fn attach_room_tool(&self, runtime: &DaemonTurnRuntime) {

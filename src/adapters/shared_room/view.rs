@@ -13,18 +13,24 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::act::PairedPeer;
+use super::act_items::body_item;
 use super::evidence::{RecordOutcome, record_outcome};
 use super::fold::{
-    EntryStatus, InviteState, MemberState, Projection, VerifiedSet, VoidReason, fold,
+    DiscussionState, EntryStatus, InviteState, ItemState, MemberState, Phase, Projection, Role,
+    VerifiedSet, VoidReason, fold,
 };
+use super::labels::{contribution_labels, item_labels};
 use super::object::{
-    Actor, Budget, CloseProposalBody, EntryHash, RefusalReason, RoomId, SummaryBody, VerifiedEntry,
-    WakeBody, WakeClass,
+    Actor, Budget, CloseProposalBody, DiscussionCloseBody, EntryHash, RefusalReason, RoomId,
+    SummaryBody, VerifiedEntry, WakeBody, WakeClass,
 };
+use super::presence::{Presence, Standing, standing, unreachable_members};
+use super::product::Product;
 use super::profile::{Kind, Profile};
 use super::wire::{ChangedTerms, Terms};
 use super::{ReceivedInvite, ReceivedState, SentState};
@@ -64,7 +70,11 @@ pub struct MemberView {
     pub domain: String,
     pub operator_label: String,
     pub own_limit: Budget,
+    /// Holds creator authority now: the genesis author until a succession, then the successor.
     pub creator: bool,
+    /// Holds the co-operator role now.
+    #[serde(default)]
+    pub coop: bool,
     /// This member's agent is the room's mediator (always false in a room whose profile has
     /// no mediator).
     #[serde(default)]
@@ -78,6 +88,40 @@ pub struct MemberView {
     pub state: MemberStateView,
     /// Who invited this member ("introduced by"); the creator has none.
     pub introduced_by: Option<PeerId>,
+}
+
+/// Where the room stands as a whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PhaseView {
+    #[default]
+    Active,
+    /// The creator left with no successor: the copy is read-only.
+    Archived { entry: EntryHash },
+    /// No member holds a place.
+    Ended,
+}
+
+impl From<Phase> for PhaseView {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Active => Self::Active,
+            Phase::Archived { entry } => Self::Archived { entry },
+            Phase::Ended => Self::Ended,
+        }
+    }
+}
+
+/// A removal that stands void because the co-operator that signed it was withdrawn at the same
+/// time: the member is back (the `Restored` line).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredView {
+    pub member: PeerId,
+    pub removal: EntryHash,
+    pub removed_by: PeerId,
+    /// The withdrawal that voided the removal.
+    pub withdrawal: EntryHash,
 }
 
 /// An invite that is still open.
@@ -334,6 +378,9 @@ pub enum PostKind {
     Summary,
     /// A mediator's proposal to close a discussion: closes nothing.
     Proposal,
+    /// The opener's answer to a proposal, or the opener closing a discussion unasked: the text
+    /// is `closed` or `kept` (the discussion was kept open).
+    Answer,
 }
 
 /// One valid post: who wrote it, as whom, and where each other member's record stands.
@@ -359,6 +406,88 @@ pub struct PostView {
     pub reply_to: Option<EntryHash>,
     #[serde(default)]
     pub kind: PostKind,
+    /// The item whose discussion this message belongs to, if it was written in one.
+    #[serde(default)]
+    pub item: Option<EntryHash>,
+}
+
+/// Whether an item waits, is held, or has its contribution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ItemStateView {
+    #[default]
+    Open,
+    Taken,
+    Contributed,
+}
+
+/// Whether an item's discussion still takes messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscussionView {
+    #[default]
+    Open,
+    Closed,
+}
+
+/// One item of the room as the Work block shows it. The domain and the title are what the
+/// item's author wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemView {
+    pub entry: EntryHash,
+    /// `#` and the first hex digits of the entry hash, as many as it takes to be unique here.
+    pub label: String,
+    pub domain: String,
+    pub title: String,
+    pub state: ItemStateView,
+    pub holder: Option<PeerId>,
+    pub discussion: DiscussionView,
+    /// Who opened the item: the author of the `item` entry.
+    pub opener: PeerId,
+    /// The member whose agent is the mediator of this item: the room's, unless one was named
+    /// for the item alone.
+    pub mediator: PeerId,
+}
+
+/// Where the body of a contribution stands on this host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BodyState {
+    #[default]
+    NotFetched,
+    Fetching,
+    /// Held here and equal to the hash the marker names.
+    Matches,
+    /// The producer could not be reached, or did not serve it.
+    Unavailable,
+    /// A kind of body this surface cannot show.
+    Unsupported,
+    /// What arrived did not match the marker; nothing of it is kept.
+    Mismatch,
+}
+
+/// One contribution: the marker an author posted for a body, never the body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionView {
+    pub entry: EntryHash,
+    pub at_ms: u64,
+    /// `C` and the first hex digits of the entry hash.
+    pub label: String,
+    pub item: EntryHash,
+    pub item_label: String,
+    pub author: PeerId,
+    pub summary: String,
+    pub size: u64,
+    pub product: Product,
+    pub body: BodyState,
+    /// This contribution replaces an earlier one.
+    pub later: bool,
+    /// Not set in this version: nothing conflicts before bundles.
+    pub conflicting: bool,
+    /// A later contribution replaced this one.
+    pub earlier: bool,
 }
 
 /// The kind of a room entry.
@@ -373,10 +502,19 @@ pub enum EntryKind {
     Terms,
     Refused,
     Chat,
+    CoopAppoint,
+    CoopWithdraw,
+    Succession,
+    Archive,
     Mediator,
     Summary,
     CloseProposal,
     Wake,
+    Item,
+    Take,
+    Release,
+    Contribution,
+    DiscussionClose,
 }
 
 impl From<Kind> for EntryKind {
@@ -390,10 +528,19 @@ impl From<Kind> for EntryKind {
             Kind::Terms => Self::Terms,
             Kind::Refused => Self::Refused,
             Kind::Chat => Self::Chat,
+            Kind::CoopAppoint => Self::CoopAppoint,
+            Kind::CoopWithdraw => Self::CoopWithdraw,
+            Kind::Succession => Self::Succession,
+            Kind::Archive => Self::Archive,
             Kind::Mediator => Self::Mediator,
             Kind::Summary => Self::Summary,
             Kind::CloseProposal => Self::CloseProposal,
             Kind::Wake => Self::Wake,
+            Kind::Item => Self::Item,
+            Kind::Take => Self::Take,
+            Kind::Release => Self::Release,
+            Kind::Contribution => Self::Contribution,
+            Kind::DiscussionClose => Self::DiscussionClose,
         }
     }
 }
@@ -422,6 +569,14 @@ pub enum VoidWhy {
     RoomFull,
     /// The room has used every membership it can ever have.
     TooManyMemberships,
+    /// The co-operator's role was withdrawn before, or at the same time as, the entry.
+    CoopWithdrawn,
+    /// The author's authority passed to a successor before, or at the same time as, the entry.
+    Succeeded,
+    /// The room was archived before, or at the same time as, the entry.
+    Archived,
+    /// The successor named is not a current member.
+    NotSuccessor,
     /// An agent's chat that answers no naming and does not come from the mediator.
     Unaddressed,
     /// A `mediator`, `summary` or proposal from someone who may not write it.
@@ -432,6 +587,28 @@ pub enum VoidWhy {
     UnknownDiscussion,
     /// More `wake` entries about one naming than a member may write.
     WakeExcess,
+    /// A take by a member whose declared domain is not the item's.
+    WrongDomain,
+    /// A release or contribution by someone who does not hold the item.
+    NotHolder,
+    /// A take that lost to the earlier one named.
+    TakeLost {
+        winner: EntryHash,
+    },
+    /// A take after the winner of its epoch was fixed.
+    TakeAfterWinner,
+    /// A message in a discussion that was already closed.
+    DiscussionClosed,
+    /// An entry about an item that is no item of this room.
+    UnknownItem,
+    /// A position by a member nobody named in the item's discussion.
+    NotNamedHere,
+    /// A contribution whose marker does not match the product it names.
+    ProductMismatch,
+    /// A contribution that supersedes nothing of the same item and author.
+    BadSupersedes,
+    /// A discussion close by anyone but the item's opener.
+    NotOpener,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -455,11 +632,25 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::AcceptanceMismatch => Self::AcceptanceMismatch,
             VoidReason::RoomFull => Self::RoomFull,
             VoidReason::TooManyMemberships => Self::TooManyMemberships,
+            VoidReason::CoopWithdrawn => Self::CoopWithdrawn,
+            VoidReason::Succeeded => Self::Succeeded,
+            VoidReason::Archived => Self::Archived,
+            VoidReason::NotSuccessor => Self::NotSuccessor,
             VoidReason::Unaddressed => Self::Unaddressed,
             VoidReason::NotMediator => Self::NotMediator,
             VoidReason::UnknownReply => Self::UnknownReply,
             VoidReason::UnknownDiscussion => Self::UnknownDiscussion,
             VoidReason::WakeExcess => Self::WakeExcess,
+            VoidReason::WrongDomain => Self::WrongDomain,
+            VoidReason::NotHolder => Self::NotHolder,
+            VoidReason::TakeLost { winner } => Self::TakeLost { winner },
+            VoidReason::TakeAfterWinner => Self::TakeAfterWinner,
+            VoidReason::DiscussionClosed => Self::DiscussionClosed,
+            VoidReason::UnknownItem => Self::UnknownItem,
+            VoidReason::NotNamedHere => Self::NotNamedHere,
+            VoidReason::ProductMismatch => Self::ProductMismatch,
+            VoidReason::BadSupersedes => Self::BadSupersedes,
+            VoidReason::NotOpener => Self::NotOpener,
         }
     }
 }
@@ -481,6 +672,9 @@ pub struct VoidView {
     pub why: VoidWhy,
     /// The entry that voided it, when there is one.
     pub by: Option<EntryHash>,
+    /// The item the entry was about, when its body names one.
+    #[serde(default)]
+    pub item: Option<EntryHash>,
 }
 
 /// A room as a surface sees it.
@@ -505,6 +699,19 @@ pub struct RoomView {
     pub sent: Vec<SentInviteView>,
     pub posts: Vec<PostView>,
     pub voids: Vec<VoidView>,
+    /// Whether the room is active, archived or ended.
+    #[serde(default)]
+    pub phase: PhaseView,
+    /// Members whose removal was voided by a concurrent withdrawal.
+    #[serde(default)]
+    pub restored: Vec<RestoredView>,
+    /// The room's attendance as this host sees it: normal, acting for an absent creator, or
+    /// unattended. Local observation only (see `presence`); never part of the record.
+    #[serde(default)]
+    pub standing: Standing,
+    /// The current members this host cannot reach now; empty until it has watched them fail.
+    #[serde(default)]
+    pub unreachable: Vec<PeerId>,
     /// Messages by other members that name this host's agent and have no `wake` entry of
     /// this host: what a returning operator is told it was not woken for. The surface keeps
     /// only the ones it has not yet shown.
@@ -518,6 +725,16 @@ pub struct RoomView {
     /// writer's view by the host; empty in a projection.
     #[serde(default)]
     pub shared: Vec<EntryHash>,
+    /// What this host's own operator is told and no other member is: a body that was too large
+    /// to post. Host-local, never a record fact, and only for a minute; filled by the host.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The room's items, in the order they were posted.
+    #[serde(default)]
+    pub items: Vec<ItemView>,
+    /// The contributions of the room, in the order they were posted.
+    #[serde(default)]
+    pub contributions: Vec<ContributionView>,
 }
 
 /// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
@@ -543,6 +760,83 @@ fn wake_classes(
         .into_iter()
         .map(|(key, (_, class))| (key, class))
         .collect()
+}
+
+/// The items and the contributions of the room, labelled over the entries this host holds.
+fn items_of(
+    set: &VerifiedSet,
+    projection: &Projection,
+    you: &PeerId,
+) -> (Vec<ItemView>, Vec<ContributionView>) {
+    let held_items: BTreeSet<EntryHash> =
+        projection.items().iter().map(|item| item.entry).collect();
+    let item_names = item_labels(&held_items);
+    let items = projection
+        .items()
+        .iter()
+        .map(|item| {
+            let (state, holder) = match &item.state {
+                ItemState::Open => (ItemStateView::Open, None),
+                ItemState::Taken { holder, .. } => (ItemStateView::Taken, Some(holder.clone())),
+                ItemState::Contributed { holder, .. } => {
+                    (ItemStateView::Contributed, Some(holder.clone()))
+                }
+            };
+            ItemView {
+                entry: item.entry,
+                label: item_names.get(&item.entry).cloned().unwrap_or_default(),
+                domain: item.domain.clone(),
+                title: item.title.clone(),
+                state,
+                holder,
+                discussion: match item.discussion {
+                    DiscussionState::Open => DiscussionView::Open,
+                    DiscussionState::Closed { .. } => DiscussionView::Closed,
+                },
+                opener: item.opener.clone(),
+                mediator: projection.item_mediator(&item.entry).clone(),
+            }
+        })
+        .collect();
+    let held_contributions: BTreeSet<EntryHash> = projection
+        .contributions()
+        .iter()
+        .map(|contribution| contribution.entry)
+        .collect();
+    let contribution_names = contribution_labels(&held_contributions);
+    let contributions = projection
+        .contributions()
+        .iter()
+        .map(|contribution| ContributionView {
+            entry: contribution.entry,
+            at_ms: set
+                .get(&contribution.entry)
+                .map_or(0, |entry| entry.entry().at_ms),
+            label: contribution_names
+                .get(&contribution.entry)
+                .cloned()
+                .unwrap_or_default(),
+            item: contribution.item,
+            item_label: item_names
+                .get(&contribution.item)
+                .cloned()
+                .unwrap_or_default(),
+            author: contribution.author.clone(),
+            summary: contribution.summary.clone(),
+            size: contribution.size,
+            product: contribution.product,
+            // The producer holds its own body; every other host starts without it.
+            body: if contribution.author == *you {
+                BodyState::Matches
+            } else {
+                BodyState::NotFetched
+            },
+            later: contribution.supersedes.is_some(),
+            conflicting: false,
+            earlier: !contribution.live,
+        })
+        .collect();
+    (items, contributions)
 }
 
 /// The record outcome (and wake evidence) of every other current member about `entry`.
@@ -615,6 +909,13 @@ fn causal_rank(set: &VerifiedSet) -> HashMap<EntryHash, usize> {
 }
 
 impl RoomView {
+    /// Whether the room's profile has addressing: a post may name agents, and the room has a
+    /// mediator and wake evidence.
+    #[must_use]
+    pub fn talks(&self) -> bool {
+        Profile::for_genesis(self.version).is_ok_and(|profile| profile.has(Kind::Mediator))
+    }
+
     /// The view of the room `set` holds, as `projection` folds it, for `audience`.
     #[must_use]
     pub fn project(
@@ -641,7 +942,8 @@ impl RoomView {
                 domain: member.descriptor.domain.clone(),
                 operator_label: member.descriptor.operator_label.clone(),
                 own_limit: member.descriptor.own_limit,
-                creator: member.joined.is_none(),
+                creator: member.peer == *projection.creator(),
+                coop: matches!(projection.role_of(&member.peer), Some(Role::CoOperator)),
                 mediator: member.state == MemberState::Current
                     && mediator.as_ref() == Some(&member.peer),
                 alias: None,
@@ -689,6 +991,7 @@ impl RoomView {
                     names: post.names.clone(),
                     reply_to: post.reply_to,
                     kind: PostKind::Chat,
+                    item: set.get(&post.entry).and_then(body_item),
                 }
             })
             .collect();
@@ -697,9 +1000,9 @@ impl RoomView {
             // them, the view shows the valid ones beside the messages, labelled as what they are.
             let held: HashSet<EntryHash> = posts.iter().map(|post| post.entry).collect();
             for entry in set.iter() {
-                let (kind, text, reply_to) = match entry.entry().kind {
+                let (kind, text, reply_to, item) = match entry.entry().kind {
                     Kind::Summary => match SummaryBody::from_value(&entry.entry().body) {
-                        Ok(body) => (PostKind::Summary, body.text, None),
+                        Ok(body) => (PostKind::Summary, body.text, None, None),
                         Err(_) => continue,
                     },
                     Kind::CloseProposal => {
@@ -708,6 +1011,18 @@ impl RoomView {
                                 PostKind::Proposal,
                                 body.note.unwrap_or_default(),
                                 Some(body.discussion),
+                                projection.item(&body.discussion).map(|found| found.entry),
+                            ),
+                            Err(_) => continue,
+                        }
+                    }
+                    Kind::DiscussionClose => {
+                        match DiscussionCloseBody::from_value(&entry.entry().body) {
+                            Ok(body) => (
+                                PostKind::Answer,
+                                if body.kept { "kept" } else { "closed" }.to_owned(),
+                                body.proposal,
+                                Some(body.item),
                             ),
                             Err(_) => continue,
                         }
@@ -741,6 +1056,7 @@ impl RoomView {
                     names: Vec::new(),
                     reply_to,
                     kind,
+                    item,
                 });
             }
         }
@@ -756,6 +1072,7 @@ impl RoomView {
             Vec::new()
         };
         let named_away = named.len();
+        let (items, contributions) = items_of(set, projection, you);
         let rank = causal_rank(set);
         posts.sort_by_key(|post| rank.get(&post.entry).copied().unwrap_or(usize::MAX));
         let mut voided: Vec<(u64, VoidView)> = set
@@ -791,6 +1108,7 @@ impl RoomView {
                             .map(|member| member.descriptor.operator_label.clone()),
                         why: found.reason.into(),
                         by: found.by,
+                        item: body_item(entry),
                     },
                 ))
             })
@@ -811,6 +1129,7 @@ impl RoomView {
                     operator_label: None,
                     why: found.reason.into(),
                     by: found.by,
+                    item: None,
                 },
             ))
         }));
@@ -832,10 +1151,40 @@ impl RoomView {
             sent: Vec::new(),
             posts,
             voids: voided.into_iter().map(|(_, view)| view).collect(),
+            phase: projection.phase().into(),
+            restored: projection
+                .restorations()
+                .iter()
+                .map(|restored| RestoredView {
+                    member: restored.member.clone(),
+                    removal: restored.removal,
+                    removed_by: restored.removed_by.clone(),
+                    withdrawal: restored.withdrawal,
+                })
+                .collect(),
+            standing: Standing::Normal,
+            unreachable: Vec::new(),
             named_away,
             named,
             shared: Vec::new(),
+            notice: None,
+            items,
+            contributions,
         }
+    }
+
+    /// This view with what `presence` observed at `now`: the band and the members that cannot
+    /// be reached. A room of a profile without co-operators keeps `Normal` and none.
+    #[must_use]
+    pub fn with_presence(
+        mut self,
+        projection: &Projection,
+        presence: &Presence,
+        now: Instant,
+    ) -> Self {
+        self.standing = standing(projection, &self.you, presence, now);
+        self.unreachable = unreachable_members(projection, &self.you, presence, now);
+        self
     }
 
     /// The view of a room that holds its genesis alone: the creator, no post.

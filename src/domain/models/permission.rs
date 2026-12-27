@@ -42,6 +42,10 @@ pub const SEND_SESSION_MESSAGE_TOOL_NAME: &str = "send_session_message";
 /// registers it only once it holds rooms.
 pub const ROOM_TOOL_NAME: &str = "room_say";
 
+/// The tool with which a room's agent works on the room's items (Story 28.3): post, take,
+/// contribute, read. Registered like [`ROOM_TOOL_NAME`], only once a daemon holds rooms.
+pub const WORK_TOOL_NAME: &str = "room_work";
+
 /// Map a built-in tool name to its risk category (AC1).
 /// Unknown tools (including MCP/skill tools sharing names with builtins in different case)
 /// default to `Elevated` (fail-safe) — matching is exact on the canonical capitalized builtin IDs.
@@ -65,7 +69,9 @@ pub fn risk_for_builtin(tool_name: &str) -> ToolRisk {
         // A message to the whole room is an outward act that can spend other members'
         // turns: the class of `converse_with_peer`. A turn holding room text meets the same
         // taint rule, and a standing grant is by tool name.
-        ROOM_TOOL_NAME => ToolRisk::Elevated,
+        // Every action of the work tool is an outward act or reads what another member wrote:
+        // the class of `room_say`, named so that no later default can move it.
+        ROOM_TOOL_NAME | WORK_TOOL_NAME => ToolRisk::Elevated,
         "Write" | "Edit" | "edit" | "apply_patch" => ToolRisk::Standard,
         "Bash" | "WebFetch" => ToolRisk::Elevated,
         _ => ToolRisk::Elevated,

@@ -1,0 +1,304 @@
+{
+  "races": [
+    {
+      "concurrent": [
+        {
+          "author": "kira",
+          "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000100000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{\"member\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\"},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"coop_withdraw\",\"membership\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"prev\":\"6d36237894a9aefa24c7ede58169026097d831aa7d770796cbceddd02d5293b9\",\"room\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"seq\":8,\"sig\":\"vYXas05OB2siDlqY2HJMDX02lNAkp1TcL-LPda_J4koZvlodpAzmJJYBRmuQyr5AiY9UN5OUdZ1lUgz6gq4rDg\",\"v\":3}",
+          "hash": "64a5e36399ebdbeec09709f954207a0c0ea5e2fcfd7221639bf54b0e74a3116b",
+          "kind": "coopwithdraw",
+          "label": "withdraw.mina"
+        },
+        {
+          "author": "mina",
+          "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000100000,\"author\":\"12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3\",\"body\":{\"target\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\"},\"deps\":[\"6d36237894a9aefa24c7ede58169026097d831aa7d770796cbceddd02d5293b9\",\"8bcd842e5e6cd3124908deda7092fc842a1cc314e64abb5a03c3339c8cc0095e\"],\"key\":\"QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4\",\"kind\":\"remove\",\"membership\":\"8bcd842e5e6cd3124908deda7092fc842a1cc314e64abb5a03c3339c8cc0095e\",\"prev\":null,\"room\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"seq\":0,\"sig\":\"JzQ49cxRX0a0K0xFO3lZErCZkks7CLDE5t3FkmqbZh4DUbrV7HhwepeXc9yuVFUI49xvGz8_J2m9d23sYRPXBg\",\"v\":3}",
+          "hash": "df8474426b85dac7fd8ffbfc3cf6186edda6be9e5025a54c60c9d9ad3b428394",
+          "kind": "remove",
+          "label": "remove.joon"
+        }
+      ],
+      "name": "withdrawal_against_removal",
+      "orders": [
+        [
+          "withdraw.mina",
+          "remove.joon"
+        ],
+        [
+          "remove.joon",
+          "withdraw.mina"
+        ]
+      ],
+      "prefix": [
+        "genesis",
+        "invite.mina",
+        "join.mina",
+        "invite.joon",
+        "join.joon",
+        "invite.sam",
+        "join.sam",
+        "appoint.mina"
+      ],
+      "projection": {
+        "creator": "kira",
+        "invites": [
+          {
+            "invitee": "mina",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "joon",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "sam",
+            "inviter": "kira",
+            "state": "joined"
+          }
+        ],
+        "members": [
+          {
+            "creator": true,
+            "invited_by": null,
+            "operator_label": "kira",
+            "role": "kira",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "mina",
+            "role": "mina",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "joon",
+            "role": "joon",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "sam",
+            "role": "sam",
+            "state": "current"
+          }
+        ],
+        "phase": "active",
+        "posts": [],
+        "restorations": [
+          {
+            "member": "joon",
+            "removed_by": "mina"
+          }
+        ],
+        "roles": {
+          "joon": "member",
+          "kira": "creator",
+          "mina": "member",
+          "sam": "member"
+        },
+        "statuses": [
+          {
+            "entry": "genesis",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "join.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "join.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "join.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "appoint.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "withdraw.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "remove.joon",
+            "status": "void:CoopWithdrawn"
+          }
+        ],
+        "terms": {
+          "cost_micros": null,
+          "name": "Docs room",
+          "tokens": 100000,
+          "topic": "ship the docs"
+        },
+        "version": 3
+      }
+    },
+    {
+      "concurrent": [
+        {
+          "author": "kira",
+          "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000100000,\"author\":\"122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d\",\"body\":{},\"deps\":[],\"key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"kind\":\"archive\",\"membership\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"prev\":\"ca9b574f4fdad1a4b76f4839193a740b1a087049eaa0b3920f00f0286d7e091c\",\"room\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"seq\":7,\"sig\":\"i90N4YFOFlpGjh71P9prmHKuAdXw_0EAbO8tjUFdTN9bxZGHPetJiAp4Uyn5FLPjlXqiLmPd_gcKmswzL-DHCA\",\"v\":3}",
+          "hash": "87a01206b02336fe63351bd4666b11a91edc4561550645ef4b9a2e9c87aa9f66",
+          "kind": "archive",
+          "label": "archive"
+        },
+        {
+          "author": "joon",
+          "bytes": "{\"actor\":\"operator\",\"at_ms\":1700000100000,\"author\":\"1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb\",\"body\":{\"text\":\"I have not heard\"},\"deps\":[\"a6376adf9ef3c794426926f2ff92a81783aae1ec1c4794b05600b7b587549b85\",\"ca9b574f4fdad1a4b76f4839193a740b1a087049eaa0b3920f00f0286d7e091c\"],\"key\":\"TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg\",\"kind\":\"chat\",\"membership\":\"a6376adf9ef3c794426926f2ff92a81783aae1ec1c4794b05600b7b587549b85\",\"prev\":null,\"room\":\"81611f0d960994f46e7b1f2b62cf80d8bfd841479ab84de991d2bbe4fd94a92e\",\"seq\":0,\"sig\":\"WMNkupBNRMMR2vLgLT78Oh-p_7Vp_rKCMV4KHeFYSEcHhtUr7wIETNulEB5GGLmIZj5DWC3KQHrkHgz7Bg7yAA\",\"v\":3}",
+          "hash": "e7ce670d1d3fbfe749a84940ab838643813c4c7a05028e5c3206d9a17178d09b",
+          "kind": "chat",
+          "label": "chat.joon.unaware"
+        }
+      ],
+      "name": "archive_against_post",
+      "orders": [
+        [
+          "archive",
+          "chat.joon.unaware"
+        ],
+        [
+          "chat.joon.unaware",
+          "archive"
+        ]
+      ],
+      "prefix": [
+        "genesis",
+        "invite.mina",
+        "join.mina",
+        "invite.joon",
+        "join.joon",
+        "invite.sam",
+        "join.sam"
+      ],
+      "projection": {
+        "creator": "kira",
+        "invites": [
+          {
+            "invitee": "mina",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "joon",
+            "inviter": "kira",
+            "state": "joined"
+          },
+          {
+            "invitee": "sam",
+            "inviter": "kira",
+            "state": "joined"
+          }
+        ],
+        "members": [
+          {
+            "creator": true,
+            "invited_by": null,
+            "operator_label": "kira",
+            "role": "kira",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "mina",
+            "role": "mina",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "joon",
+            "role": "joon",
+            "state": "current"
+          },
+          {
+            "creator": false,
+            "invited_by": "kira",
+            "operator_label": "sam",
+            "role": "sam",
+            "state": "current"
+          }
+        ],
+        "phase": "archived",
+        "posts": [
+          {
+            "author": "joon",
+            "status": "void:Archived",
+            "text": "I have not heard"
+          }
+        ],
+        "restorations": [],
+        "roles": {
+          "joon": "member",
+          "kira": "creator",
+          "mina": "member",
+          "sam": "member"
+        },
+        "statuses": [
+          {
+            "entry": "genesis",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "join.mina",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "join.joon",
+            "status": "valid"
+          },
+          {
+            "entry": "invite.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "join.sam",
+            "status": "valid"
+          },
+          {
+            "entry": "archive",
+            "status": "valid"
+          },
+          {
+            "entry": "chat.joon.unaware",
+            "status": "void:Archived"
+          }
+        ],
+        "terms": {
+          "cost_micros": null,
+          "name": "Docs room",
+          "tokens": 100000,
+          "topic": "ship the docs"
+        },
+        "version": 3
+      }
+    }
+  ]
+}
