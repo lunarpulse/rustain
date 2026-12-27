@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        25,
-        "this build declares 25 in its Attach (28.3: the work of the room, after 26.4's 24)"
+        26,
+        "this build declares 26 in its Attach (28.4: bundles and decisions, after 28.3's 25)"
     );
 }
 

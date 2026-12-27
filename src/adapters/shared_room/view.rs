@@ -32,6 +32,9 @@ use super::object::{
 use super::presence::{Presence, Standing, standing, unreachable_members};
 use super::product::Product;
 use super::profile::{Kind, Profile};
+use super::view_decide::{
+    BundleView, ConflictView, DisagreementView, decide_views, decision_posts,
+};
 use super::wire::{ChangedTerms, Terms};
 use super::{ReceivedInvite, ReceivedState, SentState};
 use crate::domain::models::PeerId;
@@ -381,6 +384,10 @@ pub enum PostKind {
     /// The opener's answer to a proposal, or the opener closing a discussion unasked: the text
     /// is `closed` or `kept` (the discussion was kept open).
     Answer,
+    /// An operator's accept, send-back or decision about a bundle, a conflict or a
+    /// disagreement (Story 28.4): the host's words, then the operator's own where there are
+    /// any. A decision that lost to another ends with `Superseded by Kira (creator).`
+    Decision,
 }
 
 /// One valid post: who wrote it, as whom, and where each other member's record stands.
@@ -484,7 +491,7 @@ pub struct ContributionView {
     pub body: BodyState,
     /// This contribution replaces an earlier one.
     pub later: bool,
-    /// Not set in this version: nothing conflicts before bundles.
+    /// It is one of two contributions in a conflict nobody has decided.
     pub conflicting: bool,
     /// A later contribution replaced this one.
     pub earlier: bool,
@@ -515,6 +522,10 @@ pub enum EntryKind {
     Release,
     Contribution,
     DiscussionClose,
+    Bundle,
+    BundleAccept,
+    SendBack,
+    Decision,
 }
 
 impl From<Kind> for EntryKind {
@@ -541,6 +552,10 @@ impl From<Kind> for EntryKind {
             Kind::Release => Self::Release,
             Kind::Contribution => Self::Contribution,
             Kind::DiscussionClose => Self::DiscussionClose,
+            Kind::Bundle => Self::Bundle,
+            Kind::BundleAccept => Self::BundleAccept,
+            Kind::SendBack => Self::SendBack,
+            Kind::Decision => Self::Decision,
         }
     }
 }
@@ -609,6 +624,22 @@ pub enum VoidWhy {
     BadSupersedes,
     /// A discussion close by anyone but the item's opener.
     NotOpener,
+    /// A bundle acceptance, send-back or decision by anyone but the creator or a co-operator.
+    NotDecider,
+    /// A decision after another one, about the same target, that its author had seen.
+    AlreadyDecided,
+    /// A bundle, acceptance or send-back about a revision a later one replaced.
+    Replaced {
+        by: EntryHash,
+    },
+    /// A decision, acceptance or send-back about an entry that is not in its author's past.
+    UnknownTarget,
+    /// A decision about two contributions that do not conflict.
+    NotConflicting,
+    /// A decision about an item without two members' positions.
+    NotDisagreement,
+    /// A bundle or send-back that names a contribution or item the bundle does not list.
+    NotBundleRef,
 }
 
 impl From<VoidReason> for VoidWhy {
@@ -651,6 +682,13 @@ impl From<VoidReason> for VoidWhy {
             VoidReason::ProductMismatch => Self::ProductMismatch,
             VoidReason::BadSupersedes => Self::BadSupersedes,
             VoidReason::NotOpener => Self::NotOpener,
+            VoidReason::NotDecider => Self::NotDecider,
+            VoidReason::AlreadyDecided => Self::AlreadyDecided,
+            VoidReason::Replaced { by } => Self::Replaced { by },
+            VoidReason::UnknownTarget => Self::UnknownTarget,
+            VoidReason::NotConflicting => Self::NotConflicting,
+            VoidReason::NotDisagreement => Self::NotDisagreement,
+            VoidReason::NotBundleRef => Self::NotBundleRef,
         }
     }
 }
@@ -735,6 +773,22 @@ pub struct RoomView {
     /// The contributions of the room, in the order they were posted.
     #[serde(default)]
     pub contributions: Vec<ContributionView>,
+    /// The conflicts between contributions, read from the signed markers.
+    #[serde(default)]
+    pub conflicts: Vec<ConflictView>,
+    /// The bundles, every revision, in the order they were posted.
+    #[serde(default)]
+    pub bundles: Vec<BundleView>,
+    /// The items on which two members posted positions.
+    #[serde(default)]
+    pub disagreements: Vec<DisagreementView>,
+    /// This host's agent is the creator or a co-operator of an active room: the decision cards
+    /// are for it alone.
+    #[serde(default)]
+    pub may_decide: bool,
+    /// Conflicts past the ones listed in `conflicts` (the room keeps the lowest 100).
+    #[serde(default)]
+    pub conflicts_more: u32,
 }
 
 /// The latest `wake` entry each member wrote about each naming: the evidence of its own host.
@@ -1060,6 +1114,7 @@ impl RoomView {
                 });
             }
         }
+        posts.extend(decision_posts(set, projection));
         let named: Vec<EntryHash> = if talk {
             posts
                 .iter()
@@ -1072,7 +1127,11 @@ impl RoomView {
             Vec::new()
         };
         let named_away = named.len();
-        let (items, contributions) = items_of(set, projection, you);
+        let (items, mut contributions) = items_of(set, projection, you);
+        let decided = decide_views(projection);
+        for contribution in &mut contributions {
+            contribution.conflicting = decided.conflicting.contains(&contribution.entry);
+        }
         let rank = causal_rank(set);
         posts.sort_by_key(|post| rank.get(&post.entry).copied().unwrap_or(usize::MAX));
         let mut voided: Vec<(u64, VoidView)> = set
@@ -1170,6 +1229,13 @@ impl RoomView {
             notice: None,
             items,
             contributions,
+            conflicts: decided.conflicts,
+            conflicts_more: u32::try_from(projection.conflicts_more()).unwrap_or(u32::MAX),
+            bundles: decided.bundles,
+            disagreements: decided.disagreements,
+            may_decide: Profile::for_genesis(projection.version())
+                .is_ok_and(|profile| profile.has(Kind::Decision))
+                && projection.may_decide(you),
         }
     }
 

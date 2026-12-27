@@ -102,7 +102,18 @@ impl RoomHost {
             })
             .map(|contribution| (contribution.entry, contribution.author.clone()))
             .collect();
-        if candidates.is_empty() && contributions.is_empty() {
+        // A send-back is no post and no contribution: its author is whoever signed it, read from
+        // the entry the host stored.
+        let send_backs: Vec<_> = stored
+            .iter()
+            .filter_map(|entry| {
+                let signed = store.set().get(entry)?;
+                (signed.entry().kind == super::profile::Kind::SendBack
+                    && self.live.is_open(&room, &signed.entry().author))
+                .then(|| (*entry, signed.entry().author.clone()))
+            })
+            .collect();
+        if candidates.is_empty() && contributions.is_empty() && send_backs.is_empty() {
             return Vec::new();
         }
         let Ok(signer) = load_signer(self.data_dir()) else {
@@ -116,6 +127,12 @@ impl RoomHost {
             .collect();
         told.extend(contributions.into_iter().filter(|(entry, author)| {
             author != me && projection.concerns(me, entry) == Some(super::Concern::HeldItem)
+        }));
+        // Each holder's own host is told once, for the send-back that stands: `stored` holds
+        // only what arrived now, so a replay of the same entries tells nobody again, and
+        // `concerns` is silent for a send-back that lost to another decision.
+        told.extend(send_backs.into_iter().filter(|(entry, author)| {
+            author != me && projection.concerns(me, entry) == Some(super::Concern::SentBack)
         }));
         told
     }

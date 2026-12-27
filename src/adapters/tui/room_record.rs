@@ -528,7 +528,7 @@ fn summaries_of(view: &RoomView) -> Vec<EntryHash> {
 fn as_mediator(view: &RoomView, post: &PostView) -> bool {
     match post.kind {
         PostKind::Summary | PostKind::Proposal => true,
-        PostKind::Answer => false,
+        PostKind::Answer | PostKind::Decision => false,
         PostKind::Chat => {
             post.actor == Actor::Agent
                 && post.names.is_empty()
@@ -570,6 +570,7 @@ fn header_words(view: &RoomView, post: &PostView, offset_secs: i32) -> String {
                 format!("{label} closed the discussion on item {item}")
             }
         }
+        PostKind::Decision => format!("{label} decided"),
         PostKind::Proposal => {
             let what = post
                 .reply_to

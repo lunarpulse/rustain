@@ -1033,7 +1033,11 @@ Also inherits: Decisions.
 | `n` | Change nothing | attached | portable |  |
 | `Up` | Move to the previous successor in the list of the creator's leave | attached | portable |  |
 | `Down` | Move to the next successor in the list of the creator's leave | attached | portable |  |
-| `Space` | Choose the successor in focus (or none: the room is archived) in the creator's leave | attached | portable |  |
+| `Space` | Choose the successor in focus (or none: the room is archived) in the creator's leave; on a conflict, bundle or disagreement frame, choose or pick the row in focus | attached | portable |  |
+| `b` | On a bundle frame: pick the items to return to their holders and say why; nothing is sent until the reason is written and the choice is confirmed | attached | portable |  |
+| `t` | Write the reason of a send-back, or your own words for a disagreement; every key is text until Esc | attached | portable |  |
+| `r` | Fetch the body of the first contribution a decision frame shows that is not fetched yet; the body is read in the room | attached | portable |  |
+| `m` | Show the mediator's summary of a disagreement: an input, never a decision | attached | portable |  |
 
 ## Room invite
 

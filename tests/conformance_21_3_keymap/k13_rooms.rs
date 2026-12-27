@@ -124,7 +124,7 @@ fn the_row_counts_are_pinned() {
     let count = |context: Context| table().iter().filter(|row| row.context == context).count();
     assert_eq!(count(Context::RoomDoor), 26);
     assert_eq!(count(Context::RoomForm), 11);
-    assert_eq!(count(Context::RoomsOn), 5);
+    assert_eq!(count(Context::RoomsOn), 9);
     assert_eq!(count(Context::RoomInvite), 3);
 }
 
@@ -162,6 +162,10 @@ fn has_no_row_of_its_own(cmd: RoomCmd) -> bool {
         | RoomCmd::PostItem
         | RoomCmd::Release
         | RoomCmd::Mediator
+        | RoomCmd::SendBack
+        | RoomCmd::Reason
+        | RoomCmd::Read
+        | RoomCmd::Summary
         | RoomCmd::Backspace => false,
     }
 }
@@ -200,6 +204,10 @@ fn every_command_has_a_row_or_a_named_reason_not_to() {
         RoomCmd::PostItem,
         RoomCmd::Release,
         RoomCmd::Mediator,
+        RoomCmd::SendBack,
+        RoomCmd::Reason,
+        RoomCmd::Read,
+        RoomCmd::Summary,
         RoomCmd::Backspace,
     ] {
         let has_row = table()

@@ -44,10 +44,16 @@ use super::object::{
 use super::profile::{Kind, Profile};
 use crate::domain::models::PeerId;
 
+#[path = "fold_decide.rs"]
+mod decided;
 #[path = "fold_items.rs"]
 mod items;
 #[path = "fold_talk.rs"]
 mod talk;
+pub use decided::{
+    Bundle, BundleState, Conflict, ConflictOutcome, ConflictState, Decision, DecisionView,
+    Disagreement,
+};
 pub use items::{CloseReason, Concern, Contribution, DiscussionState, Item, ItemState};
 pub use talk::{CloseProposal, Summary, Wake};
 
@@ -315,6 +321,22 @@ pub enum VoidReason {
     BadSupersedes,
     /// A `discussion_close` by anyone but the item's opener.
     NotOpener,
+    /// A `bundle_accept`, `send_back` or `decision` by anyone but the creator or a co-operator
+    /// its causal past knows.
+    NotDecider,
+    /// A decision about a target that another decision, which its author had seen, settled.
+    AlreadyDecided,
+    /// A bundle, acceptance or send-back about a revision that a later one of the lineage, in
+    /// its author's past, replaced.
+    Replaced { by: EntryHash },
+    /// A decision that names an entry its author's past does not hold as what it must be.
+    UnknownTarget,
+    /// A decision about two contributions that do not conflict in its author's past.
+    NotConflicting,
+    /// A decision about an item that has no positions of two members in its author's past.
+    NotDisagreement,
+    /// A bundle ref, or a send-back item, that the bundle does not list as live.
+    NotBundleRef,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.

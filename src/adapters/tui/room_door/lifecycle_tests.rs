@@ -86,6 +86,11 @@ fn room(you: u8, coop: bool) -> RoomView {
         notice: None,
         items: Vec::new(),
         contributions: Vec::new(),
+        conflicts: Vec::new(),
+        bundles: Vec::new(),
+        disagreements: Vec::new(),
+        may_decide: false,
+        conflicts_more: 0,
     }
 }
 

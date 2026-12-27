@@ -83,6 +83,14 @@ pub enum RoomCmd {
     Release,
     /// `M`: name the selected member mediator, for the room or for one item.
     Mediator,
+    /// `b` on a bundle frame: open the send-back step (Story 28.4).
+    SendBack,
+    /// `t` on a bundle or disagreement frame: write the reason or the words.
+    Reason,
+    /// `r` on a decision frame: fetch the body of the contribution it shows.
+    Read,
+    /// `m` on a disagreement frame: show the mediator's summary.
+    Summary,
     /// A printable character typed into a form field.
     Char(char),
     /// `Backspace` in a form field.
@@ -208,7 +216,11 @@ pub const ROWS: &[Binding] = &[
     on(&[Key::Char('n')], RoomCmd::Keep, "Keep").does("Change nothing"),
     on(&[Key::Up], RoomCmd::Up, "Choose").does("Move to the previous successor in the list of the creator's leave"),
     on(&[Key::Down], RoomCmd::Down, "Choose").does("Move to the next successor in the list of the creator's leave"),
-    on(&[Key::Char(' ')], RoomCmd::Toggle, "Choose").does("Choose the successor in focus (or none: the room is archived) in the creator's leave"),
+    on(&[Key::Char(' ')], RoomCmd::Toggle, "Choose").does("Choose the successor in focus (or none: the room is archived) in the creator's leave; on a conflict, bundle or disagreement frame, choose or pick the row in focus"),
+    on(&[Key::Char('b')], RoomCmd::SendBack, "Send back").does("On a bundle frame: pick the items to return to their holders and say why; nothing is sent until the reason is written and the choice is confirmed"),
+    on(&[Key::Char('t')], RoomCmd::Reason, "Write").does("Write the reason of a send-back, or your own words for a disagreement; every key is text until Esc"),
+    on(&[Key::Char('r')], RoomCmd::Read, "Read").does("Fetch the body of the first contribution a decision frame shows that is not fetched yet; the body is read in the room"),
+    on(&[Key::Char('m')], RoomCmd::Summary, "Summary").does("Show the mediator's summary of a disagreement: an input, never a decision"),
     // ── an invite to a room (decision frame) ──
     inv(&[Key::Char('y')], RoomCmd::Accept, "Accept").does("Accept the invite with the limit shown; the inviter's machine then confirms"),
     inv(&[Key::Char('n')], RoomCmd::Decline, "Decline").does("Decline the invite: nothing is joined"),

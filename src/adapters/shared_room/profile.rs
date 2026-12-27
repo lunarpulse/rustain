@@ -12,6 +12,7 @@ use super::object::{
     MediatorBodyV5, ObjectError, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody,
     TakeBody, TermsBody, UnsignedEntry, WakeBody, check_leave_body, invalid,
 };
+use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
 
 /// One signed entry, as canonical bytes without the storage line feed.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -74,6 +75,9 @@ pub const MAX_ITEM_TITLE_BYTES: usize = 100;
 pub const MAX_PATH_BYTES: usize = 512;
 /// Entries one contribution may resolve (a profile says whether it may resolve any).
 pub const MAX_RESOLVES: usize = 16;
+/// Entries one contribution may resolve in a profile that lets it resolve any: the conflicting
+/// pair it is a candidate for.
+pub const MAX_PAIR_RESOLVES: usize = 2;
 /// Room name, in bytes.
 pub const MAX_NAME_BYTES: usize = 40;
 /// One-line room topic, in bytes.
@@ -112,6 +116,14 @@ pub enum Kind {
     Contribution,
     /// Profile 5: the opener answers a close proposal, or closes a discussion.
     DiscussionClose,
+    /// Profile 6: an agent lists the contributions that make up one feature, at a revision.
+    Bundle,
+    /// Profile 6: a decider accepts one revision of a bundle.
+    BundleAccept,
+    /// Profile 6: a decider returns some items of one bundle revision to their holders.
+    SendBack,
+    /// Profile 6: a decider settles a conflict or a disagreement.
+    Decision,
 }
 
 impl Kind {
@@ -160,6 +172,10 @@ impl Kind {
             Self::Release => "release",
             Self::Contribution => "contribution",
             Self::DiscussionClose => "discussion_close",
+            Self::Bundle => "bundle",
+            Self::BundleAccept => "bundle_accept",
+            Self::SendBack => "send_back",
+            Self::Decision => "decision",
         }
     }
 }
@@ -258,6 +274,37 @@ const V5_KINDS: &[Kind] = &[
     Kind::DiscussionClose,
 ];
 
+/// Version 6 (Story 28.4): everything of version 5, and the decisions of the room: `bundle`,
+/// `bundle_accept`, `send_back` and `decision`. A `contribution` may resolve the two
+/// contributions of a conflict.
+const V6_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+    Kind::Item,
+    Kind::Take,
+    Kind::Release,
+    Kind::Contribution,
+    Kind::DiscussionClose,
+    Kind::Bundle,
+    Kind::BundleAccept,
+    Kind::SendBack,
+    Kind::Decision,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -267,10 +314,10 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 5;
+    pub const HIGHEST_VERSION: u16 = 6;
 
     /// Every version this host implements, ascending: what a member declares it can serve.
-    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5];
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5, 6];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -298,6 +345,10 @@ impl Profile {
             5 => Ok(Self {
                 version,
                 kinds: V5_KINDS,
+            }),
+            6 => Ok(Self {
+                version,
+                kinds: V6_KINDS,
             }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
@@ -465,9 +516,30 @@ impl Profile {
             }
             Kind::Contribution => {
                 agent_only(entry)?;
-                if !ContributionBody::from_value(body)?.resolves.is_empty() {
+                let resolves = ContributionBody::from_value(body)?.resolves;
+                if self.has(Kind::Bundle) {
+                    if resolves.len() > MAX_PAIR_RESOLVES {
+                        return Err(invalid("resolves", "more than the pair of a conflict"));
+                    }
+                } else if !resolves.is_empty() {
                     return Err(invalid("resolves", "nothing is resolved in this profile"));
                 }
+            }
+            Kind::Bundle => {
+                agent_only(entry)?;
+                BundleBody::from_value(body)?;
+            }
+            Kind::BundleAccept => {
+                operator_only(entry)?;
+                BundleAcceptBody::from_value(body)?;
+            }
+            Kind::SendBack => {
+                operator_only(entry)?;
+                SendBackBody::from_value(body)?;
+            }
+            Kind::Decision => {
+                operator_only(entry)?;
+                DecisionBody::from_value(body)?;
             }
             Kind::DiscussionClose => {
                 operator_only(entry)?;

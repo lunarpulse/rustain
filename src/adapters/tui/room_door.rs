@@ -15,6 +15,8 @@
 //! [`crate::adapters::tui::decision_queue::room`] raises them from this state and answers
 //! through it.
 
+pub mod decide;
+pub mod decide_paint;
 mod form;
 mod lifecycle;
 #[cfg(test)]
@@ -138,6 +140,8 @@ pub enum Toast {
     Succeeded { room: String },
     /// What this host told its own operator and no other member: a body it did not post.
     Told { text: String },
+    /// A decision the host took: the operator's own words for what was done.
+    Decided { text: String },
 }
 
 /// Why a join was refused, in the words the operator reads.
@@ -197,6 +201,10 @@ pub struct RoomDoor {
     /// The proposals this operator answered and the host did not refuse: no card asks again
     /// before the record shows the answer.
     answered: std::collections::HashSet<EntryHash>,
+    /// The decisions sent that the host has not answered: their cards are hidden meanwhile.
+    deciding: std::collections::HashSet<decide::DecideKey>,
+    /// The count of conflicts past the cards the operator was last told about.
+    pub(crate) noted_more: u32,
     /// The last sentence the host told this operator that the door showed: said once.
     told: Option<String>,
     /// A change that waits for its confirmation card.
@@ -270,6 +278,8 @@ impl RoomDoor {
             say: Say::default(),
             expect: VecDeque::new(),
             answered: std::collections::HashSet::new(),
+            deciding: std::collections::HashSet::new(),
+            noted_more: 0,
             told: None,
             ask: None,
             actions: None,
@@ -546,9 +556,13 @@ impl RoomDoor {
         }
     }
 
-    /// What the host pushed says the room may have changed: an open door asks for it again.
+    /// What the host pushed says the room may have changed: an open door asks for it again, and
+    /// so does a writer that holds a room, open or not, so that a conflict, a bundle or a
+    /// disagreement that waits for this operator is a card when it arrives and not when the door
+    /// is next opened.
     fn reread_when_open(&mut self) {
-        if self.open && self.enabled() {
+        let held = self.writer && matches!(self.room, Room::In(_));
+        if (self.open || held) && self.enabled() {
             let read = self.read_room();
             self.outbox.push(read);
         }
