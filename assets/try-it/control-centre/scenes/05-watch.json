@@ -4,8 +4,8 @@
   "scene": "watch",
   "requires": [3],
   "playbook": {
-    "type": "On srv, deny the cleanup write that still waits, then give the srv agent two requests. Turn sharing on at srv and hq (/share, then t, then Esc). At srv open /share, press v for a view link, and paste it into hq. Type a few letters on hq. Give the srv agent a third request. At srv revoke the link (/share, then x twice).",
-    "expect": "hq shows VIEW ONLY and srv's earlier answer once, answers the letters with \"typing sends nothing\", shows the third answer once as it happens, and ends with \"the host revoked this link\".",
+    "type": "On srv, deny the cleanup write that still waits, then give the srv agent two requests. Turn sharing on at srv and hq (/share, then t, then Esc). At srv open /share, press v for a view link, and paste it into hq. Type a few letters (hellohq) on hq. Give the srv agent a third request. At srv revoke the link (/share, then x twice).",
+    "expect": "hq shows VIEW ONLY and srv's earlier answer once, answers the letters with \"typing sends nothing\" and nothing of them reaches srv's agent or hq's draft, shows the third answer once as it happens, and ends with \"the host revoked this link\".",
     "proves": "A view link lets hq read srv's session live and nothing more, and the server operator can end it on its own."
   },
   "steps": [
@@ -34,7 +34,7 @@
     {"side": "srv", "transfer": {"ref": "watch_link", "to": "hq"}},
     {"side": "hq", "await": {"kind": "visible", "text": "VIEW ONLY", "timeout_ms": 30000}},
     {"side": "hq", "await": {"kind": "visible", "text": "The server has 41 GB free and is idle.", "timeout_ms": 30000}},
-    {"side": "hq", "input": {"kind": "text", "value": "hello"}},
+    {"side": "hq", "input": {"kind": "text", "value": "hellohq"}},
     {"side": "hq", "await": {"kind": "visible", "text": "This link is view only: typing sends nothing.", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "text", "value": "Is anything pending?"}},
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},

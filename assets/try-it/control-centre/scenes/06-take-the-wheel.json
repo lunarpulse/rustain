@@ -54,6 +54,7 @@
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},
     {"side": "hq", "await": {"kind": "visible", "text": "waits for your answer", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "text", "value": "d"}},
+    {"side": "hq", "await": {"kind": "visible", "text": "The host's agent waits to run this exact call:", "timeout_ms": 30000}},
     {"side": "hq", "await": {"kind": "permission_decision", "as": "hq_write", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "decide", "ref": "hq_write", "choice": "allow_once"}},
     {"side": "hq", "await": {"kind": "visible", "text": "You allowed it once (control link).", "timeout_ms": 30000}},
@@ -118,7 +119,7 @@
           }
         },
         {
-          "expect": "ops/note.md",
+          "expect": "Successfully wrote 47 bytes to ops/note.md",
           "content": [
             {
               "type": "text",

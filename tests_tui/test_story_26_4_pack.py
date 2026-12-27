@@ -21,6 +21,7 @@ Run by hand (the `native_nightly` lane): `cd tests_tui && python -m pytest test_
 from __future__ import annotations
 
 import io
+import re
 import threading
 
 import pexpect
@@ -110,6 +111,11 @@ def test_scene_5_then_scene_6_replays_view_control_dialog_and_rotation(world):
                   "You allowed it once (control link).", "The note is written.",
                   "Ended: the host revoked this link.", "Ended: the watched session ended."):
         assert hq.showed(words), f"hq never showed {words!r}"
+    assert hq.showed("tool Write ok"), "the reader never showed the write succeeding"
+    # What the viewer typed on a view link reached nothing: not srv's screens or its model (every
+    # model request matched the script, so none was made for it), and not hq's own draft.
+    assert not srv.showed("hellohq") and not hq.showed("hellohq"), "view-only typing went somewhere"
+    assert re.search(r"srv: (\d+) model turns asked for, \1 matched the script, 1 other", out), out
     assert srv.showed("link allowed Write once."), "srv was never told who decided"
     assert srv.showed("The note is written."), "srv's agent never wrote the note"
     # The link is srv's operator's alone: it was on srv's own door, and on no screen of hq's.
