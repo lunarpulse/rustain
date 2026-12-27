@@ -616,12 +616,14 @@ impl RoomHost {
             let store = match stores.entry(*room) {
                 std::collections::hash_map::Entry::Occupied(mut held) => {
                     if !held.get().is_current()? {
-                        *held.get_mut() = RoomStore::open_verified(self.data_dir(), room)?;
+                        let mut fresh = self.open_store(room)?;
+                        fresh.inherit_approval_clocks(held.get_mut());
+                        *held.get_mut() = fresh;
                     }
                     held.into_mut()
                 }
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(RoomStore::open_verified(self.data_dir(), room)?)
+                    slot.insert(self.open_store(room)?)
                 }
             };
             let held = store.set().len();
@@ -1208,6 +1210,40 @@ impl RoomJoin {
         Ok(state)
     }
 
+    /// Choose, on the card of `invite`, whether the room it opens gets this host's approval
+    /// fallback once the join is confirmed. The choice is kept with the card and read once, at
+    /// the confirmation; an answer already given keeps what it had. Nothing is written to any
+    /// room here.
+    ///
+    /// # Errors
+    ///
+    /// Rooms are off, the invite is unknown or no longer open, or the book cannot be written.
+    pub async fn choose_fallback(
+        self: &Arc<Self>,
+        invite: &EntryHash,
+        on: bool,
+    ) -> Result<(), RoomRefusal> {
+        let invite = *invite;
+        self.blocking(move |this| this.choose_fallback_blocking(&invite, on))
+            .await
+            .ok_or(RoomRefusal::Internal)?
+    }
+
+    fn choose_fallback_blocking(&self, invite: &EntryHash, on: bool) -> Result<(), RoomRefusal> {
+        if !self.host.rooms_enabled() {
+            return Err(RoomRefusal::RoomsOff);
+        }
+        let changed = self
+            .book
+            .change_received_open(invite, |held| held.fallback = on)
+            .map_err(|error| book_refusal(&error))?;
+        if !changed {
+            return Err(RoomRefusal::InviteNotOpen);
+        }
+        self.host.invites_changed();
+        Ok(())
+    }
+
     fn accept_blocking(
         &self,
         invite: &EntryHash,
@@ -1577,6 +1613,7 @@ impl RoomJoin {
             expires: Deadline::after(&now),
             leave: None,
             leave_sent: false,
+            fallback: false,
             newer: None,
             changed: ChangedTerms::default(),
         };
@@ -1650,6 +1687,7 @@ impl RoomJoin {
             expires: Deadline::after(&now),
             leave: None,
             leave_sent: false,
+            fallback: false,
             newer: Some(version),
             changed: ChangedTerms::default(),
         };
@@ -2088,6 +2126,9 @@ impl RoomJoin {
                 tracing::warn!(%error, "shared room: a confirmed join could not be stored");
                 LinkRefusal::NotAuthorized
             })?;
+        if stored.fallback {
+            self.host.enable_joined_fallback(&stored.room, &self.signer);
+        }
         self.book
             .change_received(&stored.hash, |held| held.state = ReceivedState::Joined)
             .map_err(|error| link_refusal(&error))?;

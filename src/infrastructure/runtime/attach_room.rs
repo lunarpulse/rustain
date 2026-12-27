@@ -59,6 +59,8 @@ pub(crate) fn is_room_frame(frame: &DaemonFrame) -> bool {
             | DaemonFrame::RoomNotice { .. }
             | DaemonFrame::RoomBody { .. }
             | DaemonFrame::RoomsSwitchResult { .. }
+            | DaemonFrame::FallbackReview { .. }
+            | DaemonFrame::FallbackAnswered { .. }
     )
 }
 
@@ -130,7 +132,9 @@ impl AttachedRoom {
         frame_tx: &mpsc::UnboundedSender<ClientFrame>,
         frame: &DaemonFrame,
     ) {
-        if state.rooms.apply(frame) {
+        if state.rooms.apply(frame)
+            || crate::adapters::tui::decision_queue::room_fallback::apply_frame(state, frame)
+        {
             state.needs_redraw = true;
         }
         Self::pump(state, frame_tx);

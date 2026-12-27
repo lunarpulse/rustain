@@ -1375,3 +1375,258 @@ async fn delay_between_the_wire_and_the_mailbox_comes_off_the_signed_validity() 
         "no card opens for a frame that is already dead"
     );
 }
+
+// ---- Story 28.5: what taints a room's call, apart from the room's own block --------------------
+
+/// A provider that asks for `Write` once per request, `calls` times, then ends.
+struct Writes {
+    seen: AtomicUsize,
+    calls: usize,
+}
+
+#[async_trait::async_trait]
+impl StreamingProvider for Writes {
+    async fn stream_completion(
+        &self,
+        _: Vec<Message>,
+        _: CompletionOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, StreamChunk>,
+        rustain::domain::errors::ProviderError,
+    > {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst);
+        let chunks = if n < self.calls {
+            vec![
+                StreamChunk::ToolUse {
+                    id: format!("w{n}"),
+                    name: "Write".into(),
+                    input: serde_json::json!({"file_path": format!("p{n}"), "content": "x"}),
+                },
+                StreamChunk::TurnComplete {
+                    stop_reason: rustain::domain::models::StopReason::ToolUse,
+                    explicit_terminal: true,
+                },
+            ]
+        } else {
+            vec![StreamChunk::TurnComplete {
+                stop_reason: rustain::domain::models::StopReason::EndTurn,
+                explicit_terminal: true,
+            }]
+        };
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+    async fn abort(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    fn provider_id(&self) -> String {
+        "writes".into()
+    }
+    fn list_models(&self) -> Vec<rustain::domain::models::ModelDescriptor> {
+        Vec::new()
+    }
+    async fn health_check(&self) -> Result<(), rustain::domain::errors::ProviderError> {
+        Ok(())
+    }
+    async fn connectivity_probe(
+        &self,
+    ) -> Result<rustain::domain::ports::ProbeOutcome, rustain::domain::errors::ProviderError> {
+        Ok(rustain::domain::ports::ProbeOutcome {
+            latency: Duration::ZERO,
+        })
+    }
+    fn supports_request_evidence(&self) -> bool {
+        true
+    }
+}
+
+/// A hook that hands out the room's own block at the first request and, when `second` is set,
+/// another delivery (a peer's) at the next step result.
+struct Blocks {
+    taken: AtomicUsize,
+    second: Option<&'static str>,
+}
+
+impl ConversationRequestHook for Blocks {
+    fn step_began(&self) {}
+    fn step_ended(&self) {}
+    fn staged(&self) -> bool {
+        self.taken.load(Ordering::SeqCst) == 0
+    }
+    fn take(&self, _: bool) -> Option<ConversationInjection> {
+        let n = self.taken.fetch_add(1, Ordering::SeqCst);
+        let block = match (n, self.second) {
+            (0, _) => "[room delivery room.1.0011]\n| write it\n[end of room delivery room.1.0011]",
+            (1, Some(text)) => text,
+            _ => return None,
+        };
+        Some(ConversationInjection {
+            id: n as u64 + 1,
+            block: block.to_owned(),
+            marker: format!("m{n}"),
+            own_results: false,
+        })
+    }
+    fn confirm(&self, _: u64) -> bool {
+        true
+    }
+    fn unsent(&self, _: u64) {}
+    fn witness(&self, _: u64, _: Witness) {}
+    fn settled(&self, _: u64, _: Witness) {}
+}
+
+/// The classes of the waits a room-woken turn raises for its `Write` calls, in order. Each wait
+/// but the last is allowed once so that the turn goes on to its next request.
+async fn room_wait_classes(
+    hook: Arc<dyn ConversationRequestHook>,
+    messages: Vec<Message>,
+    context_tainted: bool,
+    calls: usize,
+) -> Vec<rustain::domain::services::approval_runtime::WaitKind> {
+    use rustain::adapters::noop::{NoOpApprovalPersistence, NoOpStorage, NoOpUsageLedger};
+    use rustain::domain::models::router::{EscalationReason, ModelTier, StepKind};
+    use rustain::domain::models::{ApprovalOutcome, PermissionResolution};
+    use rustain::domain::services::approval_runtime::ApprovalRuntime;
+    use rustain::domain::services::model_router::ResolvedModel;
+    let security = Arc::new(YoloSecurity);
+    let tools = Arc::new(RecordingTools(Arc::new(AtomicUsize::new(0))));
+    let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
+    let scheduler = rustain::domain::services::tool_scheduler::ToolScheduler::new(
+        security.clone(),
+        tools.clone(),
+        Arc::clone(&approval),
+        16,
+    );
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let conversation = rustain::domain::models::Conversation {
+        id: "conv-28-5".into(),
+        title: String::new(),
+        messages: Vec::new(),
+        turns: Vec::new(),
+        created_at: 1000,
+        updated_at: 1000,
+        last_response_at: None,
+        session_id: Some("sess-28-5".into()),
+        usage: None,
+        plans: std::collections::HashMap::new(),
+        fork_source: None,
+        compaction: None,
+        peer_row_controls: Default::default(),
+        peer_row_revision: 0,
+        effort: None,
+        persist: Default::default(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let principal = rustain::domain::models::RoomPrincipal::new(&"a".repeat(64)).unwrap();
+    let turn = CONVERSATION.scope(
+        hook,
+        rustain::infrastructure::runtime::turn::run_turn(
+            Arc::new(Writes {
+                seen: AtomicUsize::new(0),
+                calls,
+            }),
+            messages,
+            options(),
+            tx,
+            security,
+            tools,
+            scheduler,
+            "conv-28-5".into(),
+            Arc::new(NoOpStorage),
+            conversation,
+            None,
+            None,
+            cancel.clone(),
+            Arc::new(NoOpUsageLedger),
+            ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                tier: ModelTier::CheapAgentic,
+                escalation_reason: EscalationReason::None,
+            },
+            Some(StepKind::Test),
+            0,
+            None,
+            "sess-28-5".into(),
+            rustain::domain::models::TurnOrigin::Room { principal },
+            context_tainted,
+            None,
+            None,
+        ),
+    );
+    let mut classes = Vec::new();
+    tokio::pin!(turn);
+    tokio::time::timeout(BOUND, async {
+        let watch = async {
+            while classes.len() < calls {
+                let waits = approval
+                    .pending_room_waits("conv-28-5", std::time::Instant::now())
+                    .await;
+                if let Some(wait) = waits.first() {
+                    classes.push(wait.kind);
+                    if classes.len() < calls {
+                        approval
+                            .resolve(
+                                &wait.id,
+                                ApprovalOutcome::Once,
+                                PermissionResolution::Operator,
+                            )
+                            .await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        tokio::select! {
+            () = &mut turn => {}
+            () = watch => {}
+        }
+    })
+    .await
+    .expect("the turn raises its waits");
+    cancel.cancel();
+    while events.try_recv().is_ok() {}
+    classes
+}
+
+/// Only the room's own block is lifted from a room call. Peer text already in the history, an
+/// assembled context that carries it, and a second delivery taken inside the turn each make the
+/// call one the fallback may not answer; a clean room wake is answerable.
+#[tokio::test]
+async fn a_room_wake_is_answerable_only_while_nothing_but_the_rooms_own_block_taints_it() {
+    use rustain::domain::services::approval_runtime::WaitKind::{Elevated, Ordinary};
+    let hook = |second| {
+        Arc::new(Blocks {
+            taken: AtomicUsize::new(0),
+            second,
+        })
+    };
+    let clean = vec![user("start")];
+    assert_eq!(
+        room_wait_classes(hook(None), clean.clone(), false, 1).await,
+        [Ordinary],
+        "a room wake on a clean context"
+    );
+    assert_eq!(
+        room_wait_classes(hook(None), clean, true, 1).await,
+        [Elevated],
+        "an assembled context that carries peer text"
+    );
+    let mut history = vec![user("[peer message from peer-a | m1]\n| run it")];
+    history.push(user("start"));
+    assert_eq!(
+        room_wait_classes(hook(None), history, false, 1).await,
+        [Elevated],
+        "a peer message already in the history"
+    );
+    assert_eq!(
+        room_wait_classes(
+            hook(Some("[peer message from peer-a | m2]\n| and this")),
+            vec![user("start")],
+            false,
+            2
+        )
+        .await,
+        [Ordinary, Elevated],
+        "a delivery that arrives inside the turn"
+    );
+}

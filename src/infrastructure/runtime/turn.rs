@@ -1230,6 +1230,11 @@ async fn run_turn_body(
     // not foreign. Approvals follow `foreign_taint`.
     let route_taint = turn_origin.provenance() == ProvenanceTag::SelfOriginated;
     let mut foreign_taint = context_tainted || (route_taint && own_wake_lineage.is_none());
+    // What taints a room's turn apart from the room's own text: the context it was handed and
+    // anything that enters later. The room fallback lifts the route's restriction for one call
+    // and nothing in this (Story 28.5); only a room's turn reads it.
+    let room_turn = matches!(turn_origin, TurnOrigin::Room { .. });
+    let mut apart_from_route = room_turn && context_tainted;
     let mut context_tainted = context_tainted || route_taint;
     // The wake of the operator's own task is the one turn that starts clean by itself, so it is
     // the one that must read what its history already holds: a page fetched or a block
@@ -1243,9 +1248,27 @@ async fn run_turn_body(
     }
     // A room's body that is still in the replayed rows (typed turn, goal loop, any turn after the
     // one that read it) makes this turn foreign too, until the result has left the history.
+    if room_turn
+        && !apart_from_route
+        && (crate::domain::models::tool_output::rows_hold_room_read(&messages)
+            || crate::domain::models::tool_output::rows_hold_foreign_material(&messages))
+    {
+        apart_from_route = true;
+    }
+    // The one block of the room's own wake is its origin; any further block that a request of
+    // the same turn takes is not (a peer, session or team delivery).
+    let mut room_blocks_taken = 0_u32;
     if !foreign_taint && crate::domain::models::tool_output::rows_hold_room_read(&messages) {
         foreign_taint = true;
         context_tainted = true;
+    }
+    if room_turn && !apart_from_route && storage.tool_output_threshold().is_some() {
+        apart_from_route = crate::domain::services::tool_output_offload::history_taints_context(
+            storage.as_ref(),
+            &conversation_id,
+            &messages,
+        )
+        .await;
     }
     // Rows replayed to the provider may carry references whose producers were tainted; the
     // receipts in the trusted store, not the row text, say so (Epic 23 R5).
@@ -1383,6 +1406,13 @@ async fn run_turn_body(
             if let Some(taken) = &injection {
                 context_tainted = true;
                 foreign_taint |= !taken.own_results();
+                // A room's own block is the room's origin; text another delivery brings is not.
+                if room_turn {
+                    room_blocks_taken += 1;
+                    apart_from_route |= room_blocks_taken > 1 && !taken.own_results();
+                } else {
+                    apart_from_route |= !taken.own_results();
+                }
             }
         }
         let extra_tokens = steer_text
@@ -2340,6 +2370,7 @@ async fn run_turn_body(
                             work: crate::domain::ports::work_events(),
                             background: None,
                             operators_own_wake: false,
+                            taint_apart_from_route: false,
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =
@@ -2511,6 +2542,7 @@ async fn run_turn_body(
                                                         skill_restriction.as_ref(),
                                                     )),
                                                     operators_own_wake: own_wake_now,
+                                                    taint_apart_from_route: apart_from_route,
                                                     ..task_context.clone()
                                                 },
                                                 hooks.as_ref(),
@@ -2569,6 +2601,7 @@ async fn run_turn_body(
                                                 skill_restriction.as_ref(),
                                             )),
                                             operators_own_wake: own_wake_now,
+                                            taint_apart_from_route: apart_from_route,
                                             ..task_context.clone()
                                         },
                                         hooks.as_ref(),
@@ -2595,6 +2628,7 @@ async fn run_turn_body(
                             }) {
                                 context_tainted = true;
                                 foreign_taint = true;
+                                apart_from_route = true;
                             }
                             // Reading back a stored result carries the producer's taint into
                             // this turn, whichever turn (or process) produced it.
@@ -2612,6 +2646,7 @@ async fn run_turn_body(
                                 {
                                     context_tainted = true;
                                     foreign_taint = true;
+                                    apart_from_route = true;
                                 }
                             }
                             // Paths a Write in THIS batch has already

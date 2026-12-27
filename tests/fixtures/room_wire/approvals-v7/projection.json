@@ -1,0 +1,133 @@
+{
+  "allowed": {
+    "joon": false,
+    "kira": false,
+    "mina": true
+  },
+  "creator": "kira",
+  "fallback": [
+    {
+      "entry": "permission.mina",
+      "member": "mina",
+      "on": true
+    }
+  ],
+  "invites": [
+    {
+      "invitee": "mina",
+      "inviter": "kira",
+      "state": "joined"
+    },
+    {
+      "invitee": "joon",
+      "inviter": "kira",
+      "state": "joined"
+    }
+  ],
+  "members": [
+    {
+      "creator": true,
+      "invited_by": null,
+      "operator_label": "kira",
+      "role": "kira",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "mina",
+      "role": "mina",
+      "state": "current"
+    },
+    {
+      "creator": false,
+      "invited_by": "kira",
+      "operator_label": "joon",
+      "role": "joon",
+      "state": "current"
+    }
+  ],
+  "posts": [],
+  "statuses": [
+    {
+      "entry": "genesis",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "join.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "invite.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "join.joon",
+      "status": "valid"
+    },
+    {
+      "entry": "item.parser",
+      "status": "valid"
+    },
+    {
+      "entry": "take.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "permission.mina",
+      "status": "valid"
+    },
+    {
+      "entry": "wait.ordinary",
+      "status": "valid"
+    },
+    {
+      "entry": "wait.elevated",
+      "status": "valid"
+    },
+    {
+      "entry": "clear.elevated",
+      "status": "valid"
+    },
+    {
+      "entry": "applied.ordinary",
+      "status": "valid"
+    },
+    {
+      "entry": "clear.ordinary",
+      "status": "valid"
+    }
+  ],
+  "terms": {
+    "cost_micros": null,
+    "name": "Docs room",
+    "tokens": 100000,
+    "topic": "ship the docs"
+  },
+  "version": 7,
+  "waits": [
+    {
+      "applied": {
+        "creator": "kira",
+        "outcome": "allowonce"
+      },
+      "class": "ordinary",
+      "cleared": true,
+      "entry": "wait.ordinary",
+      "id": "call_01",
+      "owner": "mina"
+    },
+    {
+      "applied": null,
+      "class": "elevated",
+      "cleared": true,
+      "entry": "wait.elevated",
+      "id": "call_02",
+      "owner": "mina"
+    }
+  ]
+}

@@ -33,6 +33,7 @@ mod retract;
 pub mod room;
 pub mod room_cards;
 pub mod room_decide;
+pub mod room_fallback;
 pub mod room_proposal;
 mod room_succession;
 pub mod share;

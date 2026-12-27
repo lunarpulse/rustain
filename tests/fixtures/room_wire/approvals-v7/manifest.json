@@ -1,0 +1,52 @@
+{
+  "clock": {
+    "entry_base_ms": 1700000000000,
+    "entry_step_ms": 1000,
+    "frame_now_ms": 1000
+  },
+  "files": [
+    "genesis.json",
+    "entries.json",
+    "projection.json",
+    "frames.json"
+  ],
+  "keys": "disposable test seeds live in tests/p2p/room_wire.rs; this file holds public keys only",
+  "normalised": [],
+  "relay": "not captured: direct loopback QUIC with the relay disabled",
+  "roles": {
+    "joon": {
+      "peer_id": "1220c6107c1842c20449a2e69adba9606b0780be1d0c9cdca5fd2fb771b388d2eadb",
+      "public_key": "TtMvY7818O7vyyXyii4fvchzrig1ZxsMlGD18S5FVqg"
+    },
+    "kira": {
+      "peer_id": "122010ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+      "public_key": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc"
+    },
+    "mina": {
+      "peer_id": "12201f5fe64ec2f8c901be3aad94a41d70c12d2f3a8f43755f902e665c96f41c87e3",
+      "public_key": "QwRr_kCSs-lJlOraFdzCDYqqB7ZY_TlU644O-4vcpd4"
+    },
+    "pat": {
+      "peer_id": "1220f31f5d967197f8859f3fb184cee0857fd4c36bf520b4389b1cbc6b4e1b14ab04",
+      "public_key": "-kg0FH9uaQw2k-_2EzYEZAPNiuKhTzGzxAc1hWkjlWU"
+    },
+    "pearl": {
+      "peer_id": "12208a382c2a33e42c4f39c93a210ff0cbab5c33ea480f28be614b9da208ae63f634",
+      "public_key": "dPhc2jTRwnxGIUhHMekVecPZxs_A2UsoGqEekWIFiqk"
+    },
+    "ravi": {
+      "peer_id": "122048cca97f8993ffaebcac9728d7f94f7144f18090d329d9370a7dfc42db38d14d",
+      "public_key": "iEuIV_TqoWE8YVBNs01L6vNGUXoOMd483dTZtCAdnQs"
+    },
+    "sam": {
+      "peer_id": "12201325b850c2871916eae203f0efc3c8987f64e5e3cdb27679e6d1fa97808357e6",
+      "public_key": "oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA"
+    },
+    "zed": {
+      "peer_id": "12207cb8c4eeba865f0b93ff7b745b8d092eeecf67035c396563fb4bba1cb69dbc83",
+      "public_key": "YqYRtHLYmw5fyTwGm59wC0xVLVW8Doe1YAjvF7ayvr4"
+    }
+  },
+  "version": 7,
+  "what": "room protocol capture of the approvals that stay home (Story 28.5)"
+}

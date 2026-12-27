@@ -24,9 +24,9 @@ use std::sync::Arc;
 use crate::adapters::peer_authority::{Pairings, Standing, standing};
 use crate::adapters::rap::{AgentSigner, FeedLanes};
 use crate::adapters::shared_room::{
-    InviteBook, PairedGrant, PairedKeys, PairedRoutes, RoomAuthority, RoomHost, RoomJoin, RoomLink,
-    RoomOps, RoomRoutes, RoomSync, RoomTransport, SEND_WAIT, StoreOps, StoreRoutes, Switch,
-    SystemMonotonic,
+    ApprovalLink, InviteBook, PairedGrant, PairedKeys, PairedRoutes, RoomAuthority, RoomHost,
+    RoomJoin, RoomLink, RoomOps, RoomRoutes, RoomSync, RoomTransport, SEND_WAIT, StoreOps,
+    StoreRoutes, Switch, SystemMonotonic,
 };
 use crate::domain::clock::SystemClock;
 use crate::domain::models::PeerId;
@@ -71,6 +71,9 @@ pub(super) struct Composed {
     pub local: PeerId,
     pub authority: Arc<dyn RoomAuthority>,
     pub ops: Arc<dyn RoomOps>,
+    /// The approval fallback's frames (Story 28.5): the creator's door and the waiting host's
+    /// backend bind to it.
+    pub approvals: Arc<ApprovalLink>,
 }
 
 /// Build the link, the authority and the handler, once, over `transport`.
@@ -129,7 +132,9 @@ pub(super) async fn compose(
         )
         .with_lanes(lanes),
     );
-    let mut store_ops = StoreOps::new(Arc::clone(&deps.host), Arc::clone(&link));
+    let approvals = ApprovalLink::new(Arc::clone(&deps.host), Arc::clone(&link));
+    let mut store_ops = StoreOps::new(Arc::clone(&deps.host), Arc::clone(&link))
+        .with_approvals(Arc::clone(&approvals));
     if let Some(book) = book {
         let join = RoomJoin::new(
             Arc::clone(&deps.host),
@@ -162,6 +167,7 @@ pub(super) async fn compose(
         local,
         authority,
         ops,
+        approvals,
     }
 }
 

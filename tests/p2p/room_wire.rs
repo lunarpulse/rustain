@@ -862,7 +862,12 @@ async fn receiver(role: &str) -> Receiver {
 }
 
 async fn capture_frames(scene: &[Labeled]) -> Value {
-    let specs = specs(scene);
+    capture_specs(specs(scene)).await
+}
+
+/// Send each of `specs` over real iroh QUIC to a real host and record the frame, the text the
+/// receiver decoded and the answer.
+async fn capture_specs(specs: Vec<Spec>) -> Value {
     let mut receivers: BTreeMap<&str, Receiver> = BTreeMap::new();
     for spec in &specs {
         if !receivers.contains_key(spec.receiver) {
@@ -1404,3 +1409,7 @@ mod items_capture;
 // Bundles, conflicts and decisions (Story 28.4) are captured in a directory of their own.
 #[path = "room_wire_decide.rs"]
 mod decide_capture;
+
+// The approvals that stay home (Story 28.5) are captured in a directory of their own.
+#[path = "room_wire_approval.rs"]
+mod approval_capture;

@@ -122,10 +122,10 @@ fn the_room_keys_conflict_with_nothing() {
 #[test]
 fn the_row_counts_are_pinned() {
     let count = |context: Context| table().iter().filter(|row| row.context == context).count();
-    assert_eq!(count(Context::RoomDoor), 26);
+    assert_eq!(count(Context::RoomDoor), 27);
     assert_eq!(count(Context::RoomForm), 11);
     assert_eq!(count(Context::RoomsOn), 9);
-    assert_eq!(count(Context::RoomInvite), 3);
+    assert_eq!(count(Context::RoomInvite), 4);
 }
 
 /// Every command is either a row or one of the three that are not: the leader's, the parent
@@ -151,6 +151,7 @@ fn has_no_row_of_its_own(cmd: RoomCmd) -> bool {
         | RoomCmd::Decline
         | RoomCmd::Details
         | RoomCmd::Limit
+        | RoomCmd::Fallback
         | RoomCmd::Withdraw
         | RoomCmd::Say
         | RoomCmd::Leave
@@ -193,6 +194,7 @@ fn every_command_has_a_row_or_a_named_reason_not_to() {
         RoomCmd::Later,
         RoomCmd::Details,
         RoomCmd::Limit,
+        RoomCmd::Fallback,
         RoomCmd::Withdraw,
         RoomCmd::Say,
         RoomCmd::Leave,
@@ -240,6 +242,7 @@ fn acting_rows_are_dead_in_a_read_only_client_and_viewing_rows_are_not() {
         RoomCmd::PostItem,
         RoomCmd::Release,
         RoomCmd::Mediator,
+        RoomCmd::Fallback,
         RoomCmd::Submit,
     ];
     let writer = AvailCtx::attached(80, false);

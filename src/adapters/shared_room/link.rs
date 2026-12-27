@@ -790,6 +790,7 @@ pub trait RoomOps: Send + Sync {
 pub struct StoreOps {
     join: Option<Arc<RoomJoin>>,
     sync: Arc<RoomSync>,
+    approvals: Option<Arc<super::approval_link::ApprovalLink>>,
 }
 
 impl StoreOps {
@@ -798,7 +799,16 @@ impl StoreOps {
         Self {
             sync: RoomSync::new(host, link),
             join: None,
+            approvals: None,
         }
+    }
+
+    /// Serve the approval fallback frames (`approval_detail`, `fallback`) through `approvals`.
+    /// Without it a profile-7 room's fallback frames are refused `NotAuthorized`.
+    #[must_use]
+    pub fn with_approvals(mut self, approvals: Arc<super::approval_link::ApprovalLink>) -> Self {
+        self.approvals = Some(approvals);
+        self
     }
 
     /// The sync half: head statements, catch-up and the loop that drives them.
@@ -863,6 +873,12 @@ impl RoomOps for StoreOps {
                         last,
                         bytes,
                     } => self.sync.on_body(from, room, hash, seq, last, bytes).await,
+                    op @ (RoomOp::ApprovalDetail(_) | RoomOp::Fallback(_)) => {
+                        match &self.approvals {
+                            Some(approvals) => approvals.on_frame(from, room, version, op),
+                            None => RoomReply::Refused(LinkRefusal::NotAuthorized),
+                        }
+                    }
                     _ => RoomReply::Refused(LinkRefusal::NotAuthorized),
                 }
             }

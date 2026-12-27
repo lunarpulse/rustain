@@ -12,6 +12,9 @@ use super::object::{
     MediatorBodyV5, ObjectError, RefusedBody, ReleaseBody, RemoveBody, SuccessionBody, SummaryBody,
     TakeBody, TermsBody, UnsignedEntry, WakeBody, check_leave_body, invalid,
 };
+use super::object_approval::{
+    ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackPermissionBody,
+};
 use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
 
 /// One signed entry, as canonical bytes without the storage line feed.
@@ -124,6 +127,14 @@ pub enum Kind {
     SendBack,
     /// Profile 6: a decider settles a conflict or a disagreement.
     Decision,
+    /// Profile 7: a member's operator turns the approval fallback on or off for its membership.
+    FallbackPermission,
+    /// Profile 7: a member's host says a call of its agent has waited for its operator.
+    ApprovalWait,
+    /// Profile 7: a member's host says one of its waits is over.
+    ApprovalClear,
+    /// Profile 7: a member's host accepted the creator's answer to one of its waits.
+    FallbackApplied,
 }
 
 impl Kind {
@@ -176,6 +187,10 @@ impl Kind {
             Self::BundleAccept => "bundle_accept",
             Self::SendBack => "send_back",
             Self::Decision => "decision",
+            Self::FallbackPermission => "fallback_permission",
+            Self::ApprovalWait => "approval_wait",
+            Self::ApprovalClear => "approval_clear",
+            Self::FallbackApplied => "fallback_applied",
         }
     }
 }
@@ -305,6 +320,40 @@ const V6_KINDS: &[Kind] = &[
     Kind::Decision,
 ];
 
+/// Version 7 (Story 28.5): everything of version 6, and the approval fallback of the room:
+/// `fallback_permission`, `approval_wait`, `approval_clear` and `fallback_applied`.
+const V7_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+    Kind::Item,
+    Kind::Take,
+    Kind::Release,
+    Kind::Contribution,
+    Kind::DiscussionClose,
+    Kind::Bundle,
+    Kind::BundleAccept,
+    Kind::SendBack,
+    Kind::Decision,
+    Kind::FallbackPermission,
+    Kind::ApprovalWait,
+    Kind::ApprovalClear,
+    Kind::FallbackApplied,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -314,10 +363,10 @@ pub struct Profile {
 
 impl Profile {
     /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 6;
+    pub const HIGHEST_VERSION: u16 = 7;
 
     /// Every version this host implements, ascending: what a member declares it can serve.
-    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5, 6];
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5, 6, 7];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -349,6 +398,10 @@ impl Profile {
             6 => Ok(Self {
                 version,
                 kinds: V6_KINDS,
+            }),
+            7 => Ok(Self {
+                version,
+                kinds: V7_KINDS,
             }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
@@ -544,6 +597,22 @@ impl Profile {
             Kind::DiscussionClose => {
                 operator_only(entry)?;
                 DiscussionCloseBody::from_value(body)?;
+            }
+            Kind::FallbackPermission => {
+                operator_only(entry)?;
+                FallbackPermissionBody::from_value(body)?;
+            }
+            Kind::ApprovalWait => {
+                agent_only(entry)?;
+                ApprovalWaitBody::from_value(body)?;
+            }
+            Kind::ApprovalClear => {
+                agent_only(entry)?;
+                ApprovalClearBody::from_value(body)?;
+            }
+            Kind::FallbackApplied => {
+                agent_only(entry)?;
+                FallbackAppliedBody::from_value(body)?;
             }
             Kind::CoopAppoint | Kind::CoopWithdraw => {
                 operator_only(entry)?;

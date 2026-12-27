@@ -81,6 +81,10 @@ pub(super) enum Expect {
     Remove,
     /// An appointment or the withdrawal of a co-operator.
     Coop,
+    /// This host's own approval fallback switch, turned on or off.
+    Fallback {
+        on: bool,
+    },
     /// Share these summaries with the agent (empty: stop sharing).
     Share {
         entries: Vec<EntryHash>,
@@ -599,7 +603,9 @@ impl RoomDoor {
                 self.notice = Some(Notice::Refused(reason));
             }
             (expected, refused) => {
-                if !self.work_answered(expected, refused) && !self.fetch_answered(expected, refused)
+                if !self.fallback_answered(expected, refused)
+                    && !self.work_answered(expected, refused)
+                    && !self.fetch_answered(expected, refused)
                 {
                     self.decide_answered(expected, refused);
                 }

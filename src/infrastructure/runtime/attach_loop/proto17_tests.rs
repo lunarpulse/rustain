@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        26,
-        "this build declares 26 in its Attach (28.4: bundles and decisions, after 28.3's 25)"
+        28,
+        "this build declares 28 in its Attach (28.5: the approval fallback; 26.5 takes 27)"
     );
 }
 

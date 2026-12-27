@@ -36,7 +36,8 @@ use crate::adapters::share::{
 };
 use crate::domain::models::{PeerId, RequestId, ToolRisk};
 use crate::domain::services::approval_runtime::{
-    ApprovalRuntime, ConsumeRefusal, GuestExpect, GuestOutcome, PendingReview, ReviewScope,
+    ApprovalRuntime, ConsumeAuthority, ConsumeRefusal, GuestExpect, GuestOutcome, PendingReview,
+    ReviewScope,
 };
 
 /// How long a kept question waits for an answer before its turn goes on without one.
@@ -88,6 +89,9 @@ pub(super) struct Dialogs {
     runtime: Option<Weak<ApprovalRuntime>>,
     /// The counts last sent: ordinary, elevated, consent.
     pub(super) counts: Option<(u16, u16, u16)>,
+    /// The room fallback's routing (Story 28.5): a session whose approvals stay home is offered
+    /// to no link, and no link decides it. Unset: every ordinary call is a link's, as before.
+    pub(super) routing: Option<Arc<dyn super::server::guest_dialogs::RoomApprovalObserver>>,
     /// The ordered sender of each served link.
     pub(super) outbox: HashMap<LinkId, tokio::sync::mpsc::Sender<Out>>,
     /// Withdrawals a holder could not be sent: (request, offer), by link.
@@ -101,7 +105,7 @@ fn carriable(id: &str) -> bool {
 
 /// The exact call, as a holder reads it: the tool and its input as JSON. `None` when it
 /// cannot be shown whole (over the bound), in which case it is a count and nothing more.
-fn call_text(review: &PendingReview) -> Option<String> {
+pub(in crate::adapters::daemon) fn call_text(review: &PendingReview) -> Option<String> {
     if review.tool.chars().any(char::is_control) {
         return None;
     }
@@ -150,9 +154,13 @@ impl Inner {
         id: &RequestId,
     ) {
         self.dialogs.lock().runtime = Some(Arc::downgrade(runtime));
+        let routing = self.dialogs.lock().routing.clone();
         if carriable(&id.0)
             && let Some(view) = runtime.guest_view(id).await
             && view.eligible
+            && !routing
+                .as_ref()
+                .is_some_and(|room| room.routes_home(view.review.source.conversation_id()))
             && let Some(text) = call_text(&view.review)
         {
             let holders = {
@@ -527,7 +535,19 @@ impl Inner {
                     risk,
                     fence_live: &live,
                 };
-                match runtime.resolve_guarded(&request, &expect, outcome).await {
+                // A session bound to a room whose approvals stay home is no link's to decide,
+                // whatever offer an earlier grant holds: judged again at the consume.
+                let routing = self.dialogs.lock().routing.clone();
+                let home = move |conversation: &str| {
+                    routing
+                        .as_ref()
+                        .is_some_and(|room| room.routes_home(conversation))
+                };
+                let authority = ConsumeAuthority::ControlLink { routed_home: &home };
+                match runtime
+                    .resolve_guarded_as(&request, &authority, &expect, outcome)
+                    .await
+                {
                     Ok(()) => {
                         let tool = tool.unwrap_or_default();
                         let tool: String = tool.chars().take(64).collect();
@@ -629,5 +649,16 @@ impl GuestDialogs for ShareHost {
 
     async fn question(&self, question: GuestQuestion) {
         self.inner.dialog_question(question).await;
+    }
+}
+
+impl ShareHost {
+    /// Bind the room fallback's routing (Story 28.5): a session whose approvals stay home is
+    /// offered to no link and decided by none. Unbound, nothing is routed.
+    pub(super) fn bind_approval_routing(
+        &self,
+        routing: Arc<dyn super::server::guest_dialogs::RoomApprovalObserver>,
+    ) {
+        self.inner.dialogs.lock().routing = Some(routing);
     }
 }

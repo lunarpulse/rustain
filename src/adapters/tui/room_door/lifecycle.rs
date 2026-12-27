@@ -345,6 +345,11 @@ impl RoomDoor {
                 cmd: Some(RoomCmd::Leave),
                 why: leave,
             },
+            ActionRow {
+                label: super::optin::fallback_label(view),
+                cmd: Some(RoomCmd::Fallback),
+                why: self.fallback_refusal(view),
+            },
         ]
     }
 
@@ -377,6 +382,7 @@ impl RoomDoor {
                 }
                 match chosen {
                     Some(RoomCmd::Leave) => self.ask_leave(),
+                    Some(RoomCmd::Fallback) => self.fallback_key(),
                     Some(RoomCmd::Invite) => {
                         self.members_open = true;
                         self.notice = Some(Notice::Plain(

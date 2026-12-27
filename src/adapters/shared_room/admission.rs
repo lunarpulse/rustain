@@ -323,6 +323,15 @@ fn judge(
             }
             Ok(scope)
         }
+        // The fallback operations move only between current members of a profile-7 room; whether
+        // the sender may ask or answer is the waiting host's own judgment at the effect.
+        RoomOp::ApprovalDetail(_) | RoomOp::Fallback(_) => {
+            let scope = member_scope(source, sender, request)?;
+            if !super::wire::approvals_known(request.version) {
+                return Err(LinkRefusal::Malformed);
+            }
+            Ok(scope)
+        }
         RoomOp::Invite(invite) => invite_scope(source, sender, request, invite),
         RoomOp::Answer { invite, .. } => answer_scope(source, sender, request, invite),
         // These two are judged against the invitee's own held invite: the inviter that sent

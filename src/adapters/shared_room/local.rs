@@ -367,7 +367,7 @@ const OPERATOR_NOTICE_MS: i64 = 60_000;
 pub struct RoomHost {
     data_dir: PathBuf,
     pub(super) config: Arc<ArcSwap<AppConfig>>,
-    clock: Arc<dyn Clock>,
+    pub(super) clock: Arc<dyn Clock>,
     pub(super) lease_live: LeaseProbe,
     /// Each room opened once and kept: the one copy every write and every read goes through,
     /// so two sessions never hold two writers over one room.
