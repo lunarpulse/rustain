@@ -99,5 +99,7 @@ A scene is a file: add `assets/try-it/control-centre/scenes/NN-slug.json` (see
 runner has no code for any scene by name. Two things a file cannot bring with it: a scene whose
 model reads a file needs that file in `assets/try-it/control-centre/fixtures/srv/` and in the
 runner's fixture list, and a scene may call only tools known to start no process
-(`converse_with_peer`, `Read`, `Write`, `Edit`). The scene vocabulary also has `view_link` and
-`control_link` waits for the room pack; this pack's runner stops with a sentence at one.
+(`converse_with_peer`, `Read`, `Write`, `Edit`). A `view_link` or `control_link` wait reads the
+link srv's `/share` door shows (scenes 5 and 6); a scene moves it to hq with `transfer`, as it does
+a pairing link. A scene may press `esc` (to close the door or a reader) but never a letter that
+answers a card: a card is answered by a `decide` step.

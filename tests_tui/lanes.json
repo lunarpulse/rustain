@@ -59,6 +59,7 @@
     "test_story_26_4_control.py": "native_nightly",
     "test_story_26_4_issuer.py": "native_nightly",
     "test_story_26_4_view.py": "native_nightly",
+    "test_story_26_4_pack.py": "native_nightly",
     "test_story_26_10_model_send.py": "native_nightly",
     "test_story_26_3_conversation.py": "native_nightly",
     "test_story_28_1_room.py": "native_nightly",

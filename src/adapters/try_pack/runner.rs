@@ -195,6 +195,7 @@ pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
         "end" => b"\x1b[F",
         "ctrl_x_enter" => b"\x18\r",
         "ctrl_x_j" => b"\x18j",
+        "esc" => b"\x1b",
         _ => return None,
     })
 }
@@ -331,6 +332,59 @@ pub fn link_on_screen(screen: &str, cols: usize) -> Option<String> {
         if token.len() > PREFIX.len() {
             return Some(token);
         }
+    }
+    None
+}
+
+/// The guest link the share door shows: `rustain://watch/v1.<peer>.<link>.<secret>`. The door
+/// paints it inside a frame, wrapped over rows, on top of the transcript. Each row that ends in
+/// the frame's right border gives the text between its last two borders, without padding, and
+/// the rows are joined before the three parts are read at their fixed lengths.
+/// `None` when no whole link is on the screen.
+#[must_use]
+pub fn guest_link_on_screen(screen: &str) -> Option<String> {
+    const PREFIX: &str = "rustain://watch/v1.";
+    const PARTS: [usize; 3] = [68, 22, 43];
+    let joined: String = screen
+        .lines()
+        .filter_map(|row| {
+            let (_, inside) = row.trim_end().strip_suffix('│')?.rsplit_once('│')?;
+            Some(inside.trim())
+        })
+        .collect();
+    let mut from = 0;
+    while let Some(at) = joined[from..].find(PREFIX) {
+        let start = from + at;
+        let mut rest = &joined[start + PREFIX.len()..];
+        let mut link = String::from(PREFIX);
+        let mut whole = true;
+        for (index, length) in PARTS.iter().enumerate() {
+            // Exactly the fixed length: the next framed row's text follows the secret with
+            // nothing between, so a longer run of the same letters is not part of it.
+            let part: String = rest
+                .chars()
+                .take(*length)
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+                .collect();
+            if part.len() != *length {
+                whole = false;
+                break;
+            }
+            link.push_str(&part);
+            rest = &rest[part.len()..];
+            if index + 1 < PARTS.len() {
+                let Some(next) = rest.strip_prefix('.') else {
+                    whole = false;
+                    break;
+                };
+                link.push('.');
+                rest = next;
+            }
+        }
+        if whole {
+            return Some(link);
+        }
+        from = start + PREFIX.len();
     }
     None
 }
@@ -856,11 +910,18 @@ impl Player<'_> {
                 self.links.insert(binding.clone(), link);
                 Ok(())
             }
-            Await::ViewLink { .. } | Await::ControlLink { .. } => Err(Fail::Step(
-                "this pack has no guest link to wait for; the control-centre pack's runner \
-                 does not play view or control links"
-                    .into(),
-            )),
+            Await::ViewLink { binding, .. } | Await::ControlLink { binding, .. } => {
+                let pane = Self::writer_pane(side)?;
+                let known: Vec<String> = self.links.values().cloned().collect();
+                let link = self
+                    .until("the guest link in the share door", bound, |me| {
+                        let screen = me.panes.get(&pane)?.screen_text();
+                        guest_link_on_screen(&screen).filter(|link| !known.contains(link))
+                    })
+                    .await?;
+                self.links.insert(binding.clone(), link);
+                Ok(())
+            }
             Await::Ask { binding, .. } => {
                 let asker = side.as_str().to_owned();
                 let handle = self
@@ -1312,7 +1373,9 @@ mod tests {
         }
         assert_eq!(key_bytes("ctrl_x_enter"), Some(&b"\x18\r"[..]));
         assert_eq!(key_bytes("y"), None, "a letter can never answer a decision");
-        assert_eq!(key_bytes("esc"), None);
+        // `esc` closes a frame or sets a card aside for later; it decides nothing.
+        assert_eq!(key_bytes("esc"), Some(&b"\x1b"[..]));
+        assert_eq!(key_bytes("d"), None);
     }
 
     #[test]
@@ -1365,6 +1428,36 @@ mod tests {
         let short = format!("    {}   works once\nafter", &token[..40]);
         assert_eq!(link_on_screen(&short, 130), Some(token[..40].to_owned()));
         assert_eq!(link_on_screen("nothing to see here", 130), None);
+    }
+
+    #[test]
+    fn a_guest_link_wrapped_inside_the_doors_frame_is_read_whole_and_a_cut_one_is_not() {
+        let link = format!(
+            "rustain://watch/v1.{}.{}.{}",
+            "ab".repeat(34),
+            "A".repeat(22),
+            "b_-".repeat(14) + "c"
+        );
+        assert_eq!(link.len() - "rustain://watch/v1.".len(), 68 + 22 + 43 + 2);
+        let framed = |text: &str| -> String {
+            text.as_bytes()
+                .chunks(50)
+                .map(|row| format!("│ log │ {:<50} │\n", std::str::from_utf8(row).unwrap()))
+                .collect()
+        };
+        // The row after the link is glued to the secret's last row once the borders are gone.
+        let screen = format!(
+            "Share\n│ some transcript text\n{}│ log │ The holder reads this session. │\n",
+            framed(&link)
+        );
+        assert_eq!(
+            guest_link_on_screen(&screen).as_deref(),
+            Some(link.as_str())
+        );
+        // The same text outside a frame, or a link missing its last characters, is not one.
+        assert_eq!(guest_link_on_screen(&link), None);
+        let cut = &link[..link.len() - 1];
+        assert_eq!(guest_link_on_screen(&framed(cut)), None);
     }
 
     #[test]
