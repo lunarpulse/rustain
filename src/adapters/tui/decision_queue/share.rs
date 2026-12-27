@@ -22,6 +22,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+pub use super::room_fallback::DecisionOrigin;
 use super::{
     Arrival, DecisionDraft, DecisionKey, DecisionKind, DecisionSubject, NO_LONGER_PENDING, Raised,
     StaleCopy, raise, withdraw_key,
@@ -66,6 +67,8 @@ pub struct ServerOfferPayload {
     /// What the issuer said became of the answer, when it said the answer was acted on: the
     /// card then reads this, not "no longer pending", once the host closes the dialog.
     pub decided: Option<&'static str>,
+    /// Where an answer goes: a control link's reader, or the room's fallback.
+    pub origin: DecisionOrigin,
 }
 
 /// What a key asks of an offer, whichever registry row named it.
@@ -112,7 +115,13 @@ fn queued(state: &TuiState) -> Vec<(DecisionKey, ServerOfferPayload)> {
         .items()
         .filter(|item| !item.is_stale())
         .filter_map(|item| match &item.subject {
-            DecisionSubject::ServerOffer(payload) => Some((item.key(), (**payload).clone())),
+            // A room fallback card is the room's, not a control link's: the link's reader
+            // never counts, withdraws or marks it.
+            DecisionSubject::ServerOffer(payload)
+                if payload.origin == DecisionOrigin::ControlLink =>
+            {
+                Some((item.key(), (**payload).clone()))
+            }
             _ => None,
         })
         .collect()
@@ -148,6 +157,7 @@ pub fn show(state: &mut TuiState, offer: &ReaderOffer) -> Option<Raised> {
         sent: None,
         unconfirmed: None,
         decided: None,
+        origin: DecisionOrigin::ControlLink,
     };
     let draft = DecisionDraft::new(kind_of(offer.kind), String::new())
         .source(source_of(&offer.decision))
@@ -249,6 +259,14 @@ pub(super) fn on_input(
     if payload.sent.is_some() {
         return;
     }
+    if matches!(payload.origin, DecisionOrigin::RoomFallback(_)) {
+        match input {
+            Input::AllowOnce => super::room_fallback::on_input(state, key, payload, true),
+            Input::Deny => super::room_fallback::on_input(state, key, payload, false),
+            _ => {}
+        }
+        return;
+    }
     let (outcome, sent) = match (payload.kind, input) {
         (OfferKind::Tool, Input::AllowOnce) => (Decision::AllowOnce, Sent::AllowOnce),
         (OfferKind::Tool, Input::Deny) => (Decision::Deny, Sent::Deny),
@@ -299,6 +317,16 @@ fn esc() -> String {
 
 /// The rail of an offer's card: the keys that do something now.
 pub(super) fn rail(payload: &ServerOfferPayload) -> Vec<(String, &'static str)> {
+    if let DecisionOrigin::RoomFallback(card) = &payload.origin {
+        let confirm = |command: CardCmd| keymap::render::rail(Context::DecisionConfirm, command);
+        return super::room_fallback::rail(
+            payload,
+            card,
+            esc(),
+            confirm(CardCmd::Yes),
+            confirm(CardCmd::No),
+        );
+    }
     if payload.sent.is_some() {
         return vec![(esc(), "Later")];
     }
@@ -347,6 +375,7 @@ pub(super) fn kind_rail(kind: DecisionKind) -> Vec<(String, &'static str)> {
         sent: None,
         unconfirmed: None,
         decided: None,
+        origin: DecisionOrigin::ControlLink,
     };
     rail(&probe)
 }
@@ -357,16 +386,16 @@ pub fn copy_text(payload: &ServerOfferPayload) -> String {
     payload.call.clone()
 }
 
-fn plain(text: String) -> Line<'static> {
+pub(super) fn plain(text: String) -> Line<'static> {
     Line::from(Span::raw(text))
 }
 
-fn rows(text: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn rows(text: &str, width: usize) -> Vec<Line<'static>> {
     wrap(text, width).into_iter().map(plain).collect()
 }
 
 /// The exact text, line by line, cut at the row edge and never reflowed.
-fn exact(call: &str, width: usize) -> Vec<Line<'static>> {
+pub(super) fn exact(call: &str, width: usize) -> Vec<Line<'static>> {
     call.split('\n')
         .flat_map(|line| {
             if line.is_empty() {
@@ -382,6 +411,9 @@ fn exact(call: &str, width: usize) -> Vec<Line<'static>> {
 /// The card's body.
 #[must_use]
 pub(crate) fn lines(payload: &ServerOfferPayload, width: usize) -> Vec<Line<'static>> {
+    if let DecisionOrigin::RoomFallback(card) = &payload.origin {
+        return super::room_fallback::lines(payload, card, width);
+    }
     let mut out = Vec::new();
     // What happened to the holder's own answer comes first: it must stay in view however long
     // the call below is.

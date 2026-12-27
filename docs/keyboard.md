@@ -999,6 +999,7 @@ Also inherits: Decisions.
 | `a` | List what can be done in the room, with the reason for each thing that cannot be done now | attached | portable |  |
 | `u` | Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share | attached | portable |  |
 | `W` | Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm | attached | portable |  |
+| `f` | Allow your room's creator to answer your agent's ordinary tool approvals when the whole room has been stuck for 30 minutes, or stop that; off until you turn it on | attached | portable |  |
 | `Up` | Select the previous entry, member or picker row | attached | portable |  |
 | `k` | Select the previous entry, member or picker row | attached | portable |  |
 | `Down` | Select the next entry, member or picker row | attached | portable |  |
@@ -1048,6 +1049,7 @@ Also inherits: Decisions.
 | `y` | Accept the invite with the limit shown; the inviter's machine then confirms | attached | portable |  |
 | `n` | Decline the invite: nothing is joined | attached | portable |  |
 | `l` | Set your limit for the room | attached | portable |  |
+| `f` | Choose whether the room's creator may answer your agent's ordinary tool approvals when the whole room has been stuck for 30 minutes; off unless you choose it | attached | portable |  |
 
 ## Share
 

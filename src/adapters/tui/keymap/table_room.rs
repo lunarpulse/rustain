@@ -60,6 +60,9 @@ pub enum RoomCmd {
     Details,
     /// `l` on an invite: set your limit.
     Limit,
+    /// `f`: on an invite, choose whether the room's creator may answer your agent's ordinary
+    /// approvals when the whole room is stuck; at the door, turn that on or off for the room.
+    Fallback,
     /// `r`: write to the room; the text goes in the Say draft, apart from the composer.
     Say,
     /// `L`: leave the room, after a confirmation.
@@ -192,6 +195,7 @@ pub const ROWS: &[Binding] = &[
     d(&[Key::Char('a')], RoomCmd::Actions, "Actions").does("List what can be done in the room, with the reason for each thing that cannot be done now"),
     d(&[Key::Char('u')], RoomCmd::Share, "Share").avail(writer_only).does("Share the selected summary (or, on the catch-up card, the room's summaries) with your agent, or stop sharing: your agent reads only what names it or what you share"),
     d(&[Key::Char('W')], RoomCmd::Withdraw, "Withdraw").avail(writer_only).does("Take back your answer to an invite while it waits for the inviter to confirm it; press again to confirm"),
+    d(&[Key::Char('f')], RoomCmd::Fallback, "Fallback").avail(writer_only).does("Allow your room's creator to answer your agent's ordinary tool approvals when the whole room has been stuck for 30 minutes, or stop that; off until you turn it on"),
     d(&[Key::Up], RoomCmd::Up, "Select").does("Select the previous entry, member or picker row"),
     d(&[Key::Char('k')], RoomCmd::Up, "").does("Select the previous entry, member or picker row"),
     d(&[Key::Down], RoomCmd::Down, "Select").does("Select the next entry, member or picker row"),
@@ -225,6 +229,7 @@ pub const ROWS: &[Binding] = &[
     inv(&[Key::Char('y')], RoomCmd::Accept, "Accept").does("Accept the invite with the limit shown; the inviter's machine then confirms"),
     inv(&[Key::Char('n')], RoomCmd::Decline, "Decline").does("Decline the invite: nothing is joined"),
     inv(&[Key::Char('l')], RoomCmd::Limit, "Limit").does("Set your limit for the room"),
+    inv(&[Key::Char('f')], RoomCmd::Fallback, "Fallback").does("Choose whether the room's creator may answer your agent's ordinary tool approvals when the whole room has been stuck for 30 minutes; off unless you choose it"),
 ];
 
 /// The key texts every room hint paints, read once from the table. The door paints no key

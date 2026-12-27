@@ -17,10 +17,12 @@
 
 pub mod decide;
 pub mod decide_paint;
+mod fallback;
 mod form;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
+mod optin;
 mod paint;
 mod reader;
 #[cfg(test)]
@@ -61,6 +63,7 @@ use crate::domain::models::PeerId;
 use form::Form;
 use say::{Expect, Say};
 
+pub(crate) use fallback::FallbackWait;
 pub use lifecycle::{Succession, SuccessorOption};
 pub use say::Ask;
 
@@ -106,6 +109,8 @@ enum Pending {
     Invite(String),
     /// An answer to this received invite.
     Answer(EntryHash),
+    /// The choice of the approval fallback on this received invite, sent before its answer.
+    Choice,
 }
 
 /// A mediator's proposal to close a discussion this operator opened, as the record says it.
@@ -440,6 +445,18 @@ impl RoomDoor {
         });
     }
 
+    /// Choose, on the open card `invite`, that the room it opens gets this host's approval
+    /// fallback once the join is confirmed. Sent before the accept; a refusal leaves it off.
+    pub(crate) fn choose_fallback(&mut self, invite: EntryHash) {
+        if !self.writer {
+            return;
+        }
+        self.pending.push_back(Pending::Choice);
+        self.outbox.push(ClientFrame::RoomInvite {
+            action: InviteAction::ChooseFallback { invite, on: true },
+        });
+    }
+
     /// Answer the card `invite`. Only the writer answers, and only the card it names.
     pub(crate) fn answer(
         &mut self,
@@ -739,6 +756,12 @@ impl RoomDoor {
                 self.take_cards(cards.clone());
             }
             InviteOutcome::Answered { state, cards } => {
+                if matches!(self.pending.front(), Some(Pending::Choice)) {
+                    // The choice was kept; the card stays open until the answer that follows.
+                    self.pending.pop_front();
+                    self.take_cards(cards.clone());
+                    return;
+                }
                 if matches!(self.pending.front(), Some(Pending::Answer(_))) {
                     self.pending.pop_front();
                 }
@@ -776,6 +799,10 @@ impl RoomDoor {
                     self.attach_lists -= 1;
                 } else if matches!(reason, RoomRefusal::NotWriter) {
                     self.set_writer(false);
+                } else if matches!(self.pending.front(), Some(Pending::Choice)) {
+                    // The answer that follows still goes, with the fallback off.
+                    self.pending.pop_front();
+                    self.notice = Some(Notice::Refused(*reason));
                 } else if let Some(Pending::Answer(invite)) = self.pending.front().cloned() {
                     // The card whose answer it was shows it, whatever else is open.
                     self.pending.pop_front();
@@ -885,6 +912,7 @@ impl RoomDoor {
         }
         match cmd {
             RoomCmd::Actions => self.open_actions(),
+            RoomCmd::Fallback => self.fallback_key(),
             RoomCmd::Coop => self.coop_key(),
             RoomCmd::Work => self.work_key(),
             RoomCmd::PostItem => self.post_item_key(),

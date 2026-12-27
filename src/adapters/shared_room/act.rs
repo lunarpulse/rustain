@@ -40,6 +40,7 @@ use super::object::{
     MediatorBody, MediatorBodyV5, RemoveBody, RoomId, SuccessionBody, SummaryBody, TermsBody,
     VerifiedEntry, WakeBody, WakeClass, check_label, is_plain_chat,
 };
+use super::object_approval::FallbackPermissionBody;
 use super::profile::{
     Kind, MAX_CHAT_TEXT_LOCAL_BYTES, MAX_COVERS, MAX_NAMES, MAX_NOTE_BYTES, MAX_REASON_BYTES,
     MAX_SUMMARY_BYTES, Profile,
@@ -138,6 +139,9 @@ pub enum RoomAction {
         item: EntryHash,
         outcome: DisagreementChoice,
     },
+    /// Allow or stop the approval fallback for this host's membership of `room` (profile 7
+    /// only; off until turned on). Turning it off takes effect here before any entry replicates.
+    SetFallbackPermission { room: RoomId, on: bool },
 }
 
 /// What this host's agent says through its tool (never typed by the operator).
@@ -197,6 +201,10 @@ pub enum InviteAction {
         choice: InviteChoice,
         own_limit: Option<Budget>,
     },
+    /// Choose, on the open card `invite`, whether the room it opens gets this host's approval
+    /// fallback once the join is confirmed (Story 28.5). Off unless chosen; read once, when the
+    /// join is confirmed, to write this membership's first permission record.
+    ChooseFallback { invite: EntryHash, on: bool },
 }
 
 /// What the operator chose on a card.
@@ -228,6 +236,11 @@ pub trait InviteDoor: Send + Sync {
     async fn decline(&self, invite: &EntryHash, reason: DeclineReason) -> Result<(), RoomRefusal>;
     /// Take back an accepted answer that still waits for the inviter's confirmation.
     async fn withdraw(&self, _invite: &EntryHash) -> Result<(), RoomRefusal> {
+        Err(RoomRefusal::NoPeerConnection)
+    }
+    /// Choose, before accepting, whether the room this card opens gets this host's approval
+    /// fallback once the join is confirmed. Off unless chosen.
+    async fn choose_fallback(&self, _invite: &EntryHash, _on: bool) -> Result<(), RoomRefusal> {
         Err(RoomRefusal::NoPeerConnection)
     }
 }
@@ -275,6 +288,10 @@ impl InviteDoor for JoinDoor {
 
     async fn withdraw(&self, invite: &EntryHash) -> Result<(), RoomRefusal> {
         self.join()?.withdraw(invite).await
+    }
+
+    async fn choose_fallback(&self, invite: &EntryHash, on: bool) -> Result<(), RoomRefusal> {
+        self.join()?.choose_fallback(invite, on).await
     }
 }
 
@@ -359,7 +376,8 @@ fn check_action(action: &RoomAction, config: &AppConfig) -> Result<(), RoomRefus
         }
         RoomAction::SendBack { .. } | RoomAction::DecideDisagreement { .. } => check_decide(action),
         RoomAction::AcceptBundle { .. } | RoomAction::DecideConflict { .. } => Ok(()),
-        RoomAction::Leave
+        RoomAction::SetFallbackPermission { .. }
+        | RoomAction::Leave
         | RoomAction::Remove { .. }
         | RoomAction::Appoint { .. }
         | RoomAction::Withdraw { .. }
@@ -584,9 +602,7 @@ impl RoomHost {
         stores: &'a mut HashMap<RoomId, RoomStore>,
         room: &RoomId,
     ) -> Result<&'a mut RoomStore, RoomRefusal> {
-        let open = || {
-            RoomStore::open_verified(self.data_dir(), room).map_err(|error| open_refusal(&error))
-        };
+        let open = || self.open_store(room).map_err(|error| open_refusal(&error));
         match stores.entry(*room) {
             Entry::Occupied(mut held) => {
                 if !held
@@ -594,7 +610,9 @@ impl RoomHost {
                     .is_current()
                     .map_err(|error| open_refusal(&error))?
                 {
-                    *held.get_mut() = open()?;
+                    let mut fresh = open()?;
+                    fresh.inherit_approval_clocks(held.get_mut());
+                    *held.get_mut() = fresh;
                 }
                 Ok(held.into_mut())
             }
@@ -615,8 +633,11 @@ impl RoomHost {
         session: &str,
         action: RoomAction,
     ) -> Result<RoomView, RoomRefusal> {
-        self.apply_locked(lease, session, action)
-            .map(|view| self.with_bodies(self.with_shared(self.with_refused(self.with_sent(view)))))
+        self.apply_locked(lease, session, action).map(|view| {
+            self.with_approvals(
+                self.with_bodies(self.with_shared(self.with_refused(self.with_sent(view)))),
+            )
+        })
     }
 
     fn apply_locked(
@@ -851,6 +872,23 @@ impl RoomHost {
             RoomAction::Share { .. } | RoomAction::Unshare => {
                 return Err(RoomRefusal::Internal.into());
             }
+            RoomAction::SetFallbackPermission { room, on } => {
+                if room != store.room() {
+                    return Err(RoomRefusal::NotInRoom.into());
+                }
+                if !store.profile().has(Kind::FallbackPermission) {
+                    return Err(RoomRefusal::EntryRefused.into());
+                }
+                // This host's own switch first: a revoke holds here before anything replicates,
+                // and an enable stays inert until the signed setting agrees.
+                store
+                    .set_fallback_local(*on)
+                    .map_err(|error| Act::from(write_refusal(error)))?;
+                (
+                    Kind::FallbackPermission,
+                    FallbackPermissionBody { on: *on }.to_value(),
+                )
+            }
             RoomAction::Terms { topic, budget } => {
                 if !creator {
                     return Err(RoomRefusal::NotCreator.into());
@@ -1003,9 +1041,9 @@ impl RoomHost {
                 None => view,
             }
         };
-        Ok(self.with_bodies(self.with_notice(
+        Ok(self.with_approvals(self.with_bodies(self.with_notice(
             self.with_shared(self.with_aliases(self.with_refused(self.with_sent(view)))),
-        )))
+        ))))
     }
 
     /// The entries the operator selected to share with the agent in `room`, oldest selection
@@ -1683,6 +1721,25 @@ impl RoomHost {
         door.withdraw(invite).await?;
         self.invites_changed();
         Ok(ReceivedState::Withdrawn)
+    }
+
+    /// The writer's choice, on the open card `invite`, of the approval fallback for the room it
+    /// opens. Nothing is written to any room.
+    ///
+    /// # Errors
+    ///
+    /// The switch is off, the lease is lost, no peer connection is set up, or the card is
+    /// unknown or not open.
+    pub async fn choose_invite_fallback(
+        &self,
+        lease: &WriterLease,
+        invite: &EntryHash,
+        on: bool,
+    ) -> Result<(), RoomRefusal> {
+        self.check_open(lease)?;
+        let door = Arc::clone(self.door()?);
+        self.check_open(lease)?;
+        door.choose_fallback(invite, on).await
     }
 
     /// The rooms this host has opened and keeps: the ones whose record can have changed since

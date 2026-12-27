@@ -48,6 +48,8 @@ fn op_name(op: &RoomOp) -> &'static str {
         RoomOp::Push { .. } => "push",
         RoomOp::Fetch { .. } => "fetch",
         RoomOp::Body { .. } => "body",
+        RoomOp::ApprovalDetail(_) => "approval_detail",
+        RoomOp::Fallback(_) => "fallback",
     }
 }
 
@@ -1468,6 +1470,7 @@ fn stored(from: &AgentSigner, at: u8, state: ReceivedState) -> StoredReceived {
         expires: None,
         leave: None,
         leave_sent: false,
+        fallback: false,
         newer: None,
         changed: ChangedTerms::default(),
     }
@@ -2319,8 +2322,8 @@ fn the_envelope_of_a_newer_invite_shows_the_room_the_version_and_nothing_else() 
     let hint = |text: String| newer_invite(&hop_with(&kira, &text), &to);
 
     assert_eq!(
-        hint(text_of(&to, &room, 7, &["invite"])).map(|found| (found.room, found.version)),
-        Some((room, 7))
+        hint(text_of(&to, &room, 8, &["invite"])).map(|found| (found.room, found.version)),
+        Some((room, 8))
     );
     assert_eq!(
         hint(text_of(&to, &room, u64::MAX, &["invite"])).map(|found| found.version),

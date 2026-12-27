@@ -91,6 +91,7 @@ fn room(you: u8, coop: bool) -> RoomView {
         disagreements: Vec::new(),
         may_decide: false,
         conflicts_more: 0,
+        approvals: Default::default(),
     }
 }
 

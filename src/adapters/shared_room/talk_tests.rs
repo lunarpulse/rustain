@@ -302,18 +302,18 @@ fn admit_one(
 // ── the profile ──────────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn this_build_serves_versions_one_to_six_and_creates_rooms_at_the_newest() {
-    assert_eq!(Profile::HIGHEST_VERSION, 6);
-    for version in 1..=6 {
+fn this_build_serves_versions_one_to_seven_and_creates_rooms_at_the_newest() {
+    assert_eq!(Profile::HIGHEST_VERSION, 7);
+    for version in 1..=7 {
         assert_eq!(
             Profile::for_genesis(version).expect("served").version(),
             version
         );
     }
-    assert_eq!(Profile::SUPPORTED, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(Profile::SUPPORTED, [1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(
-        Profile::for_genesis(7).unwrap_err(),
-        ObjectError::UnsupportedVersion(7)
+        Profile::for_genesis(8).unwrap_err(),
+        ObjectError::UnsupportedVersion(8)
     );
     // The newest profile has the kinds of the talking room and of the room that outlives its
     // creator.

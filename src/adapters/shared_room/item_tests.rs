@@ -251,9 +251,9 @@ const NEW_KINDS: [Kind; 5] = [
 ];
 
 #[test]
-fn version_six_is_the_newest_and_every_older_version_is_still_served() {
-    assert_eq!(Profile::HIGHEST_VERSION, 6);
-    assert_eq!(Profile::SUPPORTED, &[1, 2, 3, 4, 5, 6]);
+fn version_seven_is_the_newest_and_every_older_version_is_still_served() {
+    assert_eq!(Profile::HIGHEST_VERSION, 7);
+    assert_eq!(Profile::SUPPORTED, &[1, 2, 3, 4, 5, 6, 7]);
     for version in Profile::SUPPORTED {
         assert_eq!(
             Profile::for_genesis(*version).expect("served").version(),
@@ -261,8 +261,8 @@ fn version_six_is_the_newest_and_every_older_version_is_still_served() {
         );
     }
     assert_eq!(
-        Profile::for_genesis(V5 + 2).unwrap_err(),
-        ObjectError::UnsupportedVersion(V5 + 2)
+        Profile::for_genesis(V5 + 3).unwrap_err(),
+        ObjectError::UnsupportedVersion(V5 + 3)
     );
 }
 

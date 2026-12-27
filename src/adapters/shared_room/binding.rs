@@ -64,6 +64,11 @@ pub(super) fn lock(path: &Path) -> Result<LockGuard, StoreError> {
 pub(super) struct LocalState {
     pub session: String,
     pub version: u16,
+    /// This host's own switch for the approval fallback in this room (Story 28.5). Missing is
+    /// off; a rebind or a release always writes it off. The fallback is in force only when this
+    /// and the signed setting of the room agree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
 }
 
 /// A session identifier is a short, nonempty line.

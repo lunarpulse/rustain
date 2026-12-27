@@ -63,6 +63,9 @@ pub struct RoomInviteDecision {
     /// The limit field, while it is open.
     pub editing: Option<TextField>,
     pub error: Option<String>,
+    /// The operator chose, on this card, to allow the approval fallback in the room it opens.
+    /// Off unless chosen.
+    pub fallback: bool,
     /// The answer is on its way: a second key does not send a second one.
     pub sent: bool,
 }
@@ -197,6 +200,10 @@ pub(super) fn invite_rail(payload: &RoomInviteDecision) -> Vec<(String, &'static
         ));
         if payload.card.blocked.is_none() && payload.in_room.is_none() {
             rail.push((key_command(Context::RoomInvite, RoomCmd::Limit), "Limit"));
+            rail.push((
+                key_command(Context::RoomInvite, RoomCmd::Fallback),
+                "Fallback",
+            ));
         }
     }
     rail.push((esc_key(), "Later"));
@@ -292,7 +299,11 @@ pub fn pump(state: &mut TuiState) -> Vec<ClientFrame> {
     for (invite, reason) in state.rooms.take_answer_refusals() {
         refuse_answer(state, &invite, reason);
     }
-    state.rooms.take_outbox()
+    // The room's fallback cards (Story 28.5): raised, retired and asked for their call here.
+    let reviews = super::room_fallback::sync(state);
+    let mut frames = state.rooms.take_outbox();
+    frames.extend(reviews);
+    frames
 }
 
 fn raise_confirm(state: &mut TuiState, ask: Ask) {
@@ -423,6 +434,7 @@ fn sync_cards(state: &mut TuiState) {
                     limit: previous.as_ref().and_then(|held| held.limit),
                     editing: previous.as_ref().and_then(|held| held.editing.clone()),
                     error: previous.as_ref().and_then(|held| held.error.clone()),
+                    fallback: previous.as_ref().is_some_and(|held| held.fallback),
                     sent: previous.as_ref().is_some_and(|held| held.sent),
                     card,
                 };
@@ -651,6 +663,9 @@ fn invite_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
     let mut next = (*payload).clone();
     match cmd {
         RoomCmd::Accept if payload.can_accept() => {
+            if payload.fallback {
+                state.rooms.choose_fallback(payload.invite);
+            }
             state
                 .rooms
                 .answer(payload.invite, InviteChoice::Accept, payload.limit);
@@ -662,6 +677,10 @@ fn invite_command(state: &mut TuiState, key: &DecisionKey, cmd: RoomCmd) {
                 .rooms
                 .answer(payload.invite, InviteChoice::Decline, None);
             next.sent = true;
+            next.error = None;
+        }
+        RoomCmd::Fallback if payload.card.blocked.is_none() && payload.in_room.is_none() => {
+            next.fallback = !payload.fallback;
             next.error = None;
         }
         RoomCmd::Limit if payload.card.blocked.is_none() && payload.in_room.is_none() => {
@@ -1027,7 +1046,10 @@ fn finish_invite(
     }
     rows.push(pad_to(&limit_row, &format!("{change} {verb}"), width));
     if compact {
-        rows.push("Fallback    off".to_owned());
+        rows.push(format!(
+            "Fallback    {}",
+            if payload.fallback { "on" } else { "off" }
+        ));
         rows.extend(wrap(
             "Everyone in the room sees your limit, your spend and the fallback setting.",
             width,
@@ -1037,9 +1059,11 @@ fn finish_invite(
             width,
         ));
     } else {
+        let fallback_key = key_command(Context::RoomInvite, RoomCmd::Fallback);
         rows.extend(wrap_hanging(
             &format!(
-                "off. If every item waits on an absent operator for 30 min, {inviter} may allow once or deny its ordinary approvals."
+                "{}. If every item waits on an absent operator for 30 min, {inviter} may allow once or deny its ordinary approvals. {fallback_key} changes it.",
+                if payload.fallback { "on" } else { "off" }
             ),
             "Fallback    ",
             "            ",

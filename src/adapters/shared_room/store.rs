@@ -34,10 +34,12 @@ use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use serde_json::Value;
 use thiserror::Error;
 
+use super::approval_clock::{ApprovalClocks, Now, may_change_waits};
 use super::binding::{
     BINDING_LOCK, LOCAL_FILE, LocalState, LockGuard, check_session, lock, read_local, scan,
 };
@@ -391,6 +393,11 @@ pub struct RoomStore {
     projected: OnceLock<Projection>,
     /// Set while a batch is stored: the writes it would make, kept to be made together.
     journal: Option<Journal>,
+    /// This host's own switch for the approval fallback, read from `local.json` (missing: off).
+    fallback: bool,
+    /// The host's clocks of the approval fallback, in a room whose profile has waits and only
+    /// when the host injected its time: memory only, lost with the store.
+    clocks: Option<ApprovalClocks>,
 }
 
 impl RoomStore {
@@ -482,6 +489,7 @@ impl RoomStore {
         let body = serde_json::to_string(&LocalState {
             session: session.to_owned(),
             version: local.version,
+            fallback: false,
         })
         .map_err(|error| StoreError::Write(error.to_string()))?;
         write_atomically(&room_dir.join(LOCAL_FILE), "local", &body).map_err(StoreError::Write)?;
@@ -513,6 +521,7 @@ impl RoomStore {
         let body = serde_json::to_string(&LocalState {
             session: released_session(room),
             version: local.version,
+            fallback: false,
         })
         .map_err(|error| StoreError::Write(error.to_string()))?;
         write_atomically(&room_dir.join(LOCAL_FILE), "local", &body).map_err(StoreError::Write)?;
@@ -569,6 +578,25 @@ impl RoomStore {
     /// room and leaves its files unchanged; only a torn final line is dropped.
     pub fn open_verified(data_dir: &Path, room: &RoomId) -> Result<Self, StoreError> {
         Self::open_with(data_dir, room, Limits::DEFAULT)
+    }
+
+    /// [`Self::open_verified`] with the host's monotonic time given to the approval clocks, which
+    /// start from the room as it is now.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::open_verified`].
+    pub(super) fn open_clocked(
+        data_dir: &Path,
+        room: &RoomId,
+        now: Now,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open_with(data_dir, room, Limits::DEFAULT)?;
+        if store.profile.has(Kind::ApprovalWait) {
+            store.clocks = Some(ApprovalClocks::new(now));
+            store.observe_approvals();
+        }
+        Ok(store)
     }
 
     pub(super) fn open_with(
@@ -677,6 +705,8 @@ impl RoomStore {
             fingerprint: Fingerprint(Vec::new()),
             projected: OnceLock::new(),
             journal: None,
+            fallback: local.fallback,
+            clocks: None,
         };
         // A crash between two steps of a promotion leaves entries whose causes are stored.
         store.promote(&mut Delta {
@@ -844,6 +874,77 @@ impl RoomStore {
     #[cfg(test)]
     pub(super) fn is_folded(&self) -> bool {
         self.projected.get().is_some()
+    }
+
+    /// Look at the room now and tell the approval clocks. Called after each stored entry that
+    /// can change what they watch, so a catch-up batch is seen one entry at a time.
+    fn observe_approvals(&mut self) {
+        let Some(clocks) = self.clocks.as_mut() else {
+            return;
+        };
+        let projection = self
+            .projected
+            .get_or_init(|| fold(self.feeds.set(), self.profile));
+        clocks.observe(projection);
+    }
+
+    /// Keep the clocks of `old`, the copy this one replaces after another owner changed the
+    /// files, and look at the room as it is: the deadlock clock is reset only by the room
+    /// getting out of the condition, never by reading the files again.
+    pub(super) fn inherit_approval_clocks(&mut self, old: &mut Self) {
+        if let Some(clocks) = old.clocks.take() {
+            self.clocks = Some(clocks);
+            self.observe_approvals();
+        }
+    }
+
+    /// This host's own switch for the approval fallback: missing means off.
+    #[must_use]
+    pub fn fallback_local(&self) -> bool {
+        self.fallback
+    }
+
+    /// Write this host's own switch for the approval fallback into `local.json`, durable.
+    ///
+    /// # Errors
+    ///
+    /// Another owner changed the room, or the file cannot be written.
+    pub(super) fn set_fallback_local(&mut self, on: bool) -> Result<(), StoreError> {
+        let _guard = self.begin()?;
+        let local = read_local(&self.room_dir)?;
+        let body = serde_json::to_string(&LocalState {
+            session: local.session,
+            version: local.version,
+            fallback: on,
+        })
+        .map_err(|error| StoreError::Write(error.to_string()))?;
+        write_atomically(&self.room_dir.join(LOCAL_FILE), "local", &body)
+            .map_err(StoreError::Write)?;
+        sync_dir(&self.room_dir)?;
+        self.fallback = on;
+        Ok(())
+    }
+
+    /// Whether the room has been stuck here, unbroken, long enough at `now`.
+    #[must_use]
+    pub fn deadlock_eligible_at(&self, now: Instant) -> bool {
+        self.clocks
+            .as_ref()
+            .is_some_and(|clocks| clocks.deadlock().eligible_at(now))
+    }
+
+    /// How long the room has been stuck here at `now`; `None` while it is not.
+    #[must_use]
+    pub fn deadlock_held(&self, now: Instant) -> Option<std::time::Duration> {
+        self.clocks
+            .as_ref()
+            .and_then(|clocks| clocks.deadlock().held(now))
+    }
+
+    /// The next instant the deadlock rule changes by itself, for scheduling a refresh.
+    #[must_use]
+    pub fn approval_boundary(&self) -> Option<Instant> {
+        self.clocks.as_ref().and_then(ApprovalClocks::next_boundary)
     }
 
     /// An owned copy of [`Self::projected`].
@@ -1206,7 +1307,11 @@ impl RoomStore {
                 // Only a changed stored set makes the cached fold out of date: a repeat, and
                 // an entry that waits, change nothing the fold sees.
                 self.projected = OnceLock::new();
+                let watch = may_change_waits(entry.entry().kind, place == Place::Fork);
                 self.feeds.commit(entry, place)?;
+                if watch {
+                    self.observe_approvals();
+                }
             }
         }
         self.promote(&mut delta)?;
@@ -1236,7 +1341,11 @@ impl RoomStore {
                         self.feeds.unpark(&hash);
                         delta.stored.push(hash);
                         self.projected = OnceLock::new();
+                        let watch = may_change_waits(entry.entry().kind, place == Place::Fork);
                         self.feeds.commit(entry, place)?;
+                        if watch {
+                            self.observe_approvals();
+                        }
                     }
                     Ok(Verdict::Repeat) | Err(StoreError::BadChain(_)) => {
                         self.unpark_file(&hash)?;
@@ -1381,6 +1490,7 @@ fn stage(staging: &Path, session: &str, genesis: &VerifiedEntry) -> Result<(), S
     let local = LocalState {
         session: session.to_owned(),
         version: genesis.entry().v,
+        fallback: false,
     };
     let body =
         serde_json::to_string(&local).map_err(|error| StoreError::Write(error.to_string()))?;

@@ -826,6 +826,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/shared_room.rs"))
         .expect("the room frames answer through `AttachServer::send_to`");
     callers.remove(rooms);
+    // The writer's fallback review and answer frames (Story 28.5) are answered through it too.
+    let fallbacks = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/room_fallback.rs"))
+        .expect("the fallback frames answer through `AttachServer::send_to`");
+    callers.remove(fallbacks);
     // The writer's share frames (Story 26.4) are answered through it as well.
     let shares = callers
         .iter()

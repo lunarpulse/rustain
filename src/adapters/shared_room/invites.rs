@@ -358,6 +358,10 @@ pub(super) struct StoredReceived {
     /// The inviter took the `leave`.
     #[serde(default)]
     pub leave_sent: bool,
+    /// The operator chose, on the card, to allow the approval fallback in the room this answer
+    /// joins. Read once, when the join is confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
     /// The version of a room this build cannot serve: a card that only says so.
     #[serde(default)]
     pub newer: Option<u32>,

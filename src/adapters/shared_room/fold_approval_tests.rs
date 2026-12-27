@@ -1,0 +1,391 @@
+//! Tests of the approval rules of the fold (Story 28.5, unit F1): the permission of each
+//! membership, the waits, and what the waiting host recorded about them. They drive `fold` over
+//! entries signed by `sign_entry` at version 7; nothing here builds a projection by hand.
+
+use serde_json::Value;
+
+use super::authority_tests::Feed;
+use super::fold::{EntryStatus, Projection, VerifiedSet, Void, VoidReason, fold};
+use super::item_tests::{by_agent, by_operator};
+use super::object::{
+    Actor, EntryHash, GenesisBody, MemberDescriptor, UnsignedAcceptance, UnsignedEntry,
+    VerifiedEntry, sign_acceptance, sign_entry, verify_entry,
+};
+use super::object_approval::{
+    ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackOutcome,
+    FallbackPermissionBody, WaitClass,
+};
+use super::profile::{Kind, Profile};
+use super::tests::{invite_body, join_body, signer, tokens};
+use crate::adapters::rap::AgentSigner;
+use crate::domain::models::PeerId;
+
+pub(super) const V7: u16 = 7;
+
+fn descriptor(operator: &str, domain: &str) -> MemberDescriptor {
+    MemberDescriptor {
+        agent_name: format!("{operator}-agent"),
+        domain: domain.to_owned(),
+        operator_label: operator.to_owned(),
+        home_relay: None,
+        own_limit: tokens(5_000),
+        supported_versions: vec![1, 2, 3, 4, 5, 6, 7],
+    }
+}
+
+/// A room of version 7. Kira (dev) creates it; Mina (test) and Joon (docs) are admitted.
+pub(super) struct World7 {
+    pub genesis: VerifiedEntry,
+    pub kira: Feed,
+    pub mina: Feed,
+    pub joon: Feed,
+    /// The invites and joins that admitted the two, in the order they were written.
+    pub base: Vec<VerifiedEntry>,
+}
+
+impl World7 {
+    pub(super) fn new() -> Self {
+        Self::at(V7)
+    }
+
+    /// The same room at another version, for a rule that differs between them.
+    pub(super) fn at(version: u16) -> Self {
+        let creator = signer(1);
+        let body = GenesisBody {
+            name: "Docs room".to_owned(),
+            topic: "ship the docs".to_owned(),
+            budget: tokens(100_000),
+            creator: descriptor("Kira", "dev"),
+        };
+        let signed = sign_entry(
+            &creator,
+            UnsignedEntry {
+                v: version,
+                room: None,
+                author: creator.identity().peer_id.clone(),
+                membership: None,
+                seq: 0,
+                prev: None,
+                deps: Vec::new(),
+                actor: Actor::Operator,
+                at_ms: 10,
+                kind: Kind::Genesis,
+                body: body.to_value().expect("genesis body encodes"),
+            },
+        )
+        .expect("genesis signs");
+        let genesis = verify_entry(signed.as_bytes()).expect("genesis verifies");
+        let terms = body.terms();
+        let mut kira = Feed::creator(creator, &genesis);
+        let mut base = Vec::new();
+        let mut admit = |who: AgentSigner, operator: &str, domain: &str| {
+            let invite = kira.push(&[], Kind::Invite, invite_body(&who, &terms));
+            let accepted = sign_acceptance(
+                &who,
+                version,
+                UnsignedAcceptance {
+                    invite: invite.hash(),
+                    terms_digest: terms.digest(),
+                    descriptor: descriptor(operator, domain),
+                },
+            )
+            .expect("acceptance signs");
+            let join = kira.push(&[], Kind::Join, join_body(&accepted));
+            let feed = Feed::member(who, &join);
+            base.extend([invite, join]);
+            feed
+        };
+        let mina = admit(signer(2), "Mina", "test");
+        let joon = admit(signer(3), "Joon", "docs");
+        Self {
+            genesis,
+            kira,
+            mina,
+            joon,
+            base,
+        }
+    }
+
+    pub(super) fn project(&self, entries: &[&VerifiedEntry]) -> Projection {
+        let profile = Profile::for_genesis(V7).expect("version 7 is served for this test");
+        let mut set = VerifiedSet::new(&self.genesis).expect("a genesis opens a set");
+        for entry in self.base.iter().chain(entries.iter().copied()) {
+            set.insert(entry.clone()).expect("same room");
+        }
+        fold(&set, profile)
+    }
+}
+
+pub(super) fn permission(feed: &mut Feed, on: bool) -> VerifiedEntry {
+    by_operator(
+        feed,
+        &[],
+        Kind::FallbackPermission,
+        FallbackPermissionBody { on }.to_value().expect("encodes"),
+    )
+}
+
+pub(super) fn wait(feed: &mut Feed, id: &str, class: WaitClass) -> VerifiedEntry {
+    by_agent(
+        feed,
+        &[],
+        Kind::ApprovalWait,
+        ApprovalWaitBody {
+            id: id.to_owned(),
+            class,
+        }
+        .to_value()
+        .expect("encodes"),
+    )
+}
+
+pub(super) fn clear(
+    feed: &mut Feed,
+    deps: &[&VerifiedEntry],
+    wait: &VerifiedEntry,
+) -> VerifiedEntry {
+    by_agent(
+        feed,
+        deps,
+        Kind::ApprovalClear,
+        ApprovalClearBody { wait: wait.hash() }
+            .to_value()
+            .expect("encodes"),
+    )
+}
+
+fn applied_body(wait: &VerifiedEntry, creator: &PeerId, outcome: FallbackOutcome) -> Value {
+    FallbackAppliedBody {
+        wait: wait.hash(),
+        creator: creator.clone(),
+        outcome,
+    }
+    .to_value()
+    .expect("encodes")
+}
+
+fn applied(
+    feed: &mut Feed,
+    wait: &VerifiedEntry,
+    creator: &PeerId,
+    outcome: FallbackOutcome,
+) -> VerifiedEntry {
+    by_agent(
+        feed,
+        &[],
+        Kind::FallbackApplied,
+        applied_body(wait, creator, outcome),
+    )
+}
+
+fn status(projection: &Projection, entry: &VerifiedEntry) -> Option<EntryStatus> {
+    projection.status(&entry.hash())
+}
+
+fn voided(reason: VoidReason, by: &VerifiedEntry) -> Option<EntryStatus> {
+    Some(EntryStatus::Void(Void {
+        reason,
+        by: Some(by.hash()),
+    }))
+}
+
+#[test]
+fn the_fallback_is_off_until_a_member_turns_it_on_and_only_for_that_member() {
+    let mut w = World7::new();
+    let mina = w.mina.peer();
+    let joon = w.joon.peer();
+    let kira = w.kira.peer();
+    assert!(!w.project(&[]).fallback_allowed(&mina));
+
+    let on = permission(&mut w.mina, true);
+    let projection = w.project(&[&on]);
+    assert_eq!(status(&projection, &on), Some(EntryStatus::Valid));
+    assert!(projection.fallback_allowed(&mina));
+    assert!(!projection.fallback_allowed(&joon), "Joon never wrote one");
+    assert!(!projection.fallback_allowed(&kira), "nor did the creator");
+
+    let off = permission(&mut w.mina, false);
+    let projection = w.project(&[&on, &off]);
+    assert!(
+        !projection.fallback_allowed(&mina),
+        "the latest setting stands"
+    );
+    assert_eq!(projection.fallback_settings().len(), 1);
+    assert_eq!(projection.fallback_settings()[0].entry, off.hash());
+}
+
+#[test]
+fn a_permission_of_someone_who_is_no_member_counts_for_nobody() {
+    let mut w = World7::new();
+    let stranger = signer(9).identity().peer_id.clone();
+    let on = permission(&mut w.mina, true);
+    let projection = w.project(&[&on]);
+    assert!(projection.fallback_allowed(&w.mina.peer()));
+    assert!(!projection.fallback_allowed(&stranger));
+}
+
+#[test]
+fn a_wait_names_one_occurrence_and_a_clear_ends_only_its_own() {
+    let mut w = World7::new();
+    let first = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let second = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let other = wait(&mut w.mina, "req-2", WaitClass::Elevated);
+    assert_ne!(first.hash(), second.hash(), "one ID, two occurrences");
+    let done = clear(&mut w.mina, &[], &first);
+    let projection = w.project(&[&first, &second, &other, &done]);
+    assert_eq!(status(&projection, &done), Some(EntryStatus::Valid));
+    let cleared: Vec<(EntryHash, bool)> = projection
+        .approval_waits()
+        .iter()
+        .map(|held| (held.entry, held.cleared))
+        .collect();
+    assert_eq!(
+        cleared,
+        vec![
+            (first.hash(), true),
+            (second.hash(), false),
+            (other.hash(), false)
+        ]
+    );
+    assert_eq!(projection.approval_waits()[2].class, WaitClass::Elevated);
+    assert_eq!(projection.approval_waits()[0].owner, w.mina.peer());
+}
+
+#[test]
+fn a_clear_or_an_applied_record_of_another_feed_names_no_wait_of_its_author() {
+    let mut w = World7::new();
+    let wait_entry = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    // Joon has seen the wait (it is in his causal past) and still cannot clear or answer it.
+    let foreign_clear = clear(&mut w.joon, &[&wait_entry], &wait_entry);
+    let kira = w.kira.peer();
+    let foreign_applied = by_agent(
+        &mut w.joon,
+        &[&wait_entry],
+        Kind::FallbackApplied,
+        applied_body(&wait_entry, &kira, FallbackOutcome::AllowOnce),
+    );
+    let projection = w.project(&[&wait_entry, &foreign_clear, &foreign_applied]);
+    assert_eq!(
+        status(&projection, &foreign_clear),
+        voided(VoidReason::UnknownWait, &wait_entry)
+    );
+    assert_eq!(
+        status(&projection, &foreign_applied),
+        voided(VoidReason::UnknownWait, &wait_entry)
+    );
+    let held = &projection.approval_waits()[0];
+    assert!(!held.cleared);
+    assert!(held.applied.is_none());
+}
+
+#[test]
+fn a_clear_of_a_wait_that_does_not_exist_is_void() {
+    let mut w = World7::new();
+    let real = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let missing = EntryHash::from_hash(super::object::Hash32::of(b"no such wait"));
+    let stray = by_agent(
+        &mut w.mina,
+        &[],
+        Kind::ApprovalClear,
+        ApprovalClearBody { wait: missing }
+            .to_value()
+            .expect("encodes"),
+    );
+    let projection = w.project(&[&real, &stray]);
+    assert_eq!(
+        projection.status(&stray.hash()),
+        Some(EntryStatus::Void(Void {
+            reason: VoidReason::UnknownWait,
+            by: Some(missing)
+        }))
+    );
+}
+
+#[test]
+fn the_first_applied_record_stands_and_keeps_its_creator_after_a_succession() {
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let mina = w.mina.peer();
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let first = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    // A second record, even one that names another outcome and creator, changes nothing.
+    let second = applied(&mut w.mina, &held, &mina, FallbackOutcome::Deny);
+    let projection = w.project(&[&held, &first, &second]);
+    assert_eq!(status(&projection, &first), Some(EntryStatus::Valid));
+    assert_eq!(
+        status(&projection, &second),
+        voided(VoidReason::AlreadyApplied, &first)
+    );
+    let found = &projection.approval_waits()[0];
+    assert_eq!(found.applied, Some((kira, FallbackOutcome::AllowOnce)));
+    assert_eq!(found.applied_entry, Some(first.hash()));
+    // Applying does not clear the wait: the host clears it when its own call ends.
+    assert!(!found.cleared);
+}
+
+#[test]
+fn nothing_is_applied_to_a_wait_that_only_its_own_host_may_resolve() {
+    for class in [WaitClass::Elevated, WaitClass::Consent] {
+        let mut w = World7::new();
+        let kira = w.kira.peer();
+        let held = wait(&mut w.mina, "req", class);
+        let record = applied(&mut w.mina, &held, &kira, FallbackOutcome::Deny);
+        let projection = w.project(&[&held, &record]);
+        assert_eq!(
+            status(&projection, &record),
+            voided(VoidReason::NotAnswerable, &held),
+            "{class:?}"
+        );
+        assert!(projection.approval_waits()[0].applied.is_none());
+    }
+}
+
+#[test]
+fn replaying_the_same_entries_in_any_order_gives_the_same_projection() {
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let record = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    let done = clear(&mut w.mina, &[], &held);
+    let forward = w.project(&[&on, &held, &record, &done]);
+    let backward = w.project(&[&done, &record, &held, &on]);
+    assert_eq!(forward, backward);
+    // Inserting an entry twice is a repeat and changes nothing.
+    let twice = w.project(&[&on, &held, &held, &record, &done, &on]);
+    assert_eq!(forward, twice);
+    assert!(forward.fallback_allowed(&w.mina.peer()));
+}
+
+#[test]
+fn a_member_who_forked_its_feed_loses_what_it_wrote_from_the_fork() {
+    let mut w = World7::new();
+    let mina = w.mina.peer();
+    let on = permission(&mut w.mina, true);
+    // Two different entries in the slot after `on`.
+    let branch = |id: &str| {
+        w.mina
+            .try_build(
+                &[],
+                Actor::Agent,
+                Kind::ApprovalWait,
+                ApprovalWaitBody {
+                    id: id.to_owned(),
+                    class: WaitClass::Ordinary,
+                }
+                .to_value()
+                .expect("encodes"),
+            )
+            .expect("entry signs")
+    };
+    let (a, b) = (branch("a"), branch("b"));
+    let projection = w.project(&[&on, &a, &b]);
+    assert!(
+        projection.fallback_allowed(&mina),
+        "before the fork it stands"
+    );
+    assert!(
+        projection.approval_waits().is_empty(),
+        "no wait counts from the fork on"
+    );
+}

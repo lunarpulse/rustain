@@ -499,6 +499,10 @@ pub(super) fn walk(
             | Body::BundleAccept(_)
             | Body::SendBack(_)
             | Body::Decision(_)
+            | Body::FallbackPermission(_)
+            | Body::ApprovalWait(_)
+            | Body::ApprovalClear(_)
+            | Body::FallbackApplied(_)
             | Body::Refused(_) => {}
             Body::Mediator(chosen) => {
                 if walk

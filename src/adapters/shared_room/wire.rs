@@ -50,6 +50,12 @@ use crate::domain::models::{
     PeerId,
 };
 
+#[path = "wire_approval.rs"]
+mod approval;
+pub use approval::{
+    ApprovalDetail, DetailReply, Fallback, FallbackRefusal, MAX_DETAIL_TEXT_BYTES, WireChoice,
+};
+
 /// Objects in one page of entries, pushed or pulled, and in an invite's closure.
 pub const MAX_PAGE_OBJECTS: usize = 64;
 /// Bytes of all objects in one page, or in one invite frame.
@@ -521,6 +527,11 @@ pub enum RoomOp {
         last: bool,
         bytes: Vec<u8>,
     },
+    /// Profile 7: the creator's host asks the waiting host for one wait's exact call, and the
+    /// waiting host answers with the private text (Story 28.5).
+    ApprovalDetail(ApprovalDetail),
+    /// Profile 7: the creator's host answers one wait, and the waiting host says what it did.
+    Fallback(Fallback),
 }
 
 /// One decoded or to-be-encoded link frame: the room, the destination the signature names, and
@@ -945,6 +956,11 @@ fn knows_archive(version: u16) -> bool {
     Profile::for_genesis(version).is_ok_and(|profile| profile.has(Kind::Archive))
 }
 
+/// Whether rooms of `version` carry the approval fallback operations (profile 7 on).
+pub(super) const fn approvals_known(version: u16) -> bool {
+    version >= 7
+}
+
 fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, LinkError> {
     let mut named = parse_fields(raw.get())?;
     let (name, args) = match named.items.len() {
@@ -956,6 +972,7 @@ fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, Link
     // two body operations are unknown to a room whose profile has no contributions.
     if !OPERATIONS.contains(&name.as_str())
         || (matches!(name.as_str(), "fetch" | "body") && !bodies_known(version))
+        || (matches!(name.as_str(), "approval_detail" | "fallback") && !approvals_known(version))
     {
         return Err(LinkError::UnknownOperation);
     }
@@ -1025,13 +1042,15 @@ fn decode_op(raw: &RawValue, room: &RoomId, version: u16) -> Result<RoomOp, Link
         }
         "fetch" => decode_fetch(args)?,
         "body" => decode_body(args)?,
+        "approval_detail" => approval::decode_detail(args)?,
+        "fallback" => approval::decode_fallback(args)?,
         _ => return Err(LinkError::UnknownOperation),
     };
     Ok(op)
 }
 
 /// The closed set of operation names.
-const OPERATIONS: [&str; 10] = [
+const OPERATIONS: [&str; 12] = [
     "invite",
     "invite_void",
     "answer",
@@ -1042,6 +1061,8 @@ const OPERATIONS: [&str; 10] = [
     "push",
     "fetch",
     "body",
+    "approval_detail",
+    "fallback",
 ];
 
 /// Decode the link frame of a verified hop addressed to `local`.
@@ -1368,6 +1389,8 @@ impl RoomOp {
                     }),
                 )
             }
+            Self::ApprovalDetail(detail) => approval::detail_value(detail)?,
+            Self::Fallback(fallback) => approval::fallback_value(fallback),
         };
         let mut op = Map::new();
         op.insert(name.to_owned(), args);
@@ -1388,6 +1411,11 @@ impl RoomRequest {
         }
         if matches!(self.op, RoomOp::Fetch { .. } | RoomOp::Body { .. })
             && !bodies_known(self.version)
+        {
+            return Err(LinkError::UnknownOperation);
+        }
+        if matches!(self.op, RoomOp::ApprovalDetail(_) | RoomOp::Fallback(_))
+            && !approvals_known(self.version)
         {
             return Err(LinkError::UnknownOperation);
         }

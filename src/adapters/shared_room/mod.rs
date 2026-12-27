@@ -31,6 +31,16 @@ mod act_items_tests;
 #[cfg(test)]
 mod act_talk_tests;
 mod admission;
+mod approval_clock;
+#[cfg(test)]
+mod approval_clock_tests;
+mod approval_host;
+mod approval_link;
+#[cfg(test)]
+mod approval_link_tests;
+mod approval_optin;
+#[cfg(test)]
+mod approval_optin_tests;
 #[cfg(test)]
 mod authority_fix_tests;
 #[cfg(test)]
@@ -51,6 +61,8 @@ mod decide_tests;
 mod evidence;
 mod feeds;
 mod fold;
+#[cfg(test)]
+mod fold_approval_tests;
 mod fold_authority;
 #[cfg(test)]
 mod fold_decide_tests;
@@ -72,6 +84,9 @@ mod link;
 mod live;
 mod local;
 mod object;
+mod object_approval;
+#[cfg(test)]
+mod object_approval_tests;
 mod object_decide;
 #[cfg(test)]
 mod object_decide_tests;
@@ -90,6 +105,7 @@ mod talk_tests;
 mod tests;
 mod tool;
 mod view;
+mod view_approval;
 mod view_decide;
 #[cfg(test)]
 mod view_decide_tests;
@@ -112,6 +128,11 @@ pub use act_items::{
     product_notice,
 };
 pub use admission::{PermitScope, RoomAuthority, RoomPermit};
+pub use approval_clock::{DEADLOCK_AFTER, DeadlockClock, WaitClocks, all_taken_wait, skewed_now};
+pub use approval_host::OpenWait;
+pub use approval_link::{
+    ApprovalLink, Detail, FallbackBackend, PrivateOffer, REPLY_WAIT, RoomAnswer,
+};
 pub use binding::bound_room;
 pub use body::{
     BODY_QUOTA_BYTES, BodyAsk, BodyError, BodyRead, BodyStream, Chunk, FETCH_DEADLINE,
@@ -127,9 +148,9 @@ pub use evidence::{
 pub use fold::{
     Bundle, BundleState, CloseProposal, CloseReason, Concern, Conflict, ConflictOutcome,
     ConflictState, Contribution, Decision, DecisionView, Disagreement, DiscussionState,
-    EntryStatus, Equivocation, Invite, InviteState, Item, ItemState, Member, MemberState, Phase,
-    Post, Projection, Refusal, Restoration, Role, RoleChange, SetError, Summary, TermsChange,
-    VerifiedSet, Void, VoidReason, Wake, fold,
+    EntryStatus, Equivocation, FallbackSetting, Invite, InviteState, Item, ItemState, Member,
+    MemberState, Phase, Post, Projection, Refusal, Restoration, Role, RoleChange, RoomWait,
+    SetError, Summary, TermsChange, VerifiedSet, Void, VoidReason, Wake, fold,
 };
 pub use invites::{
     BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
@@ -152,6 +173,10 @@ pub use object::{
     SignedAcceptance, SignedEntry, SuccessionBody, SummaryBody, TakeBody, Terms, TermsBody,
     UnsignedAcceptance, UnsignedEntry, VerifiedEntry, WakeBody, WakeClass, check_label,
     check_leave_body, sign_acceptance, sign_entry, verify_entry,
+};
+pub use object_approval::{
+    ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackOutcome,
+    FallbackPermissionBody, MAX_WAIT_ID_BYTES, WaitClass,
 };
 pub use object_decide::{
     BundleAcceptBody, BundleBody, BundleRef, DecisionBody, MAX_BUNDLE_REFS, MAX_OWN_WORDS_BYTES,
@@ -185,9 +210,10 @@ pub use view::{
     MemberOutcome, MemberStateView, MemberView, OutcomeView, PhaseView, PostKind, PostView,
     RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
+pub use view_approval::{ApprovalsView, FallbackMemberView, WaitView};
 pub use view_decide::{
     BundleRefView, BundleStateView, BundleView, ConflictStateView, ConflictView, DecidedView,
     DisagreementView, PositionView,
 };
-pub use wire::{ChangedTerms, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};
+pub use wire::{ChangedTerms, FallbackRefusal, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};
 pub use work_tool::{WORK_TOOL_NAME, WorkTool};

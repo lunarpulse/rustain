@@ -57,6 +57,10 @@ mod room_work;
 #[path = "room_decide.rs"]
 mod room_decide;
 
+// The approvals that stay home (Story 28.5) between real hosts.
+#[path = "room_approval.rs"]
+mod room_approval;
+
 const NOW_MS: i64 = 1_000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -1657,6 +1661,10 @@ struct Host {
     book: Arc<InviteBook>,
     join: Arc<RoomJoin>,
     sync: Arc<RoomSync>,
+    /// The link this host sends its frames through.
+    link: Arc<RoomLink>,
+    /// The approval fallback's frames, in both directions; its backend is bound by the test.
+    approvals: Arc<rustain::adapters::shared_room::ApprovalLink>,
     /// The clock the link's retries and the sync schedule read.
     clock: Arc<MockClock>,
     shutdown: CancellationToken,
@@ -1710,7 +1718,11 @@ async fn boot(disk: &Disk) -> Host {
         disk.mono.clone(),
         disk.retries.clone(),
     );
-    let store_ops = StoreOps::new(Arc::clone(&host), link).with_join(Arc::clone(&join));
+    let approvals =
+        rustain::adapters::shared_room::ApprovalLink::new(Arc::clone(&host), Arc::clone(&link));
+    let store_ops = StoreOps::new(Arc::clone(&host), Arc::clone(&link))
+        .with_join(Arc::clone(&join))
+        .with_approvals(Arc::clone(&approvals));
     let sync = Arc::clone(store_ops.sync());
     assert!(host.bind_presence(Arc::clone(sync.presence())));
     let ops: Arc<dyn RoomOps> = Arc::new(store_ops);
@@ -1734,6 +1746,8 @@ async fn boot(disk: &Disk) -> Host {
         book,
         join,
         sync,
+        link,
+        approvals,
         clock,
         shutdown,
         _delivered: delivered,
@@ -3200,7 +3214,7 @@ async fn newer_version() {
     in_time(async {
         let server = server(&[PAT], true).await;
         let room = RoomId::from_hash(Hash32::of(b"a newer room"));
-        let text = newer_text(&server.id, room, 7);
+        let text = newer_text(&server.id, room, 8);
 
         // A paired inviter is refused with the reason, and the host is told the invite exists.
         let mut pat = Client::connect(PAT, &server).await;
@@ -3211,7 +3225,7 @@ async fn newer_version() {
         );
         assert_eq!(
             server.ops.newer.lock().clone(),
-            vec![(peer_of(PAT), room, 7)],
+            vec![(peer_of(PAT), room, 8)],
             "only what the envelope shows"
         );
         assert_eq!(server.ops.count(), 0, "no room operation ran");
@@ -3247,8 +3261,6 @@ mod outlives {
 
     /// The newest profile: the talking room that outlives its creator.
     const V4: u16 = 4;
-    /// The newest profile: bundles, conflicts and decisions on top of the work of version 5.
-    const V6: u16 = 6;
     const PEARL: u8 = 33;
     const OTHER: u8 = 99;
     /// What a room of the co-operator profile says of one entry.
@@ -4253,8 +4265,8 @@ mod outlives {
 
     #[test]
     fn the_profile_the_rooms_are_created_in_is_the_one_that_has_co_operators() {
-        assert_eq!(Profile::HIGHEST_VERSION, V6);
-        let profile = Profile::for_genesis(V6).expect("version 6");
+        assert_eq!(Profile::HIGHEST_VERSION, 7);
+        let profile = Profile::for_genesis(Profile::HIGHEST_VERSION).expect("version 7");
         assert!(profile.has(Kind::CoopAppoint) && profile.has(Kind::Archive));
         let _ = (
             fold as fn(&VerifiedSet, Profile) -> Projection,

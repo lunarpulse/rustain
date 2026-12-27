@@ -242,7 +242,7 @@ fn the_card_says_every_fixed_sentence_at_the_three_sizes() {
             "[l] Change",
             "Fallback off",
             "Keys live after 500 ms.",
-            "[y] Accept [n] Decline [l] Limit [Esc] Later",
+            "[y] Accept [n] Decline [l] Limit [f] Fallback [Esc] Later",
         ];
         for sentence in always {
             assert!(
@@ -770,6 +770,7 @@ fn room_of(you: u8) -> RoomView {
         disagreements: Vec::new(),
         may_decide: false,
         conflicts_more: 0,
+        approvals: Default::default(),
     }
 }
 

@@ -1611,6 +1611,11 @@ async fn compose_p2p_listener(
             std::sync::Arc::clone(&feeds),
         )
         .await;
+        // Story 28.5: the waiting host's half of the approval fallback, beside the attach
+        // server that owns the approval gate. Without a server there is nothing to publish.
+        if let Some(server) = &share_server {
+            server.bind_room_approvals(&composed.approvals);
+        }
         if !ingress.bind_rooms(composed.local, composed.authority, composed.ops) {
             tracing::warn!("shared rooms were already bound to this ingress");
         }
@@ -1631,9 +1636,14 @@ async fn compose_p2p_listener(
             transport.clone() as std::sync::Arc<dyn PeerTransport>,
             authority,
             link,
-        ) && !ingress.bind_shares(composed.local, composed.host)
-        {
-            tracing::warn!("guest links were already bound to this ingress");
+        ) {
+            // Story 28.5: a session whose approvals stay home is no link's to decide.
+            if let Some(observer) = server.room_observer() {
+                composed.host.bind_approval_routing(observer);
+            }
+            if !ingress.bind_shares(composed.local, composed.host) {
+                tracing::warn!("guest links were already bound to this ingress");
+            }
         }
     }
     let owned = transport.clone();
