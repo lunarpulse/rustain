@@ -104,10 +104,15 @@ pub enum AppEvent {
         purpose: CompactionPurpose,
     },
     /// AskUserQuestion tool call — display question card and send answer via oneshot.
+    ///
+    /// `choices` is the finite set of answers the question offers (2 to 8), empty for the
+    /// free-text question every local card shows. A host that offers the question to someone
+    /// else accepts only an id from it, and answers `response_tx` with that choice's label.
     AskUserQuestion {
         conversation_id: ConversationId,
         tool_use_id: String,
         question: String,
+        choices: Vec<QuestionChoice>,
         response_tx: tokio::sync::oneshot::Sender<String>,
     },
     /// Story 23.2b: the turn's operator-registered end-of-turn check reported a failed assertion
@@ -835,6 +840,68 @@ pub struct AccountListRow {
     pub text: String,
     pub served: bool,
 }
+/// One answer a question offers: the id the asking tool reads it by and the label a person
+/// sees. Bounded by [`QuestionChoice::parse_all`]: 2 to 8, each id and label non-empty,
+/// printable and short, ids distinct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl QuestionChoice {
+    pub const MAX_CHOICES: usize = 8;
+    const MAX_ID_BYTES: usize = 64;
+    const MAX_LABEL_BYTES: usize = 120;
+
+    /// The choices a tool call's input names, or none: `choices` must be an array of 2 to 8
+    /// objects with distinct string `id`s and string `label`s. Anything else is no set at all,
+    /// so a malformed set is a free-text question, never a half-offered one.
+    #[must_use]
+    pub fn parse_all(input: &serde_json::Value) -> Vec<Self> {
+        let Some(items) = input.get("choices").and_then(|value| value.as_array()) else {
+            return Vec::new();
+        };
+        if !(2..=Self::MAX_CHOICES).contains(&items.len()) {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut choices = Vec::with_capacity(items.len());
+        for item in items {
+            let text = |key: &str, max: usize| {
+                item.get(key)
+                    .and_then(|value| value.as_str())
+                    .filter(|text| {
+                        !text.is_empty()
+                            && text.len() <= max
+                            && text.chars().all(|c| !c.is_control())
+                    })
+                    .map(str::to_owned)
+            };
+            let (Some(id), Some(label)) = (
+                text("id", Self::MAX_ID_BYTES),
+                text("label", Self::MAX_LABEL_BYTES),
+            ) else {
+                return Vec::new();
+            };
+            if !seen.insert(id.clone()) {
+                return Vec::new();
+            }
+            choices.push(Self { id, label });
+        }
+        choices
+    }
+
+    /// The label of the offered choice `id`, if `id` is one of `choices`.
+    #[must_use]
+    pub fn label_of<'a>(choices: &'a [Self], id: &str) -> Option<&'a str> {
+        choices
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| choice.label.as_str())
+    }
+}
+
 /// Purpose of a compaction operation.
 #[derive(Debug, Clone)]
 pub enum CompactionPurpose {
@@ -894,4 +961,49 @@ pub enum ChunkAction {
     },
     /// Turn continues (tool use loop).
     TurnContinuing,
+}
+
+#[cfg(test)]
+mod question_choice_tests {
+    use super::QuestionChoice;
+    use serde_json::json;
+
+    fn parse(value: serde_json::Value) -> Vec<QuestionChoice> {
+        QuestionChoice::parse_all(&json!({ "question": "q", "choices": value }))
+    }
+
+    #[test]
+    fn two_to_eight_distinct_printable_choices_are_a_finite_set_and_anything_else_is_free_text() {
+        let two = parse(json!([{"id": "a", "label": "Alpha"}, {"id": "b", "label": "Beta"}]));
+        assert_eq!(two.len(), 2);
+        assert_eq!(QuestionChoice::label_of(&two, "b"), Some("Beta"));
+        assert_eq!(QuestionChoice::label_of(&two, "B"), None);
+        assert_eq!(
+            QuestionChoice::label_of(&two, "Beta"),
+            None,
+            "ids, not labels"
+        );
+
+        let nine: Vec<_> = (0..9)
+            .map(|n| json!({"id": format!("i{n}"), "label": "x"}))
+            .collect();
+        for bad in [
+            json!([]),
+            json!([{"id": "a", "label": "Alpha"}]),
+            json!(nine),
+            json!([{"id": "a", "label": "x"}, {"id": "a", "label": "y"}]),
+            json!([{"id": "", "label": "x"}, {"id": "b", "label": "y"}]),
+            json!([{"id": "a", "label": "x\u{1b}[2J"}, {"id": "b", "label": "y"}]),
+            json!([{"id": "a"}, {"id": "b", "label": "y"}]),
+            json!([{"id": 1, "label": "x"}, {"id": "b", "label": "y"}]),
+            json!("a,b"),
+            json!({"a": "b"}),
+        ] {
+            assert!(parse(bad.clone()).is_empty(), "{bad}");
+        }
+        assert!(
+            QuestionChoice::parse_all(&json!({"question": "q"})).is_empty(),
+            "no choices key: today's free-text question"
+        );
+    }
 }

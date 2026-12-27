@@ -53,6 +53,10 @@ mod room_compose;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;
 #[cfg(all(unix, feature = "p2p"))]
+mod share_decide;
+#[cfg(all(unix, feature = "p2p"))]
+mod share_dialogs;
+#[cfg(all(unix, feature = "p2p"))]
 mod share_reader;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_say;

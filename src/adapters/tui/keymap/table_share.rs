@@ -9,6 +9,7 @@
 use super::model::{AvailCtx, Availability, Binding, CommandId, Context, Key, bind};
 use super::resolve::table;
 use super::table::GlobalCmd;
+use super::table_card::CardCmd;
 use super::table_overlay::OverlayCmd;
 
 /// What a share-door key asks the door to do.
@@ -57,6 +58,9 @@ pub enum ReaderCmd {
     Bottom,
     /// `r`: ask again after a failed first load, or reconnect now after a break.
     Retry,
+    /// `d`: open the oldest dialog the host's agent waits on (a control link with the dialogs
+    /// option).
+    Decide,
     /// `s`: write to the watched session in the Say field (a control link only).
     Say,
     /// `x`: ask to stop the turn the agent is running now (a control link only).
@@ -92,6 +96,10 @@ pub fn labelled_key(context: Context, command: CommandId) -> String {
         .iter()
         .find(|row| row.context == context && row.command == command && !row.label.is_empty())
         .map_or_else(|| "?".to_owned(), |row| row.compact_label())
+}
+
+const fn q(keys: &'static [Key], cmd: CardCmd, label: &'static str) -> Binding {
+    bind(Context::ServerQuestion, keys, CommandId::Card(cmd), label).attached()
 }
 
 const fn y(keys: &'static [Key], cmd: ReaderCmd, label: &'static str) -> Binding {
@@ -138,6 +146,7 @@ pub const ROWS: &[Binding] = &[
     r(&[Key::Char('s')], ReaderCmd::Say, "Say").avail(writer_only).does("Write to the watched session in the Say field (a control link only); the host's own policy still decides what happens to it"),
     r(&[Key::Char('x')], ReaderCmd::Stop, "Stop").avail(writer_only).does("Ask to stop the turn the watched agent is running now (a control link only); nothing stops until you confirm"),
     r(&[Key::Char('y')], ReaderCmd::ConfirmStop, "Confirm").avail(writer_only).does("Confirm the stop you asked for: it ends only the turn that was running when you asked, and does nothing if that turn is over"),
+    r(&[Key::Char('d')], ReaderCmd::Decide, "Decide").avail(writer_only).does("Open the oldest dialog of the host's agent that waits for your answer (a control link with the dialogs option); the exact call is shown to you alone"),
     r(&[Key::Char('r')], ReaderCmd::Retry, "Retry").avail(writer_only).does("Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows"),
     bind(Context::ShareReader, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the reader"),
     bind(Context::ShareReader, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without closing the reader"),
@@ -149,4 +158,10 @@ pub const ROWS: &[Binding] = &[
     y(&[Key::Backspace], ReaderCmd::Backspace, "").does("Delete the last character of the draft"),
     bind(Context::ShareSay, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").attached().does("Open the menu above the Say field"),
     bind(Context::ShareSay, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").attached().does("Ask to quit without parking the draft"),
+    // ── a server question offered to a control link: pick one of the offered answers ──
+    q(&[Key::Up], CardCmd::Up, "Select").does("Select the previous offered answer"),
+    q(&[Key::Char('k')], CardCmd::Up, "").does("Select the previous offered answer"),
+    q(&[Key::Down], CardCmd::Down, "").does("Select the next offered answer"),
+    q(&[Key::Char('j')], CardCmd::Down, "").does("Select the next offered answer"),
+    q(&[Key::Enter], CardCmd::Confirm, "Choose").avail(writer_only).does("Answer with the selected offered answer: it is sent as the server's own id for it, and the card closes when the host says the dialog is over"),
 ];

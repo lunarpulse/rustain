@@ -756,6 +756,7 @@ fn build_body(
         DecisionSubject::RoomProposal(payload) => {
             decision_queue::room_proposal::lines(payload, width, theme)
         }
+        DecisionSubject::ServerOffer(payload) => decision_queue::share::lines(payload, width),
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
         }
@@ -1659,6 +1660,7 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         DecisionSubject::RoomProposal(payload) => {
             plain(&decision_queue::room_proposal::lines(payload, 200, theme))
         }
+        DecisionSubject::ServerOffer(payload) => decision_queue::share::copy_text(payload),
     }
 }
 /// Stream raw recipient source to a counting sink first, then to the clipboard buffer.

@@ -471,6 +471,7 @@ fn invalid_decision_key(state: &TuiState, key: KeyEvent) -> bool {
 pub(super) async fn handle_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
     let flow = route_attached_key(ctx, key).await;
     AttachedRoom::pump(ctx.state, ctx.frame_tx);
+    attach_share::pump(ctx.state, ctx.frame_tx);
     flow
 }
 

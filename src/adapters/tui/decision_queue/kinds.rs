@@ -104,6 +104,12 @@ pub enum DecisionKind {
     RoomRemove,
     /// A mediator proposes closing a discussion the operator opened (Story 28.2).
     RoomProposal,
+    /// An ordinary tool call of the watched server agent waits for this holder's allow once or
+    /// deny (Story 26.4).
+    ServerPermission,
+    /// An ordinary question of the watched server agent waits for one of its offered answers
+    /// (Story 26.4).
+    ServerQuestion,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -141,6 +147,8 @@ impl DecisionKind {
             | Self::Fork => Context::DecisionConfirm,
             Self::RoomsOn | Self::RoomsOff | Self::RoomLeave | Self::RoomRemove => Context::RoomsOn,
             Self::RoomInvite => Context::RoomInvite,
+            Self::ServerPermission => Context::DecisionConfirm,
+            Self::ServerQuestion => Context::ServerQuestion,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
             Self::ExportOverwrite => Context::ExportOverwrite,
@@ -197,6 +205,8 @@ impl DecisionKind {
             Self::RoomLeave => "Leave the room",
             Self::RoomRemove => "Remove member",
             Self::RoomProposal => "Close discussion",
+            Self::ServerPermission => "Server permission",
+            Self::ServerQuestion => "Server question",
         }
     }
 
@@ -243,6 +253,8 @@ impl DecisionKind {
             Self::RoomLeave => "Decision: Leave the room",
             Self::RoomRemove => "Decision: Remove member",
             Self::RoomProposal => "Decision: Close discussion",
+            Self::ServerPermission => "Decision: Server permission",
+            Self::ServerQuestion => "Decision: Server question",
         }
     }
 
@@ -558,6 +570,7 @@ impl DecisionKind {
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
             )],
+            Self::ServerPermission | Self::ServerQuestion => super::share::kind_rail(self),
         }
     }
 }
@@ -671,6 +684,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             DecisionSubject::RoomsOn(_) => super::room::rooms_on_rail(),
             DecisionSubject::RoomConfirm(_) | DecisionSubject::RoomProposal(_) => item.kind.rail(),
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
+            DecisionSubject::ServerOffer(payload) => super::share::rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
                 .rail()
@@ -917,6 +931,9 @@ pub enum DecisionSubject {
     RoomConfirm(Box<super::room::RoomConfirmPayload>),
     /// A mediator's proposal to close a discussion; the card can only wait.
     RoomProposal(Box<super::room_proposal::RoomProposalPayload>),
+    /// One dialog of the watched server agent offered to this holder: exactly which, and
+    /// whether an answer is already on the wire.
+    ServerOffer(Box<super::share::ServerOfferPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

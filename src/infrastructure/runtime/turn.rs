@@ -2343,11 +2343,14 @@ async fn run_turn_body(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("(no question text)")
                                 .to_string();
+                            let choices =
+                                crate::domain::events::QuestionChoice::parse_all(&tc.input);
                             let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
                             let _ = event_tx.send(AppEvent::AskUserQuestion {
                                 conversation_id: conversation_id.clone(),
                                 tool_use_id: tc.id.clone(),
                                 question,
+                                choices,
                                 response_tx: resp_tx,
                             });
                             let answer = tokio::select! {

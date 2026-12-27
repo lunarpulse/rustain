@@ -32,6 +32,7 @@ pub mod reply;
 mod retract;
 pub mod room;
 pub mod room_proposal;
+pub mod share;
 mod skill_trust;
 mod ticket;
 

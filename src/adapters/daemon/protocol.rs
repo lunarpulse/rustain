@@ -1655,6 +1655,12 @@ pub enum ReaderEvent {
     OfferClosed {
         decision: GuestDecisionRef,
     },
+    /// The issuer took this reader's answer to an offer and acted on it. Sent only after the
+    /// issuer said so, never when the answer was merely sent; the card's `OfferClosed` follows.
+    Decided {
+        decision: GuestDecisionRef,
+        outcome: crate::adapters::share::Decision,
+    },
     /// What this link grants, from the issuer's answer to the claim or the resume: sent before
     /// the rows, so the reader shows what it may do and never guesses.
     Granted {
@@ -1687,6 +1693,8 @@ pub enum ReaderAct {
     /// The Say with this number.
     Say(u32),
     Stop,
+    /// An answer to an offered dialog.
+    Decide,
 }
 
 /// One message this session's agent sent to a paired peer, body-free: no text, no thread,

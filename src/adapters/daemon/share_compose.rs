@@ -32,6 +32,7 @@ use tokio::runtime::Handle;
 
 use super::protocol::{GrantRow, GrantState, ReaderEvent, ShareOutcome};
 use super::server::{AttachServer, NOT_WRITER, ShareControl};
+use super::share_dialogs::Dialogs;
 use super::share_reader::Reader;
 use super::share_serve::Serving;
 use crate::adapters::conversation::receiver::ConversationReceiver;
@@ -57,7 +58,6 @@ use crate::domain::ports::conversation_delivery::GrantAuthority;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
 pub(super) const UNAVAILABLE: &str = "Sharing could not be read just now. Try again.";
-const NO_DIALOGS: &str = "Answering dialogs is not offered by this version yet.";
 const NO_CONFIG: &str =
     "The user configuration file cannot be located, so sharing cannot be changed.";
 
@@ -250,6 +250,8 @@ pub(super) struct Inner {
     pub(super) reader: Mutex<Option<Reader>>,
     /// The turn a stop can name now, as the control links were last told.
     pub(super) turn: Mutex<Option<u64>>,
+    /// The dialogs offered to guest links and the answers they may still give.
+    pub(super) dialogs: Mutex<Dialogs>,
     /// Where a reader's words go: the paired conversation, bound once at composition.
     pub(super) say: std::sync::OnceLock<Arc<dyn SayPort>>,
 }
@@ -308,6 +310,8 @@ impl Inner {
             return;
         }
         self.pruned.lock().extend(ended.iter().map(|e| e.link));
+        let links: Vec<crate::adapters::share::LinkId> = ended.iter().map(|e| e.link).collect();
+        self.dialogs_ended(&links);
         let tell: Vec<(PeerId, EndBody)> = ended
             .iter()
             .filter(|e| e.claimed)
@@ -437,9 +441,6 @@ impl Inner {
             if !on {
                 return (refused(SHARING_OFF), ended);
             }
-            if dialogs {
-                return (refused(NO_DIALOGS), ended);
-            }
             let audience = match resolve_audience(rows, audience.as_deref()) {
                 Ok(peer) => peer,
                 Err(reason) => return (refused(&reason), ended),
@@ -549,6 +550,15 @@ impl ShareControl for ShareHost {
         self.inner.stop_turn(turn, conn)
     }
 
+    async fn decide(
+        &self,
+        decision: super::protocol::GuestDecisionRef,
+        outcome: crate::adapters::share::Decision,
+        conn: u64,
+    ) -> ShareOutcome {
+        self.inner.decide_dialog(decision, outcome, conn)
+    }
+
     async fn on_event(&self, event: &RawEvent) {
         self.inner.publish(event).await;
     }
@@ -650,11 +660,15 @@ pub(super) fn compose_with(
         pruned: Mutex::new(Vec::new()),
         reader: Mutex::new(None),
         turn: Mutex::new(None),
+        dialogs: Mutex::new(Dialogs::default()),
         say: std::sync::OnceLock::new(),
     });
     let host = Arc::new(ShareHost { inner });
     if !server.bind_share(host.clone()) {
         tracing::warn!("guest links were already bound to this daemon");
+    }
+    if !server.bind_guest_dialogs(host.clone()) {
+        tracing::warn!("guest dialogs were already bound to this daemon");
     }
     let retiring = Arc::downgrade(&host);
     let bound = server.bind_share_retired(Arc::new(move || {

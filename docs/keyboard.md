@@ -1074,6 +1074,7 @@ Also inherits: Decisions.
 | `s` | Write to the watched session in the Say field (a control link only); the host's own policy still decides what happens to it | attached | portable |  |
 | `x` | Ask to stop the turn the watched agent is running now (a control link only); nothing stops until you confirm | attached | portable |  |
 | `y` | Confirm the stop you asked for: it ends only the turn that was running when you asked, and does nothing if that turn is over | attached | portable |  |
+| `d` | Open the oldest dialog of the host's agent that waits for your answer (a control link with the dialogs option); the exact call is shown to you alone | attached | portable |  |
 | `r` | Ask again after a failed first load, or reconnect now after a break; the reader keeps what it already shows | attached | portable |  |
 | `Ctrl+X` | Open the menu above the reader | attached | portable |  |
 | `Ctrl+Q` | Ask to quit without closing the reader | attached | portable |  |
@@ -1089,3 +1090,15 @@ Also inherits: Decisions.
 | `Backspace` | Delete the last character of the draft | attached | portable |  |
 | `Ctrl+X` | Open the menu above the Say field | attached | portable |  |
 | `Ctrl+Q` | Ask to quit without parking the draft | attached | portable |  |
+
+## Server question
+
+Also inherits: Decisions.
+
+| Keys | Does | Hosts | Reach | Notes |
+|---|---|---|---|---|
+| `Up` | Select the previous offered answer | attached | portable |  |
+| `k` | Select the previous offered answer | attached | portable |  |
+| `Down` | Select the next offered answer | attached | portable |  |
+| `j` | Select the next offered answer | attached | portable |  |
+| `Enter` | Answer with the selected offered answer: it is sent as the server's own id for it, and the card closes when the host says the dialog is over | attached | portable |  |
