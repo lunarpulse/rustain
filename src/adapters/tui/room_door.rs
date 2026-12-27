@@ -394,14 +394,15 @@ impl RoomDoor {
         if !self.can_act() {
             return Vec::new();
         }
-        room_record::proposals_for_me(view)
+        view.proposals_for_viewer()
             .into_iter()
             .filter(|post| !self.answered.contains(&post.entry))
             .map(|post| ProposalFacts {
                 entry: post.entry,
                 mediator: room_record::label_of(view, post),
                 text: words::inert(&post.text, 240),
-                opened: room_record::discussion_root(view, post)
+                opened: view
+                    .discussion_root(post)
                     .map(|root| self.cursor.time_of(root.at_ms))
                     .unwrap_or_default(),
                 item: post.item,

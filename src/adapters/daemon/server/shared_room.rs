@@ -309,6 +309,9 @@ impl AttachServer {
             _ => return,
         };
         self.send_to(conn_id, answer).await;
+        // What the room asks of this operator may have changed: say so now, not at the next tick.
+        self.roster.forget_rooms();
+        self.refresh_roster().await;
     }
 
     /// The gate of every writer act: the trusted-local tier, read-write, holding the lease.

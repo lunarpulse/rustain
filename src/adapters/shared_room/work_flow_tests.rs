@@ -11,7 +11,6 @@ use super::tool::RoomTool;
 use super::view::{PostKind, RoomView, ViewAudience};
 use super::work_tool::WorkTool;
 use super::{Budget, NewItem, NewRoom, RoomAction, RoomHost};
-use crate::adapters::tui::room_record::proposals_for_me;
 use crate::domain::clock::MockClock;
 use crate::domain::models::conversation_delivery::WriterLease;
 use crate::domain::models::{AppConfig, ArtifactId, EvidenceArtifact, TurnRoute};
@@ -248,7 +247,7 @@ fn an_answered_proposal_is_an_answer_in_the_view_and_no_longer_a_card() {
         .find(|post| post.kind == PostKind::Proposal)
         .expect("the proposal is shown")
         .entry;
-    assert_eq!(proposals_for_me(&view).len(), 1, "the opener is asked");
+    assert_eq!(view.proposals_for_viewer().len(), 1, "the opener is asked");
 
     let view = rig.act(RoomAction::CloseDiscussion {
         item,
@@ -266,5 +265,5 @@ fn an_answered_proposal_is_an_answer_in_the_view_and_no_longer_a_card() {
     assert_eq!(answer.reply_to, Some(proposal));
     assert_eq!(answer.item, Some(item));
     assert_eq!(answer.text, "kept");
-    assert!(proposals_for_me(&view).is_empty(), "answered: no card");
+    assert!(view.proposals_for_viewer().is_empty(), "answered: no card");
 }

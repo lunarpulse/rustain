@@ -26,8 +26,9 @@ use crate::adapters::rap::{StatusReason, StatusState};
 use crate::adapters::share::clock::ShareClock;
 use crate::adapters::share::{OfferChoice, OfferKind, PrivateText};
 use crate::domain::models::roster::{
-    AskFact, ChildFact, ChildState, HeldFact, OfferFact, PairFact, RemoteWord, RosterChange,
-    RosterProjection, RosterView, ScopedRosterEvent, SourceFacts, StatusFact, TargetKey, TargetRef,
+    AskFact, ChildFact, ChildState, HeldFact, OfferFact, PairFact, RemoteWord, RoomRosterFacts,
+    RosterChange, RosterProjection, RosterView, ScopedRosterEvent, SourceFacts, StatusFact,
+    TargetKey, TargetRef,
 };
 use crate::domain::models::subagent_view::{AttemptKey, InspectionScope};
 use crate::domain::models::subagent_view::{ChildUsage, dollars};
@@ -45,6 +46,13 @@ const SPEND_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 const PAIRS_TTL: std::time::Duration = std::time::Duration::from_millis(900);
 #[cfg(test)]
 const PAIRS_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// How long the room's items are believed before the room is read again: a room act or an
+/// open reads it at once, and the roster's own clock reads it at most this often.
+#[cfg(not(test))]
+const ROOMS_TTL: std::time::Duration = std::time::Duration::from_millis(900);
+#[cfg(test)]
+const ROOMS_TTL: std::time::Duration = std::time::Duration::ZERO;
 
 /// What the composition hands the roster beyond the daemon's own state.
 pub(in crate::adapters::daemon) struct RosterWorld {
@@ -81,6 +89,8 @@ struct Hub {
     pairs: Option<(std::time::Instant, Vec<PairFact>)>,
     /// The session's measured spend as last read, and when.
     spend: Option<(std::time::Instant, Option<u64>)>,
+    /// What the session's room asks of this operator as last read, and when.
+    rooms: Option<(std::time::Instant, RoomRosterFacts)>,
 }
 
 /// Everything the roster keeps of one daemon run.
@@ -89,6 +99,9 @@ pub(in crate::adapters::daemon) struct RosterHub {
     world: std::sync::OnceLock<RosterWorld>,
     marks: AtomicU64,
     epoch: u64,
+    /// Test only: what the room asks of the operator, in place of the room host's record.
+    #[cfg(test)]
+    pub(super) rooms_in_test: Mutex<Option<RoomRosterFacts>>,
     /// Test only: pauses an act between its first and its final check.
     #[cfg(test)]
     pub(super) gate: Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -101,6 +114,8 @@ impl Default for RosterHub {
             world: std::sync::OnceLock::new(),
             marks: AtomicU64::new(0),
             epoch: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(1),
+            #[cfg(test)]
+            rooms_in_test: Mutex::new(None),
             #[cfg(test)]
             gate: Mutex::new(None),
         }
@@ -177,6 +192,11 @@ impl RosterHub {
     #[cfg(test)]
     pub(super) fn set_pairs_for_test(&self, pairs: Vec<PairFact>) {
         self.inner.lock().pairs = Some((std::time::Instant::now(), pairs));
+    }
+
+    /// The room's items are read again at the next gather.
+    pub(super) fn forget_rooms(&self) {
+        self.inner.lock().rooms = None;
     }
 
     /// Whom failed attempts are inspected by: this operator, in this run.
@@ -306,6 +326,7 @@ impl RosterHub {
         status: Vec<StatusFact>,
         asks: Vec<AskFact>,
         held: Vec<HeldFact>,
+        rooms: RoomRosterFacts,
         live: impl Fn(u64) -> bool,
         now: i64,
     ) -> Option<RosterView> {
@@ -372,6 +393,16 @@ impl RosterHub {
                 fact
             })
             .collect();
+        let mut rooms = rooms;
+        for item in &mut rooms.items {
+            let key = TargetRef::Room {
+                room: item.room.clone(),
+                entry: item.entry.clone(),
+                kind: item.kind,
+            }
+            .key();
+            item.since = onset(key, &mut hub.onsets);
+        }
         let children: Vec<ChildFact> = children
             .into_iter()
             .map(|mut fact| {
@@ -403,6 +434,7 @@ impl RosterHub {
             SourceFacts::Asks(asks),
             SourceFacts::Held(held),
             SourceFacts::Offers(offers),
+            SourceFacts::Rooms(rooms),
         ];
         for facts in events {
             changed |= hub.projection.apply(ScopedRosterEvent { watermark, facts })
@@ -565,6 +597,42 @@ impl AttachServer {
         read
     }
 
+    /// What the session's room asks of this operator: read from the room's record and the
+    /// invites it holds, at most once per [`ROOMS_TTL`] unless `fresh`. Nothing while rooms are
+    /// off or the session is in no room.
+    pub(super) async fn roster_rooms(&self, fresh: bool) -> RoomRosterFacts {
+        #[cfg(test)]
+        if let Some(facts) = self.roster.rooms_in_test.lock().clone() {
+            return facts;
+        }
+        let Some(host) = self.shared_rooms.get().cloned() else {
+            return RoomRosterFacts::default();
+        };
+        if !fresh
+            && let Some((at, facts)) = &self.roster.inner.lock().rooms
+            && at.elapsed() < ROOMS_TTL
+        {
+            return facts.clone();
+        }
+        let session = self.conversation.lock().await.id.clone();
+        let facts = tokio::task::spawn_blocking(move || {
+            let mut facts = host
+                .view_for(&session, crate::adapters::shared_room::ViewAudience::Writer)
+                .map(|view| crate::adapters::daemon::roster_room::room_roster_facts(&view))
+                .unwrap_or_default();
+            if let Some((cards, _)) = host.push_snapshot(&session) {
+                facts
+                    .items
+                    .extend(crate::adapters::daemon::roster_room::invite_facts(&cards));
+            }
+            facts
+        })
+        .await
+        .unwrap_or_default();
+        self.roster.inner.lock().rooms = Some((std::time::Instant::now(), facts.clone()));
+        facts
+    }
+
     async fn roster_children(&self) -> Vec<ChildFact> {
         let usage = self.node_tree.roster_usage().await;
         let views = self.node_tree.roster_views().await;
@@ -661,6 +729,7 @@ impl AttachServer {
             Some(surface) => surface.roster_facts(),
             None => (Vec::new(), Vec::new()),
         };
+        let rooms = self.roster_rooms(false).await;
         let dead = {
             let mut reg = self.registry.lock().await;
             let view = self.roster.apply_all(
@@ -670,6 +739,7 @@ impl AttachServer {
                 status,
                 asks,
                 held,
+                rooms,
                 |conn| self.writer_lease_live(conn),
                 wall_ms(),
             );

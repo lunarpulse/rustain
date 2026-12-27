@@ -50,7 +50,19 @@ pub fn group_of(group: RosterGroup) -> Group {
 fn build(row: &RosterRow, page: Option<&str>) -> McRow {
     let label = inert(&row.label, WORD_CHARS);
     let status = inert(&row.status, STATUS_CHARS);
-    let whose = if row.remote { "remote" } else { "local" };
+    let whose = if row.is_room_item() {
+        "room"
+    } else if row.remote {
+        "remote"
+    } else {
+        "local"
+    };
+    // A paired peer that shares a room with the operator says so on its one row.
+    let in_room = row
+        .in_room
+        .as_deref()
+        .map(|room| format!(" \u{B7} in room {}", inert(room, WORD_CHARS)))
+        .unwrap_or_default();
     let spend = row.spend.as_deref().map(|spend| inert(spend, WORD_CHARS));
     // A row that says nothing of cost says so, in the words of AC2 (narrow: `spend n/r`).
     let spent_words = spend.as_deref().unwrap_or(agent_panel::SPEND_UNKNOWN);
@@ -58,12 +70,36 @@ fn build(row: &RosterRow, page: Option<&str>) -> McRow {
         .as_deref()
         .unwrap_or(agent_panel::SPEND_UNKNOWN_NARROW);
     let stale = if row.stale { " \u{B7} stale" } else { "" };
-    let text = format!("{label} {whose} {status} \u{B7} {spent_words}{stale}");
-    let compact = format!("{status} {whose} \u{B7} {narrow_words}{stale} {label}");
-    let keep = vec![status.clone(), whose.to_owned(), narrow_words.to_owned()];
+    let (text, compact, keep) = if row.is_room_item() {
+        // An item of a room has no spend of its own to report.
+        (
+            format!("{label} {whose} {status}"),
+            format!("{status} {whose} {label}"),
+            vec![status.clone(), whose.to_owned()],
+        )
+    } else {
+        (
+            format!("{label} {whose} {status} \u{B7} {spent_words}{stale}{in_room}"),
+            format!("{status} {whose} \u{B7} {narrow_words}{stale}{in_room} {label}"),
+            vec![
+                status.clone(),
+                whose.to_owned(),
+                narrow_words.to_owned(),
+                in_room.trim_start_matches(" \u{B7} ").to_owned(),
+            ]
+            .into_iter()
+            .filter(|word| !word.is_empty())
+            .collect(),
+        )
+    };
     let mut detail = format!("Group: {}\n", group_of(row.group).word());
-    if row.remote {
+    if row.is_room_item() {
+        detail.push_str(&format!("{label} \u{B7} an item of a shared room\n"));
+    } else if row.remote {
         detail.push_str(&format!("{label} \u{B7} remote \u{B7} peer, not owned\n"));
+        if let Some(room) = &row.in_room {
+            detail.push_str(&format!("Also in the room {}\n", inert(room, WORD_CHARS)));
+        }
     } else {
         detail.push_str(&format!("{label} \u{B7} local\n"));
     }

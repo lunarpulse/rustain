@@ -144,11 +144,12 @@ fn needs_you<'a>(
 pub fn count(state: &TuiState) -> usize {
     let settled = state.attention.settled();
     // A paired peer's agent counts once however many things it asks (Story 26.5).
+    // An item of a shared room counts once, as its own row (Story 28.6).
     let remote = state
         .roster
         .asking()
         .iter()
-        .filter(|row| row.remote)
+        .filter(|row| row.remote || row.is_room_item())
         .count();
     remote
         + state

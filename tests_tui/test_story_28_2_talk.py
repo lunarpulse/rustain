@@ -59,8 +59,11 @@ def room_of_three(run):
     pair_both(run)
     writers, _ = fronts_of(run, with_observers=False)
     all_rooms_on(writers)
-    kira_creates(run, writers)
-    for who, limit in ((MINA, "30k"), (JOON, "20k")):
+    # The room's own limits are enforced at every provider request (28.6) and a request reserves
+    # its worst case: a model turn with a tool body in it does not fit 20k, so the limits here
+    # are the room's real working size, not the small figures of the screens-only witnesses.
+    kira_creates(run, writers, budget=("", "1m"), limit=("", "500k"))
+    for who, limit in ((MINA, "300k"), (JOON, "200k")):
         settled_invite(writers[who], 24)
         accept(writers[who], limit)
     for who in (MINA, JOON):

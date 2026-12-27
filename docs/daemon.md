@@ -648,7 +648,22 @@ holds a writer connection to the daemon for the whole run, so `rustain attach` f
 terminal is read-only meanwhile; it never takes a lease another client holds. A standalone
 jump is one cycle over its own agents and the paired servers' asks, oldest wait first.
 
-The roster frames are protocol version 28 (shared with the approval fallback frames). The daemon joins five sources, each replaced whole
+**Room items (Story 28.6).** What a shared room asks of this operator is a sixth roster source,
+read from the room's own record and invites. Each item is one row under NEEDS YOU, said as
+`room` (`docs room: bundle, revision 2 room bundle to decide`), counted once and owning one
+exact target; a paired member that is also in the room keeps its one row and says `in room <name>`,
+and a member that is not paired never gets a row. Items go first in NEEDS YOU, in this
+order: a call of your own agent waiting for approval, a bundle, a conflict, a disagreement, a
+member's call the creator may answer, a proposal to close a discussion you opened, a room
+invite; within a kind, the oldest wait first. Only the creator or a co-operator is given the
+bundle, conflict and disagreement items. `Enter` on the row and `Ctrl+X j` ask the daemon to open
+the item: it reads the room again, and opens only when the item still waits for this writer; a
+replaced bundle revision, an answered conflict or a withdrawn invite is `Stale` and nothing
+opens in its place. The client then brings that room's own decision card in front. A read-only
+attachment is sent the count only. The room's name and labels are other members' words and
+reach a row clipped and made safe.
+
+The roster frames are protocol version 28 (shared with the approval fallback frames); the room items above, and the room target and detail they carry, are version 29. The daemon joins five sources (six with a room), each replaced whole
 at its own watermark: the pairings that qualify now, its own children (priced from their own
 operations, never guessed), what paired hosts reported, the asks and held messages of the paired
 conversation, and the dialogs a guest link really offered the writer's reader. A reported

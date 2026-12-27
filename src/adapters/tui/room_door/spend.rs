@@ -129,54 +129,37 @@ fn reported(spend: &SpendView) -> bool {
         .any(|member| member.tokens.is_some() || member.cost_micros.is_some())
 }
 
-/// One member's line: what it spent, its own limit and what is true of it now.
-fn member_rows(view: &RoomView, member: &MemberSpendView, width: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let who = view
-        .members
-        .iter()
-        .find(|held| held.peer == member.peer)
-        .map_or_else(
-            || "an agent".to_owned(),
-            |held| {
-                let name = name_of(held);
-                if held.peer == view.you {
-                    format!("{name} (you)")
-                } else {
-                    name
-                }
-            },
-        );
+/// What one member's row says of its account: what it spent, its own limit and what is true of
+/// it now. `None` for a member that has reported nothing and has nothing to say (the room line
+/// already counts what is unknown), so a quiet room costs its page no row.
+pub(super) fn member_note(view: &RoomView, peer: &PeerId) -> Option<String> {
+    let member = view.spend.members.iter().find(|held| held.peer == *peer)?;
+    let state = member.attention.first().map(|first| state_word(*first));
+    if member.tokens.is_none() && member.cost_micros.is_none() && state.is_none() {
+        return None;
+    }
     let spent = match (member.cost_micros, member.tokens) {
         (Some(cost), Some(count)) => format!("{} and {} tokens", money(cost), tokens(count)),
         (None, Some(count)) => format!("unknown money, {} tokens", tokens(count)),
         _ => "unknown".to_owned(),
     };
-    let mut state = member
-        .attention
-        .first()
-        .map_or("quiet", |first| state_word(*first))
-        .to_owned();
-    if member.attention.len() > 1 {
-        let also: Vec<&str> = member.attention[1..]
-            .iter()
-            .map(|s| state_word(*s))
-            .collect();
-        state = format!("{state} (also {})", also.join(", "));
+    let mut note = format!("spent {spent}, limit {}", budget_words(&member.limit));
+    if let Some(state) = state {
+        note.push_str(&format!(", {state}"));
+        if member.attention.len() > 1 {
+            let also: Vec<&str> = member.attention[1..]
+                .iter()
+                .map(|s| state_word(*s))
+                .collect();
+            note.push_str(&format!(" (also {})", also.join(", ")));
+        }
     }
-    out.extend(wrap(
-        &format!(
-            "  {}  spent {spent}  limit {}  {state}",
-            geom::pad_right(&who, 14),
-            budget_words(&member.limit)
-        ),
-        width,
-    ));
-    out
+    Some(note)
 }
 
-/// The spend block of the room sheet: the room's spend by dimension and its band, each
-/// member's account and state, what the accepted work cost, the stops and the holds.
+/// The spend block of the room sheet: the room's spend by dimension and its band, what the
+/// accepted work cost, the stops and the holds. A member's own account is a note on its row of
+/// the members block, so the page does not grow with the room.
 pub(super) fn spend_rows(view: &RoomView, width: usize) -> Vec<String> {
     let spend = &view.spend;
     if !reported(spend) {
@@ -204,9 +187,6 @@ pub(super) fn spend_rows(view: &RoomView, width: usize) -> Vec<String> {
             "  The room budget is reached: discussions are closed and no new work starts. An instruction from an operator to its own agent still runs.",
             width,
         )),
-    }
-    for member in &spend.members {
-        rows.extend(member_rows(view, member, width));
     }
     if spend.own_band == Band::Warning {
         rows.extend(wrap(

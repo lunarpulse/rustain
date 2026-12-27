@@ -542,6 +542,11 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
     if let Some(note) = super::fallback::member_note(view, member) {
         notes.push(note);
     }
+    if member.state == MemberStateView::Current
+        && let Some(note) = super::spend::member_note(view, &member.peer)
+    {
+        notes.push(note);
+    }
     match member.state {
         MemberStateView::Current => {}
         MemberStateView::Left => notes.push("left the room".to_owned()),

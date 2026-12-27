@@ -407,6 +407,7 @@ fn story26_5_an_older_gather_never_moves_the_start_of_a_wait() {
             Vec::new(),
             asks,
             Vec::new(),
+            crate::domain::models::roster::RoomRosterFacts::default(),
             |_| true,
             now,
         )

@@ -117,6 +117,7 @@ mod tests;
 mod tool;
 mod view;
 mod view_approval;
+mod view_attention;
 mod view_decide;
 #[cfg(test)]
 mod view_decide_tests;
@@ -233,6 +234,7 @@ pub use view::{
     RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
 pub use view_approval::{ApprovalsView, FallbackMemberView, WaitView};
+pub use view_attention::FALLBACK_VERSION;
 pub use view_decide::{
     BundleRefView, BundleStateView, BundleView, ConflictStateView, ConflictView, DecidedView,
     DisagreementView, PositionView,
