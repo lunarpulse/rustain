@@ -147,3 +147,27 @@ fn debug_output_of_a_reply_carries_no_call_text() {
     });
     assert!(!format!("{:?}", frame(7, op)).contains("SENTINEL"));
 }
+
+#[test]
+fn a_member_has_a_bounded_number_of_requests_in_flight_and_gets_the_place_back() {
+    use super::approval_link::InFlight;
+    use std::sync::Arc;
+    let flight = Arc::new(InFlight::default());
+    let other = PeerId::from_public_key(&[8; 32]).unwrap();
+    let mut held: Vec<_> = (0..4)
+        .map(|_| flight.take(room(), &peer()).expect("a place"))
+        .collect();
+    assert!(
+        flight.take(room(), &peer()).is_none(),
+        "the fifth is refused"
+    );
+    assert!(
+        flight.take(room(), &other).is_some(),
+        "another member is not starved"
+    );
+    drop(held.pop());
+    assert!(
+        flight.take(room(), &peer()).is_some(),
+        "a finished request frees its place"
+    );
+}

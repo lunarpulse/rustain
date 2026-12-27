@@ -1250,10 +1250,14 @@ async fn run_turn_body(
     // one that read it) makes this turn foreign too, until the result has left the history.
     if room_turn
         && !apart_from_route
-        && crate::domain::models::tool_output::rows_hold_room_read(&messages)
+        && (crate::domain::models::tool_output::rows_hold_room_read(&messages)
+            || crate::domain::models::tool_output::rows_hold_foreign_material(&messages))
     {
         apart_from_route = true;
     }
+    // The one block of the room's own wake is its origin; any further block that a request of
+    // the same turn takes is not (a peer, session or team delivery).
+    let mut room_blocks_taken = 0_u32;
     if !foreign_taint && crate::domain::models::tool_output::rows_hold_room_read(&messages) {
         foreign_taint = true;
         context_tainted = true;
@@ -1403,7 +1407,12 @@ async fn run_turn_body(
                 context_tainted = true;
                 foreign_taint |= !taken.own_results();
                 // A room's own block is the room's origin; text another delivery brings is not.
-                apart_from_route |= !room_turn && !taken.own_results();
+                if room_turn {
+                    room_blocks_taken += 1;
+                    apart_from_route |= room_blocks_taken > 1 && !taken.own_results();
+                } else {
+                    apart_from_route |= !taken.own_results();
+                }
             }
         }
         let extra_tokens = steer_text
