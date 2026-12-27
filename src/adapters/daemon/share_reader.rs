@@ -270,6 +270,8 @@ impl Inner {
             ShareOp::Chunk(body) => reader.holder.apply_chunk(&body),
             ShareOp::Delta(body) => reader.holder.apply_delta(&body),
             ShareOp::Counts(body) => reader.holder.apply_counts(&body),
+            ShareOp::Offer(body) => reader.holder.apply_offer(&body),
+            ShareOp::Withdraw(body) => reader.holder.apply_withdraw(&body),
             ShareOp::Turn(body) => reader.holder.apply_turn(&body),
             ShareOp::End(body) => reader.holder.apply_end(&body),
             _ => Err(ShareRefusal::NotPermitted),

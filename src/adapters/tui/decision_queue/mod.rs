@@ -35,6 +35,7 @@ pub mod room_cards;
 pub mod room_decide;
 pub mod room_proposal;
 mod room_succession;
+pub mod share;
 mod skill_trust;
 mod ticket;
 

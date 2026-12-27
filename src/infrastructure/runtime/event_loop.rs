@@ -5821,6 +5821,7 @@ pub async fn run(
                         tool_use_id,
                         question,
                         response_tx,
+                        ..
                     } => {
                         let rewinding = dq::rewind_pending(&state, &conversation.id);
                         if conversation_id == conversation.id && rewinding {

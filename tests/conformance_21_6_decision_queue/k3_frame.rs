@@ -159,6 +159,11 @@ fn raise_kind(state: &mut TuiState, kind: DecisionKind) {
         DecisionKind::Pair => {
             unreachable!("the Pair kind is raised by the pairing front door (pair_ui tests)")
         }
+        DecisionKind::ServerPermission | DecisionKind::ServerQuestion => {
+            unreachable!(
+                "a server dialog is raised from an offer the reader was sent (share tests)"
+            )
+        }
         DecisionKind::PeerMessage => {
             unreachable!(
                 "the held peer message is raised by the conversation host (conversation_ui tests)"

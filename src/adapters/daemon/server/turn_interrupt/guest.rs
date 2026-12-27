@@ -33,6 +33,12 @@ impl AttachServer {
         .await;
     }
 
+    /// Tell the writers what a link did to a dialog of the agent, or that one waits on a host.
+    pub(in crate::adapters::daemon) async fn notify_guest_dialog(&self, text: String) {
+        self.notify_local_completion(crate::domain::models::NoticeLevel::Advisory, text)
+            .await;
+    }
+
     /// Begin a turn as the turn driver does, for a test that holds it open.
     #[cfg(test)]
     pub(in crate::adapters::daemon) async fn begin_turn_for_test(

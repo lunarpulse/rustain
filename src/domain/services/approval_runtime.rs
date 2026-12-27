@@ -242,6 +242,62 @@ impl PendingTable {
     }
 }
 
+/// What a guest link's holder may answer to a tool approval: allow this one call or turn it
+/// down. No standing grant can be spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestOutcome {
+    AllowOnce,
+    Deny,
+}
+
+/// What a guest's decision names, compared with the pending record at the moment it is
+/// consumed: the server-held fingerprint of the exact call, its risk, and whether the grant
+/// the decision rides on still stands. The fingerprint never leaves the server; it was read
+/// with [`ApprovalRuntime::guest_view`] when the call was offered.
+pub struct GuestExpect<'a> {
+    pub fp: crate::domain::models::invocation_fingerprint::InvocationFingerprint,
+    pub risk: ToolRisk,
+    /// Asked under the pending lock, immediately before the record is consumed.
+    pub fence_live: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+/// Why a guest's decision consumed nothing. The pending record is untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumeRefusal {
+    /// Already decided (anywhere), cancelled, or never existed.
+    Gone,
+    /// Not the call that was offered: another fingerprint or risk.
+    Changed,
+    /// Not a call a guest may decide: Elevated, Blocked, consent, restricted, or another
+    /// party's.
+    NotEligible,
+    /// The grant the decision rides on no longer stands.
+    Fenced,
+}
+
+/// What a guest sees of one pending approval: the exact call, to its eligible holder only.
+pub struct GuestView {
+    pub review: PendingReview,
+    /// Compared again when the decision arrives; never sent.
+    pub fp: crate::domain::models::invocation_fingerprint::InvocationFingerprint,
+    /// Whether [`guest_eligible`] holds and the call is not restricted.
+    pub eligible: bool,
+}
+
+/// Whether a guest may decide `review`: an ordinary call of the operator's own turn (or its
+/// subagent), by risk. Elevated and blocked calls, sender consent and every other party's
+/// call are counts only. This one predicate is asked at the offer and again, with the
+/// record's own restriction, inside [`ApprovalRuntime::resolve_guarded`].
+#[must_use]
+pub fn guest_eligible(review: &PendingReview) -> bool {
+    matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard)
+        && !is_sender_consent(&review.tool, &review.source)
+        && matches!(
+            review.source,
+            ApprovalSource::ForegroundTurn { .. } | ApprovalSource::ForegroundSubagent { .. }
+        )
+}
+
 /// Pub/sub runtime for tool-call approvals.
 pub struct ApprovalRuntime {
     pending: PendingTable,
@@ -734,6 +790,88 @@ impl ApprovalRuntime {
             return true;
         }
         false
+    }
+
+    /// The pending tool approval `id` as a guest is offered it: the exact call, the
+    /// fingerprint to compare at the decision, and whether a guest may decide it at all.
+    /// `None` once it is gone or when it is sender consent.
+    pub async fn guest_view(&self, id: &RequestId) -> Option<GuestView> {
+        let pending = self.pending.read().await;
+        let record = pending.get(id)?;
+        if !ReviewScope::AllTools.admits(&record.request) {
+            return None;
+        }
+        let review = PendingReview {
+            id: record.request.id.clone(),
+            source: record.request.source.clone(),
+            tool: record.request.tool.clone(),
+            risk: record.request.risk,
+            input: Arc::clone(&record.request.input),
+        };
+        let eligible = guest_eligible(&review) && !record.restricted;
+        Some(GuestView {
+            review,
+            fp: record.fp,
+            eligible,
+        })
+    }
+
+    /// Resolve the pending approval `id` for a guest, once and only if it is still the call
+    /// that was offered. One write lock covers every check and the removal: the record is
+    /// still pending, has the offered fingerprint and risk, is one a guest may decide, and
+    /// the grant's fence is live. A refusal consumes nothing, so the local writer can still
+    /// decide. The resolution counts as policy, never as the operator's own answer, and no
+    /// standing grant follows from it.
+    ///
+    /// # Errors
+    /// [`ConsumeRefusal`], with the record untouched.
+    pub async fn resolve_guarded(
+        &self,
+        id: &RequestId,
+        expect: &GuestExpect<'_>,
+        outcome: GuestOutcome,
+    ) -> Result<(), ConsumeRefusal> {
+        let mut pending = self.pending.write().await;
+        let record = pending.get(id).ok_or(ConsumeRefusal::Gone)?;
+        if is_sender_consent(&record.request.tool, &record.request.source) {
+            return Err(ConsumeRefusal::NotEligible);
+        }
+        if record.fp != expect.fp || record.request.risk != expect.risk {
+            return Err(ConsumeRefusal::Changed);
+        }
+        let review = PendingReview {
+            id: record.request.id.clone(),
+            source: record.request.source.clone(),
+            tool: record.request.tool.clone(),
+            risk: record.request.risk,
+            input: Arc::clone(&record.request.input),
+        };
+        if !guest_eligible(&review) || record.restricted {
+            return Err(ConsumeRefusal::NotEligible);
+        }
+        if !(expect.fence_live)() {
+            return Err(ConsumeRefusal::Fenced);
+        }
+        let record = pending.remove(id).ok_or(ConsumeRefusal::Gone)?;
+        drop(pending);
+        let outcome = match outcome {
+            GuestOutcome::AllowOnce => ApprovalOutcome::Once,
+            GuestOutcome::Deny => {
+                self.rejected_count.fetch_add(1, Ordering::Relaxed);
+                ApprovalOutcome::Reject { feedback: None }
+            }
+        };
+        let _ = record.responder.send(ResolvedApproval {
+            channel: None,
+            resolution: PermissionResolution::Policy,
+            outcome: outcome.clone(),
+            fp: record.fp,
+        });
+        let _ = self.events.send(ApprovalRuntimeEvent::Resolved {
+            id: id.clone(),
+            outcome,
+        });
+        Ok(())
     }
 
     /// Cancel all pending approvals matching the given source.
@@ -1940,3 +2078,7 @@ mod tests {
         assert!(rt.pending.read().await.contains_key(&waiting.unwrap()));
     }
 }
+
+#[cfg(test)]
+#[path = "approval_guest_tests.rs"]
+mod guest_tests;

@@ -21,10 +21,10 @@ use async_trait::async_trait;
 
 use super::{AttachMode, AttachServer, ConnectionTier};
 use crate::adapters::daemon::protocol::{
-    AttachSnapshot, DaemonFrame, ReaderEvent, ShareAction, ShareOutcome,
+    AttachSnapshot, DaemonFrame, GuestDecisionRef, ReaderEvent, ShareAction, ShareOutcome,
 };
 use crate::adapters::share::projection::PeerRow;
-use crate::adapters::share::{LinkText, PrivateText, Role, SHARING_OFF};
+use crate::adapters::share::{Decision, LinkText, PrivateText, Role, SHARING_OFF};
 use crate::domain::models::conversation_delivery::DeliveryMode;
 use crate::infrastructure::runtime::event_bus::RawEvent;
 
@@ -72,6 +72,14 @@ pub trait ShareControl: Send + Sync {
     ) -> ShareOutcome;
     /// Stop the turn `turn` of the watched agent, if the open reader's link grants control.
     async fn stop(&self, turn: u64, lease_generation: u64) -> ShareOutcome;
+    /// Answer one dialog the open reader's link was offered. What became of it comes back as
+    /// the reader's events, never as this answer.
+    async fn decide(
+        &self,
+        decision: GuestDecisionRef,
+        outcome: Decision,
+        lease_generation: u64,
+    ) -> ShareOutcome;
     /// One event of the session, for the holders this daemon serves.
     async fn on_event(&self, event: &RawEvent);
     /// The turn a stop can name changed: `Some` when it began, `None` when it ended.
@@ -157,7 +165,10 @@ impl AttachServer {
                 Some(control) => control.stop(turn, conn_id).await,
                 None => refused(SHARING_OFF),
             },
-            ShareAction::Decide { .. } => refused(SHARING_OFF),
+            ShareAction::Decide { decision, outcome } => match control {
+                Some(control) => control.decide(decision, outcome, conn_id).await,
+                None => refused(SHARING_OFF),
+            },
         }
     }
 }

@@ -760,6 +760,7 @@ fn build_body(
         DecisionSubject::RoomConflict(_)
         | DecisionSubject::RoomBundle(_)
         | DecisionSubject::RoomDisagreement(_) => Vec::new(),
+        DecisionSubject::ServerOffer(payload) => decision_queue::share::lines(payload, width),
         DecisionSubject::RecipientDraft(payload) => {
             wrap_lines(recipient_lines(payload, state), width)
         }
@@ -1685,6 +1686,7 @@ fn source_text(item: &DecisionItem, theme: &Theme) -> String {
         | DecisionSubject::RoomDisagreement(_) => {
             decision_queue::room_cards::plain(&item.subject).unwrap_or_default()
         }
+        DecisionSubject::ServerOffer(payload) => decision_queue::share::copy_text(payload),
     }
 }
 /// Stream raw recipient source to a counting sink first, then to the clipboard buffer.

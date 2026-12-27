@@ -71,6 +71,23 @@ impl AttachServer {
             AppEvent::HookRepair { feedback, ack, .. } => {
                 self.fold_hook_repair(turn, feedback, ack).await;
             }
+            // A question has no card in the daemon: a guest link may be offered it, and
+            // without one the answer channel drops as it always did.
+            AppEvent::AskUserQuestion {
+                tool_use_id,
+                question,
+                choices,
+                response_tx,
+                ..
+            } => {
+                self.guest_question(super::guest_dialogs::GuestQuestion {
+                    tool_use_id,
+                    question,
+                    choices,
+                    answer: response_tx,
+                })
+                .await;
+            }
             other => self.handle_bus_event(&other, turn).await,
         }
     }

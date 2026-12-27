@@ -258,6 +258,16 @@ pub struct OfferBody {
     pub choices: Vec<OfferChoice>,
 }
 
+/// `Withdraw` (issuer to holder): an offer is over, because the dialog was decided anywhere,
+/// went away, or the grant lost it. Carries the ids only; the holder closes its card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawBody {
+    pub link: LinkId,
+    pub request: String,
+    pub offer: String,
+}
+
 /// What a holder answers: allow once or deny a tool call, or one offered answer of a question.
 /// No always-allow value exists to be sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +356,7 @@ pub enum ShareOp {
     Revoke(RevokeBody),
     End(EndBody),
     Turn(TurnBody),
+    Withdraw(WithdrawBody),
 }
 
 impl ShareOp {
@@ -365,6 +376,7 @@ impl ShareOp {
             Self::Revoke(body) => body.link,
             Self::End(body) => body.link,
             Self::Turn(body) => body.link,
+            Self::Withdraw(body) => body.link,
         }
     }
 
@@ -406,6 +418,10 @@ impl ShareOp {
                         Ok(())
                     }
                 }
+            }
+            Self::Withdraw(body) => {
+                text_within(&body.request, MAX_ID_BYTES, false)?;
+                text_within(&body.offer, MAX_ID_BYTES, false)
             }
             Self::Decide(body) => {
                 text_within(&body.request, MAX_ID_BYTES, false)?;

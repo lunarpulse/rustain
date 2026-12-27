@@ -34,6 +34,9 @@ use crate::adapters::tui::text_geometry as geom;
 
 /// What every link shows its holder, said in the door before a link is minted.
 pub const DISCLOSURE: &str = "A link shows the other host this session's conversation and the names of the tools used, never tool inputs or results.";
+/// What every link shows when the next control link is made with the dialogs option: the
+/// exact call, not only the names of tools, goes to that one holder.
+pub const DISCLOSURE_DIALOGS: &str = "A view link shows the other host this session's conversation and the names of the tools used, and nothing of their inputs or results. A control link with dialogs also shows the exact input of each ordinary call that waits (for a write, its content), and its holder may allow that call once or deny it and answer the agent's choice questions: also a call a later turn raises after something the holder said, and also while no writer is attached here. Elevated calls and consent stay with you.";
 /// What a control link adds.
 pub const DISCLOSURE_CONTROL: &str =
     "A control link also lets it say things to the agent and stop its current turn.";
@@ -94,6 +97,10 @@ fn act(action: ShareAction) -> ClientFrame {
 /// What a link lets its holder read, said where the link is shown.
 const MINT_DISCLOSURE: &str = "The holder reads this session's prose and the names of its tools. \
 Other parties' messages appear as one fixed sentence; tool inputs and results are never shared.";
+
+/// The same, for a control link made with dialogs.
+const MINT_DISCLOSURE_DIALOGS: &str = "The holder reads this session's prose and the names of its tools. \
+Other parties' messages appear as one fixed sentence. It also sees the exact input of each ordinary call that waits (for a write, its content), may allow that call once or deny it, and may answer the agent's choice questions, also for a call a later turn raises after something it said and while no writer is attached here. Elevated calls and consent stay with you.";
 
 impl ShareDoor {
     /// Whether the door is on top and owns the keys.
@@ -201,10 +208,18 @@ impl ShareDoor {
         // A control link steers the session of whoever holds it: its disclosure is read first
         // and the second press is the consent.
         if role == Role::Control && !std::mem::replace(&mut self.control_armed, true) {
+            let dialogs = if self.dialogs {
+                " With dialogs it also sees the exact input of each ordinary call that \
+                 waits (for a write, its content) and may allow it once or deny it, and \
+                 answer the agent's choice questions, also for a call a later turn raises \
+                 after something it said, and while no writer is attached here."
+            } else {
+                ""
+            };
             self.note = Some(format!(
                 "Control link: whoever holds it can say things to this session's agent and \
-                 stop its turn until you revoke it. Press {} again to mint it. A Say then a \
-                 Stop can end your agent's step even where you refuse interrupts.",
+                 stop its turn until you revoke it.{dialogs} Press {} again to mint it. A Say \
+                 then a Stop can end your agent's step even where you refuse interrupts.",
                 rail_key(Context::ShareDoor, ShareCmd::MintControl)
             ));
             return;
@@ -346,7 +361,15 @@ impl ShareDoor {
             .as_ref()
             .filter(|f| f.enabled && !f.roles.is_empty() && self.minted.is_none())
         {
-            rows.extend(wrap(DISCLOSURE, width));
+            let dialogs = self.dialogs && facts.roles.contains(&Role::Control);
+            rows.extend(wrap(
+                if dialogs {
+                    DISCLOSURE_DIALOGS
+                } else {
+                    DISCLOSURE
+                },
+                width,
+            ));
             // The note of a control link's first press already says it, and says more.
             if facts.roles.contains(&Role::Control) && !self.control_armed {
                 rows.extend(wrap(DISCLOSURE_CONTROL, width));
@@ -363,7 +386,14 @@ impl ShareDoor {
                 width,
             ));
             rows.extend(wrap(minted.link.expose(), width));
-            rows.extend(wrap(MINT_DISCLOSURE, width));
+            rows.extend(wrap(
+                if minted.grant.dialogs {
+                    MINT_DISCLOSURE_DIALOGS
+                } else {
+                    MINT_DISCLOSURE
+                },
+                width,
+            ));
         }
         rows
     }
@@ -932,6 +962,56 @@ mod tests {
             !screen(&door, 80, 24)
                 .join(" ")
                 .contains("never tool inputs")
+        );
+    }
+
+    #[test]
+    fn with_dialogs_chosen_the_door_says_what_the_holder_sees_and_may_allow_and_never_says_never() {
+        let mut door = opened(&[Role::View, Role::Control], Vec::new());
+        press(&mut door, ShareCmd::Dialogs);
+        for (width, height) in [(80, 24), (60, 16)] {
+            let shown = screen(&door, width, height).join(" ");
+            assert!(
+                shown.contains("exact input of each ordinary call"),
+                "{shown}"
+            );
+            assert!(!shown.contains("never tool inputs"), "{shown}");
+            assert!(!shown.contains("never shared"), "{shown}");
+        }
+        // The first press of the control key says it again, with what a later turn may raise.
+        press(&mut door, ShareCmd::MintControl);
+        let shown = screen(&door, 80, 24).join(" ");
+        assert!(
+            shown.contains("exact input of each ordinary call"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("a call a later turn raises after something it said"),
+            "{shown}"
+        );
+        assert!(shown.contains("while no writer is attached"), "{shown}");
+        // A link made with the option says it where the link is shown, once.
+        door.apply(&DaemonFrame::ShareResult {
+            outcome: ShareOutcome::Minted {
+                link: link(),
+                grant: row("88888888", Role::Control, true),
+            },
+        });
+        let shown = screen(&door, 80, 24).join(" ");
+        assert!(shown.contains("allow that call once or deny it"), "{shown}");
+        assert!(!shown.contains("never shared"), "{shown}");
+        // Without the option the old words stand.
+        let mut plain = opened(&[Role::View, Role::Control], Vec::new());
+        plain.apply(&DaemonFrame::ShareResult {
+            outcome: ShareOutcome::Minted {
+                link: link(),
+                grant: row("77777777", Role::Control, false),
+            },
+        });
+        assert!(
+            screen(&plain, 80, 24)
+                .join(" ")
+                .contains("tool inputs and results are never shared")
         );
     }
 

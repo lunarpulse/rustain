@@ -70,6 +70,7 @@ use peer_rows::{peer_row_control, rap_rooted_peer, snapshot_peer_row_controls};
 mod conversation_session;
 use conversation_session::ConversationSession;
 pub mod conversation_surface;
+pub mod guest_dialogs;
 mod rap_inbound;
 pub mod sessions_surface;
 use crate::adapters::conversation::receiver::SenderConsent;
@@ -1529,6 +1530,9 @@ struct ApprovalGate {
     /// Story 24.2: set only when the operator's profile configures a channel
     /// approval recipient. Unset = the gate behaves exactly as before.
     channel_approvals: std::sync::OnceLock<Arc<super::channel_approvals::ChannelApprovals>>,
+    /// Story 26.4: the guest links' dialogs, bound only when sharing is composed. Unset =
+    /// nothing is offered to anybody.
+    guest: std::sync::OnceLock<Arc<dyn guest_dialogs::GuestDialogs>>,
     /// Set only when channel approvals are configured: bumped at the single
     /// registry mutation that removes a trusted read-write registration. Shared
     /// with `ConnRegistry`; unset means channel-off, i.e. no wake exists at all.
@@ -1580,6 +1584,7 @@ impl Default for ApprovalGate {
         Self {
             writer_removed: Arc::new(std::sync::OnceLock::new()),
             channel_approvals: std::sync::OnceLock::new(),
+            guest: std::sync::OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
             shutdown: CancellationToken::new(),
             replay: watch::channel(0).0,
@@ -5770,6 +5775,9 @@ async fn run_approval_gate(
                 source,
                 consent_card,
             }) => {
+                if let Some(guest) = gate.guest.get() {
+                    guest.requested(&approval, &id).await;
+                }
                 if tool != "a2a/sender-consent" {
                     if let Some(review) =
                         issue_tool_approval(&approval, &registry, &gate, &id).await
@@ -5839,6 +5847,9 @@ async fn run_approval_gate(
             }
             Ok(ApprovalRuntimeEvent::Resolved { id, .. })
             | Ok(ApprovalRuntimeEvent::Cancelled { id, .. }) => {
+                if let Some(guest) = gate.guest.get() {
+                    guest.closed(&id).await;
+                }
                 pending_consent_cards.lock().await.remove(&id);
                 close_tool_approval(&gate, &registry, &id).await;
             }

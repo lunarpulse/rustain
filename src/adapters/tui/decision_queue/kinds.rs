@@ -110,6 +110,12 @@ pub enum DecisionKind {
     RoomBundle,
     /// Members posted different positions on one item and a decider must decide (Story 28.4).
     RoomDisagreement,
+    /// An ordinary tool call of the watched server agent waits for this holder's allow once or
+    /// deny (Story 26.4).
+    ServerPermission,
+    /// An ordinary question of the watched server agent waits for one of its offered answers
+    /// (Story 26.4).
+    ServerQuestion,
 }
 
 /// What `Esc` does on a kind (RU-5, LR-3, A7).
@@ -154,6 +160,8 @@ impl DecisionKind {
             | Self::RoomBundle
             | Self::RoomDisagreement => Context::RoomsOn,
             Self::RoomInvite => Context::RoomInvite,
+            Self::ServerPermission => Context::DecisionConfirm,
+            Self::ServerQuestion => Context::ServerQuestion,
             Self::Forget => Context::Forget,
             Self::Rewind => Context::Rewind,
             Self::ExportOverwrite => Context::ExportOverwrite,
@@ -213,6 +221,8 @@ impl DecisionKind {
             Self::RoomConflict => "Decide conflict",
             Self::RoomBundle => "Decide bundle",
             Self::RoomDisagreement => "Decide disagreement",
+            Self::ServerPermission => "Server permission",
+            Self::ServerQuestion => "Server question",
         }
     }
 
@@ -262,6 +272,8 @@ impl DecisionKind {
             Self::RoomConflict => "Decision: Decide conflict",
             Self::RoomBundle => "Decision: Decide bundle",
             Self::RoomDisagreement => "Decision: Decide disagreement",
+            Self::ServerPermission => "Decision: Server permission",
+            Self::ServerQuestion => "Decision: Server question",
         }
     }
 
@@ -596,6 +608,7 @@ impl DecisionKind {
                 keymap::render::rail(Context::Decision, OverlayCmd::PaneEsc),
                 "Later",
             )],
+            Self::ServerPermission | Self::ServerQuestion => super::share::kind_rail(self),
         }
     }
 }
@@ -717,6 +730,7 @@ pub fn rail_of(item: &DecisionItem) -> Vec<(String, &'static str)> {
             | DecisionSubject::RoomBundle(_)
             | DecisionSubject::RoomDisagreement(_) => super::room_cards::rail(),
             DecisionSubject::RoomInvite(payload) => super::room::invite_rail(payload),
+            DecisionSubject::ServerOffer(payload) => super::share::rail(payload),
             DecisionSubject::TeamRetract(payload) if !payload.armed => item
                 .kind
                 .rail()
@@ -969,6 +983,9 @@ pub enum DecisionSubject {
     RoomBundle(Box<super::room_cards::RoomBundlePayload>),
     /// A disagreement of positions, with the frame's own state.
     RoomDisagreement(Box<super::room_cards::RoomDisagreementPayload>),
+    /// One dialog of the watched server agent offered to this holder: exactly which, and
+    /// whether an answer is already on the wire.
+    ServerOffer(Box<super::share::ServerOfferPayload>),
 }
 
 /// The copy a decision paints once its source settled elsewhere (A7).

@@ -9,10 +9,13 @@ use super::attach_loop::attach_keys::KeyFlow;
 use super::attach_loop::attach_keys::tests::Rig;
 use super::attach_loop::attach_share;
 use crate::adapters::daemon::protocol::{
-    ClientFrame, DaemonFrame, GrantRow, GrantState, ReaderEvent, ReaderRow, ReaderState,
-    ShareAction, ShareOutcome,
+    ClientFrame, DaemonFrame, GrantRow, GrantState, GuestDecisionRef, ReaderEvent, ReaderOffer,
+    ReaderRow, ReaderState, ShareAction, ShareOutcome,
 };
-use crate::adapters::share::{LinkId, LinkSecret, LinkText, Role, ShareLink};
+use crate::adapters::share::{
+    Decision, LinkId, LinkSecret, LinkText, OfferChoice, OfferKind, PrivateText, Role, ShareLink,
+};
+use crate::adapters::tui::decision_queue::DecisionKind;
 use crate::adapters::tui::keymap::table_share::READ_ONLY;
 use crate::adapters::tui::keymap::{Context, Key};
 use crate::adapters::tui::state::TuiState;
@@ -650,4 +653,285 @@ async fn a_view_link_answers_s_and_x_in_words() {
             .join(" ")
             .contains("This link is view only: it cannot say anything")
     );
+}
+
+fn dialogs(rig: &mut Rig, with_option: bool) {
+    connect(rig);
+    for event in [
+        ReaderEvent::Granted {
+            role: Role::Control,
+            dialogs: with_option,
+        },
+        ReaderEvent::State(ReaderState::Live),
+    ] {
+        attach_share::apply(&mut rig.state, &rig.tx, &reader_event(event));
+    }
+}
+
+fn decision(request: &str) -> GuestDecisionRef {
+    GuestDecisionRef {
+        request_id: request.to_owned(),
+        offer_id: "o1".to_owned(),
+    }
+}
+
+fn offer_tool(rig: &mut Rig, request: &str, call: &str) {
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Offer(ReaderOffer {
+            decision: decision(request),
+            kind: OfferKind::Tool,
+            text: PrivateText::new(call),
+            choices: Vec::new(),
+        })),
+    );
+}
+
+fn offer_question(rig: &mut Rig, request: &str) {
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Offer(ReaderOffer {
+            decision: decision(request),
+            kind: OfferKind::Question,
+            text: PrivateText::new("Which branch?"),
+            choices: ["main", "dev"]
+                .iter()
+                .map(|label| OfferChoice {
+                    id: format!("id-{label}"),
+                    label: (*label).to_owned(),
+                })
+                .collect(),
+        })),
+    );
+}
+
+/// Offers that are still live: one whose frame was open when the host closed it is stale and
+/// waits only for Close.
+fn queued(rig: &Rig) -> usize {
+    rig.state
+        .decisions
+        .items()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                DecisionKind::ServerPermission | DecisionKind::ServerQuestion
+            ) && !item.is_stale()
+        })
+        .count()
+}
+
+fn card_text(rig: &mut Rig, width: u16, height: u16) -> String {
+    rig.state.terminal_width = width;
+    rig.state.terminal_height = height;
+    let terminal = rig.paint();
+    let buffer = terminal.backend().buffer().clone();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol().to_owned())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A dialog offered to a link without the option is dropped unread: no card, no count, and
+/// none of its text appears anywhere.
+#[tokio::test]
+async fn an_offer_on_a_link_without_the_dialogs_option_is_dropped_unread() {
+    let mut rig = Rig::new(false);
+    dialogs(&mut rig, false);
+    offer_tool(&mut rig, "r1", "rm -rf SENTINEL-CALL");
+    assert_eq!(queued(&rig), 0);
+    let shown = painted(&rig.state, 80, 24).join("\n");
+    assert!(
+        !shown.contains("SENTINEL-CALL") && !shown.contains("dialog"),
+        "{shown}"
+    );
+    assert!(
+        notices(&rig)
+            .iter()
+            .all(|text| !text.contains("SENTINEL-CALL"))
+    );
+}
+
+/// The full tool path: the offer is counted on the reader, `d` opens its card, a key inside
+/// the 500 ms window answers nothing, then allow once sends one Decide and a second key sends
+/// none; the card says sent and closes only when the host closes the offer.
+#[tokio::test]
+async fn allow_once_goes_once_after_the_inert_window_and_closes_with_the_hosts_word() {
+    let mut rig = Rig::new(false);
+    dialogs(&mut rig, true);
+    offer_tool(&mut rig, "r1", "git push --force");
+    assert_eq!(queued(&rig), 1);
+    let shown = painted(&rig.state, 80, 24).join("\n");
+    assert!(
+        shown.contains("1 dialog of the host's agent waits for your answer"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("git push"),
+        "the call is shown on its card only: {shown}"
+    );
+    rig.ch('d').await;
+    let card = card_text(&mut rig, 80, 24);
+    assert!(card.contains("git push --force"), "{card}");
+    assert!(
+        card.contains("[y] Allow once") && card.contains("[n] Deny"),
+        "{card}"
+    );
+    rig.ch('y').await;
+    assert!(
+        rig.frames().is_empty(),
+        "keys are inert for 500 ms after the first paint"
+    );
+    rig.ready();
+    rig.ch('y').await;
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Decide { decision: sent, outcome: Decision::AllowOnce }] if sent.request_id == "r1"
+    ));
+    rig.ch('y').await;
+    rig.ch('n').await;
+    assert!(
+        rig.frames().is_empty(),
+        "an answered card takes no second answer"
+    );
+    let card = card_text(&mut rig, 60, 16);
+    assert!(card.contains("Answer sent: allow once."), "{card}");
+    assert_eq!(queued(&rig), 1, "it stays until the host closes the dialog");
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::OfferClosed {
+            decision: decision("r1"),
+        }),
+    );
+    assert_eq!(queued(&rig), 0);
+}
+
+/// A question card chooses by selection and sends the server's id.
+#[tokio::test]
+async fn a_question_card_sends_the_selected_offered_answer() {
+    let mut rig = Rig::new(false);
+    dialogs(&mut rig, true);
+    offer_question(&mut rig, "q1");
+    rig.ch('d').await;
+    let card = card_text(&mut rig, 80, 24);
+    assert!(
+        card.contains("> 1. main") && card.contains("  2. dev"),
+        "{card}"
+    );
+    rig.ready();
+    rig.ch('j').await;
+    rig.key(Key::Enter).await;
+    assert!(matches!(
+        acts(rig.frames()).as_slice(),
+        [ShareAction::Decide { outcome: Decision::Choose(id), .. }] if id == "id-dev"
+    ));
+}
+
+/// When the link leaves the state in which an answer could be taken, every card is withdrawn
+/// at once and a key on the stale card sends nothing.
+#[tokio::test]
+async fn a_broken_or_ended_link_withdraws_the_cards_and_a_late_key_sends_nothing() {
+    for state in [
+        ReaderState::Disconnected,
+        ReaderState::Ended {
+            why: crate::adapters::share::EndReason::LinkRevoked,
+        },
+    ] {
+        let mut rig = Rig::new(false);
+        dialogs(&mut rig, true);
+        offer_tool(&mut rig, "r1", "ls");
+        rig.ch('d').await;
+        rig.ready();
+        attach_share::apply(
+            &mut rig.state,
+            &rig.tx,
+            &reader_event(ReaderEvent::State(state)),
+        );
+        rig.ready();
+        rig.ch('y').await;
+        assert!(rig.frames().is_empty());
+        assert!(
+            card_text(&mut rig, 80, 24).contains("no longer pending"),
+            "the open card says it is over"
+        );
+    }
+    // Closing the reader withdraws too.
+    let mut rig = Rig::new(false);
+    dialogs(&mut rig, true);
+    offer_tool(&mut rig, "r1", "ls");
+    assert_eq!(rig.key(Key::Esc).await, KeyFlow::Continue);
+    rig.frames();
+    assert_eq!(queued(&rig), 0);
+}
+
+/// A client that only watches is refused `d` with the reason and sends no answer.
+#[tokio::test]
+async fn a_read_only_client_cannot_open_or_answer_a_dialog() {
+    let mut rig = Rig::new(true);
+    dialogs(&mut rig, true);
+    offer_tool(&mut rig, "r1", "ls");
+    rig.ch('d').await;
+    assert!(
+        crate::adapters::tui::decision_queue::focused_key(&rig.state).is_none(),
+        "no card was opened"
+    );
+    assert!(rig.frames().is_empty());
+}
+
+/// The toast keys on the issuer's word: sending the answer raises none, `Decided` does, once,
+/// and a `NotDone` leaves the card open with its reason.
+#[tokio::test]
+async fn the_toast_follows_the_issuers_decided_and_a_not_done_is_written_on_the_card() {
+    let mut rig = Rig::new(false);
+    dialogs(&mut rig, true);
+    offer_tool(&mut rig, "r1", "ls");
+    rig.ch('d').await;
+    rig.ready();
+    rig.ch('y').await;
+    assert_eq!(acts(rig.frames()).len(), 1);
+    let toast = "You allowed it once (control link).";
+    assert!(
+        !notices(&rig).iter().any(|text| text == toast),
+        "sending is not deciding"
+    );
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::NotDone {
+            act: crate::adapters::daemon::protocol::ReaderAct::Decide,
+            reason: "The host did not answer.".to_owned(),
+        }),
+    );
+    let card = card_text(&mut rig, 80, 24);
+    assert!(
+        card.contains("Not confirmed: The host did not answer."),
+        "{card}"
+    );
+    assert_eq!(queued(&rig), 1, "the card stays until the host closes it");
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::Decided {
+            decision: decision("r1"),
+            outcome: Decision::AllowOnce,
+        }),
+    );
+    assert_eq!(
+        notices(&rig).iter().filter(|text| *text == toast).count(),
+        1
+    );
+    attach_share::apply(
+        &mut rig.state,
+        &rig.tx,
+        &reader_event(ReaderEvent::OfferClosed {
+            decision: decision("r1"),
+        }),
+    );
+    assert_eq!(queued(&rig), 0);
 }

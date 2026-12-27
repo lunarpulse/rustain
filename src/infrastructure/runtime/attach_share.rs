@@ -25,10 +25,14 @@ use tokio::sync::mpsc;
 
 use super::attach_keys::attached_avail_ctx;
 use super::attach_room::Taken;
-use crate::adapters::daemon::protocol::{ClientFrame, DaemonFrame, ShareOutcome};
+use crate::adapters::daemon::protocol::{
+    ClientFrame, DaemonFrame, ReaderAct, ReaderEvent, ShareOutcome,
+};
 use crate::adapters::tui::clipboard::copy_private;
+use crate::adapters::tui::decision_queue;
 use crate::adapters::tui::keymap::table::GlobalCmd;
 use crate::adapters::tui::keymap::table_overlay::OverlayCmd;
+use crate::adapters::tui::keymap::table_share::ReaderCmd;
 use crate::adapters::tui::keymap::{
     Availability, CommandId, Context, Host, Key, Resolved, resolve,
 };
@@ -59,16 +63,44 @@ fn captures(state: &TuiState) -> bool {
     state.share.is_open() && !state.share_reader.is_open() && free(state)
 }
 
-/// Send what the door and the reader queued, once each.
-fn send(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) {
-    let queued = state
+/// Keep the server's dialogs in step with the reader: offers are withdrawn the moment the link
+/// cannot take an answer (closed, ended, broken, or without the option), and the reader is told
+/// how many still wait.
+fn sync_offers(state: &mut TuiState) {
+    if !state.share_reader.takes_offers() {
+        decision_queue::share::withdraw_all(state);
+    }
+    let waiting = decision_queue::share::waiting(state);
+    state.share_reader.set_waiting(waiting);
+}
+
+/// Write what the door and the reader queued, once each; whether anything was.
+fn drain(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) -> bool {
+    let queued: Vec<ClientFrame> = state
         .share
         .take_outbox()
         .into_iter()
-        .chain(state.share_reader.take_outbox());
+        .chain(state.share_reader.take_outbox())
+        .collect();
+    let sent = !queued.is_empty();
     for frame in queued {
         let _ = frame_tx.send(frame);
     }
+    sent
+}
+
+/// Send what the door, the reader and the decision cards queued, once each. Called after every
+/// key, so an answer given on a card leaves at once; it repaints only when it sent something.
+pub(crate) fn pump(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) {
+    sync_offers(state);
+    if drain(state, frame_tx) {
+        state.needs_redraw = true;
+    }
+}
+
+/// Send what the door and the reader queued, once each, and repaint.
+fn send(state: &mut TuiState, frame_tx: &mpsc::UnboundedSender<ClientFrame>) {
+    pump(state, frame_tx);
     state.needs_redraw = true;
 }
 
@@ -91,6 +123,34 @@ pub(crate) fn apply(
     frame: &DaemonFrame,
 ) {
     let mut changed = state.share.apply(frame) | state.share_reader.apply(frame);
+    // The server's dialogs are offered only to a link that holds the option; any other offer is
+    // dropped unread.
+    if let DaemonFrame::ShareReader { event } = frame {
+        match event {
+            ReaderEvent::Offer(offer) if state.share_reader.takes_offers() => {
+                changed |= decision_queue::share::show(state, offer).is_some();
+            }
+            ReaderEvent::OfferClosed { decision } => {
+                decision_queue::share::withdraw(state, decision);
+                changed = true;
+            }
+            // The toast keys on the issuer's word, never on the answer having been sent.
+            ReaderEvent::Decided { decision, outcome } => {
+                decision_queue::share::decided(state, decision, outcome);
+                notifications::info(
+                    state,
+                    NoticeSource::Peer,
+                    decision_queue::share::decided_words(outcome),
+                );
+                changed = true;
+            }
+            ReaderEvent::NotDone {
+                act: ReaderAct::Decide,
+                reason,
+            } => decision_queue::share::not_confirmed(state, reason),
+            _ => {}
+        }
+    }
     // A state read says where this client's own reader stands: a reader the daemon holds and
     // this client is not showing opens.
     if let DaemonFrame::ShareResult {
@@ -178,6 +238,15 @@ fn reader_key(
             CommandId::Overlay(OverlayCmd::QuitRequest) => return Taken::Quit,
             CommandId::Reader(cmd) => {
                 match row.availability(&attached_avail_ctx(state, read_only)) {
+                    Availability::Available if cmd == ReaderCmd::Decide => {
+                        if !decision_queue::share::open_first(state) {
+                            notifications::info(
+                                state,
+                                NoticeSource::Attached,
+                                "No dialog of the host's agent waits for you.",
+                            );
+                        }
+                    }
                     Availability::Available => {
                         state.share_reader.on_key(cmd);
                         send(state, frame_tx);
