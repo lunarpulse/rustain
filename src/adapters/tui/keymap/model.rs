@@ -478,6 +478,8 @@ pub enum Context {
     ShareReader,
     /// The Say field of a control link: printable keys are text; it owns every key.
     ShareSay,
+    /// A server question offered to a control link with the dialogs option, a decision frame.
+    ServerQuestion,
 }
 
 /// Contexts compiled only with a default-off Cargo feature.
@@ -485,7 +487,7 @@ const VISIT_CONTEXTS: usize = cfg!(feature = "session-visit") as usize;
 const ENGAGE_CONTEXTS: usize = cfg!(feature = "local-engage") as usize;
 
 impl Context {
-    pub const ALL: [Context; 70 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
+    pub const ALL: [Context; 71 + VISIT_CONTEXTS + ENGAGE_CONTEXTS] = [
         Context::Global,
         Context::Leader,
         Context::TextEntry,
@@ -560,6 +562,7 @@ impl Context {
         Context::ShareDoor,
         Context::ShareReader,
         Context::ShareSay,
+        Context::ServerQuestion,
     ];
 
     /// Name painted in the "No binding for Ctrl+X <key> in <context>" toast and docs.
@@ -639,6 +642,7 @@ impl Context {
             Context::ShareDoor => "Share",
             Context::ShareReader => "Session reader",
             Context::ShareSay => "Say to the watched session",
+            Context::ServerQuestion => "Server question",
         }
     }
 
@@ -689,7 +693,8 @@ impl Context {
             | Context::Rewind
             | Context::ExportOverwrite
             | Context::RoomsOn
-            | Context::RoomInvite => &[Context::Decision],
+            | Context::RoomInvite
+            | Context::ServerQuestion => &[Context::Decision],
             Context::MarkdownBody => &[Context::InspectorBody],
             Context::BlockViewer => &[Context::MarkdownBody],
             Context::ToolInspector | Context::ThreadInspector => &[Context::MarkdownBody],

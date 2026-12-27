@@ -830,3 +830,201 @@ fn a_turn_told_before_the_grant_is_shown_after_it_and_never_before() {
         }
     );
 }
+
+// ── Dialogs offered to this holder (Story 26.4, S4) ─────────────────────────────────────────
+
+fn live_with_dialogs(role: Role, dialogs: bool) -> Holder {
+    let mut holder = Holder::open(&link(), at(0)).unwrap();
+    holder.claim(at(0));
+    holder.granted(GrantFacts {
+        role,
+        dialogs,
+        generation: 0,
+    });
+    for chunk in &chunks(1, vec![row("m1", "history")], 4096) {
+        holder.apply_chunk(chunk).unwrap();
+    }
+    holder
+}
+
+fn offer(request: &str, id: &str, kind: OfferKind) -> OfferBody {
+    OfferBody {
+        link: link().link(),
+        request: request.into(),
+        offer: id.into(),
+        kind,
+        text: crate::adapters::share::PrivateText::new("Bash\n{}"),
+        choices: match kind {
+            OfferKind::Tool => Vec::new(),
+            OfferKind::Question => vec![
+                crate::adapters::share::OfferChoice {
+                    id: "a".into(),
+                    label: "Alpha".into(),
+                },
+                crate::adapters::share::OfferChoice {
+                    id: "b".into(),
+                    label: "Beta".into(),
+                },
+            ],
+        },
+    }
+}
+
+fn ref_of(request: &str, id: &str) -> GuestDecisionRef {
+    GuestDecisionRef {
+        request_id: request.into(),
+        offer_id: id.into(),
+    }
+}
+
+#[test]
+fn an_offer_is_shown_only_on_a_link_that_may_decide_and_is_answered_in_its_own_shape() {
+    for (role, dialogs) in [(Role::View, false), (Role::Control, false)] {
+        let mut holder = live_with_dialogs(role, dialogs);
+        assert_eq!(
+            holder
+                .apply_offer(&offer("r", "o", OfferKind::Tool))
+                .unwrap_err(),
+            ShareRefusal::NotPermitted,
+            "{role:?} dialogs={dialogs}"
+        );
+        assert_eq!(
+            holder
+                .decide(&ref_of("r", "o"), &Decision::AllowOnce)
+                .unwrap_err(),
+            DecideRefused::NotGranted
+        );
+    }
+
+    let mut holder = live_with_dialogs(Role::Control, true);
+    let shown = holder
+        .apply_offer(&offer("r", "o", OfferKind::Tool))
+        .unwrap();
+    assert!(matches!(
+        &shown.events[..],
+        [ReaderEvent::Offer(shown)] if shown.decision == ref_of("r", "o")
+    ));
+    holder
+        .apply_offer(&offer("q", "p", OfferKind::Question))
+        .unwrap();
+
+    // A call takes allow or deny; a question one of its own ids; nothing else, nothing unknown.
+    assert!(matches!(
+        holder.decide(&ref_of("r", "o"), &Decision::Deny),
+        Ok(ShareOp::Decide(body)) if body.request == "r" && body.offer == "o"
+    ));
+    assert_eq!(
+        holder
+            .decide(&ref_of("r", "o"), &Decision::Choose("a".into()))
+            .unwrap_err(),
+        DecideRefused::NotOffered
+    );
+    for wrong in [
+        Decision::AllowOnce,
+        Decision::Deny,
+        Decision::Choose("c".into()),
+    ] {
+        assert_eq!(
+            holder.decide(&ref_of("q", "p"), &wrong).unwrap_err(),
+            DecideRefused::NotOffered
+        );
+    }
+    assert!(
+        holder
+            .decide(&ref_of("q", "p"), &Decision::Choose("b".into()))
+            .is_ok()
+    );
+    assert_eq!(
+        holder
+            .decide(&ref_of("r", "other"), &Decision::Deny)
+            .unwrap_err(),
+        DecideRefused::Closed
+    );
+    // Sending an answer does not close the offer: only the issuer's word does.
+    assert!(holder.decide(&ref_of("r", "o"), &Decision::Deny).is_ok());
+}
+
+#[test]
+fn a_withdrawn_offer_closes_its_card_once_and_a_foreign_link_closes_nothing() {
+    let mut holder = live_with_dialogs(Role::Control, true);
+    holder
+        .apply_offer(&offer("r", "o", OfferKind::Tool))
+        .unwrap();
+    let mut foreign = WithdrawBody {
+        link: LinkId::from_bytes([9; 16]),
+        request: "r".into(),
+        offer: "o".into(),
+    };
+    assert_eq!(
+        holder.apply_withdraw(&foreign).unwrap_err(),
+        ShareRefusal::Expired
+    );
+    foreign.link = link().link();
+    let closed = holder.apply_withdraw(&foreign).unwrap();
+    assert_eq!(
+        closed.events,
+        vec![ReaderEvent::OfferClosed {
+            decision: ref_of("r", "o")
+        }]
+    );
+    assert!(
+        holder.apply_withdraw(&foreign).unwrap().events.is_empty(),
+        "once"
+    );
+    assert_eq!(
+        holder
+            .decide(&ref_of("r", "o"), &Decision::Deny)
+            .unwrap_err(),
+        DecideRefused::Closed
+    );
+}
+
+#[test]
+fn open_offers_are_shown_again_after_a_resume_and_closed_when_the_grant_ends() {
+    let mut holder = live_with_dialogs(Role::Control, true);
+    holder
+        .apply_offer(&offer("r", "o", OfferKind::Tool))
+        .unwrap();
+    holder.broken(Sent::Pull, at(1_000));
+    holder.resume().expect("a resume");
+    let step = holder.granted(GrantFacts {
+        role: Role::Control,
+        dialogs: true,
+        generation: 1,
+    });
+    let again: Vec<_> = step
+        .events
+        .iter()
+        .filter(|event| matches!(event, ReaderEvent::Offer(_)))
+        .collect();
+    assert_eq!(again.len(), 1, "the card comes back after the break");
+
+    let ended = holder
+        .apply_end(&EndBody {
+            link: link().link(),
+            why: EndReason::LinkRevoked,
+        })
+        .unwrap();
+    assert!(matches!(
+        &ended.events[..],
+        [
+            ReaderEvent::OfferClosed { decision },
+            ReaderEvent::State(ReaderState::Ended { .. })
+        ] if *decision == ref_of("r", "o")
+    ));
+}
+
+#[test]
+fn a_reader_that_is_not_following_decides_nothing() {
+    let mut holder = live_with_dialogs(Role::Control, true);
+    holder
+        .apply_offer(&offer("r", "o", OfferKind::Tool))
+        .unwrap();
+    holder.broken(Sent::Pull, at(1_000));
+    assert_eq!(
+        holder
+            .decide(&ref_of("r", "o"), &Decision::Deny)
+            .unwrap_err(),
+        DecideRefused::Detached
+    );
+}
