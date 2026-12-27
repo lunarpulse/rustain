@@ -42,6 +42,10 @@ pub trait NamedSink: Send + Sync {
         self.named(room, naming, author);
     }
 
+    /// The provider admitted the request of the turn `naming` set going: the wake is counted
+    /// now. Must not block.
+    fn admitted(&self, _room: &RoomId, _naming: &EntryHash) {}
+
     /// `author` wrote a take, a release or a contribution that this host has just stored.
     fn progressed(&self, _room: &RoomId, _author: &PeerId) {}
 
@@ -96,6 +100,13 @@ impl RoomHost {
     /// Bind the sink that hears of namings, once. `false` when one is bound already.
     pub fn bind_named_sink(&self, sink: Arc<dyn NamedSink>) -> bool {
         self.named_sink.set(sink).is_ok()
+    }
+
+    /// Tell the sink that the turn of `naming` was admitted by its provider.
+    pub fn wake_admitted(&self, room: &RoomId, naming: &EntryHash) {
+        if let Some(sink) = self.named_sink.get() {
+            sink.admitted(room, naming);
+        }
     }
 
     /// Whether a sink is bound: something listens for namings, so the gates matter.
@@ -226,6 +237,25 @@ impl RoomHost {
             named,
             progressed,
             holds,
+        }
+    }
+
+    /// A copy read from the disk is the boot of its record: the holds this host's agent
+    /// published and nobody released are told to the sink, so a restart schedules their expiry
+    /// in a room that stays silent.
+    pub(super) fn tell_standing_holds(&self, store: &RoomStore) {
+        let Some(sink) = self.named_sink.get() else {
+            return;
+        };
+        if store.projected().holds().is_empty() {
+            return;
+        }
+        let Ok(signer) = load_signer(self.data_dir()) else {
+            return;
+        };
+        let standing = standing_holds(store, &signer.identity().peer_id);
+        if !standing.is_empty() {
+            sink.holds(store.room(), &standing);
         }
     }
 

@@ -17,6 +17,7 @@ use super::profile::Kind;
 use super::spend_journal::{Cumulative, RoomAccount};
 use super::store::ROOMS_DIR;
 use crate::domain::models::PeerId;
+use crate::infrastructure::runtime::ask_limits::Tariff;
 
 /// What a request of one session needs to know of the room it is bound to.
 #[derive(Clone)]
@@ -54,19 +55,18 @@ impl RoomHost {
 
     /// The room `session` is bound to and this host's account there, opened and recovered on
     /// first use (reservations left by a crash are charged in full before this returns).
-    /// `None` when rooms are off, the session is in no room, the room's profile does not
-    /// meter spend (older than 8), or this host's agent is no current member: such work is
-    /// outside the room and nothing is reserved. Blocking.
+    /// `None` when the session is in no room, the room's profile does not meter spend (older
+    /// than 8), or this host's agent is no current member: such work is outside the room and
+    /// nothing is reserved. Rooms switched off do not make a bound session free. Blocking.
     ///
     /// # Errors
     ///
     /// The room cannot be read, or the account cannot be opened: nothing may be sent then.
     pub fn room_gate(&self, session: &str) -> Result<Option<RoomGate>, RoomRefusal> {
-        if !self.rooms_enabled() {
-            return Ok(None);
-        }
+        // The switch does not end the account: a session bound to a metered room keeps
+        // counting while rooms are off, and only the publication waits for the switch.
         let me = self.own_peer_id()?;
-        let (room, feed, limit, stopped) = {
+        let (room, feed, limit, totals, budget, reported) = {
             let mut stores = self.stores.lock();
             let room = match self.room_of(&stores, session) {
                 Ok(room) => room,
@@ -81,10 +81,18 @@ impl RoomHost {
             let Some((feed, limit)) = own_membership(projection, &me) else {
                 return Ok(None);
             };
-            let stopped = projection
-                .room_spend()
-                .reached(&projection.terms().0.budget);
-            (room, feed, limit, stopped)
+            let spend = projection.room_spend();
+            let reported = spend
+                .report_of(&me, &feed.membership)
+                .map(|report| (report.tokens, report.cost_micros));
+            (
+                room,
+                feed,
+                limit,
+                spend.totals(),
+                projection.terms().0.budget,
+                reported,
+            )
         };
         let key = (room, feed.membership);
         let (account, fresh) = {
@@ -93,9 +101,14 @@ impl RoomHost {
                 Some(account) => (Arc::clone(account), false),
                 None => {
                     let dir = self.data_dir().join(ROOMS_DIR).join(room.to_hex());
-                    let pricing = Arc::new(self.config.load().pricing.clone());
+                    let pricing = Arc::new(Tariff::new(&self.config.load()));
                     let account = RoomAccount::recover(&dir, &feed, limit, pricing)
                         .map_err(|_| RoomRefusal::NotSaved)?;
+                    // A journal behind this feed's own signed report was lost or put back
+                    // from an older copy: the room has seen more than it says.
+                    if let Some((tokens, cost_micros)) = reported {
+                        account.raise_to(tokens, cost_micros);
+                    }
                     accounts.insert(key, Arc::clone(&account));
                     (account, true)
                 }
@@ -106,6 +119,19 @@ impl RoomHost {
             // admitted; a room that refuses it is no reason to stop the agent here.
             let _ = self.publish_spend(&room, &account);
         }
+        // The room's stop is judged on what its reports show plus what this host settled and
+        // has not reported yet: the next step does not wait for the report to land.
+        let settled = account.reading().settled;
+        let (seen_tokens, seen_cost) =
+            reported.map_or((0, 0), |(tokens, cost)| (tokens, cost.unwrap_or(0)));
+        let stopped = totals
+            .plus(
+                settled.tokens.saturating_sub(seen_tokens),
+                settled
+                    .cost_micros
+                    .map_or(0, |cost| cost.saturating_sub(seen_cost)),
+            )
+            .reached(&budget);
         Ok(Some(RoomGate {
             room,
             account,
@@ -125,7 +151,7 @@ impl RoomHost {
         let Some(settled) = account.unpublished() else {
             return Ok(());
         };
-        let me = load_signer(self.data_dir())?.identity().peer_id.clone();
+        let me = self.own_peer_id()?;
         let carried = self.read_room(room, |store| {
             let projection = store.projected();
             let member = projection.current_member(&me)?;
@@ -167,7 +193,7 @@ impl RoomHost {
         settled: Cumulative,
     ) -> Result<(), RoomRefusal> {
         let limit = account.reading().limit;
-        let me = load_signer(self.data_dir())?.identity().peer_id.clone();
+        let me = self.own_peer_id()?;
         for dimension in Dimension::ALL {
             let spent = match dimension {
                 Dimension::Tokens => Some(settled.tokens),

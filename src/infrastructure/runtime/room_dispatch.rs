@@ -61,6 +61,9 @@ pub enum RoomStop {
     RoomStopped,
     /// The account could not be opened or the reservation made durable.
     Unavailable,
+    /// An external agent makes its own model calls: none of its spend can be counted, and the
+    /// room's budget and this member's limit cannot be kept.
+    ExternalAgent,
 }
 
 impl RoomStop {
@@ -71,6 +74,9 @@ impl RoomStop {
             Self::Unpriced => "Your own money limit needs a priced model route; nothing was sent.",
             Self::RoomStopped => "The room budget is reached; nothing was sent.",
             Self::Unavailable => "This room's spend could not be checked; nothing was sent.",
+            Self::ExternalAgent => {
+                "An external agent's spend cannot be counted in this room; it was not started."
+            }
         }
     }
 }
@@ -116,38 +122,80 @@ impl RoomDispatch {
         let session = self.session.clone();
         let direct = matches!(work, RoomWork::Operator);
         let (provider, model) = (provider.to_owned(), model.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let gate = match host.room_gate(&session) {
-                Ok(Some(gate)) => gate,
-                Ok(None) => return Ok(None),
-                Err(_) => return Err(RoomStop::Unavailable),
-            };
-            let RoomGate {
-                room,
-                account,
-                stopped,
-            } = gate;
-            // The room's stop is judged under the same look at the record as the reservation:
-            // a step the room set going does not start in a room that has stopped.
-            if stopped && !direct {
-                return Err(RoomStop::RoomStopped);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // A turn cancelled while this waits drops the future, not the worker: the worker
+        // still reserves. What it reserved for nobody is given back, never charged.
+        let mut waiting = Waiting(receive);
+        drop(tokio::task::spawn_blocking(move || {
+            let admitted = (|| {
+                let gate = match host.room_gate(&session) {
+                    Ok(Some(gate)) => gate,
+                    Ok(None) => return Ok(None),
+                    Err(_) => return Err(RoomStop::Unavailable),
+                };
+                let RoomGate {
+                    room,
+                    account,
+                    stopped,
+                } = gate;
+                // The room's stop is judged under the same look at the record as the
+                // reservation: a step the room set going does not start in a room that has
+                // stopped.
+                if stopped && !direct {
+                    return Err(RoomStop::RoomStopped);
+                }
+                let reservation = account
+                    .reserve(&provider, &model, input_ceiling, max_output)
+                    .map_err(|error| match error {
+                        SpendError::Over { dimension } => RoomStop::OwnLimit(dimension),
+                        SpendError::Unpriced => RoomStop::Unpriced,
+                        SpendError::Journal | SpendError::Corrupt => RoomStop::Unavailable,
+                    })?;
+                Ok(Some(RoomGrant {
+                    reservation: Some(reservation),
+                    host,
+                    room,
+                    account,
+                }))
+            })();
+            if let Err(Ok(Some(grant))) = send.send(admitted) {
+                grant.release();
             }
-            let reservation = account
-                .reserve(&provider, &model, input_ceiling, max_output)
-                .map_err(|error| match error {
-                    SpendError::Over { dimension } => RoomStop::OwnLimit(dimension),
-                    SpendError::Unpriced => RoomStop::Unpriced,
-                    SpendError::Journal | SpendError::Corrupt => RoomStop::Unavailable,
-                })?;
-            Ok(Some(RoomGrant {
-                reservation: Some(reservation),
-                host,
-                room,
-                account,
-            }))
+        }));
+        (&mut waiting.0).await.map_err(|_| RoomStop::Unavailable)?
+    }
+
+    /// Admit an external agent's launch. Its model calls are made by another program and never
+    /// pass this gate, so a metered room (it always has a budget) cannot count them: the launch
+    /// is refused. `Ok` for a session outside a metered room. Blocking work runs off the async
+    /// threads.
+    ///
+    /// # Errors
+    ///
+    /// [`RoomStop::ExternalAgent`], or [`RoomStop::Unavailable`] when the room cannot be read.
+    pub async fn admit_external(&self) -> Result<(), RoomStop> {
+        let host = Arc::clone(&self.host);
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || match host.room_gate(&session) {
+            Ok(Some(_)) => Err(RoomStop::ExternalAgent),
+            Ok(None) => Ok(()),
+            Err(_) => Err(RoomStop::Unavailable),
         })
         .await
         .map_err(|_| RoomStop::Unavailable)?
+    }
+}
+
+/// The answer of a worker that may outlive its asker. When the asker goes away, an answer
+/// already sent is taken back and its grant given back unspent.
+struct Waiting(tokio::sync::oneshot::Receiver<Result<Option<RoomGrant>, RoomStop>>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.close();
+        if let Ok(Ok(Some(grant))) = self.0.try_recv() {
+            grant.release();
+        }
     }
 }
 
@@ -276,7 +324,7 @@ pub async fn open(
         .dispatch
         .admit(
             &scope.work,
-            &provider.provider_id(),
+            &serving_id(provider),
             &options.model,
             ceiling,
             u64::from(options.max_tokens),
@@ -298,6 +346,15 @@ pub async fn open(
             Err(error)
         }
     }
+}
+
+/// The id the request is priced under: the entry that serves it. A router answers for the
+/// delegate it would use, never for its own identity (`router`), which no price is keyed by.
+#[must_use]
+pub fn serving_id(provider: &dyn StreamingProvider) -> String {
+    provider
+        .delegate(None)
+        .map_or_else(|| provider.provider_id(), |served| served.provider_id())
 }
 
 /// What a stream proved of its own usage, as a receipt reads it.

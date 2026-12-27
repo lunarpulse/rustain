@@ -377,6 +377,7 @@ impl RoomHost {
                 Ok(receipt) => {
                     self.admission().invalidate();
                     self.record_changed();
+                    self.stops_after(store);
                     return Ok(receipt);
                 }
                 Err(Act::Refused(refusal)) => return Err(refusal),

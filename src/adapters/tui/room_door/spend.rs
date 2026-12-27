@@ -188,6 +188,27 @@ pub(super) fn spend_rows(view: &RoomView, width: usize) -> Vec<String> {
             width,
         )),
     }
+    if let Some(left) = &spend.left {
+        let spent = match (left.cost_unknown, left.tokens_unknown) {
+            (false, false) => format!(
+                "{} and {} tokens",
+                money(left.cost_micros),
+                tokens(left.tokens)
+            ),
+            _ => format!(
+                "at least {} and {} tokens, plus unknown",
+                money(left.cost_micros),
+                tokens(left.tokens)
+            ),
+        };
+        rows.extend(wrap(
+            &format!(
+                "  {}  spent {spent}",
+                geom::pad_right(&format!("{} left", left.members), 14)
+            ),
+            width,
+        ));
+    }
     if spend.own_band == Band::Warning {
         rows.extend(wrap(
             "  You are at 80% of your own limit. At the limit your agent sends no model request.",
@@ -205,8 +226,13 @@ pub(super) fn spend_rows(view: &RoomView, width: usize) -> Vec<String> {
         };
         rows.extend(wrap(
             &format!(
-                "  Accepted work: {each} per contribution ({} contributions), {} tokens each",
+                "  Accepted work: {each} per contribution ({} contributions), {}{} tokens each",
                 accepted.contributions,
+                if accepted.tokens_unknown {
+                    "at least "
+                } else {
+                    ""
+                },
                 tokens(accepted.tokens_each)
             ),
             width,

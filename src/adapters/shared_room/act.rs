@@ -650,6 +650,7 @@ impl RoomHost {
                 // stops now.
                 let store = slot.insert(open()?);
                 self.stops_after(store);
+                self.tell_standing_holds(store);
                 Ok(store)
             }
         }
@@ -700,7 +701,7 @@ impl RoomHost {
                     ) {
                         self.admission().invalidate();
                         self.record_changed();
-                        self.issue_notices(store);
+                        self.stops_after(store);
                     }
                     return Ok(view);
                 }
@@ -1138,6 +1139,7 @@ impl RoomHost {
                 Ok(entry) => {
                     self.admission().invalidate();
                     self.record_changed();
+                    self.stops_after(store);
                     return Ok(entry);
                 }
                 Err(Act::Refused(refusal)) => return Err(refusal),

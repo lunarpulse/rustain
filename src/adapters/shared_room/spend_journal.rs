@@ -25,7 +25,7 @@
 //! The arithmetic (worst case, rate lookup, measured charge) is the child allowance's of Story
 //! 23.7; nothing here is a sum of roster rows.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -40,14 +40,19 @@ use super::object::{Budget, FeedKey};
 use super::object_spend::Dimension;
 use crate::domain::models::pricing::PricingConfig;
 use crate::domain::models::usage::TokenUsage;
-use crate::infrastructure::subagent::child_budget::{lookup, measured_charge, worst_case_micros};
+use crate::infrastructure::runtime::ask_limits::Tariff;
+use crate::infrastructure::subagent::child_budget::{measured_charge, worst_case_micros};
 
 /// The journal's file name in the room directory.
 pub const JOURNAL_FILE: &str = "reservations.jsonl";
 /// A journal above this many bytes is compacted when the account is recovered.
 const COMPACT_ABOVE_BYTES: u64 = 256 * 1024;
-/// A journal above this many bytes is refused: it is not ours.
-const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+/// A journal above this many bytes is refused: it is not ours. A start compacts anything above
+/// [`COMPACT_ABOVE_BYTES`], so this bounds what one daemon life may append (hundreds of
+/// thousands of requests), never what a start can fold back.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+/// The single-writer lock of a room directory's journal.
+const LOCK_FILE: &str = "reservations.lock";
 
 /// Why the account did not admit or settle an operation. No variant carries text from a
 /// provider, a prompt or a path.
@@ -144,17 +149,68 @@ struct State {
     outstanding: BTreeMap<u64, (u64, Option<u64>)>,
     journal: File,
     path: PathBuf,
+    /// The length of the journal as of the last complete record: a failed append cuts back to it.
+    len: u64,
+    /// The single-writer lock of the room directory, held while any account of it lives.
+    _lock: Arc<File>,
 }
 
 /// One membership's allowance in one room.
 pub struct RoomAccount {
     membership: String,
-    pricing: Arc<HashMap<String, PricingConfig>>,
+    pricing: Arc<Tariff>,
     state: Mutex<State>,
 }
 
 fn journal_error(_: std::io::Error) -> SpendError {
     SpendError::Journal
+}
+
+/// The open lock files, by path: the accounts of one room directory (one per membership) share
+/// one lock, and a second process or a second host object for the same directory is refused.
+static LOCKS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<File>>>,
+> = std::sync::OnceLock::new();
+
+/// How long a lock held by another open file description is waited for before it is refused: a
+/// process forked by this one holds a copy of the descriptor until it executes, so a lock just
+/// let go of can stay held for a moment.
+const LOCK_TRIES: u32 = 50;
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Take the single-writer lock of the journal in `dir`.
+fn hold_lock(dir: &Path) -> Result<Arc<File>, SpendError> {
+    let path = dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(journal_error)?;
+    for attempt in 0..=LOCK_TRIES {
+        {
+            let mut held = LOCKS.get_or_init(Mutex::default).lock();
+            if let Some(lock) = held.get(&path).and_then(std::sync::Weak::upgrade) {
+                return Ok(lock);
+            }
+            match file.try_lock() {
+                Ok(()) => {
+                    let file = Arc::new(file);
+                    held.retain(|_, weak| weak.strong_count() > 0);
+                    held.insert(path, Arc::downgrade(&file));
+                    return Ok(file);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(_)) => return Err(SpendError::Journal),
+            }
+        }
+        if attempt < LOCK_TRIES {
+            std::thread::sleep(LOCK_PAUSE);
+        }
+    }
+    Err(SpendError::Journal)
 }
 
 fn open_append(path: &Path) -> Result<File, SpendError> {
@@ -175,18 +231,36 @@ thread_local! {
 }
 
 fn append(state: &mut State, record: &Record) -> Result<(), SpendError> {
+    let mut line = serde_json::to_vec(record).map_err(|_| SpendError::Journal)?;
+    line.push(b'\n');
+    let written = write_line(state, &line);
+    match written {
+        Ok(()) => {
+            state.len += line.len() as u64;
+            Ok(())
+        }
+        Err(error) => {
+            // Half a line must not be left for the next record to join: cut back to the last
+            // complete one. If even that fails, the next start cuts the unfinished tail.
+            let _ = state.journal.set_len(state.len);
+            Err(journal_error(error))
+        }
+    }
+}
+
+fn write_line(state: &mut State, line: &[u8]) -> std::io::Result<()> {
+    // A test hook: the next `n` appends of this thread fail half way, as a full disk would.
     #[cfg(test)]
     if FAIL_APPENDS.with(|left| {
         let now = left.get();
         left.set(now.saturating_sub(1));
         now > 0
     }) {
-        return Err(SpendError::Journal);
+        state.journal.write_all(&line[..line.len() / 2])?;
+        return Err(std::io::Error::other("disk full"));
     }
-    let mut line = serde_json::to_vec(record).map_err(|_| SpendError::Journal)?;
-    line.push(b'\n');
-    state.journal.write_all(&line).map_err(journal_error)?;
-    state.journal.sync_data().map_err(journal_error)
+    state.journal.write_all(line)?;
+    state.journal.sync_data()
 }
 
 impl State {
@@ -230,18 +304,28 @@ impl RoomAccount {
     /// # Errors
     ///
     /// The journal cannot be opened or written, or is damaged.
-    pub fn recover(
+    pub(crate) fn recover(
         dir: &Path,
         feed: &FeedKey,
         limit: Budget,
-        pricing: Arc<HashMap<String, PricingConfig>>,
+        pricing: Arc<Tariff>,
     ) -> Result<Arc<Self>, SpendError> {
         let membership = feed.membership.to_hex();
         let path = dir.join(JOURNAL_FILE);
+        let lock = hold_lock(dir)?;
+        // Another account of this directory, open in this process, keeps appending to the file
+        // it has open: replacing the file under it would send its records nowhere.
+        let alone = Arc::strong_count(&lock) == 1;
         let mut journal = open_append(&path)?;
         let meta = journal.metadata().map_err(journal_error)?;
         if !meta.is_file() || meta.len() > MAX_JOURNAL_BYTES {
             return Err(SpendError::Corrupt);
+        }
+        if meta.len() == 0 {
+            // A file that may be new: its directory entry is durable before any record is.
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(journal_error)?;
         }
         let mut text = Vec::new();
         journal.read_to_end(&mut text).map_err(journal_error)?;
@@ -269,6 +353,8 @@ impl RoomAccount {
             outstanding: BTreeMap::new(),
             journal,
             path,
+            len: text.len() as u64,
+            _lock: lock,
         };
         for line in text
             .split(|byte| *byte == b'\n')
@@ -297,7 +383,7 @@ impl RoomAccount {
             state.outstanding.remove(&seq);
             state.charge(tokens, cost);
         }
-        if meta.len() > COMPACT_ABOVE_BYTES {
+        if alone && meta.len() > COMPACT_ABOVE_BYTES {
             compact(&mut state, &membership, &text)?;
         }
         Ok(Arc::new(Self {
@@ -325,7 +411,9 @@ impl RoomAccount {
         max_output: u64,
     ) -> Result<RoomReservation, SpendError> {
         let tokens = input_ceiling.saturating_add(max_output);
-        let price = lookup(&self.pricing, provider, model)
+        let price = self
+            .pricing
+            .price(provider, model)
             .filter(|rate| worst_case_micros(rate, 0, 0).is_some());
         let cost = price.and_then(|rate| worst_case_micros(rate, input_ceiling, max_output));
         let mut state = self.state.lock();
@@ -373,6 +461,19 @@ impl RoomAccount {
             price: price.cloned(),
             done: false,
         })
+    }
+
+    /// Raise the settled total to at least what this feed's latest signed report says: a
+    /// journal that was lost or restored from an older copy never lowers what the room has
+    /// already seen. An unknown cost in the report stays unknown. Not journalled: the report is
+    /// durable in the room and is read again at every start.
+    pub fn raise_to(&self, tokens: u64, cost_micros: Option<u64>) {
+        let mut state = self.state.lock();
+        state.tokens = state.tokens.max(tokens);
+        match cost_micros {
+            Some(cost) => state.cost = state.cost.max(cost),
+            None => state.cost_unknown = true,
+        }
     }
 
     /// Change the own limit from now on. Spend stays; a limit below it refuses new work.
@@ -562,6 +663,7 @@ fn compact(state: &mut State, membership: &str, text: &[u8]) -> Result<(), Spend
             .map_err(journal_error)?;
     }
     state.journal = open_append(&state.path)?;
+    state.len = out.len() as u64;
     Ok(())
 }
 

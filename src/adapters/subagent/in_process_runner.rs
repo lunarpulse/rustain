@@ -448,6 +448,17 @@ impl SubagentRunner for InProcessSubagentRunner {
             DelegationProfile::External { profile } => Some(profile.clone()),
             _ => None,
         };
+        // Story 28.6: an external agent makes its own model calls, which the room's account
+        // never sees. In a metered room it is refused before anything exists.
+        if external_profile.is_some()
+            && let Some(scope) = crate::infrastructure::runtime::room_dispatch::current()
+        {
+            scope
+                .dispatch
+                .admit_external()
+                .await
+                .map_err(|stop| SubagentError::Internal(stop.words().to_owned()))?;
+        }
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         let external_admission = match &external_profile {
             Some(profile) => Some(self.admit_external(profile, &spec).await?),
@@ -6237,14 +6248,14 @@ mod tests {
         }
     }
 
-    /// Story 28.6 (W1, child): a child launched under the room scope of a session at its own
-    /// limit sends nothing to the endpoint; the same child launched outside any scope does.
-    #[tokio::test]
-    async fn a_child_inherits_the_room_scope_of_the_work_that_launched_it() {
+    /// A host with a metered room of the session `session-kira`, its own limit `own_limit`.
+    fn metered_room(
+        own_limit: u64,
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::adapters::shared_room::RoomHost>,
+    ) {
         use crate::adapters::shared_room::{Budget, NewRoom, RoomHost};
-        use crate::infrastructure::runtime::room_dispatch::{
-            RoomDispatch, RoomScope, RoomWork, scoped,
-        };
         use ed25519_dalek::pkcs8::EncodePrivateKey as _;
         use std::os::unix::fs::PermissionsExt as _;
         let data = tempfile::tempdir().unwrap();
@@ -6278,11 +6289,84 @@ mod tests {
                 name: "Spend room".to_owned(),
                 topic: "keep count".to_owned(),
                 budget: tokens(1_000_000),
-                // Less than one request of a child can reserve.
-                own_limit: tokens(10),
+                own_limit: tokens(own_limit),
             },
         )
         .unwrap();
+        (data, host)
+    }
+
+    /// Story 28.6: an external agent makes its own model calls, which no account sees. In a
+    /// metered room it is refused before anything exists; outside one it is not the room's
+    /// business.
+    #[tokio::test]
+    async fn an_external_agent_is_refused_in_a_metered_room() {
+        use crate::infrastructure::runtime::room_dispatch::{
+            RoomDispatch, RoomScope, RoomWork, scoped,
+        };
+        let (_data, host) = metered_room(1_000_000);
+        let (runner, _tmp, _root) = make_usage_runner_with(Arc::new(CountingEndpoint(Arc::new(
+            std::sync::atomic::AtomicUsize::new(0),
+        ))))
+        .await;
+        let external = || AgentLaunchSpec {
+            prompt: "external".to_string(),
+            effective_model: "test-model".to_string(),
+            tier: crate::domain::models::ModelTier::Flagship,
+            tools_allow: crate::domain::models::ToolPolicy::InheritFromParent,
+            parent_ctx_tokens: 0,
+            sandbox_override: None,
+            parent_trace: None,
+            isolated: true,
+            delegation: crate::domain::models::launch_spec::DelegationProfile::External {
+                profile: "any".to_owned(),
+            },
+            inherited_skill_restriction: None,
+            model_route: None,
+            agent_definition: None,
+            effort: None,
+        };
+        let scope = RoomScope {
+            dispatch: RoomDispatch::new(host, "session-kira".to_owned()),
+            work: RoomWork::Operator,
+        };
+        let refused = scoped(
+            Some(scope),
+            runner.launch(external(), CancellationToken::new(), None, AgentId::new()),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert!(
+            refused.to_string().contains(
+                crate::infrastructure::runtime::room_dispatch::RoomStop::ExternalAgent.words()
+            ),
+            "{refused}"
+        );
+        // Outside any room the same spec reaches the external admission and fails there, for a
+        // reason that has nothing to do with a room.
+        let outside = runner
+            .launch(external(), CancellationToken::new(), None, AgentId::new())
+            .await
+            .err()
+            .expect("not configured here");
+        assert!(
+            !outside.to_string().contains(
+                crate::infrastructure::runtime::room_dispatch::RoomStop::ExternalAgent.words()
+            ),
+            "{outside}"
+        );
+    }
+
+    /// Story 28.6 (W1, child): a child launched under the room scope of a session at its own
+    /// limit sends nothing to the endpoint; the same child launched outside any scope does.
+    #[tokio::test]
+    async fn a_child_inherits_the_room_scope_of_the_work_that_launched_it() {
+        use crate::infrastructure::runtime::room_dispatch::{
+            RoomDispatch, RoomScope, RoomWork, scoped,
+        };
+        // Less than one request of a child can reserve.
+        let (_data, host) = metered_room(10);
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let spec = || AgentLaunchSpec {
             prompt: "test child".to_string(),

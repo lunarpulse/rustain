@@ -957,6 +957,58 @@ async fn w4_the_thirtieth_item_chat_closes_once_and_only_the_opener_reopens() {
 }
 
 #[tokio::test]
+async fn w4_the_length_stop_runs_without_the_openers_host() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let (world, kira, mina, joon, item, _) = length_world().await;
+        let room = world.room;
+        // The opener's daemon is off: nobody else may leave the discussion open past 30.
+        kira.stop().await;
+        item_chats(&mina, &joon, item, 29).await;
+        quiesce(&[&mina, &joon]).await;
+        act(
+            &joon,
+            "session-joon",
+            RoomAction::Post {
+                text: "the thirtieth".to_owned(),
+                names: Vec::new(),
+                reply_to: Some(item),
+            },
+        )
+        .await
+        .expect("the thirtieth chat is posted");
+        // The host of the thirtieth chat wrote the close itself, after its own append: it did not
+        // wait for another action or another host's entry.
+        let (state, _, _) = discussion_of(&joon, &room, &item);
+        assert_eq!(closed_by(&state), Some(CloseReason::Length));
+        quiesce(&[&mina, &joon]).await;
+        for host in [&mina, &joon] {
+            let (state, epoch, chats) = discussion_of(host, &room, &item);
+            assert_eq!(
+                (closed_by(&state), epoch, chats),
+                (Some(CloseReason::Length), 0, 30)
+            );
+        }
+        // The thirty-first is refused on the host that wrote the close, not left to be void.
+        let late = act(
+            &mina,
+            "session-mina",
+            RoomAction::Post {
+                text: "one more".to_owned(),
+                names: Vec::new(),
+                reply_to: Some(item),
+            },
+        )
+        .await;
+        assert!(late.is_err(), "the closed discussion takes no chat");
+        for host in [mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
+#[tokio::test]
 async fn w4_a_manual_close_at_twenty_nine_and_a_reopen_start_the_count_again() {
     tokio::time::timeout(BIG_WAIT, async {
         let (world, kira, mina, joon, item, _) = length_world().await;
@@ -1412,6 +1464,22 @@ async fn w6_the_strongest_state_leads_and_the_others_stay_in_details() {
             &peer_of(KIRA),
         );
         assert_eq!(view.own_band, Band::Reached);
+
+        // A naming that was served stands only until the member has spoken since: Kira wrote
+        // after Mina's message, so the admitted wake no longer leaves her `named`.
+        {
+            let host = Arc::clone(&kira.host);
+            blocking(move || host.record_wake(&room, &asked, WakeClass::Admitted, None))
+                .await
+                .expect("Kira's host records the admitted wake");
+        }
+        quiesce(&hosts).await;
+        both_screens(vec![
+            Attention::AtLimit,
+            Attention::WaitingOnApproval,
+            Attention::HeldWakeLimit,
+            Attention::Working,
+        ]);
         for host in [kira, mina, joon] {
             host.stop().await;
         }

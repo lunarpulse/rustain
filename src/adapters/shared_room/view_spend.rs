@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::fold::{
     BundleState, CloseReason, DiscussionState, ItemState, MemberState, Projection, RoomSpend,
+    Totals,
 };
 use super::object::{Budget, EntryHash, FeedKey, WakeClass};
 use super::object_spend::Dimension;
@@ -113,6 +114,24 @@ pub struct AcceptedView {
     /// Known cost over the contributions, rounded down; some of the cost is unknown.
     pub cost_each_micros: u64,
     pub cost_unknown: bool,
+    /// A member has no report: more tokens were spent than the figure says.
+    #[serde(default)]
+    pub tokens_unknown: bool,
+}
+
+/// What the members who left spent: their reports stay in the room's total, so the rows of the
+/// current members and this one add up to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftView {
+    /// Memberships that ended: left, removed or succeeded.
+    pub members: u32,
+    pub tokens: u64,
+    pub cost_micros: u64,
+    /// Some of them never reported, so more tokens were spent than `tokens` says.
+    pub tokens_unknown: bool,
+    /// Some of them never reported, or reported an unknown cost.
+    pub cost_unknown: bool,
 }
 
 /// Why a discussion stands closed, for the screen that offers to reopen it.
@@ -180,6 +199,9 @@ pub struct SpendView {
     pub band: Band,
     /// The current members, in the order the room admitted them.
     pub members: Vec<MemberSpendView>,
+    /// Everyone who left; `None` while nobody has.
+    #[serde(default)]
+    pub left: Option<LeftView>,
     /// The cost per accepted contribution; `None` before something was accepted.
     pub accepted: Option<AcceptedView>,
     /// The discussions that are closed or have been reopened, one row per item.
@@ -226,7 +248,8 @@ fn attention_of(
     {
         found.push(Attention::HeldWakeLimit);
     }
-    let named = projection.posts().iter().any(|post| {
+    let posts = projection.posts();
+    let named = posts.iter().enumerate().any(|(index, post)| {
         post.status == super::fold::EntryStatus::Valid
             && post.author != *peer
             && post.names.binary_search(peer).is_ok()
@@ -234,7 +257,14 @@ fn attention_of(
                 .wakes_for(&post.entry)
                 .filter(|wake| wake.author == *peer)
                 .last()
-                .is_some_and(|wake| matches!(wake.class, WakeClass::Queued | WakeClass::Admitted))
+                .is_some_and(|wake| match wake.class {
+                    WakeClass::Queued => true,
+                    // A naming that was served stands only until the member answers.
+                    WakeClass::Admitted => !posts[index + 1..].iter().any(|later| {
+                        later.status == super::fold::EntryStatus::Valid && later.author == *peer
+                    }),
+                    _ => false,
+                })
     });
     if named {
         found.push(Attention::Named);
@@ -261,13 +291,57 @@ fn accepted_of(projection: &Projection) -> Option<AcceptedView> {
         .flat_map(|bundle| bundle.refs.iter().map(|line| line.contribution))
         .collect();
     let count = u128::try_from(refs.len()).ok().filter(|&count| count > 0)?;
-    let totals = projection.room_spend().totals();
-    Some(AcceptedView {
+    Some(accepted_from(projection.room_spend().totals(), count))
+}
+
+/// The floor per contribution of `count` contributions (more than none) over `totals`.
+fn accepted_from(totals: Totals, count: u128) -> AcceptedView {
+    AcceptedView {
         contributions: u32::try_from(count).unwrap_or(u32::MAX),
         tokens_each: u64::try_from(totals.tokens / count).unwrap_or(u64::MAX),
         cost_each_micros: u64::try_from(totals.cost_micros / count).unwrap_or(u64::MAX),
         cost_unknown: totals.cost_unknown,
-    })
+        tokens_unknown: totals.tokens_unknown,
+    }
+}
+
+/// What the memberships that ended spent: the reports of their feeds, and unknown for one that
+/// never reported.
+fn left_of(projection: &Projection) -> Option<LeftView> {
+    let spend = projection.room_spend();
+    let mut left = LeftView::default();
+    for member in projection
+        .members()
+        .iter()
+        .filter(|member| member.state != MemberState::Current)
+    {
+        left.members = left.members.saturating_add(1);
+        match spend.report_of(&member.peer, &member.membership) {
+            Some(report) => {
+                left.tokens = left.tokens.saturating_add(report.tokens);
+                match report.cost_micros {
+                    Some(cost) => left.cost_micros = left.cost_micros.saturating_add(cost),
+                    None => left.cost_unknown = true,
+                }
+            }
+            None => {
+                left.tokens_unknown = true;
+                left.cost_unknown = true;
+            }
+        }
+    }
+    (left.members > 0).then_some(left)
+}
+
+/// What a member's own band and notices read in `dimension`: its report's figure. A cost its
+/// report says is unknown cannot be shown to stay under a money limit, and its account refuses
+/// the work for that reason, so it reads as past the limit.
+fn own_figure(report: Option<&super::fold::FeedReport>, dimension: Dimension) -> u64 {
+    match (dimension, report) {
+        (Dimension::Tokens, report) => report.map_or(0, |report| report.tokens),
+        (Dimension::Cost, None) => 0,
+        (Dimension::Cost, Some(report)) => report.cost_micros.unwrap_or(u64::MAX),
+    }
 }
 
 /// The spend part of `projection` as `viewer` reads it. A room of a profile without spend
@@ -339,19 +413,20 @@ pub fn spend_view(projection: &Projection, viewer: &PeerId) -> SpendView {
                 .limit_of(&member.peer, &member.membership)
                 .map_or(member.descriptor.own_limit, |held| held.limit);
             let report = spend.report_of(&member.peer, &member.membership);
-            let band = |dimension: Dimension, known: u64| {
-                Band::of(u128::from(known), dimension.limit_of(&limit))
+            let band = |dimension: Dimension| {
+                Band::of(
+                    u128::from(own_figure(report, dimension)),
+                    dimension.limit_of(&limit),
+                )
             };
-            band(Dimension::Tokens, report.map_or(0, |report| report.tokens)).max(band(
-                Dimension::Cost,
-                report.and_then(|report| report.cost_micros).unwrap_or(0),
-            ))
+            band(Dimension::Tokens).max(band(Dimension::Cost))
         });
     SpendView {
         band: tokens.band.max(cost.band),
         tokens,
         cost,
         members,
+        left: left_of(projection),
         accepted: accepted_of(projection),
         discussions,
         holds,
@@ -468,11 +543,7 @@ pub fn standing_notices(projection: &Projection, viewer: &FeedKey) -> Vec<StopNo
             }
         }
         if let Some(limit) = own.and_then(|own| dimension.limit_of(&own)) {
-            let known = match dimension {
-                Dimension::Tokens => report.map_or(0, |report| report.tokens),
-                Dimension::Cost => report.and_then(|report| report.cost_micros).unwrap_or(0),
-            };
-            match Band::of(u128::from(known), Some(limit)) {
+            match Band::of(u128::from(own_figure(report, dimension)), Some(limit)) {
                 Band::Reached => notices.push(StopNotice::OwnReached { dimension, limit }),
                 Band::Warning => notices.push(StopNotice::OwnNear { dimension, limit }),
                 Band::Below => {}
