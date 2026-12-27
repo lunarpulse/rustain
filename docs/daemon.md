@@ -818,8 +818,8 @@ closes the cards and leaves the call to the server's writer. A decision made fro
 host is never silent on the server: its writer is told which host's link allowed or denied
 which tool (or answered a question), and the log says so; the server's work record stores it
 as a policy resolution, not as the operator's. A question offered to a link waits only while a
-holder took the offer, for at most five minutes, after which the turn goes on as if it had not
-been offered; the server's writer is told it waits on that host and can stop the turn.
+holder took the offer, for at most five minutes, after which the turn ends as it did before
+dialogs existed; the server's writer is told it waits on that host and can stop the turn.
 
 Forwarded turn events reuse the existing `RawEvent` projection
 (`ClientEvent = RawEvent`), followed by one daemon attach-audience projection.

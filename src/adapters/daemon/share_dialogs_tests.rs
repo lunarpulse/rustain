@@ -1049,3 +1049,182 @@ async fn a_holder_that_resumes_is_offered_what_is_open_again_by_the_issuers_own_
         "and the counts are told again"
     );
 }
+
+// ── Round two: the hook does not wait, the queue is bounded and honest ──────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_question_hook_returns_without_waiting_for_a_slow_holder() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    rig.doors[&HOLDER].offer_delay_ms.store(1_500, SeqCst);
+    let (asked, rx) = question("t-slow", two_choices());
+    let started = std::time::Instant::now();
+    GuestDialogs::question(rig.srv.host.as_ref(), asked).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "the turn's event pump waited {:?} for a holder",
+        started.elapsed()
+    );
+    // It is still offered, and still kept while the holder takes its time.
+    let _ = rig.sent(HOLDER, is_offer, 1).await;
+    assert_eq!(rig.srv.inner().dialogs_held(), (1, 1, 1));
+    drop(rx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_tells_the_counts_even_when_nothing_waits() {
+    let rig = dialogs().await;
+    let link = rig.links[&HOLDER].0.id;
+    let (id, _rx) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    assert!(
+        rig.runtime
+            .resolve(&id, ApprovalOutcome::Once, PermissionResolution::Operator)
+            .await
+    );
+    GuestDialogs::closed(rig.srv.host.as_ref(), &id).await;
+    let _ = rig.sent(HOLDER, is_withdraw, 1).await;
+    let before = rig.doors[&HOLDER].seen.lock().len();
+    rig.srv.inner().resend_dialogs(&peer(HOLDER), link);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after: Vec<ShareOp> = rig.doors[&HOLDER].seen.lock()[before..].to_vec();
+    assert_eq!(last_counts(&after), Some((0, 0, 0)), "{after:?}");
+    // The same for a link that is offered nothing.
+    let before = rig.doors[&VIEWER].seen.lock().len();
+    rig.srv
+        .inner()
+        .resend_counts(&peer(VIEWER), rig.links[&VIEWER].0.id);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after: Vec<ShareOp> = rig.doors[&VIEWER].seen.lock()[before..].to_vec();
+    assert_eq!(last_counts(&after), Some((0, 0, 0)), "{after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_that_was_closed_while_the_hook_waited_is_not_announced() {
+    let rig = dialogs().await;
+    let inner = rig.srv.inner();
+    let holders = vec![(peer(HOLDER), rig.links[&HOLDER].0.id)];
+
+    let (asked, _rx) = question("t-kept", two_choices());
+    let (request, pending) = inner.offer_question(asked, holders.clone()).unwrap();
+    let notice = inner.settle_question(request, pending).await;
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.contains("waits for")),
+        "a kept question is announced: {notice:?}"
+    );
+
+    // Answered after the holder took the offer, while the roster is being read for the notice:
+    // the roster read waits on the issuer's lock, which the test holds.
+    let (asked, _rx) = question("t-gone", two_choices());
+    let (request, pending) = inner.offer_question(asked, holders).unwrap();
+    let guard = inner.issuer.lock();
+    let settling = tokio::spawn({
+        let inner = Arc::clone(inner);
+        async move { inner.settle_question(request, pending).await }
+    });
+    let shown = offers(&rig.sent(HOLDER, is_offer, 2).await).pop().unwrap();
+    let (minted, proof) = &rig.links[&HOLDER];
+    let reply = inner
+        .decide(
+            DecideBody {
+                link: minted.id,
+                proof: proof.clone(),
+                generation: 0,
+                request: shown.request,
+                offer: shown.offer,
+                decision: Decision::Choose("a".into()),
+            },
+            "hq",
+        )
+        .await;
+    assert_eq!(reply, ShareReply::Accepted);
+    drop(guard);
+    assert_eq!(
+        settling.await.unwrap(),
+        None,
+        "answered, so nothing waits to be announced"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_queued_behind_a_slow_one_is_never_sent_once_its_call_is_over() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    rig.doors[&HOLDER].offer_delay_ms.store(300, SeqCst);
+    let (first, _a) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    let (second, _b) = rig.raise(own_turn(), "Edit", ToolRisk::Standard).await;
+    assert!(
+        rig.runtime
+            .resolve(
+                &second,
+                ApprovalOutcome::Once,
+                PermissionResolution::Operator
+            )
+            .await
+    );
+    GuestDialogs::closed(rig.srv.host.as_ref(), &second).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let seen = rig.doors[&HOLDER].seen.lock().clone();
+    let requests: Vec<String> = offers(&seen)
+        .into_iter()
+        .map(|offer| offer.request)
+        .collect();
+    assert_eq!(
+        requests,
+        [first.0],
+        "the finished call was never shown: {seen:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_queued_for_a_link_is_sent_after_its_grant_ended() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    rig.doors[&HOLDER].offer_delay_ms.store(300, SeqCst);
+    let (_first, _a) = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    // The counts of this and the next call wait behind the slow offer.
+    let (_second, _b) = rig.raise(own_turn(), "Edit", ToolRisk::Standard).await;
+    let ended = rig
+        .srv
+        .inner()
+        .issuer
+        .lock()
+        .revoke(&rig.links[&HOLDER].0.id)
+        .into_iter()
+        .collect::<Vec<_>>();
+    rig.srv.inner().ended(&ended);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let seen = rig.doors[&HOLDER].seen.lock().clone();
+    assert!(
+        !seen.iter().any(is_counts) && !seen.iter().any(is_withdraw),
+        "a revoked link was sent more after its end: {seen:?}"
+    );
+    assert!(
+        !rig.srv
+            .inner()
+            .dialogs
+            .lock()
+            .outbox
+            .contains_key(&rig.links[&HOLDER].0.id),
+        "no sender of an ended link is left"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_queue_of_a_link_that_cannot_keep_up_is_bounded() {
+    use crate::adapters::daemon::share_dialogs_out::MAX_QUEUED;
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = dialogs().await;
+    let link = rig.links[&HOLDER].0.id;
+    rig.doors[&HOLDER].offer_delay_ms.store(800, SeqCst);
+    for _ in 0..MAX_QUEUED * 2 {
+        let _ = rig.raise(own_turn(), "Write", ToolRisk::Standard).await;
+    }
+    let queued = rig.srv.inner().dialogs.lock().queued(&link);
+    assert!(queued <= MAX_QUEUED, "{queued} frames wait for one link");
+    assert!(queued > 0, "something waited, or the test proves nothing");
+    // What was not queued is not open: no offer outlives its frame.
+    let open = rig.srv.inner().dialogs.lock().offers.open_of(&link).len();
+    assert!(open <= MAX_OPEN_PER_LINK);
+}

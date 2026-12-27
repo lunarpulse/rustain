@@ -181,6 +181,12 @@ impl OfferTable {
             .collect()
     }
 
+    /// Whether `offer` of `link` is still open.
+    #[must_use]
+    pub fn is_open(&self, link: &LinkId, offer: &str) -> bool {
+        self.open.contains_key(&(*link, offer.to_owned()))
+    }
+
     /// Close one offer of `link` that was never shown. `true` when it was open.
     pub fn drop_offer(&mut self, link: &LinkId, offer: &str) -> bool {
         self.open.remove(&(*link, offer.to_owned())).is_some()

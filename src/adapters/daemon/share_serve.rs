@@ -209,7 +209,7 @@ impl Inner {
                         if admitted.role == Role::Control && admitted.options.dialogs {
                             self.resend_dialogs(from, admitted.link);
                         } else {
-                            self.send_counts_to(from, admitted.link);
+                            self.resend_counts(from, admitted.link);
                         }
                         ShareReply::Granted(facts(&admitted))
                     }

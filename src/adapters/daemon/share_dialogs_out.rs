@@ -18,6 +18,9 @@ use crate::domain::models::PeerId;
 
 /// The most withdrawals kept for one holder that could not be reached.
 const MAX_OWED: usize = 64;
+/// The most frames waiting to be sent to one link. A frame over it is not queued: an offer is
+/// dropped (its call stays a count), a withdrawal is kept as owed, counts are told later.
+pub(super) const MAX_QUEUED: usize = 64;
 
 /// One thing to send to a link.
 pub(super) enum Out {
@@ -32,15 +35,17 @@ pub(super) enum Out {
 
 /// Start the sending task of `link`; frames queued on the returned sender go to `peer` in
 /// order, until the link's entry is dropped.
-fn start(inner: Weak<Inner>, peer: PeerId, link: LinkId) -> mpsc::UnboundedSender<Out> {
-    let (queue, mut inbox) = mpsc::unbounded_channel();
+fn start(inner: Weak<Inner>, peer: PeerId, link: LinkId) -> mpsc::Sender<Out> {
+    let (queue, mut inbox) = mpsc::channel(MAX_QUEUED);
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
             while let Some(out) = inbox.recv().await {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                inner.deliver_out(&peer, link, out).await;
+                if !inner.deliver_out(&peer, link, out).await {
+                    return;
+                }
             }
         });
     }
@@ -54,36 +59,113 @@ impl Dialogs {
             .outbox
             .entry(link)
             .or_insert_with(|| start(Arc::downgrade(inner), peer.clone(), link));
-        let _ = queue.send(out);
+        if let Err(mpsc::error::TrySendError::Full(out) | mpsc::error::TrySendError::Closed(out)) =
+            queue.try_send(out)
+        {
+            self.not_queued(link, out);
+        }
+    }
+
+    /// A frame the queue did not take: nothing is sent for it, and nothing stays open for it.
+    fn not_queued(&mut self, link: LinkId, out: Out) {
+        match out {
+            Out::Frame { op, taken } => {
+                if let Some(taken) = taken {
+                    let _ = taken.send(false);
+                }
+                match op {
+                    ShareOp::Offer(body) => {
+                        self.offers.drop_offer(&link, &body.offer);
+                    }
+                    ShareOp::Withdraw(body) => self.owe(link, (body.request, body.offer)),
+                    _ => {}
+                }
+            }
+            Out::Counts => {}
+        }
+    }
+
+    fn owe(&mut self, link: LinkId, withdrawn: (String, String)) {
+        if self.outbox.contains_key(&link) {
+            let owed = self.owed.entry(link).or_default();
+            if owed.len() < MAX_OWED {
+                owed.push(withdrawn);
+            }
+        }
+    }
+
+    /// How many frames wait for `link`.
+    #[cfg(test)]
+    pub(super) fn queued(&self, link: &LinkId) -> usize {
+        self.outbox
+            .get(link)
+            .map_or(0, |queue| queue.max_capacity() - queue.capacity())
     }
 
     /// Queue the end of an offer for `link`, if anything was ever sent to it.
-    pub(super) fn withdraw(&self, link: LinkId, request: &str, offer: String) {
-        if let Some(queue) = self.outbox.get(&link) {
-            let _ = queue.send(Out::Frame {
+    pub(super) fn withdraw(&mut self, link: LinkId, request: &str, offer: String) {
+        if self.outbox.contains_key(&link) {
+            let out = Out::Frame {
                 op: ShareOp::Withdraw(crate::adapters::share::WithdrawBody {
                     link,
                     request: request.to_owned(),
                     offer,
                 }),
                 taken: None,
-            });
+            };
+            if let Some(queue) = self.outbox.get(&link)
+                && let Err(
+                    mpsc::error::TrySendError::Full(out) | mpsc::error::TrySendError::Closed(out),
+                ) = queue.try_send(out)
+            {
+                self.not_queued(link, out);
+            }
         }
     }
 }
 
 impl Inner {
-    async fn deliver_out(self: &Arc<Self>, peer: &PeerId, link: LinkId, out: Out) {
+    /// Send one queued thing, if the link is still served and the thing still stands. `false`
+    /// when the link is not served any more: its sender ends.
+    async fn deliver_out(self: &Arc<Self>, peer: &PeerId, link: LinkId, out: Out) -> bool {
+        let served = {
+            let mut serving = self.serving.lock().await;
+            self.prune(&mut serving);
+            serving.peer_of(&link).is_some()
+        };
+        if !served {
+            // An ended grant is sent nothing more, whatever was queued before its end.
+            let mut dialogs = self.dialogs.lock();
+            dialogs.outbox.remove(&link);
+            dialogs.owed.remove(&link);
+            if let Out::Frame {
+                taken: Some(taken), ..
+            } = out
+            {
+                let _ = taken.send(false);
+            }
+            return false;
+        }
         let (op, taken) = match out {
             Out::Frame { op, taken } => (op, taken),
             Out::Counts => {
                 let counts = self.dialogs.lock().counts;
                 let Some(counts) = counts else {
-                    return;
+                    return true;
                 };
                 (counts_frame(link, counts), None)
             }
         };
+        // An offer whose withdrawal was queued behind it is not sent at all: the holder would
+        // be shown a call that is over.
+        if let ShareOp::Offer(body) = &op
+            && !self.dialogs.lock().offers.is_open(&link, &body.offer)
+        {
+            if let Some(taken) = taken {
+                let _ = taken.send(false);
+            }
+            return true;
+        }
         let withdrawn = match &op {
             ShareOp::Withdraw(body) => Some((body.request.clone(), body.offer.clone())),
             _ => None,
@@ -96,13 +178,8 @@ impl Inner {
         if reply.is_err()
             && let Some(withdrawn) = withdrawn
         {
-            let mut dialogs = self.dialogs.lock();
-            if dialogs.outbox.contains_key(&link) {
-                let owed = dialogs.owed.entry(link).or_default();
-                if owed.len() < MAX_OWED {
-                    owed.push(withdrawn);
-                }
-            }
+            self.dialogs.lock().owe(link, withdrawn);
         }
+        true
     }
 }

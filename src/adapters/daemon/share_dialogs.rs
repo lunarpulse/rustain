@@ -46,6 +46,14 @@ pub(super) const QUESTION_POLL: Duration = Duration::from_secs(5);
 /// How long after its reply the holder that answered is told its offer is over.
 const DECIDER_WITHDRAW_AFTER: Duration = Duration::from_secs(1);
 
+/// One offer of a question, queued, and the channel that tells whether the holder took it.
+pub(super) struct Asked {
+    peer: PeerId,
+    link: LinkId,
+    offer: String,
+    answered: tokio::sync::oneshot::Receiver<bool>,
+}
+
 /// What an offer shows, kept to offer it again to a holder that resumes.
 pub(super) struct Shown {
     kind: OfferKind,
@@ -81,7 +89,7 @@ pub(super) struct Dialogs {
     /// The counts last sent: ordinary, elevated, consent.
     pub(super) counts: Option<(u16, u16, u16)>,
     /// The ordered sender of each served link.
-    pub(super) outbox: HashMap<LinkId, tokio::sync::mpsc::UnboundedSender<Out>>,
+    pub(super) outbox: HashMap<LinkId, tokio::sync::mpsc::Sender<Out>>,
     /// Withdrawals a holder could not be sent: (request, offer), by link.
     pub(super) owed: HashMap<LinkId, Vec<(String, String)>>,
 }
@@ -196,7 +204,7 @@ impl Inner {
     }
 
     /// Every offer made for `request` closes, in order after the offers themselves.
-    fn close_request(&self, request: &str) {
+    pub(super) fn close_request(&self, request: &str) {
         let mut dialogs = self.dialogs.lock();
         dialogs.runtimes.remove(request);
         dialogs.questions.remove(request);
@@ -207,10 +215,10 @@ impl Inner {
     }
 
     /// A turn asked a question with a finite set of answers: offered, privately, to each
-    /// control link with dialogs. It is kept only while some holder took the offer; with none,
-    /// or without a finite set, it is dropped and the turn ends as it always did. A kept
-    /// question is dropped again after [`QUESTION_WAIT`], or when its turn went away, and the
-    /// operator is told it waits on another host.
+    /// control link with dialogs. The offers are only queued here, so the turn's event pump
+    /// never waits on a network; what comes of them is settled in a task of its own (see
+    /// [`Inner::settle_question`]). With no holder, or without a finite set, the question is
+    /// dropped and the turn ends as it always did.
     pub(super) async fn dialog_question(self: &Arc<Self>, question: GuestQuestion) {
         if question.choices.is_empty() {
             return;
@@ -220,6 +228,26 @@ impl Inner {
             self.prune(&mut serving);
             serving.dialog_holders()
         };
+        let Some((request, pending)) = self.offer_question(question, holders) else {
+            return;
+        };
+        let inner = Arc::clone(self);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Some(notice) = inner.settle_question(request, pending).await {
+                    inner.tell_operator(notice).await;
+                }
+            });
+        }
+    }
+
+    /// Queue the question's offers to `holders`. `None` when it was offered to nobody (its
+    /// channel is then dropped).
+    pub(super) fn offer_question(
+        self: &Arc<Self>,
+        question: GuestQuestion,
+        holders: Vec<(PeerId, LinkId)>,
+    ) -> Option<(String, Vec<Asked>)> {
         let request = question_request(&question.tool_use_id);
         let shown = Shown {
             kind: OfferKind::Question,
@@ -234,64 +262,82 @@ impl Inner {
                 .collect(),
         };
         let mut pending = Vec::new();
-        {
-            let mut dialogs = self.dialogs.lock();
-            // The answer channel is kept before anything is offered: an answer cannot beat it.
-            dialogs.questions.insert(request.clone(), question.answer);
-            for (peer, link) in holders {
-                let Some(offer) = dialogs.offers.offer(
-                    link,
-                    &request,
-                    Subject::Question {
-                        choices: shown.choices.clone(),
-                    },
-                ) else {
-                    continue;
-                };
-                let (taken, answered) = tokio::sync::oneshot::channel();
-                let op = shown.offer(link, &request, offer.clone());
-                dialogs.send(
-                    self,
-                    &peer,
-                    link,
-                    Out::Frame {
-                        op,
-                        taken: Some(taken),
-                    },
-                );
-                pending.push((peer, link, offer, answered));
-            }
-            dialogs.shown.insert(request.clone(), shown);
+        let mut dialogs = self.dialogs.lock();
+        // The answer channel is kept before anything is offered: an answer cannot beat it.
+        dialogs.questions.insert(request.clone(), question.answer);
+        for (peer, link) in holders {
+            let Some(offer) = dialogs.offers.offer(
+                link,
+                &request,
+                Subject::Question {
+                    choices: shown.choices.clone(),
+                },
+            ) else {
+                continue;
+            };
+            let (taken, answered) = tokio::sync::oneshot::channel();
+            let op = shown.offer(link, &request, offer.clone());
+            dialogs.send(
+                self,
+                &peer,
+                link,
+                Out::Frame {
+                    op,
+                    taken: Some(taken),
+                },
+            );
+            pending.push(Asked {
+                peer,
+                link,
+                offer,
+                answered,
+            });
         }
+        if pending.is_empty() {
+            dialogs.questions.remove(&request);
+            return None;
+        }
+        dialogs.shown.insert(request.clone(), shown);
+        Some((request, pending))
+    }
+
+    /// Wait for the holders' replies to a question's offers. A question no holder took is
+    /// dropped (its turn ends as it did before dialogs existed); one that was taken is kept,
+    /// watched, and the notice for the operator is returned if it is still kept.
+    pub(super) async fn settle_question(
+        self: &Arc<Self>,
+        request: String,
+        pending: Vec<Asked>,
+    ) -> Option<String> {
         let mut hosts = Vec::new();
-        for (peer, link, offer, answered) in pending {
-            if answered.await == Ok(true) {
-                hosts.push(peer);
+        for asked in pending {
+            if asked.answered.await == Ok(true) {
+                hosts.push(asked.peer);
             } else {
                 // Never shown: the offer is dropped, and its holder told if it can be.
                 let mut dialogs = self.dialogs.lock();
-                if dialogs.offers.drop_offer(&link, &offer) {
-                    dialogs.withdraw(link, &request, offer);
+                if dialogs.offers.drop_offer(&asked.link, &asked.offer) {
+                    dialogs.withdraw(asked.link, &request, asked.offer);
                 }
             }
         }
         if hosts.is_empty() {
             self.close_request(&request);
-            return;
+            return None;
         }
-        self.watch_question(request);
+        self.watch_question(request.clone());
         let mut names = Vec::new();
         for peer in &hosts {
             names.push(self.host_name(peer).await);
         }
-        if let Some(server) = self.server() {
-            server
-                .notify_guest_dialog(format!(
-                    "The agent's question waits for {}. Stop the turn to drop it.",
-                    names.join(", ")
-                ))
-                .await;
+        // Answered, dropped or closed meanwhile: there is nothing to say any more.
+        if !self.dialogs.lock().questions.contains_key(&request) {
+            return None;
         }
+        Some(format!(
+            "The agent's question waits for {}. Stop the turn to drop it.",
+            names.join(", ")
+        ))
     }
 
     /// End a kept question when its turn went away or [`QUESTION_WAIT`] has passed: dropping
@@ -388,7 +434,16 @@ impl Inner {
                 dialogs.send(self, peer, link, Out::Frame { op, taken: None });
             }
         }
-        self.send_counts_to(peer, link);
+        self.resend_counts(peer, link);
+    }
+
+    /// A holder that resumed is told the counts whatever they are: a reader that missed the end
+    /// of the last call must be told zero. (A claim says nothing when nothing waits.)
+    pub(super) fn resend_counts(self: &Arc<Self>, peer: &PeerId, link: LinkId) {
+        let mut dialogs = self.dialogs.lock();
+        if dialogs.counts.is_some() {
+            dialogs.send(self, peer, link, Out::Counts);
+        }
     }
 
     /// These grants ended: their offers close, every answer on its way to an effect is
