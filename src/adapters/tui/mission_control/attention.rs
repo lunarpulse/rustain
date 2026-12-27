@@ -71,7 +71,7 @@ impl AttentionState {
 
 /// What orders an agent among its group: how long it has waited (when the registry stamped
 /// the wait), else how long it has existed.
-fn wait_key(entry: &AgentRowView) -> i64 {
+pub(super) fn wait_key(entry: &AgentRowView) -> i64 {
     entry.waiting_since.unwrap_or(entry.spawned_at)
 }
 
@@ -130,12 +130,20 @@ fn needs_you<'a>(
 #[must_use]
 pub fn count(state: &TuiState) -> usize {
     let settled = state.attention.settled();
-    state
-        .agent_panel_state
-        .cached_entries
+    // A paired peer's agent counts once however many things it asks (Story 26.5).
+    let remote = state
+        .roster
+        .asking()
         .iter()
-        .filter(|entry| group_of(entry, settled) == Group::NeedsYou)
-        .count()
+        .filter(|row| row.remote)
+        .count();
+    remote
+        + state
+            .agent_panel_state
+            .cached_entries
+            .iter()
+            .filter(|entry| group_of(entry, settled) == Group::NeedsYou)
+            .count()
 }
 
 /// Whether `Ctrl+X j` has somewhere to take the operator for `entry`: a failed attempt opens
@@ -190,21 +198,39 @@ pub fn strip_names(
     settled: &HashSet<AgentId>,
     can_inspect: bool,
 ) -> Option<String> {
+    strip_names_with(entries, settled, can_inspect, &[])
+}
+
+/// [`strip_names`] followed by the labels of the daemon roster's agents that ask (a paired
+/// peer's, or the daemon's own), each counted once: peer text is made safe and bounded here,
+/// before any width is applied.
+#[must_use]
+pub fn strip_names_with(
+    entries: &[AgentRowView],
+    settled: &HashSet<AgentId>,
+    can_inspect: bool,
+    extra: &[&str],
+) -> Option<String> {
     let list = needs_you(entries, settled, can_inspect);
-    if list.is_empty() {
+    let labels: Vec<&str> = list
+        .iter()
+        .map(|entry| entry.subagent_type.as_str())
+        .chain(extra.iter().copied())
+        .collect();
+    if labels.is_empty() {
         return None;
     }
     use std::fmt::Write as _;
     let mut out = String::new();
-    for entry in list.iter().take(STRIP_NAMES) {
+    for label in labels.iter().take(STRIP_NAMES) {
         if !out.is_empty() {
             out.push_str(", ");
         }
-        let safe = sanitize_display_line(&entry.subagent_type);
+        let safe = sanitize_display_line(label);
         out.push_str(&geom::ellipsize(&safe, NAME_CELLS, "\u{2026}"));
     }
-    if list.len() > STRIP_NAMES {
-        let _ = write!(out, " +{}", list.len() - STRIP_NAMES);
+    if labels.len() > STRIP_NAMES {
+        let _ = write!(out, " +{}", labels.len() - STRIP_NAMES);
     }
     Some(out)
 }

@@ -356,6 +356,8 @@ pub async fn run(
         workspace_path.clone(),
         tokio::runtime::Handle::current(),
     );
+    #[cfg(unix)]
+    super::attach_agents::install_local(&mut state); // Story 26.5
 
     // P-23: Initialize active_profile snapshot from resolved profile
     {

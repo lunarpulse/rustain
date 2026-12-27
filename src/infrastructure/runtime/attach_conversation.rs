@@ -36,6 +36,9 @@ pub(super) fn route_conversation_frame(
             }
             state.needs_redraw = true;
         }
+        frame @ (DaemonFrame::Roster { .. } | DaemonFrame::RosterResult { .. }) => {
+            return super::super::attach_agents::route_roster_frame(state, frame);
+        }
         other => return Some(other),
     }
     None

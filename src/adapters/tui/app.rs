@@ -879,6 +879,10 @@ pub(crate) fn handle_leader_key(
             use crate::adapters::tui::mission_control::attention;
             match attention::next_target(state) {
                 Some(id) => InputAction::JumpAttention(id),
+                // A paired peer's ask has an exact target of its own (Story 26.5).
+                None if crate::adapters::tui::roster_client::jump_wrapping(state) => {
+                    InputAction::Consumed
+                }
                 None => {
                     let words = if attention::count(state) > 0 {
                         "An agent needs you, but there is nothing to open for it yet"

@@ -43,7 +43,7 @@
         {
           "expect": "Ask hq whether the weekly digest can go out today.",
           "content": [
-            {"type": "tool_use", "name": "converse_with_peer", "input": {"intent": "ask_agent", "peer": "hq", "text": "Can the weekly digest go out today?"}}
+            {"type": "tool_use", "name": "converse_with_peer", "input": {"intent": "ask_operator", "peer": "hq", "text": "Can the weekly digest go out today?"}}
           ],
           "stop_reason": "tool_use",
           "usage": {"input_tokens": 402, "output_tokens": 38}

@@ -233,6 +233,14 @@ impl Inner {
         ShareOutcome::Done
     }
 
+    /// The host that issued the link the reader of writer connection `conn` watches.
+    pub(super) fn reader_issuer(&self, conn: u64) -> Option<String> {
+        let slot = self.reader.lock();
+        slot.as_ref()
+            .filter(|reader| reader.conn == conn)
+            .map(|reader| reader.holder.issuer().as_str().to_owned())
+    }
+
     /// Sharing was found off: the reader ends, and its writer is told why.
     pub(super) fn close_reader_for_off(self: &Arc<Self>) {
         let Some(reader) = self.reader.lock().take() else {

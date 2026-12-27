@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::roster_rows::{self, Keyed};
 use super::{McRow, McTab, attention};
 use crate::adapters::tui::app::InputAction;
 use crate::adapters::tui::state::TuiState;
@@ -39,9 +40,20 @@ pub fn list(
     tails: &HashMap<AgentId, String>,
     settled: &HashSet<AgentId>,
 ) -> AgentsList {
+    list_with(entries, tails, settled, Vec::new())
+}
+
+/// [`list`] with the paired peers' rows (Story 26.5) merged in: the same four groups, the
+/// oldest wait first, the local registry's rows before a peer's on a tie.
+#[must_use]
+pub fn list_with(
+    entries: &[AgentRowView],
+    tails: &HashMap<AgentId, String>,
+    settled: &HashSet<AgentId>,
+    remote: Vec<Keyed>,
+) -> AgentsList {
     let order = attention::ordered(entries, settled);
-    let note = group_note(&order);
-    let rows = order
+    let mut keyed = order
         .into_iter()
         .map(|(index, group)| {
             let entry = &entries[index];
@@ -56,38 +68,28 @@ pub fn list(
                 group.word(),
                 agent_panel::detail_text(entry, entries, tail)
             );
-            McRow::new(
+            let row = McRow::new(
                 entry.agent_id.as_str(),
                 &agent_panel::row_text(entry, tail),
                 &detail,
             )
-            .with_compact(agent_panel::compact_text(entry), keep)
+            .with_compact(agent_panel::compact_text(entry), keep);
+            Keyed {
+                group,
+                wait: attention::wait_key(entry),
+                row,
+            }
         })
         .collect::<Vec<_>>();
+    keyed.extend(remote);
+    keyed.sort_by_key(|keyed| (keyed.group, keyed.wait));
+    let note = roster_rows::group_note(keyed.iter().map(|keyed| keyed.group));
+    let rows = keyed.into_iter().map(|keyed| keyed.row).collect::<Vec<_>>();
     AgentsList {
         empty: rows.is_empty().then(|| EMPTY.to_owned()),
         rows,
         note,
     }
-}
-
-/// `NEEDS YOU 1 · WORKING 2`: the groups present, in render order, with their sizes; `None`
-/// unless the roster spans at least two groups (one group needs no heading).
-fn group_note(order: &[(usize, attention::Group)]) -> Option<String> {
-    let mut parts: Vec<(attention::Group, usize)> = Vec::new();
-    for (_, group) in order {
-        match parts.last_mut() {
-            Some((last, count)) if last == group => *count += 1,
-            _ => parts.push((*group, 1)),
-        }
-    }
-    (parts.len() > 1).then(|| {
-        parts
-            .iter()
-            .map(|(group, count)| format!("{} {count}", group.word()))
-            .collect::<Vec<_>>()
-            .join(" \u{B7} ")
-    })
 }
 
 /// The agent a row id names.
@@ -138,11 +140,18 @@ pub fn thread_pending(state: &TuiState) -> bool {
 /// window from the same cache.
 pub fn sync(state: &mut TuiState) {
     let panel = &state.agent_panel_state;
-    let list = list(
-        &panel.cached_entries,
-        &panel.spool_tail_cache,
-        state.attention.settled(),
-    );
+    // The attached host shows the daemon's roster alone; the standalone host merges the paired
+    // peers' rows (Story 26.5) into its own registry's.
+    let list = if state.roster.attached() {
+        roster_rows::attached_list(&state.roster)
+    } else {
+        list_with(
+            &panel.cached_entries,
+            &panel.spool_tail_cache,
+            state.attention.settled(),
+            roster_rows::remote(&state.roster),
+        )
+    };
     state
         .mission_control
         .set_list(McTab::Agents, list.rows, list.empty, list.note);

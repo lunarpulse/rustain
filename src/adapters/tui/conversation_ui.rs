@@ -261,6 +261,13 @@ pub fn install_local(state: &mut TuiState) {
     state.conversation.local_front = true;
 }
 
+/// The standalone front that has not taken the writer lease yet: a request to the daemon needs
+/// it first.
+#[must_use]
+pub fn needs_writer(state: &TuiState) -> bool {
+    state.conversation.local_front && !state.conversation.writer
+}
+
 /// The decisions the writer made on held results of this session's own background tasks since
 /// the last call, in order.
 pub fn take_owned_decisions(state: &mut TuiState) -> Vec<(PeerMessagePayload, bool)> {

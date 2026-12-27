@@ -1329,8 +1329,7 @@ fn attached_notice_badges(
         unseen: state.notifications.unseen(),
         decisions: crate::adapters::tui::decision_queue::waiting(state),
         mirror_waiting: state.decisions.mirror_waiting(),
-        // The attached host cannot open an agent's window, so its cue offers no `^X j` (26.5).
-        asks: 0,
+        asks: state.roster.asking().len(),
         pair_waiting: state.pair.observer_waiting(),
         stage: crate::adapters::tui::conversation_ui::stage_receipt(state),
         tail: attach_keys::status_tail(state),
@@ -2259,6 +2258,7 @@ pub async fn run_attached(
     // Story 26.3 — the paired conversation: its requests are frames the daemon judges at
     // dispatch (writer lease, same host); a read-only client holds no drafts it can send.
     crate::adapters::tui::conversation_ui::set_writer(&mut state, !read_only);
+    crate::infrastructure::runtime::attach_agents::attach(&mut state);
     attach_room::AttachedRoom::attach(&mut state, !read_only, &frame_tx);
     if read_only {
         // AC6 #2 — one-time, never-silent notice.
@@ -2437,6 +2437,8 @@ pub async fn run_attached(
                         | DaemonFrame::PairNotice { .. }
                         | DaemonFrame::HeldPeerMessages { .. }
                         | DaemonFrame::PeerOwnerResult { .. }
+                        | DaemonFrame::Roster { .. }
+                        | DaemonFrame::RosterResult { .. }
                         | DaemonFrame::SessionsResult { .. }))) => {
                             attach_conversation::route_conversation_frame(&mut state, frame);
                         }

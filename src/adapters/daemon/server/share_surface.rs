@@ -80,6 +80,12 @@ pub trait ShareControl: Send + Sync {
         outcome: Decision,
         lease_generation: u64,
     ) -> ShareOutcome;
+    /// The host that issued the link the open reader of writer connection `lease_generation`
+    /// watches (Story 26.5: it names the row an offer belongs to). `None` when no reader is
+    /// open for that connection.
+    async fn reader_host(&self, _lease_generation: u64) -> Option<String> {
+        None
+    }
     /// One event of the session, for the holders this daemon serves.
     async fn on_event(&self, event: &RawEvent);
     /// The turn a stop can name changed: `Some` when it began, `None` when it ended.
@@ -210,6 +216,7 @@ impl AttachServer {
         if !self.writer_lease_live(conn) {
             return false;
         }
+        self.roster_share_event(conn, &event).await;
         self.send_to(conn, DaemonFrame::ShareReader { event }).await;
         true
     }

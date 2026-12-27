@@ -115,7 +115,6 @@ fn width_and_host_unavailable_chords_are_qualified_and_answer_with_remedy() {
         "[I] Sign in (n/a)",
         "[W] Monitor (n/a)",
         "[U] Usage (n/a)",
-        "[S] Agents (n/a)",
         "[T] Tasks (n/a)",
         "[H] History (n/a)",
         "[R] Room (n/a)",
@@ -131,6 +130,8 @@ fn width_and_host_unavailable_chords_are_qualified_and_answer_with_remedy() {
         // Story C-12 AC4: the Adapters window on the daemon's channel link.
         "[A] Adapters",
         "[L] A2A log",
+        // Story 26.5: the daemon's roster is the attached Agents tab.
+        "[S] Agents",
         "[?] Help",
         "[N] Notifications",
         "[X] Clear toasts",
@@ -161,7 +162,7 @@ fn width_and_host_unavailable_chords_are_qualified_and_answer_with_remedy() {
     assert!(attached_panel_remedy().contains("/team status"));
     assert!(attached_panel_remedy().contains("Detach (Ctrl+X, D)"));
     // The attached refusal of every Mission Control chord and local panel (A20) is one registry
-    // text: Messages only, with the detach chord named.
+    // text: Agents and Messages only, with the detach chord named.
     assert!(attached_mission_remedy().contains("Messages only"));
     assert!(attached_mission_remedy().contains("Detach (Ctrl+X, D)"));
 }

@@ -832,6 +832,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/share_surface.rs"))
         .expect("the share frames answer through `AttachServer::send_to`");
     callers.remove(shares);
+    // The writer's roster acts (Story 26.5) are answered through it as well.
+    let roster = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/roster_actions.rs"))
+        .expect("the roster acts answer through `AttachServer::send_to`");
+    callers.remove(roster);
     // Story 26.3 adds exactly one more: the conversation sender link, which is
     // itself composed nowhere in production until slice 6 (no owner binds it).
     callers.sort();

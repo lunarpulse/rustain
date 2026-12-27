@@ -213,6 +213,73 @@ impl ConversationSurface {
         }
     }
 
+    /// Story 26.5 (U3): what the roster joins from the paired conversation, read now. The asks
+    /// a paired peer is waiting on this operator to answer, and the messages of paired peers
+    /// held for the writer (a local session's held message is not a paired agent's). Only
+    /// identities, never a body or a label.
+    pub(super) fn roster_facts(
+        &self,
+    ) -> (
+        Vec<crate::domain::models::roster::AskFact>,
+        Vec<crate::domain::models::roster::HeldFact>,
+    ) {
+        use crate::domain::models::roster::{AskFact, HeldFact};
+        let handle = ReadHandle::authorize(ReadScope::Session, self.receiver.incarnation());
+        let (result, wanted) = self
+            .receiver
+            .with_mailbox(|mailbox| (mailbox.watch(&handle, None), mailbox.reply_wanted()));
+        let asks = wanted
+            .into_iter()
+            .filter_map(|(ask, addressee)| {
+                if addressee != AskAddressee::Operator {
+                    return None;
+                }
+                let Principal::Paired { peer, .. } = &ask.asker else {
+                    return None;
+                };
+                Some(AskFact {
+                    peer: peer.as_str().to_owned(),
+                    ask: format!("{}/{}", ask.thread.as_str(), ask.message.as_str()),
+                    since: None,
+                    generation: 1,
+                })
+            })
+            .collect();
+        let held = match result {
+            WatchResult::Reset { snapshot, .. } => snapshot
+                .items
+                .into_iter()
+                .filter(|held| matches!(held.receipt, DeliveryReceipt::Held(_)))
+                .filter_map(|held| match held.item.origin() {
+                    Origin::Peer { principal, .. } => match principal.key() {
+                        PrincipalKey::Peer(peer) => Some(HeldFact {
+                            peer: peer.as_str().to_owned(),
+                            message: held.item.message().as_str().to_owned(),
+                            since: None,
+                            generation: held.generation,
+                        }),
+                        PrincipalKey::Local(_) => None,
+                    },
+                    Origin::Local { .. } => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (asks, held)
+    }
+
+    /// Notified after every change to the conversation's mailbox.
+    pub(super) fn change_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.receiver.change_notifier()
+    }
+
+    /// The receiving session a held card must be decided against.
+    pub(super) fn incarnation(
+        &self,
+    ) -> crate::domain::models::conversation_delivery::SessionIncarnation {
+        self.receiver.incarnation()
+    }
+
     fn list(&self) -> HeldPeerOutcome {
         let handle = ReadHandle::authorize(ReadScope::Session, self.receiver.incarnation());
         let snapshot = match self

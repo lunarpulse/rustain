@@ -25,6 +25,9 @@ pub enum MissionCmd {
     Export,
     /// `Enter` (a list tab, local): open the selected row's window (Agents, Tasks, Artifacts).
     Open,
+    /// `n` (Agents): open the next thing that needs you after the one opened last, without
+    /// wrapping (Story 26.5).
+    NextAsk,
     /// `t` (Agents, local): open the exact peer thread of the selected delegation row, where
     /// the A2A owner verified it (story `agents-thread`).
     Thread,
@@ -172,7 +175,8 @@ pub const ROWS: &[Binding] = &[
     m(&[Key::Left], MissionCmd::PrevTab, "Tab").does("Select the previous Mission Control tab (inert while only one tab exists)"),
     m(&[Key::Right], MissionCmd::NextTab, "Tab").does("Select the next Mission Control tab (inert while only one tab exists)"),
     m(&[Key::Tab], MissionCmd::Focus, "Detail").does("Move between the list and its detail preview (only where the frame shows both)"),
-    m(&[Key::Enter], MissionCmd::Open, "Open").local().does("Open the selected row's window (Agents, Tasks, Artifacts)"),
+    m(&[Key::Enter], MissionCmd::Open, "Open").does("Open the selected row's window (Agents, Tasks, Artifacts); attached, a row's exact ask or page (Agents)"),
+    m(&[Key::Char('n')], MissionCmd::NextAsk, "Next ask").does("Open the next thing that needs you after the last one opened; at the end it says nothing else needs you (Agents)"),
     m(&[Key::Char('t')], MissionCmd::Thread, "Open thread").local().does("Open the exact peer thread of the selected delegation (Agents; only where this host verified it)"),
     m(&[Key::Char('e')], MissionCmd::Export, "Export").local().does("Export the unfiltered A2A log snapshot the Messages view was read from"),
     m(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").local().does("Pause the selected running agent or task, or resume a suspended agent or a paused task (Agents, Tasks)"),

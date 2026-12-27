@@ -614,10 +614,9 @@ an answer or is removed (an unchanged roster is not sent again). The writer rece
 agent (label, state, age, wait reason, usage); a read-only attachment receives only how many
 agents there are and how many are running, never a name or an id, and shows them as
 `Agents <running>/<total>` on the mission strip. A Peer-tier attachment receives nothing.
-The attached strip names the agents that are waiting for the operator (`Asks you: …`) but
-offers no jump: opening an agent's window is not available over attach yet. A failed child
-stays in the roster after its node is removed (the newest 32 are kept), so a failure is not
-lost; the attached strip does not offer it as an ask, since it cannot open it. A frame carries at most 256 rows, agents that wait or failed first, with long
+The attached strip names the agents that are waiting for the operator (`Asks you: …`). A
+failed child stays in the roster after its node is removed (the newest 32 are kept), so a
+failure is not lost. A frame carries at most 256 rows, agents that wait or failed first, with long
 labels clipped; the counts are always the whole roster's, and the strip says how many agents
 are unlisted. While an agent is registered, its removal or status change is sent to the
 writer only (a read-only attachment and a Peer no longer receive the subagent capability
@@ -627,6 +626,36 @@ The roster is one more kind of event frame, like the channel link state above: a
 `--plain` client built before this release cannot decode it and, like that frame, either
 skips it and stays attached or ends the session with `[daemon protocol error]`, depending
 on the client. A client from this release decodes and uses it.
+
+The writer's attachment also shows the daemon's **Agents** tab (`Ctrl+X s`): the daemon's own
+children and the paired server agents it follows, in the daemon's order (needs you, waiting on
+someone else, working, finished; oldest wait first), each row saying `local` or `remote`. A
+paired peer's row says `peer, not owned`: status is only what the peer reports, and it gives no
+authority. `Enter` asks the daemon to open the row's exact ask (a paired thread, or the
+server's dialog card), or the child's page; `n` and `Ctrl+X j` open the next ask (`n` stops at
+the last, `Ctrl+X j` wraps). Every request names one target and the generation the operator
+saw, and the daemon checks the connection's writer lease and that target again before it acts:
+a read-only attachment is sent counts only, so it has nothing to open, answer or send. An
+agent that asks twice counts once; a daemon connection that ends leaves the last report
+marked stale and opens nothing from it. A standalone session follows the same roster only
+when its owner has turned status collection on in the user configuration (off by default);
+it then holds a writer connection to the daemon for it and never takes a lease another client
+holds.
+
+The roster frames are protocol version 27. The daemon joins five sources, each replaced whole
+at its own watermark: the pairings that qualify now, its own children (priced from their own
+operations, never guessed), what paired hosts reported, the asks and held messages of the paired
+conversation, and the dialogs a guest link really offered the writer's reader. A reported
+`blocked` is shown as waiting and is never a card: only an ask, a held message, an offered
+dialog or an uninspected failure puts an agent under NEEDS YOU, and a revoked pairing, a closed
+offer or a lost writer lease takes its targets away. `DaemonFrame::Roster` is a whole
+replacement (the first one after attach is sent even when empty); the writer gets rows and
+exact targets, a read-only attachment the tally alone, a Peer nothing. `ClientFrame::Roster`
+carries a request number, and its answer `RosterResult` the same number to that connection
+alone. Opening a failed child's page is what settles that failure, once the page was queued. A
+row's control (`control.nodeId`, the card's actions) in a peer-row frame goes to the writer
+only; a read-only attachment is sent the row without it, live and in the attach snapshot.
+Status reporting stays off until the owner turns it on in the user configuration.
 
 ### Lazy runtime (NFR46)
 
