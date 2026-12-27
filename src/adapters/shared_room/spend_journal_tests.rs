@@ -10,6 +10,7 @@ use super::spend_journal::{FAIL_APPENDS, JOURNAL_FILE, RoomAccount, SpendError};
 use crate::domain::models::PeerId;
 use crate::domain::models::pricing::PricingConfig;
 use crate::domain::models::usage::TokenUsage;
+use crate::infrastructure::runtime::ask_limits::Tariff;
 
 fn feed(tag: &[u8]) -> FeedKey {
     FeedKey {
@@ -18,8 +19,8 @@ fn feed(tag: &[u8]) -> FeedKey {
     }
 }
 
-fn pricing() -> Arc<HashMap<String, PricingConfig>> {
-    Arc::new(HashMap::from([(
+fn pricing() -> Arc<Tariff> {
+    Arc::new(Tariff::from_pricing(HashMap::from([(
         "p/m".to_owned(),
         PricingConfig {
             input_per_million: 1.0,
@@ -28,7 +29,7 @@ fn pricing() -> Arc<HashMap<String, PricingConfig>> {
             cache_read_per_million: None,
             reasoning_per_million: None,
         },
-    )]))
+    )])))
 }
 
 fn tokens(limit: u64) -> Budget {
@@ -50,7 +51,8 @@ fn usage(tokens_in: u32, tokens_out: u32) -> TokenUsage {
 }
 
 fn open(dir: &std::path::Path, limit: Budget) -> Arc<RoomAccount> {
-    RoomAccount::recover(dir, &feed(b"m"), limit, pricing()).expect("recovers")
+    RoomAccount::recover(dir, &feed(b"m"), limit, pricing())
+        .unwrap_or_else(|error| panic!("recovers: {error:?}"))
 }
 
 #[test]
@@ -169,6 +171,151 @@ fn a_reserve_that_cannot_be_made_durable_reserves_nothing() {
         .expect("the whole allowance is still there")
         .settle(None)
         .expect("settles");
+}
+
+#[test]
+fn a_half_written_record_is_cut_off_so_the_next_record_does_not_join_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let account = open(dir.path(), tokens(1_000));
+        FAIL_APPENDS.with(|left| left.set(1));
+        assert_eq!(
+            account.reserve("p", "m", 10, 0).err(),
+            Some(SpendError::Journal)
+        );
+        // The next record is written after the failed one, in the same life.
+        account
+            .reserve("p", "m", 20, 0)
+            .expect("fits")
+            .settle(None)
+            .expect("settles");
+    }
+    let after = open(dir.path(), tokens(1_000));
+    assert_eq!(
+        after.reading().settled.tokens,
+        20,
+        "the journal reads back whole"
+    );
+}
+
+#[test]
+fn a_second_writer_of_the_same_journal_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    // Another process holds the journal's lock.
+    let other = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.path().join("reservations.lock"))
+        .expect("lock file");
+    other.try_lock().expect("held by the other");
+    assert_eq!(
+        RoomAccount::recover(dir.path(), &feed(b"m"), tokens(100), pricing()).err(),
+        Some(SpendError::Journal)
+    );
+    drop(other);
+    open(dir.path(), tokens(100));
+}
+
+#[test]
+fn the_accounts_of_one_room_directory_share_one_lock() {
+    let dir = tempfile::tempdir().expect("dir");
+    let first = open(dir.path(), tokens(100));
+    let second = RoomAccount::recover(dir.path(), &feed(b"other"), tokens(100), pricing())
+        .expect("another membership of the same directory is not a second writer");
+    first
+        .reserve("p", "m", 1, 0)
+        .expect("fits")
+        .settle(None)
+        .expect("settles");
+    second
+        .reserve("p", "m", 1, 0)
+        .expect("fits")
+        .settle(None)
+        .expect("settles");
+}
+
+#[test]
+fn a_journal_is_not_replaced_under_another_membership_that_has_it_open() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join(JOURNAL_FILE);
+    let first = open(dir.path(), tokens(10_000_000));
+    // Another membership's lines make the file large enough to be compacted at a start.
+    {
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("file");
+        let other = feed(b"other").membership.to_hex();
+        for seq in 0..3_000u64 {
+            writeln!(
+                out,
+                "{{\"op\":\"reserve\",\"m\":\"{other}\",\"seq\":{},\"tokens\":1,\"cost\":null}}",
+                seq * 2
+            )
+            .expect("write");
+            writeln!(
+                out,
+                "{{\"op\":\"settle\",\"m\":\"{other}\",\"seq\":{},\"tokens\":1,\"cost\":null,\"measured\":true}}",
+                seq * 2
+            )
+            .expect("write");
+        }
+    }
+    let grown = std::fs::metadata(&path).expect("meta").len();
+    assert!(grown > 256 * 1024);
+    let second = RoomAccount::recover(dir.path(), &feed(b"other"), tokens(10_000_000), pricing())
+        .expect("recovers");
+    assert_eq!(
+        std::fs::metadata(&path).expect("meta").len(),
+        grown,
+        "not replaced"
+    );
+    first
+        .reserve("p", "m", 7, 0)
+        .expect("fits")
+        .settle(None)
+        .expect("settles");
+    drop((first, second));
+    let after = open(dir.path(), tokens(10_000_000));
+    assert_eq!(
+        after.reading().settled.tokens,
+        7,
+        "the record of the first account was kept"
+    );
+}
+
+#[test]
+fn a_journal_grown_past_what_one_life_writes_is_compacted_at_start_not_refused() {
+    use std::io::Write as _;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join(JOURNAL_FILE);
+    let membership = feed(b"m").membership.to_hex();
+    {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).expect("file"));
+        for seq in 0..120_000u64 {
+            writeln!(
+                out,
+                "{{\"op\":\"reserve\",\"m\":\"{membership}\",\"seq\":{},\"tokens\":10,\"cost\":null}}",
+                seq * 2
+            )
+            .expect("write");
+            writeln!(
+                out,
+                "{{\"op\":\"settle\",\"m\":\"{membership}\",\"seq\":{},\"tokens\":10,\"cost\":null,\"measured\":true}}",
+                seq * 2
+            )
+            .expect("write");
+        }
+    }
+    assert!(std::fs::metadata(&path).expect("meta").len() > 16 * 1024 * 1024);
+    let account = open(dir.path(), tokens(10_000_000));
+    assert_eq!(account.reading().settled.tokens, 1_200_000);
+    assert!(
+        std::fs::metadata(&path).expect("meta").len() < 1024,
+        "compacted to one base"
+    );
 }
 
 #[test]

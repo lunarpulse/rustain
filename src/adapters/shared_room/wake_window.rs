@@ -78,6 +78,16 @@ impl WakeWindow {
         true
     }
 
+    /// The hold of the pair could not be written: the pair is not held, and its series starts
+    /// again, so the next admissions can make it held and publish the hold once more.
+    pub fn hold_unpublished(&mut self, waker: &FeedKey, target: &FeedKey) {
+        if let Some(pair) = self.pairs.get_mut(&(waker.clone(), target.clone())) {
+            pair.held = false;
+            pair.seen = false;
+            pair.admitted.clear();
+        }
+    }
+
     /// `waker` took, released or contributed: every series of it starts again.
     pub fn progressed(&mut self, waker: &PeerId) {
         for ((from, _), pair) in &mut self.pairs {

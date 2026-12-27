@@ -66,8 +66,12 @@ async fn start_child(
     attempt: AgentId,
     conversation_id: &str,
     ctx: Option<LaunchContext>,
+    room: Option<crate::infrastructure::runtime::room_dispatch::RoomScope>,
 ) -> Result<crate::domain::models::TaskHandle, SubagentError> {
     let launch = runner.launch(spec, cancel, None, attempt);
+    // A task a turn spawns does not inherit the room's scope: the caller reads it before the
+    // spawn and it is put back here, so the child is metered like the turn that started it.
+    let launch = crate::infrastructure::runtime::room_dispatch::scoped(room, launch);
     let launch = async {
         match ctx {
             Some(ctx) => scope_launch(ctx, launch).await,
@@ -113,6 +117,7 @@ struct SuccessorJob {
     previous: AgentId,
     cancel: CancellationToken,
     conversation_id: String,
+    room: Option<crate::infrastructure::runtime::room_dispatch::RoomScope>,
 }
 
 /// Start a successor attempt under the child's own handle and account, link it to the
@@ -139,6 +144,7 @@ async fn start_successor(
         previous,
         cancel,
         conversation_id,
+        room,
     } = job;
     let handle_key = namespace.handle().as_str().to_owned();
     let undo = |owned: &OwnerTasks| {
@@ -152,7 +158,16 @@ async fn start_successor(
             OwnedLaunch::new(funding.clone(), namespace.clone()).parkable(Arc::clone(&park)),
         )),
     };
-    let launched = start_child(&runner, spec, cancel, attempt, &conversation_id, Some(ctx)).await;
+    let launched = start_child(
+        &runner,
+        spec,
+        cancel,
+        attempt,
+        &conversation_id,
+        Some(ctx),
+        room,
+    )
+    .await;
     let task = match launched {
         Ok(task) => task,
         Err(_) => {
@@ -209,6 +224,7 @@ struct LaunchRun {
     cancel: CancellationToken,
     lineage: LineageSet,
     conversation_id: String,
+    room: Option<crate::infrastructure::runtime::room_dispatch::RoomScope>,
     keys: Vec<MemberKey>,
     work: std::collections::VecDeque<LaunchItem>,
 }
@@ -258,6 +274,7 @@ impl LaunchRun {
                 slot.attempt.clone(),
                 &self.conversation_id,
                 Some(ctx),
+                self.room.clone(),
             )
             .await;
             let handle = match launched {
@@ -1324,6 +1341,7 @@ impl SubagentProvider {
             previous: done.attempt.clone(),
             cancel: call.session_cancel.child_token(),
             conversation_id: inputs.conversation_id.clone(),
+            room: crate::infrastructure::runtime::room_dispatch::current(),
         })
     }
 
@@ -1508,7 +1526,16 @@ impl SubagentProvider {
         conversation_id: &str,
         ctx: Option<LaunchContext>,
     ) -> Result<crate::domain::models::TaskHandle, SubagentError> {
-        start_child(&self.runner, spec, cancel, attempt, conversation_id, ctx).await
+        start_child(
+            &self.runner,
+            spec,
+            cancel,
+            attempt,
+            conversation_id,
+            ctx,
+            None,
+        )
+        .await
     }
 
     /// The launch scope of a blocking task. Operator work is ordinary; work
@@ -1655,6 +1682,7 @@ impl SubagentProvider {
             cancel: cancel.clone(),
             lineage,
             conversation_id: inputs.conversation_id.clone(),
+            room: crate::infrastructure::runtime::room_dispatch::current(),
             keys,
             work: prepared
                 .into_iter()

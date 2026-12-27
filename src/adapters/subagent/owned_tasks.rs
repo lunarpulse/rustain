@@ -951,6 +951,8 @@ mod provider_tests {
         fence_on_launch: Mutex<Option<(Arc<OwnerTasks>, OwnerKey)>>,
         /// Cancel this token at the next launch, as a closing session does.
         cancel_on_launch: Mutex<Option<CancellationToken>>,
+        /// Whether a room scope was in force at each launch, by launch order.
+        rooms: Mutex<Vec<bool>>,
     }
 
     #[async_trait]
@@ -963,6 +965,9 @@ mod provider_tests {
             agent_id: AgentId,
         ) -> Result<TaskHandle, SubagentError> {
             let n = self.launches.fetch_add(1, Ordering::SeqCst);
+            self.rooms
+                .lock()
+                .push(crate::infrastructure::runtime::room_dispatch::current().is_some());
             if matches!(*self.behavior.lock(), Behavior::Refuse) {
                 return Err(SubagentError::Internal("the runner refused".into()));
             }
@@ -1180,6 +1185,7 @@ mod provider_tests {
                 commands: Mutex::new(Vec::new()),
                 fence_on_launch: Mutex::new(None),
                 cancel_on_launch: Mutex::new(None),
+                rooms: Mutex::new(Vec::new()),
             });
             let clock = Arc::new(crate::domain::clock::MockClock::at_wall_ms(0));
             let mut provider = SubagentProvider::new(
@@ -1408,6 +1414,48 @@ mod provider_tests {
         let denied = fx.run("task", Some(&stranger), input).await;
         assert_eq!(denied.content, DENIAL);
         assert_eq!(fx.launches(), 2);
+    }
+
+    /// Story 28.6: a background child and a follow-up successor start in tasks of their own, which
+    /// do not inherit the room scope of the turn that asked for them. They are handed it.
+    #[tokio::test]
+    async fn a_background_child_and_a_successor_keep_the_room_scope_of_their_turn() {
+        use crate::infrastructure::runtime::room_dispatch::{
+            RoomDispatch, RoomScope, RoomWork, scoped,
+        };
+        let data = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::adapters::shared_room::RoomHost::new(
+            data.path().to_path_buf(),
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::domain::models::AppConfig::default(),
+            )),
+            Arc::new(crate::domain::clock::MockClock::at_wall_ms(1_000)),
+            Arc::new(|_| true),
+        ));
+        let room = || RoomScope {
+            dispatch: RoomDispatch::new(host.clone(), "session-kira".to_owned()),
+            work: RoomWork::Operator,
+        };
+        let fx = Fixture::new(Some(POLICY)).await;
+        let call = fx.call(1, 1);
+        let started = scoped(Some(room()), fx.run("task", Some(&call), one("a"))).await;
+        let handle = handles_in(&started.content).remove(0);
+        fx.owned().settled(&handle).await.expect("settled");
+        fx.behave(Behavior::Hold);
+        let input = json!({"description": "d", "prompt": "again", "task_id": handle});
+        let answer = scoped(Some(room()), fx.run("task", Some(&call), input)).await;
+        assert!(!answer.is_error, "{}", answer.content);
+        assert_eq!(fx.launches(), 2);
+        assert_eq!(
+            *fx.runner.rooms.lock(),
+            vec![true, true],
+            "the background child and its successor are metered like the turn that started them"
+        );
+        // Without a scope nothing is invented.
+        let plain = fx.call(2, 1);
+        fx.behave(Behavior::Complete("done"));
+        fx.run("task", Some(&plain), one("b")).await;
+        assert_eq!(fx.runner.rooms.lock().last(), Some(&false));
     }
 
     #[tokio::test]

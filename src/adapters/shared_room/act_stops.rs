@@ -184,7 +184,7 @@ impl RoomHost {
                 .filter_map(|item| {
                     if spent {
                         Some((item.entry, item.epoch, StopReason::Budget))
-                    } else if item.length_reached() && item.opener == *me {
+                    } else if item.length_reached() {
                         Some((item.entry, item.epoch, StopReason::Length))
                     } else {
                         None
@@ -227,7 +227,10 @@ impl RoomHost {
     }
 
     fn stops_written(&self, store: &mut RoomStore) {
-        if !store.profile().has(Kind::ForceClose) || !stops_due(store.projected()) {
+        if !self.rooms_enabled()
+            || !store.profile().has(Kind::ForceClose)
+            || !stops_due(store.projected())
+        {
             return;
         }
         let Ok(signer) = load_signer(self.data_dir()) else {
@@ -290,7 +293,7 @@ impl RoomHost {
                 Ok(()) => {
                     self.admission().invalidate();
                     self.record_changed();
-                    self.issue_notices(store);
+                    self.stops_after(store);
                     return Ok(());
                 }
                 Err(Act::Refused(refusal)) => return Err(refusal),

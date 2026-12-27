@@ -238,8 +238,8 @@ pub use view_decide::{
     DisagreementView, PositionView,
 };
 pub use view_spend::{
-    AcceptedView, Attention, Band, DimensionView, DiscussionStopView, HoldView, MemberSpendView,
-    SpendView, StopKind, StopNotice, spend_view, standing_notices, stop_notices,
+    AcceptedView, Attention, Band, DimensionView, DiscussionStopView, HoldView, LeftView,
+    MemberSpendView, SpendView, StopKind, StopNotice, spend_view, standing_notices, stop_notices,
 };
 pub use wake_window::{WINDOW as WAKE_WINDOW, WakeWindow};
 pub use wire::{ChangedTerms, FallbackRefusal, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};

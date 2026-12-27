@@ -247,7 +247,7 @@ impl HoldBody {
     }
 }
 
-/// The body of a `hold_release`: the hold it names, written by the same target feed, is over.
+/// The body of a `hold_release`: the hold it names, written by the same target, is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HoldReleaseBody {

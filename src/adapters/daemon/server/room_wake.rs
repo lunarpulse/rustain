@@ -131,6 +131,9 @@ pub(super) struct RoomWake {
     limits: Mutex<WakeLimits>,
     /// The pair limit of Story 28.6, per room: how often one member woke this host's agent.
     windows: Mutex<HashMap<RoomId, WakeWindow>>,
+    /// The feeds of the pair of each queued naming, until the provider admits its turn or the
+    /// turn ends: the pair is counted at admission, not at the queue.
+    pending: Mutex<HashMap<(RoomId, EntryHash), (FeedKey, FeedKey)>>,
     /// The holds whose expiry is scheduled: each once, from the first time this host saw it.
     expiring: Mutex<HashSet<EntryHash>>,
     work: Arc<Notify>,
@@ -145,6 +148,7 @@ impl RoomWake {
             queues: Mutex::new(Queues::default()),
             limits: Mutex::new(WakeLimits::default()),
             windows: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             expiring: Mutex::new(HashSet::new()),
             work: Arc::new(Notify::new()),
             runtime,
@@ -169,10 +173,16 @@ impl RoomWake {
         let (Some(host), Some(this)) = (self.host.upgrade(), self.me.upgrade()) else {
             return;
         };
-        let (room, naming, waker) = (*room, *naming, waker.author.clone());
+        let (room, naming, pair) = (*room, *naming, (waker.clone(), target.clone()));
         self.runtime.spawn_blocking(move || {
-            if let Err(refusal) = host.publish_wake_hold(&room, &waker, &naming) {
+            if let Err(refusal) = host.publish_wake_hold(&room, &pair.0.author, &naming) {
                 tracing::warn!("room: a wake hold was not published: {refusal:?}");
+                // Nothing stands on the record: the pair is counted afresh, not held for good.
+                this.windows
+                    .lock()
+                    .entry(room)
+                    .or_default()
+                    .hold_unpublished(&pair.0, &pair.1);
             }
             this.refresh_holds(&host, &room);
         });
@@ -251,11 +261,18 @@ impl NamedSink for RoomWake {
             return;
         }
         if self.queues.lock().push(*room, *naming) {
+            if let Some(pair) = pair {
+                self.pending.lock().insert((*room, *naming), pair.clone());
+            }
             self.work.notify_one();
-            self.count_pair(room, naming, pair);
             return;
         }
         self.refuse(room, naming, WakeClass::Refused, "queue full");
+    }
+
+    fn admitted(&self, room: &RoomId, naming: &EntryHash) {
+        let pair = self.pending.lock().remove(&(*room, *naming));
+        self.count_pair(room, naming, pair.as_ref());
     }
 
     fn progressed(&self, room: &RoomId, author: &PeerId) {
@@ -527,6 +544,10 @@ async fn drain(wake: Weak<RoomWake>, work: Arc<Notify>, server: Weak<AttachServe
                     return;
                 };
                 server.drive_room_turn(room, naming).await;
+                // A turn that was never admitted counts nothing.
+                if let Some(this) = wake.upgrade() {
+                    this.pending.lock().remove(&(room, naming));
+                }
             }
             None => woken.await,
         }
@@ -633,8 +654,14 @@ impl AttachServer {
             log,
             settled: AtomicBool::new(false),
         });
-        let report: Arc<dyn Fn(WakeClass) + Send + Sync> =
-            Arc::new(move |class| witness.report(class));
+        let (room, naming) = (*room, *naming);
+        let report: Arc<dyn Fn(WakeClass) + Send + Sync> = Arc::new(move |class| {
+            // The pair limit counts a wake when its provider admits the request.
+            if class == WakeClass::Admitted {
+                host.wake_admitted(&room, &naming);
+            }
+            witness.report(class);
+        });
         Some(RoomRequestHook::new(block, report))
     }
 }
@@ -727,6 +754,7 @@ mod tests {
     struct Rig {
         _data: tempfile::TempDir,
         host: Arc<RoomHost>,
+        config: Arc<arc_swap::ArcSwap<AppConfig>>,
         room: RoomId,
         namings: Vec<EntryHash>,
         kira: PeerId,
@@ -863,15 +891,17 @@ mod tests {
         drop(store);
         let mut config = AppConfig::default();
         config.rooms.enabled = true;
+        let config = Arc::new(arc_swap::ArcSwap::from_pointee(config));
         let host = Arc::new(RoomHost::new(
             data.path().to_path_buf(),
-            Arc::new(arc_swap::ArcSwap::from_pointee(config)),
+            Arc::clone(&config),
             Arc::new(MockClock::at_wall_ms(1_000)),
             Arc::new(|_| true),
         ));
         Rig {
             _data: data,
             host,
+            config,
             room,
             namings,
             kira: kira_peer,
@@ -884,11 +914,27 @@ mod tests {
             RoomWake::new(&self.host, tokio::runtime::Handle::current())
         }
 
-        /// A live wake of `naming`: counted at admission, then taken off the queue as the
-        /// driver does.
+        /// A live wake of `naming`: queued, taken off the queue as the driver does, and then
+        /// admitted by the provider, which is when it is counted.
         fn live(&self, wake: &RoomWake, naming: &EntryHash) {
+            self.queued(wake, naming);
+            wake.admitted(&self.room, naming);
+        }
+
+        /// A live wake that is queued and taken off the queue, and never admitted.
+        fn queued(&self, wake: &RoomWake, naming: &EntryHash) {
             wake.named_with(&self.room, naming, &self.kira, Some(&self.pair));
             while wake.queues.lock().pop().is_some() {}
+        }
+
+        /// The same data directory under a new host: a restart of the daemon.
+        fn restarted(&self) -> Arc<RoomHost> {
+            Arc::new(RoomHost::new(
+                self._data.path().to_path_buf(),
+                Arc::clone(&self.config),
+                Arc::new(MockClock::at_wall_ms(1_000)),
+                Arc::new(|_| true),
+            ))
         }
 
         fn held(&self, wake: &RoomWake) -> bool {
@@ -940,6 +986,71 @@ mod tests {
             .read_room(&rig.room, |store| store.projected().holds().len())
             .expect("reads");
         assert_eq!(holds, 1);
+    }
+
+    #[tokio::test]
+    async fn namings_that_were_queued_but_never_admitted_make_no_hold() {
+        let rig = rig(21);
+        let wake = rig.wake();
+        // Twenty-one namings are queued and every one ends before the provider admits it (a
+        // daily cap, a refusal): no wake ran, so the pair is not held.
+        for naming in &rig.namings[..21] {
+            rig.queued(&wake, naming);
+            wake.pending.lock().remove(&(rig.room, *naming));
+        }
+        assert!(!rig.held(&wake));
+        assert_eq!(rig.standing(), 0);
+        // An admission with no queued naming behind it counts nothing either.
+        wake.admitted(&rig.room, &rig.namings[0]);
+        assert!(!rig.held(&wake));
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_could_not_be_written_does_not_leave_the_pair_held_for_good() {
+        let rig = rig(21);
+        let wake = rig.wake();
+        // Rooms off: the hold cannot be signed into the record.
+        let mut off = (**rig.config.load()).clone();
+        off.rooms.enabled = false;
+        rig.config.store(Arc::new(off));
+        for naming in &rig.namings[..20] {
+            rig.live(&wake, naming);
+        }
+        for _ in 0..200_000 {
+            if !rig.held(&wake) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            std::thread::yield_now();
+        }
+        assert!(
+            !rig.held(&wake),
+            "nothing stands on the record, so nothing is held in memory"
+        );
+        let mut on = (**rig.config.load()).clone();
+        on.rooms.enabled = true;
+        rig.config.store(Arc::new(on));
+        assert_eq!(rig.standing(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_host_schedules_the_expiry_of_a_standing_hold_in_a_silent_room() {
+        let rig = rig(20);
+        let wake = rig.wake();
+        for naming in &rig.namings[..20] {
+            rig.live(&wake, naming);
+        }
+        hold_on_record(&rig, 1).await;
+        let host = rig.restarted();
+        let fresh = RoomWake::new(&host, tokio::runtime::Handle::current());
+        assert!(host.bind_named_sink(Arc::clone(&fresh) as Arc<dyn NamedSink>));
+        // Nothing is ingested: the room is only opened again.
+        host.read_room(&rig.room, |_| ()).expect("reads");
+        assert_eq!(
+            fresh.expiring.lock().len(),
+            1,
+            "the hold that stood before the restart expires one window from now"
+        );
     }
 
     #[tokio::test]

@@ -169,6 +169,14 @@ impl Totals {
         })
     }
 
+    /// These totals with spend one feed has settled and its latest report does not carry yet.
+    #[must_use]
+    pub fn plus(mut self, tokens: u64, cost_micros: u64) -> Self {
+        self.tokens += u128::from(tokens);
+        self.cost_micros += u128::from(cost_micros);
+        self
+    }
+
     fn add(&mut self, tokens: u64, cost: Option<u64>) {
         self.tokens += u128::from(tokens);
         match cost {
@@ -422,8 +430,10 @@ impl SpendFold {
             Body::HoldRelease(body) => {
                 let slot = graph.by_hash.get(&body.hold).and_then(|held| {
                     let at = self.hold_nodes.iter().position(|node| node == held)?;
+                    // The member who held the waker, from whichever membership it writes
+                    // now: a rejoin starts a new feed and does not strand its own hold.
                     let hold = &graph.nodes[*held];
-                    (hold.feed == this.feed && hold.seq < this.seq).then_some(at)
+                    (hold.entry.entry().author == this.entry.entry().author).then_some(at)
                 });
                 match slot {
                     Some(at) => {

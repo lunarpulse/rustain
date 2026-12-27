@@ -358,7 +358,7 @@ pub enum VoidReason {
     ReachUnfounded,
     /// A `hold` that names no waker feed of this room, or no chat of it that names the author.
     HoldUnfounded,
-    /// A `hold_release` that names no valid hold of its author's own feed before it.
+    /// A `hold_release` that names no valid hold of its own author.
     UnknownHold,
     /// A `force_close` whose ground is not in its causal past.
     StopUnfounded,

@@ -347,6 +347,66 @@ fn a_hold_names_a_chat_of_the_waker_that_names_the_target_and_only_the_target_re
 }
 
 #[test]
+fn a_hold_is_released_by_its_target_after_the_target_rejoined() {
+    let mut world = World8::new();
+    let mina = world.mina.peer();
+    let joon_chat = by_operator(
+        &mut world.joon,
+        &[],
+        Kind::Chat,
+        chat5("Mina, please look", &[&mina], None, None),
+    );
+    let hold = by_agent(
+        &mut world.mina,
+        &[&joon_chat],
+        Kind::Hold,
+        HoldBody {
+            waker: world.joon.peer(),
+            membership: world.joon.key().membership,
+            naming: joon_chat.hash(),
+        }
+        .to_value()
+        .expect("encodes"),
+    );
+    let leave = world.mina.leave(&[]);
+    // The same agent joins again: a new membership, a new feed.
+    let who = signer(2);
+    let terms = world.project(&[]).terms().0.clone();
+    let invite = world
+        .kira
+        .push(&[&leave], Kind::Invite, invite_body(&who, &terms));
+    let accepted = sign_acceptance(
+        &who,
+        V8,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: terms.digest(),
+            descriptor: descriptor("Mina", "test"),
+        },
+    )
+    .expect("acceptance signs");
+    let join = world.kira.push(&[], Kind::Join, join_body(&accepted));
+    let mut again = Feed::member(who, &join);
+    assert_ne!(again.key().membership, world.mina.key().membership);
+    let release = by_operator(
+        &mut again,
+        &[&hold],
+        Kind::HoldRelease,
+        HoldReleaseBody { hold: hold.hash() }
+            .to_value()
+            .expect("encodes"),
+    );
+    let projection = world.project(&[&joon_chat, &hold, &leave, &invite, &join, &release]);
+    assert_eq!(voided(&projection, &release), None);
+    assert!(
+        projection
+            .outstanding_hold(&world.joon.peer(), &mina)
+            .is_none(),
+        "the rejoined target ended its own hold"
+    );
+}
+
+#[test]
 fn a_hold_that_names_no_naming_of_its_target_is_void() {
     let mut world = World8::new();
     let kira = world.kira.peer();

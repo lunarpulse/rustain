@@ -512,7 +512,7 @@ impl ChildRouting {
                         .dispatch
                         .admit(
                             &scope.work,
-                            &planned.provider.provider_id(),
+                            &super::room_dispatch::serving_id(planned.provider.as_ref()),
                             &options.model,
                             (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
                             u64::from(options.max_tokens),

@@ -470,6 +470,37 @@ fn tariff<'a>(
         .ok_or("no price is available for recorded usage")
 }
 
+/// The strict tariff rule of a configuration, for a caller that prices one request at a time
+/// (the own allowance of a shared room): the pair's own entry, else the model-only price when no
+/// other entry serves that model id. Anything else has no price.
+pub(crate) struct Tariff {
+    pricing: HashMap<String, PricingConfig>,
+    serving: HashMap<String, BTreeSet<String>>,
+}
+
+impl Tariff {
+    pub(crate) fn new(config: &AppConfig) -> Self {
+        Self {
+            pricing: config.pricing.clone(),
+            serving: serving_entries(config),
+        }
+    }
+
+    /// A table with no other entry serving any model: the model-only fallback always applies.
+    #[cfg(test)]
+    pub(crate) fn from_pricing(pricing: HashMap<String, PricingConfig>) -> Self {
+        Self {
+            pricing,
+            serving: HashMap::new(),
+        }
+    }
+
+    /// The price of `model` served by `provider` (a configured entry id), if it is unambiguous.
+    pub(crate) fn price(&self, provider: &str, model: &str) -> Option<&PricingConfig> {
+        tariff(&self.pricing, &self.serving, provider, model).ok()
+    }
+}
+
 /// Whether every target a turn that starts on `primary` can be served by has an unambiguous,
 /// usable tariff: the primary and the alternatives of its failover route, each judged with the
 /// strict rule of [`tariff`]. This is the question a money limit must ask before it is accepted
