@@ -65,8 +65,8 @@ impl RoomHost {
     pub fn room_gate(&self, session: &str) -> Result<Option<RoomGate>, RoomRefusal> {
         // The switch does not end the account: a session bound to a metered room keeps
         // counting while rooms are off, and only the publication waits for the switch.
-        let me = self.own_peer_id()?;
-        let (room, feed, limit, totals, budget, reported) = {
+        // A session in no room never reads the identity: a daemon without rooms has none.
+        let (room, me, feed, limit, totals, budget, reported) = {
             let mut stores = self.stores.lock();
             let room = match self.room_of(&stores, session) {
                 Ok(room) => room,
@@ -77,6 +77,7 @@ impl RoomHost {
             if !store.profile().has(Kind::Spend) {
                 return Ok(None);
             }
+            let me = self.own_peer_id()?;
             let projection = store.projected();
             let Some((feed, limit)) = own_membership(projection, &me) else {
                 return Ok(None);
@@ -87,6 +88,7 @@ impl RoomHost {
                 .map(|report| (report.tokens, report.cost_micros));
             (
                 room,
+                me,
                 feed,
                 limit,
                 spend.totals(),

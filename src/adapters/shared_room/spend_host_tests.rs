@@ -209,3 +209,16 @@ fn a_room_below_version_eight_refuses_an_own_limit_entry() {
         .is_err()
     );
 }
+
+#[test]
+fn a_session_in_no_room_passes_the_gate_on_a_host_with_no_identity() {
+    // A daemon that never made a room has no identity key; a plain session must still reach
+    // its provider.
+    let data = tempfile::tempdir().expect("temp dir");
+    let host = host_over(data.path());
+    assert!(
+        host.room_gate("a-plain-session")
+            .expect("not an error")
+            .is_none()
+    );
+}
