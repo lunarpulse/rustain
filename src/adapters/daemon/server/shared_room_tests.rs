@@ -220,7 +220,9 @@ async fn send(
     while let Ok(frame) = who.rx.try_recv() {
         match frame {
             DaemonFrame::CreateRoomResult { outcome } => answers.push(outcome),
-            DaemonFrame::RoomInvites { .. } | DaemonFrame::RoomInviteNotice { .. } => {}
+            DaemonFrame::RoomInvites { .. }
+            | DaemonFrame::RoomInviteNotice { .. }
+            | DaemonFrame::Roster { .. } => {}
             other => panic!("the answer to CreateRoom is a CreateRoomResult, got {other:?}"),
         }
     }
@@ -912,7 +914,9 @@ async fn room_frame(server: &AttachServer, who: &mut Attached, frame: ClientFram
     while let Ok(frame) = who.rx.try_recv() {
         match frame {
             DaemonFrame::RoomResult { outcome } => answers.push(outcome),
-            DaemonFrame::RoomInvites { .. } | DaemonFrame::RoomInviteNotice { .. } => {}
+            DaemonFrame::RoomInvites { .. }
+            | DaemonFrame::RoomInviteNotice { .. }
+            | DaemonFrame::Roster { .. } => {}
             other => panic!("the answer to a room frame is a RoomResult, got {other:?}"),
         }
     }
@@ -1814,12 +1818,24 @@ mod invites {
         while let Ok(frame) = who.rx.try_recv() {
             match frame {
                 DaemonFrame::RoomInviteResult { outcome } => results.push(outcome),
-                DaemonFrame::RoomInvites { .. } | DaemonFrame::RoomInviteNotice { .. } => {}
+                DaemonFrame::RoomInvites { .. }
+                | DaemonFrame::RoomInviteNotice { .. }
+                | DaemonFrame::Roster { .. } => {}
                 other => panic!("unexpected frame {other:?}"),
             }
         }
         assert_eq!(results.len(), 1, "exactly one answer");
         results.remove(0)
+    }
+
+    /// The next frame that is not a roster push (the room is also a row of the roster now).
+    async fn next_room_frame(rx: &mut mpsc::Receiver<DaemonFrame>) -> DaemonFrame {
+        loop {
+            let frame = next_frame(rx).await;
+            if !matches!(frame, DaemonFrame::Roster { .. }) {
+                return frame;
+            }
+        }
     }
 
     async fn next_frame(rx: &mut mpsc::Receiver<DaemonFrame>) -> DaemonFrame {
@@ -2371,7 +2387,7 @@ mod invites {
             matches!(before, CreateRoomOutcome::Created { .. }),
             "{before:?}"
         );
-        let notice = next_frame(&mut mirror.rx).await;
+        let notice = next_room_frame(&mut mirror.rx).await;
         assert!(
             matches!(notice, DaemonFrame::RoomInviteNotice { .. }),
             "the room that appeared is told"
@@ -2382,7 +2398,7 @@ mod invites {
         }
         act_as(&rig.server, &mut rig.writer, post("hello")).await;
         assert!(matches!(
-            next_frame(&mut mirror.rx).await,
+            next_room_frame(&mut mirror.rx).await,
             DaemonFrame::RoomInviteNotice { .. }
         ));
         assert!(peer_conn.rx.try_recv().is_err(), "a peer is told nothing");
@@ -2467,12 +2483,17 @@ mod switch {
         server
             .handle_client_frame_tiered(frame, who.mode, who.tier, who.id)
             .await;
-        let DaemonFrame::RoomsSwitchResult { outcome } = who.rx.try_recv().expect("an answer")
-        else {
-            panic!("the answer to RoomsSwitch is a RoomsSwitchResult");
-        };
-        assert!(who.rx.try_recv().is_err(), "exactly one answer");
-        outcome
+        // The roster the switch changed is pushed beside the answer.
+        let mut answers = Vec::new();
+        while let Ok(frame) = who.rx.try_recv() {
+            match frame {
+                DaemonFrame::RoomsSwitchResult { outcome } => answers.push(outcome),
+                DaemonFrame::Roster { .. } => {}
+                other => panic!("the answer to RoomsSwitch is a RoomsSwitchResult, got {other:?}"),
+            }
+        }
+        assert_eq!(answers.len(), 1, "exactly one answer");
+        answers.remove(0)
     }
 
     fn refusal_of(outcome: SwitchOutcome) -> SwitchRefusal {

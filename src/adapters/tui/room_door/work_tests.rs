@@ -111,6 +111,7 @@ pub(super) fn room(you: u8, items: Vec<ItemView>) -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 

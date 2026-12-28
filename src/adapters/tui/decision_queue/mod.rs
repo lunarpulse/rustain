@@ -105,6 +105,7 @@ pub use retract::{
     RetractTarget, TeamRetractPayload, confirmation_pending, higher_confirmation_presenting,
     raise_team_retract, team_retract_pending, withdraw_team_retract_request,
 };
+pub use room::open_room_item;
 pub use skill_trust::{
     SkillOrigin, SkillTrustPayload, drain_skill_trust, inspect_target, open_inspect,
     raise_model_skill_trust, raise_user_skill_trust,

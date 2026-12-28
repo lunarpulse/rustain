@@ -28,6 +28,9 @@ mod act_decide_tests;
 mod act_items;
 #[cfg(test)]
 mod act_items_tests;
+mod act_notices;
+mod act_spend;
+mod act_stops;
 #[cfg(test)]
 mod act_talk_tests;
 mod admission;
@@ -72,6 +75,8 @@ mod fold_items_tests;
 #[cfg(test)]
 mod fold_merged_tests;
 #[cfg(test)]
+mod fold_spend_tests;
+#[cfg(test)]
 mod fold_talk_tests;
 #[cfg(test)]
 mod fold_tests;
@@ -90,12 +95,18 @@ mod object_approval_tests;
 mod object_decide;
 #[cfg(test)]
 mod object_decide_tests;
+mod object_spend;
 mod presence;
 mod product;
 mod profile;
 mod sent_back;
 mod setting;
 mod share_body;
+#[cfg(test)]
+mod spend_host_tests;
+mod spend_journal;
+#[cfg(test)]
+mod spend_journal_tests;
 mod store;
 mod switch;
 mod sync;
@@ -106,9 +117,12 @@ mod tests;
 mod tool;
 mod view;
 mod view_approval;
+mod view_attention;
 mod view_decide;
 #[cfg(test)]
 mod view_decide_tests;
+mod view_spend;
+mod wake_window;
 pub mod wire;
 #[cfg(test)]
 mod wire_capture_tests;
@@ -127,6 +141,7 @@ pub use act_items::{
     AgentWork, MAX_ITEM_TITLE_BYTES, MAX_ITEMS_PER_POST, MAX_READ_BYTES, NewItem, WorkReceipt,
     product_notice,
 };
+pub use act_spend::RoomGate;
 pub use admission::{PermitScope, RoomAuthority, RoomPermit};
 pub use approval_clock::{DEADLOCK_AFTER, DeadlockClock, WaitClocks, all_taken_wait, skewed_now};
 pub use approval_host::OpenWait;
@@ -146,11 +161,12 @@ pub use evidence::{
     sign_heads, verify_heads,
 };
 pub use fold::{
-    Bundle, BundleState, CloseProposal, CloseReason, Concern, Conflict, ConflictOutcome,
-    ConflictState, Contribution, Decision, DecisionView, Disagreement, DiscussionState,
-    EntryStatus, Equivocation, FallbackSetting, Invite, InviteState, Item, ItemState, Member,
-    MemberState, Phase, Post, Projection, Refusal, Restoration, Role, RoleChange, RoomWait,
-    SetError, Summary, TermsChange, VerifiedSet, Void, VoidReason, Wake, fold,
+    BudgetCrossing, Bundle, BundleState, CloseProposal, CloseReason, Concern, Conflict,
+    ConflictOutcome, ConflictState, Contribution, Decision, DecisionView, Disagreement,
+    DiscussionState, EntryStatus, Equivocation, FallbackSetting, FeedReport, ForcedClose, Invite,
+    InviteState, Item, ItemState, Member, MemberState, OwnLimit, OwnReach, Phase, Post, Projection,
+    Refusal, Restoration, Role, RoleChange, RoomSpend, RoomWait, RuleFiring, SetError, Summary,
+    TermsChange, Totals, VerifiedSet, Void, VoidReason, Wake, WakeHold, fold,
 };
 pub use invites::{
     BookError, Deadline, InviteBook, InviteDecline, InviteRefusal, InviteVoid, MAX_BOOK_BYTES,
@@ -163,7 +179,7 @@ pub use link::{
     Announced, Backoff, PairedRoutes, RoomLink, RoomOps, RoomRoute, RoomRoutes, RoomTransport,
     RouteAsk, SEND_WAIT, SendError, StoreOps, StoreRoutes, Switch,
 };
-pub use live::NamedSink;
+pub use live::{NamedSink, StandingHold};
 pub use local::{LeaseProbe, NewRoom, RoomHost, RoomRefusal, operator_label};
 pub use object::{
     Actor, ArchiveBody, Budget, ChatBody, ChatBodyV2, ChatBodyV5, CloseProposalBody,
@@ -181,6 +197,10 @@ pub use object_approval::{
 pub use object_decide::{
     BundleAcceptBody, BundleBody, BundleRef, DecisionBody, MAX_BUNDLE_REFS, MAX_OWN_WORDS_BYTES,
     Outcome, SendBackBody, Target,
+};
+pub use object_spend::{
+    Dimension, ForceCloseBody, HoldBody, HoldReleaseBody, LimitBody, LimitReachedBody, ReopenBody,
+    SpendBody, StopReason,
 };
 pub use presence::{
     FAILED_PROBES_TO_FLIP, PROBE_INTERVAL, Presence, Reach, Standing, authority_holders,
@@ -200,6 +220,9 @@ pub use profile::{MAX_DOMAIN_BYTES, MAX_PAIR_RESOLVES, MAX_PATH_BYTES, MAX_RESOL
 pub use sent_back::{MAX_SHOWN_REASON_BYTES, SentBackNote, shown_reason};
 pub use setting::{DecidingLayer, SettingRefusal, set_rooms};
 pub use share_body::MAX_SHARED_BODY_BYTES;
+pub use spend_journal::{
+    AccountReading, Cumulative, JOURNAL_FILE, RoomAccount, RoomReservation, SpendError,
+};
 pub use store::{Arrival, Delta, Draft, RoomStore, StoreError};
 pub use switch::{RoomMembership, RoomsLayer, RoomsSwitch, SwitchAction, SwitchRefusal};
 pub use sync::{MAX_ROUNDS, RoomSync};
@@ -211,9 +234,15 @@ pub use view::{
     RestoredView, RoomView, SentInviteView, ViewAudience, VoidView, VoidWhy,
 };
 pub use view_approval::{ApprovalsView, FallbackMemberView, WaitView};
+pub use view_attention::FALLBACK_VERSION;
 pub use view_decide::{
     BundleRefView, BundleStateView, BundleView, ConflictStateView, ConflictView, DecidedView,
     DisagreementView, PositionView,
 };
+pub use view_spend::{
+    AcceptedView, Attention, Band, DimensionView, DiscussionStopView, HoldView, LeftView,
+    MemberSpendView, SpendView, StopKind, StopNotice, spend_view, standing_notices, stop_notices,
+};
+pub use wake_window::{WINDOW as WAKE_WINDOW, WakeWindow};
 pub use wire::{ChangedTerms, FallbackRefusal, MAX_BODY_CHUNKS, MAX_BODY_FRAME_BYTES};
 pub use work_tool::{WORK_TOOL_NAME, WorkTool};

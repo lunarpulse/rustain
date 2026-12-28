@@ -814,7 +814,12 @@ pub fn apply_client_event(
         }
         RawEventKind::SystemNotice { level, message } => {
             // The purge-notice (AC7) and other daemon notices arrive here; they
-            // become store notices (Story 21.1 AC6), never transcript rows.
+            // become store notices (Story 21.1 AC6), never transcript rows. An error
+            // ends the turn it was raised for (a request the room refused sends nothing and
+            // no provider frame follows): the status is not left at "Streaming...".
+            if matches!(level, crate::domain::models::NoticeLevel::Error) {
+                state.status = StatusState::Idle;
+            }
             notifications::notify(
                 state,
                 NoticeSource::Daemon,

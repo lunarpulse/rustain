@@ -369,6 +369,9 @@ pub struct ChildRouting {
     /// allowance (when one is configured) and the admitted-operation counter.
     child: Option<String>,
     budget: Option<Arc<ChildSpend>>,
+    /// Story 28.6: the room this child's work is metered against, inherited with its cause
+    /// from the work that spawned it. `None`: not in a room.
+    room: Option<super::room_dispatch::RoomScope>,
     operations: u32,
 }
 
@@ -393,6 +396,7 @@ impl ChildRouting {
             dispatch_gate: None,
             child: None,
             budget: None,
+            room: None,
             operations: 0,
             subject: format!("subagent '{}'", route.role),
             session_id: route.session_id.clone(),
@@ -410,6 +414,13 @@ impl ChildRouting {
         self.child = Some(child.to_owned());
         self.subject = format!("{} attempt {child}", self.subject);
         self.budget = budget;
+        self
+    }
+
+    /// Meter every operation of this child against the room of the work that spawned it: its
+    /// session, and the cause the spawning work had. The room's account is the child's too.
+    pub fn with_room(mut self, room: Option<super::room_dispatch::RoomScope>) -> Self {
+        self.room = room;
         self
     }
 
@@ -493,6 +504,29 @@ impl ChildRouting {
                     &StopCause::Refused("its tool use was not validated for this request"),
                 ));
             }
+            // The room's account first (Story 28.6): a request the room refuses reserves
+            // nothing on the child, and one the child refuses gives the room back its share.
+            let room_grant = match &self.room {
+                Some(scope) => {
+                    let admitted = scope
+                        .dispatch
+                        .admit(
+                            &scope.work,
+                            &super::room_dispatch::serving_id(planned.provider.as_ref()),
+                            &options.model,
+                            (estimated_request_tokens(messages, options) as u64).saturating_mul(3),
+                            u64::from(options.max_tokens),
+                        )
+                        .await;
+                    match admitted {
+                        Ok(grant) => grant,
+                        Err(stop) => {
+                            return Err(self.stop(events, &StopCause::Refused(stop.words())));
+                        }
+                    }
+                }
+                None => None,
+            };
             // The reservation covers the worst case of THIS request on the route
             // that will serve it; a request that does not fit is never sent.
             let reservation = match &self.budget {
@@ -504,6 +538,9 @@ impl ChildRouting {
                 ) {
                     Ok(reservation) => Some(reservation),
                     Err(stop) => {
+                        if let Some(grant) = room_grant {
+                            grant.release();
+                        }
                         return Err(
                             self.stop(events, &StopCause::Allowance(stop.dimension, stop.limit))
                         );
@@ -517,6 +554,7 @@ impl ChildRouting {
             self.operations = self.operations.saturating_add(1);
             let mut receipt = self.receipt(planned, &options.model);
             receipt.reservation = reservation;
+            receipt.room = room_grant;
             #[cfg(feature = "local-engage")]
             if let Some(gate) = &self.dispatch_gate
                 && !gate()
@@ -600,6 +638,7 @@ impl ChildRouting {
             unproved: false,
             pending: self.pending.clone(),
             reservation: None,
+            room: None,
             child: self.child.as_ref().map(|child_id| ChildAttribution {
                 child_id: child_id.clone(),
                 operation: self.operations,
@@ -716,6 +755,8 @@ pub struct AttemptReceipt {
     pending: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>,
     /// Story 23.7: the operation's reserved worst case; settled with the row.
     reservation: Option<Reservation>,
+    /// Story 28.6: the same operation's share of the room's account, settled with the row.
+    room: Option<super::room_dispatch::RoomGrant>,
     child: Option<ChildAttribution>,
     span: Option<AttemptSpan>,
 }
@@ -841,10 +882,13 @@ impl AttemptReceipt {
         let entry = self.entry();
         // The allowance is settled with the row: measured counters when proved,
         // else the whole reservation (unknown usage is never free).
+        let measured =
+            (entry.provenance == Some(UsageProvenance::Observed)).then_some(&entry.usage);
         if let Some(mut reservation) = self.reservation.take() {
-            let measured =
-                (entry.provenance == Some(UsageProvenance::Observed)).then_some(&entry.usage);
             reservation.settle(measured);
+        }
+        if let Some(grant) = self.room.take() {
+            grant.settle(measured);
         }
         let Some(ledger) = self.ledger.take() else {
             if let Some(span) = span {
@@ -2053,6 +2097,7 @@ mod turn_tests {
             unproved: false,
             pending: Arc::default(),
             reservation: None,
+            room: None,
             child: None,
             span: AttemptSpan::start(recorder.clone(), trace_id.to_owned(), "sess"),
         }

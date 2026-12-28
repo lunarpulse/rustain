@@ -16,7 +16,7 @@ use crate::adapters::shared_room::{
 };
 
 /// The call-fallback profile.
-const FIRST_VERSION: u16 = 7;
+const FIRST_VERSION: u16 = crate::adapters::shared_room::FALLBACK_VERSION;
 
 /// One ordinary wait of another member that the creator's writer may review.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +46,9 @@ fn someone_opted_in(view: &RoomView) -> bool {
 
 /// The one-line note of a member's row, when the room has the fallback.
 pub(super) fn member_note(view: &RoomView, member: &MemberView) -> Option<String> {
-    if view.version < FIRST_VERSION || member.creator {
+    // A member that left or was removed has no calls to keep or to answer, and its row has
+    // the words of how it ended to say instead.
+    if view.version < FIRST_VERSION || member.creator || member.state != MemberStateView::Current {
         return None;
     }
     let on = view
@@ -120,26 +122,11 @@ impl RoomDoor {
         let Room::In(view) = &self.room else {
             return Vec::new();
         };
-        let creates = current(view).any(|member| member.creator && member.peer == view.you);
-        if !self.writer
-            || !creates
-            || view.version < FIRST_VERSION
-            || !view.approvals.deadlock_eligible
-        {
+        if !self.writer {
             return Vec::new();
         }
-        view.approvals
-            .waits
-            .iter()
-            .filter(|wait| {
-                wait.class == WaitClass::Ordinary && !wait.applied && wait.owner != view.you
-            })
-            .filter(|wait| {
-                view.approvals
-                    .members
-                    .iter()
-                    .any(|setting| setting.peer == wait.owner && setting.on)
-            })
+        view.fallback_review()
+            .into_iter()
             .filter_map(|wait| {
                 let owner = current(view).find(|member| member.peer == wait.owner)?;
                 Some(FallbackWait {

@@ -11,7 +11,7 @@ use ratatui::widgets::{Block, Borders, Clear, Widget};
 
 use super::form::{Field, Form};
 use super::lifecycle;
-use super::words::{budget_words, inert, withdrawn_words, wrap, wrap_hanging};
+use super::words::{inert, withdrawn_words, wrap, wrap_hanging};
 use super::work;
 use super::{Notice, Room, RoomDoor};
 use crate::adapters::shared_room::{
@@ -83,6 +83,9 @@ pub(super) fn invite_again(view: &RoomView, selected: usize) -> Option<PeerId> {
 pub(super) fn sheet(door: &RoomDoor, keys: &KeyHints, width: usize, height: usize) -> Sheet {
     if let Some(form) = &door.item_form {
         return door.item_form_sheet(form, keys, width);
+    }
+    if let Some(form) = &door.limit_form {
+        return door.limit_form_sheet(form, keys, width);
     }
     if let Some(form) = &door.form {
         return form_sheet(form, keys, width, height);
@@ -539,6 +542,11 @@ fn member_row_text(view: &RoomView, member: &MemberView, marker: &str) -> String
     if let Some(note) = super::fallback::member_note(view, member) {
         notes.push(note);
     }
+    if member.state == MemberStateView::Current
+        && let Some(note) = super::spend::member_note(view, &member.peer)
+    {
+        notes.push(note);
+    }
     match member.state {
         MemberStateView::Current => {}
         MemberStateView::Left => notes.push("left the room".to_owned()),
@@ -676,7 +684,7 @@ fn room_sheet(
     if let Some(notice) = &door.notice {
         body.extend(wrap(&notice_text(notice), width));
     }
-    body.push(budget_line(view));
+    body.extend(super::spend::spend_rows(view, width));
     if !door.work_open {
         body.extend(work);
     }
@@ -886,6 +894,8 @@ fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool)
     if door.items_known(view) {
         if door.releasable(view).is_some() {
             actions.push((RoomCmd::Release, "Release"));
+        } else if let Some(label) = door.stop_release_label(view) {
+            actions.push((RoomCmd::Release, label));
         }
         if door.work_open && lifecycle::you_create(view) {
             actions.push((RoomCmd::Mediator, "Mediator of item"));
@@ -901,6 +911,9 @@ fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool)
         if door.can_post_items() {
             actions.push((RoomCmd::PostItem, "Post item"));
         }
+    }
+    if !read_only && super::spend::limits_known(view) {
+        actions.push((RoomCmd::Limit, "Your limit"));
     }
     if !read_only {
         actions.push((RoomCmd::Actions, "Actions"));
@@ -942,14 +955,6 @@ pub(super) fn removable(view: &RoomView, selected: usize) -> Option<PeerId> {
         }
         _ => None,
     }
-}
-
-/// The spend line: nobody has reported spend in this version of the room.
-fn budget_line(view: &RoomView) -> String {
-    format!(
-        "Spend  unknown of {} budget  (no report yet)",
-        budget_words(&view.budget)
-    )
 }
 
 /// Set-up events: who joined, who was invited, and joins that were refused.
@@ -1126,14 +1131,14 @@ fn form_sheet(form: &Form, keys: &KeyHints, width: usize, height: usize) -> Shee
         body.extend(wrap(
             "You will be the creator, and your agent the mediator. Nobody else sees the room \
              until they accept. Each invited operator sees what you wrote above, sets their own \
-             limit, and accepts or declines. Everyone in the room sees each limit and each \
-             member's spend.",
+             limit, and accepts or declines. Everyone in the room sees your limit, your spend \
+             and the fallback setting.",
             width,
         ));
     } else {
         body.extend(wrap(
             "You will be the creator. Nobody else sees the room until they accept. Everyone in \
-             the room sees each limit and each member's spend.",
+             the room sees your limit, your spend and the fallback setting.",
             width,
         ));
     }

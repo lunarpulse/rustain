@@ -40,6 +40,9 @@ pub fn row_id(key: &RosterKey) -> String {
     match key {
         RosterKey::Local { agent_id } => agent_id.as_str().to_owned(),
         RosterKey::Remote { peer, .. } => format!("peer:{peer}"),
+        RosterKey::Room { room, entry, kind } => {
+            format!("room:{}:{}:{}", kind.token(), room, entry)
+        }
     }
 }
 
@@ -193,6 +196,7 @@ fn what_it_is(target: &TargetRef) -> &'static str {
         TargetRef::Decision { .. } => "asks for your decision",
         TargetRef::Child { .. } => "needs you",
         TargetRef::Conversation { .. } => "is paired",
+        TargetRef::Room { .. } => "waits for you in a room",
     }
 }
 
@@ -475,6 +479,23 @@ fn show(state: &mut TuiState, pending: Pending, detail: RosterDetail) {
                 _ => crate::adapters::tui::conversation_ui::open(state, &alias),
             }
         }
+        RosterDetail::Room { .. } => {
+            // The exact card of the item the daemon just confirmed still waits; it is brought
+            // in front, and no other card is opened in its place.
+            let opened = match &pending.target {
+                TargetRef::Room { entry, kind, .. } => {
+                    crate::adapters::tui::decision_queue::open_room_item(state, *kind, entry)
+                }
+                _ => false,
+            };
+            if !opened {
+                notifications::info(
+                    state,
+                    NoticeSource::Peer,
+                    "That room item is no longer waiting. Nothing was opened.",
+                );
+            }
+        }
         RosterDetail::Decision { .. } => {
             let opened = match &pending.target {
                 TargetRef::Decision {
@@ -525,6 +546,7 @@ pub(crate) mod fixtures {
             reason: None,
             spend: None,
             waiting_since: None,
+            in_room: None,
             stale: false,
             targets: Vec::new(),
             open: None,
@@ -857,5 +879,106 @@ mod tests {
         );
         assert!(apply_view(&mut attached, roster));
         assert_eq!(attached.roster.targets().len(), 2);
+    }
+
+    /// Story 28.6 unit 7: a room item opens its own card, exactly, and a card of another entry is
+    /// never opened in its place.
+    #[test]
+    fn story28_6_a_room_item_brings_its_exact_card_in_front_and_never_a_replacement() {
+        use crate::adapters::shared_room::EntryHash;
+        use crate::adapters::tui::decision_queue::room_proposal::{
+            RoomProposalPayload, proposal_key,
+        };
+        use crate::adapters::tui::decision_queue::{
+            Arrival, DecisionDraft, DecisionKind, DecisionSubject, focused_key, raise,
+        };
+        use crate::adapters::tui::room_door::ProposalFacts;
+        use crate::domain::models::roster::{
+            RoomItemFact, RoomRosterFacts, RoomTargetKind, RosterProjection, ScopedRosterEvent,
+            SourceFacts,
+        };
+        let hash = |n: u8| EntryHash::parse(&format!("{n:02x}").repeat(32)).unwrap();
+        let card = |state: &mut TuiState, n: u8| {
+            let facts = ProposalFacts {
+                entry: hash(n),
+                mediator: "m".to_owned(),
+                text: "close".to_owned(),
+                opened: "now".to_owned(),
+                item: Some(hash(9)),
+            };
+            let draft = DecisionDraft::new(DecisionKind::RoomProposal, "")
+                .source(proposal_key(&hash(n)).source)
+                .subject(DecisionSubject::RoomProposal(Box::new(
+                    RoomProposalPayload { facts },
+                )));
+            let _ = raise(state, draft, Arrival::Accumulate);
+        };
+        let mut projection = RosterProjection::new();
+        projection.apply(ScopedRosterEvent {
+            watermark: 1,
+            facts: SourceFacts::Rooms(RoomRosterFacts {
+                items: vec![RoomItemFact {
+                    room: "r".to_owned(),
+                    room_name: "docs".to_owned(),
+                    kind: RoomTargetKind::CloseProposal,
+                    entry: hash(2).to_hex(),
+                    label: "close a discussion".to_owned(),
+                    since: Some(5),
+                    generation: 1,
+                }],
+                mates: Vec::new(),
+            }),
+        });
+        let mut state = TuiState::new(80, 24);
+        state.roster.set_attached();
+        assert!(apply_view(&mut state, projection.view(1, 1)));
+        assert_eq!(
+            crate::adapters::tui::mission_control::attention::count(&state),
+            1,
+            "the room item is one thing that needs the operator"
+        );
+        let answer = |state: &mut TuiState| {
+            let request = state.roster.next_request;
+            on_result(
+                state,
+                request,
+                RosterOutcome::Opened {
+                    target: TargetRef::Room {
+                        room: "r".to_owned(),
+                        entry: hash(2).to_hex(),
+                        kind: RoomTargetKind::CloseProposal,
+                    }
+                    .key(),
+                    detail: RosterDetail::Room {
+                        room_name: "docs".to_owned(),
+                    },
+                },
+            );
+        };
+        // Only a replacement's card is queued: the item opens nothing, and says so.
+        card(&mut state, 3);
+        assert!(jump_wrapping(&mut state));
+        assert!(matches!(
+            state.roster.take_outbox().as_slice(),
+            [ClientFrame::Roster {
+                action: RosterRequest::Open {
+                    target: TargetRef::Room { .. },
+                    generation: Some(1)
+                },
+                ..
+            }]
+        ));
+        answer(&mut state);
+        assert_eq!(focused_key(&state), None);
+        assert_eq!(toasts(&state, "no longer waiting"), 1);
+        // Its own card is queued: Enter on the row brings exactly that one in front.
+        card(&mut state, 2);
+        let row = state.roster.view().unwrap().rows.as_ref().unwrap()[0]
+            .key
+            .clone();
+        open_row(&mut state, &row_id(&row));
+        assert_eq!(state.roster.take_outbox().len(), 1);
+        answer(&mut state);
+        assert_eq!(focused_key(&state), Some(proposal_key(&hash(2))));
     }
 }

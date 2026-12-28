@@ -121,6 +121,53 @@ pub(super) fn scan(rooms_dir: &Path, session: &str) -> Result<Option<RoomId>, St
     Ok(None)
 }
 
+/// Like [`scan`], for a host that answers it on every provider request. `known` holds, per
+/// room, the session last read from it. A room that cannot be read now fails the question
+/// only for a session that may be bound to it: the one `known` names there, or any session
+/// when the room was never read. Every readable room refreshes `known`.
+pub(super) fn scan_known(
+    rooms_dir: &Path,
+    session: &str,
+    known: &mut std::collections::HashMap<RoomId, String>,
+) -> Result<Option<RoomId>, StoreError> {
+    let mut unsure: Option<StoreError> = None;
+    for entry in std::fs::read_dir(rooms_dir).map_err(io("listing the rooms"))? {
+        let entry = entry.map_err(io("listing the rooms"))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(room) = RoomId::parse(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        let read = entry
+            .metadata()
+            .map_err(io("reading a room directory"))
+            .and_then(|meta| judge(&path, &meta, true))
+            .and_then(|()| read_local(&path));
+        match read {
+            Ok(state) => {
+                if state.session == session {
+                    known.insert(room, state.session);
+                    return Ok(Some(room));
+                }
+                known.insert(room, state.session);
+            }
+            Err(error) => match known.get(&room) {
+                Some(held) if held == session => return Err(error),
+                Some(_) => {}
+                None => {
+                    unsure.get_or_insert(error);
+                }
+            },
+        }
+    }
+    unsure.map_or(Ok(None), Err)
+}
+
 /// The room `session` is bound to in `data_dir`, if any. Binding appears atomically with its
 /// room, so this needs no lock.
 ///
@@ -134,4 +181,18 @@ pub fn bound_room(data_dir: &Path, session: &str) -> Result<Option<RoomId>, Stor
         return Ok(None);
     }
     scan(&rooms, session)
+}
+
+/// [`bound_room`] for the provider gate: see [`scan_known`].
+pub(super) fn bound_room_known(
+    data_dir: &Path,
+    session: &str,
+    known: &mut std::collections::HashMap<RoomId, String>,
+) -> Result<Option<RoomId>, StoreError> {
+    check_session(session)?;
+    let rooms = data_dir.join(ROOMS_DIR);
+    if !check_dir_opt(&rooms)? {
+        return Ok(None);
+    }
+    scan_known(&rooms, session, known)
 }

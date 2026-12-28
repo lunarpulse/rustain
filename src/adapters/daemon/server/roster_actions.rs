@@ -75,7 +75,8 @@ impl AttachServer {
             return refused(NOT_WRITER_WORDS);
         }
         // The roster is read again now, so the act is judged against what is true, not against
-        // what the last frame said.
+        // what the last frame said. A room is read from its record, not from the last gather.
+        self.roster.forget_rooms();
         self.refresh_roster().await;
         #[cfg(test)]
         {
@@ -102,34 +103,49 @@ impl AttachServer {
             return RosterOutcome::Stale;
         }
         let key = target.key();
-        let detail = match &target {
-            TargetRef::Child { agent_id, attempt } => {
-                match self.child_page(agent_id, attempt.as_deref()).await {
-                    Some(page) => RosterDetail::Child { page },
-                    None => return RosterOutcome::Stale,
+        let detail =
+            match &target {
+                TargetRef::Child { agent_id, attempt } => {
+                    match self.child_page(agent_id, attempt.as_deref()).await {
+                        Some(page) => RosterDetail::Child { page },
+                        None => return RosterOutcome::Stale,
+                    }
                 }
-            }
-            TargetRef::Thread { peer, .. }
-            | TargetRef::Held { peer, .. }
-            | TargetRef::Conversation { peer } => match self.paired_alias(peer).await {
-                Some(alias) => RosterDetail::Thread { alias },
-                None => return RosterOutcome::Stale,
-            },
-            TargetRef::Decision {
-                request_id,
-                offer_id,
-            } => match self.roster.offer(request_id, offer_id, conn_id) {
-                Some(offer) => RosterDetail::Decision {
-                    text: offer.text.expose().to_owned(),
-                    choices: offer
-                        .choices
-                        .iter()
-                        .map(|choice| (choice.id.clone(), choice.label.clone()))
-                        .collect(),
+                TargetRef::Thread { peer, .. }
+                | TargetRef::Held { peer, .. }
+                | TargetRef::Conversation { peer } => match self.paired_alias(peer).await {
+                    Some(alias) => RosterDetail::Thread { alias },
+                    None => return RosterOutcome::Stale,
                 },
-                None => return RosterOutcome::Stale,
-            },
-        };
+                TargetRef::Decision {
+                    request_id,
+                    offer_id,
+                } => match self.roster.offer(request_id, offer_id, conn_id) {
+                    Some(offer) => RosterDetail::Decision {
+                        text: offer.text.expose().to_owned(),
+                        choices: offer
+                            .choices
+                            .iter()
+                            .map(|choice| (choice.id.clone(), choice.label.clone()))
+                            .collect(),
+                    },
+                    None => return RosterOutcome::Stale,
+                },
+                // The room's own record is asked once more, after the roster agreed: the item must
+                // still wait for this operator in this role, or nothing opens (a replacement is
+                // another item and is never opened in its place).
+                TargetRef::Room { room, entry, kind } => {
+                    let facts = self.roster_rooms(true).await;
+                    match facts.items.iter().find(|item| {
+                        item.room == *room && item.entry == *entry && item.kind == *kind
+                    }) {
+                        Some(item) => RosterDetail::Room {
+                            room_name: item.room_name.clone(),
+                        },
+                        None => return RosterOutcome::Stale,
+                    }
+                }
+            };
         // The final check, immediately before the detail leaves.
         if !self.writer_lease_live(conn_id) {
             return refused(NOT_WRITER_WORDS);

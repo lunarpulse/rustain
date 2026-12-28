@@ -35,6 +35,7 @@ use crate::adapters::tui::room_door::{
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::text_geometry as geom;
 use crate::adapters::tui::theme::Theme;
+use crate::domain::models::roster::RoomTargetKind;
 
 /// Narrower than this the cards keep every consequence word and drop the explanations.
 const COMPACT_BELOW: usize = 70;
@@ -162,6 +163,67 @@ pub fn invite_key(invite: &EntryHash) -> DecisionKey {
         source: format!("room-invite:{}", invite.to_hex()),
         conversation_id: None,
     }
+}
+
+/// The cards that may stand for the room item `kind`/`entry` of the operator roster, as the
+/// roster names it: the exact hash (a conflict is two, `a:b`), or the call's id for an own
+/// approval. Nothing that does not parse names a card.
+fn room_item_keys(kind: RoomTargetKind, entry: &str) -> Vec<DecisionKey> {
+    let hash = |text: &str| EntryHash::parse(text).ok();
+    match kind {
+        RoomTargetKind::OwnApproval => [DecisionKind::Permission, DecisionKind::Consent]
+            .into_iter()
+            .map(|kind| DecisionKey {
+                kind,
+                source: entry.to_owned(),
+                conversation_id: None,
+            })
+            .collect(),
+        RoomTargetKind::Bundle => hash(entry)
+            .map(|entry| super::room_cards::bundle_key(&entry))
+            .into_iter()
+            .collect(),
+        RoomTargetKind::Conflict => entry
+            .split_once(':')
+            .and_then(|(a, b)| Some((hash(a)?, hash(b)?)))
+            .map(|(a, b)| super::room_cards::conflict_key(&a, &b))
+            .into_iter()
+            .collect(),
+        RoomTargetKind::Disagreement => hash(entry)
+            .map(|item| super::room_cards::disagreement_key(&item))
+            .into_iter()
+            .collect(),
+        RoomTargetKind::Fallback => hash(entry)
+            .map(|wait| super::room_fallback::wait_key(&wait))
+            .into_iter()
+            .collect(),
+        RoomTargetKind::CloseProposal => hash(entry)
+            .map(|entry| super::room_proposal::proposal_key(&entry))
+            .into_iter()
+            .collect(),
+        RoomTargetKind::Invite => hash(entry)
+            .map(|invite| invite_key(&invite))
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Bring in front the one card the operator roster's room item names, and no other: `false`
+/// when that card is not queued (the item was answered, replaced or never reached this client),
+/// in which case nothing is focused.
+pub fn open_room_item(state: &mut TuiState, kind: RoomTargetKind, entry: &str) -> bool {
+    let Some(key) = room_item_keys(kind, entry)
+        .into_iter()
+        .find(|key| state.decisions.contains_key(key))
+    else {
+        return false;
+    };
+    if let Some(item) = state.decisions.item_mut(&key) {
+        item.deferred = false;
+    }
+    crate::adapters::tui::presentation::reducer::focus_decision(state, key);
+    state.needs_redraw = true;
+    true
 }
 
 pub(super) fn key_command(context: Context, command: RoomCmd) -> String {

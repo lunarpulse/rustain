@@ -92,6 +92,7 @@ fn room(you: u8, coop: bool) -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 

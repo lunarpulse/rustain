@@ -302,3 +302,192 @@ async fn story26_5_a_failed_attempts_page_is_that_attempts_and_settles_only_it()
         RosterOutcome::Stale
     );
 }
+
+use crate::domain::models::roster::{RoomItemFact, RoomRosterFacts, RoomTargetKind};
+
+fn room_item(kind: RoomTargetKind, entry: &str) -> RoomItemFact {
+    RoomItemFact {
+        room: "room-1".to_owned(),
+        room_name: "docs".to_owned(),
+        kind,
+        entry: entry.to_owned(),
+        label: "an item".to_owned(),
+        since: None,
+        generation: 1,
+    }
+}
+
+fn room_ref(kind: RoomTargetKind, entry: &str) -> TargetRef {
+    TargetRef::Room {
+        room: "room-1".to_owned(),
+        entry: entry.to_owned(),
+        kind,
+    }
+}
+
+fn open_room(kind: RoomTargetKind, entry: &str, generation: Option<u64>) -> RosterRequest {
+    RosterRequest::Open {
+        target: room_ref(kind, entry),
+        generation,
+    }
+}
+
+/// Story 28.6 unit 7: a room item is judged where it takes effect. Only the lease holder is shown
+/// it; a replaced or answered item is stale and nothing opens in its place; a mirror is told the
+/// count and no key, label or target.
+#[tokio::test]
+async fn story28_6_a_room_item_opens_only_for_the_writer_and_only_while_it_still_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = bare_server(dir.path());
+    let mut writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    let mut mirror = attach(
+        &server,
+        2,
+        AttachMode::ReadOnly,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    let mut peer = attach(&server, 3, AttachMode::ReadOnly, ConnectionTier::Peer).await;
+    server.hold_writer_lease_for_test(1);
+    let waits = |items: Vec<RoomItemFact>| {
+        *server.roster.rooms_in_test.lock() = Some(RoomRosterFacts {
+            items,
+            mates: Vec::new(),
+        });
+    };
+    // Bundle 1 and an invite wait, given in the wrong order on purpose.
+    waits(vec![
+        room_item(RoomTargetKind::Invite, "inv"),
+        room_item(RoomTargetKind::Bundle, "b1"),
+    ]);
+    server.refresh_roster().await;
+    let view = next_roster(&mut writer);
+    let targets = view.targets.expect("a writer is sent targets");
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.target.clone())
+            .collect::<Vec<_>>(),
+        [
+            room_ref(RoomTargetKind::Bundle, "b1"),
+            room_ref(RoomTargetKind::Invite, "inv")
+        ],
+        "the bundle comes before the invite whatever order they were gathered in"
+    );
+    assert_eq!(view.tally.needs_you, 2);
+    let told = next_roster(&mut mirror);
+    assert_eq!(told.tally.needs_you, 2);
+    assert!(
+        told.rows.is_none() && told.targets.is_none(),
+        "a mirror is told the count only"
+    );
+    assert!(matches!(
+        peer.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    let generation = targets[0].generation;
+    let opened = server
+        .roster_action(1, open_room(RoomTargetKind::Bundle, "b1", Some(generation)))
+        .await;
+    assert_eq!(
+        opened,
+        RosterOutcome::Opened {
+            target: room_ref(RoomTargetKind::Bundle, "b1").key(),
+            detail: RosterDetail::Room {
+                room_name: "docs".to_owned()
+            }
+        }
+    );
+    // A mirror and a peer are refused, whatever they name.
+    for conn in [2, 3] {
+        let outcome = server
+            .roster_action(
+                conn,
+                open_room(RoomTargetKind::Bundle, "b1", Some(generation)),
+            )
+            .await;
+        assert!(
+            matches!(outcome, RosterOutcome::Refused { .. }),
+            "connection {conn}: {outcome:?}"
+        );
+    }
+    // The bundle is replaced by a revision: the old one names nothing, and the new one is its
+    // own target, never reached by the old selection.
+    waits(vec![room_item(RoomTargetKind::Bundle, "b2")]);
+    assert_eq!(
+        server
+            .roster_action(1, open_room(RoomTargetKind::Bundle, "b1", Some(generation)))
+            .await,
+        RosterOutcome::Stale
+    );
+    assert!(matches!(
+        server
+            .roster_action(1, open_room(RoomTargetKind::Bundle, "b2", None))
+            .await,
+        RosterOutcome::Opened { .. }
+    ));
+    // The right entry under another kind is not that item.
+    assert_eq!(
+        server
+            .roster_action(1, open_room(RoomTargetKind::Conflict, "b2", None))
+            .await,
+        RosterOutcome::Stale
+    );
+    // The writer lease moves: nothing opens.
+    server.lose_writer_lease_for_test(1);
+    assert!(matches!(
+        server
+            .roster_action(1, open_room(RoomTargetKind::Bundle, "b2", None))
+            .await,
+        RosterOutcome::Refused { .. }
+    ));
+}
+
+/// The room's record is read once more where the item opens: an item that was replaced after the
+/// roster agreed (the request is held between the two reads) is stale, and the replacement is
+/// not opened in its place.
+#[tokio::test]
+async fn story28_6_a_room_item_replaced_while_the_request_was_held_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(bare_server(dir.path()));
+    let _writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.hold_writer_lease_for_test(1);
+    let waits = |items: Vec<RoomItemFact>| {
+        *server.roster.rooms_in_test.lock() = Some(RoomRosterFacts {
+            items,
+            mates: Vec::new(),
+        });
+    };
+    waits(vec![room_item(RoomTargetKind::Bundle, "b1")]);
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    *server.roster.gate.lock() = Some(Arc::clone(&gate));
+    let held = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .roster_action(1, open_room(RoomTargetKind::Bundle, "b1", None))
+                .await
+        })
+    };
+    // The request has passed the roster's own agreement and waits.
+    gate.wait().await;
+    waits(vec![room_item(RoomTargetKind::Bundle, "b2")]);
+    gate.wait().await;
+    assert_eq!(
+        held.await.expect("the held request ran"),
+        RosterOutcome::Stale
+    );
+}

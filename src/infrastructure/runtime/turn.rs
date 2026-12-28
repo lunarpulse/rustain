@@ -1610,7 +1610,11 @@ async fn run_turn_body(
                     );
                 }
                 span.start();
-                let opened = dispatch.stream_completion(call_messages, call_options);
+                // A turn started from a room is admitted against the room's allowance at the
+                // one place the stream is opened (Story 28.6); outside a room this is the
+                // plain call.
+                let opened =
+                    super::room_dispatch::open(dispatch.as_ref(), call_messages, call_options);
                 let stream = match &carried {
                     Some(carried) => {
                         crate::adapters::provider::request_evidence::scope(carried.sink(), opened)
@@ -2833,7 +2837,12 @@ async fn run_turn_body(
                 }
             }
             Ok(Err(e)) => {
-                if let Some(plan) = &plan {
+                // A request the room refused is not a provider failure: no replacement is
+                // tried (it would be refused for the same reason) and the turn ends with the
+                // sentence that says nothing was sent.
+                if !matches!(e, crate::domain::errors::ProviderError::RoomRefused(_))
+                    && let Some(plan) = &plan
+                {
                     // The attempt is settled (ledger row, span, limits). Only now may
                     // the next permitted candidate be considered; the loop top
                     // rechecks cancellation and every limit before it is admitted.

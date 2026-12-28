@@ -63,6 +63,8 @@ pub(crate) use roster_status::read_status_policy;
 mod roster_compose;
 #[cfg(all(unix, feature = "p2p"))]
 mod roster_dispatch;
+#[cfg(unix)]
+mod roster_room;
 pub mod roster_wire;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_compose;

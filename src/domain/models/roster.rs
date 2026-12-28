@@ -40,6 +40,62 @@ pub enum RosterKey {
         peer: String,
         incarnation: Option<u64>,
     },
+    /// One actionable item of a shared room (Story 28.6): its own row, so the item is counted
+    /// and jumped to once and an agent's row is never moved by it.
+    Room {
+        room: String,
+        entry: String,
+        /// On the wire `item`: `kind` is the tag of the enum.
+        #[serde(rename = "item")]
+        kind: RoomTargetKind,
+    },
+}
+
+/// What a room item is, in the order the operator's attention goes to them: an approval of the
+/// operator's own agent first, an invite last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoomTargetKind {
+    /// A call of this operator's own agent waits for its approval (`entry` is the call's id).
+    OwnApproval,
+    Bundle,
+    Conflict,
+    Disagreement,
+    /// The creator may answer a member's waiting call.
+    Fallback,
+    /// A mediator proposes closing a discussion this operator opened.
+    CloseProposal,
+    Invite,
+}
+
+impl RoomTargetKind {
+    /// The word a row says of this kind.
+    #[must_use]
+    pub const fn status(self) -> &'static str {
+        match self {
+            Self::OwnApproval => "your agent waits for approval",
+            Self::Bundle => "bundle to decide",
+            Self::Conflict => "conflict to decide",
+            Self::Disagreement => "disagreement to decide",
+            Self::Fallback => "a member's call waits for you",
+            Self::CloseProposal => "close this discussion?",
+            Self::Invite => "room invite",
+        }
+    }
+
+    /// A short token for keys and row ids.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::OwnApproval => "approval",
+            Self::Bundle => "bundle",
+            Self::Conflict => "conflict",
+            Self::Disagreement => "disagreement",
+            Self::Fallback => "fallback",
+            Self::CloseProposal => "proposal",
+            Self::Invite => "invite",
+        }
+    }
 }
 
 /// The stable identity of one thing to act on. It does not change when rows reorder.
@@ -68,6 +124,16 @@ pub enum TargetRef {
     /// A paired peer's conversation, opened from its row when nothing in it waits for the
     /// operator.
     Conversation { peer: String },
+    /// One item of a shared room that waits for this operator: opened as the room's own card.
+    /// `entry` names the exact thing (a hash; for an own approval, the call's id), so a
+    /// replacement is another target.
+    Room {
+        room: String,
+        entry: String,
+        /// On the wire `item`: `kind` is the tag of the enum.
+        #[serde(rename = "item")]
+        kind: RoomTargetKind,
+    },
 }
 
 /// One part of a key, length first, so no two different part lists make the same key text
@@ -92,6 +158,9 @@ impl TargetRef {
                 offer_id,
             } => format!("offer|{}|{}", part(request_id), part(offer_id)),
             Self::Conversation { peer } => format!("talk|{}", part(peer)),
+            Self::Room { room, entry, kind } => {
+                format!("room|{}|{}|{}", kind.token(), part(room), part(entry))
+            }
         })
     }
 }
@@ -137,6 +206,10 @@ pub struct RosterRow {
     pub reason: Option<String>,
     pub spend: Option<String>,
     pub waiting_since: Option<i64>,
+    /// The name of the shared room a paired peer's agent is a member of (no row of its own:
+    /// the row only says it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_room: Option<String>,
     /// A remote report no fresh subscription confirms: labelled history, asks for nothing.
     pub stale: bool,
     /// The targets this agent owns, in jump order. Empty when nothing is actionable.
@@ -274,6 +347,49 @@ pub struct OfferFact {
     pub generation: u64,
 }
 
+/// One item of a shared room that waits for this operator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomItemFact {
+    pub room: String,
+    pub room_name: String,
+    pub kind: RoomTargetKind,
+    pub entry: String,
+    /// What it is, in words the room's members cannot make look like this program's own.
+    pub label: String,
+    pub since: Option<i64>,
+    pub generation: u64,
+}
+
+/// The strongest thing the room says of a member's agent (the order of the room page's own
+/// list: its limit, an approval nobody answers, a held wake, a naming, work, nothing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomMateState {
+    AtLimit,
+    /// A call of its agent waits for its operator, who has not answered.
+    WaitingOnApproval,
+    HeldWakeLimit,
+    Named,
+    /// Its agent holds an item (`#09cc`) and has not contributed.
+    Working(Option<String>),
+    Quiet,
+}
+
+/// A member of a shared room that is also a paired peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomMate {
+    pub peer: String,
+    pub room_name: String,
+    pub state: RoomMateState,
+}
+
+/// What shared rooms contribute to the roster: the items that wait for this operator, and
+/// which paired peers are in a room with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomRosterFacts {
+    pub items: Vec<RoomItemFact>,
+    pub mates: Vec<RoomMate>,
+}
+
 /// The facts of one source, replacing whatever that source held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceFacts {
@@ -283,6 +399,7 @@ pub enum SourceFacts {
     Asks(Vec<AskFact>),
     Held(Vec<HeldFact>),
     Offers(Vec<OfferFact>),
+    Rooms(RoomRosterFacts),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -293,6 +410,7 @@ enum Slot {
     Asks,
     Held,
     Offers,
+    Rooms,
 }
 
 impl SourceFacts {
@@ -304,6 +422,7 @@ impl SourceFacts {
             Self::Asks(_) => Slot::Asks,
             Self::Held(_) => Slot::Held,
             Self::Offers(_) => Slot::Offers,
+            Self::Rooms(_) => Slot::Rooms,
         }
     }
 }
@@ -336,6 +455,7 @@ struct Facts {
     asks: Vec<AskFact>,
     held: Vec<HeldFact>,
     offers: Vec<OfferFact>,
+    rooms: RoomRosterFacts,
 }
 
 /// The join. Holds each source's last facts and the rows built from them.
@@ -346,6 +466,15 @@ pub struct RosterProjection {
     rows: Vec<RosterRow>,
     targets: Vec<RosterTarget>,
     tally: RosterTally,
+}
+
+/// Where a row stands among the others of its group: the items of a room first, in the order of
+/// their kinds (the operator's attention order); every other row keeps the group's own order.
+fn room_rank(key: &RosterKey) -> u8 {
+    match key {
+        RosterKey::Room { kind, .. } => *kind as u8,
+        _ => u8::MAX,
+    }
 }
 
 fn group_rank(group: RosterGroup) -> u8 {
@@ -383,6 +512,7 @@ impl RosterProjection {
             SourceFacts::Asks(facts) => self.facts.asks = facts,
             SourceFacts::Held(facts) => self.facts.held = facts,
             SourceFacts::Offers(facts) => self.facts.offers = facts,
+            SourceFacts::Rooms(facts) => self.facts.rooms = facts,
         }
         let (rows, targets, tally) = self.build();
         if rows == self.rows && targets == self.targets && tally == self.tally {
@@ -437,15 +567,20 @@ impl RosterProjection {
         for pair in &self.facts.pairs {
             built.push(self.remote_row(pair));
         }
+        for item in &self.facts.rooms.items {
+            built.push(room_row(item));
+        }
         built.sort_by(|(a, _), (b, _)| {
             (
                 group_rank(a.group),
+                room_rank(&a.key),
                 a.waiting_since.is_none(),
                 a.waiting_since,
                 &a.key,
             )
                 .cmp(&(
                     group_rank(b.group),
+                    room_rank(&b.key),
                     b.waiting_since.is_none(),
                     b.waiting_since,
                     &b.key,
@@ -592,6 +727,31 @@ impl RosterProjection {
             Some(offer) => offer.summary.clone(),
             None => word,
         };
+        // The room knows more than the pairing report about an agent that is in it: an approval
+        // nobody answers puts it under WAITING ON SOMEONE ELSE, held work under WORKING. It is
+        // the room's word, so it never counts for NEEDS YOU and never overrides an unreachable
+        // host.
+        let mate = self
+            .facts
+            .rooms
+            .mates
+            .iter()
+            .find(|mate| mate.peer == pair.peer);
+        let (group, word) = match mate.map(|mate| &mate.state) {
+            Some(_) if stale => (group, word),
+            Some(RoomMateState::WaitingOnApproval) => (
+                RosterGroup::Waiting,
+                "in room: waiting on approval, operator not answering".to_owned(),
+            ),
+            Some(RoomMateState::Working(item)) if group != RosterGroup::Waiting => (
+                RosterGroup::Working,
+                match item {
+                    Some(item) => format!("in room: working on {item}"),
+                    None => "in room: working".to_owned(),
+                },
+            ),
+            _ => (group, word),
+        };
         // Only a real target moves a remote agent under NEEDS YOU; its reported word never does.
         let group = if owned.is_empty() {
             group
@@ -608,6 +768,7 @@ impl RosterProjection {
             spend,
             waiting_since,
             stale,
+            in_room: mate.map(|mate| mate.room_name.clone()),
             targets: owned.iter().map(|target| target.key.clone()).collect(),
             open: Some(owned.first().map_or_else(
                 || TargetRef::Conversation {
@@ -655,6 +816,50 @@ fn target_of(
         label: label.to_owned(),
         since,
         generation,
+    }
+}
+
+/// The row of one room item: always under NEEDS YOU, owning exactly its one target.
+fn room_row(item: &RoomItemFact) -> (RosterRow, Vec<RosterTarget>) {
+    let key = RosterKey::Room {
+        room: item.room.clone(),
+        entry: item.entry.clone(),
+        kind: item.kind,
+    };
+    let target = TargetRef::Room {
+        room: item.room.clone(),
+        entry: item.entry.clone(),
+        kind: item.kind,
+    };
+    let owned = vec![target_of(
+        target.clone(),
+        &key,
+        &item.room_name,
+        item.since,
+        item.generation,
+    )];
+    let row = RosterRow {
+        key,
+        label: format!("{}: {}", item.room_name, item.label),
+        remote: false,
+        group: RosterGroup::NeedsYou,
+        status: item.kind.status().to_owned(),
+        reason: None,
+        spend: None,
+        waiting_since: item.since,
+        stale: false,
+        in_room: None,
+        targets: owned.iter().map(|owned| owned.key.clone()).collect(),
+        open: Some(target),
+    };
+    (row, owned)
+}
+
+impl RosterRow {
+    /// Whether this row is an item of a shared room rather than an agent.
+    #[must_use]
+    pub fn is_room_item(&self) -> bool {
+        matches!(self.key, RosterKey::Room { .. })
     }
 }
 
@@ -706,6 +911,7 @@ fn local_row(child: &ChildFact) -> (RosterRow, Vec<RosterTarget>) {
         spend: child.spend.clone(),
         waiting_since: child.waiting_since,
         stale: false,
+        in_room: None,
         targets: owned.iter().map(|target| target.key.clone()).collect(),
         open: Some(owned.first().map_or_else(
             || TargetRef::Child {

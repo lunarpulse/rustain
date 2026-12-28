@@ -88,6 +88,7 @@ fn creator_view() -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 

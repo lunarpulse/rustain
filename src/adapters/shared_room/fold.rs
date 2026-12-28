@@ -50,6 +50,8 @@ mod approvals;
 mod decided;
 #[path = "fold_items.rs"]
 mod items;
+#[path = "fold_spend.rs"]
+mod spend;
 #[path = "fold_talk.rs"]
 mod talk;
 pub use approvals::{FallbackSetting, RoomWait};
@@ -58,6 +60,10 @@ pub use decided::{
     Disagreement,
 };
 pub use items::{CloseReason, Concern, Contribution, DiscussionState, Item, ItemState};
+pub use spend::{
+    BudgetCrossing, FeedReport, ForcedClose, OwnLimit, OwnReach, RoomSpend, RuleFiring, Totals,
+    WakeHold,
+};
 pub use talk::{CloseProposal, Summary, Wake};
 
 /// Why an object cannot join a [`VerifiedSet`].
@@ -346,6 +352,18 @@ pub enum VoidReason {
     NotAnswerable,
     /// A second applied record for one wait: the first stands.
     AlreadyApplied,
+    /// A spend report that makes a known number smaller or turns an unknown cost known.
+    SpendRegressed,
+    /// A `limit_reached` whose feed has no report, in its past, that meets the limit in force.
+    ReachUnfounded,
+    /// A `hold` that names no waker feed of this room, or no chat of it that names the author.
+    HoldUnfounded,
+    /// A `hold_release` that names no valid hold of its own author.
+    UnknownHold,
+    /// A `force_close` whose ground is not in its causal past.
+    StopUnfounded,
+    /// A `reopen` of a close that cannot be reopened, or while the budget has stopped the room.
+    NotReopenable,
 }
 
 /// A void entry's reason and, when there is one, the entry that voided it.

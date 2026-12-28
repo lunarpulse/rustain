@@ -36,6 +36,10 @@ pub enum RosterDetail {
         text: String,
         choices: Vec<(String, String)>,
     },
+    /// An item of a shared room that still waits for this operator: the client opens the
+    /// room's own card for the target it asked about. Never the call, the contribution or the
+    /// invite's terms.
+    Room { room_name: String },
 }
 
 /// The answer to a [`RosterRequest`], to its connection alone.

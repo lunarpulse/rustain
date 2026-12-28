@@ -146,6 +146,12 @@ pub enum ProviderError {
     #[error("endpoint unsupported (HTTP {0})")]
     EndpointUnsupported(u16),
 
+    /// The room this session meters its spend in refused the request before any endpoint saw
+    /// it (Story 28.6). The sentence is fixed and body-free. A refusal is not a provider
+    /// failure: no other candidate is tried, the turn ends with this sentence.
+    #[error("{0}")]
+    RoomRefused(&'static str),
+
     #[error("{0}")]
     Other(String),
 }

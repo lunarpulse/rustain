@@ -589,54 +589,6 @@ fn header_words(view: &RoomView, post: &PostView, offset_secs: i32) -> String {
     }
 }
 
-/// The first post of the discussion a proposal is about: the root of its reply chain, walked at
-/// most as long as the record.
-#[must_use]
-pub fn discussion_root<'a>(view: &'a RoomView, proposal: &PostView) -> Option<&'a PostView> {
-    let mut root = None;
-    let mut at = proposal.reply_to;
-    for _ in 0..=view.posts.len() {
-        let Some(entry) = at else { break };
-        let Some(held) = view.posts.iter().find(|held| held.entry == entry) else {
-            break;
-        };
-        root = Some(held);
-        at = held.reply_to;
-    }
-    root
-}
-
-/// The proposals whose discussion this viewer opened: the ones that become a Needs-you card on
-/// this host and on no other.
-#[must_use]
-pub fn proposals_for_me(view: &RoomView) -> Vec<&PostView> {
-    view.posts
-        .iter()
-        .filter(|post| post.kind == PostKind::Proposal)
-        .filter(|post| opened_by_me(view, post))
-        .filter(|post| !answered(view, post))
-        .collect()
-}
-
-/// Whether this viewer opened the discussion a proposal is about: the item's opener, or the
-/// author of the root of the reply chain.
-fn opened_by_me(view: &RoomView, proposal: &PostView) -> bool {
-    if let Some(held) = proposal
-        .item
-        .and_then(|entry| view.items.iter().find(|held| held.entry == entry))
-    {
-        return held.opener == view.you;
-    }
-    discussion_root(view, proposal).is_some_and(|root| root.author == view.you)
-}
-
-/// Whether the opener answered the proposal, closing the discussion or keeping it open.
-fn answered(view: &RoomView, proposal: &PostView) -> bool {
-    view.posts
-        .iter()
-        .any(|post| post.kind == PostKind::Answer && post.reply_to == Some(proposal.entry))
-}
-
 /// Why the host gave a post no effect, in the creator's words.
 fn own_void_words(why: VoidWhy) -> &'static str {
     match why {

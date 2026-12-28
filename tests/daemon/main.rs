@@ -80,3 +80,9 @@ mod hooks_2br_daemon;
 
 #[path = "../work_record_24_3_daemon.rs"]
 mod work_record_24_3_daemon;
+
+// Story 28.6: the request boundary of a room-bound session (witnesses W1 and W2).
+mod room_spend_dispatch;
+
+// Story 28.6 review fixes: the same boundary through real daemon turns (witnesses E1 and E2).
+mod room_spend_turns;

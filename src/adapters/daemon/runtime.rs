@@ -991,6 +991,18 @@ impl DaemonTurnRuntime {
             None
         };
 
+        // What set this turn going, and the room it may be metered against (Story 28.6): read
+        // here, where the turn is spawned, because a task-local does not cross a spawn.
+        let room_host = self
+            .tools
+            .as_any()
+            .downcast_ref::<crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter>()
+            .and_then(|composite| composite.room_host());
+        let room_scope = crate::infrastructure::runtime::room_dispatch::scope_for(
+            room_host,
+            &conversation_id,
+            &turn_origin,
+        );
         tokio::spawn(async move {
             // Admit cron work on the producer's first poll, even without MCP:
             // the common turn loop does not check cancellation before its first request.
@@ -1079,6 +1091,7 @@ impl DaemonTurnRuntime {
                     None => run.await,
                 }
             };
+            let run = crate::infrastructure::runtime::room_dispatch::scoped(room_scope, run);
             match steering {
                 Some(mailbox) => {
                     crate::infrastructure::runtime::tui_turn_lifecycle::STEERING

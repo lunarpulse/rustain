@@ -28,6 +28,7 @@ mod reader;
 #[cfg(test)]
 mod reader_tests;
 mod say;
+mod spend;
 #[cfg(test)]
 mod tests;
 mod words;
@@ -226,6 +227,8 @@ pub struct RoomDoor {
     work_sel: usize,
     /// The Post item form.
     item_form: Option<work::ItemForm>,
+    /// The form for this writer's own limit.
+    limit_form: Option<spend::LimitForm>,
     /// The first press of Release: the item it named and when.
     confirm_release: Option<(EntryHash, u64)>,
     /// The item the next mediator naming is for (`None`: the whole room).
@@ -293,6 +296,7 @@ impl RoomDoor {
             work_open: false,
             work_sel: 0,
             item_form: None,
+            limit_form: None,
             confirm_release: None,
             mediator_item: None,
             reader: None,
@@ -323,7 +327,10 @@ impl RoomDoor {
     pub fn pane(&self) -> Option<RoomPane> {
         match (
             self.open,
-            self.form.is_some() || self.item_form.is_some() || self.say.writing,
+            self.form.is_some()
+                || self.item_form.is_some()
+                || self.limit_form.is_some()
+                || self.say.writing,
         ) {
             (false, _) => None,
             (true, false) => Some(RoomPane::Door),
@@ -387,14 +394,15 @@ impl RoomDoor {
         if !self.can_act() {
             return Vec::new();
         }
-        room_record::proposals_for_me(view)
+        view.proposals_for_viewer()
             .into_iter()
             .filter(|post| !self.answered.contains(&post.entry))
             .map(|post| ProposalFacts {
                 entry: post.entry,
                 mediator: room_record::label_of(view, post),
                 text: words::inert(&post.text, 240),
-                opened: room_record::discussion_root(view, post)
+                opened: view
+                    .discussion_root(post)
                     .map(|root| self.cursor.time_of(root.at_ms))
                     .unwrap_or_default(),
                 item: post.item,
@@ -895,6 +903,8 @@ impl RoomDoor {
         }
         if self.item_form.is_some() {
             self.item_form_key(cmd);
+        } else if self.limit_form.is_some() {
+            self.limit_form_key(cmd);
         } else if self.reader.is_some() {
             self.reader_key(cmd);
         } else if self.form.is_some() {
@@ -918,6 +928,7 @@ impl RoomDoor {
             RoomCmd::Work => self.work_key(),
             RoomCmd::PostItem => self.post_item_key(),
             RoomCmd::Release => self.release_key(),
+            RoomCmd::Limit => self.limit_key(),
             RoomCmd::Mediator => self.mediator_key(),
             RoomCmd::Close => {
                 // Closing first stops a fetch it is on, takes back an armed Withdraw or

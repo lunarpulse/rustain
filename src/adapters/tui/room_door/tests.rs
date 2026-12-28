@@ -12,9 +12,10 @@ use crate::adapters::daemon::protocol::{
     CreateRoomOutcome, InviteOutcome, RoomOutcome, SwitchOutcome,
 };
 use crate::adapters::shared_room::{
-    CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryKind, InviteDecline,
-    InviteRefusal, InviteVoid, MAX_MEMBERS, MemberStateView, MemberView, PairedPeer, PhaseView,
-    RoomId, SentInviteView, SentState, Standing, ViewAudience, VoidView, VoidWhy,
+    Attention, CardInviter, CardMember, CardShares, ChangedTerms, DeclaredLabels, EntryKind,
+    InviteDecline, InviteRefusal, InviteVoid, MAX_MEMBERS, MemberSpendView, MemberStateView,
+    MemberView, PairedPeer, PhaseView, RoomId, SentInviteView, SentState, Standing, ViewAudience,
+    VoidView, VoidWhy,
 };
 use crate::domain::clock::MockClock;
 
@@ -89,6 +90,7 @@ fn view(you: u8, members: Vec<MemberView>) -> RoomView {
         may_decide: false,
         conflicts_more: 0,
         approvals: Default::default(),
+        spend: Default::default(),
     }
 }
 
@@ -2324,4 +2326,36 @@ fn the_catch_up_card_offers_to_share_the_summary_and_the_members_block_names_the
     assert_says_tall(&door, &["creator, integrator"]);
     let shown = squash(&text(&door, 120, 30));
     assert!(shown.contains("mediator"), "{shown}");
+}
+
+fn spend_of(peer: PeerId, tokens: Option<u64>, attention: Vec<Attention>) -> MemberSpendView {
+    MemberSpendView {
+        peer,
+        tokens,
+        cost_micros: None,
+        limit: tokens_budget(50_000),
+        attention,
+    }
+}
+
+/// A quiet room before any report costs its page no row: a note on every member line would wrap
+/// the 80-column lines and push the record off a 24-row screen.
+#[test]
+fn a_quiet_member_that_reported_nothing_has_no_spend_note() {
+    let mut room = three(1);
+    room.spend.members = vec![spend_of(peer(2), None, vec![Attention::Quiet])];
+    assert_eq!(spend::member_note(&room, &peer(2)), None);
+}
+
+#[test]
+fn a_member_with_a_report_or_a_state_has_a_spend_note() {
+    let mut room = three(1);
+    room.spend.members = vec![
+        spend_of(peer(2), Some(1_000), vec![Attention::Quiet]),
+        spend_of(peer(3), None, vec![Attention::HeldWakeLimit]),
+    ];
+    let reported = spend::member_note(&room, &peer(2)).expect("a report earns a note");
+    assert!(reported.ends_with(", quiet"), "{reported}");
+    let held = spend::member_note(&room, &peer(3)).expect("a state earns a note");
+    assert!(held.contains("held: wake limit"), "{held}");
 }

@@ -25,9 +25,11 @@ use std::collections::BTreeMap;
 use super::super::fold_authority::{Effect, MemberRec, Walked};
 use super::super::fold_graph::{Body, Graph};
 use super::super::object::{Actor, ChatBodyV5, EntryHash, WakeClass};
+use super::super::object_spend::StopReason;
 use super::super::profile::{Kind, Profile};
 use super::decided::{self, Decided};
 use super::items::{Items, Work};
+use super::spend::{RoomSpend, SpendFold, WakeHold};
 use super::{EntryStatus, Member, Projection, VoidReason, void};
 use crate::domain::models::PeerId;
 
@@ -84,6 +86,10 @@ pub(super) struct Talk {
     pub(super) items: Items,
     /// Bundles, conflicts, disagreements and what was decided about them.
     pub(super) decided: Decided,
+    /// What the room spent and each member's own limit.
+    pub(super) spend: RoomSpend,
+    /// The wake holds, released or not.
+    pub(super) holds: Vec<WakeHold>,
 }
 
 impl Talk {
@@ -96,6 +102,7 @@ impl Talk {
             self.mediator = peer.clone();
         }
         self.items.settle(members);
+        self.spend.settle(members);
     }
 }
 
@@ -287,7 +294,12 @@ impl Past<'_, '_> {
     }
 
     /// A valid chat of this room that `of` has in its past.
-    fn chat(&self, verdict: &[EntryStatus], of: usize, hash: &EntryHash) -> Option<usize> {
+    pub(super) fn chat(
+        &self,
+        verdict: &[EntryStatus],
+        of: usize,
+        hash: &EntryHash,
+    ) -> Option<usize> {
         let &found = self.graph.by_hash.get(hash)?;
         (matches!(self.graph.nodes[found].body, Body::ChatTalk(_))
             && verdict[found] == EntryStatus::Valid
@@ -295,7 +307,7 @@ impl Past<'_, '_> {
         .then_some(found)
     }
 
-    fn names_author(&self, chat: usize, author: &PeerId) -> bool {
+    pub(super) fn names_author(&self, chat: usize, author: &PeerId) -> bool {
         chat_parts(&self.graph.nodes[chat].body)
             .is_some_and(|(_, names, _)| names.binary_search(author).is_ok())
     }
@@ -320,6 +332,8 @@ pub(super) fn judge(
         wakes: Vec::new(),
         items: Items::default(),
         decided: Decided::default(),
+        spend: RoomSpend::default(),
+        holds: Vec::new(),
     };
     if !profile.has(Kind::Mediator) {
         return talk;
@@ -359,6 +373,13 @@ pub(super) fn judge(
         | Body::BundleAccept(_)
         | Body::SendBack(_)
         | Body::Decision(_)
+        | Body::Spend(_)
+        | Body::Limit(_)
+        | Body::LimitReached(_)
+        | Body::ForceClose(_)
+        | Body::Reopen(_)
+        | Body::Hold(_)
+        | Body::HoldRelease(_)
         | Body::ItemMediator(_) => true,
         _ => false,
     };
@@ -377,6 +398,7 @@ pub(super) fn judge(
         mediations,
     };
     let mut work = Work::prepare(&past, verdict, profile.has(Kind::Item));
+    let mut spend = SpendFold::default();
 
     let mut answers: BTreeMap<(PeerId, EntryHash), u8> = BTreeMap::new();
     let mut woken: BTreeMap<(PeerId, EntryHash), u8> = BTreeMap::new();
@@ -415,6 +437,25 @@ pub(super) fn judge(
             }
             Body::DiscussionClose(body) => {
                 if let Some(found) = work.answer(&past, verdict, node, body) {
+                    verdict[node] = found;
+                }
+            }
+            Body::Terms(_) => spend.on_terms(&past, node),
+            Body::Spend(_)
+            | Body::Limit(_)
+            | Body::LimitReached(_)
+            | Body::Hold(_)
+            | Body::HoldRelease(_) => spend.judge(&past, verdict, node),
+            Body::ForceClose(body) => {
+                let proven = body.reason == StopReason::Budget && spend.budget_proven(&past, node);
+                match work.force_close(&past, verdict, node, body, proven) {
+                    Some(found) => verdict[node] = found,
+                    None => spend.note_forced(graph, node, body),
+                }
+            }
+            Body::Reopen(body) => {
+                let stopped = spend.budget_proven(&past, node);
+                if let Some(found) = work.reopen(&past, verdict, node, body, stopped) {
                     verdict[node] = found;
                 }
             }
@@ -490,6 +531,7 @@ pub(super) fn judge(
     let (found, returned) = decided::judge(&past, &work, verdict);
     talk.decided = found;
     talk.items = work.finish(&past, &returned);
+    (talk.spend, talk.holds) = spend.finish(graph);
     talk
 }
 

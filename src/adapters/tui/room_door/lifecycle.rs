@@ -350,6 +350,17 @@ impl RoomDoor {
                 cmd: Some(RoomCmd::Fallback),
                 why: self.fallback_refusal(view),
             },
+            ActionRow {
+                label: "Change your own limit...",
+                cmd: Some(RoomCmd::Limit),
+                why: if !self.member_writer(view) || !active(view) {
+                    Some("the room is read-only for you")
+                } else if !super::spend::limits_known(view) {
+                    Some("this room sets your limit when you join")
+                } else {
+                    None
+                },
+            },
         ]
     }
 
@@ -383,6 +394,7 @@ impl RoomDoor {
                 match chosen {
                     Some(RoomCmd::Leave) => self.ask_leave(),
                     Some(RoomCmd::Fallback) => self.fallback_key(),
+                    Some(RoomCmd::Limit) => self.limit_key(),
                     Some(RoomCmd::Invite) => {
                         self.members_open = true;
                         self.notice = Some(Notice::Plain(
@@ -430,6 +442,7 @@ impl RoomDoor {
             "Items an action cannot use show why, in words, instead of disappearing.",
             width,
         ));
+        body.extend(wrap(super::spend::DISCLOSURE, width));
         let rail = vec![
             paint::rail(
                 keys,

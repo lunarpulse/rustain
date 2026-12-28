@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        28,
-        "this build declares 28 in its Attach (28.5: the approval fallback, with 26.5's roster frames sharing 28)"
+        29,
+        "this build declares 29 in its Attach (28.6: spend and stop; 28.5 and 26.5's roster frames share 28)"
     );
 }
 
@@ -203,4 +203,43 @@ async fn refuses_an_older_daemon(older: u32) {
         "{error:?}"
     );
     assert_eq!(daemon.await.unwrap(), (PROTOCOL_VERSION, false));
+}
+
+/// A request the room refused sends nothing and no provider frame follows: the error
+/// notice is the end of the turn, and the status does not stay at "Streaming...".
+/// A warning is not an end.
+#[test]
+fn a_daemon_error_notice_ends_a_turn_that_never_got_a_provider_frame() {
+    let clock = SystemClock::default();
+    for (level, status) in [
+        (crate::domain::models::NoticeLevel::Error, StatusState::Idle),
+        (
+            crate::domain::models::NoticeLevel::Warning,
+            StatusState::Streaming,
+        ),
+    ] {
+        let mut conversation = Conversation::default();
+        let mut streaming = StreamingState::default();
+        let mut reducer = ReducerState::new(clock.wall_now_ms(), clock.now());
+        let mut state = TuiState::new(80, 24);
+        state.status = StatusState::Streaming;
+        let mut mode = PermissionMode::Normal;
+        apply_client_event(
+            RawEvent {
+                conversation_id: None,
+                timestamp_ms: 0,
+                kind: RawEventKind::SystemNotice {
+                    level,
+                    message: "The room budget is reached; nothing was sent.".into(),
+                },
+            },
+            &mut conversation,
+            &mut streaming,
+            &mut reducer,
+            &mut state,
+            &mut mode,
+            &clock,
+        );
+        assert_eq!(state.status, status, "{level:?}");
+    }
 }

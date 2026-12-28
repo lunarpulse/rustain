@@ -260,7 +260,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    fn check(&self, field: &'static str) -> Result<(), ObjectError> {
+    pub(super) fn check(&self, field: &'static str) -> Result<(), ObjectError> {
         if self.tokens.is_none() && self.cost_micros.is_none() {
             return Err(invalid(field, "sets no dimension"));
         }

@@ -186,6 +186,13 @@ pub(super) fn may_change_waits(kind: Kind, forked: bool) -> bool {
                 | Kind::Decision
                 | Kind::FallbackPermission
                 | Kind::FallbackApplied
+                | Kind::Spend
+                | Kind::Limit
+                | Kind::LimitReached
+                | Kind::ForceClose
+                | Kind::Reopen
+                | Kind::Hold
+                | Kind::HoldRelease
         )
 }
 

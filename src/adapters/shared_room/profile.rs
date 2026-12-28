@@ -16,6 +16,9 @@ use super::object_approval::{
     ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackPermissionBody,
 };
 use super::object_decide::{BundleAcceptBody, BundleBody, DecisionBody, SendBackBody};
+use super::object_spend::{
+    ForceCloseBody, HoldBody, HoldReleaseBody, LimitBody, LimitReachedBody, ReopenBody, SpendBody,
+};
 
 /// One signed entry, as canonical bytes without the storage line feed.
 pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
@@ -135,6 +138,20 @@ pub enum Kind {
     ApprovalClear,
     /// Profile 7: a member's host accepted the creator's answer to one of its waits.
     FallbackApplied,
+    /// Profile 8: a member's host reports its cumulative spend.
+    Spend,
+    /// Profile 8: a member's operator sets the own limit of its membership.
+    Limit,
+    /// Profile 8: a member's host says its settled spend reached its own limit.
+    LimitReached,
+    /// Profile 8: a host closes a discussion because it ran long or the room budget is reached.
+    ForceClose,
+    /// Profile 8: the opener's operator reopens a discussion that was closed.
+    Reopen,
+    /// Profile 8: a target host says one feed named its agent too often without progress.
+    Hold,
+    /// Profile 8: the target's feed says a hold is over.
+    HoldRelease,
 }
 
 impl Kind {
@@ -191,6 +208,13 @@ impl Kind {
             Self::ApprovalWait => "approval_wait",
             Self::ApprovalClear => "approval_clear",
             Self::FallbackApplied => "fallback_applied",
+            Self::Spend => "spend",
+            Self::Limit => "limit",
+            Self::LimitReached => "limit_reached",
+            Self::ForceClose => "force_close",
+            Self::Reopen => "reopen",
+            Self::Hold => "hold",
+            Self::HoldRelease => "hold_release",
         }
     }
 }
@@ -354,6 +378,47 @@ const V7_KINDS: &[Kind] = &[
     Kind::FallbackApplied,
 ];
 
+/// Version 8 (Story 28.6): everything of version 7, and what the room spends and when it stops:
+/// `spend`, `limit`, `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`.
+const V8_KINDS: &[Kind] = &[
+    Kind::Genesis,
+    Kind::Invite,
+    Kind::Join,
+    Kind::Leave,
+    Kind::Remove,
+    Kind::Terms,
+    Kind::Refused,
+    Kind::Chat,
+    Kind::Mediator,
+    Kind::Summary,
+    Kind::CloseProposal,
+    Kind::Wake,
+    Kind::CoopAppoint,
+    Kind::CoopWithdraw,
+    Kind::Succession,
+    Kind::Archive,
+    Kind::Item,
+    Kind::Take,
+    Kind::Release,
+    Kind::Contribution,
+    Kind::DiscussionClose,
+    Kind::Bundle,
+    Kind::BundleAccept,
+    Kind::SendBack,
+    Kind::Decision,
+    Kind::FallbackPermission,
+    Kind::ApprovalWait,
+    Kind::ApprovalClear,
+    Kind::FallbackApplied,
+    Kind::Spend,
+    Kind::Limit,
+    Kind::LimitReached,
+    Kind::ForceClose,
+    Kind::Reopen,
+    Kind::Hold,
+    Kind::HoldRelease,
+];
+
 /// The closed rule set of one room protocol version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
@@ -362,11 +427,12 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// The highest version this host implements: new rooms are created at it.
-    pub const HIGHEST_VERSION: u16 = 7;
+    /// The highest version new rooms are created at. Version 8 counts spend, so a room made
+    /// here meters every provider request of its sessions (Story 28.6).
+    pub const HIGHEST_VERSION: u16 = 8;
 
     /// Every version this host implements, ascending: what a member declares it can serve.
-    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5, 6, 7];
+    pub const SUPPORTED: &'static [u16] = &[1, 2, 3, 4, 5, 6, 7, 8];
 
     /// The profile a genesis entry pins with `version`.
     ///
@@ -402,6 +468,10 @@ impl Profile {
             7 => Ok(Self {
                 version,
                 kinds: V7_KINDS,
+            }),
+            8 => Ok(Self {
+                version,
+                kinds: V8_KINDS,
             }),
             other => Err(ObjectError::UnsupportedVersion(other)),
         }
@@ -613,6 +683,33 @@ impl Profile {
             Kind::FallbackApplied => {
                 agent_only(entry)?;
                 FallbackAppliedBody::from_value(body)?;
+            }
+            Kind::Spend => {
+                agent_only(entry)?;
+                SpendBody::from_value(body)?;
+            }
+            Kind::Limit => {
+                operator_only(entry)?;
+                LimitBody::from_value(body)?;
+            }
+            Kind::LimitReached => {
+                agent_only(entry)?;
+                LimitReachedBody::from_value(body)?;
+            }
+            Kind::ForceClose => {
+                agent_only(entry)?;
+                ForceCloseBody::from_value(body)?;
+            }
+            Kind::Reopen => {
+                operator_only(entry)?;
+                ReopenBody::from_value(body)?;
+            }
+            Kind::Hold => {
+                agent_only(entry)?;
+                HoldBody::from_value(body)?;
+            }
+            Kind::HoldRelease => {
+                HoldReleaseBody::from_value(body)?;
             }
             Kind::CoopAppoint | Kind::CoopWithdraw => {
                 operator_only(entry)?;

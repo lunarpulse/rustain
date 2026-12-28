@@ -79,7 +79,7 @@ fn source_of(wait: &EntryHash) -> String {
     format!("room-fallback:{wait}")
 }
 
-fn key_of(wait: &EntryHash) -> DecisionKey {
+pub(super) fn wait_key(wait: &EntryHash) -> DecisionKey {
     DecisionKey {
         kind: DecisionKind::ServerPermission,
         source: source_of(wait),
@@ -181,7 +181,7 @@ pub fn sync(state: &mut TuiState) -> Vec<ClientFrame> {
     let listed: Vec<FallbackWait> = state.rooms.fallback_waits();
     let mut frames = Vec::new();
     for wait in &listed {
-        let key = key_of(&wait.wait);
+        let key = wait_key(&wait.wait);
         if state.decisions.contains_key(&key) {
             continue;
         }
@@ -244,7 +244,7 @@ fn reread_due(state: &mut TuiState, listed: impl Fn(&EntryHash) -> bool) -> Vec<
 
 /// The host answered a review.
 pub fn on_review(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackReviewOutcome) {
-    let key = key_of(wait);
+    let key = wait_key(wait);
     let now = state.notifications.now();
     let Some(payload) = payload_mut(state, &key) else {
         return;
@@ -295,7 +295,7 @@ fn retry_after(reason: FallbackRefusal, now: std::time::Instant) -> Option<std::
 
 /// The host said what became of an answer.
 pub fn on_answered(state: &mut TuiState, wait: &EntryHash, outcome: &FallbackAnswerOutcome) {
-    let key = key_of(wait);
+    let key = wait_key(wait);
     let now = state.notifications.now();
     let Some(payload) = payload_mut(state, &key) else {
         return;
@@ -503,7 +503,7 @@ mod tests {
     }
 
     fn press(state: &mut TuiState, allow: bool) -> Vec<ClientFrame> {
-        let key = key_of(&wait().wait);
+        let key = wait_key(&wait().wait);
         let payload = payload_of(state, &key).unwrap().clone();
         on_input(state, &key, &payload, allow);
         state.rooms.take_outbox()
@@ -603,7 +603,7 @@ mod tests {
         );
         clock.advance(INERT_AFTER_PAINT);
         assert!(press(&mut state, true).is_empty());
-        let key = key_of(&wait().wait);
+        let key = wait_key(&wait().wait);
         let payload = payload_of(&state, &key).unwrap();
         let DecisionOrigin::RoomFallback(card) = &payload.origin else {
             panic!("a room card");
@@ -631,7 +631,7 @@ mod tests {
         );
         clock.advance(INERT_AFTER_PAINT);
         assert!(press(&mut state, true).is_empty());
-        let key = key_of(&wait().wait);
+        let key = wait_key(&wait().wait);
         let payload = payload_of(&state, &key).unwrap();
         let rail: Vec<&str> = super::super::share::rail(payload)
             .into_iter()
@@ -662,7 +662,7 @@ mod tests {
                 reason: FallbackRefusal::Stale,
             },
         );
-        let key = key_of(&wait().wait);
+        let key = wait_key(&wait().wait);
         let payload = payload_of(&state, &key).unwrap();
         assert!(payload.sent.is_none() && payload.decided.is_none());
         assert!(
@@ -696,7 +696,7 @@ mod tests {
                 },
             },
         );
-        let key = key_of(&wait().wait);
+        let key = wait_key(&wait().wait);
         let payload = payload_of(&state, &key).unwrap();
         assert!(!payload.call.contains('\u{1b}'));
         let DecisionOrigin::RoomFallback(card) = &payload.origin else {
