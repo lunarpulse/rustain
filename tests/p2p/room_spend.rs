@@ -20,8 +20,9 @@ use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use rustain::adapters::artifact::FileSystemArtifactStore;
 use rustain::adapters::shared_room::{
-    AgentSay, AgentWork, Attention, Band, CloseReason, Dimension, DiscussionState, ItemBody,
-    NewItem, Product, RuleFiring, SpendBody, ViewAudience, WaitClass, WakeClass, spend_view,
+    AgentSay, AgentWork, Attention, Band, CloseReason, Dimension, DiscussionState, EntryStatus,
+    ItemBody, NewItem, Product, RuleFiring, SpendBody, ViewAudience, WaitClass, WakeClass,
+    spend_view,
 };
 use rustain::domain::errors::ProviderError;
 use rustain::domain::models::pricing::PricingConfig;
@@ -1001,6 +1002,55 @@ async fn w4_the_length_stop_runs_without_the_openers_host() {
         .await;
         assert!(late.is_err(), "the closed discussion takes no chat");
         for host in [mina, joon] {
+            host.stop().await;
+        }
+    })
+    .await
+    .expect("finishes in bounded time");
+}
+
+/// The thirtieth chat is the mediator's own, said through the agent's tool: its host writes the
+/// close itself, after its own append, before any other host has heard of the chat.
+#[tokio::test]
+async fn w4_the_host_of_an_agents_thirtieth_chat_writes_the_close_itself() {
+    tokio::time::timeout(BIG_WAIT, async {
+        let (world, kira, mina, joon, item, _) = length_world().await;
+        let room = world.room;
+        item_chats(&mina, &joon, item, 29).await;
+        quiesce(&[&kira, &mina, &joon]).await;
+        let (state, _, chats) = discussion_of(&kira, &room, &item);
+        assert_eq!((closed_by(&state), chats), (None, 29));
+        // The mediator answers the last chat of the discussion.
+        let last = kira
+            .host
+            .read_room(&room, |store| {
+                store
+                    .projected()
+                    .posts()
+                    .iter()
+                    .rfind(|post| post.status == EntryStatus::Valid)
+                    .map(|post| post.entry)
+            })
+            .expect("held")
+            .expect("a chat");
+        kira.host
+            .agent_say(
+                "session-kira",
+                AgentSay::Chat {
+                    text: "the thirtieth, from the mediator".to_owned(),
+                    names: Vec::new(),
+                    reply_to: Some(last),
+                },
+            )
+            .expect("the mediator's agent posts on the item");
+        // Read at once: a close that arrived from another host cannot be here yet.
+        let (state, _, chats) = discussion_of(&kira, &room, &item);
+        assert_eq!(
+            (closed_by(&state), chats),
+            (Some(CloseReason::Length), 30),
+            "the host that appended the thirtieth chat wrote the close itself"
+        );
+        for host in [kira, mina, joon] {
             host.stop().await;
         }
     })
