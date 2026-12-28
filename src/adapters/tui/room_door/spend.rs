@@ -134,8 +134,14 @@ fn reported(spend: &SpendView) -> bool {
 /// already counts what is unknown), so a quiet room costs its page no row.
 pub(super) fn member_note(view: &RoomView, peer: &PeerId) -> Option<String> {
     let member = view.spend.members.iter().find(|held| held.peer == *peer)?;
-    let state = member.attention.first().map(|first| state_word(*first));
-    if member.tokens.is_none() && member.cost_micros.is_none() && state.is_none() {
+    let reported = member.tokens.is_some() || member.cost_micros.is_some();
+    // `quiet` is every member's state when nothing holds: it earns a note only beside a report.
+    let state = member
+        .attention
+        .first()
+        .filter(|first| reported || **first != Attention::Quiet)
+        .map(|first| state_word(*first));
+    if !reported && state.is_none() {
         return None;
     }
     let spent = match (member.cost_micros, member.tokens) {
