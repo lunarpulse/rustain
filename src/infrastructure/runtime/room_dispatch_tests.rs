@@ -491,6 +491,27 @@ async fn an_admission_that_is_dropped_while_it_waits_gives_its_reservation_back(
     assert_eq!(endpoint.count(), 0);
 }
 
+/// The answer was already sent when the asker went away: the grant it holds is given back, not
+/// charged in full.
+#[tokio::test]
+async fn a_waiter_dropped_after_the_answer_was_sent_gives_the_grant_back() {
+    let (data, host) = host_with(100_000);
+    let journal = journal_of(data.path(), &host);
+    let dispatch = RoomDispatch::new(Arc::clone(&host), SESSION.to_owned());
+    let grant = dispatch
+        .admit(&RoomWork::Operator, "p", "m", 100, 4_000)
+        .await
+        .expect("admitted")
+        .expect("a metered room");
+    let (send, receive) = tokio::sync::oneshot::channel();
+    assert!(send.send(Ok(Some(grant))).is_ok());
+    drop(Waiting(receive));
+    let text = std::fs::read_to_string(&journal).unwrap_or_default();
+    assert!(text.contains("\"op\":\"release\""), "{text}");
+    assert!(!text.contains("\"op\":\"settle\""), "{text}");
+    assert_eq!(settled(&host), 0, "nothing was sent, so nothing is spent");
+}
+
 #[tokio::test]
 async fn a_lost_journal_does_not_reset_the_own_allowance() {
     let (data, host, config) = host_for(tokens(100_000), tokens(5_000), |_| {});
