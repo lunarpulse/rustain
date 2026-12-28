@@ -31,6 +31,7 @@ const TEST_FILES: &[&str] = &[
     "src/adapters/daemon/approval_lifecycle_tests.rs",
     "src/adapters/daemon/conversation_compose/tests.rs",
     "src/adapters/daemon/roster_dispatch_tests.rs",
+    "src/adapters/daemon/roster_room_tests.rs",
     "src/adapters/daemon/roster_status_tests.rs",
     "src/adapters/daemon/server/attach_audience_tests.rs",
     "src/adapters/daemon/server/conversation_session_tests.rs",

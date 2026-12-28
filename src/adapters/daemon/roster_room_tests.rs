@@ -417,10 +417,7 @@ fn the_roster_jumps_in_the_plans_order_whatever_order_the_facts_arrive_in() {
 
 #[test]
 fn a_paired_member_keeps_its_one_row_and_says_in_room_and_an_introduced_member_gets_none() {
-    let view = viewed(
-        room_roster_facts(&full_room()),
-        &[&peer(2).as_str().to_owned()],
-    );
+    let view = viewed(room_roster_facts(&full_room()), &[peer(2).as_str()]);
     let rows = view.rows.as_ref().unwrap();
     let paired: Vec<_> = rows.iter().filter(|row| row.remote).collect();
     assert_eq!(paired.len(), 1, "the one paired member has one row");

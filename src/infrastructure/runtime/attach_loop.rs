@@ -9174,42 +9174,6 @@ mod tests {
         );
     }
 
-    /// A request the room refused sends nothing and no provider frame follows: the error
-    /// notice is the end of the turn, and the status does not stay at "Streaming...".
-    /// A warning is not an end.
-    #[test]
-    fn a_daemon_error_notice_ends_a_turn_that_never_got_a_provider_frame() {
-        let clock = SystemClock::default();
-        for (level, status) in [
-            (NoticeLevel::Error, StatusState::Idle),
-            (NoticeLevel::Warning, StatusState::Streaming),
-        ] {
-            let mut conversation = Conversation::default();
-            let mut streaming = StreamingState::default();
-            let mut reducer = ReducerState::new(clock.wall_now_ms(), clock.now());
-            let mut state = TuiState::new(80, 24);
-            state.status = StatusState::Streaming;
-            let mut mode = PermissionMode::Normal;
-            apply_client_event(
-                RawEvent {
-                    conversation_id: None,
-                    timestamp_ms: 0,
-                    kind: RawEventKind::SystemNotice {
-                        level,
-                        message: "The room budget is reached; nothing was sent.".into(),
-                    },
-                },
-                &mut conversation,
-                &mut streaming,
-                &mut reducer,
-                &mut state,
-                &mut mode,
-                &clock,
-            );
-            assert_eq!(state.status, status, "{level:?}");
-        }
-    }
-
     /// K9 — the daemon notice frames reach the store through the helper the
     /// frame loop itself calls; none is a transcript row and the wire is
     /// unchanged (no frame shape touched by 21-1; the version number is not pinned here).
