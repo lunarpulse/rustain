@@ -449,3 +449,45 @@ async fn story28_6_a_room_item_opens_only_for_the_writer_and_only_while_it_still
         RosterOutcome::Refused { .. }
     ));
 }
+
+/// The room's record is read once more where the item opens: an item that was replaced after the
+/// roster agreed (the request is held between the two reads) is stale, and the replacement is
+/// not opened in its place.
+#[tokio::test]
+async fn story28_6_a_room_item_replaced_while_the_request_was_held_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(bare_server(dir.path()));
+    let _writer = attach(
+        &server,
+        1,
+        AttachMode::ReadWrite,
+        ConnectionTier::TrustedLocal,
+    )
+    .await;
+    server.hold_writer_lease_for_test(1);
+    let waits = |items: Vec<RoomItemFact>| {
+        *server.roster.rooms_in_test.lock() = Some(RoomRosterFacts {
+            items,
+            mates: Vec::new(),
+        });
+    };
+    waits(vec![room_item(RoomTargetKind::Bundle, "b1")]);
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    *server.roster.gate.lock() = Some(Arc::clone(&gate));
+    let held = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .roster_action(1, open_room(RoomTargetKind::Bundle, "b1", None))
+                .await
+        })
+    };
+    // The request has passed the roster's own agreement and waits.
+    gate.wait().await;
+    waits(vec![room_item(RoomTargetKind::Bundle, "b2")]);
+    gate.wait().await;
+    assert_eq!(
+        held.await.expect("the held request ran"),
+        RosterOutcome::Stale
+    );
+}
