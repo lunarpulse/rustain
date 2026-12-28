@@ -222,3 +222,55 @@ fn a_session_in_no_room_passes_the_gate_on_a_host_with_no_identity() {
             .is_none()
     );
 }
+
+#[test]
+fn a_room_that_cannot_be_read_stops_only_the_session_that_may_be_bound_to_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (data, host) = rig(8);
+    host.create_at(
+        &WriterLease::authenticated(1),
+        NewRoom {
+            session: "session-other".to_owned(),
+            name: "Other room".to_owned(),
+            topic: "elsewhere".to_owned(),
+            budget: tokens(100_000),
+            own_limit: tokens(5_000),
+        },
+        8,
+    )
+    .expect("the second room is made");
+    // A host that has read both bindings once (a restart with a damaged room reads none).
+    let host = host_over(data.path());
+    assert!(host.room_gate("a-plain-session").expect("reads").is_none());
+    let rooms = data.path().join("shared-rooms");
+    let broken = std::fs::read_dir(&rooms)
+        .expect("lists")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| {
+            std::fs::read_to_string(path.join("local.json"))
+                .is_ok_and(|text| text.contains("session-other"))
+        })
+        .expect("the room of the other session");
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o000))
+        .expect("the room directory is made unreadable");
+    let plain = host.room_gate("a-plain-session");
+    let bound = host.room_gate("session-other");
+    let own = host.room_gate(SESSION);
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700))
+        .expect("the room directory is made readable again");
+    assert!(
+        plain
+            .expect("an unrelated session is not stopped")
+            .is_none(),
+        "a session no room names stays outside"
+    );
+    assert!(
+        own.expect("a session of a readable room is not stopped")
+            .is_some(),
+        "its room is metered as before"
+    );
+    assert!(
+        bound.is_err(),
+        "the session that may be bound to the unreadable room fails closed"
+    );
+}

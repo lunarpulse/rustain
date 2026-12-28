@@ -360,11 +360,26 @@ pub struct RoomItemFact {
     pub generation: u64,
 }
 
+/// The strongest thing the room says of a member's agent (the order of the room page's own
+/// list: its limit, an approval nobody answers, a held wake, a naming, work, nothing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomMateState {
+    AtLimit,
+    /// A call of its agent waits for its operator, who has not answered.
+    WaitingOnApproval,
+    HeldWakeLimit,
+    Named,
+    /// Its agent holds an item (`#09cc`) and has not contributed.
+    Working(Option<String>),
+    Quiet,
+}
+
 /// A member of a shared room that is also a paired peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomMate {
     pub peer: String,
     pub room_name: String,
+    pub state: RoomMateState,
 }
 
 /// What shared rooms contribute to the roster: the items that wait for this operator, and
@@ -712,6 +727,31 @@ impl RosterProjection {
             Some(offer) => offer.summary.clone(),
             None => word,
         };
+        // The room knows more than the pairing report about an agent that is in it: an approval
+        // nobody answers puts it under WAITING ON SOMEONE ELSE, held work under WORKING. It is
+        // the room's word, so it never counts for NEEDS YOU and never overrides an unreachable
+        // host.
+        let mate = self
+            .facts
+            .rooms
+            .mates
+            .iter()
+            .find(|mate| mate.peer == pair.peer);
+        let (group, word) = match mate.map(|mate| &mate.state) {
+            Some(_) if stale => (group, word),
+            Some(RoomMateState::WaitingOnApproval) => (
+                RosterGroup::Waiting,
+                "in room: waiting on approval, operator not answering".to_owned(),
+            ),
+            Some(RoomMateState::Working(item)) if group != RosterGroup::Waiting => (
+                RosterGroup::Working,
+                match item {
+                    Some(item) => format!("in room: working on {item}"),
+                    None => "in room: working".to_owned(),
+                },
+            ),
+            _ => (group, word),
+        };
         // Only a real target moves a remote agent under NEEDS YOU; its reported word never does.
         let group = if owned.is_empty() {
             group
@@ -728,13 +768,7 @@ impl RosterProjection {
             spend,
             waiting_since,
             stale,
-            in_room: self
-                .facts
-                .rooms
-                .mates
-                .iter()
-                .find(|mate| mate.peer == pair.peer)
-                .map(|mate| mate.room_name.clone()),
+            in_room: mate.map(|mate| mate.room_name.clone()),
             targets: owned.iter().map(|target| target.key.clone()).collect(),
             open: Some(owned.first().map_or_else(
                 || TargetRef::Conversation {

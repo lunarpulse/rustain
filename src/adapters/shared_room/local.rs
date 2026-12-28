@@ -423,6 +423,9 @@ pub struct RoomHost {
     /// This host's own peer ID, read from its identity key once: asked on every provider
     /// request of a metered session.
     pub(super) own_peer: OnceLock<PeerId>,
+    /// The session last read from each room's binding file: what a room that cannot be read
+    /// now still says about which session may be bound to it.
+    pub(super) room_sessions: Mutex<HashMap<RoomId, String>>,
     /// Where a product is read from when this host's agent contributes.
     pub(super) artifacts: OnceLock<Arc<dyn ArtifactStore>>,
     /// The workspace a contribution's `repo` is read from.
@@ -463,6 +466,7 @@ impl RoomHost {
             refused_posts: Mutex::new(HashMap::new()),
             accounts: Mutex::new(HashMap::new()),
             own_peer: OnceLock::new(),
+            room_sessions: Mutex::new(HashMap::new()),
             artifacts: OnceLock::new(),
             workspace: OnceLock::new(),
             bodies: Mutex::new(super::body::Fetches::default()),

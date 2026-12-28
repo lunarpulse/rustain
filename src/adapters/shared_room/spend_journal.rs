@@ -149,8 +149,6 @@ struct State {
     outstanding: BTreeMap<u64, (u64, Option<u64>)>,
     journal: File,
     path: PathBuf,
-    /// The length of the journal as of the last complete record: a failed append cuts back to it.
-    len: u64,
     /// The single-writer lock of the room directory, held while any account of it lives.
     _lock: Arc<File>,
 }
@@ -233,16 +231,15 @@ thread_local! {
 fn append(state: &mut State, record: &Record) -> Result<(), SpendError> {
     let mut line = serde_json::to_vec(record).map_err(|_| SpendError::Journal)?;
     line.push(b'\n');
-    let written = write_line(state, &line);
-    match written {
-        Ok(()) => {
-            state.len += line.len() as u64;
-            Ok(())
-        }
+    // Another membership of this room appends to the same file: cut back to the length read
+    // just before this write, never to a length remembered earlier.
+    let before = state.journal.metadata().map_err(journal_error)?.len();
+    match write_line(state, &line) {
+        Ok(()) => Ok(()),
         Err(error) => {
-            // Half a line must not be left for the next record to join: cut back to the last
-            // complete one. If even that fails, the next start cuts the unfinished tail.
-            let _ = state.journal.set_len(state.len);
+            // Half a line must not be left for the next record to join. If the cut fails,
+            // the next start cuts the unfinished tail.
+            let _ = state.journal.set_len(before);
             Err(journal_error(error))
         }
     }
@@ -353,7 +350,6 @@ impl RoomAccount {
             outstanding: BTreeMap::new(),
             journal,
             path,
-            len: text.len() as u64,
             _lock: lock,
         };
         for line in text
@@ -663,7 +659,6 @@ fn compact(state: &mut State, membership: &str, text: &[u8]) -> Result<(), Spend
             .map_err(journal_error)?;
     }
     state.journal = open_append(&state.path)?;
-    state.len = out.len() as u64;
     Ok(())
 }
 

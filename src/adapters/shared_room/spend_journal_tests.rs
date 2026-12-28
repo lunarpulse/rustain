@@ -199,6 +199,39 @@ fn a_half_written_record_is_cut_off_so_the_next_record_does_not_join_it() {
 }
 
 #[test]
+fn a_failed_append_never_cuts_the_records_another_membership_wrote() {
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let first = open(dir.path(), tokens(1_000));
+        let second = RoomAccount::recover(dir.path(), &feed(b"n"), tokens(1_000), pricing())
+            .expect("a second membership of the room");
+        first
+            .reserve("p", "m", 10, 0)
+            .expect("fits")
+            .settle(None)
+            .expect("settles");
+        second
+            .reserve("p", "m", 30, 0)
+            .expect("fits")
+            .settle(None)
+            .expect("settles");
+        // The first account's last known length is behind the file now.
+        FAIL_APPENDS.with(|left| left.set(1));
+        assert_eq!(
+            first.reserve("p", "m", 20, 0).err(),
+            Some(SpendError::Journal)
+        );
+    }
+    let after =
+        RoomAccount::recover(dir.path(), &feed(b"n"), tokens(1_000), pricing()).expect("recovers");
+    assert_eq!(
+        after.reading().settled.tokens,
+        30,
+        "the other membership's acknowledged records are still there"
+    );
+}
+
+#[test]
 fn a_second_writer_of_the_same_journal_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     // Another process holds the journal's lock.

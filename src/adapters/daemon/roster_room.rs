@@ -8,9 +8,11 @@
 //! room's name, a label, an inviter) is made safe and bounded here, before it can reach a row.
 
 use crate::adapters::shared_room::{
-    BundleStateView, ConflictStateView, InviteCard, MemberStateView, RoomView,
+    Attention, BundleStateView, ConflictStateView, InviteCard, MemberStateView, RoomView,
 };
-use crate::domain::models::roster::{RoomItemFact, RoomMate, RoomRosterFacts, RoomTargetKind};
+use crate::domain::models::roster::{
+    RoomItemFact, RoomMate, RoomMateState, RoomRosterFacts, RoomTargetKind,
+};
 use crate::domain::services::peer_text::sanitize_display_line;
 
 /// Cells of one member-written word in a row.
@@ -120,9 +122,33 @@ pub(super) fn room_roster_facts(view: &RoomView) -> RoomRosterFacts {
         .map(|member| RoomMate {
             peer: member.peer.as_str().to_owned(),
             room_name: room_name.clone(),
+            state: mate_state(view, &member.peer),
         })
         .collect();
     RoomRosterFacts { items, mates }
+}
+
+/// The strongest state the room page lists for `peer`'s agent.
+fn mate_state(view: &RoomView, peer: &crate::domain::models::PeerId) -> RoomMateState {
+    let strongest = view
+        .spend
+        .members
+        .iter()
+        .find(|member| member.peer == *peer)
+        .and_then(|member| member.attention.first().copied());
+    match strongest {
+        Some(Attention::AtLimit) => RoomMateState::AtLimit,
+        Some(Attention::WaitingOnApproval) => RoomMateState::WaitingOnApproval,
+        Some(Attention::HeldWakeLimit) => RoomMateState::HeldWakeLimit,
+        Some(Attention::Named) => RoomMateState::Named,
+        Some(Attention::Working) => RoomMateState::Working(
+            view.items
+                .iter()
+                .find(|item| item.holder.as_ref() == Some(peer))
+                .map(|item| clip(&item.label)),
+        ),
+        Some(Attention::Quiet) | None => RoomMateState::Quiet,
+    }
 }
 
 /// The invites that wait for an answer, as items.

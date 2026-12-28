@@ -3,16 +3,19 @@
 //! the room host projects them; the order is read back through the roster's own join.
 
 use super::*;
+use crate::adapters::shared_room::Attention;
 use crate::adapters::shared_room::{
     Actor, BodyState, Budget, BundleView, CardInviter, CardShares, ChangedTerms, ConflictView,
     ContributionView, DecidedView, DeclaredLabels, DisagreementView, DiscussionView, EntryHash,
-    FallbackMemberView, ItemStateView, ItemView, MemberView, Outcome, PhaseView, PostKind,
-    PostView, Product, ReceivedState, RoomId, Standing, ViewAudience, WaitClass, WaitView,
+    FallbackMemberView, ItemStateView, ItemView, MemberSpendView, MemberView, Outcome, PhaseView,
+    PostKind, PostView, Product, ReceivedState, RoomId, Standing, ViewAudience, WaitClass,
+    WaitView,
 };
 use crate::domain::models::PeerId;
 use crate::domain::models::roster::{
     PairFact, RosterChange, RosterProjection, RosterView, ScopedRosterEvent, SourceFacts, TargetRef,
 };
+use crate::domain::models::roster::{RoomMateState, RosterGroup};
 
 fn peer(n: u8) -> PeerId {
     PeerId::from_public_key(&[n; 32]).unwrap()
@@ -432,6 +435,62 @@ fn a_paired_member_keeps_its_one_row_and_says_in_room_and_an_introduced_member_g
         6 + 1,
         "six room items and the one paired peer; the introduced member adds none"
     );
+}
+
+fn spend_row(n: u8, attention: Attention) -> MemberSpendView {
+    MemberSpendView {
+        peer: peer(n),
+        tokens: None,
+        cost_micros: None,
+        limit: tokens(1_000),
+        attention: vec![attention],
+    }
+}
+
+#[test]
+fn a_paired_member_shows_the_state_the_room_gives_it_and_the_pairing_report_does_not() {
+    let mut view = full_room();
+    view.items[0].holder = Some(peer(3));
+    view.spend.members = vec![
+        spend_row(2, Attention::WaitingOnApproval),
+        spend_row(3, Attention::Working),
+    ];
+    let facts = room_roster_facts(&view);
+    let view = viewed(facts, &[peer(2).as_str(), peer(3).as_str()]);
+    let rows = view.rows.as_ref().unwrap();
+    let row = |who: u8| {
+        rows.iter()
+            .find(|row| row.label == peer(who).as_str())
+            .unwrap()
+    };
+    assert_eq!(row(2).group, RosterGroup::Waiting);
+    assert_eq!(
+        row(2).status,
+        "in room: waiting on approval, operator not answering"
+    );
+    assert_eq!(row(3).group, RosterGroup::Working);
+    assert_eq!(row(3).status, "in room: working on #50");
+    assert_eq!(
+        view.tally.needs_you, 6,
+        "the room's word about another operator's agent never counts for this operator"
+    );
+}
+
+#[test]
+fn a_quiet_member_keeps_what_its_pairing_report_says() {
+    let mut view = full_room();
+    view.spend.members = vec![spend_row(2, Attention::Quiet)];
+    let facts = room_roster_facts(&view);
+    assert_eq!(facts.mates[0].state, RoomMateState::Quiet);
+    let shown = viewed(facts, &[peer(2).as_str()]);
+    let row = shown
+        .rows
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|row| row.remote)
+        .unwrap();
+    assert_eq!(row.status, "state not reported");
 }
 
 #[test]

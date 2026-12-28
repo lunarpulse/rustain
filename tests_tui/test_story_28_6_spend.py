@@ -27,6 +27,8 @@ from test_story_28_2_requests import model_rows, named_say, say_scene
 from test_story_28_2_talk import scenario as talk_scenario
 
 BACKSPACE = "\x7f"
+CTRL_X_J = "\x18j"
+CTRL_X_S = "\x18s"
 DISCLOSURE = "Everyone in the room sees your limit, your spend and the fallback setting."
 
 
@@ -121,3 +123,24 @@ def test_a_wake_the_own_limit_refuses_is_said_and_ends_the_turn(monkeypatch, sho
         assert refusal in shown, shown
         assert "Streaming" not in shown, shown
         assert model_rows(run, "hq") == []
+
+
+@MARK
+def test_the_jump_from_a_room_row_of_the_roster_opens_that_rooms_invite_card(
+        monkeypatch, short_root):
+    """Unit 7 through real hosts: Kira's room invites Mina. Mina's Agents tab lists the invite
+    as its own row, and `Ctrl+X j` (the roster's jump) opens exactly that invite's card; the
+    card is the room's own, with Kira's room name and the Accept key."""
+    with talk_scenario(monkeypatch, short_root, "spend-roster") as run:
+        pair_both(run)
+        writers, _ = fronts_of(run, with_observers=False)
+        all_rooms_on(writers)
+        kira_creates(run, writers)
+        mina = writers[MINA]
+        # The card is not opened from the Needs-you list here: only the roster is used.
+        mina.send(CTRL_X_S)
+        agents = seen(mina, "room invite", "the invite as a row of Mina's roster", 90)
+        assert "NEEDS YOU" in agents, agents
+        mina.send(CTRL_X_J)
+        card = seen(mina, "Decision: Room invite", "the jump opening the invite card", 60)
+        assert "auth-flow" in flat(card), card

@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use super::act_decide::{ConflictChoice, DisagreementChoice, check_decide};
 use super::act_items::{NewItem, close_parts, discussion_of, open_discussion, release_parts};
 use super::act_stops::{hold_release_parts, reopen_parts, wake_hold_refusal};
-use super::binding::bound_room;
+use super::binding::bound_room_known;
 use super::fold::{EntryStatus, Phase, Projection, Role};
 use super::local::{
     RoomHost, RoomRefusal, check_budget, check_terms_budget, check_topic, load_signer,
@@ -616,7 +616,7 @@ impl RoomHost {
         {
             return Ok(room);
         }
-        match bound_room(self.data_dir(), session) {
+        match bound_room_known(self.data_dir(), session, &mut self.room_sessions.lock()) {
             Ok(Some(room)) => Ok(room),
             Ok(None) => Err(RoomRefusal::NotInRoom),
             Err(StoreError::BadSession) => Err(RoomRefusal::NoSession),

@@ -389,13 +389,16 @@ async fn rig(
         authority.clone(),
         root.clone(),
     ));
-    let subagent = Arc::new(SubagentProvider::new(
-        runner as Arc<dyn SubagentRunner>,
-        node_tree,
-        Arc::new(tokio::sync::RwLock::new(AgentRegistry::new())),
-        info,
-        spool,
-    ));
+    let subagent = Arc::new(
+        SubagentProvider::new(
+            runner as Arc<dyn SubagentRunner>,
+            node_tree,
+            Arc::new(tokio::sync::RwLock::new(AgentRegistry::new())),
+            info,
+            spool,
+        )
+        .with_live_failover(Arc::clone(&config)),
+    );
     subagent.set_authority(authority, root).await;
     let composite = Arc::new(CompositeToolsetAdapter::new(
         Arc::new(NoOpToolSet) as Arc<dyn ToolSetPort>,
@@ -793,6 +796,45 @@ async fn a_failover_attempt_is_metered_like_the_first() {
         spent >= 777_000 + 8_192,
         "the failed attempt is charged its whole reservation and the replacement what it \
          measured: {spent}"
+    );
+}
+
+/// A routed child (the `task` tool under a failover policy) whose primary does not open fails
+/// over once, inside the child, and both attempts are the session's spend.
+///
+/// Red when: the child's replacement attempt is not metered through the room, or the failed
+/// attempt is not charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_childs_failover_attempt_is_metered_like_the_first() {
+    // p serves the parent's request (a task call), then does not open for the child; the
+    // child's replacement q answers; p serves the parent's last request.
+    let primary = Endpoint::new("p", vec![Reply::Task(observed(4_000, 0)), Reply::Down]);
+    let backup = Endpoint::new("q", vec![Reply::Say(observed(300_000, 0))]);
+    let rig = rig(
+        &[primary.clone(), backup.clone()],
+        tokens(100_000_000),
+        tokens(100_000_000),
+        |config| {
+            config.failover.routes.push(FailoverRouteConfig {
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                alternatives: vec![ModelTarget::new("q", "m")],
+            });
+        },
+    )
+    .await;
+    rig.turn(TurnOrigin::Interactive).await;
+    assert_eq!(
+        (primary.count(), backup.count()),
+        (3, 1),
+        "parent, the child's failed attempt and the parent again on p; the child's answer on q"
+    );
+    rig.reported().await;
+    let (spent, _) = rig.settled();
+    assert!(
+        spent >= 4_000 + 300_000 + 4_096,
+        "the child's failed attempt is charged its whole reservation (its output ceiling), \
+         its replacement what it measured: {spent}"
     );
 }
 
