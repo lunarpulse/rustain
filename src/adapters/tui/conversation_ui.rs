@@ -400,6 +400,20 @@ pub fn open_at_ask(state: &mut TuiState, alias: &str, ask: &str) {
     open(state, alias);
 }
 
+/// The daemon's roster says a paired peer's message is held for the operator: read the held
+/// list now rather than at the next poll, so the card is in Needs you (and `^X q` opens it)
+/// when the cue first says so.
+pub fn held_ask_arrived(state: &mut TuiState) {
+    state.conversation.held_wanted = true;
+}
+
+/// Takes the wish for a held-list read ahead of the poll (what the tick does).
+#[cfg(test)]
+#[must_use]
+pub fn take_held_read_wanted(state: &mut TuiState) -> bool {
+    std::mem::take(&mut state.conversation.held_wanted)
+}
+
 /// Whether the thread frame is the one on top.
 #[must_use]
 pub fn is_top(state: &TuiState) -> bool {

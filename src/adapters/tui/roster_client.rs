@@ -240,7 +240,21 @@ pub fn apply_view(state: &mut TuiState, view: RosterView) -> bool {
         .map(|row| row_id(&row.key))
         .collect();
     client.pages.retain(|id, _| ids.contains(id));
+    // A held message the operator has not been shown yet: the roster says so before the poll
+    // would, and the cue must not outrun the card (`^X q` would find no decision).
+    let is_held = |target: &RosterTarget| matches!(target.target, TargetRef::Held { .. });
+    let new_held = view.targets.iter().flatten().any(|target| {
+        is_held(target)
+            && !client
+                .held
+                .as_ref()
+                .and_then(|old| old.targets.as_ref())
+                .is_some_and(|old| old.iter().any(|known| known.key == target.key))
+    });
     client.held = Some(view);
+    if new_held {
+        crate::adapters::tui::conversation_ui::held_ask_arrived(state);
+    }
     for toast in toasts {
         notifications::info(state, NoticeSource::Peer, toast);
     }
@@ -668,6 +682,27 @@ mod tests {
 
     fn top(state: &TuiState) -> Option<Surface> {
         state.modal_stack.top().map(|frame| frame.surface)
+    }
+
+    #[test]
+    fn story26_5_a_new_held_message_asks_for_the_held_list_at_once_and_a_repeat_does_not() {
+        use crate::adapters::tui::conversation_ui::take_held_read_wanted as taken;
+        let held = |key: &str| RosterTarget {
+            target: TargetRef::Held {
+                peer: "srv".to_owned(),
+                message: key.to_owned(),
+            },
+            ..ask(&peer("srv"), key, "a1", 10)
+        };
+        let mut state = TuiState::new(80, 24);
+        apply_view(&mut state, view(1, 1, two_asks()));
+        assert!(!taken(&mut state), "a question is not a held message");
+        apply_view(&mut state, view(1, 2, vec![held("h1")]));
+        assert!(taken(&mut state), "a new held message is read at once");
+        apply_view(&mut state, view(1, 3, vec![held("h1")]));
+        assert!(!taken(&mut state), "the same held message asks nothing");
+        apply_view(&mut state, view(1, 4, vec![held("h1"), held("h2")]));
+        assert!(taken(&mut state), "a second held message is read at once");
     }
 
     #[test]
