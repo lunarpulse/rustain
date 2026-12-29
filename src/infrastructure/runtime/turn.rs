@@ -1132,6 +1132,13 @@ async fn run_turn_body(
         storage: Arc::clone(&storage),
         conversation_id: conversation_id.clone(),
     };
+    // The daemon keeps one conversation, and a channel turn writes into it: an operator turn
+    // that replays a row another surface wrote is answered by no standing grant. Only the
+    // grants: nothing about the turn is tainted, so its hooks run as before.
+    let history_bars_grants = conversation_snapshot.messages.iter().any(|row| {
+        row.role == crate::domain::models::MessageRole::User
+            && row.origin != crate::domain::models::ChannelKind::Terminal
+    });
     let pre_turn_save = storage.save_conversation(&conversation_snapshot);
     let saved = if let Some(execution) = &mut ask_execution {
         if execution.stopped_before_work() {
@@ -2375,6 +2382,7 @@ async fn run_turn_body(
                             background: None,
                             operators_own_wake: false,
                             taint_apart_from_route: false,
+                            bar_standing_grants: history_bars_grants,
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =

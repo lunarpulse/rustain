@@ -1396,6 +1396,186 @@ mod tests {
         assert_eq!(core.build_count(), 1, "still 1 after a second activation");
     }
 
+    /// A provider that asks for one `Bash` call, then answers once it has the result.
+    struct BashThenText;
+
+    #[async_trait::async_trait]
+    impl StreamingProvider for BashThenText {
+        async fn stream_completion(
+            &self,
+            messages: Vec<Message>,
+            _options: CompletionOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, StreamChunk>,
+            crate::domain::errors::ProviderError,
+        > {
+            let chunks = if messages.last().is_some_and(|m| !m.tool_results.is_empty()) {
+                vec![
+                    StreamChunk::Text {
+                        content: "done".into(),
+                        parent_tool_use_id: None,
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::EndTurn,
+                        explicit_terminal: true,
+                    },
+                ]
+            } else {
+                vec![
+                    StreamChunk::ToolUse {
+                        id: "call-1".into(),
+                        name: "Bash".into(),
+                        input: serde_json::json!({"command": "true"}),
+                    },
+                    StreamChunk::TurnComplete {
+                        stop_reason: StopReason::ToolUse,
+                        explicit_terminal: true,
+                    },
+                ]
+            };
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+        async fn abort(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        fn provider_id(&self) -> String {
+            "bash-then-text".into()
+        }
+        fn list_models(&self) -> Vec<crate::domain::models::provider::ModelDescriptor> {
+            Vec::new()
+        }
+        async fn health_check(&self) -> Result<(), crate::domain::errors::ProviderError> {
+            Ok(())
+        }
+        async fn connectivity_probe(
+            &self,
+        ) -> Result<crate::domain::ports::ProbeOutcome, crate::domain::errors::ProviderError>
+        {
+            Ok(crate::domain::ports::ProbeOutcome {
+                latency: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    /// Run one turn that asks for `Bash`; whether the call waited for a card.
+    async fn bash_waits(
+        rt: &DaemonTurnRuntime,
+        conversation: &mut Conversation,
+        origin: ChannelKind,
+        turn_origin: TurnOrigin,
+    ) -> bool {
+        let mut events = rt.approval.subscribe();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let mut handle = rt
+            .drive_turn(
+                "run it".into(),
+                origin,
+                conversation,
+                &tx,
+                turn_origin,
+                cancel.clone(),
+            )
+            .await;
+        let requested = |event: Result<_, _>| {
+            matches!(
+                event,
+                Ok(
+                    crate::domain::services::approval_runtime::ApprovalRuntimeEvent::Requested { .. }
+                )
+            )
+        };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    event = events.recv() => if requested(event) { return true },
+                    _ = &mut handle => return std::iter::from_fn(|| events.try_recv().ok())
+                        .any(|event| requested(Ok(event))),
+                }
+            }
+        })
+        .await
+        .expect("the turn ended or asked");
+        cancel.cancel();
+        handle.abort();
+        asked
+    }
+
+    /// The daemon's own runtime, with the operator's `always_tools = ["Bash"]` loaded as the
+    /// composition loads it: an operator turn runs the call with no card; a cron turn and a
+    /// channel turn wait for one; and an operator turn that replays what a channel sender wrote
+    /// waits too.
+    #[tokio::test]
+    async fn a_loaded_grant_answers_the_operators_turn_and_not_cron_channel_or_their_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        std::fs::write(&config, "[permissions]\nalways_tools = [\"Bash\"]\n").unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut rt = noop_runtime(workspace.clone());
+        {
+            let rt = Arc::get_mut(&mut rt).unwrap();
+            rt.provider = Arc::new(BashThenText);
+            rt.security = Arc::new(
+                crate::adapters::security_adapter::HeadlessSecurityAdapter::new(workspace.clone()),
+            );
+            rt.tools = Arc::new(crate::adapters::toolset_adapter::ToolSetAdapter::new(
+                workspace.clone(),
+                rt.storage.clone(),
+                Arc::new(ArcSwap::from_pointee(
+                    Arc::new(crate::adapters::sandbox::NoOpSandbox)
+                        as Arc<dyn crate::domain::ports::SandboxManager>,
+                )),
+                Arc::new(tokio::sync::RwLock::new(
+                    crate::domain::models::sandbox::SandboxPolicy::Permissive,
+                )),
+            ));
+            rt.approval = crate::infrastructure::standing_grants::approval_runtime(
+                crate::infrastructure::standing_grants::Host::Daemon,
+                config,
+                &workspace,
+                16,
+                crate::domain::models::AutoApprovePolicy::Ask,
+            );
+            rt.tool_scheduler = ToolScheduler::new(
+                rt.security.clone(),
+                rt.tools.clone(),
+                rt.approval.clone(),
+                16,
+            );
+        }
+        let fresh = |id: &str| Conversation {
+            id: id.into(),
+            ..Default::default()
+        };
+        let mut operator = fresh("operator");
+        assert!(
+            !bash_waits(
+                &rt,
+                &mut operator,
+                ChannelKind::Terminal,
+                TurnOrigin::Interactive
+            )
+            .await,
+            "the operator's turn is answered by the loaded grant"
+        );
+        let mut cron = fresh("cron");
+        assert!(bash_waits(&rt, &mut cron, ChannelKind::Cron, TurnOrigin::Cron).await);
+        let mut shared = fresh("shared");
+        assert!(bash_waits(&rt, &mut shared, ChannelKind::Telegram, TurnOrigin::Channel).await);
+        // The channel's row is in the one conversation; the operator's next turn replays it.
+        assert!(
+            bash_waits(
+                &rt,
+                &mut shared,
+                ChannelKind::Terminal,
+                TurnOrigin::Interactive
+            )
+            .await,
+            "text a channel sender wrote is in this turn's history"
+        );
+    }
+
     #[tokio::test]
     async fn drive_turn_tags_user_message_with_supplied_origin() {
         let tmp = tempfile::tempdir().unwrap();

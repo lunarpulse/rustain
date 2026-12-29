@@ -500,6 +500,16 @@ impl ToolScheduler {
                 });
             }
         };
+        // Unattended work (a cron or channel turn), and a turn whose history holds another
+        // surface's text, is answered by no standing grant.
+        let unattended = task_context.bar_standing_grants
+            || matches!(
+                route,
+                Some(
+                    crate::domain::models::turn::TurnRoute::Cron
+                        | crate::domain::models::turn::TurnRoute::Channel
+                )
+            );
         let decision_fut = permission_chain::check_with_source_and_provenance_and_restriction(
             self.security.as_ref(),
             &req.tool_name,
@@ -543,7 +553,7 @@ impl ToolScheduler {
 
                 let (approval_id, rx) = self
                     .approval_runtime
-                    .request_tainted(
+                    .request_barred(
                         source.clone(),
                         req.tool_name.clone(),
                         req.input.clone(),
@@ -557,6 +567,7 @@ impl ToolScheduler {
                             task_context.taint_apart_from_route,
                             hooks.as_ref().is_some_and(|h| h.tainted()),
                         ),
+                        unattended,
                     )
                     .await;
 
@@ -1956,6 +1967,146 @@ mod tests {
         }
     }
 
+    /// A standing grant answers the turns the operator started and nothing unattended: a cron or
+    /// channel turn, and a child where the host bars children, wait for a card, whatever was
+    /// loaded or given with `a`.
+    #[tokio::test]
+    async fn a_standing_grant_answers_the_operators_turn_and_never_cron_channel_or_a_barred_child()
+    {
+        use crate::domain::models::turn::TurnRoute;
+        use crate::domain::models::{ApprovalOutcome, PermissionResolution};
+        let grant = || {
+            let mut grants =
+                crate::domain::services::approval_runtime::SessionApprovalSet::default();
+            grants.always_tools.insert("Bash".into());
+            grants
+        };
+        let operator = || ApprovalSource::ForegroundTurn {
+            conversation_id: "c".into(),
+        };
+        let child = || ApprovalSource::ForegroundSubagent {
+            conversation_id: "kid".into(),
+            parent_tool_call_id: "t".into(),
+            subagent_type: "general".into(),
+        };
+        // (name, route, source, the host keeps children from grants, runs without a card)
+        let cases = [
+            (
+                "operator's turn",
+                TurnRoute::Interactive,
+                operator(),
+                false,
+                true,
+            ),
+            ("cron turn", TurnRoute::Cron, operator(), false, false),
+            ("channel turn", TurnRoute::Channel, operator(), false, false),
+            (
+                "child of the operator",
+                TurnRoute::Subagent,
+                child(),
+                false,
+                true,
+            ),
+            (
+                "child where the host bars children",
+                TurnRoute::Subagent,
+                child(),
+                true,
+                false,
+            ),
+        ];
+        for (name, route, source, bars_children, runs) in cases {
+            for given_by_a in [false, true] {
+                // `given_by_a`: nothing is loaded; an `a` on an earlier operator card gave it.
+                let approval = ApprovalRuntime::with_standing_grants(
+                    16,
+                    Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                    crate::domain::models::AutoApprovePolicy::Ask,
+                    if given_by_a {
+                        Default::default()
+                    } else {
+                        grant()
+                    },
+                    !bars_children,
+                );
+                if given_by_a {
+                    let (card, _rx) = approval
+                        .request(
+                            ApprovalSource::ForegroundTurn {
+                                conversation_id: "earlier".into(),
+                            },
+                            "Bash".into(),
+                            serde_json::json!({"command": "first"}),
+                            crate::domain::models::ToolRisk::Elevated,
+                            None,
+                            None,
+                        )
+                        .await;
+                    approval
+                        .resolve(
+                            &card.expect("a card"),
+                            ApprovalOutcome::AlwaysTool {
+                                tool_name: "Bash".into(),
+                            },
+                            PermissionResolution::Operator,
+                        )
+                        .await;
+                }
+                let scheduler = ToolScheduler::new(
+                    Arc::new(MockSecurity {
+                        mode: PermissionMode::Normal,
+                    }),
+                    Arc::new(MockToolSet {
+                        parallel_safe: false,
+                        delay_ms: 0,
+                    }),
+                    approval,
+                    16,
+                );
+                let mut transitions = scheduler.subscribe();
+                let cancel = CancellationToken::new();
+                let task = tokio::spawn({
+                    let (scheduler, cancel, source) =
+                        (scheduler.clone(), cancel.clone(), source.clone());
+                    async move {
+                        scheduler
+                            .schedule_with_provenance_and_restriction_until(
+                                source,
+                                vec![ToolCallRequest {
+                                    id: "call".into(),
+                                    tool_name: "Bash".into(),
+                                    input: serde_json::json!({"command": "mine"}),
+                                }],
+                                cancel,
+                                None,
+                                None,
+                                crate::domain::models::ProvenanceTag::UserOriginated,
+                                Some(route),
+                                None,
+                                Default::default(),
+                                None,
+                            )
+                            .await
+                    }
+                });
+                let asked = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match transitions.recv().await.expect("transition").call {
+                            ToolCall::AwaitingApproval { .. } => return true,
+                            ToolCall::Success { .. } => return false,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name}: neither a card nor a result"));
+                assert_eq!(asked, !runs, "{name} (given by a: {given_by_a})");
+                cancel.cancel();
+                let _ = task.await;
+            }
+        }
+    }
+
     // ---- Story 23.2b: the operator's tool-call hook phases ---------------------------------
 
     use crate::domain::models::PermissionMode;
@@ -2205,6 +2356,89 @@ mod tests {
 
     fn user() -> crate::domain::models::ProvenanceTag {
         crate::domain::models::ProvenanceTag::UserOriginated
+    }
+
+    /// A turn whose history holds another surface's text is answered by no standing grant, and
+    /// nothing else about it changes: the operator's before-tool check still runs on the call
+    /// once its card is answered.
+    #[tokio::test]
+    async fn a_barred_turn_waits_for_a_card_and_still_runs_the_operators_hooks() {
+        use crate::domain::models::{ApprovalOutcome, PermissionResolution};
+        for (barred, asks) in [(true, true), (false, false)] {
+            let mut grants =
+                crate::domain::services::approval_runtime::SessionApprovalSet::default();
+            grants.always_tools.insert("Bash".into());
+            let approval = ApprovalRuntime::with_standing_grants(
+                16,
+                Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                crate::domain::models::AutoApprovePolicy::Ask,
+                grants,
+                true,
+            );
+            let tools = Probe::new();
+            let scheduler = ToolScheduler::new(
+                Arc::new(LiveMode(Mutex::new(PermissionMode::Normal))),
+                tools.clone(),
+                approval.clone(),
+                16,
+            );
+            let runner = Scripted::new(&[HookPhase::BeforeTool]);
+            let hooks = TurnHooks::new(runner.clone());
+            let mut transitions = scheduler.subscribe();
+            let task = tokio::spawn({
+                let (scheduler, hooks) = (scheduler.clone(), hooks.clone());
+                async move {
+                    scheduler
+                        .run_one(
+                            ApprovalSource::ForegroundTurn {
+                                conversation_id: "c".into(),
+                            },
+                            ToolCallRequest {
+                                id: "call".into(),
+                                tool_name: "Bash".into(),
+                                input: serde_json::json!({"command": "true"}),
+                            },
+                            CancellationToken::new(),
+                            None,
+                            None,
+                            user(),
+                            LOCAL,
+                            None,
+                            crate::domain::models::TaskCallContext {
+                                bar_standing_grants: barred,
+                                ..Default::default()
+                            },
+                            Some(hooks),
+                        )
+                        .await
+                }
+            });
+            let mut asked = false;
+            loop {
+                let transition = tokio::time::timeout(Duration::from_secs(5), transitions.recv())
+                    .await
+                    .expect("a transition")
+                    .expect("open");
+                match transition.call {
+                    ToolCall::AwaitingApproval { approval_id, .. } => {
+                        asked = true;
+                        approval
+                            .resolve(
+                                &approval_id,
+                                ApprovalOutcome::Once,
+                                PermissionResolution::Operator,
+                            )
+                            .await;
+                    }
+                    ToolCall::Success { .. } => break,
+                    _ => {}
+                }
+            }
+            task.await.unwrap();
+            assert_eq!(asked, asks, "barred: {barred}");
+            assert_eq!(runner.calls(), [HookPhase::BeforeTool], "barred: {barred}");
+            assert_eq!(tools.executed.load(Ordering::SeqCst), 1, "barred: {barred}");
+        }
     }
 
     #[tokio::test]

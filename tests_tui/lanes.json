@@ -4,6 +4,7 @@
     "test_harness_waits.py": "core",
     "test_lane_guard.py": "core",
     "test_receipt_controls.py": "governance",
+    "test_daemon_standing_grants.py": "native_nightly",
     "test_story_10_4_subagent_panel.py": "core",
     "test_story_11_memory.py": "core",
     "test_story_18_10_topic_received.py": "native_nightly",

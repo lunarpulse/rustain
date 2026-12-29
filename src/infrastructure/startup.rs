@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::adapters::approval_persistence_toml::ApprovalPersistenceToml;
 use crate::adapters::cli::commands::{
     AuthAction, Cli, CliParseFailure, Command, ConfigAction, DaemonAction, ParsedCli,
     ProfileAction, parse_cli_from,
@@ -27,12 +26,11 @@ use crate::domain::ports::{
     ClipboardPort, PersonaPort, ProfileResolver, SecurityPort, StoragePort, StreamingProvider,
     ToolSetPort, WorkspaceRegistryReaderPort,
 };
-use crate::domain::services::approval_runtime::ApprovalRuntime;
 use crate::domain::services::plan_manager::PlanManager;
 use crate::domain::services::plan_mode_injector::{DefaultPlanInjector, PlanModeInjector};
 use crate::infrastructure::runtime::app_state::AppState;
 use crate::infrastructure::runtime::event_loop;
-use crate::infrastructure::{config, logging, paths, permission_rules, signals};
+use crate::infrastructure::{config, logging, paths, signals, standing_grants};
 
 /// Error type for subcommand exits where output was already printed.
 /// Carries the exit code so destructive/scriptable subcommands can return
@@ -1956,25 +1954,17 @@ pub async fn run() -> Result<()> {
     let user_config = paths::config_dir()
         .unwrap_or_else(|_| workspace_path.join(".rustain"))
         .join("config.toml");
-    let workspace_rules = workspace_path.join(".rustain").join("permissions.toml");
-    let persistence = Arc::new(ApprovalPersistenceToml::new(
-        user_config.clone(),
-        workspace_rules.clone(),
-    ));
-    let approval_runtime = ApprovalRuntime::new_with_subagent_policy(
+    let approval_runtime = standing_grants::approval_runtime(
+        standing_grants::Host::Terminal,
+        user_config,
+        &workspace_path,
         raw_capacity,
-        persistence,
         app_config.subagents.auto_approve,
     );
     if app_config.subagents.auto_approve == AutoApprovePolicy::Allow {
         let msg = "⚠ subagents.auto_approve = 'allow' — subagent tool calls bypass user approval. Use only on trusted workloads.";
         tracing::warn!("{}", msg);
         accumulated_notices.push(msg.to_string());
-    }
-    approval_runtime.load_session().await;
-    if let Ok(ruleset) = permission_rules::load_rules(&user_config, &workspace_rules) {
-        let seed = ruleset.seed_session();
-        approval_runtime.seed_session(seed).await;
     }
     let plans_dir = workspace_path.join(".rustain").join("plans");
     let plan_manager = Arc::new(PlanManager::new(plans_dir));

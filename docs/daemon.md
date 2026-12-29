@@ -782,6 +782,48 @@ The daemon has no human at a prompt, so tool approval (Story 12.2b AC6):
   reports it failed with the existing restart detail. Shutdown does not authorize
   or resume that task.
 
+### Standing grants
+
+The daemon reads the operator's standing grants once, when its runtime is built at the first
+turn: `[permissions] always_tools` and `always_servers` of the **user** `config.toml`. Unlike
+the standalone terminal it does not read `.rustain/permissions.toml` in the workspace: a tool
+can write that file, and a restart would turn the write into a grant. An MCP server grant
+names the tool's server id as the permission chain sees it, `mcp__<server>` (for example
+`always_servers = ["mcp__github"]`). Removing a grant from `config.toml` takes effect at the
+next daemon start.
+
+`a` on a permission card saves a tool grant into `[permissions]` of the user `config.toml`
+(other values are kept; comments and layout are not; a `config.toml` that is a symlink is
+written where it points). If the save fails, the grant holds for the session only and the
+daemon log says so. A restarted daemon answers the same call with no card.
+
+A standing grant answers only turns the operator started:
+
+| Turn | A standing grant answers it | `a` on its card |
+|---|---|---|
+| Interactive (attached terminal) whose history holds only the operator's own text | yes | saves the grant |
+| Interactive turn whose history holds a row a channel sender wrote (until `/clear`; a daemon restart restores that history, so it lasts) | **no** | counts as `y` (once), saves nothing |
+| Cron turn, channel (Telegram, Slack) turn | **no** | counts as `y` (once), saves nothing |
+| Peer, local-session and room turns, and turns that hold text those parties wrote (also tainted history) | **no** | counts as `y` (once), saves nothing |
+| Share-link guest | a guest can allow one call or turn it down; no grant can be spelled | none |
+
+The bar for channel text in the history is for grants only: the turn is not otherwise changed,
+and the operator's hooks run as before. A cron job's reply is committed to the operator's
+conversation as an assistant row; it does not bar grants, so a standing grant still answers
+the operator's next turn.
+
+The daemon launches no child agents today. If it does, no standing grant answers a child
+agent's call. `subagents.auto_approve` is unchanged; the daemon does not read it.
+
+Two things are called unattended. A turn with **no writer attached** gets the
+deny-by-default policy above. A **cron or channel turn** is never answered by a standing grant
+whether or not a writer is attached. An operator turn that keeps running after the writer
+detaches is answered by the loaded grants, so its granted mutating calls run and are not
+denied as "no one was attached".
+
+A channel reply (`approve`/`deny` from an allow-listed sender) is `y` or `n` only; it never
+creates a grant.
+
 ### Sandbox (Story 23.1)
 
 The daemon reads `[sandbox]` like every other root (see the README "Sandbox"

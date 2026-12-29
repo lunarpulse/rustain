@@ -579,6 +579,8 @@ const SKIPPED_TEST_FILES: &[&str] = &[
     "src/domain/models/roster_tests.rs",
     "src/domain/services/approval_guest_tests.rs",
     "src/domain/services/approval_room_tests.rs",
+    "src/domain/services/approval_standing_tests.rs",
+    "src/infrastructure/composition/daemon_grants_tests.rs",
     "src/infrastructure/runtime/attach_keys_split_tests.rs",
     "src/infrastructure/runtime/attach_loop/afd_tests.rs",
     "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",

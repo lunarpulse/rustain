@@ -1433,7 +1433,7 @@ fn resolve_daemon_tools_adapter(tools_name: &str, a2a_peers: usize) -> (String, 
 /// that builds the live, connection-holding parts (provider via
 /// [`init_provider_layer`](crate::infrastructure::startup::init_provider_layer),
 /// tools via [`build_tools`], the Message-tier assembler via
-/// [`build_context_assembler`], a deny-by-default [`ApprovalRuntime`], the
+/// [`build_context_assembler`], an [`ApprovalRuntime`] holding the operator's grants, the
 /// `ToolScheduler`, ledger/telemetry/plan-injector) on **first activity** behind
 /// the core's single `OnceCell`. An idle daemon therefore holds no live provider
 /// connection (NFR46). Reuses the SAME `build_*` factories startup uses — no
@@ -1741,11 +1741,17 @@ pub fn build_daemon_core(
                 // bundle-tier port from the same `ctx` whose topic store the
                 // verified-peer delivery handler fills.
                 let context = build_context(&context_name, context_config.as_ref(), &ctx)?;
-                // Deny-by-default approval (AC6): NoOp persistence so no stale
-                // "always-allow" rule can undermine the unattended deny policy.
-                let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
+                // The operator's standing grants (`[permissions]` of the user config only, never a
+                // workspace file) and the saving of an `a`. They answer only turns the operator
+                // started: the runtime never lets one answer a cron or channel turn, a child
+                // agent, or another party's turn, so the unattended deny policy (AC6) stands.
+                // `subagents.auto_approve` stays unread here.
+                let approval = crate::infrastructure::standing_grants::approval_runtime(
+                    crate::infrastructure::standing_grants::Host::Daemon,
+                    factory_config_dir.join("config.toml"),
+                    &workspace,
                     raw_capacity,
-                    Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                    crate::domain::models::AutoApprovePolicy::Ask,
                 );
                 let tool_scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
                     security.clone(),
@@ -3199,3 +3205,6 @@ allowed_chat_ids = []
         );
     }
 }
+
+#[cfg(all(test, unix, not(feature = "a2a")))]
+mod daemon_grants_tests;

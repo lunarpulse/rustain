@@ -29,6 +29,7 @@ pub mod search;
 pub mod session_store;
 pub mod signals;
 pub mod skill_cache;
+pub mod standing_grants;
 pub mod startup;
 pub mod subagent;
 pub mod supervisor;
