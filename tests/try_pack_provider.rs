@@ -268,28 +268,22 @@ impl PythonProvider {
             .stderr(Stdio::null())
             .spawn()
             .expect("python3 is required for the Rule 6 byte comparison");
+        // The fixture binds before it prints the banner, so the port is live once the banner
+        // is read. Both lines are read: a pipe closed before the second is written kills the
+        // fixture (BrokenPipeError) and takes its listener with it.
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut banner = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut banner)
-            .unwrap();
+        stdout.read_line(&mut banner).unwrap();
         let url = banner
             .strip_prefix("listening http://")
             .unwrap_or_else(|| panic!("the fixture did not start: {banner:?}"));
         let addr: SocketAddr = url.trim().parse().unwrap();
-        // The banner is printed by the fixture; wait, bounded, until its port accepts (a
-        // loaded host can run the first request ahead of the fixture's accept loop), and say
-        // so if the fixture is gone rather than refusing the first request.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::net::TcpStream::connect(addr).is_err() {
-            if let Ok(Some(status)) = child.try_wait() {
-                panic!("the Python fixture exited ({status}) after its banner");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the Python fixture never accepted on {addr}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        let mut hash = String::new();
+        stdout.read_line(&mut hash).unwrap();
+        assert!(
+            hash.starts_with("scene sha256:"),
+            "the fixture's second banner line: {hash:?}"
+        );
         Self {
             child,
             addr,

@@ -14,7 +14,6 @@ Set RUSTAIN_TUI_BINARY (a debug binary is enough). Evidence is kept like the 19.
 from contextlib import ExitStack
 import json
 import os
-import tomllib
 
 import pytest
 
@@ -25,6 +24,11 @@ from test_story_19_20c_exact_approval import Evidence, _daemon, _tui
 from test_story_26_2_pairing import _press_until
 
 CARD = "Decision: Permission"
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    import tomli as tomllib
 
 
 def _turn(expect, content, stop):
