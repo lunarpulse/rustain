@@ -165,7 +165,8 @@ pub use session_holder::{HeldSession, HolderState, SessionHolderPort};
 pub use session_port::SessionPort;
 pub use subagent_runner::{
     BackgroundHost, CAPTURE_DEADLINE, LAUNCH_ORIGIN, LAUNCH_PARENT, LaunchContext, OwnedCall,
-    OwnerKey, ParentRoute, SubagentRunner, WorkOrigin, scope_launch, take_launch,
+    OwnerKey, ParentRoute, SubagentRunner, WorkOrigin, scope_launch, scope_unattended, take_launch,
+    unattended_call,
 };
 pub use supervised_nodes::{SupervisedNodes, SupervisedNodesError};
 pub use task_nodes::{TaskNodeHandle, TaskNodes, TaskNodesError};

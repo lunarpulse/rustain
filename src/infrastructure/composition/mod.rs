@@ -1741,11 +1741,16 @@ pub fn build_daemon_core(
                 // bundle-tier port from the same `ctx` whose topic store the
                 // verified-peer delivery handler fills.
                 let context = build_context(&context_name, context_config.as_ref(), &ctx)?;
-                // Deny-by-default approval (AC6): NoOp persistence so no stale
-                // "always-allow" rule can undermine the unattended deny policy.
-                let approval = crate::domain::services::approval_runtime::ApprovalRuntime::new(
+                // The operator's standing grants (`[permissions]` and the workspace rules) and
+                // the saving of an `a`, as the standalone terminal has them. They answer only
+                // the turns the operator started: the runtime never lets one answer a cron or
+                // channel turn, a child of one, or another party's turn, so the unattended
+                // deny policy (AC6) stands. `subagents.auto_approve` stays unread here.
+                let approval = crate::infrastructure::standing_grants::approval_runtime(
+                    factory_config_dir.join("config.toml"),
+                    &workspace,
                     raw_capacity,
-                    Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                    crate::domain::models::AutoApprovePolicy::Ask,
                 );
                 let tool_scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
                     security.clone(),

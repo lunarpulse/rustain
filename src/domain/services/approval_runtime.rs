@@ -134,6 +134,10 @@ struct PendingRecord {
     /// The call comes from another party or from a tainted turn: no standing grant answers it
     /// and an `Always*` given on its card counts as `Once`.
     restricted: bool,
+    /// The call is unattended work (a cron or channel turn, or a child of one): no standing
+    /// grant answers it and an `Always*` given on its card counts as `Once`. Unlike
+    /// `restricted`, it leaves the subagent policy alone.
+    unattended: bool,
     /// The scheduler said the turn holds text another party wrote, apart from the call's own
     /// origin. A room fallback never clears this (Story 28.5).
     tainted: bool,
@@ -310,6 +314,7 @@ pub struct ApprovalRuntime {
     session: Arc<RwLock<SessionApprovalSet>>,
     persistence: Arc<dyn ApprovalPersistencePort>,
     subagent_auto_approve: AutoApprovePolicy,
+    unattended: unattended::UnattendedAgents,
     rejected_count: AtomicUsize,
     next_seq: AtomicU64,
     shut_down: AtomicBool,
@@ -327,6 +332,22 @@ impl ApprovalRuntime {
         persistence: Arc<dyn ApprovalPersistencePort>,
         subagent_auto_approve: AutoApprovePolicy,
     ) -> Arc<Self> {
+        Self::with_standing_grants(
+            event_capacity,
+            persistence,
+            subagent_auto_approve,
+            SessionApprovalSet::default(),
+        )
+    }
+
+    /// Construct a runtime that starts with `grants` standing (loaded from the operator's
+    /// config and rules): the grants answer the operator's own turns from the first call.
+    pub fn with_standing_grants(
+        event_capacity: usize,
+        persistence: Arc<dyn ApprovalPersistencePort>,
+        subagent_auto_approve: AutoApprovePolicy,
+        grants: SessionApprovalSet,
+    ) -> Arc<Self> {
         let cap = if event_capacity == 0 {
             tracing::warn!("ApprovalRuntime event_capacity was 0, falling back to 1024");
             1024
@@ -337,9 +358,10 @@ impl ApprovalRuntime {
         Arc::new(Self {
             pending: PendingTable::default(),
             events,
-            session: Arc::new(RwLock::new(SessionApprovalSet::default())),
+            session: Arc::new(RwLock::new(grants)),
             persistence,
             subagent_auto_approve,
+            unattended: unattended::UnattendedAgents::default(),
             rejected_count: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
@@ -456,16 +478,13 @@ impl ApprovalRuntime {
         server_id: Option<&str>,
         path_hint: Option<&str>,
     ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
-        self.request_tainted(source, tool, input, risk, server_id, path_hint, false)
-            .await
+        self.request_barred(
+            source, tool, input, risk, server_id, path_hint, false, false,
+        )
+        .await
     }
 
-    /// [`Self::request`] for a call the scheduler knows is `tainted`: made on a turn that
-    /// holds text another party wrote. A call of another party's turn (a remote peer, a local
-    /// session, a room) or of a tainted turn is answered by no stored fast path: no session
-    /// grant, no saved scope and no subagent `Allow`. It waits for its own card, and an
-    /// `Always*` given there counts as `Once`, so a grant the operator gave for their own
-    /// turns never lets text that someone else wrote run a tool unseen.
+    /// [`Self::request_barred`] for a call that is not unattended work.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_tainted(
         &self,
@@ -477,8 +496,38 @@ impl ApprovalRuntime {
         path_hint: Option<&str>,
         tainted: bool,
     ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
+        self.request_barred(
+            source, tool, input, risk, server_id, path_hint, tainted, false,
+        )
+        .await
+    }
+
+    /// [`Self::request`] for a call the scheduler knows is `tainted`: made on a turn that
+    /// holds text another party wrote. A call of another party's turn (a remote peer, a local
+    /// session, a room) or of a tainted turn is answered by no stored fast path: no session
+    /// grant, no saved scope and no subagent `Allow`. It waits for its own card, and an
+    /// `Always*` given there counts as `Once`, so a grant the operator gave for their own
+    /// turns never lets text that someone else wrote run a tool unseen.
+    ///
+    /// `unattended` (a cron or channel turn) bars the standing grants the same way, but leaves
+    /// the subagent policy as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_barred(
+        &self,
+        source: ApprovalSource,
+        tool: String,
+        input: serde_json::Value,
+        risk: ToolRisk,
+        server_id: Option<&str>,
+        path_hint: Option<&str>,
+        tainted: bool,
+        unattended: bool,
+    ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
         use crate::domain::models::invocation_fingerprint::InvocationFingerprint;
         let restricted = tainted || (source.from_other_party() && !source.is_operators_own_wake());
+        // Unattended work (a cron or channel turn, or a child marked as such) is answered by no
+        // standing grant either; it does not lose the subagent policy by it.
+        let unattended = unattended || self.is_unattended_source(&source);
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).
@@ -574,7 +623,7 @@ impl ApprovalRuntime {
                 });
                 return (None, rx);
             }
-            if !restricted && set.is_auto_approved(&tool, server_id, path_hint) {
+            if !restricted && !unattended && set.is_auto_approved(&tool, server_id, path_hint) {
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(ResolvedApproval {
                     channel: None,
@@ -621,6 +670,7 @@ impl ApprovalRuntime {
                 fp,
                 seq,
                 restricted,
+                unattended,
                 tainted,
                 inserted: std::time::Instant::now(),
             },
@@ -686,6 +736,7 @@ impl ApprovalRuntime {
             // manager as a peer-scoped journal grant. It must not leak into
             // ApprovalRuntime's tool-wide session/persistence policy.
             let session_outcome = if (record.restricted
+                || record.unattended
                 || (record.request.tool == "a2a/sender-consent"
                     && matches!(&record.request.source, ApprovalSource::RemotePeer { .. })))
                 && matches!(
@@ -750,6 +801,7 @@ impl ApprovalRuntime {
                         // peer is admitted only by an explicit answer.
                         if is_sender_consent(&rec.request.tool, &rec.request.source)
                             || rec.restricted
+                            || rec.unattended
                         {
                             continue;
                         }
@@ -779,7 +831,7 @@ impl ApprovalRuntime {
 
             // A restricted card cannot grant for good, so the work record and the caller see
             // what happened: this one call.
-            let outcome = if record.restricted {
+            let outcome = if record.restricted || record.unattended {
                 session_outcome
             } else {
                 outcome
@@ -2060,7 +2112,10 @@ mod guest_tests;
 
 #[path = "approval_room.rs"]
 mod room;
+#[path = "approval_unattended.rs"]
+mod unattended;
 pub use room::{ConsumeAuthority, PendingWait, RoomCall, RoomScope, WaitKind};
+pub use unattended::UnattendedMark;
 
 #[cfg(test)]
 #[path = "approval_room_tests.rs"]

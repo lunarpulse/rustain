@@ -500,6 +500,15 @@ impl ToolScheduler {
                 });
             }
         };
+        // Unattended work (a cron or channel turn, or a child one started) is answered by no
+        // standing grant, and what it launches inherits that.
+        let unattended = matches!(
+            route,
+            Some(
+                crate::domain::models::turn::TurnRoute::Cron
+                    | crate::domain::models::turn::TurnRoute::Channel
+            )
+        ) || self.approval_runtime.is_unattended_source(&source);
         let decision_fut = permission_chain::check_with_source_and_provenance_and_restriction(
             self.security.as_ref(),
             &req.tool_name,
@@ -543,7 +552,7 @@ impl ToolScheduler {
 
                 let (approval_id, rx) = self
                     .approval_runtime
-                    .request_tainted(
+                    .request_barred(
                         source.clone(),
                         req.tool_name.clone(),
                         req.input.clone(),
@@ -557,6 +566,7 @@ impl ToolScheduler {
                             task_context.taint_apart_from_route,
                             hooks.as_ref().is_some_and(|h| h.tainted()),
                         ),
+                        unattended,
                     )
                     .await;
 
@@ -825,13 +835,16 @@ impl ToolScheduler {
         } else {
             None
         };
-        let execute = self.tools.execute_invocation(
-            &req.tool_name,
-            &req.id,
-            input,
-            cancel.clone(),
-            progress_tx,
-            &invocation,
+        let execute = crate::domain::ports::scope_unattended(
+            unattended,
+            self.tools.execute_invocation(
+                &req.tool_name,
+                &req.id,
+                input,
+                cancel.clone(),
+                progress_tx,
+                &invocation,
+            ),
         );
         let exec = if is_bash {
             // Bash owns a direct child and must observe cancellation itself:
@@ -1953,6 +1966,145 @@ mod tests {
             assert_eq!(waits[0].kind, kind, "apart {apart}, hooks {hooks_tainted}");
             cancel.cancel();
             let _ = task.await;
+        }
+    }
+
+    /// A standing grant answers the turns the operator started and nothing unattended: a cron or
+    /// channel turn, and a child of one, wait for a card, whatever was loaded or given with `a`.
+    #[tokio::test]
+    async fn a_standing_grant_answers_the_operators_turn_and_never_cron_channel_or_their_children()
+    {
+        use crate::domain::models::turn::TurnRoute;
+        use crate::domain::models::{ApprovalOutcome, PermissionResolution};
+        let grant = || {
+            let mut grants =
+                crate::domain::services::approval_runtime::SessionApprovalSet::default();
+            grants.always_tools.insert("Bash".into());
+            grants
+        };
+        let operator = || ApprovalSource::ForegroundTurn {
+            conversation_id: "c".into(),
+        };
+        let child = || ApprovalSource::ForegroundSubagent {
+            conversation_id: "kid".into(),
+            parent_tool_call_id: "t".into(),
+            subagent_type: "general".into(),
+        };
+        // (name, route, source, the child is marked unattended, runs without a card)
+        let cases = [
+            (
+                "operator's turn",
+                TurnRoute::Interactive,
+                operator(),
+                false,
+                true,
+            ),
+            ("cron turn", TurnRoute::Cron, operator(), false, false),
+            ("channel turn", TurnRoute::Channel, operator(), false, false),
+            (
+                "child of the operator",
+                TurnRoute::Subagent,
+                child(),
+                false,
+                true,
+            ),
+            (
+                "child of a cron turn",
+                TurnRoute::Subagent,
+                child(),
+                true,
+                false,
+            ),
+        ];
+        for (name, route, source, marked, runs) in cases {
+            for given_by_a in [false, true] {
+                // `given_by_a`: nothing is loaded; an `a` on an earlier operator card gave it.
+                let approval = ApprovalRuntime::with_standing_grants(
+                    16,
+                    Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                    crate::domain::models::AutoApprovePolicy::Ask,
+                    if given_by_a {
+                        Default::default()
+                    } else {
+                        grant()
+                    },
+                );
+                if given_by_a {
+                    let (card, _rx) = approval
+                        .request(
+                            ApprovalSource::ForegroundTurn {
+                                conversation_id: "earlier".into(),
+                            },
+                            "Bash".into(),
+                            serde_json::json!({"command": "first"}),
+                            crate::domain::models::ToolRisk::Elevated,
+                            None,
+                            None,
+                        )
+                        .await;
+                    approval
+                        .resolve(
+                            &card.expect("a card"),
+                            ApprovalOutcome::AlwaysTool {
+                                tool_name: "Bash".into(),
+                            },
+                            PermissionResolution::Operator,
+                        )
+                        .await;
+                }
+                let _mark = marked.then(|| approval.mark_unattended("kid"));
+                let scheduler = ToolScheduler::new(
+                    Arc::new(MockSecurity {
+                        mode: PermissionMode::Normal,
+                    }),
+                    Arc::new(MockToolSet {
+                        parallel_safe: false,
+                        delay_ms: 0,
+                    }),
+                    approval,
+                    16,
+                );
+                let mut transitions = scheduler.subscribe();
+                let cancel = CancellationToken::new();
+                let task = tokio::spawn({
+                    let (scheduler, cancel, source) =
+                        (scheduler.clone(), cancel.clone(), source.clone());
+                    async move {
+                        scheduler
+                            .schedule_with_provenance_and_restriction_until(
+                                source,
+                                vec![ToolCallRequest {
+                                    id: "call".into(),
+                                    tool_name: "Bash".into(),
+                                    input: serde_json::json!({"command": "mine"}),
+                                }],
+                                cancel,
+                                None,
+                                None,
+                                crate::domain::models::ProvenanceTag::UserOriginated,
+                                Some(route),
+                                None,
+                                Default::default(),
+                                None,
+                            )
+                            .await
+                    }
+                });
+                let asked = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match transitions.recv().await.expect("transition").call {
+                            ToolCall::AwaitingApproval { .. } => return true,
+                            ToolCall::Success { .. } => return false,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name}: neither a card nor a result"));
+                assert_eq!(asked, !runs, "{name} (given by a: {given_by_a})");
+                cancel.cancel();
+                let _ = task.await;
+            }
         }
     }
 

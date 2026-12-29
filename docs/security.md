@@ -17,3 +17,12 @@ default and in `SecurityAdapter::validate_path`. Call sites that build
 `FileContextProvenance::UserProvided`; paths produced by model tool calls must
 remain `FileContextProvenance::ModelSuggested` so the workspace boundary
 continues to gate them.
+
+## Standing permission grants
+
+`[permissions] always_tools` / `always_servers` in the user `config.toml`, the `allow` rules of
+`.rustain/permissions.toml`, and an `a` on a permission card are the operator's own answers.
+They answer the turns the operator started (the terminal) and nothing else. Cron and
+channel turns, their children, other parties' turns (peers, local sessions, rooms) and turns
+holding text those parties wrote are never answered by one; an `a` on such a card counts as
+allow-once. The daemon follows the same rule (see [daemon.md](daemon.md#standing-grants)).

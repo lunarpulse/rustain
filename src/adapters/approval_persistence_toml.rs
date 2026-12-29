@@ -33,83 +33,118 @@ impl ApprovalPersistenceToml {
     }
 }
 
+impl ApprovalPersistenceToml {
+    /// What [`ApprovalPersistencePort::load`] reads, for a caller that cannot await (the
+    /// daemon's runtime factory).
+    pub fn load_blocking(&self) -> SessionApprovalSet {
+        let mut set = SessionApprovalSet::default();
+        merge_user_config(
+            &mut set,
+            read_or_warn(
+                std::fs::read_to_string(&self.user_config_path),
+                &self.user_config_path,
+                "user config",
+            ),
+        );
+        merge_workspace_rules(
+            &mut set,
+            read_or_warn(
+                std::fs::read_to_string(&self.workspace_rules_path),
+                &self.workspace_rules_path,
+                "workspace rules",
+            ),
+        );
+        set
+    }
+}
+
+fn read_or_warn(
+    read: std::io::Result<String>,
+    path: &std::path::Path,
+    what: &str,
+) -> Option<String> {
+    match read {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!("Cannot read {what} ({}): {e}", path.display());
+            None
+        }
+    }
+}
+
+/// `[permissions] always_tools` / `always_servers` of the user config.
+fn merge_user_config(set: &mut SessionApprovalSet, content: Option<String>) {
+    let Some(content) = content else { return };
+    let table = match content.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(e) => {
+            tracing::warn!("Malformed user config TOML: {}", e);
+            return;
+        }
+    };
+    let Some(permissions) = table.get("permissions").and_then(|v| v.as_table()) else {
+        return;
+    };
+    let names = |key: &str| {
+        permissions
+            .get(key)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    set.always_tools.extend(names("always_tools"));
+    set.always_servers.extend(names("always_servers"));
+}
+
+/// The `allow` rules of the workspace rules file.
+fn merge_workspace_rules(set: &mut SessionApprovalSet, content: Option<String>) {
+    let Some(content) = content else { return };
+    let table = match content.parse::<toml::Table>() {
+        Ok(table) => table,
+        Err(e) => {
+            tracing::warn!("Malformed workspace permissions TOML: {}", e);
+            return;
+        }
+    };
+    for rule in table
+        .get("rules")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_table())
+    {
+        if let (Some(pattern), Some("allow")) = (
+            rule.get("pattern").and_then(|v| v.as_str()),
+            rule.get("action").and_then(|v| v.as_str()),
+        ) {
+            set.always_paths.push(pattern.to_string());
+        }
+    }
+}
+
 #[async_trait]
 impl ApprovalPersistencePort for ApprovalPersistenceToml {
     async fn load(&self) -> Result<SessionApprovalSet, ApprovalPersistenceError> {
         let mut set = SessionApprovalSet::default();
-
-        match tokio::fs::read_to_string(&self.user_config_path).await {
-            Ok(content) => match content.parse::<toml::Table>() {
-                Ok(table) => {
-                    if let Some(permissions) = table.get("permissions").and_then(|v| v.as_table()) {
-                        if let Some(tools) =
-                            permissions.get("always_tools").and_then(|v| v.as_array())
-                        {
-                            for t in tools {
-                                if let Some(s) = t.as_str() {
-                                    set.always_tools.insert(s.to_string());
-                                }
-                            }
-                        }
-                        if let Some(servers) =
-                            permissions.get("always_servers").and_then(|v| v.as_array())
-                        {
-                            for s in servers {
-                                if let Some(s) = s.as_str() {
-                                    set.always_servers.insert(s.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Malformed user config TOML: {}", e);
-                }
-            },
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    "Cannot read user config ({}): {}",
-                    self.user_config_path.display(),
-                    e
-                );
-            }
-            Err(_) => {}
-        }
-
-        match tokio::fs::read_to_string(&self.workspace_rules_path).await {
-            Ok(content) => match content.parse::<toml::Table>() {
-                Ok(table) => {
-                    if let Some(rules) = table.get("rules").and_then(|v| v.as_array()) {
-                        for r in rules {
-                            if let Some(rule) = r.as_table() {
-                                if let Some(pattern) = rule.get("pattern").and_then(|v| v.as_str())
-                                {
-                                    if let Some(action) =
-                                        rule.get("action").and_then(|v| v.as_str())
-                                    {
-                                        if action == "allow" {
-                                            set.always_paths.push(pattern.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Malformed workspace permissions TOML: {}", e);
-                }
-            },
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    "Cannot read workspace rules ({}): {}",
-                    self.workspace_rules_path.display(),
-                    e
-                );
-            }
-            Err(_) => {}
-        }
-
+        merge_user_config(
+            &mut set,
+            read_or_warn(
+                tokio::fs::read_to_string(&self.user_config_path).await,
+                &self.user_config_path,
+                "user config",
+            ),
+        );
+        merge_workspace_rules(
+            &mut set,
+            read_or_warn(
+                tokio::fs::read_to_string(&self.workspace_rules_path).await,
+                &self.workspace_rules_path,
+                "workspace rules",
+            ),
+        );
         Ok(set)
     }
 

@@ -782,6 +782,31 @@ The daemon has no human at a prompt, so tool approval (Story 12.2b AC6):
   reports it failed with the existing restart detail. Shutdown does not authorize
   or resume that task.
 
+### Standing grants
+
+The daemon reads the operator's standing grants like the standalone terminal does. At the
+first turn it loads `[permissions] always_tools` and `always_servers` from the user
+`config.toml` and the `allow` rules of `.rustain/permissions.toml` in the workspace. `a`
+on a permission card saves the grant: a tool or server goes into `[permissions]` of the user
+`config.toml` (the rest of the file's values are kept; comments and layout are not), a path
+into `.rustain/permissions.toml`. A restarted daemon answers the same call with no card.
+`subagents.auto_approve` is not read by the daemon; its children always ask.
+
+A standing grant answers only turns the operator started:
+
+| Turn | A standing grant answers it | `a` on its card |
+|---|---|---|
+| Interactive (attached terminal) | yes | saves the grant |
+| Child of an operator turn | yes | saves the grant |
+| Wake of the operator's own background task | yes, until something foreign enters the turn | saves the grant |
+| Cron turn, channel (Telegram, Slack) turn, and every child either starts | **no** | counts as `y` (once), saves nothing |
+| Peer, local-session, room turns, and turns that hold text those parties wrote (also tainted history) | **no** | counts as `y` (once), saves nothing |
+| Share-link guest | a guest can allow one call or turn it down; no grant can be spelled | none |
+
+Cron and channel work keeps the deny-by-default policy above whatever is loaded or was
+saved. A channel reply (`approve`/`deny` from an allow-listed sender) is `y` or `n` only; it
+never creates a grant.
+
 ### Sandbox (Story 23.1)
 
 The daemon reads `[sandbox]` like every other root (see the README "Sandbox"

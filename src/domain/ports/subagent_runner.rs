@@ -21,6 +21,30 @@ tokio::task_local! {
     pub static LAUNCH_PARENT: String;
 }
 
+tokio::task_local! {
+    /// Set around the execution of a tool call that belongs to unattended work (a cron or
+    /// channel turn, or a child of one). A child the runner launches inside it is marked
+    /// unattended, so no standing grant answers its calls either. A spawned task does not
+    /// inherit it; the runner reads it at launch, before it spawns the child.
+    static UNATTENDED_CALL: bool;
+}
+
+/// Run `f` (one tool call's execution) as unattended work when `unattended` holds.
+pub async fn scope_unattended<F: Future>(unattended: bool, f: F) -> F::Output {
+    if unattended {
+        UNATTENDED_CALL.scope(true, f).await
+    } else {
+        f.await
+    }
+}
+
+/// Whether the launch that reads this runs inside unattended work.
+pub fn unattended_call() -> bool {
+    UNATTENDED_CALL
+        .try_with(|unattended| *unattended)
+        .unwrap_or(false)
+}
+
 /// The conversation session that owns background work: the tab, its conversation and the
 /// receiver-issued incarnation of the session. Minted only by the host that owns the tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
