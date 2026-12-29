@@ -3206,5 +3206,5 @@ allowed_chat_ids = []
     }
 }
 
-#[cfg(all(test, not(feature = "a2a")))]
+#[cfg(all(test, unix, not(feature = "a2a")))]
 mod daemon_grants_tests;

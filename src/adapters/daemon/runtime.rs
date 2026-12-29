@@ -640,18 +640,12 @@ impl DaemonTurnRuntime {
         let source_view = FilteredConversation::new(conversation);
         let mut messages = self.assemble_messages(source_view.conversation);
         drop(source_view);
-        let mut context_tainted = if interactive_operator {
+        let context_tainted = if interactive_operator {
             self.inject_interactive_peer_context(&mut messages, &text, &user_turn_id)
                 .await
         } else {
             false
         };
-        // The daemon has one conversation and a channel turn writes into it. An operator turn
-        // that replays what a channel sender wrote holds text the operator did not write, so
-        // no standing grant answers it (until `/clear` or compaction drops the row).
-        if matches!(&turn_origin, TurnOrigin::Interactive) && holds_channel_text(conversation) {
-            context_tainted = true;
-        }
 
         self.spawn_turn_recorded(
             messages,
@@ -1194,15 +1188,6 @@ async fn settle_mcp_before_tools(
             }
         }
     }
-}
-
-/// Whether a row of `conversation` was written by a channel sender (or any surface other than
-/// the operator's terminal): text the operator did not write.
-fn holds_channel_text(conversation: &Conversation) -> bool {
-    conversation
-        .messages
-        .iter()
-        .any(|m| m.role == MessageRole::User && m.origin != ChannelKind::Terminal)
 }
 
 #[cfg(test)]

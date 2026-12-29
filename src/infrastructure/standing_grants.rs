@@ -1,10 +1,12 @@
 //! The one way a runtime that answers permission cards gets its standing grants.
 //!
-//! The standalone terminal and the daemon both build their `ApprovalRuntime` here: it starts
-//! with the operator's `[permissions] always_tools` / `always_servers` and the workspace
-//! allow rules, and an `a` on a card is saved back through the same persistence (tool and
-//! server scopes to the user `config.toml`, path scopes to `.rustain/permissions.toml`).
-//! Which turns a standing grant answers is the runtime's rule, not this module's.
+//! The standalone terminal and the daemon both build their `ApprovalRuntime` here, by [`Host`].
+//! The terminal starts with the operator's `[permissions] always_tools` / `always_servers` and
+//! the workspace allow rules. The daemon starts with the user `config.toml` alone: a file in the
+//! workspace is not the operator's. An `a` on a card is saved back through the same persistence
+//! (tool and server scopes to the user `config.toml`; for the terminal, path scopes to
+//! `.rustain/permissions.toml`). Which turns a standing grant answers is the runtime's rule,
+//! not this module's.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -106,16 +108,6 @@ mod tests {
     fn runtime(config: &Path, workspace: &Path) -> Arc<ApprovalRuntime> {
         approval_runtime(
             Host::Terminal,
-            config.to_path_buf(),
-            workspace,
-            16,
-            AutoApprovePolicy::Ask,
-        )
-    }
-
-    fn daemon_runtime(config: &Path, workspace: &Path) -> Arc<ApprovalRuntime> {
-        approval_runtime(
-            Host::Daemon,
             config.to_path_buf(),
             workspace,
             16,

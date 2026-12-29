@@ -61,6 +61,10 @@ pub struct TaskCallContext {
     /// A room's turn is tainted by something besides the room's own text: its context before
     /// the turn, or material that entered it since. Read only with a room approval source.
     pub taint_apart_from_route: bool,
+    /// No standing grant answers this batch, though nothing taints it: its history holds a row
+    /// another surface wrote (a channel sender's text in the daemon's one conversation). Hooks
+    /// and the turn's other rules run as for any operator turn.
+    pub bar_standing_grants: bool,
 }
 
 /// Tracking info for an in-progress or completed tool call.

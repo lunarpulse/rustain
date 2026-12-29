@@ -33,9 +33,20 @@ fn the_daemon_composition_loads_the_user_config_and_saves_an_always() {
         .prefix(".rtc_daemon_grants_")
         .tempdir_in(dirs::home_dir().expect("a home directory"))
         .unwrap();
+    // The sandbox refuses a writable root that holds the configuration directory, so the
+    // child's home is not under a temp mount either.
+    let home = tempfile::Builder::new()
+        .prefix(".rtc_daemon_grants_home_")
+        .tempdir_in(dirs::home_dir().expect("a home directory"))
+        .unwrap();
     let helper = format!("{}::child", module_path!().split_once("::").unwrap().1);
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &helper, "--nocapture"])
+        // No provider key or host setting reaches the child: no provider is built, so no model
+        // discovery starts, and nothing is read from or written to the real home.
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
         .env(DIR, tmp.path())
         .env("RUSTAIN_DATA_DIR", data.path())
         .output()

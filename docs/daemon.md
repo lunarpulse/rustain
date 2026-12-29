@@ -802,10 +802,15 @@ A standing grant answers only turns the operator started:
 | Turn | A standing grant answers it | `a` on its card |
 |---|---|---|
 | Interactive (attached terminal) whose history holds only the operator's own text | yes | saves the grant |
-| Interactive turn whose history holds a row a channel sender wrote (until `/clear` or compaction drops it) | **no** | counts as `y` (once), saves nothing |
+| Interactive turn whose history holds a row a channel sender wrote (until `/clear`; a daemon restart restores that history, so it lasts) | **no** | counts as `y` (once), saves nothing |
 | Cron turn, channel (Telegram, Slack) turn | **no** | counts as `y` (once), saves nothing |
 | Peer, local-session and room turns, and turns that hold text those parties wrote (also tainted history) | **no** | counts as `y` (once), saves nothing |
 | Share-link guest | a guest can allow one call or turn it down; no grant can be spelled | none |
+
+The bar for channel text in the history is for grants only: the turn is not otherwise changed,
+and the operator's hooks run as before. A cron job's reply is committed to the operator's
+conversation as an assistant row; it does not bar grants, so a standing grant still answers
+the operator's next turn.
 
 The daemon launches no child agents today. If it does, no standing grant answers a child
 agent's call. `subagents.auto_approve` is unchanged; the daemon does not read it.
