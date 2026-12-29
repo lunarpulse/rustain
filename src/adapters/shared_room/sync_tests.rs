@@ -591,6 +591,9 @@ async fn a_pull_whose_page_never_comes_is_asked_again_after_the_backoff() {
     mina.sync().cycle().await;
     mina.sync().settled().await;
     assert_eq!(rig.net.count(&kira.peer, "pull"), 2);
+    // Kira answers the pull on a task of her own: until it has sent (and lost) the page, a
+    // release of the pages would let that page through.
+    kira.sync().settled().await;
 
     // Lost again, the wait grows; when the page finally comes the catch-up ends.
     rig.net.release_pages(&mina.peer);

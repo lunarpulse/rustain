@@ -169,6 +169,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
+      # GitHub Actions: the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -241,6 +246,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
+      # GitHub Actions: the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -282,6 +292,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
+      # GitHub Actions: the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
