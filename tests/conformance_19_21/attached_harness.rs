@@ -1522,10 +1522,21 @@ impl AttachedClient {
             DaemonFrame::AttachAck { granted_mode, .. } => *granted_mode,
             other => panic!("attach ack expected, got {other:?}"),
         };
+        let mut received = vec![ack];
+        if tier == ConnectionTier::TrustedLocal {
+            // The daemon roster, empty included, follows a trusted-local ack and is never sent
+            // to a peer.
+            let roster = read_socket_frame(&mut stream).await;
+            assert!(
+                matches!(roster, DaemonFrame::Roster { .. }),
+                "a trusted-local attach is sent the roster right after its ack, got {roster:?}"
+            );
+            received.push(roster);
+        }
         Self {
             stream,
             granted,
-            received: vec![ack],
+            received,
             consumed_frames: HashSet::new(),
         }
     }

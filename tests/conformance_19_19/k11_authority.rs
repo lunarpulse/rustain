@@ -64,6 +64,7 @@ async fn assert_context_selection_and_result(stream: &mut tokio::net::UnixStream
         match socket_frame(stream).await {
             DaemonFrame::PeerRowOperation(_) => {}
             DaemonFrame::Event(_) => {}
+            DaemonFrame::Roster { .. } => {}
             DaemonFrame::RecipientContextState {
                 selected_item_ids,
                 show_inventory,
@@ -188,7 +189,7 @@ async fn k11_peer_attach_withholds_local_controls_and_rejects_context_inventory(
     let row_id = format!("peer-response-{node}");
     assert!(operations.iter().any(|operation| matches!(
         operation,
-        PeerRowOperation::Upsert { message, .. } if message.id == row_id
+        PeerRowOperation::Upsert { message, control: Some(_), .. } if message.id == row_id
     )));
     write_frame(
         &mut writer,
@@ -212,9 +213,10 @@ async fn k11_peer_attach_withholds_local_controls_and_rejects_context_inventory(
     let (trusted_ids, _) = inspect_context(&mut writer).await;
     assert_eq!(trusted_ids, vec![item_id.clone()]);
     let (_, _, trusted_snapshot) = socket.attach(ConnectionTier::TrustedLocal, true).await;
+    // The writer was sent the control above; a read-only mirror is not (26.5 RR-265-F3).
     assert!(
-        trusted_snapshot.peer_row_controls.contains_key(&row_id),
-        "trusted-local observer has the actual peer-row control sidecar"
+        trusted_snapshot.peer_row_controls.is_empty(),
+        "a read-only trusted-local observer is sent no peer-row control"
     );
 
     let (mut peer, mode, snapshot) = socket.attach(ConnectionTier::Peer, false).await;
@@ -314,7 +316,9 @@ async fn k11_live_context_broadcast_excludes_peer_tier() {
                 assert_eq!(selected_item_ids, vec![item_id.clone()]);
                 break;
             }
-            DaemonFrame::Event(_) | DaemonFrame::PeerRowOperation(_) => {}
+            DaemonFrame::Event(_)
+            | DaemonFrame::Roster { .. }
+            | DaemonFrame::PeerRowOperation(_) => {}
             DaemonFrame::RecipientActionResult { .. } => {
                 panic!("trusted-local reader must not receive writer action result")
             }
@@ -408,7 +412,7 @@ async fn k11_http_arrival_reaches_pre_attached_reader_then_writer_actions_are_fe
     let mut observer_ops = Vec::new();
     loop {
         match socket_frame(&mut reader).await {
-            DaemonFrame::Event(_) => {}
+            DaemonFrame::Event(_) | DaemonFrame::Roster { .. } => {}
             DaemonFrame::PeerRowOperation(operation) => {
                 observer_ops.push(std::sync::Arc::unwrap_or_clone(operation));
             }
@@ -429,14 +433,18 @@ async fn k11_http_arrival_reaches_pre_attached_reader_then_writer_actions_are_fe
     }
     let (ops, history) = history_fence(&mut reader).await;
     observer_ops.extend(ops);
-    assert!(observer_ops.iter().any(|operation| matches!(
+    // Story 26.5 (RR-265-F3): the mirror is sent the row, never its control.
+    assert!(
+        observer_ops
+            .iter()
+            .any(|operation| matches!(operation, PeerRowOperation::Upsert { .. }))
+    );
+    assert!(observer_ops.iter().all(|operation| !matches!(
         operation,
         PeerRowOperation::Upsert {
-            control: Some(control),
+            control: Some(_),
             ..
-        } if control.item_address.as_ref().is_some_and(|address| {
-            address.item().as_str() == item_id.as_str()
-        })
+        }
     )));
     assert!(history.iter().any(|message| message.content.contains(text)));
     let events = room_events(&host.journal).await;
@@ -493,4 +501,62 @@ async fn k11_signed_v4_attach_is_rejected_and_signed_v7_control_succeeds() {
     write_frame(&mut current, &ClientFrame::Detach)
         .await
         .unwrap();
+}
+
+/// Read frames until the next roster; a peer-row operation or event in between is skipped.
+async fn next_roster_frame(
+    stream: &mut tokio::net::UnixStream,
+) -> rustain::domain::models::roster::RosterView {
+    loop {
+        if let DaemonFrame::Roster { view } = socket_frame(stream).await {
+            if view.tally.total > 0 {
+                return view;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn k11_roster_frames_follow_the_audience_writer_rows_mirror_tally_and_a_peer_nothing() {
+    let mut host = Host::serve(A2aAdmissionPolicy::Allow, ResponseMode::NotifyAndWait).await;
+    let socket = SocketService::start(&mut host).await;
+    let (mut writer, writer_mode, _) = socket.attach(ConnectionTier::TrustedLocal, false).await;
+    let (mut mirror, mirror_mode, _) = socket.attach(ConnectionTier::TrustedLocal, true).await;
+    let (peer, peer_mode, _) = socket.attach(ConnectionTier::Peer, false).await;
+    assert_eq!(writer_mode, AttachMode::ReadWrite);
+    assert_eq!(mirror_mode, AttachMode::ReadOnly);
+    assert_eq!(peer_mode, AttachMode::ReadOnly);
+    let (peer_frames_tx, mut peer_frames) = tokio::sync::mpsc::unbounded_channel();
+    let mut peer = peer;
+    let peer_reader = tokio::spawn(async move {
+        while let Ok(Some(frame)) = read_frame::<_, DaemonFrame>(&mut peer).await {
+            if peer_frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    // A peer's consultation puts a local agent in the daemon, which changes the roster.
+    send_consultation(&host, "k11-roster-audience").await;
+
+    let writer_view = next_roster_frame(&mut writer).await;
+    let rows = writer_view
+        .rows
+        .expect("the writer is sent the roster rows");
+    assert!(!rows.is_empty(), "the writer's rows name the local agent");
+    let mirror_view = next_roster_frame(&mut mirror).await;
+    assert!(
+        mirror_view.rows.is_none() && mirror_view.targets.is_none(),
+        "a read-only mirror is sent the tally only"
+    );
+    assert_eq!(mirror_view.tally, writer_view.tally);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, peer_frames.recv()).await {
+        assert!(
+            !matches!(frame, DaemonFrame::Roster { .. }),
+            "a peer-tier connection is never sent a roster: {frame:?}"
+        );
+    }
+    peer_reader.abort();
 }

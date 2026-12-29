@@ -369,14 +369,20 @@ async fn a3_k04_wait_card_and_view_render_the_carrier_and_acknowledge_grants_not
                 "the claim names the final header's sender: {line}"
             );
         }
-        // A fresh attach snapshot paints the same card line.
+        // A fresh read-only mirror is sent the row but never its control (26.5 RR-265-F3).
         let mirror =
             AttachedClient::attach(&recipient.daemon.path, ConnectionTier::TrustedLocal, true)
                 .await;
         let snapshot = snapshot_view(&mirror);
-        let mirrored = oldest_pending(&snapshot).expect("snapshot arrival card");
-        assert_eq!(mirrored.item_address.as_ref(), Some(&address));
-        assert_eq!(card_line(mirrored), line);
+        assert!(snapshot.peer_row_controls.is_empty());
+        assert!(oldest_pending(&snapshot).is_none());
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .any(|message| message.is_peer_display()),
+            "the mirror's snapshot still carries the arrival row"
+        );
         mirror.detach().await;
 
         let before = folded_selection(&recipient.daemon, &address).await;

@@ -625,6 +625,14 @@ async fn attach_operator(host: &mut Host) -> (tokio::net::UnixStream, Cancellati
         }
         other => panic!("expected AttachAck, got {other:?}"),
     }
+    // A trusted-local attach is sent the daemon roster, empty included, right after the ack.
+    let roster = read_frame::<_, DaemonFrame>(&mut stream)
+        .await
+        .expect("roster");
+    assert!(
+        matches!(roster, Some(DaemonFrame::Roster { .. })),
+        "expected the attach roster, got {roster:?}"
+    );
     (stream, shutdown)
 }
 
@@ -926,6 +934,7 @@ async fn next_answer(operator: &mut tokio::net::UnixStream) -> DaemonFrame {
             .expect("open socket")
         {
             DaemonFrame::Event(_)
+            | DaemonFrame::Roster { .. }
             | DaemonFrame::PeerRowOperation(_)
             | DaemonFrame::ApprovalRequest { .. } => {}
             frame => return frame,
