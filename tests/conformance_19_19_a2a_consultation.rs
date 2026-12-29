@@ -1203,8 +1203,37 @@ async fn attach_socket(
         DaemonFrame::AttachAck {
             granted_mode,
             snapshot,
-        } => (stream, granted_mode, snapshot),
+        } => {
+            if tier == ConnectionTier::TrustedLocal {
+                // The roster, empty included, follows a trusted-local ack; a peer is sent none.
+                assert!(
+                    matches!(socket_frame(&mut stream).await, DaemonFrame::Roster { .. }),
+                    "a trusted-local attach is sent the roster right after its ack"
+                );
+            }
+            (stream, granted_mode, snapshot)
+        }
         other => panic!("authenticated attach must succeed, got {other:?}"),
+    }
+}
+
+/// A writer attach once the previous writer's lease is released (it is dropped by the daemon
+/// when its connection closes).
+async fn attach_writer_after_release(
+    service: &SocketService,
+) -> (tokio::net::UnixStream, AttachSnapshot) {
+    let deadline = tokio::time::Instant::now() + SETTLE;
+    loop {
+        let (stream, mode, snapshot) = service.attach(ConnectionTier::TrustedLocal, false).await;
+        if mode == AttachMode::ReadWrite {
+            return (stream, snapshot);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the writer lease must be released when its connection closes"
+        );
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1323,9 +1352,11 @@ async fn k02_live_wait_rows_reach_both_local_clients_but_not_peer_controls() {
         peer_ops.is_empty(),
         "K02: authenticated Peer receives no new local-control stream"
     );
-    for (view, operations) in [
-        (&mut writer_view, &writer_ops),
-        (&mut reader_view, &reader_ops),
+    // Story 26.5 (RR-265-F3): only the writer is sent a row's control (it names a local agent);
+    // a read-only mirror is sent the same row without it.
+    for (view, operations, is_writer) in [
+        (&mut writer_view, &writer_ops, true),
+        (&mut reader_view, &reader_ops, false),
     ] {
         assert!(
             operations
@@ -1345,6 +1376,13 @@ async fn k02_live_wait_rows_reach_both_local_clients_but_not_peer_controls() {
             1,
             "K02: continuously attached local client sees exactly one committed card after FIFO fence"
         );
+        if !is_writer {
+            assert!(
+                view.peer_row_controls.is_empty(),
+                "K02: a read-only mirror is sent no row control"
+            );
+            continue;
+        }
         let control = view
             .peer_row_controls
             .get(&row_id)
@@ -1406,10 +1444,9 @@ async fn k02_live_wait_rows_reach_both_local_clients_but_not_peer_controls() {
     let (_late, late_mode, late_snapshot) =
         service.attach(ConnectionTier::TrustedLocal, true).await;
     assert_eq!(late_mode, AttachMode::ReadOnly);
-    assert_eq!(
-        late_snapshot.peer_row_controls.get(&row_id),
-        writer_view.peer_row_controls.get(&row_id),
-        "K02: late local observer snapshot has the live control metadata"
+    assert!(
+        late_snapshot.peer_row_controls.is_empty(),
+        "K02: a late read-only observer snapshot carries no row control (26.5 RR-265-F3)"
     );
     let late_view = seed_conversation(&late_snapshot);
     let message_view = |view: &Conversation| {
@@ -1420,7 +1457,6 @@ async fn k02_live_wait_rows_reach_both_local_clients_but_not_peer_controls() {
             .collect::<Vec<_>>()
     };
     assert_eq!(message_view(&writer_view), message_view(&late_view));
-    assert_eq!(writer_view.peer_row_controls, late_view.peer_row_controls);
     assert_eq!(writer_view.peer_row_revision, late_view.peer_row_revision);
     let (_late_peer, _, late_peer_snapshot) = service.attach(ConnectionTier::Peer, true).await;
     assert!(late_peer_snapshot.peer_row_controls.is_empty());
@@ -1568,12 +1604,26 @@ async fn k02_draft_ready_and_resolution_replace_the_continuously_visible_card() 
     let roots = received(&room_events(&host.journal).await);
     let task = &roots[0].1;
     let mut row_id = None;
-    for (stream, view) in [
-        (&mut writer, &mut writer_view),
-        (&mut reader, &mut reader_view),
+    // Story 26.5 (RR-265-F3): the writer's rows carry the control; a read-only mirror is sent
+    // the same rows without it.
+    for (stream, view, is_writer) in [
+        (&mut writer, &mut writer_view, true),
+        (&mut reader, &mut reader_view, false),
     ] {
         let (operations, history) = history_fence(stream).await;
         apply_operations(view, &operations);
+        if !is_writer {
+            let id = row_id.as_ref().expect("the writer's Drafting row id");
+            assert!(
+                view.peer_row_controls.is_empty(),
+                "K02: a read-only mirror is sent no row control"
+            );
+            assert!(
+                history.iter().any(|row| &row.id == id),
+                "K02 positive persisted Drafting row reaches the mirror"
+            );
+            continue;
+        }
         let (id, control) = view
             .peer_row_controls
             .iter()
@@ -1602,9 +1652,9 @@ async fn k02_draft_ready_and_resolution_replace_the_continuously_visible_card() 
     );
     gate.notify_one();
     let node = waiting_node(&host, task).await;
-    for (stream, view) in [
-        (&mut writer, &mut writer_view),
-        (&mut reader, &mut reader_view),
+    for (stream, view, is_writer) in [
+        (&mut writer, &mut writer_view, true),
+        (&mut reader, &mut reader_view, false),
     ] {
         let (operations, _) = history_fence(stream).await;
         apply_operations(view, &operations);
@@ -1613,9 +1663,13 @@ async fn k02_draft_ready_and_resolution_replace_the_continuously_visible_card() 
             1,
             "K02: Drafting-to-ready updates one row, not a second card"
         );
-        let control = &view.peer_row_controls[&row_id];
-        assert_eq!(control.stage, PeerRowStage::Ready);
-        assert!(control.node_resolvable);
+        if is_writer {
+            let control = &view.peer_row_controls[&row_id];
+            assert_eq!(control.stage, PeerRowStage::Ready);
+            assert!(control.node_resolvable);
+        } else {
+            assert!(view.peer_row_controls.is_empty());
+        }
         assert!(
             view.messages
                 .iter()
@@ -1935,10 +1989,9 @@ async fn k02_concurrent_attach_serializes_snapshot_with_live_peer_row_commit() {
         1,
         "K02: the concurrent attach snapshot contains one persisted row"
     );
-    assert_eq!(
-        late_snapshot.peer_row_controls.get(&row_id),
-        writer_view.peer_row_controls.get(&row_id),
-        "K02: concurrent snapshot carries the same host control metadata as the live operation"
+    assert!(
+        late_snapshot.peer_row_controls.is_empty(),
+        "K02: a read-only snapshot carries no row control (26.5 RR-265-F3)"
     );
     let (late_ops, late_history) = history_fence(&mut late).await;
     assert!(
@@ -2043,16 +2096,21 @@ async fn k02_failed_ready_replacement_and_cleanup_remove_roll_back_without_publi
     let failed = poll_state(&host.endpoint, task, "failed").await;
     assert_eq!(failed["result"]["status"]["state"], "failed");
 
-    for (stream, view) in [
-        (&mut writer, &mut writer_view),
-        (&mut reader, &mut reader_view),
+    for (stream, view, is_writer) in [
+        (&mut writer, &mut writer_view, true),
+        (&mut reader, &mut reader_view, false),
     ] {
         let (operations, history) = history_fence(stream).await;
         assert!(
             operations.is_empty(),
             "K02: failed replacement/removal published no peer-row update"
         );
-        assert_eq!(view.peer_row_controls.get(&row_id), Some(&initial_control));
+        if is_writer {
+            assert_eq!(view.peer_row_controls.get(&row_id), Some(&initial_control));
+        } else {
+            // Story 26.5 (RR-265-F3): a read-only mirror is sent no row control.
+            assert!(view.peer_row_controls.is_empty());
+        }
         let persisted_row = history
             .iter()
             .find(|message| message.id == row_id)
@@ -2109,7 +2167,12 @@ async fn k02_failed_ready_replacement_and_cleanup_remove_roll_back_without_publi
         "K02: failed writes leave the filesystem storage sidecar unchanged"
     );
 
-    let (mut late, _, snapshot) = service.attach(ConnectionTier::TrustedLocal, true).await;
+    // A read-only mirror is sent no row control (26.5 RR-265-F3); the orphaned control is read
+    // by the writer, once the first one has released the lease.
+    let (_mirror, _, mirror_snapshot) = service.attach(ConnectionTier::TrustedLocal, true).await;
+    assert!(mirror_snapshot.peer_row_controls.is_empty());
+    drop(writer);
+    let (mut late, snapshot) = attach_writer_after_release(&service).await;
     assert_eq!(snapshot.peer_row_revision, initial_revision);
     assert_eq!(
         snapshot
@@ -2191,8 +2254,9 @@ async fn k02_restart_orphan_drafting_row_retains_item_but_disables_stale_node_ac
     drop(service);
     let mut host = host.restart().await;
     let service = SocketService::start(&mut host).await;
-    let (mut observer, mode, snapshot) = service.attach(ConnectionTier::TrustedLocal, true).await;
-    assert_eq!(mode, AttachMode::ReadOnly);
+    // The row's control goes to the writer only (26.5 RR-265-F3); no writer is attached now.
+    let (mut observer, mode, snapshot) = service.attach(ConnectionTier::TrustedLocal, false).await;
+    assert_eq!(mode, AttachMode::ReadWrite);
     assert_eq!(snapshot.peer_row_revision, before_revision + 1);
     assert_eq!(
         snapshot
@@ -2280,14 +2344,15 @@ async fn k02_clear_removes_peer_row_sidecars_with_revisioned_local_removal() {
     let roots = received(&room_events(&host.journal).await);
     let node = waiting_node(&host, &roots[0].1).await;
     let row_id = format!("peer-response-{node}");
-    for (stream, view) in [
-        (&mut writer, &mut writer_view),
-        (&mut reader, &mut reader_view),
+    for (stream, view, is_writer) in [
+        (&mut writer, &mut writer_view, true),
+        (&mut reader, &mut reader_view, false),
     ] {
         let (operations, history) = history_fence(stream).await;
         assert!(history.iter().any(|message| message.id == row_id));
         apply_operations(view, &operations);
-        assert!(view.peer_row_controls.contains_key(&row_id));
+        // Story 26.5 (RR-265-F3): the control goes to the writer only.
+        assert_eq!(view.peer_row_controls.contains_key(&row_id), is_writer);
     }
     let starting_revision = writer_view.peer_row_revision;
     assert_eq!(reader_view.peer_row_revision, starting_revision);

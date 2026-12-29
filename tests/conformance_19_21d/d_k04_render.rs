@@ -263,14 +263,20 @@ async fn k04_card_and_opened_view_use_the_carrier_not_the_body() {
             summary
         );
 
-        // A fresh mirror must paint the same card from the actual attach snapshot.
+        // A fresh read-only mirror is sent the row but never its control (26.5 RR-265-F3).
         let mirror =
             AttachedClient::attach(&recipient.daemon.path, ConnectionTier::TrustedLocal, true)
                 .await;
         let snapshot = snapshot_view(&mirror);
-        let snapshot_card = oldest_pending(&snapshot).expect("snapshot arrival card");
-        assert_eq!(snapshot_card.item_address.as_ref(), Some(&address));
-        assert_eq!(snapshot_card.stories, card.stories);
+        assert!(snapshot.peer_row_controls.is_empty());
+        assert!(oldest_pending(&snapshot).is_none());
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .any(|message| message.is_peer_display()),
+            "the mirror's snapshot still carries the arrival row"
+        );
 
         let state = super::k07_k08_recipient::local_view(
             recipient.daemon.journal.workspace.path(),

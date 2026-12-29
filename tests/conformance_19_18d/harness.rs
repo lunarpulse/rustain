@@ -1364,6 +1364,7 @@ impl Operator {
                 .expect("open socket")
             {
                 DaemonFrame::Event(_)
+                | DaemonFrame::Roster { .. }
                 | DaemonFrame::PeerRowOperation(_)
                 | DaemonFrame::ApprovalRequest { .. } => {}
                 frame => return frame,
