@@ -134,9 +134,9 @@ struct PendingRecord {
     /// The call comes from another party or from a tainted turn: no standing grant answers it
     /// and an `Always*` given on its card counts as `Once`.
     restricted: bool,
-    /// The call is unattended work (a cron or channel turn, or a child of one): no standing
-    /// grant answers it and an `Always*` given on its card counts as `Once`. Unlike
-    /// `restricted`, it leaves the subagent policy alone.
+    /// The call is unattended work (a cron or channel turn) or a child in a host that does not
+    /// let standing grants answer children: no standing grant answers it and an `Always*` given
+    /// on its card counts as `Once`. Unlike `restricted`, it leaves the subagent policy alone.
     unattended: bool,
     /// The scheduler said the turn holds text another party wrote, apart from the call's own
     /// origin. A room fallback never clears this (Story 28.5).
@@ -314,7 +314,8 @@ pub struct ApprovalRuntime {
     session: Arc<RwLock<SessionApprovalSet>>,
     persistence: Arc<dyn ApprovalPersistencePort>,
     subagent_auto_approve: AutoApprovePolicy,
-    unattended: unattended::UnattendedAgents,
+    /// Whether a standing grant may answer a child (`ForegroundSubagent`, `BackgroundAgent`).
+    children_ride_grants: bool,
     rejected_count: AtomicUsize,
     next_seq: AtomicU64,
     shut_down: AtomicBool,
@@ -337,16 +338,20 @@ impl ApprovalRuntime {
             persistence,
             subagent_auto_approve,
             SessionApprovalSet::default(),
+            true,
         )
     }
 
     /// Construct a runtime that starts with `grants` standing (loaded from the operator's
     /// config and rules): the grants answer the operator's own turns from the first call.
+    /// `children_ride_grants` says whether they also answer a child agent's calls; a host that
+    /// cannot tell an operator's child from an unattended one passes `false`.
     pub fn with_standing_grants(
         event_capacity: usize,
         persistence: Arc<dyn ApprovalPersistencePort>,
         subagent_auto_approve: AutoApprovePolicy,
         grants: SessionApprovalSet,
+        children_ride_grants: bool,
     ) -> Arc<Self> {
         let cap = if event_capacity == 0 {
             tracing::warn!("ApprovalRuntime event_capacity was 0, falling back to 1024");
@@ -361,7 +366,7 @@ impl ApprovalRuntime {
             session: Arc::new(RwLock::new(grants)),
             persistence,
             subagent_auto_approve,
-            unattended: unattended::UnattendedAgents::default(),
+            children_ride_grants,
             rejected_count: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
@@ -510,7 +515,7 @@ impl ApprovalRuntime {
     /// turns never lets text that someone else wrote run a tool unseen.
     ///
     /// `unattended` (a cron or channel turn) bars the standing grants the same way, but leaves
-    /// the subagent policy as it is.
+    /// the subagent policy as it is. So does a host that keeps children from standing grants.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_barred(
         &self,
@@ -525,9 +530,15 @@ impl ApprovalRuntime {
     ) -> (Option<RequestId>, oneshot::Receiver<ResolvedApproval>) {
         use crate::domain::models::invocation_fingerprint::InvocationFingerprint;
         let restricted = tainted || (source.from_other_party() && !source.is_operators_own_wake());
-        // Unattended work (a cron or channel turn, or a child marked as such) is answered by no
-        // standing grant either; it does not lose the subagent policy by it.
-        let unattended = unattended || self.is_unattended_source(&source);
+        // Unattended work (a cron or channel turn) is answered by no standing grant either, nor
+        // is a child where the host keeps children from them; neither loses the subagent policy.
+        let unattended = unattended
+            || (!self.children_ride_grants
+                && matches!(
+                    source,
+                    ApprovalSource::ForegroundSubagent { .. }
+                        | ApprovalSource::BackgroundAgent { .. }
+                ));
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).
@@ -2112,10 +2123,10 @@ mod guest_tests;
 
 #[path = "approval_room.rs"]
 mod room;
-#[path = "approval_unattended.rs"]
-mod unattended;
+#[cfg(test)]
+#[path = "approval_standing_tests.rs"]
+mod standing_tests;
 pub use room::{ConsumeAuthority, PendingWait, RoomCall, RoomScope, WaitKind};
-pub use unattended::UnattendedMark;
 
 #[cfg(test)]
 #[path = "approval_room_tests.rs"]

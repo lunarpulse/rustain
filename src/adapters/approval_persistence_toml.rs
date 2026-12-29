@@ -2,7 +2,7 @@
 //!
 //! Writes to:
 //! - `~/.rustain/config.toml` for tool/server scopes
-//! - `{workspace}/.rustain/permissions.toml` for path scopes
+//! - `{workspace}/.rustain/permissions.toml` for path scopes (not for a [`Self::user_only`] adapter)
 
 use std::path::PathBuf;
 use tokio::sync::Mutex;
@@ -17,7 +17,8 @@ use crate::domain::services::approval_runtime::SessionApprovalSet;
 /// TOML persistence adapter with per-target-file locking.
 pub struct ApprovalPersistenceToml {
     user_config_path: PathBuf,
-    workspace_rules_path: PathBuf,
+    /// `None`: the workspace is not read and no path scope is saved.
+    workspace_rules_path: Option<PathBuf>,
     user_lock: Mutex<()>,
     workspace_lock: Mutex<()>,
 }
@@ -26,7 +27,18 @@ impl ApprovalPersistenceToml {
     pub fn new(user_config_path: PathBuf, workspace_rules_path: PathBuf) -> Self {
         Self {
             user_config_path,
-            workspace_rules_path,
+            workspace_rules_path: Some(workspace_rules_path),
+            user_lock: Mutex::new(()),
+            workspace_lock: Mutex::new(()),
+        }
+    }
+
+    /// An adapter over the operator's user config alone: a file inside the workspace is not the
+    /// operator's, so it is never read as a grant and nothing is saved to it.
+    pub fn user_only(user_config_path: PathBuf) -> Self {
+        Self {
+            user_config_path,
+            workspace_rules_path: None,
             user_lock: Mutex::new(()),
             workspace_lock: Mutex::new(()),
         }
@@ -46,14 +58,12 @@ impl ApprovalPersistenceToml {
                 "user config",
             ),
         );
-        merge_workspace_rules(
-            &mut set,
-            read_or_warn(
-                std::fs::read_to_string(&self.workspace_rules_path),
-                &self.workspace_rules_path,
-                "workspace rules",
-            ),
-        );
+        if let Some(rules) = &self.workspace_rules_path {
+            merge_workspace_rules(
+                &mut set,
+                read_or_warn(std::fs::read_to_string(rules), rules, "workspace rules"),
+            );
+        }
         set
     }
 }
@@ -137,22 +147,39 @@ impl ApprovalPersistencePort for ApprovalPersistenceToml {
                 "user config",
             ),
         );
-        merge_workspace_rules(
-            &mut set,
-            read_or_warn(
-                tokio::fs::read_to_string(&self.workspace_rules_path).await,
-                &self.workspace_rules_path,
-                "workspace rules",
-            ),
-        );
+        if let Some(rules) = &self.workspace_rules_path {
+            merge_workspace_rules(
+                &mut set,
+                read_or_warn(
+                    tokio::fs::read_to_string(rules).await,
+                    rules,
+                    "workspace rules",
+                ),
+            );
+        }
         Ok(set)
     }
 
     async fn save(&self, scope: ApprovalScope) -> Result<(), ApprovalPersistenceError> {
+        let saved = self.save_scope(scope.clone()).await;
+        if let Err(error) = &saved {
+            tracing::warn!(?scope, %error, "an always-allow grant was not saved; it holds for this session only");
+        }
+        saved
+    }
+}
+
+impl ApprovalPersistenceToml {
+    async fn save_scope(&self, scope: ApprovalScope) -> Result<(), ApprovalPersistenceError> {
         match scope {
             ApprovalScope::Tool(_) | ApprovalScope::Server(_) => {
                 let _guard = self.user_lock.lock().await;
-                let path = &self.user_config_path;
+                // A config.toml that is a link is written where it points: renaming over the
+                // name would replace the link with a plain file and leave its source stale.
+                let linked = tokio::fs::canonicalize(&self.user_config_path)
+                    .await
+                    .unwrap_or_else(|_| self.user_config_path.clone());
+                let path = &linked;
                 let parent = path.parent().ok_or_else(|| {
                     ApprovalPersistenceError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -210,7 +237,12 @@ impl ApprovalPersistencePort for ApprovalPersistenceToml {
             }
             ApprovalScope::PathPrefix(pattern) => {
                 let _guard = self.workspace_lock.lock().await;
-                let path = &self.workspace_rules_path;
+                let Some(path) = &self.workspace_rules_path else {
+                    return Err(ApprovalPersistenceError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "this adapter saves no workspace rules",
+                    )));
+                };
                 let parent = path.parent().ok_or_else(|| {
                     ApprovalPersistenceError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,

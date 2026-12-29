@@ -1955,6 +1955,7 @@ pub async fn run() -> Result<()> {
         .unwrap_or_else(|_| workspace_path.join(".rustain"))
         .join("config.toml");
     let approval_runtime = standing_grants::approval_runtime(
+        standing_grants::Host::Terminal,
         user_config,
         &workspace_path,
         raw_capacity,

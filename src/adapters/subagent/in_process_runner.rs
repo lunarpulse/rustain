@@ -858,12 +858,6 @@ impl SubagentRunner for InProcessSubagentRunner {
         let park_for_close = park;
         // From here the child exists: its work unit stays debited.
         launch_unit.spent();
-        // A child of unattended work (a cron or channel turn, or a child of one) is unattended
-        // itself: no standing grant answers it, and what it launches inherits that. The mark
-        // lasts as long as the child's task.
-        let unattended_mark = (crate::domain::ports::unattended_call()
-            || parent.is_some_and(|handle| approval.is_unattended_agent(handle.agent_id.as_str())))
-        .then(|| approval.mark_unattended(child_agent_id.as_str()));
         // Story 28.6: a task-local does not cross a spawn, so the child is handed the room
         // scope of the work that spawned it, with that work's cause.
         let room_scope = crate::infrastructure::runtime::room_dispatch::current();
@@ -873,7 +867,6 @@ impl SubagentRunner for InProcessSubagentRunner {
                 // Declared first, dropped last: the live-child slot spans the
                 // child's whole life through workspace teardown.
                 let _live_permit = live_permit;
-                let _unattended = unattended_mark;
                 // Dropped after teardown: stops the deadline watchdog.
                 let _finish_guard = finish_guard;
                 let result = match external_admission {
@@ -5578,62 +5571,6 @@ mod tests {
                 .unwrap_or_default();
             assert!(spooled.contains("could not be settled"), "{spooled}");
         }
-    }
-
-    /// A child launched inside unattended work (a cron or channel turn's tool call) is marked
-    /// unattended, and so is what that child launches; a child of the operator is not. The mark
-    /// ends with the child.
-    #[tokio::test]
-    async fn a_child_of_unattended_work_is_marked_unattended_with_its_children_until_it_ends() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (runner, _, _) =
-            make_runner_with_provider(tmp.path(), false, Arc::new(HangingProvider)).await;
-        let spec = || {
-            let mut spec = isolated_launch_spec("PROMPT");
-            spec.isolated = false;
-            spec
-        };
-        let cancel = CancellationToken::new();
-        let (kid, grandchild, operators) = (AgentId::new(), AgentId::new(), AgentId::new());
-        let mut kid_handle = crate::domain::ports::scope_unattended(
-            true,
-            runner.launch(spec(), cancel.child_token(), None, kid.clone()),
-        )
-        .await
-        .unwrap();
-        let mut grandchild_handle = runner
-            .launch(
-                spec(),
-                cancel.child_token(),
-                Some(&kid_handle),
-                grandchild.clone(),
-            )
-            .await
-            .unwrap();
-        let mut operators_handle = runner
-            .launch(spec(), cancel.child_token(), None, operators.clone())
-            .await
-            .unwrap();
-        assert!(runner.approval.is_unattended_agent(kid.as_str()));
-        assert!(runner.approval.is_unattended_agent(grandchild.as_str()));
-        assert!(!runner.approval.is_unattended_agent(operators.as_str()));
-        cancel.cancel();
-        for handle in [
-            &mut kid_handle,
-            &mut grandchild_handle,
-            &mut operators_handle,
-        ] {
-            await_terminal(handle).await;
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while runner.approval.is_unattended_agent(kid.as_str())
-                || runner.approval.is_unattended_agent(grandchild.as_str())
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the mark ends with the child");
     }
 
     #[tokio::test]

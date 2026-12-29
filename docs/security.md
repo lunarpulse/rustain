@@ -21,8 +21,10 @@ continues to gate them.
 ## Standing permission grants
 
 `[permissions] always_tools` / `always_servers` in the user `config.toml`, the `allow` rules of
-`.rustain/permissions.toml`, and an `a` on a permission card are the operator's own answers.
-They answer the turns the operator started (the terminal) and nothing else. Cron and
-channel turns, their children, other parties' turns (peers, local sessions, rooms) and turns
-holding text those parties wrote are never answered by one; an `a` on such a card counts as
-allow-once. The daemon follows the same rule (see [daemon.md](daemon.md#standing-grants)).
+`.rustain/permissions.toml` (terminal only), and an `a` on a permission card are the
+operator's own answers. They answer the turns the operator started and nothing else. Cron and
+channel turns, other parties' turns (peers, local sessions, rooms), turns holding text those
+parties wrote, and (in the daemon) turns whose history holds a channel sender's text are
+never answered by one; an `a` on such a card counts as allow-once. The daemon does not read
+the workspace rules file, because a tool can write it. See
+[daemon.md](daemon.md#standing-grants).

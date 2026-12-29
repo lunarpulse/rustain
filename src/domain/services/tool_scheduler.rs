@@ -500,15 +500,14 @@ impl ToolScheduler {
                 });
             }
         };
-        // Unattended work (a cron or channel turn, or a child one started) is answered by no
-        // standing grant, and what it launches inherits that.
+        // Unattended work (a cron or channel turn) is answered by no standing grant.
         let unattended = matches!(
             route,
             Some(
                 crate::domain::models::turn::TurnRoute::Cron
                     | crate::domain::models::turn::TurnRoute::Channel
             )
-        ) || self.approval_runtime.is_unattended_source(&source);
+        );
         let decision_fut = permission_chain::check_with_source_and_provenance_and_restriction(
             self.security.as_ref(),
             &req.tool_name,
@@ -835,16 +834,13 @@ impl ToolScheduler {
         } else {
             None
         };
-        let execute = crate::domain::ports::scope_unattended(
-            unattended,
-            self.tools.execute_invocation(
-                &req.tool_name,
-                &req.id,
-                input,
-                cancel.clone(),
-                progress_tx,
-                &invocation,
-            ),
+        let execute = self.tools.execute_invocation(
+            &req.tool_name,
+            &req.id,
+            input,
+            cancel.clone(),
+            progress_tx,
+            &invocation,
         );
         let exec = if is_bash {
             // Bash owns a direct child and must observe cancellation itself:
@@ -1990,7 +1986,7 @@ mod tests {
             parent_tool_call_id: "t".into(),
             subagent_type: "general".into(),
         };
-        // (name, route, source, the child is marked unattended, runs without a card)
+        // (name, route, source, the host keeps children from grants, runs without a card)
         let cases = [
             (
                 "operator's turn",
@@ -2016,7 +2012,7 @@ mod tests {
                 false,
             ),
         ];
-        for (name, route, source, marked, runs) in cases {
+        for (name, route, source, bars_children, runs) in cases {
             for given_by_a in [false, true] {
                 // `given_by_a`: nothing is loaded; an `a` on an earlier operator card gave it.
                 let approval = ApprovalRuntime::with_standing_grants(
@@ -2028,6 +2024,7 @@ mod tests {
                     } else {
                         grant()
                     },
+                    !bars_children,
                 );
                 if given_by_a {
                     let (card, _rx) = approval
@@ -2052,7 +2049,6 @@ mod tests {
                         )
                         .await;
                 }
-                let _mark = marked.then(|| approval.mark_unattended("kid"));
                 let scheduler = ToolScheduler::new(
                     Arc::new(MockSecurity {
                         mode: PermissionMode::Normal,
