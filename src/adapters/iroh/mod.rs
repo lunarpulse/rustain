@@ -113,6 +113,16 @@ const MAX_VERDICT_BYTES: usize = 4 * 1024;
 /// consumer must not hold a connection's stream queue forever.
 const VERDICT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long a connection with a relay path (or none) may have no selected path before the path
+/// rules judge it anyway.
+///
+/// A connection that has a relay path open and no selected path may be about to select one,
+/// and [`PathObservation::Other`] is denied, so it is given this long. A connection whose open
+/// paths are all IP paths is not waited for: the iroh transport can leave such a connection
+/// without a selected path for as long as it lives (a hosted runner's two peers on one host
+/// never got one in 5 s), and there is nothing to wait for, since no relay is involved.
+const PATH_SELECT_WAIT: Duration = Duration::from_secs(5);
+
 /// Limits unadmitted connections so each may consume at most one frame buffer
 /// without allowing remote handshakes to grow tasks and heap without bound.
 const MAX_CONCURRENT_INBOUND_CONNECTIONS: usize = 64;
@@ -1742,8 +1752,24 @@ impl IrohPeerTransport {
             .map(|(connection, _generation)| connection)
     }
 
+    /// Wait for the cached connection to `peer`, if there is one, to have a selected path, so
+    /// that the reuse check below judges its path and not the moment before it was named. The
+    /// connection map is not held while waiting.
+    async fn cached_path_selected(&self, peer: &PeerId) {
+        let cached = self
+            .connections
+            .read()
+            .await
+            .get(peer)
+            .map(|(connection, _)| connection.clone());
+        if let Some(connection) = cached {
+            selected_path(&connection).await;
+        }
+    }
+
     /// A connection to `peer` and the generation of the route it was made under.
     async fn connection_at(&self, peer: &PeerId) -> Result<(Connection, u64), PeerTransportError> {
+        self.cached_path_selected(peer).await;
         {
             let mut connections = self.connections.write().await;
             if let Some((connection, generation)) = connections.get(peer) {
@@ -1788,6 +1814,7 @@ impl IrohPeerTransport {
             .open_bi()
             .await
             .map_err(|error| PeerTransportError::Send(error.to_string()))?;
+        selected_path(&connection).await;
         #[cfg(test)]
         self.relays.pause_point("send-stream-open").await;
         if !self.route_is_current(peer, generation) || !self.path_permitted(peer, &connection) {
@@ -2091,6 +2118,7 @@ impl IrohPeerTransport {
                 "transport endpoint identifier does not match PeerId".to_owned(),
             ));
         }
+        selected_path(&connection).await;
         if !self.path_permitted(peer, &connection) {
             connection.close(0u32.into(), b"route not permitted");
             return Err(PeerTransportError::Unreachable(peer.clone()));
@@ -2138,6 +2166,7 @@ impl PeerTransport for IrohPeerTransport {
         if self.endpoint.is_closed() {
             return Err(PeerTransportError::Closed);
         }
+        self.cached_path_selected(peer).await;
         {
             let mut connections = self.connections.write().await;
             if let Some((connection, generation)) = connections.get(peer) {
@@ -2420,13 +2449,22 @@ fn stable_observation(outcome: ProbeOutcome) -> Result<ProbeOutcome, ProbeFailur
 /// path answers **false to both** and code that assumes `!is_relay() ⇒ direct`
 /// renders it as direct. Matching the address makes the unknown case its own
 /// arm — and hands over the relay host the disclosure has to name.
+///
+/// The transport may leave a live connection without a selected path (a single IP path that is
+/// never named, or the moment after the selected path closed). When every open path is an IP
+/// path the traffic can only be direct, so that is what it is; with any other open path, or
+/// none, an unselected connection is still `Other`.
 fn observe_path(connection: &Connection) -> PathObservation {
     let paths = connection.paths();
     let Some(selected) = (&paths)
         .into_iter()
         .find(::iroh::endpoint::Path::is_selected)
     else {
-        return PathObservation::Other;
+        return if all_ip(&paths) {
+            PathObservation::Direct
+        } else {
+            PathObservation::Other
+        };
     };
     match selected.remote_addr() {
         TransportAddr::Ip(_) => PathObservation::Direct,
@@ -2435,6 +2473,43 @@ fn observe_path(connection: &Connection) -> PathObservation {
         },
         _ => PathObservation::Other,
     }
+}
+
+/// How `peer` arrived on `connection` now: judged once its path can be told (see
+/// [`selected_path`]), so a frame is not refused for the moment its path was being chosen.
+async fn arrival_of(relays: &RelayScope, peer: &PeerId, connection: &Connection) -> Arrival {
+    selected_path(connection).await;
+    relays.arrival(peer, &relays.classify_path(connection))
+}
+
+/// Whether the connection has open paths and every one of them is an IP path.
+fn all_ip(paths: &::iroh::endpoint::PathList<'_>) -> bool {
+    let mut open = paths.into_iter().peekable();
+    open.peek().is_some() && open.all(|path| matches!(path.remote_addr(), TransportAddr::Ip(_)))
+}
+
+/// Wait, for at most [`PATH_SELECT_WAIT`], until `connection` has a selected path, unless every
+/// open path is an IP path (see [`all_ip`]). Returns at once when it has one, and when it
+/// closes. What the path then is, is judged by the caller.
+async fn selected_path(connection: &Connection) {
+    use futures::StreamExt as _;
+    let has_selected =
+        |paths: &::iroh::endpoint::PathList<'_>| paths.into_iter().any(|path| path.is_selected());
+    {
+        let paths = connection.paths();
+        if has_selected(&paths) || all_ip(&paths) {
+            return;
+        }
+    }
+    let mut changes = connection.paths_stream();
+    let _ = tokio::time::timeout(PATH_SELECT_WAIT, async {
+        while let Some(paths) = changes.next().await {
+            if has_selected(&paths) {
+                return;
+            }
+        }
+    })
+    .await;
 }
 
 // ── The verdict wire codec ──────────────────────────────────────────────────
@@ -2648,9 +2723,7 @@ async fn accept_frames(
                 // path this peer may arrive on: refused before the body is read, on the
                 // path in use now. That sample is only an early refusal; what admits a
                 // request is the path at the handoff, below.
-                if relays.arrival(&identity.peer_id, &relays.classify_path(&connection))
-                    == Arrival::Denied
-                {
+                if arrival_of(&relays, &identity.peer_id, &connection).await == Arrival::Denied {
                     connection.close(0u32.into(), b"relay not permitted for this peer");
                     return;
                 }
@@ -2676,7 +2749,7 @@ async fn accept_frames(
                 // that a path no route of this peer named just carried. A path that
                 // only this peer's *proof* lease named carries a liveness probe and
                 // nothing else.
-                let arrival = relays.arrival(&identity.peer_id, &relays.classify_path(&connection));
+                let arrival = arrival_of(&relays, &identity.peer_id, &connection).await;
                 let Ok(envelope) = serde_json::from_slice(&bytes) else {
                     // A probe is answered here, from the gate's verdict alone: it is
                     // never queued to the frame channel, so nothing it carries can
@@ -2711,8 +2784,7 @@ async fn accept_frames(
                         // The gate was awaited: the path is classified again where the
                         // answer is actually written, and an indeterminate or
                         // no-longer-authorized path is not answered.
-                        let at_answer =
-                            relays.arrival(&identity.peer_id, &relays.classify_path(&connection));
+                        let at_answer = arrival_of(&relays, &identity.peer_id, &connection).await;
                         if !admit_at_handoff(at_answer, Request::Probe) {
                             connection.close(0u32.into(), b"relay not permitted for this peer");
                             return;
@@ -2744,8 +2816,7 @@ async fn accept_frames(
                 };
                 #[cfg(test)]
                 relays.pause_point("ingress-after-reserve").await;
-                let at_dispatch =
-                    relays.arrival(&identity.peer_id, &relays.classify_path(&connection));
+                let at_dispatch = arrival_of(&relays, &identity.peer_id, &connection).await;
                 if !admit_at_handoff(at_dispatch, Request::Frame) {
                     connection.close(0u32.into(), b"relay not permitted for this peer");
                     return;
