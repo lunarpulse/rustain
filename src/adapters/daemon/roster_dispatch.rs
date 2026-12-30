@@ -129,6 +129,15 @@ impl Dispatcher {
         unsent(&self.host, peer, op);
     }
 
+    /// Until no delivery to `peer` is in flight. It yields instead of parking, so a paused
+    /// clock is not carried forward while another peer's delivery waits on its timeout.
+    #[cfg(test)]
+    pub(super) async fn quiet(&self, peer: &PeerId) {
+        while self.book.lock().in_flight.contains(peer) {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// Until no delivery is in flight.
     #[cfg(test)]
     pub(super) async fn idle(&self) {
