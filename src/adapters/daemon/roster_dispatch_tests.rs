@@ -48,12 +48,6 @@ impl StatusWire for Wire {
     }
 }
 
-async fn settle() {
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_does_not_answer_holds_up_no_other_peer_and_is_left_alone_for_a_while() {
     let (slow, fast) = (peer(1), peer(2));
@@ -90,7 +84,9 @@ async fn a_peer_that_does_not_answer_holds_up_no_other_peer_and_is_left_alone_fo
     // One pass: both peers are owed a subscription. The slow peer is first in the list.
     let started = tokio::time::Instant::now();
     dispatcher.dispatch(host.due(at(1)));
-    settle().await;
+    // The fast peer's delivery ends (its snapshot is stored on a blocking thread) while the
+    // slow one is still being waited for.
+    dispatcher.quiet(&fast).await;
     assert_eq!(
         wire.sent_to(&fast),
         1,
@@ -104,9 +100,9 @@ async fn a_peer_that_does_not_answer_holds_up_no_other_peer_and_is_left_alone_fo
 
     // The slow peer's delivery times out; it is then left alone while the fast one is renewed.
     tokio::time::advance(DELIVER_WITHIN + Duration::from_secs(1)).await;
-    settle().await;
+    dispatcher.quiet(&slow).await;
     dispatcher.dispatch(host.due(at(12)));
-    settle().await;
+    dispatcher.quiet(&fast).await;
     assert_eq!(wire.sent_to(&fast), 2, "the fast peer is renewed on time");
     assert_eq!(
         wire.sent_to(&slow),
@@ -116,9 +112,12 @@ async fn a_peer_that_does_not_answer_holds_up_no_other_peer_and_is_left_alone_fo
 
     // Once its quiet time has passed it is tried again.
     tokio::time::advance(SILENT_FOR).await;
-    settle().await;
     dispatcher.dispatch(host.due(at(45)));
-    settle().await;
+    // Bounded, so a second frame that never comes fails below instead of hanging.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while wire.sent_to(&slow) < 2 && std::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(wire.sent_to(&slow), 2);
 }
 
