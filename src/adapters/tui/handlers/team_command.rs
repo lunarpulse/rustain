@@ -5,12 +5,6 @@
 //! ([`crate::domain::services::transparency::fold_transparency`]); divergence
 //! between the faces is the defect this shape exists to prevent.
 //!
-//! Named `team_command`, not `handle_team_command`, on purpose:
-//! `tests/conformance.rs` pins `EXPECTED_HANDLE_COUNT` with an exact
-//! `assert_eq!` and bumping it requires a `RATCHET-SIGNOFF` trailer. Nothing
-//! here needs a `HandlerOutcome`, so the counter stays untouched — the same
-//! choice `handlers/notice.rs` made.
-//!
 //! Effectful work (the journal read, the export write) happens in the dispatch
 //! arm's shell and arrives here as data.
 

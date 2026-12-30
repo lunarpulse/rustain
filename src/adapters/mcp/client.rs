@@ -315,10 +315,9 @@ pub struct McpClientAdapter {
     task_runtime: std::sync::OnceLock<Arc<McpTaskRuntime>>,
     /// 9.9 AC6: the class of the most recent connect failure, so
     /// `health_summary()` can pair the state's metric with a class-specific
-    /// ACTION. An `AtomicU8` and not a lock on purpose — the untagged
-    /// `std::sync::*Lock` ratchet is at 4/4 with zero headroom (A9), and
-    /// widening the persisted `McpConnectionState` enum would churn every
-    /// status-panel fixture for one string.
+    /// ACTION. An `AtomicU8` is enough for one value, and widening the persisted
+    /// `McpConnectionState` enum would churn every status-panel fixture for one
+    /// string.
     last_failure_class: AtomicU8,
     /// Story C-3 (C3-R2-01/02): one pidfd handle per spawn attempt, keyed by a
     /// generation id. Closing one attempt's service forgets only its own entry.

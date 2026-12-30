@@ -4,13 +4,6 @@
 //! read, the projection refresh, the durable append) happens in
 //! [`crate::infrastructure::runtime::room_bridge`], because the handler
 //! contract forbids `crate::infrastructure::*` imports here.
-//!
-//! Named `room_command`, not `handle_room_command`: `tests/conformance.rs`
-//! pins `EXPECTED_HANDLE_COUNT` with an exact `assert_eq!` over
-//! `^\s*pub(\(crate\))?\s+(async\s+)?fn\s+handle_[a-z_]+\(`, and bumping it is
-//! a governance decision requiring a `RATCHET-SIGNOFF` trailer. Nothing here
-//! needs a `HandlerOutcome`, so the counter stays untouched — the same choice
-//! `handlers/team_command.rs` made.
 
 use crate::adapters::tui::state::TuiState;
 use crate::domain::models::RoomRole;

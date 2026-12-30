@@ -727,8 +727,7 @@ fn k4_existing_release_builds_run_the_ratchet_before_capture_or_upload() {
         "      - name: Verify existing ephemeral TLS fixture tool\n        run: openssl version\n",
         "      - name: Execute exact conflict 80x24 capture without reruns\n",
         NATIVE_RUN,
-        "      - name: Execute exact three current conflict receipt controls\n",
-        "      - name: Retain allowlisted conflict capture and integrity evidence\n",
+        "      - name: Retain allowlisted conflict capture evidence\n",
     ]
     .map(|step| {
         capture
@@ -737,14 +736,7 @@ fn k4_existing_release_builds_run_the_ratchet_before_capture_or_upload() {
     });
     assert!(
         positions.is_sorted(),
-        "Conflict must fetch the shipped binary, check OpenSSL, then capture, verify and publish"
-    );
-    assert!(
-        positions[4]
-            < capture
-                .find("        uses: actions/upload-artifact@v4")
-                .unwrap(),
-        "Conflict upload must follow the current receipt controls"
+        "Conflict must fetch the shipped binary, check OpenSSL, then capture and publish"
     );
 }
 

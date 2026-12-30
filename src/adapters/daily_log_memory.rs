@@ -46,8 +46,7 @@ pub struct DailyLogMemory {
     /// guard across the whole open→header-decision→`write_all`→`flush` window, so
     /// two concurrent appends to the SAME day-file cannot both observe `len()==0`
     /// (double H1 header) nor interleave their multi-line blocks. `tokio::sync`
-    /// per CLAUDE.md Async Lock Policy → the `MAX_KNOWN_STD_SYNC_LOCKS=4` ratchet
-    /// is untouched. Contention is low (NFR55 `<5ms`); a profile swap that wants
+    /// per CLAUDE.md Async Lock Policy. Contention is low (NFR55 `<5ms`); a profile swap that wants
     /// to detach this adapter drains by acquiring the same guard.
     write_lock: Mutex<()>,
     /// Test-only deterministic suspension seam (Story 12.0 AC10). Compiled out of

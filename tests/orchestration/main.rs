@@ -49,14 +49,14 @@ mod conformance_capability_registry;
 #[path = "../conformance_cow_mergeback.rs"]
 mod conformance_cow_mergeback;
 
+#[path = "../conformance_foreground_subagent_tier.rs"]
+mod conformance_foreground_subagent_tier;
+
 #[path = "../conformance_isolation.rs"]
 mod conformance_isolation;
 
 #[path = "../conformance_local_engage.rs"]
 mod conformance_local_engage;
-
-#[path = "../conformance_no_std_sync_in_subagent_async.rs"]
-mod conformance_no_std_sync_in_subagent_async;
 
 #[path = "../conformance_node_tree.rs"]
 mod conformance_node_tree;

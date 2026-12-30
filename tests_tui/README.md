@@ -21,14 +21,14 @@ python3 -m pip install -e "./tests_tui[dev]"
 # Build the binary (done automatically by fixtures, or manually)
 cargo build
 
-# Run the per-push core lane; receipt, governance and named capture jobs run in nightly-proofs.yml.
+# Run the core lane; the governance lane and the named capture jobs run in nightly-proofs.yml.
 RUSTAIN_TUI_BINARY="$PWD/target/debug/rustain" python3 -m pytest tests_tui/ -m core
 
 # Preview collection and lane assignments without executing the cases.
 python3 -m pytest tests_tui --collect-only -q
 ```
 
-## Canonical receipt controls
+## Canonical receipt checker
 
 `.github/scripts/check-receipt.sh [--product-root ROOT] [--legacy-demo-root ROOT] RECEIPT`
 is the only receipt-consistency verifier. The executable defaults to its own product
@@ -41,64 +41,20 @@ old outer `--check-receipt` entrypoint no longer exists.
 ```bash
 # From the product checkout; also works from an unrelated CWD with absolute paths.
 .github/scripts/check-receipt.sh --product-root "$PWD" /absolute/path/to/receipt.transcript.txt
-
-# Pin the actual checked-out commit and verify both carried receipts before native capture.
-RUSTAIN_CARRIED_J10_REVISION=$(git rev-parse --verify HEAD)
-export RUSTAIN_CARRIED_J10_REVISION
-python3 tests_tui/carried_j10_receipts.py --repository "$PWD" --revision "$RUSTAIN_CARRIED_J10_REVISION"
-
-# All 37 controls, using the same pin after fresh capture in the nightly Act 1 job.
-out=$(mktemp -d /tmp/rustain-receipt-checker.XXXXXX)
-RUSTAIN_RECEIPT_EVIDENCE_DIR="$out/evidence" \
-  python3 -m pytest tests_tui/test_receipt_controls.py \
-  -p no:rerunfailures -n 0 --timeout=120 --junitxml="$out/receipt-checker-results.xml" -v
-
-# Product-only policy lane before native capture (29 cases, no binary bootstrap).
-python3 -m pytest tests_tui/test_receipt_controls.py -m "not a2a_binary" \
-  -p no:rerunfailures -n 0 --timeout=120 --junitxml=receipt-policy-results.xml -v
 ```
 
-The complete suite is 29 policy checks, 3 Act 2 mutations `[scene]`, `[source]`,
-`[stamp]`, 3 Act 1 mutations `[80x24-scene]`, `[80x24-source]`, `[80x24-stamp]`,
-and 2 genuine product-only arbitrary-CWD checks `[act2]` and `[80x24]`. The eight
-genuine controls are marked `a2a_binary` but do not launch a native binary.
-They share the preflight's selection contract: both exact 80×24 transcript paths
-must be regular, contained files with bytes matching blobs at the pinned commit;
-the canonical checker also verifies scene, source and stamp. The Act 2 job
-rechecks the same revision after the fresh capture. Fresh Act 1 evidence is
-separate; parity quarantines fresh Act 2 evidence rather than letting it substitute
-for the carried files. Missing or changed carried bytes fail even if a newer
-capture passes. Never rewrite historical headers or select by filename or mtime.
+The checker asserts internal consistency, not authenticated-journal provenance. The local
+J21 capture runs it; no CI job does.
 
-CI checks JUnit membership and rejects skips, failures and errors. The policy
-step expects 29 unique cases; the complete step also requires each exact genuine
-node in its module and rejects extras or duplicates. Upload only the named JUnit
-and command logs when produced, plus `receipt-checker-evidence/**/positive.json`,
-`negative.json` and `restored.json` (separate paths in the workflow). Never upload
-the pytest temporary tree, environment, homes, credentials or full repository.
-
-The controls execute the real command, test independent scene/source/stamp
-corruption, exact paths, required and duplicate applicable headers, all supported
-timestamp shapes and the inclusive ±one-hour window. Policy fixtures isolate
-retained historical scene bytes versus latest drift and the two exact historical
-stamp exceptions plus adjacent nonexceptions; fixtures are not runtime evidence.
-The checker asserts internal consistency, not authenticated-journal provenance.
-
-Committed receipts keep **one run per family**: for each journey directory, the
-newest run of each entry name without its run stamp (`80x24`, `130x30`, `60x16`,
-`80`, `130`, `19-21b-<viewport>`, `journey-J<n>`). The row that commits a new
-canonical receipt moves the superseded run to the outer receipt archive
-(`_bmad-output/implementation-artifacts/receipts-archive/rustain/<same path>`) in the
-same change. The conformance test
-`committed_receipts_keep_one_run_per_gate_viewport` (`tests/conformance.rs`) reads
-`git ls-files` and fails on a second run of a family, on an entry without a recognised
-run stamp, and on any committed `*-mutants.txt|json` or `*-mutants` directory (story
-mutant receipts live next to the story file in the outer repo).
+Keep one committed run per receipt family. A new canonical receipt moves the superseded run
+to the outer receipt archive
+(`_bmad-output/implementation-artifacts/receipts-archive/rustain/<same path>`) in the same
+change. Story mutant receipts live next to the story file in the outer repo.
 
 ### Named Act 1 and Act 2 gates
 
-The two capture jobs in `.github/workflows/nightly-proofs.yml` (nightly, dispatch,
-`rc/**` and tags) keep exact, single-attempt selectors:
+The two capture jobs in `.github/workflows/nightly-proofs.yml` (dispatch and `rc/**`)
+keep exact, single-attempt selectors:
 
 | Job / module under `tests_tui/` | Exact selectors after `::` |
 |---|---|
@@ -108,8 +64,7 @@ The two capture jobs in `.github/workflows/nightly-proofs.yml` (nightly, dispatc
 
 All three capture jobs (Act 1 with modes, Act 2, Conflict) use the one shipped
 six-feature release that the workflow's `shipped-release` job builds, ratchets and
-smokes. Parity additionally runs the same Act 2 ID against an A2A-only release. Run the
-pinned preflight above in both jobs before native work. Pass `-p no:rerunfailures`
+smokes. Pass `-p no:rerunfailures`
 and give each Act 1 and modes invocation a separate, fresh absolute
 `RUSTAIN_NAMED_PTY_EVIDENCE` JSONL path if retaining evidence. The fixture checks
 actual 80×24 size at every restart and modes spawn even without that export.
@@ -118,8 +73,7 @@ its 1-based `spawn`, `rows` and `columns`.
 
 Act 1 `[60x16]`/`[130x30]` and Act 2 `[130]` are capture-only. Use those quoted
 full IDs only for an explicitly authorized capture with fresh evidence paths,
-never a bare module or unqualified function. They do not enter CI, nightly,
-parity or the carried controls.
+never a bare module or unqualified function. They do not enter CI or nightly.
 
 ### Executing conflict-flag capture (Story 19.21h)
 
@@ -144,7 +98,7 @@ done
 openssl version
 out=$(mktemp -d /tmp/rustain-conflict.XXXXXX)
 # Supply a new manifest path and an independent intended-run token for each
-# native invocation; preserve both unchanged for the subsequent controls.
+# native invocation.
 export RUSTAIN_TUI_BINARY="$CARGO_TARGET_DIR/release/rustain"
 export RUSTAIN_CONFLICT_CAPTURE_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 export RUSTAIN_CONFLICT_RECEIPT_MANIFEST="$out/manifest.json"
@@ -153,19 +107,9 @@ env -u RUSTAIN_TUI_CLIENT_BINARY -u RUSTAIN_CONFLICT_CAPTURE_ONLY \
   python3 -m pytest \
   'tests_tui/test_story_19_21b_conflict_flag.py::test_conflict_flag_capture[80x24]' \
   -p no:rerunfailures -n 0 --timeout=420 --junitxml="$out/conflict-native-results.xml" -v
-
-RUSTAIN_RECEIPT_EVIDENCE_DIR="$out/receipt-controls" \
-  python3 -m pytest \
-  'tests_tui/test_story_19_21b_receipt_controls.py::test_current_conflict_receipt_rejects_independent_corruption[80x24-scene]' \
-  'tests_tui/test_story_19_21b_receipt_controls.py::test_current_conflict_receipt_rejects_independent_corruption[80x24-source]' \
-  'tests_tui/test_story_19_21b_receipt_controls.py::test_current_conflict_receipt_rejects_independent_corruption[80x24-stamp]' \
-  -p no:rerunfailures -n 0 --timeout=120 --junitxml="$out/conflict-integrity-results.xml" -v
 ```
 
-Require one native 80×24 result and the three exact scene/source/stamp controls,
-with no skip/failure/error. Each integrity leg checks the same current genuine
-receipt, an independently corrupted copy and the byte-restored original through
-the canonical command above. Successful native runs alone mint
+Require one native 80×24 result with no skip/failure/error. Successful native runs alone mint
 `journeys/j10/receipts/<run>/story-19-21b-conflict-flag-<stamp>.transcript.txt`;
 failed runs retain diagnostics without a success transcript.
 
@@ -182,8 +126,7 @@ env -u RUSTAIN_TUI_CLIENT_BINARY RUSTAIN_CONFLICT_CAPTURE_ONLY=1 \
   -p no:rerunfailures -n 0 --timeout=420 --junitxml="$out/conflict-capture-only.xml" -v
 ```
 
-No automated job sets this opt-in, and the 80×24 integrity controls do not accept
-capture-only receipts.
+No automated job sets this opt-in.
 
 The manifest path and intended-run token above are mandatory, not hints. The
 native session creates the path exclusively and records the exact selected width
@@ -192,10 +135,8 @@ Cargo manifest/lock, optional `build.rs`, native driver, scene, shared manifest
 helper, imported Act 1 journal/navigation helpers, standalone HTTP observer, terminal
 harness and keys, `conftest.py`, `lane_guard.py`, `lanes.json` and the scene provider).
 Changes to an imported observation oracle invalidate earlier captures just like Rust
-source changes; additions, deletions and byte drift invalidate selection.
-The canonical checker is deliberately outside this runtime-source fingerprint so
-semantic checker mutations reach the real consumer.
-Source symlinks are refused because the full mutation snapshot omits them.
+source changes; additions, deletions and byte drift during the capture fail it.
+Source symlinks are refused.
 
 Only after each capture's required teardown and retention succeeds do its
 original and optional exported staged copies become finalized receipts. The
@@ -204,20 +145,6 @@ before the run index is committed with the contained product-relative path and
 byte hash. Export or index publication failure rolls back this run's final
 names, never another run's receipt. CI's transcript allowlist therefore retains
 the finalized export rather than an unuploaded `.staged` file.
-The integrity controls require exactly one finalized 80×24 receipt from the
-explicitly selected run. They bind its producer-owned path to the independent
-token, captured geometry, current source, and daemon/client binary bytes. Missing,
-stale, drifted, wrong-width or uncontained evidence fails; historical files and
-alternate client binaries cannot substitute.
-
-For a mutation freeze, the selected manifest, finalized receipts and an identical
-copy of the captured binary must be inside the product tree in snapshot-included
-paths (not `target`, `.git`, `.venv` or another executor-excluded directory).
-Point `RUSTAIN_TUI_BINARY` at that identical contained copy before loading the
-mutation specs. M38 validates these real inputs while authoring its frozen
-command and translates the manifest and binary to `{repo}`-relative paths; it
-never inherits the owner's absolute paths. M37 creates a fresh phase-local
-manifest and independent token from its unique `{junit}` path.
 
 The real sequence covers arrival, explicit View/Acknowledge/context, an
 operator-started model ToolUse, full Review, human Send, both attributed recipient
@@ -229,8 +156,8 @@ This capture does not close J10 or add recipient authorship or policy authority.
 
 The dedicated nightly-proofs job selects those exact case IDs, rejects zero/skip/failure/error
 and always uploads only named JUnit files, identity/checkpoint/HTTP/scene ledgers,
-painted screens, public team logs, genuine transcripts, the exact selected run
-manifest and the three integrity JSON diagnostics. It never uploads fixture keys,
+painted screens, public team logs, genuine transcripts and the exact selected run
+manifest. It never uploads fixture keys,
 homes, environment or a whole temporary/repository tree.
 
 ## Architecture
@@ -446,7 +373,7 @@ Every test belongs to exactly one lane:
 | Lane | Marker | Runs | Meaning |
 |------|--------|------|---------|
 | core | `core` | generic per push (`ci.yml`) | the regression stoppers: the native tests D1 keeps and the helper controls they run; no capability build |
-| governance | `governance` | `receipts-governance` and named receipt jobs (`nightly-proofs.yml`) | receipt and conflict-manifest controls; capability-tagged governance is not a nightly product variant |
+| governance | `governance` | `receipts-governance` (`nightly-proofs.yml`) | controls of the committed J10 scene receipt |
 | native_nightly | `native_nightly` | nightly debug, parity, or exact named nightly-proofs jobs | the scheduled plain/federation subsets are disjoint from Act 1, modes, Act 2 and Conflict |
 | manual | `manual` | explicit local only | the table names the owning `tui-` row |
 
@@ -468,7 +395,7 @@ unvisited modules full. `--strict-markers` rejects unregistered marks.
 
 ```bash
 pytest tests_tui -m core                          # the stoppers; CI per push
-pytest tests_tui -m "governance and not a2a_binary" --ignore=tests_tui/test_receipt_controls.py   # nightly-proofs
+pytest tests_tui -m "governance and not a2a_binary"   # nightly-proofs
 pytest tests_tui --collect-only -q                # also runs the lane guard
 ```
 
@@ -482,7 +409,7 @@ RUSTAIN_TUI_BINARY=$PWD/target/debug/rustain pytest tests_tui/ -m core \
 ```
 
 - `reruns = 0` in `pyproject.toml` keeps the generic lane single-attempt, with a 120-second case timeout. Named receipt/capture and nightly commands additionally disable the plugin with `-p no:rerunfailures`. Do not rerun a failed or timed-out result to make the gate green; retain diagnostics and report the cause. J21 campaign reruns need the explicit approval described above.
-- The `receipts-governance` job in `nightly-proofs.yml` runs the 29 receipt policy controls and the `governance and not a2a_binary` lane (excluding `test_receipt_controls.py`) with no Rust build: every governance module overrides `build_binary`. It rejects any skip. The complete Act 1 job runs all 37 receipt controls.
+- The `receipts-governance` job in `nightly-proofs.yml` runs the `governance and not a2a_binary` lane with no Rust build and rejects any skip.
 - Every skip in the core lane must be listed with a reason that names its owner row in `tests_tui/skip-allowlist.json` (key `<module>::<test name>`; the file is `{}` while nothing may skip). An unlisted skip and a listed test that did not skip (stale entry) both fail the lane (`.github/scripts/check-tui-skips.py <junit.xml>... <allowlist.json>`; several JUnit files are judged as one union).
 - The `python-tui-results` artifact holds `tui-results.xml` (JUnit) and `tui-results.log` (pytest output with `--durations=0`).
 

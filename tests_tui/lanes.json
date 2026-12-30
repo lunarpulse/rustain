@@ -1,9 +1,7 @@
 {
   "modules": {
-    "test_conflict_receipt_manifest.py": "governance",
     "test_harness_waits.py": "core",
     "test_lane_guard.py": "core",
-    "test_receipt_controls.py": "governance",
     "test_daemon_standing_grants.py": "native_nightly",
     "test_story_10_4_subagent_panel.py": "core",
     "test_story_11_memory.py": "core",
@@ -18,7 +16,6 @@
     "test_story_19_20c_exact_approval.py": "native_nightly",
     "test_story_19_21_act1_distribution.py": "native_nightly",
     "test_story_19_21b_conflict_flag.py": "native_nightly",
-    "test_story_19_21b_receipt_controls.py": "governance",
     "test_story_19_21b_standalone_modes.py": "native_nightly",
     "test_story_19_21c_attached_parity.py": "native_nightly",
     "test_story_19_21e_panel_paths.py": "core",

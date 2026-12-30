@@ -4,13 +4,6 @@
 //! journal read, the durable append, the store fetch) happens in
 //! [`crate::infrastructure::runtime::artifact_bridge`], because the handler
 //! contract forbids `crate::infrastructure::*` imports here.
-//!
-//! Named `artifact_command`, not `handle_artifact_command`: `tests/conformance.rs`
-//! pins `EXPECTED_HANDLE_COUNT` with an exact `assert_eq!` over
-//! `^\s*pub(\(crate\))?\s+(async\s+)?fn\s+handle_[a-z_]+\(`, and bumping it is a
-//! governance decision requiring a `RATCHET-SIGNOFF` trailer. Nothing here needs
-//! a `HandlerOutcome`, so the counter stays untouched — the same choice
-//! `handlers/room_command.rs` made.
 
 use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::widgets::artifacts_panel::{

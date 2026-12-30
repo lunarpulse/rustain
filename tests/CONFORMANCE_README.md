@@ -82,7 +82,7 @@ cargo test --test a2a conformance_subject:: -- --include-ignored   # runs ignore
 cargo test --test a2a conformance_subject::                        # skips ignored (CI-safe)
 
 # Every conformance test in every area binary:
-cargo test --all-targets conformance
+cargo test --tests conformance
 ```
 
 ## Relationship to Story ACs

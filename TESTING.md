@@ -4,10 +4,10 @@ Run these tests before marking an epic as done. Estimated time: under 5 minutes.
 
 ## Prerequisites — the gate every story must run before claiming "gates green"
 
-- **`cargo test --all-targets --no-fail-fast`** — the WHOLE suite, not a hand-picked target list.
+- **`cargo test --tests --no-fail-fast`** — the WHOLE suite, not a hand-picked target list.
   ⚠ **This wording is deliberate and was paid for.** Stories 19-3, 19-7, 19-8 and 19-1 each reported "gates green" from a narrow `--test <target>` enumeration, and all four missed that `conformance_18_3a_f_resolution` was red — a hard gate in CI's `check` job with no `continue-on-error`, so CI was red for four consecutive stories while every story record said otherwise. A ratchet you do not run is not a ratchet. `--no-fail-fast` matters too: without it the first failure hides the rest.
 - **Ratchet targets, which a narrow run is most likely to skip.** Both of these pin `event_loop.rs` line growth, and they must agree:
-  - `cargo test --test core conformance::` — `EVENT_LOOP_BASELINE_LINES` + soft/hard budget, plus the async-lock ratchet (`tests/conformance.rs` is a module of the `core` area binary)
+  - `cargo test --test core conformance::` — `EVENT_LOOP_BASELINE_LINES` + soft/hard budget (`tests/conformance.rs` is a module of the `core` area binary)
   - `cargo test --test conformance_18_3a_f_resolution -- --test-threads=1` — the resolve-verb budget (same effective ceiling by construction)
 - `cargo clippy --all-targets -- -D warnings` — **strict, not advisory.** A story's own files must be warning-free.
 - `cargo fmt --check`
@@ -86,12 +86,17 @@ implementation-text pins.
 
 ## What CI runs vs. what you run locally
 
-- **Default CI:** `cargo test --all-targets --no-fail-fast` plus
-  `cargo test --features test-instrumentation --test cli --test a2a`.
-  Integration-root ownership and feature-coverage guards ensure new roots run.
-- **Feature lanes:** skills-validation runs lib tests; a2a, p2p and MCP have
-  their own lanes, as do Telegram+cron, macOS daemon tests and the Python TUI.
-- **Clippy is blocking in CI.** The default, telegram+cron+slack, a2a and p2p lanes all fail the pipeline on warnings. CI also runs `cargo test --locked --features telegram,cron,slack --lib --test cli --test daemon --test profile --no-fail-fast` (the `telegram-cron` lane) without a test-name filter.
+- **Default CI:** `cargo test --tests --no-fail-fast`. Do not use `--all-targets`
+  with `cargo test`: it overrides `test = false` on the `rustain` binary and runs
+  every library unit test twice. Integration-root ownership and feature-coverage
+  guards ensure new roots run.
+- **Shipped-set CI:** the same suite once more with the released features (a2a, p2p,
+  relay-server, telegram, cron, slack, self-update) and the test-only features their
+  gated roots need. macOS daemon tests and the Python TUI have their own jobs.
+- **Default-off features** (session-visit, local-engage, tool-output-offload,
+  mcp-oauth, skills-validation, …) live in `feature-lanes.yml`: the local gate runs
+  them, hosted CI only by dispatch.
+- **Clippy is blocking in CI** for the default and the shipped feature sets.
 
 ## 1. Core User Journey
 
@@ -168,13 +173,13 @@ These manual tests complement the automated suite:
 |----------------|-----------|--------|
 | `tests/e2e_harness.rs` | 13 | Core user journey, streaming, tool use, P0 regression |
 | `tests/e2e_crash_recovery.rs` | 14 | Crash detection, recovery prompt, context rebuild |
-| `tests/conformance.rs` | 17 | Hexagonal architecture, strict complete-function metric, independent line ceiling and ownership/async-lock ratchets |
+| `tests/conformance.rs` | 17 | Hexagonal architecture, strict complete-function metric, independent line ceiling and ownership ratchets |
 | `tests/doctor_health.rs` | 35 | Health check framework, API validation |
 | `tests/init_wizard.rs` | 12 | Init wizard, TTY detection, config creation |
 | `tests/session_persistence.rs` | 3 | Save/load round-trip, atomic writes |
 | `tests/title_generation.rs` | 22 | Auto-title trigger, post-processing |
 | All integration roots | See [Integration-test layout](#integration-test-layout-grand-plan-p0-3) | Area and standalone targets |
 
-Run all automated targets: `cargo test --all-targets --no-fail-fast`
+Run all automated targets: `cargo test --tests --no-fail-fast`
 
 Coding-task evaluation (Terminal-Bench through Harbor: pass rate, tokens and cost per task) is separate from this gate: see `evals/harbor/README.md`.

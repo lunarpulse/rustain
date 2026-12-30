@@ -90,8 +90,8 @@ jobs:
       - name: Test with session-visit,local-engage features (lib + whole suite)
         run: |
           set -o pipefail
-          cargo test --features session-visit,local-engage --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features session-visit,local-engage --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+          cargo test --features session-visit,local-engage --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features session-visit,local-engage --tests --no-fail-fast 2>&1 | tee -a test-output.log
       # The bounded-read counter is process-global, so its root keeps its own binary and
       # needs `test-instrumentation`.
       - name: Local Engage bounded reads (instrumented)
@@ -143,8 +143,8 @@ jobs:
       - name: Test with tool-output-offload feature (lib + whole suite)
         run: |
           set -o pipefail
-          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features tool-output-offload,test-instrumentation --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+          cargo test --features tool-output-offload,test-instrumentation --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --features tool-output-offload,test-instrumentation --tests --no-fail-fast 2>&1 | tee -a test-output.log
       # The TUI leg of the same story runs here, against a binary built with the feature
       # (the core TUI lane's default binary skips it loudly; see tests_tui/skip-allowlist.json).
       - name: TUI offload witness (feature binary)

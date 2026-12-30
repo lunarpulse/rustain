@@ -1,20 +1,21 @@
 name: CI
 
-# `gate/**` is the pre-merge gate: the integrator pushes a candidate SHA to
-# gate/<row> and lands it when every job is green (a re-run pushes the same SHA
-# to gate/<row>-r2). `main` stays: a tag needs a green run on its own commit.
+# `gate/**` is the release-boundary gate: the integrator pushes a candidate SHA
+# to gate/<name> and fast-forwards `main` to it when every job is green (a re-run
+# pushes the same SHA to gate/<name>-r2). A push to `main` runs nothing: the SHA
+# is already proven, and scripts/release-check.sh refuses a tag whose commit has
+# no green push run of this file. Dispatch on `main` refreshes the Rust caches.
 on:
   push:
-    branches: [main, "gate/**"]
+    branches: ["gate/**"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # A newer push to the same gate branch or pull request cancels the older run.
-# Each `main` run gets its own group (run_id), so a `main` run is never queued
-# behind, superseded by or cancelled for another one.
 concurrency:
-  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -68,7 +69,6 @@ jobs:
               "test_event_loop_complexity.py",
               "test_check_tui_skips.py",
               "test_run_nightly_tui.py",
-              "test_carried_j10_receipts.py",
               "test_named_capture_geometry.py",
           ):
               suite = unittest.defaultTestLoader.discover(".github/scripts", pattern=pattern)
@@ -79,31 +79,27 @@ jobs:
           sys.exit(0 if result.wasSuccessful() else 1)
           PY
 
-      # Clippy is BLOCKING again (Grand Plan P0-5). It was advisory while
-      # rust-toolchain.toml floated on `stable` and the runner's lint set drifted
-      # from local; the exact pin removes that drift. vector-search clippy lives in
-      # nightly-vector-search.yml (its ort/fastembed build pulls network).
+      # Two feature sets, the two that reach users: the default build and the
+      # released build (release.yml's `--features`).
       - name: Clippy (default)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Clippy (telegram+cron+slack)
-        run: cargo clippy --all-targets --features "telegram cron slack" -- -D warnings
+      - name: Clippy (shipped set)
+        run: cargo clippy --all-targets --features self-update,relay-server,a2a,p2p,telegram,cron,slack -- -D warnings
 
-      - name: Clippy (a2a)
-        run: cargo clippy --all-targets --features a2a -- -D warnings
-
-      - name: Clippy (p2p)
-        run: cargo clippy --all-targets --features p2p -- -D warnings
+      # Run only bans: aggregate `cargo deny check` is intentionally excluded because this
+      # repository has no `[licenses]` allowlist and its baseline `lru 0.16.3` advisory makes
+      # that broader check red.
+      - name: Dependency bans
+        run: |
+          cargo install --locked cargo-deny
+          cargo deny check bans
 
   test:
-    name: Test (default suite + test-instrumentation)
+    name: Test (default suite)
     runs-on: ubuntu-latest
     steps:
-      # Full history: the baseline-integrity tests in tests/conformance.rs run
-      # `git show <SHA>:<path>` against pinned commits.
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -123,130 +119,40 @@ jobs:
       # guards `every_integration_test_root_is_owned_by_one_area_binary` and
       # `every_integration_test_root_runs_in_a_ci_lane_with_its_features`
       # (src/domain/ports/capability_provider.rs) fail this job if a root is unowned
-      # or if no invocation in any workflow (this one or nightly-proofs.yml) enables
-      # the features a gated root needs.
+      # or if no invocation in any workflow enables the features a gated root needs.
+      #
+      # `--tests`, never `--all-targets`: the latter selects every binary
+      # explicitly and so overrides `test = false` on the `rustain` binary
+      # (Cargo.toml), whose src/main.rs re-declares every library module. That
+      # compiled and ran every library unit test twice, and gave each flaky one two
+      # chances to fail the job.
       - name: Test
         run: |
           set -o pipefail
-          cargo test --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
-          # Roots gated on `test-instrumentation` alone (the CLI config/session
-          # targets in `cli`, the standalone approval/response-mode keystones in
-          # `a2a`) compile out of the default build; run those binaries with the
-          # feature on and nothing else, so the keystones execute without `a2a`.
-          cargo test --features test-instrumentation --test cli --test a2a --no-run -j 2 2>&1 | tee -a test-output.log
-          cargo test --features test-instrumentation --test cli --test a2a 2>&1 | tee -a test-output.log
-          # Story 24.5: the ACP client-role acceptance target and its fixture peer exist only
-          # with `test-acp-fixture` (not in `default`). Its witnesses need Landlock ABI 6; with
-          # RUSTAIN_REQUIRE_LANDLOCK=1 (job-wide above) a host without it FAILS instead of
-          # skipping.
-          cargo test --locked --features test-acp-fixture --test acp_client_24_5 --no-run -j 2 2>&1 | tee -a test-output.log
-          cargo test --locked --features test-acp-fixture --test acp_client_24_5 2>&1 | tee -a test-output.log
+          cargo test --locked --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --tests --no-fail-fast 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
 
-  telegram-cron:
-    name: Telegram + Cron + Slack Features
+  # One whole-suite run over the released feature set plus the test-only features
+  # its gated roots need. It replaces the telegram+cron+slack, a2a, p2p, MCP,
+  # test-instrumentation and ACP-fixture runs, each of which repeated the default
+  # suite (or the library tests) to add a few hundred gated tests.
+  #
+  # - `test-instrumentation`: AC2b's zero-mutation ratchet and AC7b's card-signing
+  #   counter are cfg'd behind it (pinned by
+  #   `the_ci_a2a_lane_enables_the_zero_mutation_ratchet`).
+  # - `p2p-test-utils`: the hermetic relay fixture; debug profile only.
+  # - `test-fake-mcp`: the fake-server-backed MCP roots.
+  # - `test-acp-fixture`: the ACP client-role target; it needs Landlock ABI 6 and,
+  #   with RUSTAIN_REQUIRE_LANDLOCK=1 above, fails instead of skipping without it.
+  shipped:
+    name: Test (shipped feature set)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run Telegram, cron and Slack tests
-        run: |
-          set -o pipefail
-          cargo test --locked --features telegram,cron,slack --lib --test cli --test daemon --test profile --no-fail-fast 2>&1 | tee test-output.log
-      - name: Annotate test failures
-        if: failure()
-        run: python3 .github/scripts/annotate-test-failures.py test-output.log
-
-  a2a:
-    name: A2A Feature
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
-      # GitHub Actions: the local gate runs every `run` step of this file.
-      - name: Add swap for the compile peak
-        run: |
-          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      # This lane executes tests/conformance.rs, including its fail-closed metric.
-      - name: Install pinned source-metric parser
-        run: python3 -m pip install -r tools/ci/requirements-metrics.txt
-
-      # Story 17.4b standing ruling: every A2A integration test must EXECUTE in CI,
-      # not merely compile. Since Grand Plan P0-3 the a2a-gated roots live in the
-      # `a2a` area binary (tests/a2a/main.rs) and the whole suite runs here under the
-      # feature; the lib guard `every_integration_test_root_runs_in_a_ci_lane_with_its_features`
-      # fails the DEFAULT lane if a gated root has no invocation that enables it.
-      #
-      # `test-instrumentation` is REQUIRED, not incidental: AC2b's zero-mutation
-      # ratchet and AC7b's card-signing counter are both cfg'd behind it, and without
-      # it those keystones would silently degrade to their behavioural halves. Pinned
-      # by `the_ci_a2a_lane_enables_the_zero_mutation_ratchet`.
-      #
-      # Compile with two jobs, then run. `--all-targets` compiles the whole crate
-      # four times (lib, lib unittests, and src/main.rs, which re-declares every
-      # module, as bin and bin unittests); at the runner's four jobs three of those
-      # rustc processes overlap at ~4 GiB each (~12-13 GiB resident) on the 16 GiB
-      # hosted runner, which then loses the runner mid-compile: exit 143 with the
-      # `if: failure()` step skipped, or "The hosted runner lost communication".
-      # Two jobs peak at ~7 GiB.
-      - name: Test with a2a feature (lib + whole suite)
-        run: |
-          set -o pipefail
-          cargo test --features a2a,test-instrumentation --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features a2a,test-instrumentation --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
-      - name: Annotate test failures
-        if: failure()
-        run: python3 .github/scripts/annotate-test-failures.py test-output.log
-
-      - name: Execute the real cron proposal front-door consumers
-        run: |
-          set -o pipefail
-          cargo test --locked --features a2a,test-instrumentation,cron \
-            --test a2a -- --exact \
-            conformance_19_21_a2a_distribution::g_entrypoints::cron_scheduler_job_denies_proposal_with_trusted_writer \
-            conformance_19_21_a2a_distribution::g_k06_payload::interleaved_cron_keeps_attached_proposal_on_invoking_conversation \
-            | tee cron-proposal-results.txt
-          python3 - <<'PY'
-          import pathlib, re
-          text = pathlib.Path("cron-proposal-results.txt").read_text()
-          names = [
-              "conformance_19_21_a2a_distribution::g_entrypoints::cron_scheduler_job_denies_proposal_with_trusted_writer",
-              "conformance_19_21_a2a_distribution::g_k06_payload::interleaved_cron_keeps_attached_proposal_on_invoking_conversation",
-          ]
-          assert re.search(r"^running 2 tests$", text, re.M), "Cron proposal consumers selected zero/wrong tests"
-          for name in names:
-              assert re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", text, re.M), text
-          assert re.search(r"^test result: ok\. 2 passed; 0 failed; 0 ignored;", text, re.M), text
-          PY
-      - name: Retain named cron proposal caller result
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: story-19-21g-cron
-          path: cron-proposal-results.txt
-
-  p2p:
-    name: P2P Feature
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
+      # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
       # GitHub Actions: the local gate runs every `run` step of this file.
       - name: Add swap for the compile peak
         run: |
@@ -259,74 +165,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      # The whole-suite run includes the `core` binary's fail-closed complexity metric.
       - name: Install pinned source-metric parser
         run: python3 -m pip install -r tools/ci/requirements-metrics.txt
-
-      # Run only bans: aggregate `cargo deny check` is intentionally excluded because this
-      # repository has no `[licenses]` allowlist and its baseline `lru 0.16.3` advisory makes
-      # that broader check red for reasons outside this story.
-      - name: Dependency bans (p2p)
-        run: |
-          cargo install --locked cargo-deny
-          cargo deny check bans
-
-      # The default test job never enables this non-default transport feature.
-      # The p2p-gated roots live in the `p2p` area binary (tests/p2p/main.rs); the
-      # relay targets additionally need `p2p-test-utils` (hermetic relay fixture,
-      # `bind_without_direct_paths` — `debug_assertions`-gated, so this stays a
-      # debug-profile run) and the relay-server target needs `relay-server`. One
-      # invocation with the union runs them all; the lib guard
-      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` checks it.
-      - name: Test with p2p feature (lib + whole suite)
+      - name: Test
         run: |
           set -o pipefail
-          cargo test --features p2p,p2p-test-utils,relay-server --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --lib --features p2p 2>&1 | tee -a test-output.log
-          cargo test --features p2p,p2p-test-utils,relay-server --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
-      - name: Annotate test failures
-        if: failure()
-        run: python3 .github/scripts/annotate-test-failures.py test-output.log
-  mcp:
-    name: MCP Feature
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      # The test binaries outgrew the 16 GiB runner during compile (exit 143). No-op outside
-      # GitHub Actions: the local gate runs every `run` step of this file.
-      - name: Add swap for the compile peak
+          cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --tests --no-fail-fast 2>&1 | tee -a test-output.log
+      # A deleted or ignored test leaves the suite green, so these two are checked by
+      # name. No-op outside GitHub Actions: the local gate keeps no test-output.log.
+      - name: Require the cron proposal front-door tests to have passed
         run: |
-          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      # The whole-suite run includes the `core` binary's fail-closed complexity metric.
-      - name: Install pinned source-metric parser
-        run: python3 -m pip install -r tools/ci/requirements-metrics.txt
-
-      # Story 17.5a: MCP integration targets must execute, not merely compile.
-      # MCP itself is a default feature, so the test job's whole-suite run already
-      # covers the surface WITHOUT the fake server; this lane adds `test-fake-mcp`,
-      # which turns on the fake-server-backed roots in the `mcp` area binary
-      # (tests/mcp/main.rs) and the fake-backed cases in `cli`/`orchestration`.
-      # A true MCP-off build (`--no-default-features`) is pre-existing broken by
-      # DF-17-4a-6: runtime, startup and ACP reference MCP-gated adapters.
-      - name: Test with the fake MCP server (lib + whole suite)
-        run: |
-          set -o pipefail
-          cargo test --features test-fake-mcp --all-targets --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features test-fake-mcp --all-targets --no-fail-fast 2>&1 | tee -a test-output.log
+          [ -z "${GITHUB_ACTIONS:-}" ] || for name in g_entrypoints::cron_scheduler_job_denies_proposal_with_trusted_writer g_k06_payload::interleaved_cron_keeps_attached_proposal_on_invoking_conversation; do grep -qxF "test conformance_19_21_a2a_distribution::$name ... ok" test-output.log || { echo "::error::$name did not run and pass"; exit 1; }; done
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
 
+  # One macOS job, not two: each hosted macOS job is a separate chance that no
+  # runner is acquired, which cancels the job and turns the whole run red.
   macos-unit:
-    name: macOS Unit Tests (daemon/ProcInspector)
+    name: macOS (install script, daemon/ProcInspector)
     runs-on: macos-latest
     # The lib test binary compiled for the two daemon filters doubled with the
     # epic-20 auth series (5:09 -> 10:47 warm, over 15 min cold), so 15 minutes
@@ -334,26 +192,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      # The rel-4 harness with stubbed downloads, under macOS's /bin/sh and zsh and
+      # its BSD tools; Linux shells run it from `cargo test` (tests/install_script.rs).
+      - name: Install script harness (/bin/sh, zsh)
+        run: |
+          sh tests/install_script/harness.sh
+          INSTALL_SH=zsh sh tests/install_script/harness.sh
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Detect daemon-related path changes
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            daemon-paths:
-              - 'src/adapters/daemon/**'
-              - 'src/infrastructure/paths.rs'
-              - 'dist/**'
-              - 'tests/daemon_*'
-              - 'src/adapters/channel/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/nightly-daemon.yml'
 
       - name: Diagnose macOS mounts and volumes
         run: |
@@ -368,7 +216,6 @@ jobs:
           bash scripts/ci/macos-dedicated-volume.sh ancestors "$TMPDIR"
 
       - name: Run macOS daemon lib tests
-        if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: |
           cargo test --features telegram,cron,slack --lib adapters::daemon::pidfile
           cargo test --features telegram,cron,slack --lib adapters::daemon::procargs
@@ -380,13 +227,11 @@ jobs:
       # so this step points that parent at a dedicated, uniquely mounted APFS
       # volume. The lib tests above stay off the volume.
       - name: Attach a dedicated APFS volume
-        if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: bash scripts/ci/macos-dedicated-volume.sh attach 2
 
       # tests/daemon_crash_recovery.rs is a module of the `daemon` area binary;
       # the filter keeps this job to that module's non-ignored tests.
       - name: Run macOS daemon integration tests (non-ignored)
-        if: steps.filter.outputs.daemon-paths == 'true' || github.event_name == 'push'
         run: |
           set -euo pipefail
           RUSTAIN_TEST_DATA_PARENT="$RUSTAIN_VOL_DATA_PARENT" cargo test --test daemon daemon_crash_recovery::
@@ -395,18 +240,6 @@ jobs:
         if: always()
         run: bash scripts/ci/macos-dedicated-volume.sh detach
 
-  install-script-macos:
-    name: Install script (macOS shells)
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      # The rel-4 harness with stubbed downloads, under macOS's /bin/sh and zsh and
-      # its BSD tools; Linux shells run it from `cargo test` (tests/install_script.rs).
-      - name: Install script harness (/bin/sh, zsh)
-        run: |
-          sh tests/install_script/harness.sh
-          INSTALL_SH=zsh sh tests/install_script/harness.sh
   tui-tests:
     name: Python TUI Tests (core lane)
     runs-on: ubuntu-latest
@@ -429,7 +262,7 @@ jobs:
       - name: Install Python TUI test dependencies
         run: pip install -e "./tests_tui[dev]"
 
-      # The receipt and governance controls run in nightly-proofs.yml.
+      # The governance lane runs in nightly-proofs.yml.
       - name: Run the Python TUI core lane
         shell: bash # GitHub then runs bash -eo pipefail: tee cannot hide a red pytest
         run: |

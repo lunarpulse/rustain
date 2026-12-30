@@ -148,8 +148,8 @@ fn src(path: &str, source: &str) -> (String, String) {
 
 #[test]
 fn production_literals_carry_no_internal_identifier_or_first_person_except_the_pinned() {
-    let (files, skipped) = production_sources();
-    assert_whole_tree_scanned(&files, &skipped);
+    let files = production_sources();
+    assert_whole_tree_scanned(&files);
     let violations = voice_violations(&files, ALLOWLIST);
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
@@ -171,8 +171,8 @@ fn the_voice_allowlist_is_well_formed_and_every_entry_names_a_reason() {
 
 #[test]
 fn no_production_code_outside_notifications_builds_an_error_notice() {
-    let (files, skipped) = production_sources();
-    assert_whole_tree_scanned(&files, &skipped);
+    let files = production_sources();
+    assert_whole_tree_scanned(&files);
     let violations = error_violations(&files, ERROR_ALLOWLIST);
     assert!(violations.is_empty(), "{}", violations.join("\n"));
     let notifications = files
@@ -374,7 +374,7 @@ fn an_error_notice_built_outside_the_store_is_caught() {
 /// allowlist; this test keeps them exactly as they are.
 #[test]
 fn receipt_bound_and_ux_mandated_literals_stay_verbatim() {
-    let (files, _) = production_sources();
+    let files = production_sources();
     for (file, literal) in [
         (
             "src/adapters/daemon/protocol.rs",

@@ -11,8 +11,9 @@
 //! Gate hygiene (21-1 K11 / 21-11 K7 pattern): production part only (an item gated by a
 //! column-0 `#[cfg(test)]` item is blanked, so test modules neither hide nor add hits and
 //! production items after a test module are still scanned; an item header the scanner cannot
-//! place is refused); every `.rs` file under `src/` is scanned except the seven pinned
-//! test-only files; a stale allowlist entry (different count,
+//! place is refused); every `.rs` file under `src/` is scanned except the files that are
+//! test-only by name, each of which must be gated by `cfg(test)` where production declares
+//! it (`ungated_test_files`); a stale allowlist entry (different count,
 //! including zero, or a vanished file) fails; in-memory positive controls feed synthetic sources
 //! through the same scanner functions.
 //!
@@ -452,7 +453,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Test-only by name: `*_tests.rs` and `tests.rs`. The skipped files are pinned below.
+/// Test-only by name: `*_tests.rs` and `tests.rs`. The scan skips these files.
 fn test_only_name(path: &Path) -> bool {
     path.file_name().is_some_and(|n| {
         let n = n.to_string_lossy();
@@ -460,141 +461,54 @@ fn test_only_name(path: &Path) -> bool {
     })
 }
 
-/// The only files the scan skips (test-only by name): a new one must be named here.
-const SKIPPED_TEST_FILES: &[&str] = &[
-    "src/adapters/a2a/egress_recovery_tests.rs",
-    "src/adapters/a2a/v1_client_tests.rs",
-    "src/adapters/auth/flows/api_key/tests.rs",
-    "src/adapters/channel/slack/fixture_tests.rs",
-    "src/adapters/channel/slack/tests.rs",
-    "src/adapters/cli/init_channel/tests.rs",
-    "src/adapters/conversation/attempts/tests.rs",
-    "src/adapters/conversation/local_tests.rs",
-    "src/adapters/conversation/owned_tests.rs",
-    "src/adapters/conversation/room_input_tests.rs",
-    "src/adapters/conversation/scope/tests.rs",
-    "src/adapters/daemon/approval_lifecycle_tests.rs",
-    "src/adapters/daemon/conversation_compose/tests.rs",
-    "src/adapters/daemon/roster_dispatch_tests.rs",
-    "src/adapters/daemon/roster_room_tests.rs",
-    "src/adapters/daemon/roster_status_tests.rs",
-    "src/adapters/daemon/server/attach_audience_tests.rs",
-    "src/adapters/daemon/server/conversation_session_tests.rs",
-    "src/adapters/daemon/server/conversation_surface/local_tests.rs",
-    "src/adapters/daemon/server/guest_dialogs_tests.rs",
-    "src/adapters/daemon/server/handshake_version_tests.rs",
-    "src/adapters/daemon/server/held_audience_tests.rs",
-    "src/adapters/daemon/server/room_approvals_tests.rs",
-    "src/adapters/daemon/server/roster_actions_tests.rs",
-    "src/adapters/daemon/server/roster_projection_tests.rs",
-    "src/adapters/daemon/server/sessions_surface_tests.rs",
-    "src/adapters/daemon/server/share_surface_tests.rs",
-    "src/adapters/daemon/server/shared_room_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/guest/tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/effort_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/slack_wire_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/steer_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests.rs",
-    "src/adapters/daemon/share_compose_tests.rs",
-    "src/adapters/daemon/share_dialogs_tests.rs",
-    "src/adapters/filesystem/fence_tests.rs",
-    "src/adapters/filesystem/scratch_tests.rs",
-    "src/adapters/hooks/tests.rs",
-    "src/adapters/local_sessions/exchange_tests.rs",
-    "src/adapters/local_sessions/link_tests.rs",
-    "src/adapters/local_sessions/tests.rs",
-    "src/adapters/lsp_diagnostics/tests.rs",
-    "src/adapters/peer_authority/migration_apply_tests.rs",
-    "src/adapters/peer_authority/migration_plan_tests.rs",
-    "src/adapters/peer_authority/pair_journal_round4_tests.rs",
-    "src/adapters/peer_authority/peer_authority_round6_tests.rs",
-    "src/adapters/peer_authority/peer_authority_round8_tests.rs",
-    "src/adapters/rap/roster_status_tests.rs",
-    "src/adapters/responses/tests.rs",
-    "src/adapters/share/feed_tests.rs",
-    "src/adapters/share/holder_tests.rs",
-    "src/adapters/share/issuer_tests.rs",
-    "src/adapters/share/lane_tests.rs",
-    "src/adapters/share/offers_tests.rs",
-    "src/adapters/share/say_tests.rs",
-    "src/adapters/share/setting_tests.rs",
-    "src/adapters/share/wire_tests.rs",
-    "src/adapters/shared_room/act_decide_tests.rs",
-    "src/adapters/shared_room/act_items_tests.rs",
-    "src/adapters/shared_room/act_talk_tests.rs",
-    "src/adapters/shared_room/admission_tests.rs",
-    "src/adapters/shared_room/approval_clock_tests.rs",
-    "src/adapters/shared_room/approval_link_tests.rs",
-    "src/adapters/shared_room/approval_optin_tests.rs",
-    "src/adapters/shared_room/authority_fix_tests.rs",
-    "src/adapters/shared_room/authority_fold_tests.rs",
-    "src/adapters/shared_room/authority_perm_tests.rs",
-    "src/adapters/shared_room/authority_tests.rs",
-    "src/adapters/shared_room/body_tests.rs",
-    "src/adapters/shared_room/decide_profile_tests.rs",
-    "src/adapters/shared_room/decide_tests.rs",
-    "src/adapters/shared_room/fold_approval_tests.rs",
-    "src/adapters/shared_room/fold_decide_tests.rs",
-    "src/adapters/shared_room/fold_items_tests.rs",
-    "src/adapters/shared_room/fold_merged_tests.rs",
-    "src/adapters/shared_room/fold_spend_tests.rs",
-    "src/adapters/shared_room/fold_stops_tests.rs",
-    "src/adapters/shared_room/fold_talk_tests.rs",
-    "src/adapters/shared_room/fold_tests.rs",
-    "src/adapters/shared_room/item_tests.rs",
-    "src/adapters/shared_room/join_tests.rs",
-    "src/adapters/shared_room/labels_tests.rs",
-    "src/adapters/shared_room/link_tests.rs",
-    "src/adapters/shared_room/live_tests.rs",
-    "src/adapters/shared_room/object_approval_tests.rs",
-    "src/adapters/shared_room/object_decide_tests.rs",
-    "src/adapters/shared_room/presence_tests.rs",
-    "src/adapters/shared_room/product_tests.rs",
-    "src/adapters/shared_room/setting_tests.rs",
-    "src/adapters/shared_room/spend_host_tests.rs",
-    "src/adapters/shared_room/spend_journal_tests.rs",
-    "src/adapters/shared_room/sync_tests.rs",
-    "src/adapters/shared_room/talk_tests.rs",
-    "src/adapters/shared_room/tests.rs",
-    "src/adapters/shared_room/view_decide_tests.rs",
-    "src/adapters/shared_room/view_spend_tests.rs",
-    "src/adapters/shared_room/view_tests.rs",
-    "src/adapters/shared_room/wake_window_tests.rs",
-    "src/adapters/shared_room/wire_capture_tests.rs",
-    "src/adapters/shared_room/wire_tests.rs",
-    "src/adapters/shared_room/work_bundle_tests.rs",
-    "src/adapters/shared_room/work_flow_tests.rs",
-    "src/adapters/tui/auth_outcome_tests.rs",
-    "src/adapters/tui/conversation_thread/tests.rs",
-    "src/adapters/tui/conversation_ui/tests.rs",
-    "src/adapters/tui/decision_queue/cards_tests.rs",
-    "src/adapters/tui/decision_queue/room_succession_tests.rs",
-    "src/adapters/tui/decision_queue/room_tests.rs",
-    "src/adapters/tui/room_door/decide_paint_tests.rs",
-    "src/adapters/tui/room_door/lifecycle_tests.rs",
-    "src/adapters/tui/room_door/reader_tests.rs",
-    "src/adapters/tui/room_door/tests.rs",
-    "src/adapters/tui/room_door/work_tests.rs",
-    "src/adapters/tui/story21_2_slash_tests.rs",
-    "src/domain/models/roster_tests.rs",
-    "src/domain/services/approval_guest_tests.rs",
-    "src/domain/services/approval_room_tests.rs",
-    "src/domain/services/approval_standing_tests.rs",
-    "src/infrastructure/composition/daemon_grants_tests.rs",
-    "src/infrastructure/runtime/attach_keys_split_tests.rs",
-    "src/infrastructure/runtime/attach_loop/afd_tests.rs",
-    "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",
-    "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
-    "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
-    "src/infrastructure/runtime/attach_room_tests.rs",
-    "src/infrastructure/runtime/attach_share_tests.rs",
-    "src/infrastructure/runtime/owned_tab_wake_tests.rs",
-    "src/infrastructure/runtime/room_dispatch_tests.rs",
-    "src/infrastructure/runtime/state_extraction_tests.rs",
-];
+/// Places where a production file loads a test-only-named file without a `cfg(test)` gate,
+/// so that skipping the file by name would hide production code. `cfg(test)` and
+/// `cfg(all(.., test, ..))` are gates; `cfg(any(test, ..))` is not.
+pub(crate) fn ungated_test_files(files: &[(String, String)]) -> Vec<String> {
+    static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^[ \t]*((?:#\[[^\[\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;",
+        )
+        .unwrap()
+    });
+    static LOADS_TESTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r##"path\s*=\s*(?:r#*)?"(?:[^"]*[/_])?tests\.rs""##).unwrap());
+    static GATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"#\[\s*cfg\s*\(\s*(?:test\s*\)|all\s*\((?:(?:[^()]|\([^()]*\))*,)?\s*test\s*[,)])",
+        )
+        .unwrap()
+    });
+    static INCLUDES_TESTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r##"include!\s*\(\s*(?:r#*)?"(?:[^"]*[/_])?tests\.rs""##).unwrap()
+    });
+    let mut ungated = Vec::new();
+    for (path, source) in files {
+        // Without the `#[cfg(test)]` items: a declaration nested in one needs no gate of its own.
+        let production = production_part(source);
+        for declaration in DECLARATION.captures_iter(&production) {
+            let name = &declaration[2];
+            // A commented-out gate is no gate.
+            let attributes: String = declaration[1]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| [line, "\n"])
+                .collect();
+            let test_only =
+                name == "tests" || name.ends_with("_tests") || LOADS_TESTS.is_match(&attributes);
+            if test_only && !GATE.is_match(&attributes) {
+                ungated.push(format!("{path}: mod {name}"));
+            }
+        }
+        if INCLUDES_TESTS.is_match(&production) {
+            ungated.push(format!("{path}: include!"));
+        }
+    }
+    ungated
+}
 
-/// `(files scanned as ("src/…", source), the skipped test-only paths)`.
-pub(crate) fn production_sources() -> (Vec<(String, String)>, Vec<String>) {
+/// `files scanned as ("src/…", source)`: every source file that is not test-only by name.
+pub(crate) fn production_sources() -> Vec<(String, String)> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut paths = Vec::new();
     rust_files(&root.join("src"), &mut paths);
@@ -605,23 +519,18 @@ pub(crate) fn production_sources() -> (Vec<(String, String)>, Vec<String>) {
             .to_string_lossy()
             .replace('\\', "/")
     };
-    let skipped = paths
-        .iter()
-        .filter(|p| test_only_name(p))
-        .map(|p| relative(p))
-        .collect();
-    let files = paths
+    paths
         .iter()
         .filter(|p| !test_only_name(p))
         .map(|p| (relative(p), fs::read_to_string(p).unwrap()))
-        .collect();
-    (files, skipped)
+        .collect()
 }
 
-pub(crate) fn assert_whole_tree_scanned(files: &[(String, String)], skipped: &[String]) {
-    assert_eq!(
-        skipped, SKIPPED_TEST_FILES,
-        "only the named test-only files may be skipped"
+pub(crate) fn assert_whole_tree_scanned(files: &[(String, String)]) {
+    let ungated = ungated_test_files(files);
+    assert!(
+        ungated.is_empty(),
+        "skipped yet in production: {ungated:#?}"
     );
     assert!(files.len() > 500, "{} files scanned", files.len());
     for must in [
@@ -642,16 +551,16 @@ pub(crate) fn assert_whole_tree_scanned(files: &[(String, String)], skipped: &[S
 
 #[test]
 fn k12_pc3_symbols_are_absent_from_the_production_code_of_both_hosts() {
-    let (files, skipped) = production_sources();
-    assert_whole_tree_scanned(&files, &skipped);
+    let files = production_sources();
+    assert_whole_tree_scanned(&files);
     let violations = symbol_violations(&files);
     assert!(violations.is_empty(), "{violations:#?}");
 }
 
 #[test]
 fn k12_no_hard_coded_key_hint_literal_outside_the_registry_except_the_owned_allowlist() {
-    let (files, skipped) = production_sources();
-    assert_whole_tree_scanned(&files, &skipped);
+    let files = production_sources();
+    assert_whole_tree_scanned(&files);
     let violations = literal_violations(&files, ALLOWLIST);
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
@@ -677,6 +586,44 @@ fn k12_allowlist_is_well_formed_and_every_entry_names_an_owner() {
 
 fn src(path: &str, source: &str) -> (String, String) {
     (path.to_owned(), source.to_owned())
+}
+
+/// The scan skips files by name, so an ungated load of one must be reported.
+#[test]
+fn k12_a_test_only_name_without_a_test_gate_is_reported() {
+    for gated in [
+        "#[cfg(test)]\nmod tests;\n",
+        "#[cfg(all(test, unix))]\npub(crate) mod link_tests;\n",
+        "#[cfg(all(\n    test,\n    any(feature = \"a\", feature = \"b\")\n))]\nmod tests;\n",
+        "#[cfg(all(any(unix, windows), test))]\nmod tests;\n",
+        "#[cfg(test)]\n#[path = \"other_tests.rs\"]\nmod cases;\n",
+        "#[cfg(test)]\nmod tests {\n    include!(\"other_tests.rs\");\n}\n",
+        "#[cfg(test)]\nmod suite {\n    #[path = \"policy_tests.rs\"]\n    mod cases;\n}\n",
+        "mod contests;\n",
+    ] {
+        assert!(
+            ungated_test_files(&[src("src/a.rs", gated)]).is_empty(),
+            "{gated}"
+        );
+    }
+    for ungated in [
+        "mod tests;\n",
+        "#[cfg(unix)]\nmod link_tests;\n",
+        "// #[cfg(test)]\nmod policy_tests;\n",
+        "#[cfg(any(test, feature = \"a\"))]\nmod tests;\n",
+        "#[cfg(not(test))]\nmod tests;\n",
+        "#[cfg(all(unix, not(test)))]\nmod tests;\n",
+        "#[cfg(feature = \"test-instrumentation\")]\nmod tests;\n",
+        "#[path = \"other_tests.rs\"]\nmod cases;\n",
+        "#[path = r\"other_tests.rs\"]\nmod cases;\n",
+        "include!(\"other_tests.rs\");\n",
+    ] {
+        assert_eq!(
+            ungated_test_files(&[src("src/a.rs", ungated)]).len(),
+            1,
+            "{ungated}"
+        );
+    }
 }
 
 /// Control 1 — the symbol scanner: every PC-3 symbol is found whole-word (also inside
@@ -865,8 +812,8 @@ fn k12_positive_control_literal_scanner_production_part_and_allowlist() {
 
 #[test]
 fn k12_ctrl_w_u_h_handling_is_pinned_to_the_card_fields_and_the_editor() {
-    let (files, skipped) = production_sources();
-    assert_whole_tree_scanned(&files, &skipped);
+    let files = production_sources();
+    assert_whole_tree_scanned(&files);
     let violations = field_edit_violations(&files, FIELD_EDIT_ALLOWLIST);
     assert!(violations.is_empty(), "{}", violations.join("\n"));
     // Positive control through the same scanner: a new hand-written arm and a stale pin fail.

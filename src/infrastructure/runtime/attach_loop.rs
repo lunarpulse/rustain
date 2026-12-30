@@ -103,8 +103,7 @@ use proposal_frames::{apply_attached_consolidation_frame, apply_attached_proposa
 /// the submission over the socket as a `ClientFrame::UserMessage`. Both loops
 /// therefore originate turns through the identical `driver.submit(...)` door.
 pub struct SocketTurnDriver {
-    /// Bounded to the writer task (drains → `write_frame`). An `mpsc` (not a held
-    /// lock) keeps the `MAX_KNOWN_STD_SYNC_LOCKS=4` ratchet untouched.
+    /// Bounded to the writer task (drains → `write_frame`).
     frame_tx: mpsc::UnboundedSender<ClientFrame>,
 }
 

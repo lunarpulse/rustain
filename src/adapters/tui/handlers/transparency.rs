@@ -2,12 +2,8 @@
 //!
 //! # Why nothing here is named `handle_*`
 //!
-//! `tests/conformance.rs` pins `EXPECTED_HANDLE_COUNT` with an exact
-//! `assert_eq!`, and bumping it requires a `RATCHET-SIGNOFF` trailer. These are
-//! `pub(crate) fn` with non-`handle_` names — the same choice `handlers/notice.rs`
-//! made — so the counter is untouched. That is a deliberate decision, not an
-//! oversight: nothing here is a dispatch-arm handler with a `HandlerOutcome`
-//! contract; they are state transitions the arm applies inline.
+//! Nothing here is a dispatch-arm handler with a `HandlerOutcome` contract;
+//! these are state transitions the arm applies inline.
 //!
 //! # Firehose bound (AC4)
 //!

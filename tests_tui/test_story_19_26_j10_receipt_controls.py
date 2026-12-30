@@ -15,6 +15,11 @@ import j10_scene_capture as J10
 HERE = Path(__file__).parent
 
 
+@pytest.fixture(scope="session", autouse=True)
+def build_binary():
+    """Receipt controls launch no Rust binary and need no cargo bootstrap."""
+
+
 def _canonical() -> Path:
     override = os.environ.get("RUSTAIN_J10_RECEIPT")
     if override:

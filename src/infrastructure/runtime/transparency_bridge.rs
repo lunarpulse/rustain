@@ -3970,9 +3970,7 @@ mod credential_tests {
 
     /// Records every row the send path makes durable.
     ///
-    /// `tokio::sync::Mutex`, not `std::sync`: the journal port is async and the
-    /// project's async-lock ratchet (`conformance.rs::test_no_std_sync_lock_in_async_module`)
-    /// bounds `std::sync` locks under `src/adapters` and `src/infrastructure`.
+    /// `tokio::sync::Mutex`, not `std::sync`: the journal port is async.
     #[derive(Default)]
     struct RecordingJournal(Mutex<Vec<RoomEvent>>);
 
