@@ -189,7 +189,8 @@ jobs:
     # The lib test binary compiled for the two daemon filters doubled with the
     # epic-20 auth series (5:09 -> 10:47 warm, over 15 min cold), so 15 minutes
     # cancelled the job on cold or busy runners.
-    timeout-minutes: 30
+    # The lib test target alone compiled past 27 minutes on a cold cache (run 52729643600).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       # The rel-4 harness with stubbed downloads, under macOS's /bin/sh and zsh and
