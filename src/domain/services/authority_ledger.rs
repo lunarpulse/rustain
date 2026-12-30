@@ -90,8 +90,7 @@ pub struct AuthorityLedger {
     /// Test-only ledger-lock acquisition counter. Deterministically proves RC-3
     /// mutant (b) ("validate-then-mutate across two lock acquisitions") RED:
     /// every mutator acquires `lock_state()` exactly once, so a two-acquisition
-    /// regression reads 2 where the single-lock discipline reads 1. Not a
-    /// `std::sync` lock, so the `MAX_KNOWN_STD_SYNC_LOCKS` ratchet is unaffected.
+    /// regression reads 2 where the single-lock discipline reads 1.
     #[cfg(any(test, feature = "test-instrumentation"))]
     lock_acquisitions: std::sync::atomic::AtomicU64,
 }

@@ -248,12 +248,12 @@ def tmp_path():
         shutil.rmtree(path, ignore_errors=True)
 
 
-# Hash-bound capture drivers (receipts pin their bytes) cannot be edited, and several
-# drivers keep the operator config directory next to the workspace or under /tmp. The
-# product refuses an operator config that the agent's tools can write, so every child a
+# Several drivers keep the operator config directory next to the workspace or under /tmp.
+# The product refuses an operator config that the agent's tools can write, so every child a
 # test spawns is handed a private copy of such a directory (taken at spawn time, so the
 # config the test just wrote is in it), held under the runner's home.
-_HASH_BOUND_DRIVERS = {
+# These capture drivers ask for scratch roots in /tmp; they get them under the home too.
+_TMP_ROOTED_DRIVERS = {
     "test_story_19_19_act2_consultation",
     "test_story_19_21_act1_distribution",
     "test_story_19_21b_conflict_flag",
@@ -310,7 +310,7 @@ def _operator_config_outside_agent_roots(request, monkeypatch):
 
     monkeypatch.setattr(subprocess.Popen, "__init__", popen_init)
     monkeypatch.setattr(pexpect.spawn, "__init__", spawn_init)
-    if request.module.__name__.rsplit(".", 1)[-1] in _HASH_BOUND_DRIVERS:
+    if request.module.__name__.rsplit(".", 1)[-1] in _TMP_ROOTED_DRIVERS:
         real_mkdtemp = tempfile.mkdtemp
 
         def mkdtemp(suffix=None, prefix=None, dir=None):

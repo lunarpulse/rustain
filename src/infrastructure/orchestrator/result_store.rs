@@ -91,8 +91,7 @@ impl NodeResult {
 ///
 /// Interior mutability is intentionally AVOIDED at the struct level: the
 /// executor owns a `ResultStore` by value and inserts results as children
-/// terminate. This keeps the store off the sync-lock ratchet (DD5 — zero new
-/// `std::sync` locks) and off `tokio::sync` (it is never shared across tasks:
+/// terminate. It needs neither a `std::sync` lock (DD5) nor `tokio::sync` (it is never shared across tasks:
 /// the single owning task collects all results).
 #[derive(Default, Clone)]
 pub(crate) struct ResultStore {

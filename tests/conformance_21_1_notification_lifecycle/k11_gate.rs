@@ -15,9 +15,8 @@ use std::path::{Path, PathBuf};
 use rustain::adapters::tui::views::{ViewKind, in_render_order, show_view};
 use rustain::domain::models::FeedbackLevel;
 
-/// The only files the scan skips, each named: `#[cfg(test)]` modules. Same convention and
-/// same entries as the k6 `TEST_FILES` and k12 `SKIPPED_TEST_FILES` lists. A new test module
-/// is added here by name in review; a file that merely ends in `_tests.rs` is scanned.
+/// The only files the scan skips, each named: `#[cfg(test)]` modules. A file that merely
+/// ends in `_tests.rs` is scanned.
 const TEST_ONLY_FILES: &[&str] = &[
     "src/adapters/a2a/egress_recovery_tests.rs",
     "src/adapters/channel/slack/fixture_tests.rs",

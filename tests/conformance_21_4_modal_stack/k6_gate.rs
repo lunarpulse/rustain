@@ -16,137 +16,6 @@ const HOSTS: &[(&str, &str)] = &[
         "paint_attached",
     ),
 ];
-const TEST_FILES: &[&str] = &[
-    "src/adapters/a2a/egress_recovery_tests.rs",
-    "src/adapters/a2a/v1_client_tests.rs",
-    "src/adapters/auth/flows/api_key/tests.rs",
-    "src/adapters/channel/slack/fixture_tests.rs",
-    "src/adapters/channel/slack/tests.rs",
-    "src/adapters/cli/init_channel/tests.rs",
-    "src/adapters/conversation/attempts/tests.rs",
-    "src/adapters/conversation/local_tests.rs",
-    "src/adapters/conversation/owned_tests.rs",
-    "src/adapters/conversation/room_input_tests.rs",
-    "src/adapters/conversation/scope/tests.rs",
-    "src/adapters/daemon/approval_lifecycle_tests.rs",
-    "src/adapters/daemon/conversation_compose/tests.rs",
-    "src/adapters/daemon/roster_dispatch_tests.rs",
-    "src/adapters/daemon/roster_room_tests.rs",
-    "src/adapters/daemon/roster_status_tests.rs",
-    "src/adapters/daemon/server/attach_audience_tests.rs",
-    "src/adapters/daemon/server/conversation_session_tests.rs",
-    "src/adapters/daemon/server/conversation_surface/local_tests.rs",
-    "src/adapters/daemon/server/guest_dialogs_tests.rs",
-    "src/adapters/daemon/server/handshake_version_tests.rs",
-    "src/adapters/daemon/server/held_audience_tests.rs",
-    "src/adapters/daemon/server/room_approvals_tests.rs",
-    "src/adapters/daemon/server/roster_actions_tests.rs",
-    "src/adapters/daemon/server/roster_projection_tests.rs",
-    "src/adapters/daemon/server/sessions_surface_tests.rs",
-    "src/adapters/daemon/server/share_surface_tests.rs",
-    "src/adapters/daemon/server/shared_room_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/guest/tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/effort_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/slack_wire_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests/steer_tests.rs",
-    "src/adapters/daemon/server/turn_interrupt/tests.rs",
-    "src/adapters/daemon/share_compose_tests.rs",
-    "src/adapters/daemon/share_dialogs_tests.rs",
-    "src/adapters/filesystem/fence_tests.rs",
-    "src/adapters/filesystem/scratch_tests.rs",
-    "src/adapters/hooks/tests.rs",
-    "src/adapters/local_sessions/exchange_tests.rs",
-    "src/adapters/local_sessions/link_tests.rs",
-    "src/adapters/local_sessions/tests.rs",
-    "src/adapters/lsp_diagnostics/tests.rs",
-    "src/adapters/peer_authority/migration_apply_tests.rs",
-    "src/adapters/peer_authority/migration_plan_tests.rs",
-    "src/adapters/peer_authority/pair_journal_round4_tests.rs",
-    "src/adapters/peer_authority/peer_authority_round6_tests.rs",
-    "src/adapters/peer_authority/peer_authority_round8_tests.rs",
-    "src/adapters/rap/roster_status_tests.rs",
-    "src/adapters/responses/tests.rs",
-    "src/adapters/share/feed_tests.rs",
-    "src/adapters/share/holder_tests.rs",
-    "src/adapters/share/issuer_tests.rs",
-    "src/adapters/share/lane_tests.rs",
-    "src/adapters/share/offers_tests.rs",
-    "src/adapters/share/say_tests.rs",
-    "src/adapters/share/setting_tests.rs",
-    "src/adapters/share/wire_tests.rs",
-    "src/adapters/shared_room/act_decide_tests.rs",
-    "src/adapters/shared_room/act_items_tests.rs",
-    "src/adapters/shared_room/act_talk_tests.rs",
-    "src/adapters/shared_room/admission_tests.rs",
-    "src/adapters/shared_room/approval_clock_tests.rs",
-    "src/adapters/shared_room/approval_link_tests.rs",
-    "src/adapters/shared_room/approval_optin_tests.rs",
-    "src/adapters/shared_room/authority_fix_tests.rs",
-    "src/adapters/shared_room/authority_fold_tests.rs",
-    "src/adapters/shared_room/authority_perm_tests.rs",
-    "src/adapters/shared_room/authority_tests.rs",
-    "src/adapters/shared_room/body_tests.rs",
-    "src/adapters/shared_room/decide_profile_tests.rs",
-    "src/adapters/shared_room/decide_tests.rs",
-    "src/adapters/shared_room/fold_approval_tests.rs",
-    "src/adapters/shared_room/fold_decide_tests.rs",
-    "src/adapters/shared_room/fold_items_tests.rs",
-    "src/adapters/shared_room/fold_merged_tests.rs",
-    "src/adapters/shared_room/fold_spend_tests.rs",
-    "src/adapters/shared_room/fold_stops_tests.rs",
-    "src/adapters/shared_room/fold_talk_tests.rs",
-    "src/adapters/shared_room/fold_tests.rs",
-    "src/adapters/shared_room/item_tests.rs",
-    "src/adapters/shared_room/join_tests.rs",
-    "src/adapters/shared_room/labels_tests.rs",
-    "src/adapters/shared_room/link_tests.rs",
-    "src/adapters/shared_room/live_tests.rs",
-    "src/adapters/shared_room/object_approval_tests.rs",
-    "src/adapters/shared_room/object_decide_tests.rs",
-    "src/adapters/shared_room/presence_tests.rs",
-    "src/adapters/shared_room/product_tests.rs",
-    "src/adapters/shared_room/setting_tests.rs",
-    "src/adapters/shared_room/spend_host_tests.rs",
-    "src/adapters/shared_room/spend_journal_tests.rs",
-    "src/adapters/shared_room/sync_tests.rs",
-    "src/adapters/shared_room/talk_tests.rs",
-    "src/adapters/shared_room/tests.rs",
-    "src/adapters/shared_room/view_decide_tests.rs",
-    "src/adapters/shared_room/view_spend_tests.rs",
-    "src/adapters/shared_room/view_tests.rs",
-    "src/adapters/shared_room/wake_window_tests.rs",
-    "src/adapters/shared_room/wire_capture_tests.rs",
-    "src/adapters/shared_room/wire_tests.rs",
-    "src/adapters/shared_room/work_bundle_tests.rs",
-    "src/adapters/shared_room/work_flow_tests.rs",
-    "src/adapters/tui/auth_outcome_tests.rs",
-    "src/adapters/tui/conversation_thread/tests.rs",
-    "src/adapters/tui/conversation_ui/tests.rs",
-    "src/adapters/tui/decision_queue/cards_tests.rs",
-    "src/adapters/tui/decision_queue/room_succession_tests.rs",
-    "src/adapters/tui/decision_queue/room_tests.rs",
-    "src/adapters/tui/room_door/decide_paint_tests.rs",
-    "src/adapters/tui/room_door/lifecycle_tests.rs",
-    "src/adapters/tui/room_door/reader_tests.rs",
-    "src/adapters/tui/room_door/tests.rs",
-    "src/adapters/tui/room_door/work_tests.rs",
-    "src/adapters/tui/story21_2_slash_tests.rs",
-    "src/domain/models/roster_tests.rs",
-    "src/domain/services/approval_guest_tests.rs",
-    "src/domain/services/approval_room_tests.rs",
-    "src/domain/services/approval_standing_tests.rs",
-    "src/infrastructure/composition/daemon_grants_tests.rs",
-    "src/infrastructure/runtime/attach_keys_split_tests.rs",
-    "src/infrastructure/runtime/attach_loop/afd_tests.rs",
-    "src/infrastructure/runtime/attach_loop/channel_link_tests.rs",
-    "src/infrastructure/runtime/attach_loop/inspect_hint_tests.rs",
-    "src/infrastructure/runtime/attach_loop/proto17_tests.rs",
-    "src/infrastructure/runtime/attach_room_tests.rs",
-    "src/infrastructure/runtime/attach_share_tests.rs",
-    "src/infrastructure/runtime/owned_tab_wake_tests.rs",
-    "src/infrastructure/runtime/room_dispatch_tests.rs",
-    "src/infrastructure/runtime/state_extraction_tests.rs",
-];
 type Pin<'a> = (&'a str, &'a str, &'a [&'a str]);
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).unwrap()
@@ -892,7 +761,7 @@ fn k6_every_production_site_is_owned_and_both_draws_compose_once() {
     rust_files(&root.join("src"), &mut paths);
     paths.sort();
     let total = paths.len();
-    let mut skipped = Vec::new();
+    let mut skipped = 0;
     let files: Vec<_> = paths
         .iter()
         .filter_map(|p| {
@@ -904,15 +773,19 @@ fn k6_every_production_site_is_owned_and_both_draws_compose_once() {
             if p.file_name()
                 .is_some_and(|n| n == "tests.rs" || n.to_string_lossy().ends_with("_tests.rs"))
             {
-                skipped.push(name);
+                skipped += 1;
                 None
             } else {
                 Some((name, fs::read_to_string(p).unwrap()))
             }
         })
         .collect();
-    assert_eq!(skipped, TEST_FILES);
-    assert_eq!(files.len() + skipped.len(), total, "checked == total");
+    assert_eq!(files.len() + skipped, total, "checked == total");
+    let ungated = crate::conformance_21_3_keymap::k12_gate::ungated_test_files(&files);
+    assert!(
+        ungated.is_empty(),
+        "skipped yet in production: {ungated:#?}"
+    );
     assert!(files.len() > 500);
     for (host, _) in HOSTS {
         assert_eq!(files.iter().filter(|(p, _)| p.as_str() == *host).count(), 1);

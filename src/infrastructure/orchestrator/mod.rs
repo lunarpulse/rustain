@@ -11,8 +11,7 @@
 //! tree + `EventBus` + the turn loop, so it lives in `infrastructure/` (lean
 //! `runtime/` would also be acceptable). It adds ZERO `std::sync` locks
 //! (DD5): the wave's mutable state is owned by a single collecting task using
-//! `tokio::sync` + `JoinSet` + `mpsc`, sidestepping both the RR-8 TOCTOU and
-//! the sync-lock ratchet.
+//! `tokio::sync` + `JoinSet` + `mpsc`, sidestepping the RR-8 TOCTOU.
 //!
 //! ## The spawn chokepoint (DD1 / AC3)
 //!
@@ -176,8 +175,7 @@ pub(crate) struct ResumeSeed {
 // a mutant scheduler) would bump it; the conformance test asserts 0 + ships a
 // positive control proving the counter CAN fire (so the assertion is not
 // vacuously green). Gated behind test/test-instrumentation so it adds ZERO
-// weight to production. This is an atomic counter, NOT a lock — it does not
-// count toward `MAX_KNOWN_STD_SYNC_LOCKS`. `pub` (not `pub(crate)`) mirrors the
+// weight to production. `pub` (not `pub(crate)`) mirrors the
 // `PROVIDER_CTOR_COUNT` precedent (provider_factory.rs:50) so external
 // conformance tests under `--features test-instrumentation` can read + bump it
 // (positive control + scheduler-mutant kill).
@@ -216,7 +214,7 @@ pub struct ForkJoinExecutor {
     /// Story 14.3a — the latest completed wave run. Used by the trait's
     /// `rerun_spoke` to operate on the retained state (R1: single-wave, DN-1
     /// in-flight guard). Updated on `run_wave` and on Replaced reruns.
-    /// tokio::sync::Mutex (NOT std::sync — zero new std::sync locks, ratchet=4).
+    /// tokio::sync::Mutex (NOT std::sync).
     current_run: tokio::sync::Mutex<Option<Arc<ForkJoinRun>>>,
     /// D-C (AI-12.3): monotonic wave generation. Every new ForkJoinRun
     /// (`run_wave` + each committed rerun) fetches a unique generation; the

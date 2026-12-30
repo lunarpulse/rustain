@@ -23,11 +23,9 @@
 //! against `inner`'s content: only NEW keys are embedded (in one batched call —
 //! AC6), vanished keys are dropped, then the index is persisted atomically.
 //!
-//! ## Lock policy (CLAUDE.md, conformance-enforced)
+//! ## Lock policy (CLAUDE.md)
 //! `index` is a `tokio::sync::RwLock`; every guard is released before any
-//! `.await` (embedding, fs). `init` is a `tokio::sync::OnceCell`. No
-//! `std::sync::*Lock` anywhere — the ratchet (`MAX_KNOWN_STD_SYNC_LOCKS = 4`)
-//! is not moved.
+//! `.await` (embedding, fs). `init` is a `tokio::sync::OnceCell`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -567,8 +565,7 @@ impl VectorSearchMemory {
 
         // 4b. Rebuild the key-aligned BM25 index over the FULL current corpus
         // (Story 11.3b, AC2). Snapshot (key, text) under a read guard, build the
-        // engine with NO guard held (the build is sync — no `.await` — so the
-        // std-sync-lock ratchet is untouched), then swap it in. Rebuild-on-
+        // engine with NO guard held (the build is sync), then swap it in. Rebuild-on-
         // refresh (Q5): not persisted to disk.
         let docs: Vec<(u64, String)> = {
             let guard = self.index.read().await;

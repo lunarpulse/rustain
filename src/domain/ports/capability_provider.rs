@@ -313,7 +313,7 @@ mod a2a_conformance {
     struct CiInvocation {
         features: std::collections::BTreeSet<String>,
         no_default_features: bool,
-        /// `None` = `--all-targets`; otherwise the `--test` names (empty for `--lib`).
+        /// `None` = `--tests`; otherwise the `--test` names (empty for `--lib`).
         targets: Option<std::collections::BTreeSet<String>>,
     }
 
@@ -327,16 +327,29 @@ mod a2a_conformance {
                 continue;
             }
             if let Some(head) = line.strip_suffix('\\') {
-                pending.push_str(head);
+                pending.push_str(head.trim_end());
                 pending.push(' ');
                 continue;
             }
             pending.push_str(line);
             joined.push(std::mem::take(&mut pending));
         }
-        joined
+        let commands: Vec<&String> = joined
             .iter()
-            .filter(|command| command.contains("cargo test") && !command.contains("--no-run"))
+            .filter(|command| command.contains("cargo test"))
+            .collect();
+        for command in &commands {
+            assert!(
+                !command
+                    .split_whitespace()
+                    .any(|word| word == "--all-targets"),
+                "`cargo test --all-targets` overrides `test = false` on the `rustain` binary \
+                 and builds and runs every library unit test twice; use `--tests`: {command}"
+            );
+        }
+        commands
+            .into_iter()
+            .filter(|command| !command.contains("--no-run"))
             .map(|command| {
                 let words: Vec<&str> = command.split_whitespace().collect();
                 let mut invocation = CiInvocation {
@@ -367,7 +380,7 @@ mod a2a_conformance {
                         );
                     } else if word == "--no-default-features" {
                         invocation.no_default_features = true;
-                    } else if word == "--all-targets" {
+                    } else if word == "--tests" {
                         invocation.targets = None;
                     } else if word == "--test" {
                         index += 1;
@@ -499,6 +512,7 @@ mod a2a_conformance {
                 let mut features = std::collections::BTreeSet::new();
                 let mut targets = std::collections::BTreeSet::new();
                 let mut lib = false;
+                let mut whole_suite = false;
                 let mut i = 0;
                 while i < words.len() {
                     match words[i] {
@@ -526,17 +540,21 @@ mod a2a_conformance {
                             break;
                         }
                         "--lib" => lib = true,
+                        "--tests" => whole_suite = true,
                         "--locked" | "--no-fail-fast" => {}
                         _ => return false,
                     }
                     i += 1;
                 }
-                lib && features.contains("telegram")
+                let selected = whole_suite
+                    || (lib
+                        && targets.contains("cli")
+                        && targets.contains("daemon")
+                        && targets.contains("profile"));
+                selected
+                    && features.contains("telegram")
                     && features.contains("cron")
                     && features.contains("slack")
-                    && targets.contains("cli")
-                    && targets.contains("daemon")
-                    && targets.contains("profile")
             })
     }
 
@@ -544,11 +562,15 @@ mod a2a_conformance {
     fn ci_runs_all_telegram_cron_library_and_area_tests_unfiltered() {
         let good = "cargo test --locked --features telegram,cron,slack --lib --test cli --test daemon --test profile --no-fail-fast";
         assert!(has_unfiltered_telegram_cron_lane(good));
+        let whole = "cargo test --features a2a,telegram,cron,slack --tests --no-fail-fast";
+        assert!(has_unfiltered_telegram_cron_lane(whole));
         assert!(has_unfiltered_telegram_cron_lane(&format!(
             "run: |\n  {good} -- --nocapture --include-ignored 2>&1 | tee test-output.log"
         )));
         for bad in [
             "cargo test --features telegram,cron,slack --test cli --test daemon --test profile",
+            "cargo test --features telegram,cron --tests --no-fail-fast",
+            "cargo test --features telegram,cron,slack --tests conformance_c2b",
             // Story C-12: the Slack feature and the `cli` target are part of the lane.
             "cargo test --features telegram,cron --lib --test cli --test daemon --test profile",
             "cargo test --features telegram,cron,slack --lib --test daemon --test profile",

@@ -1,8 +1,7 @@
 //! Warm-storage pool for persistent MCP servers across profile switches.
 //!
 //! Uses `tokio::sync::Mutex` (NOT `std::sync`) because the migration path
-//! holds the lock across `.await`. This does NOT count against
-//! `MAX_KNOWN_STD_SYNC_LOCKS` per process-architecture.md §1.2.
+//! holds the lock across `.await`.
 
 use std::collections::HashMap;
 use std::sync::Arc;

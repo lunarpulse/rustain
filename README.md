@@ -690,9 +690,9 @@ enforce architectural invariants on every change.
   only from domain. `main.rs` is the sole composition root.
 - **Conformance tests:** 47 tests enforce architectural invariants (dependency
   rules, async lock policy, namespace conventions). They must pass before merge.
-- **Async lock policy:** `tokio::sync::RwLock` / `Mutex` only in adapters and
-  infrastructure. Release write guards before `.await` points. Exceptions require
-  explicit `CONFORMANCE_EXCEPTION_STD_SYNC_LOCK` tags.
+- **Async lock policy:** prefer `tokio::sync::RwLock` / `Mutex` in adapters and
+  infrastructure, and release write guards before `.await` points. Clippy's
+  `await_holding_lock` rejects a `std::sync` guard held across `.await`.
 - **Port-first design:** new capabilities start as a port trait in `domain/ports/`,
   with a noop stub and a conformance test, before any adapter is written.
 

@@ -1,4 +1,4 @@
-"""Explicit, source-bound publication and selection of genuine conflict captures."""
+"""Explicit, source-bound publication of genuine conflict captures."""
 from __future__ import annotations
 
 import hashlib
@@ -109,8 +109,6 @@ def _source_identity(repository):
         path = unlinked_path(repository / relative, "source input")
         _require(path.is_file(), f"source input is absent: {relative}")
         identity[relative] = _sha(path)
-    # The canonical checker is deliberately NOT a runtime-source input: M38 must
-    # exercise its real mutated semantic consumer, not a fingerprint precheck.
     return identity
 
 
@@ -348,31 +346,3 @@ def begin_run(repository, binary, viewports):
             raise RuntimeError("Prerequisite: manifest and receipt producer paths must be fresh exclusive paths") from error
         raise
     return RunRecorder(repository, binary, manifest, document, keys)
-
-
-def selected_receipts(repository, binary):
-    """Select only the current finalized automated 80x24 receipt."""
-    repository = unlinked_path(repository, "product root")
-    manifest, token = _selection()
-    document = _read_manifest(manifest)
-    _validate_identity(document, repository, binary, token)
-    _require(document.get("capture_only") is False
-             and document.get("expected_viewports") == [CURRENT_VIEWPORT],
-             f"selected run must have the automated {CURRENT_VIEWPORT} scope")
-    receipts = document.get("receipts")
-    _require(document.get("complete") is True and isinstance(receipts, dict)
-             and set(receipts) == {CURRENT_VIEWPORT}, "selected run has incomplete or extra finalized receipts")
-    entry = receipts[CURRENT_VIEWPORT]
-    _require(isinstance(entry, dict) and isinstance(entry.get("path"), str),
-             "invalid finalized receipt entry")
-    owner = _owner(repository, token, CURRENT_VIEWPORT)
-    identity, expected = _capture_record(document, owner, CURRENT_VIEWPORT)
-    _require(entry["path"] == expected.relative_to(repository).as_posix(),
-             "finalized receipt is not the expected producer-owned product path")
-    receipt = unlinked_path(expected, "finalized receipt")
-    key = _file_key(_single_file(receipt, "finalized receipt"))
-    _require(all(type(entry.get(field)) is int and entry[field] == value for field, value in key.items()),
-             "finalized receipt device or inode differs")
-    _require(entry.get("sha256") == _sha(receipt), "finalized receipt bytes drifted")
-    _check_transcript(receipt, identity, document, owner, CURRENT_VIEWPORT)
-    return {CURRENT_VIEWPORT: receipt}
