@@ -1727,9 +1727,20 @@ async fn ac4_a_cancelled_worktree_attempt_leaves_no_checkout_branch_or_marker() 
         matches!(results[0], SpokeResult::Cancelled),
         "cancelled: {results:?}"
     );
+    // Cleanup removes the checkout first and the branch and registration after it: wait for
+    // all three, then name whichever is left.
+    let has_branch =
+        |run: &Path| git(&run.join("repo.git"), &["branch", "--list"]).contains("rustain/");
+    let is_registered =
+        |run: &Path| git(&run.join("repo.git"), &["worktree", "list"]).contains("rustain");
     let deadline = tokio::time::Instant::now() + LIMIT;
-    while !checkouts(world.managed()).is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::task::yield_now().await;
+    while (!checkouts(world.managed()).is_empty()
+        || runs(world.managed())
+            .iter()
+            .any(|run| has_branch(run) || is_registered(run)))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         checkouts(world.managed()).is_empty(),
@@ -1737,14 +1748,8 @@ async fn ac4_a_cancelled_worktree_attempt_leaves_no_checkout_branch_or_marker() 
         checkouts(world.managed())
     );
     for run in runs(world.managed()) {
-        assert!(
-            !git(&run.join("repo.git"), &["branch", "--list"]).contains("rustain/"),
-            "its branch was deleted"
-        );
-        assert!(
-            !git(&run.join("repo.git"), &["worktree", "list"]).contains("rustain"),
-            "its registration was removed"
-        );
+        assert!(!has_branch(&run), "its branch was deleted");
+        assert!(!is_registered(&run), "its registration was removed");
     }
     assert_eq!(snap(world.source()), before, "the source never changed");
 }

@@ -35,11 +35,13 @@ mod replay {
         screen: Arc<Mutex<String>>,
     }
 
+    /// The run refuses a runtime root whose ancestors carry an ACL or are writable by
+    /// others, and one inside a temporary directory. A hosted runner's `$HOME` can be the
+    /// first, so the parent is chosen by the helper the owned-run tests use, not assumed.
     fn root() -> tempfile::TempDir {
-        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
         tempfile::Builder::new()
             .prefix("r267-")
-            .tempdir_in(home)
+            .tempdir_in(crate::data_root_parent::data_root_parent())
             .expect("a runtime root outside the temporary directories")
     }
 

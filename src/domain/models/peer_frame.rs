@@ -181,7 +181,9 @@ pub enum PathObservation {
     /// A relay carried it. `host` is the relay's canonical URL — the third
     /// party that therefore observed this exchange (FR159-a, NFR73).
     Relayed { host: String },
-    /// A transport this build does not name. ⛔ Never rendered as direct.
+    /// Not known to be direct or relayed: a transport this build does not name, or a
+    /// connection with no selected path while a relay or unknown path is open (the relay
+    /// that carried it is then not named). ⛔ Never rendered as direct.
     Other,
 }
 
