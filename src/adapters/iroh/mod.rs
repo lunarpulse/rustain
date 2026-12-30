@@ -1,4 +1,6 @@
 mod ingress;
+#[cfg(test)]
+mod path_rule_cases;
 mod probe;
 #[cfg(test)]
 mod route_probe_cases;
@@ -82,8 +84,9 @@ pub(crate) struct PausePoint {
     pub(crate) resume: tokio::sync::Notify,
 }
 
-/// How the path a connection is on **now** is classified (the connection's selected path
-/// in production; a test substitutes the path it wants the accept loop to see).
+/// How the path a connection is on **now** is classified (in production its selected path,
+/// or, when none is selected, the set of its open paths: see [`judge_paths`]; a test
+/// substitutes the path it wants the accept loop to see).
 type PathClassifier = Arc<dyn Fn(&Connection) -> PathObservation + Send + Sync>;
 
 /// A [`PathClassifier`] that can sit in a `Debug` structure.
@@ -433,8 +436,9 @@ impl RelayScope {
 
     /// Where `peer` arriving on `path` stands. Only a **positively** classified path
     /// carries anything: a direct path, an operator relay or the relay this peer's own
-    /// ordinary route named. A path nobody can name (no selected path, a transport this
-    /// build does not know) is indeterminate and fails closed; a relay only a proof
+    /// ordinary route named. A path nobody can name (no selected path while a relay or
+    /// unknown path is open, or a transport this build does not know) is indeterminate and
+    /// fails closed; a relay only a proof
     /// lease named carries a liveness probe and never a frame.
     fn arrival(&self, peer: &PeerId, path: &PathObservation) -> Arrival {
         match path {
@@ -1828,8 +1832,9 @@ impl IrohPeerTransport {
     /// ordinary frame (R7): a direct path, an operator relay, or the relay this peer's own
     /// current authorized route named. A relay scoped only to another peer, a relay no
     /// route named, a proof-only relay and a path nobody can name (`Other`: no selected
-    /// path, or a transport this build does not know) are denied; `Other` is never
-    /// treated as direct. Judged at every reuse and again at the actual dispatch, not only
+    /// path while a relay, unknown or no path is open, or a transport this build does not
+    /// know) are denied; `Other` is never treated as direct. A connection with no selected
+    /// path whose open paths are all IP paths is direct (see [`judge_paths`]). Judged at every reuse and again at the actual dispatch, not only
     /// when the connection was dialed: a path can migrate afterwards. This is the path
     /// **observed** at that moment; a path that appears only between two observations is
     /// the accepted residual.
@@ -2450,28 +2455,63 @@ fn stable_observation(outcome: ProbeOutcome) -> Result<ProbeOutcome, ProbeFailur
 /// renders it as direct. Matching the address makes the unknown case its own
 /// arm — and hands over the relay host the disclosure has to name.
 ///
-/// The transport may leave a live connection without a selected path (a single IP path that is
-/// never named, or the moment after the selected path closed). When every open path is an IP
-/// path the traffic can only be direct, so that is what it is; with any other open path, or
-/// none, an unselected connection is still `Other`.
+/// The decision is [`judge_paths`], over the kinds of the open paths.
 fn observe_path(connection: &Connection) -> PathObservation {
     let paths = connection.paths();
-    let Some(selected) = (&paths)
-        .into_iter()
-        .find(::iroh::endpoint::Path::is_selected)
-    else {
-        return if all_ip(&paths) {
-            PathObservation::Direct
-        } else {
-            PathObservation::Other
-        };
-    };
-    match selected.remote_addr() {
-        TransportAddr::Ip(_) => PathObservation::Direct,
-        TransportAddr::Relay(url) => PathObservation::Relayed {
-            host: url.to_string(),
-        },
-        _ => PathObservation::Other,
+    let (selected, open) = path_kinds(&paths);
+    judge_paths(selected.as_ref(), &open)
+}
+
+/// What kind of address an open path has, with a relay's canonical URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathKind {
+    Ip,
+    Relay(String),
+    /// Any other address kind, including one this build does not know.
+    Other,
+}
+
+fn path_kind(address: &TransportAddr) -> PathKind {
+    match address {
+        TransportAddr::Ip(_) => PathKind::Ip,
+        TransportAddr::Relay(url) => PathKind::Relay(url.to_string()),
+        _ => PathKind::Other,
+    }
+}
+
+/// The selected path's kind (if any) and the kinds of all open paths.
+fn path_kinds(paths: &::iroh::endpoint::PathList<'_>) -> (Option<PathKind>, Vec<PathKind>) {
+    let mut selected = None;
+    let mut open = Vec::new();
+    for path in paths {
+        let kind = path_kind(path.remote_addr());
+        if path.is_selected() {
+            selected = Some(kind.clone());
+        }
+        open.push(kind);
+    }
+    (selected, open)
+}
+
+/// Whether every open path is an IP path (and there is one).
+fn only_ip(open: &[PathKind]) -> bool {
+    !open.is_empty() && open.iter().all(|kind| *kind == PathKind::Ip)
+}
+
+/// How a connection with this selected path and these open paths travels.
+///
+/// The transport may leave a live connection without a selected path (a single IP path that is
+/// never named, or the moment after the selected path closed). With a selected path, that
+/// path decides. Without one, when every open path is an IP path the traffic can only be
+/// direct, so that is what it is; with any other open path, or none, it is `Other`, which is
+/// never admitted.
+fn judge_paths(selected: Option<&PathKind>, open: &[PathKind]) -> PathObservation {
+    match selected {
+        Some(PathKind::Ip) => PathObservation::Direct,
+        Some(PathKind::Relay(host)) => PathObservation::Relayed { host: host.clone() },
+        Some(PathKind::Other) => PathObservation::Other,
+        None if only_ip(open) => PathObservation::Direct,
+        None => PathObservation::Other,
     }
 }
 
@@ -2482,29 +2522,25 @@ async fn arrival_of(relays: &RelayScope, peer: &PeerId, connection: &Connection)
     relays.arrival(peer, &relays.classify_path(connection))
 }
 
-/// Whether the connection has open paths and every one of them is an IP path.
-fn all_ip(paths: &::iroh::endpoint::PathList<'_>) -> bool {
-    let mut open = paths.into_iter().peekable();
-    open.peek().is_some() && open.all(|path| matches!(path.remote_addr(), TransportAddr::Ip(_)))
+/// Whether the path of a connection can be told: it has a selected path, or every open path is
+/// an IP path.
+fn path_known(paths: &::iroh::endpoint::PathList<'_>) -> bool {
+    let (selected, open) = path_kinds(paths);
+    selected.is_some() || only_ip(&open)
 }
 
-/// Wait, for at most [`PATH_SELECT_WAIT`], until `connection` has a selected path, unless every
-/// open path is an IP path (see [`all_ip`]). Returns at once when it has one, and when it
-/// closes. What the path then is, is judged by the caller.
+/// Wait, for at most [`PATH_SELECT_WAIT`], until the path of `connection` can be told (see
+/// [`path_known`]). Returns at once when it can, and when the connection closes. What the path
+/// then is, is judged by the caller.
 async fn selected_path(connection: &Connection) {
     use futures::StreamExt as _;
-    let has_selected =
-        |paths: &::iroh::endpoint::PathList<'_>| paths.into_iter().any(|path| path.is_selected());
-    {
-        let paths = connection.paths();
-        if has_selected(&paths) || all_ip(&paths) {
-            return;
-        }
+    if path_known(&connection.paths()) {
+        return;
     }
     let mut changes = connection.paths_stream();
     let _ = tokio::time::timeout(PATH_SELECT_WAIT, async {
         while let Some(paths) = changes.next().await {
-            if has_selected(&paths) {
+            if path_known(&paths) {
                 return;
             }
         }
