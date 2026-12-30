@@ -47,6 +47,17 @@ fn dirs() -> Dirs {
 
 impl Dirs {
     fn cmd(&self) -> Command {
+        // The system checks a freshly linked binary on its first execution; for this debug
+        // binary on a macOS runner that took longer than the 3 s `daemon start` allows. Run it
+        // once before the first start, so the bound below times the daemon (NFR47).
+        static FIRST_EXEC: std::sync::Once = std::sync::Once::new();
+        FIRST_EXEC.call_once(|| {
+            Command::cargo_bin("rustain")
+                .expect("cargo bin rustain")
+                .arg("--version")
+                .assert()
+                .success();
+        });
         let mut c = Command::cargo_bin("rustain").expect("cargo bin rustain");
         c.current_dir(self.ws.path())
             .env("RUSTAIN_DATA_DIR", self.data.path())
