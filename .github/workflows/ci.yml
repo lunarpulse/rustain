@@ -35,6 +35,11 @@ jobs:
       - uses: actions/checkout@v4
       # Toolchain is pinned by rust-toolchain.toml (Grand Plan P0-5); the action ref
       # matches it so the runner installs exactly one toolchain. Bump both together.
+      # Two clippy sets outgrew the 16 GiB runner (exit 143). No-op outside GitHub Actions:
+      # the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
