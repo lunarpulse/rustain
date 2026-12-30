@@ -470,35 +470,44 @@ fn plan(
     events: Vec<EventKind>,
 ) -> Vec<Told> {
     let mut told = Vec::new();
-    for kind in events {
+    for (at, kind) in events.iter().enumerate() {
         match kind {
             EventKind::Arrived(item) => {
-                let held = receiver.with_mailbox(|mailbox| {
-                    mailbox.receipt_of(&ItemKey {
-                        principal: item.origin().principal().key(),
-                        message: item.message().clone(),
-                    })
+                let key = ItemKey {
+                    principal: item.origin().principal().key(),
+                    message: item.message().clone(),
+                };
+                // The sender was told the verdict of the arrival in the answer to its
+                // frame, and the arrival is followed at once by an event of that verdict.
+                // That is what it knows, not what the mailbox says now: when this pass
+                // runs late, a drop or a release since then is a milestone still to tell,
+                // and the receipt read from the mailbox would already be it.
+                let verdict = events[at + 1..].iter().find_map(|later| match later {
+                    EventKind::Item { key: of, receipt } if *of == key => Some(receipt.clone()),
+                    _ => None,
                 });
-                if let Err(error) = remember(receiver, followed, &item, held) {
-                    report_unserved(reported, &item, &error);
+                let held =
+                    verdict.or_else(|| receiver.with_mailbox(|mailbox| mailbox.receipt_of(&key)));
+                if let Err(error) = remember(receiver, followed, item, held) {
+                    report_unserved(reported, item, &error);
                 }
             }
             EventKind::Item { key, receipt } => {
-                let Some(entry) = followed.get_mut(&key) else {
+                let Some(entry) = followed.get_mut(key) else {
                     continue;
                 };
-                if !worth_telling(&receipt) || entry.told.as_ref() == Some(&receipt) {
+                if !worth_telling(receipt) || entry.told.as_ref() == Some(receipt) {
                     continue;
                 }
                 let next = told_item(
-                    key,
+                    key.clone(),
                     entry.to.clone(),
                     entry.thread.clone(),
                     receiver.incarnation(),
                     entry.sender_session,
                     receipt.clone(),
                 );
-                entry.told = Some(receipt);
+                entry.told = Some(receipt.clone());
                 told.push(next);
             }
             EventKind::Attempt { .. } => {}
@@ -650,6 +659,50 @@ mod tests {
             ),
             other => panic!("events expected, got {other:?}"),
         }
+    }
+
+    /// The pass that follows an arrival may run after the item was dropped to make room for a
+    /// later one: the sender was told what the arrival said (`held`), and the drop is still a
+    /// milestone to tell, whatever the mailbox holds by then.
+    #[test]
+    fn an_item_dropped_before_its_arrival_is_followed_is_still_told_it_was_dropped() {
+        use crate::adapters::conversation::test_support::inject_local;
+
+        let receiver = ConversationReceiver::new(
+            LocalPrincipal::parse("hq").unwrap(),
+            SessionIncarnation::from_bytes([1; 16]),
+            ConversationPolicy::disabled(),
+            Startup::ProvenFresh,
+            monotonic_ms(),
+            Arc::new(Standing),
+        );
+        receiver.step_began();
+        let session = format!("session-{}", "ab".repeat(16));
+        for n in 0..32 {
+            inject_local(
+                &receiver,
+                "abababab",
+                &session,
+                &format!("m{n}"),
+                "x",
+                false,
+            );
+        }
+        let (first, seen) = events_since(&receiver, 0);
+        // The 33rd arrival drops the oldest before the follower looks at the first 32.
+        inject_local(&receiver, "abababab", &session, "m32", "x", false);
+        let (second, _) = events_since(&receiver, seen);
+
+        let mut followed = HashMap::new();
+        let mut reported = HashSet::new();
+        assert!(plan(&receiver, &mut followed, &mut reported, first).is_empty());
+        let told = plan(&receiver, &mut followed, &mut reported, second);
+        let dropped: Vec<_> = told
+            .iter()
+            .filter(|entry| entry.note.receipt == DeliveryReceipt::Refused(RefusalReason::Dropped))
+            .map(|entry| entry.note.message.as_str().to_owned())
+            .collect();
+        assert_eq!(dropped, ["m0"], "{told:?}");
     }
 
     #[tokio::test]
