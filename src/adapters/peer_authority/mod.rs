@@ -109,11 +109,11 @@ use crate::domain::services::peer_dial::{PeerDialRefusal, PeerDialVerdict, peer_
 use crate::infrastructure::paths::{workspace_p2p_config_path, workspace_p2p_reach_path};
 
 pub use self::p2p_reach::{OwnerRouting, PeerDialMap, RouteClear};
+#[cfg(target_os = "linux")]
+pub use self::pair_journal::BoottimeClock;
 use self::pair_journal::Snapshot;
 pub(crate) use self::pair_journal::monotonic_reading;
-pub use self::pair_journal::{
-    BoottimeClock, JournalError, Known, RegistrarStore, RevokeOutcome, Saved,
-};
+pub use self::pair_journal::{JournalError, Known, RegistrarStore, RevokeOutcome, Saved};
 
 /// The raw storage, by module, **for this crate's unit tests only**: a test seeds or
 /// corrupts the files and locks the production boundary hides. It does not exist in any

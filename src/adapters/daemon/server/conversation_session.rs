@@ -14,7 +14,7 @@ use super::AttachServer;
 use super::conversation_surface::{AnsweredHook, ConversationSurface};
 use super::rap_inbound::DaemonSessionTurns;
 use crate::adapters::conversation::attempts::{AttemptTracker, MAX_TRACKED_ATTEMPTS};
-use crate::adapters::conversation::receiver::ConversationReceiver;
+use crate::adapters::conversation::receiver::{ConversationReceiver, fresh_incarnation};
 use crate::adapters::conversation::scheduler::ConversationScheduler;
 #[cfg(any(target_os = "linux", feature = "p2p"))]
 use crate::adapters::daemon::receipt_publisher::ReceiptPublisher;
@@ -335,7 +335,7 @@ impl AttachServer {
         let Some(session) = self.conversation_session.get() else {
             return;
         };
-        let incarnation = crate::adapters::daemon::conversation_receiver::fresh_incarnation();
+        let incarnation = fresh_incarnation();
         if let Err(error) = session.receiver.open_session(incarnation) {
             tracing::error!(%error, "the conversation session could not be opened after a replacement");
             return;

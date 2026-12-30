@@ -120,14 +120,6 @@ pub(super) fn open_store(record_dir: &Path) -> Result<Arc<dyn AttemptStore>, Att
     FileAttemptStore::open(record_dir).map(|store| Arc::new(store) as Arc<dyn AttemptStore>)
 }
 
-/// A new incarnation from the system CSPRNG: the identity of one session until it is
-/// replaced.
-pub(super) fn fresh_incarnation() -> SessionIncarnation {
-    let mut incarnation = [0_u8; 16];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut incarnation);
-    SessionIncarnation::from_bytes(incarnation)
-}
-
 /// The session's receiver: the operator's `policy` (its wake limits apply to every kind of
 /// principal), the workspace's fresh pairing authority for paired items, and the first
 /// `incarnation`, chosen by the caller because the local mesh publishes the same value.
