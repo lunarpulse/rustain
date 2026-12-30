@@ -447,7 +447,7 @@ fn had_no_receiver(server: &Arc<AttachServer>, workspace: &Path) -> bool {
             workspace,
             crate::adapters::conversation::policy::ConversationPolicy::disabled(),
             crate::domain::services::conversation_mailbox::Startup::Continuation,
-            super::super::conversation_receiver::fresh_incarnation(),
+            crate::adapters::conversation::receiver::fresh_incarnation(),
         )
     });
     none_before
@@ -925,7 +925,7 @@ fn local_compose(
         workspace,
         root,
         &session,
-        super::super::conversation_receiver::fresh_incarnation(),
+        crate::adapters::conversation::receiver::fresh_incarnation(),
     )
 }
 

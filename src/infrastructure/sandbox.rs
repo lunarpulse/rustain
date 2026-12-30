@@ -102,7 +102,10 @@ impl HostPaths {
         }
         // Story 27.1: the same-user session registry holds every session's signing seed.
         // A tool child that could read one could speak as that session while it lives.
+        #[cfg(target_os = "linux")]
         let mut private_dirs = Vec::new();
+        #[cfg(not(target_os = "linux"))]
+        let private_dirs = Vec::new();
         #[cfg(target_os = "linux")]
         if let Ok(base) = crate::adapters::local_sessions::registry::base_path() {
             private_dirs.push(base);

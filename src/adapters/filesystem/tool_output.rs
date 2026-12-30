@@ -48,6 +48,18 @@ use sha2::{Digest, Sha256};
 
 use super::FileSystemStorage;
 use super::session_authority::{self, Held, open_at, validate_object};
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: returns the calling thread's errno location.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn errno_slot() -> *mut libc::c_int {
+    // SAFETY: returns the calling thread's errno location.
+    unsafe { libc::__error() }
+}
 use crate::domain::errors::StorageError;
 use crate::domain::models::tool_output::{
     EXCERPT_MARK, OFFLOAD_BODY_MAX_BYTES, OFFLOAD_CHUNK_BYTES, OffloadHandle, OffloadPage,
@@ -301,10 +313,10 @@ impl ObjectDir {
             libc::rewinddir(stream);
             loop {
                 // A null return is end of directory only if errno stayed clear.
-                *libc::__errno_location() = 0;
+                *errno_slot() = 0;
                 let entry = libc::readdir(stream);
                 if entry.is_null() {
-                    let errno = *libc::__errno_location();
+                    let errno = *errno_slot();
                     if errno != 0 {
                         failure = Some(std::io::Error::from_raw_os_error(errno));
                     }

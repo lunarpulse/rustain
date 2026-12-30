@@ -27,12 +27,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::conversation_receiver::{
-    build, conversation_root, fresh_incarnation, open_store, startup,
-};
+use super::conversation_receiver::{build, conversation_root, open_store, startup};
 use super::receipt_publisher::{ReceiptNote, ReceiptSender, Recipient};
 use super::server::{AttachServer, DaemonConversationHost};
 use crate::adapters::conversation::policy::ConversationPolicy;
+use crate::adapters::conversation::receiver::fresh_incarnation;
 use crate::adapters::conversation::scope::{SessionScope, sync_dir};
 use crate::adapters::rap::{
     AgentSigner, ConversationHost, ConversationLink, ConversationTool, ConversationWire,

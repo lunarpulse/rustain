@@ -343,6 +343,15 @@ impl Drop for ConversationReceiver {
     }
 }
 
+/// A new incarnation from the system CSPRNG: the identity of one session until it is
+/// replaced.
+#[must_use]
+pub fn fresh_incarnation() -> SessionIncarnation {
+    let mut incarnation = [0_u8; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut incarnation);
+    SessionIncarnation::from_bytes(incarnation)
+}
+
 /// A monotonic millisecond source for production use.
 #[must_use]
 pub fn monotonic_ms() -> std::sync::Arc<dyn Fn() -> u64 + Send + Sync> {
