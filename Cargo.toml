@@ -671,6 +671,13 @@ ed25519-dalek = { opt-level = 3 }
 [profile.dev]
 debug = 0
 
+# The hook registry hashes the registered executable (the 450 MB debug rustain itself, for the
+# driver tests) at registration and again before each exec. Unoptimised SHA-256 made each of
+# those a ~10 s CPU burst, so the `ask` of a hooks test took ~25 s alone and over a minute on a
+# shared runner. `test` inherits this profile.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.test]
 debug = "line-tables-only"
 
