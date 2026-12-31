@@ -76,14 +76,14 @@ def _exercise(binary, evidence, root, monkeypatch):
             home = root / (alias + "-home")
             home.mkdir()
             (config / "a2a.json").write_text(json.dumps({
-                "server": {"admission": "allow"},
                 "agents": {other: {"url": endpoint} for other, endpoint in endpoints.items() if other != alias},
             }) + "\n")
             (config / "a2a-interaction.toml").write_text(
                 '[interaction.defaults]\nresponse_mode = "notify-and-wait"\nnotification = "immediate"\n')
             (config / "relay.json").write_text('{"mode":"disabled"}\n')
             env = {**os.environ, **stub.env(alias, home), "TERM": "xterm-256color",
-                   "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
+                   "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(config, 'admission = "allow"'),
+                   "RUSTAIN_DATA_DIR": harness.protected_data_dir(ws / ".rustain_data"),
                    "RUSTAIN_LOG_PATH": str(evidence / (alias + ".runtime.log"))}
             worlds[alias] = (ws, env)
         for alias in ("B", "A"):

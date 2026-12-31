@@ -1,0 +1,24 @@
+┌Mission Control · Messages────────────────────────────────────────────────────┐
+│ Agents  ▸Messages                                                            │
+│  notification: immediate · via individual — a2a-interaction.toml             │
+│2026-12-31 18:19:10Z ? unknown ✓ item-acknowledged · peer                     │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d · recipient item from lena-po acknowledged│
+│2026-12-31 18:19:19Z → outbound ↑ dispatched · peer                           │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│rustain-1798741159980890474-49f847375b9cdaa0 · task dispatched to peer (542   │
+│bytes) [agent-composed]                                                       │
+│2026-12-31 18:19:19Z → outbound ↑ dispatched · peer                           │
+│122041dba496279a691d5153d38a26ff44694625a6b22fcd4ede8a4fc898ac3d7d04 · task   │
+│rustain-1798741159985093584-41b16cc3efa45ef9 · task dispatched to peer (542   │
+│bytes) [agent-composed]                                                       │
+│— append-only, crash-safe, structurally replayable (not payload- or           │
+│provenance-authenticated); peer attribution is only as strong as the          │
+│credential scheme that produced it                                            │
+│[j/k] Scroll  [/] Search  [←/→] Tab  [Esc] Back                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ ( │ attached │ Normal │ ↑109 ↓19 │ Ready Needs you (1) ^X q · 1 agent ^X j next
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

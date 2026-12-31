@@ -1,0 +1,33 @@
+{
+  "recorded_at": "2026-12-31T18:18:39Z",
+  "run": "19-21b-80x24-run-nightly1-local",
+  "capture_run_id": "nightly1-local",
+  "columns": 80,
+  "rows": 24,
+  "pty_winsizes": {},
+  "daemon_binary": "/mnt/build/cargo-rustain-wt-nightly1/nightly-rustain-copy",
+  "daemon_binary_sha256": "bbd50c38cc9ab204aa9e9088580f0d8b0e145135702c2c0fdb52516c951d0f12",
+  "daemon_binary_bytes": 54892912,
+  "daemon_binary_device": 66,
+  "daemon_binary_inode": 201890766,
+  "client_binary": "/mnt/build/cargo-rustain-wt-nightly1/nightly-rustain-copy",
+  "client_binary_sha256": "bbd50c38cc9ab204aa9e9088580f0d8b0e145135702c2c0fdb52516c951d0f12",
+  "client_binary_bytes": 54892912,
+  "client_binary_device": 66,
+  "client_binary_inode": 201890766,
+  "source_sha256": "12adb3a91b92bf61769412f3e97aa3e8fd3c62c0c3173490f35433f654f68d7e",
+  "scene_sha256": "9cdc06ba4ab105634583269c2f593757c765639cfa8d429597d6b2ae49dff35c",
+  "tls": {
+    "ca_sha256": "b3ce0d0cc69d558f41c07e5606e61c45bac853a3d579f6de47a47dd52864664c",
+    "certificate_sha256": "938277508cdb5b4b7b87307ee912e400d469b0a5cc6ec2edbf32f45a4aa01816",
+    "listener_bind": "0.0.0.0",
+    "advertised_host": "127.0.0.1",
+    "scope": "ephemeral local test hosts; synthetic operator-bound peer keys; no external peer"
+  },
+  "limits": "Exact native conflict sequence only; no recipient authorship carrier, authenticated-journal or J10 closure claim.",
+  "fixture_identity_public_keys": {
+    "lena-po": "JBfLLDqsErVPtQuGr7MszXkCJedM3QvNtTFLf42ltD8",
+    "jun-dev": "VB06MLJeebNAdF1gSSlViCTstWUzMWPxDynejeL0qNg",
+    "marcus-arch": "ml8XwnzVdaCsY37gnm9AZeRthpSSjll9nrs9kv6PXlk"
+  }
+}

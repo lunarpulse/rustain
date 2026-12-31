@@ -1,0 +1,24 @@
+[terminal] ⤷ System:                                                            
+— session start — · Earlier sessions not loaded                                 
+                                                                                
+                                                                                
+                                                                                
+│ ℹ Distribution board · story_assignment│                                      
+│   restart-check│                                                              
+│   attempted just now · 2 addressed│                                           
+│       tom-dev  no outcome recorded│                                           
+│     ✓ jun-dev  acknowledged│                                                  
+│       item ri_9b5Z9o1S6H957K71p7beIKUehtYU1OX3 · arrival 1 · task│            
+│   rustain-1798740901433473323-d4eb4a6cbc10874d · acknowledged│                
+│   ⚠ At least one peer answered over a loopback bind, where every local│       
+│   caller is the same principal — the rows above are that host's items for│    
+│   all local callers, not this caller's alone.│                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ Ready                 ^X d detach log: 2 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

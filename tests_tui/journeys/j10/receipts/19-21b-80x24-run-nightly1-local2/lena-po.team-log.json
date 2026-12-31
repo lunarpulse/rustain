@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 2,
+      "recorded_at_ms": 1798741145534,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "rustain-1798741145532588383-9dfc6baac7d6f6b6",
+      "summary": "task dispatched to peer (254 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 9,
+      "recorded_at_ms": 1798741160124,
+      "direction": "inbound",
+      "kind": "awaiting-approval",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "rustain-1798741159980890474-49f847375b9cdaa0",
+      "summary": "task parked awaiting operator approval",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 10,
+      "recorded_at_ms": 1798741161826,
+      "direction": "inbound",
+      "kind": "item-received",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "ri_QhAsJEn8tn3W-Fl-zpF_v3kvJHHnf4sA",
+      "summary": "recipient item received from marcus-arch [agent-composed]",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 11,
+      "recorded_at_ms": 1798741161855,
+      "direction": "inbound",
+      "kind": "accepted",
+      "rail": "a2a",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "rustain-1798741159980890474-49f847375b9cdaa0",
+      "summary": "task accepted and executing",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 12,
+      "recorded_at_ms": 1798741161869,
+      "direction": "inbound",
+      "kind": "surfaced",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "a2a-in/p-cGVlcjoxMjIwOGE2NjliNzgzZmY1YjgxMThlZDFlMTc0ZDg4Mzg0MGExMDE1MTg0OTc2MGU2MmI2NWJiNjZkMTIxMTZlZWI2Zg/t-cnVzdGFpbi0xNzk4NzQxMTU5OTgwODkwNDc0LTQ5Zjg0NzM3NWI5Y2RhYTA",
+      "summary": "peer interaction recorded · notification immediate",
+      "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+      "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+    }
+  ]
+}

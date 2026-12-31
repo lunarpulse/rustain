@@ -1,0 +1,24 @@
+┆  1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3         
+┆  STORY-047: publish the received card before persisting its row.              
+┆  Jun owns implementation; Marcus checks the architecture.                     
+┆  Acceptance: an arriving item is visible before its durable append.           
+┆  Please identify conflicts with ADR-047; do not send automatically.           
+┆  response: notify-and-wait · via individual — a2a-interaction.toml            
+┆  notification: immediate · via individual — a2a-interaction.toml              
+                                                                                
+                                                                                
+[terminal] ⤷ Assistant:                                                         
+[awaiting your response]                                                        
+                                                                                
+                                                                                
+                                                                                
+[terminal] You:                                                                 
+Check this selected story assignment against ADR-047 and propose the exact      
+finding to Lena and Jun; never send it.                                         
+                                                                                
+                                                                                
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ │ attached │ Normal │ ↑109 ↓19 │  Needs you (1) ^X q · 1 agent ^X j next log: 7
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

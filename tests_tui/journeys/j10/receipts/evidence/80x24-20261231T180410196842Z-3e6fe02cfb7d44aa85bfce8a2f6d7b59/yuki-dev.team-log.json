@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 1,
+      "recorded_at_ms": 1798740252241,
+      "direction": "inbound",
+      "kind": "refused",
+      "rail": "a2a",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "rustain-1798740252216849003-97c7502a6599a384",
+      "summary": "inbound A2A task acceptance is disabled by policy (`server.admission` = \"deny\"); credential accepted: loopback",
+      "response_clause": null,
+      "notification_clause": null
+    }
+  ]
+}

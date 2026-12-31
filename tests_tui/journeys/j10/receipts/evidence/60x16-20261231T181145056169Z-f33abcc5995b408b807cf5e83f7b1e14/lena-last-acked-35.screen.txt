@@ -1,0 +1,16 @@
+│   (12207c270e6c549e4517d8aa1dfdc07e1b23656865fe66fd9c569│ 
+│   8f036e74ec82a48): not granted│                          
+│   - yuki-dev│                                             
+│   (12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6ac│ 
+│   f023c308c9189f2): not granted│                          
+│ ℹ Distribution board · story_assignment│                  
+│   sprint-7│                                               
+│   attempted 1m ago · 4 addressed│                         
+│     ✓ jun-dev   acknowledged│                             
+│       item ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z · arrival│ 
+│   1 · task rustain-1798740707152530304-660124bee956de50│  
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

@@ -1,0 +1,24 @@
+┌Thread · story_assignment─────────────────────────────────────────────────────┐
+│  item actions · ri_CQPOEC9rzQDSooAnOxj2dQHksC8OB6c_                          │
+│  story_assignment                                                            │
+│  story_assignment ·                                                          │
+│122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b          │
+│  received thread ·                                                           │
+│122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b ·        │
+│ri_CQPOEC9rzQDSooAnOxj2dQHksC8OB6c_                                           │
+│  Context received: 1 text body · 145 bytes                                   │
+│      ACT1-STORY-19-21 Story: route ownership through the distribution rail.  │
+│      Acceptance: preserve lines; do not auto-ack. Evidence:                  │
+│      ACT1-VIEW-SENTINEL.                                                     │
+│                                                                              │
+│  ri_CQPOEC9rzQDSooAnOxj2dQHksC8OB6c_ · received                              │
+│                                                                              │
+│  [r] Respond  [a] Acknowledge  [u] Use as context                            │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ (daem │ attached │ Normal │ Ready Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 6,
+      "recorded_at_ms": 1798741145632,
+      "direction": "inbound",
+      "kind": "awaiting-approval",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "rustain-1798741145532588383-9dfc6baac7d6f6b6",
+      "summary": "task parked awaiting operator approval",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 7,
+      "recorded_at_ms": 1798741147121,
+      "direction": "inbound",
+      "kind": "item-received",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d",
+      "summary": "recipient item received from lena-po",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 8,
+      "recorded_at_ms": 1798741147184,
+      "direction": "inbound",
+      "kind": "accepted",
+      "rail": "a2a",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "rustain-1798741145532588383-9dfc6baac7d6f6b6",
+      "summary": "task accepted and executing",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 9,
+      "recorded_at_ms": 1798741147256,
+      "direction": "inbound",
+      "kind": "surfaced",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "a2a-in/p-cGVlcjoxMjIwYzEyNzY5MWY5M2YwOWYwYTFiNDdlNDRlNjhkNzY4Yjg3NmNmODUxMmJmZjhkYmEzZGI2Yjk2YWFhZjVlYTVkMw/t-cnVzdGFpbi0xNzk4NzQxMTQ1NTMyNTg4MzgzLTlkZmM2YmFhYzdkNmY2YjY",
+      "summary": "peer interaction recorded · notification immediate",
+      "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+      "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+    },
+    {
+      "seq": 13,
+      "recorded_at_ms": 1798741150997,
+      "direction": "unknown",
+      "kind": "item-acknowledged",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d",
+      "summary": "recipient item from lena-po acknowledged",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 15,
+      "recorded_at_ms": 1798741159985,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3",
+      "task": "rustain-1798741159980890474-49f847375b9cdaa0",
+      "summary": "task dispatched to peer (542 bytes) [agent-composed]",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 16,
+      "recorded_at_ms": 1798741159993,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "122041dba496279a691d5153d38a26ff44694625a6b22fcd4ede8a4fc898ac3d7d04",
+      "task": "rustain-1798741159985093584-41b16cc3efa45ef9",
+      "summary": "task dispatched to peer (542 bytes) [agent-composed]",
+      "response_clause": null,
+      "notification_clause": null
+    }
+  ]
+}

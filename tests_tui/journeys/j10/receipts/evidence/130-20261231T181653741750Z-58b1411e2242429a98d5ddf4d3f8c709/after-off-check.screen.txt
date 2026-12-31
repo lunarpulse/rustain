@@ -1,0 +1,30 @@
+                                                                                                                                  
+[terminal] You:                                                                                                                   
+explicit-adoption-check                                                                                                           
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+[terminal]                                                                                                                        
+│ Local check completed.                                                                                                          
+│                                                                                                                                 
+│                                                                                                                                 
+                                                                                                                                  
+                                                                                                                                  
+[terminal] You:                                                                                                                   
+after-off-check                                                                                                                   
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+[terminal]                                                                                                                        
+│ Local check completed.                                                                                                          
+│                                                                ┌───────────────────────────────────────────────────────────────┐
+│                                                                │Info reply recorded for ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 as…│
+                                                                 └───────────────────────────────────────────────────────────────┘
+                                                                 ┌───────────────────────────────────────────────────────────────┐
+│ ⚠ ← inbound ✓ accepted via A2A · peer 122004a153777cbc690bd5eed│Info no new action applied — acknowledgement already recorded …│
+│   rustain-1798741046266099492-360460859d65ddd1 · task accepted └───────────────────────────────────────────────────────────────┘
+^X l Messages                                                                                                                     
+ (daemon) │ attached │ Normal │ ↑11 ↓7 │ Ready                                                          ^X d detach log: 9 ^X menu
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

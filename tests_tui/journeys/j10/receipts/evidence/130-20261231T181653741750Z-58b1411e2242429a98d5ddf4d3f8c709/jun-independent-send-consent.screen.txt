@@ -1,0 +1,30 @@
+[terminal] ⤷ System:                                                                                                              
+— session start — · Earlier sessions not loaded                                                                                   
+      ┌ Decision: Peer consent ───────────────────────────────────────────────────────────────────────────────────────────┐       
+      │Needs you › Peer consent a2a/sender-consent | 1 pending                                                            │       
+      │Consent required — 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b                            │       
+│ ⚠ ← │No standing consent is recorded for this sender.                                                                   │       
+│   ru│[a] trusts the key this sender presents, not the person; a rotated key is a new peer.                              │       
+      │Awaiting your decision.                                                                                            │       
+      │Logged immediately for safety; interruption timing follows your policy.                                            │       
+      │[y] Allow once  [a] Always allow  [n] Decline                                                                      │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘       
+                                                                                                                                  
+                                                                                                                                  
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                                                                  
+ (daemon) │ attached │ Normal │ Ready                                                Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

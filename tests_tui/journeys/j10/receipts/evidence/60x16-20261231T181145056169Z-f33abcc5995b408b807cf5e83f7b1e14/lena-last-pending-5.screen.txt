@@ -1,0 +1,16 @@
+│   Response mode: notify-and-wait│                         
+│   Notification urgency: immediate│                        
+│   Peers:│                                                 
+│   - jun-dev│                                              
+│   (12209f7b75b6c5a15b0cc5023bffb5e609a597724cb95cf5a5f7d│ 
+│   92d26de1823eedd): not granted│                          
+│   - nina-ux│                                              
+│   (1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a0│ 
+│   47aaf6eb39e8a52): not granted│                          
+│   - tom-dev│                                              
+│   (12207c270e6c549e4517d8aa1dfdc07e1b23656865fe66fd9c569│ 
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

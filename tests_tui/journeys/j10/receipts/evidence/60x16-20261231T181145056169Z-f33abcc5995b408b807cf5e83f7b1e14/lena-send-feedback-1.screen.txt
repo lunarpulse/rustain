@@ -1,0 +1,16 @@
+┃   023c308c9189f2 · task┃                                  
+┃   rustain-1798740707152574997-173130e02298202f · inbound┃ 
+┃   A2A task acceptance is disabled by policy┃              
+┃   (`server.admission` = "deny"); credential accepted:┃    
+┃   loopback┃                                               
+│ ℹ Team interaction policy│                                
+│   Response mode: notify-and-wait│                         
+│   Notification urgency: immediate│                        
+│   Peers:│                                                 
+│   - jun-dev│                                              
+Warning nina-ux unreachable: peer `nina-ux` is configured b…
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

@@ -1,0 +1,16 @@
+│   92d26de1823eedd): not granted│                          
+│   - nina-ux│                                              
+│   (1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a0│ 
+│   47aaf6eb39e8a52): not granted│                          
+│   - tom-dev│                                              
+│   (12207c270e6c549e4517d8aa1dfdc07e1b23656865fe66fd9c569│ 
+│   8f036e74ec82a48): not granted│                          
+│   - yuki-dev│                                             
+│   (12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6ac│ 
+│   f023c308c9189f2): not granted│                          
+│ ℹ Distribution board · story_assignment│                  
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

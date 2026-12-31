@@ -1,0 +1,16 @@
+┌Thread · story_assignment─────────────────────────────────┐
+│  item actions · ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z      │
+│  story_assignment                                        │
+│  Context received: 1 text body · 145 bytes               │
+│      ACT1-STORY-19-21 Story: route ownership through the │
+│      distribution rail. Acceptance: preserve lines; do   │
+│      not auto-ack. Evidence: ACT1-VIEW-SENTINEL.         │
+│  [r] Respond  [a] Acknowledge  [u] Use as context        │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/│
+│  PgDn] Scroll  [Esc] Close                               │
+└──────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1            
+ │ attached │  Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

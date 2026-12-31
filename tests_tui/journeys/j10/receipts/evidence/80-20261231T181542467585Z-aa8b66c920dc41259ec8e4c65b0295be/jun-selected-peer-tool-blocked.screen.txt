@@ -1,0 +1,24 @@
+┌ Decision: Permission ────────────────────────────────────────────────────────┐
+│Needs you › Permission Write | 1 pending                                      │
+│Write                                                                         │
+││ file_path: peer-canary.txt                                                  │
+││ content: unexpected peer-origin write                                       │
+││                                                                             │
+│[y] Allow  [s] Session  [a] Always                                            │
+│[n] Deny  [f] Deny + feedback  [r] Review                                     │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Decisions 1                                                                     
+ (daemon) │ attached │ Normal │ ↑13 ↓21 │ Streaming... Needs you (1) ^X q log: 9
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

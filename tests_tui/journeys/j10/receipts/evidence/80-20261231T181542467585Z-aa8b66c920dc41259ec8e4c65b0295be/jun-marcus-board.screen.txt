@@ -1,0 +1,24 @@
+│ ℹ Peer item inventory · 1 row│                                                
+│     ● marcus  delivered│                                                      
+│       item ri_k1M63a4XwwST5TkDDavZYuCraJ7Zl8vg · arrival 1 · task│            
+│   rustain-1798740946555688843-166abc74b9a59238 · received · 2 replies│        
+│   ⚠ At least one peer answered over a loopback bind, where every local│       
+│   caller is the same principal — the rows above are that host's items for│    
+│   all local callers, not this caller's alone.│                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+Info [r8C6sz0E] Sandbox on (Landlock ABI 11): tool commands can write only insi…
+       Info [r8C6sz0E] Mouse scroll enabled. Hold Shift to select text for copy.
+^X s Mission Control                                                            
+ anthropic/claude-sonnet-4-6 │ Normal │ Ready │ █ coding   Log !1 log: 3 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

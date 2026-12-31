@@ -1,0 +1,16 @@
+│ ℹ Distribution board · story_assignment│                  
+│   sprint-7│                                               
+│   attempted 1m ago · 4 addressed│                         
+│     ✓ jun-dev   acknowledged│                             
+│       item ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z · arrival│ 
+│   1 · task rustain-1798740707152530304-660124bee956de50│  
+│   · acknowledged│                                         
+│     ● tom-dev   delivered│                                
+│       item ri_VlqEPivaxPiB-TaR5S90PVHmVsev94LR · arrival│ 
+│   1 · task rustain-1798740707152563175-3015dd0c64760078│  
+│   · received│                                             
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

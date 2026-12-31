@@ -1,0 +1,16 @@
+┃   12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6acf┃ 
+┃   023c308c9189f2 · task┃                                  
+┃   rustain-1798740707152574997-173130e02298202f · inbound┃ 
+┃   A2A task acceptance is disabled by policy┃              
+┃   (`server.admission` = "deny"); credential accepted:┃    
+┃   loopback┃                                               
+│ ℹ Peer item inventory · 3 rows│                           
+│     ✓ jun-dev  acknowledged│                              
+│       item ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z · arrival│ 
+│   1 · task rustain-1798740707152530304-660124bee956de50│  
+│   · acknowledged│                                         
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

@@ -1,0 +1,24 @@
+┌Thread · architecture_update──────────────────────────────────────────────────┐
+│  item actions · ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL                          │
+│  architecture_update                                                         │
+│      # ADR-047: Peer consultation delivery                                   │
+│                                                                              │
+│      Status: accepted                                                        │
+│                                                                              │
+│      Decision: Persist received peer rows before publishing live cards.      │
+│                                                                              │
+│      Rationale: Pending consultation responses retain their own queue        │
+│ownership.                                                                    │
+│                                                                              │
+│      Evidence marker: ADR047-LIVE-PUBLISH-AFTER-PERSIST                      │
+│  ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL · received                              │
+│                                                                              │
+│  [d] Discuss  [a] Acknowledge  [u] Use as context                            │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Rendered  [PgUp/PgDn] Scroll  [Esc│
+│  ] Close                                                                     │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ (daem │ attached │ Normal │ Ready Needs you (1) ^X q · 1 agent ^X j next log: 7
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
