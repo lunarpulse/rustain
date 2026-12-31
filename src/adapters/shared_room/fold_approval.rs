@@ -41,6 +41,8 @@ pub struct RoomWait {
     pub applied: Option<(PeerId, FallbackOutcome)>,
     /// The entry that recorded `applied`.
     pub applied_entry: Option<EntryHash>,
+    /// The membership of the answering creator that its answer's causal past holds.
+    pub applied_membership: Option<Hash32>,
 }
 
 /// The latest `fallback_permission` of one membership.
@@ -73,18 +75,75 @@ fn own_wait(
     (earlier.feed == later.feed && earlier.seq < later.seq).then_some(slot)
 }
 
-/// Whether `peer` is the founder or the successor of a valid `succession`: it held the
-/// creator's authority at some point of the room's life.
-fn had_authority(graph: &Graph<'_>, verdict: &[EntryStatus], peer: &PeerId) -> bool {
-    graph
-        .nodes
-        .iter()
-        .find(|node| node.feed == super::super::fold_graph::CREATOR_FEED)
-        .is_some_and(|node| node.entry.entry().author == *peer)
-        || graph.nodes.iter().enumerate().any(|(at, node)| {
-            verdict[at] == EntryStatus::Valid
-                && matches!(&node.body, Body::Succession(body) if body.successor == *peer)
-        })
+/// Whether `peer` held the creator's authority in the causal past of `at`: the successor of the
+/// last valid `succession` that `at` has in its past, or the founder when it has none. A later
+/// holder, or one `at` has not seen take over, is not named by an answer written there.
+fn creator_at(graph: &Graph<'_>, verdict: &[EntryStatus], peer: &PeerId, at: usize) -> bool {
+    let last = graph.order.iter().rev().find_map(|&node| {
+        let Body::Succession(body) = &graph.nodes[node].body else {
+            return None;
+        };
+        (verdict[node] == EntryStatus::Valid && graph.seen_by(node, at)).then_some(&body.successor)
+    });
+    match last {
+        Some(successor) => successor == peer,
+        None => graph
+            .nodes
+            .iter()
+            .find(|node| node.feed == super::super::fold_graph::CREATOR_FEED)
+            .is_some_and(|node| node.entry.entry().author == *peer),
+    }
+}
+
+/// Whether the answer's creator held the creator's authority where the answer says it did: at the
+/// entry it names as evidence, which must be in the answer's causal past, or at the answer itself
+/// when it names none. A creator that never held authority shows none anywhere.
+fn authority_shown(
+    graph: &Graph<'_>,
+    verdict: &[EntryStatus],
+    body: &super::super::object_approval::FallbackAppliedBody,
+    at: usize,
+) -> bool {
+    let Some(shown) = body.authority else {
+        return creator_at(graph, verdict, &body.creator, at);
+    };
+    let Some(&proof) = graph.by_hash.get(&shown) else {
+        return false;
+    };
+    let genesis = graph.nodes[proof].feed == super::super::fold_graph::CREATOR_FEED
+        && graph.nodes[proof].seq == 0;
+    (genesis || verdict[proof] == EntryStatus::Valid)
+        && graph.seen_by(proof, at)
+        && creator_at(graph, verdict, &body.creator, proof)
+}
+
+/// The membership of `author` that `at` has in its causal past: the latest join of the author
+/// whose entry `at` has seen, or the founder's own feed when no join of it was seen.
+fn membership_at(graph: &Graph<'_>, author: &PeerId, at: usize) -> Option<Hash32> {
+    let mut best: Option<(usize, Hash32)> = None;
+    for (feed, key) in graph.feeds.iter().enumerate() {
+        if key.author != *author {
+            continue;
+        }
+        let rank = if feed == super::super::fold_graph::CREATOR_FEED {
+            Some(0)
+        } else {
+            graph
+                .by_hash
+                .iter()
+                .find(|(hash, _)| *hash.as_hash() == key.membership)
+                .map(|(_, join)| *join)
+                .filter(|join| graph.seen_by(*join, at))
+                .and_then(|join| graph.pos[join])
+                .map(|pos| pos + 1)
+        };
+        if let Some(rank) = rank
+            && best.is_none_or(|(held, _)| rank > held)
+        {
+            best = Some((rank, key.membership));
+        }
+    }
+    best.map(|(_, membership)| membership)
 }
 
 /// Judge the approval entries of `graph`, voiding the ones that name no wait of their own.
@@ -126,6 +185,7 @@ pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals
                     cleared: false,
                     applied: None,
                     applied_entry: None,
+                    applied_membership: None,
                 });
             }
             Body::ApprovalClear(body) => match own_wait(graph, &found, node, &body.wait) {
@@ -140,7 +200,7 @@ pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals
                         verdict[node] = void(VoidReason::NotAnswerable, Some(body.wait));
                     } else if let Some(first) = held.applied_entry {
                         verdict[node] = void(VoidReason::AlreadyApplied, Some(first));
-                    } else if !had_authority(graph, verdict, &body.creator)
+                    } else if !authority_shown(graph, verdict, body, node)
                         || !out.settings.iter().any(|setting| {
                             setting.peer == held.owner
                                 && setting.membership == held.membership
@@ -154,6 +214,7 @@ pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals
                     } else {
                         held.applied = Some((body.creator.clone(), body.outcome));
                         held.applied_entry = Some(this.hash);
+                        held.applied_membership = membership_at(graph, &body.creator, node);
                     }
                 }
             },

@@ -350,15 +350,7 @@ pub struct Record {
     pub end: Option<usize>,
 }
 
-/// A name another host declared, as one safe word group on a label: controls and direction
-/// marks are gone, and the brackets that would let it forge a `(you)` or a role are square.
-pub(crate) fn declared(text: &str) -> String {
-    super::room_door::inert(text, 24)
-        .replace('(', "[")
-        .replace(')', "]")
-        // `|` is the record's own separator on the outcome line.
-        .replace('|', "/")
-}
+pub(crate) use crate::adapters::shared_room::declared;
 
 /// A character of a body as it is shown: controls, direction and layout marks become inert
 /// symbols, so nothing can move the cursor, recolour the screen or reorder text.
@@ -528,7 +520,7 @@ fn summaries_of(view: &RoomView) -> Vec<EntryHash> {
 fn as_mediator(view: &RoomView, post: &PostView) -> bool {
     match post.kind {
         PostKind::Summary | PostKind::Proposal => true,
-        PostKind::Answer | PostKind::Decision => false,
+        PostKind::Answer | PostKind::Decision | PostKind::Fallback => false,
         PostKind::Chat => {
             post.actor == Actor::Agent
                 && post.names.is_empty()
@@ -571,6 +563,7 @@ fn header_words(view: &RoomView, post: &PostView, offset_secs: i32) -> String {
             }
         }
         PostKind::Decision => format!("{label} decided"),
+        PostKind::Fallback => format!("{label} accepted the creator's answer"),
         PostKind::Proposal => {
             let what = post
                 .reply_to

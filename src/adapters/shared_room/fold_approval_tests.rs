@@ -50,6 +50,11 @@ impl World7 {
 
     /// The same room at another version, for a rule that differs between them.
     pub(super) fn at(version: u16) -> Self {
+        Self::named(version, "Mina")
+    }
+
+    /// A room of `version` whose second member declares `mina_label` as its operator label.
+    pub(super) fn named(version: u16, mina_label: &str) -> Self {
         let creator = signer(1);
         let body = GenesisBody {
             name: "Docs room".to_owned(),
@@ -95,7 +100,7 @@ impl World7 {
             base.extend([invite, join]);
             feed
         };
-        let mina = admit(signer(2), "Mina", "test");
+        let mina = admit(signer(2), mina_label, "test");
         let joon = admit(signer(3), "Joon", "docs");
         Self {
             genesis,
@@ -113,6 +118,21 @@ impl World7 {
             set.insert(entry.clone()).expect("same room");
         }
         fold(&set, profile)
+    }
+
+    /// The room as `Kira` reads it, over the same entries.
+    fn view(&self, entries: &[&VerifiedEntry]) -> super::view::RoomView {
+        let profile = Profile::for_genesis(V7).expect("version 7 is served for this test");
+        let mut set = VerifiedSet::new(&self.genesis).expect("a genesis opens a set");
+        for entry in self.base.iter().chain(entries.iter().copied()) {
+            set.insert(entry.clone()).expect("same room");
+        }
+        super::view::RoomView::project(
+            &set,
+            &fold(&set, profile),
+            super::view::ViewAudience::Writer,
+            &self.kira.peer(),
+        )
     }
 }
 
@@ -159,6 +179,7 @@ fn applied_body(wait: &VerifiedEntry, creator: &PeerId, outcome: FallbackOutcome
         wait: wait.hash(),
         creator: creator.clone(),
         outcome,
+        authority: None,
     }
     .to_value()
     .expect("encodes")
@@ -439,4 +460,249 @@ fn a_view_lists_a_bounded_number_of_waits_of_one_member() {
     let view = ApprovalsView::of(&projection);
     assert_eq!(view.waits.len(), MAX_WAITS_PER_MEMBER);
     assert_eq!(view.waits[0].id, "req-0", "the oldest are the ones listed");
+}
+
+/// The room shows the creator's answer by name: who answered, for whom and the outcome, once,
+/// and it stays after the wait is cleared. Nothing of the call is in it.
+#[test]
+fn the_room_view_names_the_creators_answer_and_keeps_it_after_the_clear() {
+    use super::view::PostKind;
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let mina = w.mina.peer();
+    let on = permission(&mut w.mina, true);
+    let first = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let second = wait(&mut w.mina, "req-2", WaitClass::Ordinary);
+    let protected = wait(&mut w.mina, "req-3", WaitClass::Elevated);
+    let allowed = applied(&mut w.mina, &first, &kira, FallbackOutcome::AllowOnce);
+    let denied = applied(&mut w.mina, &second, &kira, FallbackOutcome::Deny);
+    // Void records name nobody: a second answer, a protected wait, a creator who never was.
+    let twice = applied(&mut w.mina, &first, &kira, FallbackOutcome::Deny);
+    let elevated = applied(&mut w.mina, &protected, &kira, FallbackOutcome::AllowOnce);
+    let stranger = applied(&mut w.mina, &second, &mina, FallbackOutcome::AllowOnce);
+    let cleared = clear(&mut w.mina, &[], &first);
+    let view = w.view(&[
+        &on, &first, &second, &protected, &allowed, &denied, &twice, &elevated, &stranger, &cleared,
+    ]);
+    let lines: Vec<(&str, &str)> = view
+        .posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Fallback)
+        .map(|post| {
+            (
+                post.text.as_str(),
+                post.operator_label.as_deref().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "Kira (creator) answered Mina-agent's approval for Mina: allowed once.",
+                "Mina"
+            ),
+            (
+                "Kira (creator) answered Mina-agent's approval for Mina: denied.",
+                "Mina"
+            ),
+        ],
+        "each valid answer once, in causal order, after the first wait was cleared"
+    );
+    assert!(
+        view.approvals.waits.iter().all(|wait| wait.id != "req-1"),
+        "the cleared wait is gone while its answer stays on the record"
+    );
+}
+
+/// A name another host declared cannot pose as a role in the host's wording.
+#[test]
+fn a_declared_label_cannot_forge_a_tag_in_the_named_answer() {
+    use super::view::PostKind;
+    let mut w = World7::named(V7, "Mina (creator)");
+    let kira = w.kira.peer();
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let done = applied(&mut w.mina, &held, &kira, FallbackOutcome::Deny);
+    let view = w.view(&[&on, &held, &done]);
+    let post = view
+        .posts
+        .iter()
+        .find(|post| post.kind == PostKind::Fallback)
+        .expect("the answer is on the record");
+    assert_eq!(
+        post.text,
+        "Kira (creator) answered Mina [creator]-agent's approval for Mina [creator]: denied."
+    );
+}
+
+/// The words come from the membership that waited, not from an earlier one of the same agent.
+#[test]
+fn the_named_answer_uses_the_labels_of_the_membership_that_waited() {
+    use super::view::PostKind;
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let leave = w.mina.leave(&[]);
+    let who = signer(2);
+    let terms = w.project(&[]).terms().0.clone();
+    let invite = w
+        .kira
+        .push(&[&leave], Kind::Invite, invite_body(&who, &terms));
+    let accepted = sign_acceptance(
+        &who,
+        V7,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: terms.digest(),
+            descriptor: descriptor("Minna", "test"),
+        },
+    )
+    .expect("acceptance signs");
+    let join = w.kira.push(&[], Kind::Join, join_body(&accepted));
+    let mut again = Feed::member(who, &join);
+    let on = permission(&mut again, true);
+    let held = wait(&mut again, "req-1", WaitClass::Ordinary);
+    let done = applied(&mut again, &held, &kira, FallbackOutcome::AllowOnce);
+    let view = w.view(&[&leave, &invite, &join, &on, &held, &done]);
+    let texts: Vec<&str> = view
+        .posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Fallback)
+        .map(|post| post.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["Kira (creator) answered Minna-agent's approval for Minna: allowed once."]
+    );
+}
+
+/// An answer names the creator its entry had in its causal past: not a successor it never saw,
+/// and not a founder who had handed the authority over.
+#[test]
+fn an_applied_record_names_only_the_creator_of_its_own_causal_past() {
+    use super::authority_tests::succession_body;
+    let mut w = World7::new();
+    let (kira, joon) = (w.kira.peer(), w.joon.peer());
+    let on = permission(&mut w.mina, true);
+    let seen_wait = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let unseen_wait = wait(&mut w.mina, "req-2", WaitClass::Ordinary);
+    let handed = w.kira.push(&[], Kind::Succession, succession_body(&joon));
+    let applied_by =
+        |w: &mut World7, held: &VerifiedEntry, who: &PeerId, deps: &[&VerifiedEntry]| {
+            by_agent(
+                &mut w.mina,
+                deps,
+                Kind::FallbackApplied,
+                applied_body(held, who, FallbackOutcome::AllowOnce),
+            )
+        };
+    // Before the handover is seen the founder is the creator; after it the successor is.
+    let early = applied_by(&mut w, &seen_wait, &kira, &[]);
+    let late_old = applied_by(&mut w, &unseen_wait, &kira, &[&handed]);
+    let projection = w.project(&[&on, &seen_wait, &unseen_wait, &handed, &early, &late_old]);
+    assert_eq!(status(&projection, &early), Some(EntryStatus::Valid));
+    assert_eq!(
+        status(&projection, &late_old),
+        voided(VoidReason::NotAuthority, &unseen_wait)
+    );
+    let mut w = World7::new();
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let handed = w.kira.push(&[], Kind::Succession, succession_body(&joon));
+    let late_new = applied_by(&mut w, &held, &joon, &[&handed]);
+    let projection = w.project(&[&on, &held, &handed, &late_new]);
+    assert_eq!(status(&projection, &late_new), Some(EntryStatus::Valid));
+}
+
+/// A handover that arrives between the host's acceptance and the record's writing does not void
+/// an answer whose evidence shows the creator's authority at acceptance; evidence that shows
+/// none (a member who never held it) still voids.
+#[test]
+fn an_answer_carries_the_authority_it_was_accepted_under() {
+    use super::authority_tests::succession_body;
+    let mut w = World7::new();
+    let (kira, joon, mina) = (w.kira.peer(), w.joon.peer(), w.mina.peer());
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let other = wait(&mut w.mina, "req-2", WaitClass::Ordinary);
+    let handed = w.kira.push(&[], Kind::Succession, succession_body(&joon));
+    let genesis = w.genesis.hash();
+    let with = |w: &mut World7, held: &VerifiedEntry, who: &PeerId, shown: EntryHash| {
+        let body = FallbackAppliedBody {
+            wait: held.hash(),
+            creator: who.clone(),
+            outcome: FallbackOutcome::AllowOnce,
+            authority: Some(shown),
+        };
+        by_agent(
+            &mut w.mina,
+            &[&handed],
+            Kind::FallbackApplied,
+            body.to_value().expect("encodes"),
+        )
+    };
+    let late = with(&mut w, &held, &kira, genesis);
+    let projection = w.project(&[&on, &held, &other, &handed, &late]);
+    assert_eq!(
+        status(&projection, &late),
+        Some(EntryStatus::Valid),
+        "the founder's authority at acceptance is shown by the genesis"
+    );
+    let stranger = with(&mut w, &other, &mina, genesis);
+    let projection = w.project(&[&on, &held, &other, &handed, &late, &stranger]);
+    assert_eq!(
+        status(&projection, &stranger),
+        voided(VoidReason::NotAuthority, &other),
+        "a creator that never held authority shows none"
+    );
+}
+
+/// An old answer keeps the creator's labels of its own causal point when that creator is invited
+/// again under other labels.
+#[test]
+fn an_answer_line_keeps_the_creators_labels_after_a_rejoin() {
+    use super::authority_tests::succession_body;
+    use super::view::PostKind;
+    let mut w = World7::new();
+    let (kira, joon) = (w.kira.peer(), w.joon.peer());
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let done = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    let handed = w
+        .kira
+        .push(&[&done], Kind::Succession, succession_body(&joon));
+    let who = signer(1);
+    let terms = w.project(&[]).terms().0.clone();
+    let invite = w
+        .joon
+        .push(&[&handed], Kind::Invite, invite_body(&who, &terms));
+    let accepted = sign_acceptance(
+        &who,
+        V7,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: terms.digest(),
+            descriptor: descriptor("Kirra", "dev"),
+        },
+    )
+    .expect("acceptance signs");
+    let join = w.joon.push(&[], Kind::Join, join_body(&accepted));
+    let entries = [&on, &held, &done, &handed, &invite, &join];
+    let projection = w.project(&entries);
+    assert_eq!(
+        status(&projection, &join),
+        Some(EntryStatus::Valid),
+        "the rejoin stands"
+    );
+    let view = w.view(&entries);
+    let texts: Vec<&str> = view
+        .posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Fallback)
+        .map(|post| post.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["Kira (creator) answered Mina-agent's approval for Mina: allowed once."]
+    );
 }

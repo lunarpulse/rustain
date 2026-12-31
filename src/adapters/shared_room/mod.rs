@@ -61,6 +61,7 @@ mod decide;
 mod decide_profile_tests;
 #[cfg(test)]
 mod decide_tests;
+mod declared;
 mod evidence;
 mod feeds;
 mod fold;
@@ -156,6 +157,7 @@ pub use body::{
 pub use bundle_rules::latest_revision;
 pub use conflict::{Facts, MAX_CONFLICTS, Pairs, conflict_pairs, conflict_pairs_capped};
 pub use decide::{Cand, Rank, effective, superseded};
+pub use declared::{declared, inert};
 pub use evidence::{
     HeadRef, MAX_HEAD_REFS, RecordOutcome, SignedHeads, VerifiedHeads, covering, record_outcome,
     sign_heads, verify_heads,

@@ -388,6 +388,9 @@ pub enum PostKind {
     /// disagreement (Story 28.4): the host's words, then the operator's own where there are
     /// any. A decision that lost to another ends with `Superseded by Kira (creator).`
     Decision,
+    /// The creator's answer to a member's waiting approval, as that member's host accepted it
+    /// (Story 28.5): who answered, for whom and the outcome, never the call.
+    Fallback,
 }
 
 /// One valid post: who wrote it, as whom, and where each other member's record stands.
@@ -1183,6 +1186,7 @@ impl RoomView {
             }
         }
         posts.extend(decision_posts(set, projection));
+        posts.extend(super::view_approval::answer_posts(set, projection));
         let named: Vec<EntryHash> = if talk {
             posts
                 .iter()

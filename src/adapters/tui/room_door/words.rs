@@ -2,16 +2,8 @@
 //! terminal cells, and the figures a budget is shown and typed in.
 
 use crate::adapters::shared_room::Budget;
+pub(crate) use crate::adapters::shared_room::inert;
 use crate::adapters::tui::text_geometry as geom;
-use crate::domain::services::peer_text::sanitize_display_line;
-
-/// Characters that read as layout or direction and are never shown from another host.
-fn is_layout(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{061c}'
-    )
-}
 
 /// The refusal of a post over the chat limit: how big it was, the limit, and the ways out.
 pub(crate) fn too_long_words(bytes: usize) -> String {
@@ -21,23 +13,6 @@ pub(crate) fn too_long_words(bytes: usize) -> String {
         tenths / 10,
         tenths % 10
     )
-}
-
-/// One safe line of text another host wrote: controls, line breaks, direction marks and the
-/// record gutter are gone, runs of space are one space, and the text stops after `max` chars
-/// with an ellipsis. It can neither repaint the screen nor pose as one of its rows.
-pub(crate) fn inert(text: &str, max: usize) -> String {
-    let line = sanitize_display_line(text);
-    let mut out = String::with_capacity(line.len());
-    for c in line.chars().filter(|c| !is_layout(*c)) {
-        out.push(if c == '│' { '|' } else { c });
-    }
-    if out.chars().count() > max {
-        let mut cut: String = out.chars().take(max.saturating_sub(1)).collect();
-        cut.push('…');
-        return cut;
-    }
-    out
 }
 
 /// `text` wrapped at `width` cells: words stay whole, a word wider than a row is cut.

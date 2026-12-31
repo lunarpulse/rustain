@@ -43,6 +43,7 @@ fn each_body_round_trips_in_its_canonical_form() {
         wait: hash(1),
         creator: signer(1).identity().peer_id.clone(),
         outcome: FallbackOutcome::AllowOnce,
+        authority: None,
     };
     let written = applied.to_value().expect("writes");
     assert_eq!(written["outcome"], json!("allow_once"));
@@ -160,6 +161,7 @@ fn the_permission_is_the_operators_and_the_rest_are_the_hosts() {
         wait: hash(1),
         creator: signer(1).identity().peer_id.clone(),
         outcome: FallbackOutcome::Deny,
+        authority: None,
     }
     .to_value()
     .expect("writes");
