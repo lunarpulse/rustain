@@ -383,20 +383,32 @@ def test_conflict_flag_capture(columns, rows, monkeypatch, conflict_run):
             config = workspace / ".rustain"
             config.mkdir()
             (config / "a2a.json").write_text(json.dumps({
-                "server": {"admission": "allow", "advertisedHost": f"127.0.0.1:{hosts[alias].port}",
-                           "tls": {"cert": str(cert), "key": str(key)}, "threadReads": "credential-scoped",
-                           "peerKeys": {key_names[peer]: peer for peer in PERSONAS if peer != alias},
+                "server": {"advertisedHost": f"127.0.0.1:{hosts[alias].port}",
                            "requirePeerBinding": True},
-                "agents": {peer: {"url": endpoints[peer], "auth": key_names[alias], "caCert": str(ca),
-                                  "pinnedKey": {"alg": "EdDSA", "x": pins[peer]}}
-                           for peer in PERSONAS if peer != alias},
             }))
             (config / "a2a-interaction.toml").write_text(
                 '[interaction.defaults]\nresponse_mode = "notify-and-wait"\nnotification = "immediate"\n')
             (config / "config.toml").write_text('[permissions]\nalways_tools = ["Read"]\n')
+            authority = (
+                'admission = "allow"\nthreadReads = "credential-scoped"\n'
+                f'tls = {{ cert = {json.dumps(str(cert))}, key = {json.dumps(str(key))} }}\n'
+                "peerKeys = { " + ", ".join(
+                    f'{key_names[peer]} = {json.dumps(peer)}' for peer in PERSONAS if peer != alias
+                ) + " }"
+            )
+            for peer in PERSONAS:
+                if peer != alias:
+                    authority += (
+                        f'\n[tools.config.a2a.{peer}]\n'
+                        f'url = {json.dumps(endpoints[peer])}\n'
+                        f'auth = {json.dumps(key_names[alias])}\n'
+                        f'ca_cert = {json.dumps(str(ca))}\n'
+                        f'pinned_key = {{ alg = "EdDSA", x = {json.dumps(pins[peer])} }}\n'
+                    )
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]), **credentials,
-                "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
+                "TERM": "xterm-256color", "RUST_LOG": "debug",
+                "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(config, authority),
                 "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }

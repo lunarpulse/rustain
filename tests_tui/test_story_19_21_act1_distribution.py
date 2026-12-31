@@ -464,7 +464,6 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
             config = workspace / ".rustain"
             config.mkdir()
             (config / "a2a.json").write_text(json.dumps({
-                "server": {"admission": "deny" if alias == "yuki-dev" else "allow"},
                 "agents": {peer: {"url": endpoint} for peer, endpoint in endpoints.items() if peer != alias},
             }))
             (config / "a2a-interaction.toml").write_text(
@@ -472,7 +471,9 @@ def test_act1_attached_distribution(columns, rows, monkeypatch):
             (config / "config.toml").write_text('[permissions]\nalways_tools = ["Read"]\n')
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]),
-                "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
+                "TERM": "xterm-256color", "RUST_LOG": "debug",
+                "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(
+                    config, 'admission = "deny"' if alias == "yuki-dev" else 'admission = "allow"'),
                 "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }
@@ -773,7 +774,7 @@ def test_act1_daemon_crash_restart(monkeypatch):
         for alias, workspace in workspaces.items():
             config = workspace / ".rustain"
             config.mkdir()
-            server = {"admission": "allow"}
+            server = {}
             if alias == "tom-dev":
                 server["advertised_host"] = f"127.0.0.1:{gate.port}"
             peers = {peer: {"url": endpoints[peer]} for peer in aliases if peer != alias}
@@ -784,7 +785,9 @@ def test_act1_daemon_crash_restart(monkeypatch):
             (config / "config.toml").write_text('[permissions]\nalways_tools = ["Read"]\n')
             environments[alias] = {
                 **os.environ, **stub.env(PERSONAS[alias], homes[alias]),
-                "TERM": "xterm-256color", "RUST_LOG": "debug", "RUSTAIN_CONFIG_DIR": str(config),
+                "TERM": "xterm-256color", "RUST_LOG": "debug",
+                "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(
+                    config, 'admission = "deny"' if alias == "yuki-dev" else 'admission = "allow"'),
                 "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }

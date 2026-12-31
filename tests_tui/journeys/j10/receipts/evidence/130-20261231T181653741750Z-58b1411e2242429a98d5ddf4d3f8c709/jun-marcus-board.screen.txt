@@ -1,0 +1,30 @@
+│ ℹ Peer item inventory · 1 row│                                                                                                  
+│     ● marcus  delivered│                                                                                                        
+│       item ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1 · arrival 1 · task rustain-1798741017715891988-2c57a717d15fa5eb · received · 2│  
+│   replies│                                                                                                                      
+│   ⚠ At least one peer answered over a loopback bind, where every local caller is the same principal — the rows above are that│  
+│   host's items for all local callers, not this caller's alone.│                                                                 
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                 ┌───────────────────────────────────────────────────────────────┐
+                                                                 │Info [93S-gcdY] Sandbox on (Landlock ABI 11): tool commands ca…│
+                                                                 └───────────────────────────────────────────────────────────────┘
+                                                                 ┌───────────────────────────────────────────────────────────────┐
+                                                                 │Info [93S-gcdY] Mouse scroll enabled. Hold Shift to select tex…│
+                                                                 └───────────────────────────────────────────────────────────────┘
+^X s Mission Control                                                                                                              
+ anthropic/claude-sonnet-4-6 │ Normal │ effort default │ Ready │ █ coding                                    Log !1 log: 3 ^X menu
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

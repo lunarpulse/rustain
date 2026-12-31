@@ -1,0 +1,24 @@
+┌Thread · architecture_update──────────────────────────────────────────────────┐
+│  item actions · ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL                          │
+│  architecture_update · peer-tainted                                          │
+│ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL                                           │
+│      Discussed jun: retain queue ownership.                                  │
+│                                                                              │
+│acknowledgement recorded for ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL — receipt onl│
+│y; does not answer or select context                                          │
+│reply recorded for ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL as rr_EsnAGVxZBZECjuZfS│
+│GcSOEg8rL2rgo2l — the asker sees it when they read the thread                 │
+│no new action applied — acknowledgement already recorded for ri_2OF0TMwe2mKu2Y│
+│jnVdyfUhtO-Vw05zQL (receipt only)                                             │
+│item ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL selected as peer context for this dae│
+│mon conversation — clears on /clear or daemon restart; view and acknowledgemen│
+│t do not select it                                                            │
+│  [d] Discuss  [u] Stop using as context                                      │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ ↑11 ↓7 │ Ready                            log: 9
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

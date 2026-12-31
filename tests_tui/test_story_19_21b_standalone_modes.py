@@ -188,7 +188,7 @@ def test_standalone_auto_mode_still_requires_human_send(tmp_path, mode, request)
         config.mkdir()
         (recipient / ".env").write_text("")
         (config / "a2a.json").write_text(json.dumps({"server": {
-            "admission": "allow", "advertised_host": f"127.0.0.1:{observer.port}"}, "agents": {}}))
+            "advertised_host": f"127.0.0.1:{observer.port}"}, "agents": {}}))
         (config / "a2a-interaction.toml").write_text('[interaction.defaults]\nresponse_mode = "notify-and-wait"\nnotification = "immediate"\n')
         (config / "config.toml").write_text("[permissions]\nalways_tools = []\n")
         with socket.socket() as reservation:
@@ -198,7 +198,8 @@ def test_standalone_auto_mode_still_requires_human_send(tmp_path, mode, request)
         log_path = tmp_path / "recipient.log"
         log = resources.enter_context(log_path.open("w"))
         env = {**os.environ, **stub.env("recipient", recipient_home),
-               "RUSTAIN_CONFIG_DIR": str(config), "RUSTAIN_DATA_DIR": str(runtime_root / "recipient")}
+               "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(config, 'admission = "allow"'),
+               "RUSTAIN_DATA_DIR": str(runtime_root / "recipient")}
         process = subprocess.Popen([str(binary), f"--serve-a2a=127.0.0.1:{port}", "daemon", "start", "--foreground"],
                                    cwd=recipient, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         resources.callback(_stop, process)

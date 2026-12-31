@@ -1,0 +1,24 @@
+┌Thread · sent · marcus────────────────────────────────────────────────────────┐
+│  you       ri_k1M63a4XwwST5TkDDavZYuCraJ7Zl8vg                               │
+│      CONSULT-BYTES-19-19                                                     │
+│      snippet before:                                                         │
+│      fn publish() { show_card(); persist_row(); }                            │
+│      snippet after:                                                          │
+│      fn publish() { persist_row(); show_card(); }                            │
+│      error[E0609]: no field `state` on type `Card`                           │
+│      Keep pending   queue ownership; wide: 界界.                             │
+│  marcus    rr_qELaq-OBgRZ7auKg7rqCaI2R07Zqro-i [defer 30m — reported         │
+│expectation]                                                                  │
+│      Busy — defer 30m                                                        │
+│⚠ At least one peer answered over a loopback bind, where every local caller is│
+│the same principal — the rows above are that host's items for all local       │
+│callers, not this caller's alone.                                             │
+│                                                                              │
+│  [f] Follow up  [x] Retract                                                  │
+│  [c] Copy  [/] Search  [v] Rendered  [PgUp/PgDn] Scroll  [Esc] Close         │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X s Mission Control                                                            
+ anthropic/claude-sonnet-4-6 │ Normal │ Ready │ █ coding   Log !1 log: 2 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

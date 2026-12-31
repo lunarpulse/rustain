@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 2,
+      "recorded_at_ms": 1798740467478,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "12209f7b75b6c5a15b0cc5023bffb5e609a597724cb95cf5a5f7d92d26de1823eedd",
+      "task": "rustain-1798740467477973409-c97c6c93d9f9ecbb",
+      "summary": "task dispatched to peer (145 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 3,
+      "recorded_at_ms": 1798740467481,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "12207c270e6c549e4517d8aa1dfdc07e1b23656865fe66fd9c5698f036e74ec82a48",
+      "task": "rustain-1798740467478003004-fcca7778c96b78bf",
+      "summary": "task dispatched to peer (145 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 4,
+      "recorded_at_ms": 1798740467488,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6acf023c308c9189f2",
+      "task": "rustain-1798740467478017180-021a74b575b5ca97",
+      "summary": "task dispatched to peer (145 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 5,
+      "recorded_at_ms": 1798740467493,
+      "direction": "outbound",
+      "kind": "refused",
+      "rail": "a2a",
+      "peer": "1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a047aaf6eb39e8a52",
+      "task": null,
+      "summary": "peer `nina-ux` is configured but its AgentCard is not cached — discovery starts at startup and keeps retrying in the background (after 1 s, backing off to every 60 s, at the configured address only) until the peer answers with a valid card, so it may still be in flight. This send was not queued; send again once the peer is up. If it stays refused, check the peer's address, pin and certificate: roster, pin and local anchor changes need a restart.",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 7,
+      "recorded_at_ms": 1798740467504,
+      "direction": "outbound",
+      "kind": "refused",
+      "rail": "a2a",
+      "peer": "12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6acf023c308c9189f2",
+      "task": "rustain-1798740467478017180-021a74b575b5ca97",
+      "summary": "inbound A2A task acceptance is disabled by policy (`server.admission` = \"deny\"); credential accepted: loopback",
+      "response_clause": null,
+      "notification_clause": null
+    }
+  ]
+}

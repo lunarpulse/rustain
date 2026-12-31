@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 6,
+      "recorded_at_ms": 1798741017746,
+      "direction": "inbound",
+      "kind": "awaiting-approval",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "rustain-1798741017715891988-2c57a717d15fa5eb",
+      "summary": "task parked awaiting operator approval",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 7,
+      "recorded_at_ms": 1798741018902,
+      "direction": "inbound",
+      "kind": "item-received",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1",
+      "summary": "recipient item received",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 8,
+      "recorded_at_ms": 1798741018906,
+      "direction": "inbound",
+      "kind": "accepted",
+      "rail": "a2a",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "rustain-1798741017715891988-2c57a717d15fa5eb",
+      "summary": "task accepted and executing",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 9,
+      "recorded_at_ms": 1798741018909,
+      "direction": "inbound",
+      "kind": "surfaced",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "a2a-in/p-bG9vcGJhY2s/t-cnVzdGFpbi0xNzk4NzQxMDE3NzE1ODkxOTg4LTJjNTdhNzE3ZDE1ZmE1ZWI",
+      "summary": "peer interaction recorded · notification immediate",
+      "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+      "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+    },
+    {
+      "seq": 13,
+      "recorded_at_ms": 1798741025402,
+      "direction": "unknown",
+      "kind": "item-replied",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1",
+      "summary": "reply rr_R4-fC8rxszX4WSw8E0RU5urLPlz1MVAX recorded for item ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1 — its sender sees it when they read the thread",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 14,
+      "recorded_at_ms": 1798741031314,
+      "direction": "unknown",
+      "kind": "item-replied",
+      "peer": "122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b",
+      "task": "ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1",
+      "summary": "reply rr_9eqyIvunbHDfEM8JFFjhFor6KBj6pX-_ recorded for item ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1 — its sender sees it when they read the thread",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 19,
+      "recorded_at_ms": 1798741046266,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "1220530f7da5e9e5efa50af4c6c0c6d876c65c655d8d2950e34ba068c55f274c58f2",
+      "task": "rustain-1798741046266099492-360460859d65ddd1",
+      "summary": "task dispatched to peer (252 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 20,
+      "recorded_at_ms": 1798741046282,
+      "direction": "outbound",
+      "kind": "dispatched",
+      "peer": "1220fde828c7b409c9228484c8efc18d3bf73e30a3e8576b684f18298d5f71682aa1",
+      "task": "rustain-1798741046266143314-25c130270b8df9ff",
+      "summary": "task dispatched to peer (252 bytes)",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 23,
+      "recorded_at_ms": 1798741063602,
+      "direction": "inbound",
+      "kind": "reply-observed",
+      "peer": "1220530f7da5e9e5efa50af4c6c0c6d876c65c655d8d2950e34ba068c55f274c58f2",
+      "task": "rr_cvzWBcIFFicxBWxzq9rg-mCDpYsxYIwZ",
+      "summary": "a peer's reply turn was received by reading its thread",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 24,
+      "recorded_at_ms": 1798741068655,
+      "direction": "inbound",
+      "kind": "reply-observed",
+      "peer": "1220fde828c7b409c9228484c8efc18d3bf73e30a3e8576b684f18298d5f71682aa1",
+      "task": "rr_t4rRDW09ezwAQzCirkZIitY660ugLDEN",
+      "summary": "a peer's reply turn was received by reading its thread",
+      "response_clause": null,
+      "notification_clause": null
+    }
+  ]
+}

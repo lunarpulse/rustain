@@ -88,6 +88,18 @@ def operator_config_copy(source) -> str:
     return str(target)
 
 
+def operator_a2a_profile(source, authority: str) -> str:
+    """Configure listener authority in a private operator-owned coding profile."""
+    config = Path(operator_config_copy(source))
+    profiles = config / "profiles"
+    profiles.mkdir(exist_ok=True)
+    (profiles / "coding.toml").write_text(
+        (PROJECT_ROOT / "profiles/coding.toml").read_text()
+        + "\n[tools.config.a2a_server]\n" + authority + "\n"
+    )
+    return str(config)
+
+
 _DATA_DIRS: dict[Path, tempfile.TemporaryDirectory] = {}
 
 

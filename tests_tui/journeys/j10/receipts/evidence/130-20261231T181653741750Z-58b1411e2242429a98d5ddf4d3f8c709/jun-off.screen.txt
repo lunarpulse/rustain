@@ -1,0 +1,30 @@
+                                                                                                                                  
+[terminal] You:                                                                                                                   
+defaul┌Thread · architecture_update───────────────────────────────────────────────────────────────────────────────────────┐       
+      │  item actions · ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0                                                               │       
+      │  architecture_update                                                                                              │       
+      │      Rationale: Pending consultation responses retain their own queue ownership.                                  │       
+[termi│                                                                                                                   │       
+│ Loca│      Evidence marker: ADR047-LIVE-PUBLISH-AFTER-PERSIST                                                           │       
+│     │                                                                                                                   │       
+│     │  ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 · acknowledged                                                               │       
+      │  rr_cvzWBcIFFicxBWxzq9rg-mCDpYsxYIwZ · you · human-written · answer · ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0         │       
+      │      Discussed jun: retain queue ownership.                                                                       │       
+[termi│                                                                                                                   │       
+explic│acknowledgement recorded for ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 — receipt only; does not answer or select context │       
+      │reply recorded for ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 as rr_cvzWBcIFFicxBWxzq9rg-mCDpYsxYIwZ — the asker sees it w│       
+      │hen they read the thread                                                                                           │       
+      │no new action applied — acknowledgement already recorded for ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 (receipt only)    │       
+[termi│item ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 selected as peer context for this daemon conversation — clears on /clear o│       
+│ Loca│r daemon restart; view and acknowledgement do not select it                                                        │       
+│     │item ri_sVuA2zHxKmZvH6VWt-Qp4gi4-eTZLVL0 removed from this daemon conversation's peer context                      │──────┐
+│     │  [d] Discuss  [u] Use as context                                                                                  │L0 as…│
+      │  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close                                │──────┘
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘──────┐
+│ ⚠ ← inbound ✓ accepted via A2A · peer 122004a153777cbc690bd5eed│Info no new action applied — acknowledgement already recorded …│
+│   rustain-1798741046266099492-360460859d65ddd1 · task accepted └───────────────────────────────────────────────────────────────┘
+^X l Messages                                                                                                                     
+ (daemon) │ attached │ Normal │ ↑11 ↓7 │ Ready                                                                              log: 9
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

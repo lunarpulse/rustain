@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "structural_replay": "append-only, crash-safe, structurally replayable (not payload- or provenance-authenticated)",
+  "attribution": "peer attribution is only as strong as the credential scheme that produced it",
+  "structurally_consistent": true,
+  "divergence": null,
+  "export_path": null,
+  "export_rows": null,
+  "rows": [
+    {
+      "seq": 6,
+      "recorded_at_ms": 1798741160122,
+      "direction": "inbound",
+      "kind": "awaiting-approval",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "rustain-1798741159985093584-41b16cc3efa45ef9",
+      "summary": "task parked awaiting operator approval",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 7,
+      "recorded_at_ms": 1798741164093,
+      "direction": "inbound",
+      "kind": "item-received",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "ri_KqyT_6Rzdxe9c8Jf7URZPBWmjPc4ROTR",
+      "summary": "recipient item received from marcus-arch [agent-composed]",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 8,
+      "recorded_at_ms": 1798741164100,
+      "direction": "inbound",
+      "kind": "accepted",
+      "rail": "a2a",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "rustain-1798741159985093584-41b16cc3efa45ef9",
+      "summary": "task accepted and executing",
+      "response_clause": null,
+      "notification_clause": null
+    },
+    {
+      "seq": 9,
+      "recorded_at_ms": 1798741164108,
+      "direction": "inbound",
+      "kind": "surfaced",
+      "peer": "12208a669b783ff5b8118ed1e174d883840a10151849760e62b65bb66d12116eeb6f",
+      "task": "a2a-in/p-cGVlcjoxMjIwOGE2NjliNzgzZmY1YjgxMThlZDFlMTc0ZDg4Mzg0MGExMDE1MTg0OTc2MGU2MmI2NWJiNjZkMTIxMTZlZWI2Zg/t-cnVzdGFpbi0xNzk4NzQxMTU5OTg1MDkzNTg0LTQxYjE2Y2MzZWZhNDVlZjk",
+      "summary": "peer interaction recorded · notification immediate",
+      "response_clause": "response: notify-and-wait · via individual — a2a-interaction.toml",
+      "notification_clause": "notification: immediate · via individual — a2a-interaction.toml"
+    }
+  ]
+}

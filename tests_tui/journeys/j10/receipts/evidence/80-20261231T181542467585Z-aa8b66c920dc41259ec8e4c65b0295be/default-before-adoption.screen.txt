@@ -1,0 +1,24 @@
+[terminal] Assistant:                                                           
+Discussed jun: retain queue ownership.                                          
+                                                                                
+                                                                                
+                                                                                
+[terminal] You:                                                                 
+default-before-adoption                                                         
+                                                                                
+                                                                                
+                                                                                
+[terminal]                                                                      
+│ Local check completed.                                                        
+│                                                                               
+│                                                                               
+                                                                                
+                                                                                
+│ ⚠ ← inbound ✓ accepted via A2A · peer│        Info Decision waiting — Ctrl+X q
+Info reply recorded for ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL as rr_EsnAGVxZBZECj…
+Info no new action applied — acknowledgement already recorded for ri_2OF0TMwe2m…
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ ↑11 ↓7 │ Ready        ^X d detach log: 9 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

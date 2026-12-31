@@ -1,0 +1,24 @@
+┌ Decision: Recipient draft ───────────────────────────────────────────────────┐
+│Needs you › Recipient draft lena-po | 1 pending                               │
+│story_assignment · lena-po                                                    │
+│Principal:                                                                    │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3          │
+│Peer is waiting for your response.                                            │
+│[w] My own  [n] Decline  [v] View item                                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ (daem │ attached │ Normal │ Ready Needs you (1) ^X q · 1 agent ^X j next log: 3
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

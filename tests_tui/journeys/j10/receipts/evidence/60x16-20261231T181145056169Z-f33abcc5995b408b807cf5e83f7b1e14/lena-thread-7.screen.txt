@@ -1,0 +1,16 @@
+┌Thread · sent · jun-dev───────────────────────────────────┐
+│thread · jun-dev · ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z    │
+│  you       ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z           │
+│      ACT1-STORY-19-21 Story: route ownership through the │
+│      distribution rail. Acceptance: preserve lines; do   │
+│      not auto-ack. Evidence: ACT1-VIEW-SENTINEL.         │
+│                                                          │
+│  [x] Retract                                             │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [E│
+│  sc] Close                                               │
+└──────────────────────────────────────────────────────────┘
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready          Log !1 log: 5
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

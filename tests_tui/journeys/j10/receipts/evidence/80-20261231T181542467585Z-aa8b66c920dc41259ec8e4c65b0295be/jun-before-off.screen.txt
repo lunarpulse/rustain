@@ -1,0 +1,24 @@
+┌Thread · architecture_update──────────────────────────────────────────────────┐
+│  item actions · ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL                          │
+│  architecture_update · peer-tainted                                          │
+│  architecture_update ·                                                       │
+│122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b          │
+│  received thread ·                                                           │
+│122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b ·        │
+│ri_2OF0TMwe2mKu2YjnVdyfUhtO-Vw05zQL                                           │
+│  Context received: 1 text body · 252 bytes                                   │
+│      ADR-047: Peer consultation delivery                                     │
+│      ────────────────────────────────────────────────────────────────────────│
+│                                                                              │
+│      Status: accepted                                                        │
+│                                                                              │
+│      Decision: Persist received peer rows before publishing live cards.      │
+│  [d] Discuss  [u] Stop using as context                                      │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ ↑11 ↓7 │ Ready                            log: 9
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

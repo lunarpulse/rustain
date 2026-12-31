@@ -1,0 +1,16 @@
+│   retrying in the background (after 1 s, backing off to│  
+│   every 60 s, at the configured address only) until the│  
+│   peer answers with a valid card, so it may still be in│  
+│   flight. This send was not queued; send again once the│  
+│   peer is up. If it stays refused, check the peer's│      
+│   address, pin and certificate: roster, pin and local│    
+│   anchor changes need a restart.│                         
+│   ⚠ At least one peer answered over a loopback bind,│     
+│   where every local caller is the same principal — the│   
+│   rows above are that host's items for all local│         
+│   callers, not this caller's alone.│                      
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

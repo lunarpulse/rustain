@@ -1,0 +1,30 @@
+[terminal] ⤷ System:                                                                                                              
+— session start — · Earlier sessions not loaded                                                                                   
+      ┌Thread · consultation──────────────────────────────────────────────────────────────────────────────────────────────┐       
+      │  item actions · ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1                                                               │       
+      │  consultation                                                                                                     │       
+[termi│  consultation · 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b                              │       
+┆  con│  received thread · 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b ·                         │       
+┆  CON│ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1                                                                                │       
+┆  sni│  Context received: 1 text body · 232 bytes                                                                        │       
+┆  fn │      CONSULT-BYTES-19-19                                                                                          │       
+┆  sni│      snippet before:                                                                                              │       
+┆  fn │      fn publish() { show_card(); persist_row(); }                                                                 │       
+┆  err│      snippet after:                                                                                               │       
+┆  Kee│      fn publish() { persist_row(); show_card(); }                                                                 │       
+┆  res│      error[E0609]: no field `state` on type `Card`                                                                │       
+┆  not│      Keep pending   queue ownership; wide: 界界.                                                                  │       
+      │  ri_nP8nTf0cLo0M9nUrNcSS4KZyA54VJ6L1 · received                                                                   │       
+      │                                                                                                                   │       
+[termi│                                                                                                                   │       
+[await│                                                                                                                   │       
+      │  [r] Respond  [b] Busy — defer 30m  [u] Use as context                                                            │       
+      │  [Tab] Response  [c] Copy  [/] Search  [v] Rendered  [PgUp/PgDn] Scroll  [Esc] Close                              │       
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘──────┐
+│ ⚠ ← inbound ✓ accepted via A2A · peer 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8│Info Decision waiting — Ctrl+X q│
+│   rustain-1798741017715891988-2c57a717d15fa5eb · task accepted and executing│                 └────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                                                                  
+ (daemon) │ attached │ Normal │ Ready                                                Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

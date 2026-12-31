@@ -1,0 +1,30 @@
+                                                                                                                                  
+                                                                                                                                  
+      ┌Thread · architecture_update───────────────────────────────────────────────────────────────────────────────────────┐       
+[termi│  item actions · ri_TMCDgZjfNtyuLxsrDVR3BAY9rABrwXil                                                               │       
+┆  arc│  architecture_update                                                                                              │       
+┆  # A│  architecture_update · 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b                       │       
+┆     │  received thread · 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8172be68acc0b ·                         │       
+┆  Sta│ri_TMCDgZjfNtyuLxsrDVR3BAY9rABrwXil                                                                                │       
+┆     │  Context received: 1 text body · 252 bytes                                                                        │       
+┆  Dec│      # ADR-047: Peer consultation delivery                                                                        │       
+┆     │                                                                                                                   │       
+┆  Rat│      Status: accepted                                                                                             │       
+┆     │                                                                                                                   │       
+┆  Evi│      Decision: Persist received peer rows before publishing live cards.                                           │       
+┆  res│                                                                                                                   │       
+┆  not│      Rationale: Pending consultation responses retain their own queue ownership.                                  │       
+      │                                                                                                                   │       
+      │      Evidence marker: ADR047-LIVE-PUBLISH-AFTER-PERSIST                                                           │       
+[termi│  ri_TMCDgZjfNtyuLxsrDVR3BAY9rABrwXil · received                                                                   │       
+[await│                                                                                                                   │       
+      │  [d] Discuss  [a] Acknowledge  [u] Use as context                                                                 │       
+      │  [Tab] Response  [c] Copy  [/] Search  [v] Rendered  [PgUp/PgDn] Scroll  [Esc] Close                              │       
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘──────┐
+│ ⚠ ← inbound ✓ accepted via A2A · peer 122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea8│Info Decision waiting — Ctrl+X q│
+│   rustain-1798741046266143314-25c130270b8df9ff · task accepted and executing│                 └────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                                                                  
+ (daemon) │ attached │ Normal │ Ready                                                Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
