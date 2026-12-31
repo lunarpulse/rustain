@@ -32,6 +32,8 @@ jobs:
   lint:
     name: Lint (fmt, clippy, script controls)
     runs-on: ubuntu-latest
+    # A hang would otherwise hold the runner for the six-hour default.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # Compile headroom on the 16 GiB runner. No-op outside GitHub Actions: the local gate
@@ -118,6 +120,7 @@ jobs:
   test:
     name: Test (default suite)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
@@ -174,6 +177,7 @@ jobs:
   shipped:
     name: Test (shipped feature set)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
@@ -209,6 +213,7 @@ jobs:
   tui-tests:
     name: Python TUI Tests (core lane)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1

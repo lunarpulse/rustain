@@ -25,6 +25,7 @@ jobs:
   default-off:
     name: Default-off Features
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
