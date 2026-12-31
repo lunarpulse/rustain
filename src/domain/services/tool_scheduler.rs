@@ -491,6 +491,18 @@ impl ToolScheduler {
         };
         self.emit(&conversation_id, &call);
 
+        // Story 26.11: a call the host refuses by its route alone is never offered to anyone.
+        if let Some(error) = self.tools.refusal_before_approval(&req.tool_name, route) {
+            return self.terminal(
+                &conversation_id,
+                ToolCall::Error {
+                    id,
+                    request: req,
+                    error,
+                },
+            );
+        }
+
         // Phase 3: Permission chain check
         let plan_file = tokio::select! {
             file = self.plan_file.read() => file.clone(),

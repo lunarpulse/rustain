@@ -104,10 +104,11 @@ fn decidable(record: &PendingRecord, scope: Option<&RoomScope>, session: Option<
         } => {
             same_session(conversation_id) && scope.is_none_or(|scope| scope.principal == *principal)
         }
-        ApprovalSource::ForegroundTurn { conversation_id }
-        | ApprovalSource::ForegroundSubagent {
-            conversation_id, ..
-        } => same_session(conversation_id),
+        // A child's call (and the launch of one) is the local writer's alone: no room's word
+        // decides it (Story 26.11).
+        ApprovalSource::ForegroundTurn { conversation_id } if record.request.tool != "task" => {
+            same_session(conversation_id)
+        }
         _ => false,
     }
 }

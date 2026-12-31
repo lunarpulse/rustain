@@ -51,6 +51,10 @@ struct Counts {
     by_parent: HashMap<String, usize>,
 }
 
+/// The wake an idle waiter sleeps on.
+#[derive(Default)]
+struct IdleWake(tokio::sync::Notify);
+
 type CountsGuard<'a> = std::sync::MutexGuard<'a, Counts>; // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: guard of `counts`, never held across an await. Story 23.7 AC7.
 
 /// Shared live-attempt counters. Cheap to share through an `Arc`.
@@ -58,6 +62,7 @@ pub struct LiveChildLimiter {
     global: usize,
     per_parent: usize,
     counts: std::sync::Mutex<Counts>, // CONFORMANCE_EXCEPTION_STD_SYNC_LOCK: check-and-increment never awaits and the permit's Drop releases synchronously. Story 23.7 AC7.
+    idle: IdleWake,
 }
 
 impl LiveChildLimiter {
@@ -66,7 +71,22 @@ impl LiveChildLimiter {
             global,
             per_parent,
             counts: Default::default(),
+            idle: IdleWake::default(),
         })
+    }
+
+    /// Resolve once no attempt holds a slot (Story 26.11: a stop joins what it cancelled).
+    pub async fn idle(&self) {
+        loop {
+            let woken = self.idle.0.notified();
+            tokio::pin!(woken);
+            // Register before the check, so a release between them is not lost.
+            woken.as_mut().enable();
+            if self.live() == 0 {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Reserve one global and one per-parent slot, or refuse. Zero denies.
@@ -114,6 +134,9 @@ impl LiveChildLimiter {
             if *under_parent == 0 {
                 counts.by_parent.remove(parent);
             }
+        }
+        if counts.live == 0 {
+            self.idle.0.notify_waiters();
         }
     }
 }

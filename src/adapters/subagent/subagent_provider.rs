@@ -448,6 +448,10 @@ pub struct SubagentProvider {
     /// Story 27.2: the supervisor of owned background children. Absent unless the
     /// composition passes an explicit policy; no composition does in slice 1.
     owned: Option<Arc<OwnerTasks>>,
+    /// Story 26.11: the host's decision on every launch. Present only in a host whose turns
+    /// are not all an operator's (the daemon). Such a provider also offers only the plain
+    /// foreground `task`: a description and a prompt.
+    launch_gate: Option<Arc<dyn crate::domain::ports::LaunchGate>>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -715,9 +719,29 @@ impl SubagentProvider {
             isolated_direct_refused: false,
             child_accounting: false,
             owned: None,
+            launch_gate: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Story 26.11: bind the host's launch gate. A gated provider offers only the plain
+    /// foreground `task` and asks the gate before it starts any child.
+    #[must_use]
+    pub fn with_launch_gate(mut self, gate: Arc<dyn crate::domain::ports::LaunchGate>) -> Self {
+        self.launch_gate = Some(gate);
+        self
+    }
+
+    /// The gate this provider asks, when the host bound one.
+    pub fn launch_gate(&self) -> Option<&Arc<dyn crate::domain::ports::LaunchGate>> {
+        self.launch_gate.as_ref()
+    }
+
+    /// Story 26.11: wait until every child this provider's runner started has released its
+    /// slot. Called after the cancellation of a turn or of the daemon.
+    pub async fn drain(&self) {
+        self.runner.drain().await;
     }
 
     /// Story 23.6: the operator-owned role map and routes, fixed for the
@@ -963,11 +987,23 @@ impl CapabilityProvider for SubagentProvider {
                 // Only a session whose operator opted in to background tasks is told of them.
                 description: if self.owned.is_some() {
                     super::owned_profile::task_description()
+                } else if self.launch_gate.is_some() {
+                    "Run one foreground worker on a self-contained job and return its final result text (bounded 8 KB tail). The operator approves each launch.".into()
                 } else {
                     "Dispatch an isolated subagent task and return the final result text (bounded 8 KB tail).".into()
                 },
                 input_schema: if self.owned.is_some() {
                     super::owned_profile::task_schema()
+                } else if self.launch_gate.is_some() {
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "description": { "type": "string", "description": "Short description of the task" },
+                            "prompt": { "type": "string", "description": "Full prompt to send to the worker" }
+                        },
+                        "required": ["description", "prompt"],
+                        "additionalProperties": false
+                    })
                 } else {
                     serde_json::json!({
                         "type": "object",
@@ -1913,6 +1949,15 @@ impl SubagentProvider {
             Err(refusal) => return Ok(refusal),
         };
 
+        // Story 26.11: the host's last word, immediately before anything starts. The claim
+        // lives until the child has settled (or this call is dropped).
+        let claim = match self.admit_start().await {
+            Ok(claim) => claim,
+            Err(refusal) => return Ok(refusal),
+        };
+        // The host's stop cancels this child too, not only the turn that asked for it.
+        let cancel = claim.bind(cancel);
+
         // 7. Launch
         let attempt = AgentId::new();
         #[cfg(feature = "session-visit")]
@@ -2074,6 +2119,23 @@ impl SubagentProvider {
             is_error,
             images: Vec::new(),
         })
+    }
+
+    /// Ask the host's gate at [`LaunchStage::BeforeStart`](crate::domain::ports::LaunchStage).
+    /// A gated provider reached without the call's facts is refused: the route is unknown.
+    async fn admit_start(&self) -> Result<crate::domain::ports::LaunchClaim, ToolResult> {
+        use crate::domain::ports::{LAUNCH_FACTS, LaunchClaim, LaunchStage};
+        let Some(gate) = &self.launch_gate else {
+            return Ok(LaunchClaim::none());
+        };
+        let Ok(facts) = LAUNCH_FACTS.try_with(Clone::clone) else {
+            return Err(launch_refused(
+                "the turn that made this call could not be identified",
+            ));
+        };
+        gate.admit(&facts, LaunchStage::BeforeStart)
+            .await
+            .map_err(|refusal| launch_refused(refusal.0))
     }
 
     async fn invoke_read_task_output(

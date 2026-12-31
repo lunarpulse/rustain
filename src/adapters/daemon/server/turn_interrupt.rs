@@ -1043,6 +1043,9 @@ impl AttachServer {
                         self.note_unproved_cleanup(generation.0);
                         tracing::warn!(survivors, "a cancelled command's process group could not be proved gone");
                     }
+                    // A delegated child the turn left running is cancelled with it: wait until
+                    // it has settled, so no request, effect or slot of it outlives the stop.
+                    self.core.settle_delegated(std::time::Duration::from_secs(10)).await;
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;
                     self.settle_offloads().await;

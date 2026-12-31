@@ -1281,6 +1281,10 @@ impl SubagentRunner for InProcessSubagentRunner {
             let _ = ack.send(());
         }
     }
+
+    async fn drain(&self) {
+        self.live_children.idle().await;
+    }
 }
 
 /// An admitted external agent: its validated profile and the sandbox that will confine it.

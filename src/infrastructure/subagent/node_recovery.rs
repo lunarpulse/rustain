@@ -224,7 +224,43 @@ enum AliasLink {
 
 pub struct NodeRecovery;
 
+/// The label a foreground child's node carries (the in-process runner's).
+const FOREGROUND_CHILD_LABEL: &str = "in-process";
+
 impl NodeRecovery {
+    /// Story 26.11: a host that never resumes foreground children settles the ones a restart
+    /// lost. An attempt that was running or waiting when the process ended has no live handle,
+    /// mailbox, approval or model continuation any more; leaving it `Suspended` would offer a
+    /// resume nothing can honour. It is cancelled (journaled, never started again) and its id
+    /// is returned for the host to say so. A durably parked fork-join spoke is a different
+    /// thing and is left to whoever resumes it; so is every attempt that already finished.
+    pub async fn settle_lost_foreground(tree: &NodeTree, report: &RecoveryReport) -> Vec<AgentId> {
+        let parked: std::collections::HashSet<&AgentId> =
+            report.parked.iter().map(|park| &park.node).collect();
+        let lost: Vec<AgentId> = tree
+            .list()
+            .await
+            .into_iter()
+            .filter(|entry| {
+                entry.current_status == NodeState::Suspended
+                    && entry.subagent_type == FOREGROUND_CHILD_LABEL
+                    && report.suspended.contains(&entry.agent_id)
+                    && !parked.contains(&entry.agent_id)
+            })
+            .map(|entry| entry.agent_id)
+            .collect();
+        let mut settled = Vec::with_capacity(lost.len());
+        for id in lost {
+            match tree.try_set_state(&id, NodeState::Cancelled).await {
+                Ok(()) => settled.push(id),
+                Err(error) => {
+                    tracing::warn!(%error, "an interrupted foreground child could not be settled");
+                }
+            }
+        }
+        settled
+    }
+
     /// Reconcile the latest checkpoint for each node while the daemon singleton
     /// is held. A durable `Running` state becomes `Suspended` exactly once.
     pub async fn reconcile(

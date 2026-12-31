@@ -2702,79 +2702,13 @@ pub async fn run() -> Result<()> {
                 .expect("SubagentSpool creation failed"),
             );
 
-            // Minimal ProviderInfoPort wrapper for SubagentProvider
-            struct StartupProviderInfo {
-                router: Arc<crate::adapters::provider::ProviderRouter>,
-                registry: Arc<crate::adapters::provider::ProviderRegistry>,
-            }
-            impl crate::domain::ports::ProviderInfoPort for StartupProviderInfo {
-                fn active_delegate_id(&self) -> String {
-                    self.router.active_delegate_id()
-                }
-                fn get_model(
-                    &self,
-                    provider_id: &str,
-                    model_id: &str,
-                ) -> Option<crate::domain::models::provider::ModelDescriptor> {
-                    self.registry.get_model(provider_id, model_id)
-                }
-                fn get_model_provider(
-                    &self,
-                    model_id: &str,
-                    prefer: Option<&str>,
-                ) -> Option<String> {
-                    self.registry.get_model_provider(model_id, prefer)
-                }
-                fn list_providers(
-                    &self,
-                ) -> Vec<crate::domain::models::provider::ProviderDescriptor> {
-                    self.registry.list_providers()
-                }
-                fn list_models_by_provider(
-                    &self,
-                    provider_id: &str,
-                ) -> Vec<crate::domain::models::provider::ModelDescriptor> {
-                    self.registry.list_models_by_provider(provider_id)
-                }
-                fn list_locked_providers(
-                    &self,
-                ) -> Vec<crate::domain::models::provider::LockedProvider> {
-                    self.registry.list_locked()
-                }
-                fn discovery_status(
-                    &self,
-                    provider_id: &str,
-                ) -> Option<crate::domain::models::provider::DiscoveryStatus> {
-                    self.registry.discovery_status(provider_id)
-                }
-                fn sign_in_hint(&self, provider_id: &str) -> Option<String> {
-                    self.registry.sign_in_hint(provider_id)
-                }
-                fn get_provider(
-                    &self,
-                    provider_id: &str,
-                ) -> Option<Arc<dyn crate::domain::ports::StreamingProvider>> {
-                    self.router.get_provider(provider_id)
-                }
-                fn set_active_provider(
-                    &self,
-                    provider_id: &str,
-                ) -> Result<(), crate::domain::errors::ProviderError> {
-                    self.router.set_active(provider_id)
-                }
-                fn now_unix(&self) -> i64 {
-                    crate::infrastructure::clock_util::now_unix()
-                }
-                fn today_start_unix_ms(&self) -> i64 {
-                    crate::infrastructure::clock_util::today_start_unix_ms()
-                }
-            }
-
-            let model_router: Arc<dyn crate::domain::ports::ProviderInfoPort> =
-                Arc::new(StartupProviderInfo {
-                    router: router.clone(),
-                    registry: provider_registry.clone(),
-                });
+            // The model-info adapter of the live provider layer, shared with the daemon.
+            let model_router: Arc<dyn crate::domain::ports::ProviderInfoPort> = Arc::new(
+                crate::infrastructure::composition::foreground_children::ModelInfo::new(
+                    router.clone(),
+                    provider_registry.clone(),
+                ),
+            );
 
             // ToolScheduler for the runner (child body is v0 no-op; scheduler unused until 10.7)
             let subagent_scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
@@ -3000,23 +2934,31 @@ pub async fn run() -> Result<()> {
                     artifact_host.clone(),
                 ),
             );
-            let runner = crate::adapters::subagent::InProcessSubagentRunner::new(
-                router.clone() as Arc<dyn crate::domain::ports::StreamingProvider>,
-                tools_storage.clone(),
-                security.clone(),
-                _tools_direct.clone(),
-                approval_runtime.clone(),
-                subagent_scheduler,
-                event_bus.clone(),
-                subagent_registry.clone(),
-                sandbox_policy_ref.clone(),
-                spool.clone(),
-                authority_provider.clone(),
-                root_authority.clone(),
-            )
-            .with_isolation(workspace_path.clone(), isolation_provider, tools_factory)
-            .with_ledger(usage_ledger.clone())
-            .with_effort_config(Arc::new(app_config.clone()));
+            let runner =
+                crate::infrastructure::composition::foreground_children::foreground_runner(
+                    crate::infrastructure::composition::foreground_children::RunnerParts {
+                        provider: router.clone()
+                            as Arc<dyn crate::domain::ports::StreamingProvider>,
+                        storage: tools_storage.clone(),
+                        security: security.clone(),
+                        child_tools: _tools_direct.clone(),
+                        approval: approval_runtime.clone(),
+                        scheduler: subagent_scheduler,
+                        event_bus: event_bus.clone(),
+                        registry: subagent_registry.clone(),
+                        parent_sandbox: sandbox_policy_ref.clone(),
+                        spool: spool.clone(),
+                        authority: authority_provider.clone(),
+                        root_authority: root_authority.clone(),
+                        ledger: usage_ledger.clone(),
+                    },
+                    &app_config,
+                )
+                .with_isolation(
+                    workspace_path.clone(),
+                    isolation_provider,
+                    tools_factory,
+                );
             // Story 24.5: the operator's external ACP agents, only when they registered some.
             // Their peers run under the session sandbox's limits and never see the workspace
             // except through the broker.
@@ -3036,20 +2978,11 @@ pub async fn run() -> Result<()> {
                 None => runner,
             };
             // Story 23.7 (AC5): per-child allowances apply only when configured.
-            let child_budget = crate::infrastructure::subagent::ChildBudgetPolicy::new(
-                app_config.subagents.child_token_limit,
-                app_config.subagents.child_cost_limit_micros,
-                app_config.pricing.clone(),
-            );
-            let child_accounting = child_budget.is_some();
-            let runner = match child_budget {
-                Some(policy) => runner.with_child_budget(policy),
-                None => runner,
-            };
-            let runner = match app_config.subagents.child_time_limit_secs {
-                Some(secs) => runner.with_child_time_limit(std::time::Duration::from_secs(secs)),
-                None => runner,
-            };
+            let (runner, child_accounting) =
+                crate::infrastructure::composition::foreground_children::with_configured_limits(
+                    runner,
+                    &app_config,
+                );
             // Story 23.8: child attempts record spans through the same (stateless)
             // recorder the foreground turn uses, only when capture is on.
             let runner = if record_local_traces {
@@ -3167,19 +3100,16 @@ pub async fn run() -> Result<()> {
             // Story 23.6: the provider reads the live trusted snapshot per
             // launch (a /config reload applies to children launched after it),
             // and also resolves fork/join spoke routes for the executor.
-            let subagent_provider = crate::adapters::subagent::SubagentProvider::new(
-                runner.clone(),
-                subagent_registry.clone(),
-                agent_registry,
-                model_router,
-                spool.clone(),
-            )
-            .with_live_failover(app_config_swap.clone());
-            let subagent_provider = if child_accounting {
-                subagent_provider.with_child_accounting()
-            } else {
-                subagent_provider
-            };
+            let subagent_provider =
+                crate::infrastructure::composition::foreground_children::foreground_provider(
+                    runner.clone(),
+                    subagent_registry.clone(),
+                    agent_registry,
+                    model_router,
+                    spool.clone(),
+                    app_config_swap.clone(),
+                    child_accounting,
+                );
             let subagent_provider = if worktree_selected {
                 subagent_provider.refusing_isolated_direct_tasks()
             } else {

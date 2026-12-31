@@ -377,6 +377,7 @@ pub(super) async fn graceful_shutdown(
     tokio::join!(
         flush,
         rt.core.shutdown_mcp(DAEMON_MCP_REAP_BOUND),
+        rt.core.shutdown_delegated(DAEMON_MCP_REAP_BOUND),
         stop_scheduler
     );
 

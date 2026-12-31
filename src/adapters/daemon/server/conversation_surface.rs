@@ -89,6 +89,12 @@ fn intent_words(intent: &DeliveryIntent) -> &'static str {
 }
 
 impl AttachServer {
+    /// Whether a trusted-local read-write connection is attached and able to answer cards
+    /// right now: the writer a launch needs for its one-call approval (Story 26.11).
+    pub async fn approval_writer_attached(&self) -> bool {
+        self.registry.lock().await.approval_writer().is_some()
+    }
+
     /// Whether connection `conn_id` holds the writer lease *now*: it is the most recently
     /// granted writer and has not left. Asked again at the moment a decision commits, so a
     /// writer that was evicted or replaced while its decision waited decides nothing.

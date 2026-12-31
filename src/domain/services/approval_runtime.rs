@@ -293,18 +293,16 @@ pub struct GuestView {
     pub eligible: bool,
 }
 
-/// Whether a guest may decide `review`: an ordinary call of the operator's own turn (or its
-/// subagent), by risk. Elevated and blocked calls, sender consent and every other party's
-/// call are counts only. This one predicate is asked at the offer and again, with the
-/// record's own restriction, inside [`ApprovalRuntime::resolve_guarded`].
+/// Whether a guest may decide `review`: an ordinary call of the operator's own turn, by risk.
+/// Elevated and blocked calls, sender consent and every other party's call are counts only,
+/// and so is a child agent's (Story 26.11). This one predicate is asked
+/// at the offer and again, with the record's own restriction, inside
+/// [`ApprovalRuntime::resolve_guarded`].
 #[must_use]
 pub fn guest_eligible(review: &PendingReview) -> bool {
     matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard)
         && !is_sender_consent(&review.tool, &review.source)
-        && matches!(
-            review.source,
-            ApprovalSource::ForegroundTurn { .. } | ApprovalSource::ForegroundSubagent { .. }
-        )
+        && matches!(review.source, ApprovalSource::ForegroundTurn { .. })
 }
 
 /// Pub/sub runtime for tool-call approvals.
@@ -532,13 +530,16 @@ impl ApprovalRuntime {
         let restricted = tainted || (source.from_other_party() && !source.is_operators_own_wake());
         // Unattended work (a cron or channel turn) is answered by no standing grant either, nor
         // is a child where the host keeps children from them; neither loses the subagent policy.
+        // Story 26.11: in such a host the launch itself (`task`) is the same: approving it
+        // approves one launch, never the tool for good, and not the child's contents.
         let unattended = unattended
             || (!self.children_ride_grants
-                && matches!(
-                    source,
-                    ApprovalSource::ForegroundSubagent { .. }
-                        | ApprovalSource::BackgroundAgent { .. }
-                ));
+                && (tool == "task"
+                    || matches!(
+                        source,
+                        ApprovalSource::ForegroundSubagent { .. }
+                            | ApprovalSource::BackgroundAgent { .. }
+                    )));
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).

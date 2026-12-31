@@ -53,6 +53,21 @@ use crate::infrastructure::telemetry::ActiveRatioWindow;
 pub type TurnRuntimeFactory =
     Box<dyn Fn() -> Result<Arc<DaemonTurnRuntime>, AdapterCompositionError> + Send + Sync>;
 
+/// What a host adds around the one lazy runtime build and around the runtime's end (Story
+/// 26.11): async preparation before the first build, the async steps that need the built
+/// runtime, and the settling of delegated work after a cancelled turn or at shutdown.
+#[async_trait::async_trait]
+pub trait RuntimeLifecycle: Send + Sync {
+    /// Before the factory runs, once. Fallible work reports and degrades; it never panics.
+    async fn prepare(&self);
+    /// After the factory built `runtime`, before anything can use it.
+    async fn finish(&self, runtime: &DaemonTurnRuntime);
+    /// A cancelled turn has been joined: wait until everything it delegated has settled.
+    async fn settle_turn(&self);
+    /// The daemon stops: close admission, cancel what was admitted and wait for it.
+    async fn shutdown(&self);
+}
+
 /// The daemon's composed core: eager light parts + a lazily-built live runtime.
 ///
 /// Constructed by `composition::build_daemon_core`. The single
@@ -96,6 +111,8 @@ pub struct DaemonCore {
     /// Story C-3 (AD-3) — the gate between "start MCP children on first
     /// activity" and "shutdown reaps them"; shared with the factory.
     mcp_admission: Arc<McpAdmission>,
+    /// Story 26.11: the host's steps around the runtime build and its delegated work.
+    lifecycle: Option<Arc<dyn RuntimeLifecycle>>,
 }
 
 impl DaemonCore {
@@ -126,6 +143,35 @@ impl DaemonCore {
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
             mcp_admission: Arc::new(McpAdmission::default()),
+            lifecycle: None,
+        }
+    }
+
+    /// Bind the host's lifecycle steps (Story 26.11). Absent, the core is exactly as before.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<dyn RuntimeLifecycle>) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// A cancelled turn was joined: wait, within `bound`, for the work it delegated to settle.
+    pub async fn settle_delegated(&self, bound: std::time::Duration) {
+        if let Some(lifecycle) = &self.lifecycle
+            && tokio::time::timeout(bound, lifecycle.settle_turn())
+                .await
+                .is_err()
+        {
+            tracing::warn!("delegated work did not settle within {bound:?} of the stop");
+        }
+    }
+
+    /// The daemon stops: close delegation, cancel what it admitted, wait for it within `bound`.
+    pub async fn shutdown_delegated(&self, bound: std::time::Duration) {
+        if let Some(lifecycle) = &self.lifecycle
+            && tokio::time::timeout(bound, lifecycle.shutdown())
+                .await
+                .is_err()
+        {
+            tracing::warn!("delegated work did not settle within {bound:?} of the daemon stop");
         }
     }
 
@@ -149,8 +195,15 @@ impl DaemonCore {
             .get_or_try_init(|| {
                 let count = self.build_count.clone();
                 let factory = &self.factory;
+                let lifecycle = self.lifecycle.clone();
                 async move {
+                    if let Some(lifecycle) = &lifecycle {
+                        lifecycle.prepare().await;
+                    }
                     let result = factory()?;
+                    if let Some(lifecycle) = &lifecycle {
+                        lifecycle.finish(&result).await;
+                    }
                     count.fetch_add(1, Ordering::SeqCst);
                     Ok(result)
                 }

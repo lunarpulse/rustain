@@ -221,6 +221,17 @@ pub trait ToolSetPort: Send + Sync {
             .unwrap_or(false)
     }
 
+    /// Story 26.11: a reason this call may not start at all, known from its route alone. Asked
+    /// before the permission chain raises any approval, so a launch no one may make is never
+    /// offered to the operator. `None` for every tool of a host without a launch gate.
+    fn refusal_before_approval(
+        &self,
+        _tool_name: &str,
+        _route: Option<crate::domain::models::turn::TurnRoute>,
+    ) -> Option<String> {
+        None
+    }
+
     async fn set_execution_context(
         &self,
         _conversation_id: String,
