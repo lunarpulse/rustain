@@ -678,6 +678,17 @@ fn room_sheet(
                 ),
             });
         }
+        if let Some(picker) = &door.picker {
+            body.push(String::new());
+            // The viewport follows the picker's cursor, not the member that was selected: the
+            // operator must see where a pick and an invite go.
+            for (index, row) in picker.rows(keys).iter().enumerate() {
+                if index == picker.focus_row() {
+                    focus = Some(body.len());
+                }
+                body.extend(wrap(row, width));
+            }
+        }
         body.push(String::new());
     }
     // What a key could not do is read first, above the record.
@@ -883,6 +894,8 @@ fn room_rail(door: &RoomDoor, view: &RoomView, keys: &KeyHints, read_only: bool)
     if !read_only && door.members_open {
         if invite_again(view, door.selected).is_some() {
             actions.push((RoomCmd::Invite, "Invite again"));
+        } else if lifecycle::you_create(view) {
+            actions.push((RoomCmd::Invite, "Invite"));
         }
         if lifecycle::manager(view) && removable(view, door.selected).is_some() {
             actions.push((RoomCmd::Remove, "Remove"));

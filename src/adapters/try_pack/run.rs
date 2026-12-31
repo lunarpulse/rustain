@@ -716,6 +716,9 @@ mod live {
         child: Child,
         /// Set once the child was reaped, with how it ended.
         exit: Option<String>,
+        /// This run stopped the daemon on purpose ([`OwnedRun::stop_actor`]): its ending is
+        /// not a reason for the run to stop.
+        retired: bool,
     }
 
     impl RunActor {
@@ -769,6 +772,24 @@ mod live {
                 self.finish();
             }
             self.exit.clone()
+        }
+
+        /// Stop this daemon on purpose, and only if it is still the one this run started and
+        /// still running: one that ended before this call ended on its own (a crash), which is
+        /// never passed off as the stop a script asked for.
+        ///
+        /// # Errors
+        /// The daemon had already ended, and how.
+        fn retire(&mut self) -> Result<(), String> {
+            if let Some(status) = self.reap() {
+                return Err(format!(
+                    "the rustain of {} ended on its own ({status}) before it was stopped",
+                    self.name()
+                ));
+            }
+            self.finish();
+            self.retired = true;
+            Ok(())
         }
 
         /// Kill the group and reap the leader. A child that is gone (reaped behind this
@@ -846,6 +867,7 @@ mod live {
             home,
             child,
             exit: None,
+            retired: false,
         })
     }
 
@@ -1284,13 +1306,19 @@ mod live {
         }
 
         /// Start one more actor after the run is up (an actor that joins late, such as a
-        /// stranger): its own home, `seed` into its workspace, its own daemon joined to the
-        /// run, and ready. Nothing else of the run changes.
+        /// stranger or a fourth room member): its own home, `seed` into its workspace,
+        /// `config` (paths under its own configuration directory) before its daemon starts,
+        /// its own daemon joined to the run, and ready. Nothing else of the run changes.
         ///
         /// # Errors
         /// The name is not valid or is taken, or a step failed; what this call made is
         /// stopped, and the run goes on without it.
-        pub async fn add_actor(&mut self, name: &str, seed: &[SeedFile]) -> Result<(), RunRefusal> {
+        pub async fn add_actor(
+            &mut self,
+            name: &str,
+            seed: &[SeedFile],
+            config: &[(PathBuf, String)],
+        ) -> Result<(), RunRefusal> {
             let invalid = |reason: &str| Err(RunRefusal::Spec(reason.to_owned()));
             if !valid_name(name) {
                 return invalid("an actor name is one to eight lowercase letters or digits");
@@ -1312,6 +1340,10 @@ mod live {
                 .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
             for file in seed {
                 write_seed(&home, file)
+                    .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
+            }
+            for (path, contents) in config {
+                write_config(&home, path, contents)
                     .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
             }
             let key = endpoint_bytes(&home.data_dir)
@@ -1389,6 +1421,9 @@ mod live {
         pub async fn wait_for_stop(&mut self) -> Stop {
             loop {
                 for actor in &mut self.parts.actors {
+                    if actor.retired {
+                        continue;
+                    }
                     if let Some(status) = actor.reap() {
                         return Stop::ActorExited {
                             actor: actor.name().to_owned(),
@@ -1401,6 +1436,24 @@ mod live {
                     () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
+        }
+
+        /// End one actor's daemon now, as a person closing their machine does: its process
+        /// group is killed and reaped, the run goes on without it, and its ending is no reason
+        /// for the run to stop. The actor stays in the run (its home, its identity).
+        ///
+        /// # Errors
+        /// The actor is not part of this run.
+        pub fn stop_actor(&mut self, name: &str) -> Result<(), RunRefusal> {
+            let actor = self
+                .parts
+                .actors
+                .iter_mut()
+                .find(|actor| actor.name() == name)
+                .ok_or_else(|| {
+                    RunRefusal::Spec("the actor to stop is not part of this run".to_owned())
+                })?;
+            actor.retire().map_err(RunRefusal::Spec)
         }
 
         /// Cut the closed relay: its listeners close and every session through it ends.
@@ -1498,6 +1551,32 @@ mod live {
         }
 
         #[test]
+        fn a_daemon_that_ended_by_itself_is_not_a_stop_and_a_running_one_is_stopped() {
+            let root = root();
+            let actors = root.path().join("a");
+            private_dir(&actors).expect("dir");
+            let actor = |name: &str, command: &str, args: &[&str]| RunActor {
+                home: ActorHome::create(&actors, name).expect("home"),
+                child: Command::new(command).args(args).spawn().expect("spawn"),
+                exit: None,
+                retired: false,
+            };
+            // It crashed (here: ended) before the script's stop: that is an error, never a
+            // retirement, and the run's wait for a stop would still see it.
+            let mut crashed = actor("crashed", "true", &[]);
+            wait_for_exit(crashed.pid());
+            let why = crashed.retire().expect_err("a crash is not a stop");
+            assert!(why.contains("ended on its own"), "{why}");
+            assert!(!crashed.retired);
+            // A daemon still running is stopped, and its ending is then no reason to stop.
+            let mut running = actor("running", "sleep", &["30"]);
+            running.retire().expect("a running daemon is stopped");
+            assert!(running.retired);
+            assert!(running.exit.is_some());
+            assert_eq!(child_state(running.pid()), ChildState::Gone);
+        }
+
+        #[test]
         fn a_child_is_running_then_exited_then_gone_and_gone_is_never_signalled() {
             let mut child = Command::new("sleep").arg("30").spawn().expect("sleep");
             let pid = child.id();
@@ -1522,6 +1601,7 @@ mod live {
                 home: ActorHome::create(&actors, "hq").expect("home"),
                 child: quick,
                 exit: None,
+                retired: false,
             };
             actor.finish();
             assert!(

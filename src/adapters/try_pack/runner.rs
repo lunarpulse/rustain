@@ -56,17 +56,19 @@ const FIXTURES: [(&str, &str); 2] = [
     ),
 ];
 /// The peer roster that asks for the listener, so each daemon binds its endpoint at start.
-const ROSTER: &str = "{\"listen\":true,\"agents\":{}}\n";
+/// What the queue shows when a card waits to be opened: text the runner looks for.
+pub(super) const OPEN_ROW: &str = "[Enter] Open";
+pub(super) const ROSTER: &str = "{\"listen\":true,\"agents\":{}}\n";
 /// The most relay lines kept: the sink must never block, and a count is enough past this.
 const MAX_RELAY_LINES: usize = 256;
 /// How long a decision is retried while the 500 ms guard has not passed.
-const DECIDE_BOUND: Duration = Duration::from_secs(10);
+pub(super) const DECIDE_BOUND: Duration = Duration::from_secs(10);
 /// How long a command of a scene may take.
-const COMMAND_BOUND: Duration = Duration::from_secs(60);
+pub(super) const COMMAND_BOUND: Duration = Duration::from_secs(60);
 /// The least time between two keys the runner presses to open a queue.
-const OPEN_EVERY: Duration = Duration::from_millis(700);
+pub(super) const OPEN_EVERY: Duration = Duration::from_millis(700);
 /// How often a wait looks again.
-const LOOK_EVERY: Duration = Duration::from_millis(100);
+pub(super) const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// The scene number of the cut witness's own ask. It is not a file of the pack: it is the
 /// one extra ask a run makes while its relay is cut, with its recorded model turns.
@@ -103,14 +105,14 @@ const RESTORE_HOLD: Duration = Duration::from_secs(10);
 /// The refusals the closed relay reported, newest last. Bounded: past the bound the oldest line
 /// goes, never the newest, and a [`RelayLog::mark`] keeps meaning what it meant.
 #[derive(Debug, Default)]
-struct RelayLog {
+pub(super) struct RelayLog {
     lines: std::collections::VecDeque<String>,
     /// How many lines went out of the front.
     dropped: usize,
 }
 
 impl RelayLog {
-    fn push(&mut self, line: String) {
+    pub(super) fn push(&mut self, line: String) {
         if self.lines.len() >= MAX_RELAY_LINES {
             self.lines.pop_front();
             self.dropped += 1;
@@ -119,12 +121,12 @@ impl RelayLog {
     }
 
     /// A position: lines pushed after it are the ones [`RelayLog::since`] returns.
-    fn mark(&self) -> usize {
+    pub(super) fn mark(&self) -> usize {
         self.dropped + self.lines.len()
     }
 
     /// The lines pushed after `mark` (those the bound has not dropped).
-    fn since(&self, mark: usize) -> impl Iterator<Item = &String> {
+    pub(super) fn since(&self, mark: usize) -> impl Iterator<Item = &String> {
         self.lines.iter().skip(mark.saturating_sub(self.dropped))
     }
 }
@@ -132,7 +134,7 @@ impl RelayLog {
 /// What a scene may read of the relay: the lines after the scene began that name a peer
 /// started during the run (the stranger), joined. A refusal of an actor that was always there,
 /// or one from an earlier scene, shows nothing.
-fn relay_text(log: &RelayLog, mark: usize, names: &[String]) -> String {
+pub(super) fn relay_text(log: &RelayLog, mark: usize, names: &[String]) -> String {
     log.since(mark)
         .filter(|line| names.iter().any(|name| line.contains(name.as_str())))
         .cloned()
@@ -263,7 +265,7 @@ fn profile_files(actor: &str, ids: &[(String, String)]) -> Vec<(PathBuf, String)
 }
 
 /// A line the run may keep: printable ASCII and spaces, bounded.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .map(|ch| {
             if ch.is_ascii_graphic() || ch == ' ' {
@@ -276,13 +278,13 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-fn squeezed(text: &str) -> String {
+pub(super) fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The run is over: the provider serves nothing more, whatever the model asks next while the
 /// teardown is under way.
-fn end_provider(responder: &Responder, reason: &str) {
+pub(super) fn end_provider(responder: &Responder, reason: &str) {
     responder.stop(StopCause::Ended {
         reason: printable(reason),
     });
@@ -1049,7 +1051,7 @@ impl Player<'_> {
             return;
         };
         let screen = target.screen_text();
-        let keys: &[u8] = if screen.contains("[Enter] Open") {
+        let keys: &[u8] = if screen.contains(OPEN_ROW) {
             b"\r"
         } else if !screen.contains("Decision:") && screen.contains("Needs you (") {
             b"\x18q"
@@ -1174,7 +1176,7 @@ impl Player<'_> {
                     contents: ROSTER.to_owned(),
                 }];
                 self.run
-                    .add_actor(STRANGER, &seed)
+                    .add_actor(STRANGER, &seed, &[])
                     .await
                     .map_err(|refusal| Fail::Step(refusal.statement()))?;
                 // The relay's refusals name a peer by this id; a scene about the stranger
@@ -1533,6 +1535,8 @@ mod tests {
             digest: "d".into(),
             armed: true,
             answers: vec![Answer::Yes, Answer::No],
+            typing: false,
+            words: None,
         });
         assert_eq!(text_allowed(&state), Err("permission".to_owned()));
     }

@@ -439,8 +439,9 @@ pub const ROOM_SIDES: [&str; 5] = ["dev", "test", "docs", "design", "relay"];
 /// Navigation and submit keys, plus the keys the room's own screens fix (EXPERIENCE.md,
 /// "Interaction Primitives" and the 28.1 screens). A key that answers an invite or the
 /// rooms switch is never here: those are typed `decide` steps.
-pub const ROOM_KEYS: [(&str, &str); 21] = [
+pub const ROOM_KEYS: [(&str, &str); 26] = [
     ("enter", "Enter"),
+    ("esc", "Esc"),
     ("tab", "Tab"),
     ("shift_tab", "Shift+Tab"),
     ("up", "Up"),
@@ -458,7 +459,11 @@ pub const ROOM_KEYS: [(&str, &str); 21] = [
     ("rooms_turn_on", "[t] Turn on"),
     ("room_new", "[n] New room"),
     ("room_members", "[m] Members"),
+    ("room_say", "[r] Say"),
     ("member_invite", "[i] Invite"),
+    ("member_coop", "[o] Co-operator"),
+    ("room_actions", "[a] Actions"),
+    ("room_leave", "[L] Leave"),
     ("invite_limit", "[l] Limit"),
     ("share_summary", "[u] Share this summary"),
 ];

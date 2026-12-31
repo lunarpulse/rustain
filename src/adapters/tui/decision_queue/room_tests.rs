@@ -1781,3 +1781,38 @@ mod decide_cards {
         );
     }
 }
+
+#[test]
+fn what_an_invite_would_accept_with_is_in_what_a_vote_is_bound_to() {
+    use super::room::{RoomInviteDecision, consent_fingerprint};
+    let invite = |limit: Option<Budget>, fallback: bool| {
+        DecisionSubject::RoomInvite(Box::new(RoomInviteDecision {
+            invite: hash(1),
+            incarnation: 1,
+            card: card(1, ReceivedState::Open),
+            in_room: None,
+            limit,
+            editing: None,
+            error: None,
+            fallback,
+            sent: false,
+        }))
+    };
+    let tokens = |n| {
+        Some(Budget {
+            tokens: Some(n),
+            cost_micros: None,
+        })
+    };
+    let none = consent_fingerprint(&invite(None, false));
+    let sixty = consent_fingerprint(&invite(tokens(60_000), false));
+    let eighty = consent_fingerprint(&invite(tokens(80_000), false));
+    let fallback = consent_fingerprint(&invite(tokens(60_000), true));
+    let all = [&none, &sixty, &eighty, &fallback];
+    for (a, one) in all.iter().enumerate() {
+        for other in &all[a + 1..] {
+            assert_ne!(one, other);
+        }
+    }
+    assert_eq!(sixty, consent_fingerprint(&invite(tokens(60_000), false)));
+}
