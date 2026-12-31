@@ -2704,15 +2704,41 @@ pub(crate) async fn revoke_peer(
             }
         }
     }
+    // The ceremonies this peer ever had, named before the revoke: their consent records are the
+    // exact ones to retire. Unknown when the pairing record cannot be read.
+    let owned_ceremonies = match &verdict {
+        PeerRevokeVerdict::Remove {
+            peer_id: Some(peer),
+            ..
+        } => Some(peer_authority::ceremonies_of(workspace, peer)),
+        _ => None,
+    };
     let journal = Pairings::for_workspace(workspace);
     let revoked = journal.revoke(target);
-    // The consent records of the pairings that just ended go with them, durably: with no
-    // promoted grant they count for nothing, but a record that outlived its pairing could be
-    // attributed to a later one by an edit of the workspace journal. When it cannot be taken
-    // out the revoke says so and fails (it is safe to run again).
-    let consent_ended = match crate::adapters::conversation::consent::ConsentStore::standard() {
-        Some(store) => peer_authority::sweep_consent(workspace, &store),
-        None => Ok(()),
+    // The consent records of the pairings that just ended go with them, durably and by name:
+    // with no promoted grant they count for nothing, but a record that outlived its pairing
+    // could be attributed to a later one by an edit of the workspace journal. Another peer's
+    // records are never touched. When they cannot be taken out the revoke says so and fails
+    // (it is safe to run again).
+    // Ceremonies an earlier revoke left owed are the ledger's ended ones: retired by name too.
+    let consent_ended = match owned_ceremonies {
+        Some(Err(reason)) => Err(reason),
+        owned => {
+            let owned = owned.and_then(Result::ok).unwrap_or_default();
+            match peer_authority::ended_ceremonies(workspace) {
+                Ok(ended) => {
+                    let named: Vec<_> = owned
+                        .iter()
+                        .chain(ended.iter())
+                        .map(|(ceremony, _)| *ceremony)
+                        .collect();
+                    let mut keys: Vec<_> = owned.iter().map(|(_, key)| *key).collect();
+                    keys.dedup();
+                    peer_authority::end_revoked_consent(workspace, &named, &keys)
+                }
+                Err(reason) => Err(reason),
+            }
+        }
     };
     let mut outcome = match revoked {
         Ok(RevokeOutcome::Removed {

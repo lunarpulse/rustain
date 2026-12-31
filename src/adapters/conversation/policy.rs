@@ -382,7 +382,9 @@ impl ConversationPolicy {
             ),
             (false, true) => Some(listed.unwrap_or_else(consent_rule)),
             // The record that would have said `t` cannot be read: ask, do not refuse unseen.
-            (false, false) if self.consent_unreadable(peer) => Some(listed.unwrap_or_default()),
+            // Not a dormant listed rule: no `allow`, no `agent_sends`, no `can_interrupt` from a
+            // state that proved nothing. The writer's card decides, and the message is held.
+            (false, false) if self.consent_unreadable(peer) => Some(PeerRule::default()),
             (false, false) => None,
         }
     }

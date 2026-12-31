@@ -517,78 +517,148 @@ def _consent_dir(world):
     return record.parent
 
 
+def _second_ceremony(run, srv_key="t"):
+    """A second ceremony between srv and hq, as far as srv's own answer: srv runs `rustain pair`,
+    hq pastes the link and sees the words, srv answers `srv_key`. hq has not answered. Returns
+    srv's terminal and hq's attached writer."""
+    from test_story_26_2_pairing import PRESS
+    srv = run.server_cli()
+    link = run.mint_link(srv)
+    tui = run.hq_tui(attached=True)
+    tui.send(PRESS.format(link))
+    run.words_of(tui)
+    return srv, tui
+
+
 @MARK
 @pytest.mark.timeout(1200)
-def test_an_ended_t_cannot_be_given_to_a_later_y_pairing_of_the_same_peer(
+def test_a_t_ceremony_that_has_not_succeeded_is_no_consent_even_if_the_journal_names_it(
         monkeypatch, short_root):
-    """The cleanup of an ended pairing's record is made to fail (its directory is read-only): the
-    revoke says so and fails, and a later pairing with the same peer does not go on while the
-    old record cannot be ended. Once it can be, the `y` pairing ends it before it stands, so an
-    edit of the journal that gives the old ceremony to the current grant of the same key finds
-    no record: the card is raised."""
-    import json
-    import pexpect
-    from test_story_26_2_pairing import PRESS, _srv_press_until
+    """srv has a plain-`y` pairing with hq. A second ceremony with the same key is waiting for hq:
+    srv answered `t`, so a candidate record exists. An edit of srv's journal gives the standing
+    `y` grant the candidate's ceremony. The candidate is intent, never consent: the card is
+    raised."""
     binary = _binary()
-    evidence = _evidence("26-12-same-key-")
+    evidence = _evidence("26-12-candidate-")
     OptInScenario.turns = _fresh_turns(1)
     with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
         _profile(run.srv, {run.hq_id: "allow"})
         _profile(run.hq)
         _restart(run, run.srv)
         _restart(run, run.hq)
-        run.pair_with(srv_key="t", hq_key="t")
+        run.pair_with()  # a plain y on both sides: a current qualified pairing, no record
         srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        assert _consent_records(run.srv) == []
+        srv, tui = _second_ceremony(run)
+        _wait(lambda: (srv.sendline("t"), len(_consent_records(run.srv)) == 1)[1],
+              "srv's candidate", 60)
+        candidate = _consent_records(run.srv)[0].name
+
+        def attribute(doc):
+            grants = doc["grants"]
+            current = next(k for k, g in grants.items()
+                           if g["alias"] == hq_alias and g["state"] == "Committed")
+            copied = grants.pop(current)
+            grants.pop(candidate, None)
+            copied["ceremony"] = candidate
+            grants[candidate] = copied
+
+        _edit_journal(run.srv, attribute)
+        _restart(run, run.srv)
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        assert [r.name for r in _consent_records(run.srv)] == [candidate]
+        _declined_card(run, run.hq, srv_alias, "while the replacement waits", srv_writer,
+                       evidence, "hq.send", "srv", 0)
+        tui.stop()
+
+
+@MARK
+@pytest.mark.timeout(1200)
+def test_a_replacement_that_fails_keeps_the_earlier_consent(monkeypatch, short_root):
+    """srv and hq are paired with `t`. A second ceremony is made: srv answers `t`, hq declines.
+    The candidate goes and the earlier standing record is as it was: hq's next message still
+    raises no card."""
+    import pexpect
+    binary = _binary()
+    evidence = _evidence("26-12-failed-replacement-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with(srv_key="t", hq_key="t")
+        srv_alias = run.alias(run.srv)
+        (old,) = _consent_records(run.srv)
+        old_name, old_text = old.name, old.read_text()
+        srv, tui = _second_ceremony(run)
+        _wait(lambda: (srv.sendline("t"), len(_consent_records(run.srv)) == 2)[1],
+              "srv's candidate beside the standing record", 60)
+        _wait(lambda: (tui.send("n"), srv.isalive() is False)[1], "the ceremony ending", 60)
+        _wait(lambda: len(_consent_records(run.srv)) == 1, "the candidate going", 60)
+        (kept,) = _consent_records(run.srv)
+        assert (kept.name, kept.read_text()) == (old_name, old_text), "the earlier record is as it was"
+        tui.stop()
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        _taken_with_no_card(run, run.hq, srv_alias, "still talking", srv_writer, evidence,
+                            "hq.send", "srv", 1)
+
+
+@MARK
+@pytest.mark.timeout(900)
+@pytest.mark.skipif(os.geteuid() == 0, reason="a root process reads a mode-000 directory")
+def test_an_unreadable_consent_directory_asks_and_grants_nothing_a_dormant_rule_listed(
+        monkeypatch, short_root):
+    """The common consent directory cannot be read. A `y` peer that has no record and that a
+    dormant profile rule would allow is neither refused unseen nor let through: its message
+    waits on the card, and allowing the card only holds it for the writer (no `accept = allow`
+    from a rule the state woke)."""
+    binary = _binary()
+    evidence = _evidence("26-12-ancestor-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.hq2_id = run.hq2.endpoint_id()
+        # `enabled` unwritten: the listed rule for hq2 is dormant.
+        _profile(run.srv, {run.hq2_id: "allow"}, enabled=False)
+        _restart(run, run.srv)
+        run.pair_with(srv_key="t", hq_key="t")
+        run._daemon(run.hq2)
+        run.pair_with(srv_key="y", hq_key="t", world=run.hq2)
+        srv_alias = "agent-" + run.srv_id[:8]
+        root = _consent_records(run.srv)[0].parent.parent
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        root.chmod(0o000)
+        try:
+            text = _send(run.hq2, srv_alias, "from the y peer", srv_writer, "y", evidence,
+                         "hq2.send")
+            assert srv_writer.cards == 1, srv_writer.cards
+            assert "refus" not in text.lower(), text
+            card = _open_held_card(srv_tui, "the message the card only let in")
+            assert "from the y peer" in " ".join(card.split())
+            assert _calls(evidence, "srv") == 0, "a woken dormant rule ran the message"
+        finally:
+            root.chmod(0o700)
+
+
+@MARK
+@pytest.mark.timeout(1200)
+@pytest.mark.skipif(os.geteuid() == 0, reason="a root process removes into a read-only directory")
+def test_a_revoke_that_cannot_retire_its_records_fails_and_the_next_one_finishes(
+        monkeypatch, short_root):
+    binary = _binary()
+    evidence = _evidence("26-12-revoke-retire-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with(srv_key="t", hq_key="t")
+        hq_alias = run.alias(run.hq)
         directory = _consent_dir(run.srv)
-        old_ceremony = _consent_records(run.srv)[0].name
         directory.chmod(0o500)
         try:
             revoked = run.srv.run(["peer", "revoke", hq_alias])
-            (evidence / "srv.revoke-ro.txt").write_text(revoked.stdout + revoked.stderr)
-            assert revoked.returncode != 0, revoked.stdout + revoked.stderr
-            assert "could not be taken out" in revoked.stdout + revoked.stderr
-            assert run.hq.run(["peer", "revoke", srv_alias]).returncode == 0
-            # The old record is still there, and a new pairing with the same key cannot go on.
-            assert [r.name for r in _consent_records(run.srv)] == [old_ceremony]
-            srv = run.server_cli()
-            try:
-                link = run.mint_link(srv)
-            except pexpect.EOF:
-                (evidence / "srv.mint-eof.txt").write_text(srv.before or "")
-                raise
-            tui = run.hq_tui(attached=True)
-            tui.send(PRESS.format(link))
-            run.words_of(tui)
-            _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen, "y")
-            try:
-                _srv_press_until(srv, "y", r"earlier\s+conversation\s+consent",
-                                 "the refusal to go on")
-            except pexpect.EOF:
-                (evidence / "srv.vote-eof.txt").write_text(srv.before or "")
-                (evidence / "hq.vote-eof.txt").write_text(_screen_of(tui))
-                raise
-            srv.expect(pexpect.EOF, timeout=30)
-            tui.stop()
+            text = revoked.stdout + revoked.stderr
+            assert revoked.returncode != 0 and "could not be taken out" in text, text
+            assert len(_consent_records(run.srv)) == 1
         finally:
             directory.chmod(0o700)
-        assert [r.name for r in _consent_records(run.srv)] == [old_ceremony]
-        run.pair_with()  # a plain y, now that the old record can be ended
-        assert _consent_records(run.srv) == [], "the pairing ended the earlier record"
-
-        def reattribute(doc):
-            grants = doc["grants"]
-            current = next(k for k, g in grants.items()
-                           if g["alias"] == hq_alias and g["state"] != "cancelled")
-            copied = grants.pop(current)
-            grants.pop(old_ceremony, None)
-            copied["ceremony"] = old_ceremony
-            grants[old_ceremony] = copied
-
-        _edit_journal(run.srv, reattribute)
-        _restart(run, run.srv)
-        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
-        _declined_card(run, run.hq, srv_alias, "after the re-pair", srv_writer, evidence,
-                       "hq.send", "srv", 0)
+        again = run.srv.run(["peer", "revoke", hq_alias])
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert _consent_records(run.srv) == [], "the second revoke retired the record by name"
 
 
 @MARK
@@ -618,6 +688,7 @@ def test_a_revoke_while_a_card_is_open_refuses_the_message_it_asked_about(
         pool.shutdown(wait=False)
         text = pending.result().stdout + pending.result().stderr
         (evidence / "hq.send-in-flight.txt").write_text(text)
+        assert f"refused by {srv_alias}: the pairing was revoked." in text, text
         assert "admitted" not in text and "answered" not in text, text
         assert _calls(evidence, "srv") == 0, "a frame whose pairing was revoked reached the model"
 

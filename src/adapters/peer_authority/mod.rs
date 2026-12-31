@@ -737,6 +737,22 @@ pub fn is_current(workspace: &Path, tuple: &AuthorityTuple) -> bool {
         if confirmed.snapshot.current(tuple).is_some())
 }
 
+/// What, if anything, in `snapshot` could not be read (and so could be hiding a pairing).
+fn unreadable_component(snapshot: &Snapshot) -> Option<String> {
+    match (
+        &snapshot.ledger,
+        &snapshot.config,
+        &snapshot.reach,
+        &snapshot.migration,
+    ) {
+        (LedgerState::Unreadable(reason), ..) => Some(reason.clone()),
+        (_, P2pConfigState::Malformed { reason }, ..) => Some(reason.clone()),
+        (.., PeerReachState::Malformed { reason }, _) => Some(reason.clone()),
+        (.., MigrationState::Unreadable(reason)) => Some(reason.clone()),
+        _ => None,
+    }
+}
+
 /// Whether `key` is the endpoint key that derives `peer`: the authenticated identity is the key
 /// itself, so a workspace-journal grant that names one peer's identity and another's key is not
 /// a grant of the protected consent of either.
@@ -908,12 +924,14 @@ pub fn withdraw_talk_consent(
     let Gathered::Confirmed(confirmed) = gather(workspace) else {
         return Err("the pairing record cannot be read".to_owned());
     };
-    // A ledger that cannot be read names no pairing: that is unknown, not "nothing stands".
-    if let LedgerState::Unreadable(reason) = &confirmed.snapshot.ledger {
-        return Err(format!("the pairing record cannot be read ({reason})"));
-    }
     let Some(grant) = bound_grant(&confirmed.snapshot, peer) else {
-        return Ok(false);
+        // No pairing is found: that is "nothing stands" only when every component that could
+        // hide one was readable. A ledger, roster, route or migration that cannot be read
+        // names no pairing, and repairing it would bring an unwithdrawn `t` back.
+        return match unreadable_component(&confirmed.snapshot) {
+            Some(why) => Err(format!("the pairing record cannot be read ({why})")),
+            None => Ok(false),
+        };
     };
     store.withdraw(workspace, &grant.ceremony, &grant.key)
 }
@@ -969,12 +987,12 @@ pub fn untrust_report(
     }
     if outcome.withdrawn {
         lines.push(if outcome.revoked {
-            "Withdrew the conversation consent given at pairing: its next conversation message asks you again."
+            "Withdrew the conversation consent given at pairing: its conversation messages no longer skip your sender card."
                 .to_owned()
         } else {
             format!(
-                "Withdrew the conversation consent given at pairing for {alias} ({sender}). \
-                 Its next conversation message asks you again."
+                "Withdrew the conversation consent given at pairing for {alias} ({sender}): its \
+                 conversation messages no longer skip your sender card."
             )
         });
     }
@@ -998,24 +1016,6 @@ pub fn untrust_report(
     Err(lines.join("\n"))
 }
 
-/// [`ConsentStore::end_for_peer`](crate::adapters::conversation::consent::ConsentStore::end_for_peer)
-/// against the standard store: every consent record of `workspace` made for the peer holding
-/// `key` goes, durably, except the ceremony `keep`.
-///
-/// # Errors
-///
-/// A record could not be ended: the pairing in hand must not go on as if it had.
-pub fn end_talk_consent(
-    workspace: &Path,
-    key: &crate::domain::services::pairing::PublicKey,
-    keep: Option<&crate::domain::services::pairing::CeremonyId>,
-) -> Result<(), String> {
-    match crate::adapters::conversation::consent::ConsentStore::standard() {
-        Some(store) => store.end_for_peer(workspace, key, keep),
-        None => Ok(()),
-    }
-}
-
 /// The sync of the directory of `path`, as the pairing journal's own writes do it.
 ///
 /// # Errors
@@ -1025,25 +1025,159 @@ pub fn sync_directory_of(path: &Path) -> Result<(), String> {
     self::p2p_config::sync_directory_of(path)
 }
 
-/// Take out, durably, the consent records of every ceremony that no longer has a live grant
-/// here (a declined, failed, revoked or superseded pairing). Fails closed: the pairing record
-/// must be confirmed and readable (an unreadable one names no live ceremony, and would take
-/// live records with it), and every removal must be durable.
+/// Every ceremony the pairing ledger holds for `peer` (any state, ended ones too) with its
+/// key: the exact records a revoke or a replacing pairing has to retire.
 ///
 /// # Errors
 ///
-/// The pairing record cannot be confirmed, or a record could not be removed.
-pub fn sweep_consent(
+/// The pairing record cannot be read: nothing can then be named.
+pub fn ceremonies_of(
     workspace: &Path,
-    store: &crate::adapters::conversation::consent::ConsentStore,
-) -> Result<(), String> {
+    peer: &PeerId,
+) -> Result<
+    Vec<(
+        crate::domain::services::pairing::CeremonyId,
+        crate::domain::services::pairing::PublicKey,
+    )>,
+    String,
+> {
+    if !Pairings::for_workspace(workspace).exists() {
+        return Ok(Vec::new());
+    }
     let Gathered::Confirmed(confirmed) = gather(workspace) else {
         return Err("the pairing record cannot be confirmed".to_owned());
     };
-    if let LedgerState::Unreadable(reason) = &confirmed.snapshot.ledger {
-        return Err(format!("the pairing record cannot be read ({reason})"));
+    if let Some(why) = unreadable_component(&confirmed.snapshot) {
+        return Err(format!("the pairing record cannot be read ({why})"));
     }
-    store.sweep(workspace, &confirmed.snapshot.live_ceremonies())
+    Ok(confirmed
+        .snapshot
+        .grants_ledger()
+        .map(|ledger| {
+            ledger
+                .grants()
+                .filter(|grant| grant.remote == peer.as_str())
+                .map(|grant| (grant.ceremony, grant.key))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Every ceremony the pairing ledger holds as ended (cancelled), with its key: what an earlier
+/// revoke that could not finish retiring records left owed.
+///
+/// # Errors
+///
+/// The pairing record cannot be read.
+pub fn ended_ceremonies(
+    workspace: &Path,
+) -> Result<
+    Vec<(
+        crate::domain::services::pairing::CeremonyId,
+        crate::domain::services::pairing::PublicKey,
+    )>,
+    String,
+> {
+    if !Pairings::for_workspace(workspace).exists() {
+        return Ok(Vec::new());
+    }
+    let Gathered::Confirmed(confirmed) = gather(workspace) else {
+        return Err("the pairing record cannot be confirmed".to_owned());
+    };
+    if let Some(why) = unreadable_component(&confirmed.snapshot) {
+        return Err(format!("the pairing record cannot be read ({why})"));
+    }
+    Ok(confirmed
+        .snapshot
+        .grants_ledger()
+        .map(|ledger| {
+            ledger
+                .grants()
+                .filter(|grant| {
+                    grant.state == crate::domain::services::pairing::GrantState::Cancelled
+                })
+                .map(|grant| (grant.ceremony, grant.key))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// End, durably, the records of ended pairings (a revoke): exactly the `named` ceremonies (by
+/// name, unread), and for the revoked peer's own `scan_keys` any readable record naming the key.
+/// Another peer's records, readable or not, are never touched, and neither is a live pairing's
+/// record of a key only an ended ceremony shared.
+///
+/// # Errors
+///
+/// A record could not be removed or the removal not synced.
+pub fn end_revoked_consent(
+    workspace: &Path,
+    named: &[crate::domain::services::pairing::CeremonyId],
+    scan_keys: &[crate::domain::services::pairing::PublicKey],
+) -> Result<(), String> {
+    let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() else {
+        return Ok(());
+    };
+    store.end_records(workspace, named, None, None)?;
+    for key in scan_keys {
+        store.end_records(workspace, &[], Some(key), None)?;
+    }
+    Ok(())
+}
+
+/// A pairing of `ceremony` with the peer holding `key` was seen to succeed: end every other
+/// record of that peer key **before** the new grant counts for consent, then (for a `t`) make
+/// this ceremony's candidate the standing record. When the earlier records cannot be ended
+/// durably the peer is left withdrawn (its messages ask), never consenting.
+///
+/// # Errors
+///
+/// Anything that is not fully done; the pairing itself stands, and the text says what the
+/// operator has to expect.
+pub fn finish_talk_consent(
+    workspace: &Path,
+    ceremony: &crate::domain::services::pairing::CeremonyId,
+    key: &crate::domain::services::pairing::PublicKey,
+    talk: bool,
+) -> Result<(), String> {
+    let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() else {
+        return Ok(());
+    };
+    let ended = PeerId::from_public_key(&key.0)
+        .map_err(|error| error.to_string())
+        .and_then(|peer| ceremonies_of(workspace, &peer))
+        .and_then(|all| {
+            let others: Vec<_> = all
+                .into_iter()
+                .filter(|(c, _)| c != ceremony)
+                .map(|(c, _)| c)
+                .collect();
+            store.end_records(workspace, &others, Some(key), Some(ceremony))
+        });
+    match (ended, talk) {
+        (Ok(()), true) => store.stand(workspace, ceremony, key),
+        (Ok(()), false) => Ok(()),
+        (Err(error), true) => {
+            let _ = store.stand_withdrawn(workspace, ceremony, key);
+            Err(format!(
+                "an earlier consent for this peer could not be ended ({error})"
+            ))
+        }
+        (Err(error), false) => Err(format!(
+            "an earlier consent for this peer could not be ended ({error})"
+        )),
+    }
+}
+
+/// Remove this ceremony's own candidate (a pairing that did not succeed), and nothing else.
+pub fn discard_talk_candidate(
+    workspace: &Path,
+    ceremony: &crate::domain::services::pairing::CeremonyId,
+    key: &crate::domain::services::pairing::PublicKey,
+) {
+    if let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() {
+        let _ = store.discard_candidate(workspace, ceremony, key);
+    }
 }
 
 /// Whether any promoted pairing stands in `workspace`.

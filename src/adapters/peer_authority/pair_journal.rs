@@ -213,7 +213,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn grants_ledger(&self) -> Option<&EndpointLedger> {
+    pub(crate) fn grants_ledger(&self) -> Option<&EndpointLedger> {
         match &self.ledger {
             LedgerState::Present(ledger) => Some(ledger),
             _ => None,
