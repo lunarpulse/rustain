@@ -1,6 +1,5 @@
 // Pre-existing clippy suppressions — these issues predate Story 3-0 and are
 // suppressed to meet AC9 clippy gate without introducing behavioral changes.
-// Sync with main.rs — both files must carry identical suppressions.
 #![allow(dead_code)] // TODO(epic-4): public API surface used by integration tests; audit per-module
 #![allow(unused_imports)] // TODO(epic-4): re-exports consumed by integration tests; prune unused
 #![allow(clippy::too_many_arguments)] // TODO(epic-4): large render fns — refactor into smaller units

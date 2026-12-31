@@ -3,8 +3,8 @@ name: Nightly proofs
 # The release-candidate tier of the lean gate (owner decision 2026-11-22): the
 # proofs that left the per-push ci.yml. One shipped-set release build feeds the
 # size report (40 MiB reference, not a gate), the single-TLS-stack check, the release smoke and the Act 1,
-# Act 2 and Conflict captures; the receipt and governance controls run beside
-# them. Red here blocks the tag, not a landing: it runs on every `rc/**` push, or
+# Act 2 and Conflict captures; the receipt and governance controls and the macOS
+# job run beside them. Red here blocks the tag, not a landing: it runs on every `rc/**` push, or
 # by dispatch. There is no daily schedule (owner decision D-139) and no tag
 # trigger: scripts/release-check.sh requires a green run of this file on the
 # commit before it is tagged, so a run on the tag would repeat that proof.
@@ -287,3 +287,65 @@ jobs:
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py governance-results.xml
+
+  # Here, not in ci.yml: hosted macOS runners are scarce, and a job that never got one
+  # cancelled two of the first four gate runs. One job, not two, for the same reason.
+  macos-unit:
+    name: macOS (install script, daemon/ProcInspector)
+    runs-on: macos-latest
+    # The lib test binary compiled for the two daemon filters doubled with the
+    # epic-20 auth series (5:09 -> 10:47 warm, over 15 min cold), so 15 minutes
+    # cancelled the job on cold or busy runners.
+    # The lib test target alone compiled past 27 minutes on a cold cache (run 52729643600).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # The rel-4 harness with stubbed downloads, under macOS's /bin/sh and zsh and
+      # its BSD tools; Linux shells run it from `cargo test` (tests/install_script.rs).
+      - name: Install script harness (/bin/sh, zsh)
+        run: |
+          sh tests/install_script/harness.sh
+          INSTALL_SH=zsh sh tests/install_script/harness.sh
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Diagnose macOS mounts and volumes
+        run: |
+          sw_vers || true
+          mount || true
+          df || true
+          for p in / /System/Volumes/Data /Users /Users/runner "$HOME" "$TMPDIR"; do
+            stat -f '%N dev=%d fsid=%i type=%T mode=%Sp owner=%Su:%Sg' "$p" || true
+          done
+          echo "--- ancestors of HOME and TMPDIR (ACLs)"
+          bash scripts/ci/macos-dedicated-volume.sh ancestors "$HOME"
+          bash scripts/ci/macos-dedicated-volume.sh ancestors "$TMPDIR"
+
+      # One feature set for both test steps, so the second reuses the first one's dependencies.
+      - name: Run macOS daemon lib tests
+        run: |
+          set -o pipefail
+          cargo test --locked --features telegram,cron,slack --lib -- adapters::daemon::pidfile adapters::daemon::procargs 2>&1 | tee macos-lib.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' macos-lib.log
+
+      # The daemon tests create their data directories in the parent chosen by
+      # tests/common/data_root_parent.rs ($HOME unless RUSTAIN_TEST_DATA_PARENT is
+      # set). On the shared user volume every path has two mount aliases ("/" and
+      # /System/Volumes/Data share a device id) and the product refuses it (D-44),
+      # so this step points that parent at a dedicated, uniquely mounted APFS
+      # volume. The lib tests above stay off the volume.
+      - name: Attach a dedicated APFS volume
+        run: bash scripts/ci/macos-dedicated-volume.sh attach 2
+
+      # tests/daemon_crash_recovery.rs is a module of the `daemon` area binary;
+      # the filter keeps this job to that module's non-ignored tests.
+      - name: Run macOS daemon integration tests (non-ignored)
+        run: |
+          set -euo pipefail
+          RUSTAIN_TEST_DATA_PARENT="$RUSTAIN_VOL_DATA_PARENT" cargo test --locked --features telegram,cron,slack --test daemon daemon_crash_recovery::
+
+      - name: Detach the dedicated APFS volume
+        if: always()
+        run: bash scripts/ci/macos-dedicated-volume.sh detach

@@ -5,7 +5,7 @@
 // compiling, the failure cause would be the type or access path, not the seal.
 use rustain::domain::models::AgentId;
 
-fn main() {
+pub fn main() {
     let _a = AgentId::new();
     let _b = AgentId::parse("seg/child").unwrap();
     let _c = AgentId::from_peer_path("peer/child").unwrap();

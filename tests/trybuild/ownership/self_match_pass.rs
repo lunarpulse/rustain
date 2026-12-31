@@ -10,7 +10,7 @@ fn is_self(kind: &OwnershipKind) -> bool {
     matches!(kind, OwnershipKind::Self_(_))
 }
 
-fn main() {
+pub fn main() {
     let owned = OwnershipKind::Owned;
     let peer = OwnershipKind::Peer;
     assert!(!is_self(&owned));

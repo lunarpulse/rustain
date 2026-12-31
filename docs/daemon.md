@@ -250,7 +250,7 @@ A recycled/foreign PID is treated as **stale** (reclaimable), never `Running` �
 | Platform | TUI | Daemon supervision | CI evidence |
 |----------|-----|-------------------|-------------|
 | **Linux** (Tier 1) | Full | systemd `Restart=on-failure`, CI-proven | `ci.yml` unit tests every PR (the systemd L3 test below runs by hand; no hosted nightly, D-139) |
-| **macOS** (Tier 2) | Builds + unit-tested | launchd `KeepAlive` — see NFR50 outcome below | `ci.yml` `macos-unit` job (the launchd L3 test below runs by hand; no hosted nightly, D-139) |
+| **macOS** (Tier 2) | Builds + unit-tested | launchd `KeepAlive` — see NFR50 outcome below | `nightly-proofs.yml` `macos-unit` job, per release candidate (the launchd L3 test below runs by hand; no hosted nightly, D-139) |
 | **Windows** | Not supported (NFR33) | Not supported | — |
 
 ## Verifying auto-restart (NFR50)

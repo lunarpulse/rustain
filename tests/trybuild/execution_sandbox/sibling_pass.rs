@@ -10,7 +10,7 @@ use rustain::domain::ports::{ExecutionSandbox, IsolationProvider};
 fn wants_isolation(_: &dyn IsolationProvider) {}
 fn wants_sandbox(_: &dyn ExecutionSandbox) {}
 
-fn main() {
+pub fn main() {
     // Each trait object flows into its OWN consumer — no cross-substitution.
     // Referencing both as fn pointers proves both `dyn` types are well-formed
     // and object-safe, and that they are two distinct, independent seams.

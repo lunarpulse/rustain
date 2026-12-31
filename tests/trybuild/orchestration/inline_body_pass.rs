@@ -8,7 +8,7 @@ use rustain::domain::models::agent_id::AgentId;
 use rustain::domain::models::node_state::NodeState;
 use rustain::infrastructure::orchestrator::SpokeHandle;
 
-fn main() {
+pub fn main() {
     let handle = SpokeHandle {
         agent_id: AgentId::parse("a").unwrap(),
         label: "alpha".into(),

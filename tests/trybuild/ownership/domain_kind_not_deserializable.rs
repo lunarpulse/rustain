@@ -12,7 +12,7 @@ trait AmbiguousIfDeserialize<Marker> {
 impl<T: ?Sized> AmbiguousIfDeserialize<()> for T {}
 impl<T: ?Sized + DeserializeOwned> AmbiguousIfDeserialize<u8> for T {}
 
-fn main() {
+pub fn main() {
     // With no `Deserialize` impl, `Marker` resolves uniquely to `()`. Re-adding
     // one makes both impls applicable and this call fails with an ambiguity.
     <OwnershipKind as AmbiguousIfDeserialize<_>>::assert_not_deserializable();

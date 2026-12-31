@@ -310,6 +310,19 @@ mod a2a_conformance {
         );
     }
 
+    /// A `mod` here compiles the library a second time in every build, test and lint: about
+    /// 8 GiB of compiler memory, enough to lose a 16 GiB hosted runner.
+    #[test]
+    fn the_binary_uses_the_library_instead_of_redeclaring_its_modules() {
+        let main = include_str!("../../main.rs");
+        let declared: Vec<&str> = main
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("mod ") || line.starts_with("pub mod "))
+            .collect();
+        assert!(declared.is_empty(), "src/main.rs declares {declared:?}");
+    }
+
     struct CiInvocation {
         features: std::collections::BTreeSet<String>,
         no_default_features: bool,
@@ -338,15 +351,6 @@ mod a2a_conformance {
             .iter()
             .filter(|command| command.contains("cargo test"))
             .collect();
-        for command in &commands {
-            assert!(
-                !command
-                    .split_whitespace()
-                    .any(|word| word == "--all-targets"),
-                "`cargo test --all-targets` overrides `test = false` on the `rustain` binary \
-                 and builds and runs every library unit test twice; use `--tests`: {command}"
-            );
-        }
         commands
             .into_iter()
             .filter(|command| !command.contains("--no-run"))

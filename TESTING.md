@@ -86,16 +86,16 @@ implementation-text pins.
 
 ## What CI runs vs. what you run locally
 
-- **Default CI:** `cargo test --tests --no-fail-fast`. Do not use `--all-targets`
-  with `cargo test`: it overrides `test = false` on the `rustain` binary and runs
-  every library unit test twice. Integration-root ownership and feature-coverage
-  guards ensure new roots run.
+- **Default CI:** `cargo test --tests --no-fail-fast`. Integration-root ownership and
+  feature-coverage guards ensure new roots run.
 - **Shipped-set CI:** the same suite once more with the released features (a2a, p2p,
   relay-server, telegram, cron, slack, self-update) and the test-only features their
-  gated roots need. macOS daemon tests and the Python TUI have their own jobs.
+  gated roots need. The Python TUI has its own job.
+- **macOS** (install script, daemon tests): the `macos-unit` job of
+  `nightly-proofs.yml`, on `rc/**` pushes; a tag needs it green.
 - **Default-off features** (session-visit, local-engage, tool-output-offload,
-  mcp-oauth, skills-validation, …) live in `feature-lanes.yml`: the local gate runs
-  them, hosted CI only by dispatch.
+  mcp-oauth, skills-validation, …) live in `feature-lanes.yml` and run together in one
+  lane: the local gate runs it, hosted CI only by dispatch.
 - **Clippy is blocking in CI** for the default and the shipped feature sets.
 
 ## 1. Core User Journey

@@ -1131,6 +1131,11 @@ mod tests {
         hold_on_record(&rig, 1).await;
         let standing = rig.host.standing_wake_holds(&rig.room).expect("reads");
         wake.holds(&rig.room, &standing);
+        // The expiry task must start its timer before the clock moves: a timer started after
+        // the advance ends one whole window late.
+        for _ in 0..1_000 {
+            tokio::task::yield_now().await;
+        }
         tokio::time::advance(WAKE_WINDOW - std::time::Duration::from_secs(1)).await;
         for _ in 0..1_000 {
             tokio::task::yield_now().await;
@@ -1141,8 +1146,10 @@ mod tests {
             "one second before the boundary it stands"
         );
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        // Virtual time: a timer tick lets the expiry task run and its blocking release finish.
-        for _ in 0..2_000_000 {
+        // Virtual time: a timer tick lets the expiry task run and its blocking release finish
+        // (the clock stands still while blocking work runs). One virtual second at most, so
+        // a hold released later than its boundary fails.
+        for _ in 0..1_000 {
             if rig.standing() == 0 {
                 break;
             }
