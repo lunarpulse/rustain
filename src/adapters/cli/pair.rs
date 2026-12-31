@@ -29,6 +29,12 @@ pub const UNAVAILABLE: &str = "rustain pair needs Linux and a build with the rel
 pub const NEEDS_TERMINAL: &str = "rustain pair needs an interactive terminal: the question \
     \"do the three words match?\" is answered by a person, never by a script. Nothing was made.";
 
+/// Said after the link when the operator started with `--talk`.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+const TALK_NOTE: &str = "Conversation: ON for this pairing (--talk). If you both confirm the words, \
+    your agent and this peer may talk; `rustain peer revoke` takes it back. Nothing is written \
+    until you confirm.";
+
 /// The block that carries the link (the only place it is ever shown).
 #[must_use]
 pub fn link_block(link: &str, relay: &str) -> String {
@@ -86,7 +92,7 @@ mod live {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{NEEDS_TERMINAL, lines_for, link_block};
+    use super::{NEEDS_TERMINAL, TALK_NOTE, lines_for, link_block};
     use crate::adapters::pair_session::{Command, Session, relay_label};
     use crate::adapters::run_port::{self, Answer, Decision, Pending, RunPort};
     use crate::domain::models::PairStage;
@@ -109,7 +115,7 @@ mod live {
         }
     }
 
-    pub(super) async fn run() -> i32 {
+    pub(super) async fn run(talk: bool) -> i32 {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             eprintln!("rustain pair: {NEEDS_TERMINAL}");
             return 2;
@@ -126,7 +132,7 @@ mod live {
         }
         let runtime = tokio::runtime::Handle::current();
         let owner = Arc::new(IpcOwner::new(workspace.clone(), runtime));
-        let env = match issuer_env(&workspace, owner) {
+        let env = match issuer_env(&workspace, owner, talk) {
             Ok(env) => env,
             Err(message) => {
                 eprintln!("rustain pair: {message}");
@@ -147,6 +153,9 @@ mod live {
             }
         };
         println!("{}", link_block(&link.encode(), &relay));
+        if talk {
+            println!("{TALK_NOTE}");
+        }
         drop(link);
         drive(session).await
     }
@@ -279,18 +288,19 @@ mod live {
     }
 }
 
-/// Run `rustain pair` (or `rustain pair --id`); the exit code.
-pub async fn run(id_only: bool) -> i32 {
+/// Run `rustain pair` (or `rustain pair --id`); the exit code. `talk` is the operator's
+/// explicit conversation opt-in for this pairing (`--talk`).
+pub async fn run(id_only: bool, talk: bool) -> i32 {
     #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
     {
         if id_only {
             return live::print_id();
         }
-        live::run().await
+        live::run(talk).await
     }
     #[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
     {
-        let _ = id_only;
+        let _ = (id_only, talk);
         eprintln!("rustain pair: {UNAVAILABLE}");
         2
     }

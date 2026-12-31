@@ -1242,8 +1242,14 @@ impl std::fmt::Debug for PairSecret {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PairAction {
-    /// Read this link and start presenting it.
-    Open { link: PairSecret },
+    /// Read this link and start presenting it. `talk` is the writer's explicit conversation
+    /// opt-in for this pairing (`/pair talk`): the peer is written to the operator's opt-in
+    /// file at that operator's own *yes*. Absent means off.
+    Open {
+        link: PairSecret,
+        #[serde(default)]
+        talk: bool,
+    },
     /// `true`: the words match. `false`: they differ (requests cancellation). A
     /// `true` names the one-use decision token of the comparison it answers; a frame
     /// without a matching token authorizes nothing.

@@ -1639,8 +1639,8 @@ enum LocalSlash {
     Quit,
     /// `/notifications`: open S-LOG.
     Notifications,
-    /// `/pair`: the pairing frame, empty and waiting for a paste (Story 26.2).
-    Pair,
+    /// `/pair [talk]`: the pairing frame, empty and waiting for a paste (Story 26.2).
+    Pair(Option<String>),
     /// `/rooms`: the shared-room door, the same as `Ctrl+X o` (Story 28.1).
     Rooms,
     /// `/talk <alias>`: a paired peer's conversation (Story 26.3).
@@ -1661,7 +1661,7 @@ fn local_slash(text: &str) -> Option<LocalSlash> {
         "ml" => Some(LocalSlash::Multiline),
         "quit" => Some(LocalSlash::Quit),
         "notifications" => Some(LocalSlash::Notifications),
-        "pair" => Some(LocalSlash::Pair),
+        "pair" => Some(LocalSlash::Pair(args.map(str::to_owned))),
         "rooms" => Some(LocalSlash::Rooms),
         "talk" => Some(LocalSlash::Talk(args.map(str::to_owned))),
         "share" => Some(LocalSlash::Share(args.map(str::to_owned))),
@@ -1697,8 +1697,8 @@ fn run_local_slash(ctx: &mut KeyCtx<'_>, local: LocalSlash) -> KeyFlow {
             notification_log::open(ctx.state);
             KeyFlow::Continue
         }
-        LocalSlash::Pair => {
-            crate::adapters::tui::pair_ui::open_empty(ctx.state);
+        LocalSlash::Pair(args) => {
+            crate::adapters::tui::pair_ui::open_empty(ctx.state, args.as_deref());
             KeyFlow::Continue
         }
         LocalSlash::Rooms => {

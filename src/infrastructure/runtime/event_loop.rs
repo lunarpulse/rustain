@@ -2208,7 +2208,7 @@ pub async fn run(
                                     } else if cmd_name == "notifications" {
                                         notification_log::open(&mut state);
                                     } else if cmd_name == "pair" {
-                                        crate::adapters::tui::pair_ui::open_empty(&mut state);
+                                        crate::adapters::tui::pair_ui::open_empty(&mut state, cmd_arg);
                                     } else if cmd_name == "rooms" {
                                         notifications::info(&mut state, NoticeSource::Chord, crate::adapters::tui::keymap::table_room::STANDALONE);
                                     } else if cmd_name == "talk" {

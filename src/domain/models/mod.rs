@@ -249,7 +249,9 @@ pub use orchestration_room::{
 };
 #[allow(unused_imports)]
 pub use p2p_peer_spec::{P2pConfigState, P2pPeerSpec};
-pub use pair_view::{PairEnding, PairReceipt, PairStage, PairView, PasteKind, classify_paste};
+pub use pair_view::{
+    PairConversation, PairEnding, PairReceipt, PairStage, PairView, PasteKind, classify_paste,
+};
 #[allow(unused_imports)]
 pub use palette::{PaletteAction, PaletteEntry, PaletteScope};
 #[allow(unused_imports)]

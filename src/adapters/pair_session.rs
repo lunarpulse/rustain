@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::SigningKey;
 use tokio::sync::watch;
 
+use crate::adapters::conversation::opt_in::{Added, OptInStore};
 use crate::adapters::pair_client::{
     Expectation, PairApi, SavedCeremony, approvals, bound_to_this_host, derive, fresh_contribution,
     public_key,
@@ -43,7 +44,9 @@ use crate::adapters::pair_client::{
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::adapters::peer_authority::{JournalError, Known, Pairings, Saved};
-use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
+use crate::domain::models::{
+    PairConversation, PairEnding, PairReceipt, PairStage, PairView, PeerId,
+};
 use crate::domain::services::pairing::{
     AuthorityTuple, CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase,
     Proof, PublicKey, Role,
@@ -168,6 +171,11 @@ pub struct SessionEnv {
     pub relay_url: String,
     /// The transport owner.
     pub owner: Arc<dyn OwnerPort>,
+    /// Where to record the operator's conversation opt-in. `Some` only when the operator
+    /// asked for it for **this** pairing (`rustain pair --talk`, `/pair talk`): the default
+    /// is `None`, and nothing else ever sets it. The peer is written at this side's own *yes*
+    /// and taken out again if the pairing does not complete.
+    pub conversation: Option<OptInStore>,
 }
 
 /// A running session. Dropping it does not end the pairing: a surface that goes
@@ -267,6 +275,9 @@ impl Session {
             view: tx,
             inbox,
             peer: None,
+            remote: None,
+            opted_in: None,
+            conversation: None,
             saved: None,
             words: None,
             alias: None,
@@ -362,6 +373,12 @@ struct Worker {
     view: Arc<watch::Sender<PairView>>,
     inbox: mpsc::Receiver<Command>,
     peer: Option<String>,
+    /// The other side's key, once the words are on screen.
+    remote: Option<PublicKey>,
+    /// The peer this session wrote to the opt-in file (not one that was already there).
+    opted_in: Option<PeerId>,
+    /// What the opt-in came to, once this side said yes with one asked for.
+    conversation: Option<PairConversation>,
     saved: Option<SavedCeremony>,
     words: Option<[&'static str; 3]>,
     alias: Option<String>,
@@ -424,6 +441,39 @@ impl Worker {
                 self.discard_pending();
                 self.end(ending);
             }
+        }
+        self.settle_opt_in();
+    }
+
+    /// Record the operator's conversation opt-in for the peer, at this side's own *yes*: before
+    /// the vote, so that the transport a pairing brings up composes its conversation with it.
+    fn record_opt_in(&mut self) {
+        let (Some(store), Some(remote)) = (self.env.conversation.clone(), self.remote) else {
+            return;
+        };
+        self.conversation = Some(match PeerId::from_public_key(&remote.0) {
+            Err(_) => PairConversation::NotSaved {
+                reason: "the peer's key is not an identity".to_owned(),
+            },
+            Ok(peer) => match store.add(&peer) {
+                Ok(Added::New) => {
+                    self.opted_in = Some(peer);
+                    PairConversation::Allowed
+                }
+                Ok(Added::Present) => PairConversation::AlreadyAllowed,
+                Err(reason) => PairConversation::NotSaved { reason },
+            },
+        });
+    }
+
+    /// The pairing is over. An opt-in this session wrote for a peer that did not end up paired
+    /// goes again: nothing the operator did not finish stays behind.
+    fn settle_opt_in(&mut self) {
+        let (Some(store), Some(peer)) = (&self.env.conversation, self.opted_in.take()) else {
+            return;
+        };
+        if crate::adapters::peer_authority::paired_with(&self.env.workspace, &peer).is_none() {
+            let _ = store.remove(&peer);
         }
     }
 
@@ -576,6 +626,7 @@ impl Worker {
         };
         let alias = alias_for(&remote);
         self.peer = Some(alias.clone());
+        self.remote = Some(remote);
         if let Err(error) = self.journal.begin_pending_routed(
             self.ceremony,
             &alias,
@@ -639,6 +690,7 @@ impl Worker {
                 Ok(Command::Yes { decision }) if !self.voted && self.decision == Some(decision) => {
                     // One use: a second `Yes` for this comparison finds no token.
                     self.decision = None;
+                    self.record_opt_in();
                     if let Some(saved) = &self.saved {
                         let transcript = saved.transcript;
                         match self.api.vote(&id, self.role, &self.env.key, &transcript) {
@@ -788,6 +840,7 @@ impl Worker {
                 peer_key: peer,
                 proved_relay: relay,
                 generation,
+                conversation: self.conversation.clone(),
             })),
             Conclusion::NotSaved(ending) => self.end(ending),
             Conclusion::Withdrawn { detail, unresolved } => {
@@ -1279,6 +1332,7 @@ mod tests {
             .expect("origin"),
             relay_url: "https://relay.example/".to_owned(),
             owner,
+            conversation: None,
         };
         let refused = |ending: &PairEnding| matches!(ending, PairEnding::OwnerIncompatible { detail } if detail.contains("v17"));
         // The issuer.
@@ -2250,6 +2304,148 @@ mod tests {
         assert!(
             !cancels(Command::Yes { decision: 13 }, 13),
             "a yes is not a no"
+        );
+    }
+
+    /// A worker for the opt-in steps alone: its host has the opt-in store `store` (or none,
+    /// the default of every pairing) and has seen `remote`'s words.
+    fn opt_in_worker(
+        dir: &std::path::Path,
+        store: Option<OptInStore>,
+        remote: PublicKey,
+    ) -> Worker {
+        let rendezvous = Rendezvous::new(
+            "https://127.0.0.1:9",
+            crate::adapters::pair_tls::TlsScope::Normal,
+            true,
+        )
+        .expect("origin");
+        let (view, _) = watch::channel(PairView {
+            issuer: true,
+            relay: String::new(),
+            peer: None,
+            stage: PairStage::Contacting,
+        });
+        Worker {
+            api: PairApi::new(rendezvous.clone()),
+            journal: Pairings::for_workspace(dir),
+            env: SessionEnv {
+                workspace: dir.to_path_buf(),
+                key: key(1),
+                rendezvous,
+                relay_url: RELAY.to_owned(),
+                owner: Arc::new(FakeOwner::new(Vec::new())),
+                conversation: store,
+            },
+            role: Role::Issuer,
+            ceremony: Hex([3_u8; 16]),
+            relay: String::new(),
+            view: Arc::new(view),
+            inbox: mpsc::channel().1,
+            peer: None,
+            remote: Some(remote),
+            opted_in: None,
+            conversation: None,
+            saved: None,
+            words: None,
+            alias: None,
+            expires_in_secs: None,
+            voted: false,
+            link_issuer: None,
+            contribution: [0; 32],
+            decision: None,
+            token: 0,
+        }
+    }
+
+    fn peer_of(key_: &SigningKey) -> PeerId {
+        PeerId::from_public_key(&public_key(key_).0).expect("identity")
+    }
+
+    /// AC6 (26.7): the default writes nothing. A pairing that was not started with the opt-in
+    /// leaves no file, whatever the peer is.
+    #[test]
+    fn a_pairing_without_the_opt_in_writes_no_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir
+            .path()
+            .join(crate::adapters::conversation::opt_in::FILE_NAME);
+        let mut worker = opt_in_worker(dir.path(), None, public_key(&key(5)));
+        worker.record_opt_in();
+        worker.settle_opt_in();
+        assert!(!path.exists());
+        assert_eq!(worker.conversation, None);
+    }
+
+    /// AC6 (26.7): the opt-in is written at this side's own yes, and a pairing that does not
+    /// stand takes it back out; one that does stand keeps it. An entry that was already
+    /// there is never this session's to take out.
+    #[test]
+    fn the_opt_in_is_kept_for_a_pairing_that_stands_and_taken_back_for_one_that_does_not() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = OptInStore::at(
+            dir.path()
+                .join(crate::adapters::conversation::opt_in::FILE_NAME),
+        );
+        let peer = peer_of(&key(5));
+
+        // A pairing that never completes.
+        let mut worker = opt_in_worker(dir.path(), Some(store.clone()), public_key(&key(5)));
+        worker.record_opt_in();
+        assert_eq!(worker.conversation, Some(PairConversation::Allowed));
+        assert!(store.rule(&peer).is_some(), "written before the vote");
+        worker.settle_opt_in();
+        assert!(
+            store.rule(&peer).is_none(),
+            "taken back: nothing was paired"
+        );
+        assert!(!store.path().exists());
+
+        // An entry from an earlier opt-in is not this session's.
+        store.add(&peer).expect("earlier opt-in");
+        let mut worker = opt_in_worker(dir.path(), Some(store.clone()), public_key(&key(5)));
+        worker.record_opt_in();
+        assert_eq!(worker.conversation, Some(PairConversation::AlreadyAllowed));
+        worker.settle_opt_in();
+        assert!(store.rule(&peer).is_some(), "left alone");
+        store.remove(&peer).expect("clean");
+
+        // A pairing that stands keeps it.
+        let (journal, id) = provisional(dir.path());
+        let proof = evidence(&journal, &id);
+        let owner = FakeOwner::new(vec![proved(proof, 4)]);
+        assert!(matches!(
+            conclude(&journal, &owner, &id, BUDGET, PAUSE),
+            Conclusion::Paired { .. }
+        ));
+        let mut worker = opt_in_worker(dir.path(), Some(store.clone()), public_key(&key(5)));
+        worker.record_opt_in();
+        worker.settle_opt_in();
+        assert!(
+            store.rule(&peer).is_some(),
+            "the pairing stands, so does the opt-in"
+        );
+    }
+
+    /// A file that is not what an opt-in writes is never overwritten; the pairing goes on and
+    /// the receipt says the opt-in was not saved.
+    #[test]
+    fn an_opt_in_file_that_cannot_be_read_is_left_alone_and_the_receipt_says_so() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = OptInStore::at(
+            dir.path()
+                .join(crate::adapters::conversation::opt_in::FILE_NAME),
+        );
+        std::fs::write(store.path(), "peers = 3\n").expect("hand-written");
+        let mut worker = opt_in_worker(dir.path(), Some(store.clone()), public_key(&key(5)));
+        worker.record_opt_in();
+        assert!(matches!(
+            worker.conversation,
+            Some(PairConversation::NotSaved { .. })
+        ));
+        assert_eq!(
+            std::fs::read_to_string(store.path()).expect("read"),
+            "peers = 3\n"
         );
     }
 }

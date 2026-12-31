@@ -81,7 +81,15 @@ fn scope_for(workspace: &Path, origin: &str) -> Result<(TlsScope, bool, String),
 }
 
 /// The session environment for the server that mints a link.
-pub fn issuer_env(workspace: &Path, owner: Arc<dyn OwnerPort>) -> Result<SessionEnv, String> {
+///
+/// `talk` is the operator's explicit conversation opt-in for this pairing (`rustain pair
+/// --talk`): it is refused here, before any link is minted, when the opt-in file's place
+/// cannot be resolved.
+pub fn issuer_env(
+    workspace: &Path,
+    owner: Arc<dyn OwnerPort>,
+    talk: bool,
+) -> Result<SessionEnv, String> {
     let origin = match process_scope() {
         Some(scope) => scope.registrar_origin.clone(),
         None => configured_origins(workspace)
@@ -94,23 +102,33 @@ pub fn issuer_env(workspace: &Path, owner: Arc<dyn OwnerPort>) -> Result<Session
                     .to_owned()
             })?,
     };
-    env_for(workspace, &origin, owner)
+    env_for(workspace, &origin, owner, talk)
 }
 
-/// The session environment for the endpoint that read `link`.
+/// The session environment for the endpoint that read `link`. `talk` as for [`issuer_env`].
 pub fn presenter_env(
     workspace: &Path,
     link: &PairLink,
     owner: Arc<dyn OwnerPort>,
+    talk: bool,
 ) -> Result<SessionEnv, String> {
-    env_for(workspace, &link.origin, owner)
+    env_for(workspace, &link.origin, owner, talk)
 }
 
 fn env_for(
     workspace: &Path,
     origin: &str,
     owner: Arc<dyn OwnerPort>,
+    talk: bool,
 ) -> Result<SessionEnv, String> {
+    let conversation = if talk {
+        Some(
+            crate::adapters::conversation::opt_in::OptInStore::in_config_dir()
+                .map_err(|why| format!("{why}. Nothing was made."))?,
+        )
+    } else {
+        None
+    };
     let (tls, allow_private, relay_url) = scope_for(workspace, origin)?;
     let rendezvous = Rendezvous::new(origin, tls, allow_private)
         .map_err(|_| "the link names an origin this build will not contact.".to_owned())?;
@@ -120,6 +138,7 @@ fn env_for(
         rendezvous,
         relay_url,
         owner,
+        conversation,
     })
 }
 
@@ -394,7 +413,7 @@ impl PairHost {
     /// Read a pasted link token and start presenting it. The token is parsed here
     /// and nowhere else; on any refusal the ending says why, and nothing was
     /// claimed unless it says so.
-    pub fn open(&self, token: &str) -> Result<(), PairEnding> {
+    pub fn open(&self, token: &str, talk: bool) -> Result<(), PairEnding> {
         let mut live = self.live.lock();
         if live
             .as_ref()
@@ -408,7 +427,7 @@ impl PairHost {
             LinkError::Version => PairEnding::Version,
             LinkError::NotALink | LinkError::Invalid => PairEnding::Invalid,
         })?;
-        let env = presenter_env(&self.workspace, &link, Arc::clone(&self.owner))
+        let env = presenter_env(&self.workspace, &link, Arc::clone(&self.owner), talk)
             .map_err(|detail| PairEnding::Failed { detail })?;
         *live = Some(Session::present(env, link));
         Ok(())
@@ -466,8 +485,8 @@ impl PairHost {
 }
 
 impl crate::adapters::daemon::server::pair::PairPort for PairHost {
-    fn open(&self, token: &str) -> Result<(), PairEnding> {
-        PairHost::open(self, token)
+    fn open(&self, token: &str, talk: bool) -> Result<(), PairEnding> {
+        PairHost::open(self, token, talk)
     }
 
     fn command(&self, yes: bool, decision: u64) -> bool {
@@ -531,8 +550,8 @@ impl LocalControl {
 }
 
 impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
-    fn open(&mut self, token: &str) -> Result<(), PairEnding> {
-        self.host.open(token)?;
+    fn open(&mut self, token: &str, talk: bool) -> Result<(), PairEnding> {
+        self.host.open(token, talk)?;
         self.changes = self.host.subscribe();
         self.generation = self.host.generation();
         Ok(())
@@ -633,6 +652,7 @@ mod tests {
                 .expect("origin"),
             relay_url: "https://relay.example/".to_owned(),
             owner,
+            conversation: None,
         };
         let link = PairLink {
             origin: "https://127.0.0.1:9".to_owned(),

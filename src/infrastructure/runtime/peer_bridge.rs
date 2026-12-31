@@ -2711,6 +2711,13 @@ pub(crate) async fn revoke_peer(
                      no longer admitted; the route goes at the daemon's next restart."
                 ));
             }
+            if let Some(line) = peer
+                .as_ref()
+                .and_then(crate::adapters::conversation::opt_in::forget)
+            {
+                text.push('\n');
+                text.push_str(&line);
+            }
             PeerOutcome {
                 text,
                 failed: false,
@@ -2729,6 +2736,13 @@ pub(crate) async fn revoke_peer(
                     "\nThe running daemon did not drop its live route ({reason}). The peer is \
                      no longer admitted; the route goes at the daemon's next restart."
                 ));
+            }
+            if let Some(line) = peer
+                .as_ref()
+                .and_then(crate::adapters::conversation::opt_in::forget)
+            {
+                text.push('\n');
+                text.push_str(&line);
             }
             PeerOutcome {
                 text,

@@ -32,6 +32,11 @@ can_interrupt = false # true: this peer's interrupt stops the exact running step
 agent_sends = false   # local agent's permission to send to this peer, default false
 ```
 
+You do not have to write this by hand: `rustain pair --talk` (and `/pair talk` at the control
+centre) records an opt-in for the peer you are pairing with, in `conversation-opt-in.toml` beside
+your profile, when you confirm the words; see `docs/relay-pairing.md`, "Conversation opt-in at
+pairing". A rule you write here for the same peer wins over it.
+
 Use the peer ID, not its alias, for the policy key. `allow` permits automatic
 queueing. `can_interrupt = true` lets that paired peer's `interrupt` message stop
 the step that was running when it arrived (it is independent of `accept`, and a

@@ -94,7 +94,11 @@ fn render_commands(page: &mut String, scene: &Scene) {
 fn command_line(side: Side, command: &SceneCommand) -> String {
     let side = side.as_str();
     match command {
-        SceneCommand::Pair {} => format!("{side}: run `rustain pair`."),
+        SceneCommand::Pair {} => format!(
+            "{side}: run `rustain pair --talk`. The flag is your own opt-in to conversation with \
+             the peer: no profile edit is needed. On hq the same opt-in is `/pair talk`, typed \
+             before the link is pasted."
+        ),
         SceneCommand::PeerRevoke { peer } => format!(
             "{side}: run `rustain peer revoke <name of {}>`; `rustain peer list` shows the name.",
             peer.side().as_str()

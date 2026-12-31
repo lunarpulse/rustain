@@ -67,6 +67,23 @@ pub struct PairReceipt {
     pub proved_relay: String,
     /// The grant generation the proof was made and promoted under.
     pub generation: u64,
+    /// What the operator's conversation opt-in at this pairing came to; `None` when none was
+    /// asked for (the default: conversation stays off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<PairConversation>,
+}
+
+/// What an explicit conversation opt-in at pairing (`--talk`, `/pair talk`) came to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum PairConversation {
+    /// The peer was written to the operator's opt-in file.
+    Allowed,
+    /// The file already carried the peer.
+    AlreadyAllowed,
+    /// Nothing was written (the reason names the file and what is wrong with it). The pairing
+    /// itself is unaffected, and conversation with this peer stays as it was.
+    NotSaved { reason: String },
 }
 
 /// How a pairing ended without completing, or completed without reach.
@@ -354,12 +371,30 @@ impl PairEnding {
     }
 }
 
+impl PairConversation {
+    /// The receipt row that says what the opt-in did, and what it did not widen.
+    #[must_use]
+    pub fn row(&self, alias: &str) -> String {
+        match self {
+            Self::Allowed | Self::AlreadyAllowed => format!(
+                "Conversation with {alias}: on, as you asked. Your agent and {alias} may talk; \
+                 `rustain peer revoke {alias}` takes it back. A rule you wrote in your profile \
+                 for it wins, and a profile that sets enabled = false keeps conversation off."
+            ),
+            Self::NotSaved { reason } => format!(
+                "Conversation with {alias}: NOT turned on ({reason}). The pairing is unaffected; \
+                 fix that and pair again, or edit your profile."
+            ),
+        }
+    }
+}
+
 impl PairReceipt {
     /// The five receipt rows the contract paints (peer, relay, round trip, words,
     /// peer-not-owned plus the revoke location).
     #[must_use]
     pub fn rows(&self) -> Vec<String> {
-        vec![
+        let mut rows = vec![
             format!(
                 "Paired with {} | {} | round trip {} ms (just now)",
                 self.alias, self.relay, self.rtt_ms
@@ -370,8 +405,15 @@ impl PairReceipt {
                  your messages: it can run them, hold them for its operator, or refuse.",
                 self.alias
             ),
-            format!("Revoke any time: `rustain peer revoke {}`.", self.alias),
-        ]
+        ];
+        if let Some(conversation) = &self.conversation {
+            rows.push(conversation.row(&self.alias));
+        }
+        rows.push(format!(
+            "Revoke any time: `rustain peer revoke {}`.",
+            self.alias
+        ));
+        rows
     }
 }
 
@@ -396,6 +438,13 @@ mod tests {
             PairEnding::Unknown
                 .statement("srv")
                 .starts_with("Unknown: the relay did not confirm")
+        );
+        assert!(
+            PairConversation::NotSaved {
+                reason: "the file is wrong".into()
+            }
+            .row("srv")
+            .contains("NOT turned on")
         );
         // A commit that won the race says where the revoke is.
         assert!(PairEnding::CommitWon.statement("srv").contains("revoke"));

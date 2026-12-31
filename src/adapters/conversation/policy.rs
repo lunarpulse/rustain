@@ -9,6 +9,10 @@
 //! when it finds one it says so in a fixed notice that carries none of its text.
 //! A policy that cannot be parsed is disabled, never partly applied.
 //!
+//! One operator-owned addition sits under the profile: the peers the operator opted in at
+//! pairing ([`super::opt_in`]). It only adds a rule for a peer the profile does not list, and
+//! enables conversation only where the profile says nothing about `enabled`.
+//!
 //! ```toml
 //! [tools.config.conversation]
 //! enabled = true            # default false: nothing is received
@@ -23,6 +27,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::opt_in::OptInStore;
 use crate::domain::models::conversation_delivery::PrincipalKey;
 use crate::domain::models::{PeerId, PortDimension, ResolvedProfile};
 use crate::domain::services::conversation_mailbox::{IngestPolicy, MailboxLimits};
@@ -60,7 +65,12 @@ pub struct PolicyError(String);
 #[derive(Clone, Debug, Default)]
 pub struct ConversationPolicy {
     enabled: bool,
+    /// What the profile wrote for `enabled`, if it wrote anything: an explicit value is the
+    /// operator's own decision and a pairing opt-in never overrides it.
+    profile_enabled: Option<bool>,
     peers: HashMap<PeerId, PeerRule>,
+    /// The operator's pairing-time opt-ins, read at every lookup ([`OptInStore`]).
+    opt_in: Option<OptInStore>,
     peer_wakes: Option<usize>,
     session_wakes: Option<usize>,
 }
@@ -121,12 +131,15 @@ impl ConversationPolicy {
         }) {
             return Err(bad(&format!("unknown key {unknown}")));
         }
-        let enabled = match table.get("enabled") {
-            None => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| bad("enabled must be true or false"))?,
+        let profile_enabled = match table.get("enabled") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| bad("enabled must be true or false"))?,
+            ),
         };
+        let enabled = profile_enabled == Some(true);
         let mut peers = HashMap::new();
         if let Some(listed) = table.get("peers") {
             let listed = listed
@@ -175,7 +188,9 @@ impl ConversationPolicy {
         }
         Ok(Self {
             enabled,
+            profile_enabled,
             peers,
+            opt_in: None,
             peer_wakes: count(table, "peer_wakes")?,
             session_wakes: count(table, "session_wakes")?,
         })
@@ -209,11 +224,13 @@ impl ConversationPolicy {
     ) -> LoadedPolicy {
         let mut notices = Vec::new();
         let mut valid = true;
-        let policy = Self::from_selection(selection).unwrap_or_else(|error| {
-            notices.push(error.to_string());
-            valid = false;
-            Self::disabled()
-        });
+        let policy = Self::from_selection(selection)
+            .and_then(Self::with_operator_opt_in)
+            .unwrap_or_else(|error| {
+                notices.push(error.to_string());
+                valid = false;
+                Self::disabled()
+            });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
@@ -232,11 +249,13 @@ impl ConversationPolicy {
     pub fn load(profile: &ResolvedProfile, workspace: &Path) -> LoadedPolicy {
         let mut notices = Vec::new();
         let mut valid = true;
-        let policy = Self::from_profile(profile).unwrap_or_else(|error| {
-            notices.push(error.to_string());
-            valid = false;
-            Self::disabled()
-        });
+        let policy = Self::from_profile(profile)
+            .and_then(Self::with_operator_opt_in)
+            .unwrap_or_else(|error| {
+                notices.push(error.to_string());
+                valid = false;
+                Self::disabled()
+            });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
@@ -257,8 +276,36 @@ impl ConversationPolicy {
     /// `None` when conversation is off.
     #[must_use]
     pub fn rule(&self, peer: &PeerId) -> Option<PeerRule> {
-        self.enabled
-            .then(|| self.peers.get(peer).copied().unwrap_or_default())
+        self.enabled.then(|| {
+            self.peers
+                .get(peer)
+                .copied()
+                .or_else(|| self.opt_in.as_ref().and_then(|store| store.rule(peer)))
+                .unwrap_or_default()
+        })
+    }
+
+    /// [`Self::with_opt_in`] with the operator's own file; a host with no config directory
+    /// has no opt-ins.
+    fn with_operator_opt_in(self) -> Result<Self, PolicyError> {
+        match OptInStore::in_config_dir() {
+            Ok(store) => self.with_opt_in(store),
+            Err(_) => Ok(self),
+        }
+    }
+
+    /// Put the operator's pairing opt-ins under this policy: they add rules for peers the
+    /// profile does not list, and switch conversation on only when the profile says nothing
+    /// about it. An opt-in file that cannot be read is an invalid policy: nothing is applied.
+    fn with_opt_in(mut self, store: OptInStore) -> Result<Self, PolicyError> {
+        let peers = store
+            .peers()
+            .map_err(|why| PolicyError(format!("the conversation opt-in file: {why}")))?;
+        if !peers.is_empty() && self.profile_enabled.is_none() {
+            self.enabled = true;
+        }
+        self.opt_in = Some(store);
+        Ok(self)
     }
 
     /// The mailbox verdict inputs for one arrival, or `None` when it must be
@@ -484,5 +531,97 @@ mod tests {
         assert_eq!((limits.peer_wakes, limits.session_wakes), (2, 3));
         let default = ConversationPolicy::disabled().limits();
         assert_eq!((default.peer_wakes, default.session_wakes), (5, 20));
+    }
+
+    fn opted(peers: &[PeerId]) -> (tempfile::TempDir, OptInStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OptInStore::at(dir.path().join(super::super::opt_in::FILE_NAME));
+        for peer in peers {
+            store.add(peer).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// 26.7 AC6: with no opt-in the profile alone decides, exactly as before; with one, a
+    /// profile that says nothing gets conversation on for that peer and for no one else.
+    #[test]
+    fn a_pairing_opt_in_switches_conversation_on_for_that_peer_only() {
+        let (_dir, none) = opted(&[]);
+        let off = parse("").unwrap().with_opt_in(none).unwrap();
+        assert!(
+            !off.enabled() && off.rule(&peer(1)).is_none(),
+            "no opt-in: as today"
+        );
+
+        let (_dir, store) = opted(&[peer(1)]);
+        let on = parse("").unwrap().with_opt_in(store).unwrap();
+        assert!(on.enabled());
+        let rule = on.rule(&peer(1)).unwrap();
+        assert_eq!((rule.accept, rule.agent_sends), (Accept::Allow, true));
+        assert!(!rule.can_interrupt, "an opt-in never grants the interrupt");
+        let stranger = on.rule(&peer(2)).unwrap();
+        assert_eq!(
+            (stranger.accept, stranger.agent_sends),
+            (Accept::Hold, false)
+        );
+        assert!(on.ingest_policy(&peer(1)).unwrap().allow_unsolicited);
+    }
+
+    /// 26.7 AC6: a rule the operator wrote for the peer wins, and an explicit `enabled =
+    /// false` keeps conversation off: the opt-in never widens what was written by hand.
+    #[test]
+    fn a_hand_written_rule_and_an_explicit_off_win_over_the_opt_in() {
+        let (_dir, store) = opted(&[peer(1), peer(2)]);
+        let written = format!(
+            "[tools.config.conversation]\nenabled = true\n\
+             [tools.config.conversation.peers.{}]\naccept = \"refuse\"\n\
+             [tools.config.conversation.peers.{}]\naccept = \"hold\"\ncan_interrupt = true\n",
+            peer(1).as_str(),
+            peer(2).as_str()
+        );
+        let policy = parse(&written).unwrap().with_opt_in(store.clone()).unwrap();
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Refuse);
+        assert!(policy.ingest_policy(&peer(1)).is_none(), "still refused");
+        let held = policy.rule(&peer(2)).unwrap();
+        assert_eq!(held.accept, Accept::Hold);
+        assert!(!held.agent_sends, "the hand-written rule is the whole rule");
+
+        let off = parse("[tools.config.conversation]\nenabled = false\n")
+            .unwrap()
+            .with_opt_in(store)
+            .unwrap();
+        assert!(!off.enabled() && off.rule(&peer(1)).is_none());
+    }
+
+    /// 26.7 AC6: revoke removes what the opt-in added, on a policy that is already running:
+    /// the file is read at every lookup.
+    #[test]
+    fn an_opt_in_added_or_removed_after_load_acts_on_the_running_policy() {
+        let (_dir, store) = opted(&[]);
+        let policy = parse("[tools.config.conversation]\nenabled = true\n")
+            .unwrap()
+            .with_opt_in(store.clone())
+            .unwrap();
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Hold);
+        store.add(&peer(1)).unwrap();
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Allow);
+        store.remove(&peer(1)).unwrap();
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Hold);
+    }
+
+    /// A file that is not an opt-in file is an invalid policy: nothing from it applies.
+    #[test]
+    fn an_unreadable_opt_in_file_disables_conversation_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OptInStore::at(dir.path().join(super::super::opt_in::FILE_NAME));
+        std::fs::write(store.path(), "enabled = true\n").unwrap();
+        let error = parse("")
+            .unwrap()
+            .with_opt_in(store)
+            .expect_err("a key an opt-in file does not have");
+        assert!(
+            error.to_string().contains("conversation opt-in file"),
+            "{error}"
+        );
     }
 }

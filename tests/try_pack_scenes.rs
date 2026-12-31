@@ -3008,7 +3008,7 @@ fn pages_print_the_by_hand_command_of_each_verb_and_other_pages_do_not() {
     let catalog = Catalog::embedded().unwrap();
     let pair = catalog.render_page(1).unwrap();
     assert!(
-        pair.contains("\nBy hand\n  srv: run `rustain pair`.\n"),
+        pair.contains("\nBy hand\n  srv: run `rustain pair --talk`."),
         "{pair}"
     );
     let end = catalog.render_page(8).unwrap();
