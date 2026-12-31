@@ -1,8 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use agent_client_protocol::{self as acp, Client as _};
 use anyhow::Result;
@@ -119,6 +121,29 @@ async fn stdin_hangup() {
     std::future::pending().await
 }
 
+/// The process's stdout for the SDK. The caller keeps a clone: only this writer knows whether
+/// a write it accepted has reached the pipe.
+#[derive(Clone)]
+struct SharedStdout(Arc<parking_lot::Mutex<tokio::io::Stdout>>);
+
+impl tokio::io::AsyncWrite for SharedStdout {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.0.lock()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.0.lock()).poll_shutdown(cx)
+    }
+}
+
 /// Run rustain as an ACP agent over process stdio.
 pub async fn run_acp(
     app_config: AppConfig,
@@ -148,7 +173,8 @@ pub(crate) async fn run_acp_recorded(
     persona: Arc<dyn crate::domain::ports::PersonaPort>,
     recording: Option<crate::domain::ports::local_trace::TraceRecorder>,
 ) -> Result<()> {
-    let outgoing = tokio::io::stdout().compat_write();
+    let mut stdout = SharedStdout(Arc::new(parking_lot::Mutex::new(tokio::io::stdout())));
+    let outgoing = stdout.clone().compat_write();
     let incoming = tokio::io::stdin().compat();
     tracing::debug!(target: "acp", ?client_profile, "ACP client profile selected; R1 profiles are behavior-identical");
     // Story 23.1 (code review CR231-03, R2-03, R2-04): SIGINT/SIGTERM is
@@ -203,13 +229,14 @@ pub(crate) async fn run_acp_recorded(
         std::process::exit(1);
     }
     // The SDK can finish while a response still waits on a full stdout that the client no
-    // longer reads. Returning would make the runtime's shutdown wait for that write for good.
-    let flush = tokio::task::spawn_blocking(|| std::io::Write::flush(&mut std::io::stdout()));
-    if tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+    // longer reads. `Ok` would let the runtime's shutdown wait for that write for good; an
+    // error ends the process first.
+    let drain = tokio::io::AsyncWriteExt::flush(&mut stdout);
+    if tokio::time::timeout(std::time::Duration::from_secs(5), drain)
         .await
         .is_err()
     {
-        std::process::exit(1);
+        anyhow::bail!("the ACP client closed its requests and stopped reading responses");
     }
     result
 }
