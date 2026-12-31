@@ -1284,13 +1284,19 @@ mod live {
         }
 
         /// Start one more actor after the run is up (an actor that joins late, such as a
-        /// stranger): its own home, `seed` into its workspace, its own daemon joined to the
-        /// run, and ready. Nothing else of the run changes.
+        /// stranger or a fourth room member): its own home, `seed` into its workspace,
+        /// `config` (paths under its own configuration directory) before its daemon starts,
+        /// its own daemon joined to the run, and ready. Nothing else of the run changes.
         ///
         /// # Errors
         /// The name is not valid or is taken, or a step failed; what this call made is
         /// stopped, and the run goes on without it.
-        pub async fn add_actor(&mut self, name: &str, seed: &[SeedFile]) -> Result<(), RunRefusal> {
+        pub async fn add_actor(
+            &mut self,
+            name: &str,
+            seed: &[SeedFile],
+            config: &[(PathBuf, String)],
+        ) -> Result<(), RunRefusal> {
             let invalid = |reason: &str| Err(RunRefusal::Spec(reason.to_owned()));
             if !valid_name(name) {
                 return invalid("an actor name is one to eight lowercase letters or digits");
@@ -1312,6 +1318,10 @@ mod live {
                 .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
             for file in seed {
                 write_seed(&home, file)
+                    .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
+            }
+            for (path, contents) in config {
+                write_config(&home, path, contents)
                     .map_err(|error| failed(StartStep::Home(name.to_owned()), error))?;
             }
             let key = endpoint_bytes(&home.data_dir)

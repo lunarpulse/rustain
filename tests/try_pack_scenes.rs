@@ -2309,7 +2309,7 @@ fn the_playbook_says_what_each_key_is_in_the_words_of_the_screen() {
         "test presses ^X j.",
         "dev types \"auth-flow\".",
         "dev waits until \"You are not in a room.\" is on screen (at most 10 s).",
-        "test waits until \"Kira invited your agent\" is on screen (at most 15 s).",
+        "test waits until \"Asks you: auth-flow\" is on screen (at most 15 s).",
     ] {
         assert!(
             page.contains(&format!(". {line}\n")),
@@ -2363,14 +2363,22 @@ fn scene_9_turns_rooms_on_in_every_writer_before_anyone_is_invited() {
             "{side}: off {off}, on {on}, create {create}"
         );
     }
-    for side in ["test", "docs"] {
-        let invited = sees_at(&scene, side, "Kira invited your agent").unwrap();
+    for (side, agent) in [("test", "mina-agent"), ("docs", "joon-agent")] {
+        let arrived = sees_at(&scene, side, "Asks you: auth-flow").unwrap();
+        let card = sees_at(
+            &scene,
+            side,
+            &format!("invited your agent \"{agent}\" to a room."),
+        )
+        .unwrap();
+        let limit = press_at(&scene, side, "invite_limit").unwrap();
         let accepted = decide_at(&scene, side, "accept").unwrap();
         let joined = sees_at(&scene, side, "Joined auth-flow.").unwrap();
         assert!(
-            create < invited && invited < accepted && accepted < joined,
-            "{side}"
+            create < arrived && arrived < card && card < limit && limit < accepted,
+            "{side}: the card is read and its limit set before it is accepted"
         );
+        assert!(accepted < joined, "{side}");
     }
     // The creator never answers an invite, and nobody answers one for another operator.
     assert_eq!(decide_at(&scene, "dev", "accept"), None);
@@ -2383,12 +2391,13 @@ fn scene_15_turns_rooms_on_for_design_then_invites_and_catches_it_up() {
     let off = sees_at(&scene, "design", "Rooms are off.").unwrap();
     let on = decide_at(&scene, "design", "turn_on").unwrap();
     let invite = press_at(&scene, "dev", "member_invite").unwrap();
-    let invited = sees_at(&scene, "design", "Kira invited your agent").unwrap();
+    let arrived = sees_at(&scene, "design", "Asks you: auth-flow").unwrap();
     let accepted = decide_at(&scene, "design", "accept").unwrap();
-    let card = sees_at(&scene, "design", "You joined late. Where things stand:").unwrap();
-    let shared = press_at(&scene, "design", "share_summary").unwrap();
-    assert!(off < on && on < invited && invite < invited && invited < accepted);
-    assert!(accepted < card && card < shared);
+    let card = sees_at(&scene, "design", "earlier entries, oldest first.").unwrap();
+    assert!(off < on && on < arrived && invite < arrived && arrived < accepted);
+    assert!(accepted < card, "the catch-up card is read after joining");
+    // No summary exists in a room that did no work, so nothing is shared with design's agent.
+    assert_eq!(press_at(&scene, "design", "share_summary"), None);
     assert!(sees_at(&scene, "dev", "4 members | you created it").is_some());
     assert!(sees_at(&scene, "dev", "3 members | you created it").is_some());
 }
@@ -2458,35 +2467,21 @@ fn a_scene_needing_another_names_it_on_its_page() {
 }
 
 #[test]
-fn try_room_prints_the_page_and_refuses_everything_else() {
+fn try_room_prints_the_page_and_refuses_what_is_not_the_room_pack() {
     let catalog = RoomCatalog::embedded().unwrap();
     assert_eq!(
-        try_room(true, Some(15), true).unwrap(),
+        try_room(true, Some(15)).unwrap(),
         catalog.render_playbook(Some(15)).unwrap()
     );
     assert_eq!(
-        try_room(true, None, true).unwrap(),
+        try_room(true, None).unwrap(),
         catalog.render_playbook(None).unwrap()
     );
-
-    for scene in [None, Some(9), Some(15)] {
-        let error = try_room(true, scene, false).unwrap_err();
-        assert_eq!(error, RoomTryError::NoRun);
-        let sentence = error.to_string();
-        assert!(sentence.contains("not part of this build"), "{sentence}");
-        assert!(sentence.contains("--playbook"), "{sentence}");
-        for promise in ["soon", "later", "will", "next", "coming", "release", "202"] {
-            assert!(
-                !sentence.to_lowercase().contains(promise),
-                "no promise (`{promise}`): {sentence}"
-            );
-        }
-    }
-    let error = try_room(false, None, true).unwrap_err();
+    let error = try_room(false, None).unwrap_err();
     assert_eq!(error, RoomTryError::NeedsRoom);
     assert!(error.to_string().contains("--room"));
     assert!(matches!(
-        try_room(true, Some(10), true),
+        try_room(true, Some(10)),
         Err(RoomTryError::Pack(
             rustain::adapters::try_pack::PackUseError::Unknown(UnknownScene(10))
         ))

@@ -80,6 +80,18 @@ impl RoomInviteDecision {
     fn can_accept(&self) -> bool {
         self.card.blocked.is_none() && self.in_room.is_none() && self.limit.is_some()
     }
+
+    /// Whether a key now would accept: an accept is offered and no answer is on its way.
+    #[must_use]
+    pub fn accepts(&self) -> bool {
+        self.can_accept() && !self.sent && !self.closed()
+    }
+
+    /// Whether the card still takes an answer (a decline at least).
+    #[must_use]
+    pub fn answerable(&self) -> bool {
+        !self.sent && !self.closed()
+    }
 }
 
 /// What a turn-off, a leave or a removal card remembers: what it asks, of which room, and the

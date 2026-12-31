@@ -459,14 +459,21 @@ pub async fn run() -> Result<()> {
         };
     }
 
-    // `try --room` prints an embedded page: no logging, config, provider or terminal.
+    // `try --room --playbook` prints an embedded page; `try --room` replays the room scenes
+    // on this machine. Neither reads logging, config, provider or key of the operator's.
     if let Some(Command::Try {
         room,
         scene,
         playbook,
     }) = &cli.command
     {
-        return match crate::adapters::try_pack::try_room(*room, *scene, *playbook) {
+        if *room && !*playbook {
+            return match crate::adapters::try_pack::try_room_run(*scene).await {
+                0 => Ok(()),
+                code => Err(SubcommandExit(code).into()),
+            };
+        }
+        return match crate::adapters::try_pack::try_room(*room, *scene) {
             Ok(page) => {
                 print!("{page}");
                 Ok(())

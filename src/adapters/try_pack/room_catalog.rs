@@ -44,7 +44,7 @@ pub const ROOM_SCENE_SCHEMA_V2: &str =
 pub const ROOM_SCENE_EXAMPLE_V2: &str =
     include_str!("../../../assets/try-it/room/scene-v2.example.json");
 
-/// What `rustain try --room` could not do.
+/// What `rustain try --room --playbook` could not do.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum RoomTryError {
     /// `try` without `--room`: the room pack is the only pack this build has.
@@ -53,30 +53,23 @@ pub enum RoomTryError {
          playbook with: rustain try --room --playbook"
     )]
     NeedsRoom,
-    /// `try --room` without `--playbook`.
-    #[error(
-        "Live and replay runs of the room pack are not part of this build. Nothing was started. \
-         To read what the scenes do, add --playbook."
-    )]
-    NoRun,
     /// The embedded pack did not validate, or the scene is not in it.
     #[error(transparent)]
     Pack(#[from] PackUseError),
 }
 
-/// What `rustain try` prints: the playbook page of the room pack, or why it cannot.
+/// What `rustain try --room --playbook` prints: the playbook page of the room pack.
 ///
 /// The page is rendered from the validated embedded scenes alone. It runs nothing and
-/// needs no provider key, network or terminal multiplexer.
+/// needs no provider key, network or terminal multiplexer; it is what to do by hand, with
+/// your own provider, on three machines, and it is the page the replay (`rustain try
+/// --room`) plays.
 ///
 /// # Errors
-/// `--room` or `--playbook` is missing, the pack is invalid, or the scene is not in it.
-pub fn try_room(room: bool, scene: Option<u8>, playbook: bool) -> Result<String, RoomTryError> {
+/// `--room` is missing, the pack is invalid, or the scene is not in it.
+pub fn try_room(room: bool, scene: Option<u8>) -> Result<String, RoomTryError> {
     if !room {
         return Err(RoomTryError::NeedsRoom);
-    }
-    if !playbook {
-        return Err(RoomTryError::NoRun);
     }
     let catalog = RoomCatalog::embedded().map_err(|error| PackUseError::Invalid(error.clone()))?;
     Ok(catalog
@@ -100,6 +93,15 @@ pub struct RoomPlan<'a> {
 }
 
 impl<'a> RoomPlan<'a> {
+    /// A plan of exactly these scenes, in this order: what a test of the player runs on.
+    #[cfg(test)]
+    pub(super) fn of(scenes: Vec<&'a RoomScene>) -> Self {
+        Self {
+            selected: None,
+            scenes,
+        }
+    }
+
     /// The scene the operator asked for; `None` for the whole pack.
     #[must_use]
     pub const fn selected(&self) -> Option<u8> {

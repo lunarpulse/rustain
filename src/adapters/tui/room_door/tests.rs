@@ -585,10 +585,15 @@ fn the_members_block_says_where_each_invite_stands_in_its_own_words() {
         ],
     );
     // The open invite offers no Invite again; the finished ones do, for exactly that agent.
-    assert!(
-        door.on_key(RoomCmd::Invite).is_empty(),
-        "test is still waiting"
+    // A row that is not a finished invite offers no "again": `i` asks for the paired agents
+    // instead (the picker), and Esc closes it without sending an invite.
+    assert_eq!(
+        wire(&door.on_key(RoomCmd::Invite)),
+        wire(&[ClientFrame::RoomInvite {
+            action: InviteAction::ListInvitable
+        }])
     );
+    assert!(door.on_key(RoomCmd::Close).is_empty());
     door.on_key(RoomCmd::Down);
     door.on_key(RoomCmd::Down);
     assert_says(
@@ -606,6 +611,91 @@ fn the_members_block_says_where_each_invite_stands_in_its_own_words() {
         door.on_key(RoomCmd::Invite).is_empty(),
         "an observer invites nobody"
     );
+}
+
+#[test]
+fn the_creator_invites_a_paired_agent_that_was_never_invited_into_the_room_that_exists() {
+    let mut room = view(1, vec![member(1, "dev", "Kira", true)]);
+    room.sent = vec![sent(2, "test", SentState::Offered)];
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(room));
+    door.on_key(RoomCmd::Members);
+    assert_eq!(
+        wire(&door.on_key(RoomCmd::Invite)),
+        wire(&[ClientFrame::RoomInvite {
+            action: InviteAction::ListInvitable
+        }])
+    );
+    assert_eq!(
+        door.pane(),
+        Some(RoomPane::Form),
+        "the picker takes the form's keys"
+    );
+    let listed = |n: u8, alias: &str| PairedPeer {
+        peer: peer(n),
+        alias: alias.to_owned(),
+    };
+    door.apply(&DaemonFrame::RoomInviteResult {
+        outcome: InviteOutcome::Invitable {
+            peers: vec![
+                listed(2, "test"),
+                listed(5, "agent-5"),
+                listed(6, "agent-6"),
+            ],
+        },
+    });
+    // The agent already invited is not offered again; the two others are.
+    assert_says_tall(
+        &door,
+        &[
+            "Invite agents paired with you",
+            "[ ] agent-5 remote",
+            "[ ] agent-6 remote",
+        ],
+    );
+    assert_silent(&door, &["[ ] test remote"]);
+    // Nothing is picked: Enter sends nothing and the picker stays.
+    assert!(door.on_key(RoomCmd::Submit).is_empty());
+    door.on_key(RoomCmd::Down);
+    door.on_key(RoomCmd::Toggle);
+    assert_says_tall(&door, &["[x] agent-6 remote"]);
+    assert_eq!(
+        wire(&door.on_key(RoomCmd::Submit)),
+        wire(&[ClientFrame::RoomInvite {
+            action: InviteAction::Invite { peer: peer(6) }
+        }])
+    );
+    assert_eq!(door.pane(), Some(RoomPane::Door), "the picker closed");
+    assert_silent(&door, &["Invite agents paired with you"]);
+}
+
+#[test]
+fn only_the_creator_writer_opens_the_invite_picker_and_esc_sends_nothing() {
+    let mut mine = view(
+        2,
+        vec![
+            member(1, "dev", "Kira", true),
+            member(2, "test", "Mina", false),
+        ],
+    );
+    mine.sent = Vec::new();
+    // A member who is not the creator invites nobody.
+    let mut door = door_with(switch(true, RoomsLayer::User), in_room(mine));
+    door.on_key(RoomCmd::Members);
+    assert!(door.on_key(RoomCmd::Invite).is_empty());
+    // The creator as an observer neither.
+    let mut door = door_with(
+        switch(true, RoomsLayer::User),
+        in_room(view(1, vec![member(1, "dev", "Kira", true)])),
+    );
+    door.on_key(RoomCmd::Members);
+    door.set_writer(false);
+    assert!(door.on_key(RoomCmd::Invite).is_empty());
+    // Esc closes an open picker and sends no invite.
+    door.set_writer(true);
+    door.on_key(RoomCmd::Invite);
+    door.on_key(RoomCmd::Toggle);
+    assert!(door.on_key(RoomCmd::Close).is_empty());
+    assert_eq!(door.pane(), Some(RoomPane::Door));
 }
 
 #[test]

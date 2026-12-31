@@ -49,6 +49,7 @@ use crate::adapters::tui::decision_queue::{self, DecisionItem, DecisionKind, Dec
 use crate::adapters::tui::keymap::resolve::rows_of;
 use crate::adapters::tui::keymap::table_card::CardCmd;
 use crate::adapters::tui::keymap::table_permission::PermissionCmd;
+use crate::adapters::tui::keymap::table_room::RoomCmd;
 use crate::adapters::tui::keymap::{CommandId, Context, Host, Key};
 use crate::adapters::tui::notification_log::LogFacts;
 use crate::adapters::tui::pair_ui;
@@ -97,8 +98,8 @@ impl Answer {
 /// What is on offer now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
-    /// The card's kind: `pair`, `permission`, `consent`, `peer_message` (anything else is
-    /// `other` and offers no answer).
+    /// The card's kind: `pair`, `permission`, `consent`, `peer_message`, `rooms_on`,
+    /// `room_invite` (anything else is `other` and offers no answer).
     pub kind: String,
     /// The card's own identity.
     pub id: String,
@@ -108,6 +109,10 @@ pub struct Decision {
     pub armed: bool,
     /// The answers the card offers now.
     pub answers: Vec<Answer>,
+    /// The card's own text field is open and takes the keys: text typed now goes into it
+    /// (an invite's limit), and no answer is armed until it is closed.
+    #[serde(default)]
+    pub typing: bool,
 }
 
 /// What `current` says.
@@ -315,6 +320,7 @@ pub fn pair_decision(
         digest: digest(&["pair", &words, &token.to_string()]),
         armed,
         answers,
+        typing: false,
     }
 }
 
@@ -502,6 +508,8 @@ fn kind_name(kind: DecisionKind) -> &'static str {
         DecisionKind::Permission | DecisionKind::ServerPermission => "permission",
         DecisionKind::Consent => "consent",
         DecisionKind::PeerMessage => "peer_message",
+        DecisionKind::RoomsOn => "rooms_on",
+        DecisionKind::RoomInvite => "room_invite",
         _ => "other",
     }
 }
@@ -522,6 +530,16 @@ fn answers_of(item: &DecisionItem) -> Vec<Answer> {
         (DecisionKind::Consent, _) => &[Answer::Yes, Answer::Always, Answer::No],
         (DecisionKind::PeerMessage | DecisionKind::ServerPermission, _) => {
             &[Answer::Yes, Answer::No]
+        }
+        (DecisionKind::RoomsOn, _) => &[Answer::Yes, Answer::No],
+        // An accept is offered only once nothing blocks it and the operator's own limit is
+        // set; a decline is always there until the answer is on its way.
+        (DecisionKind::RoomInvite, DecisionSubject::RoomInvite(payload)) => {
+            match (payload.accepts(), payload.answerable()) {
+                (true, _) => &[Answer::Yes, Answer::No],
+                (false, true) => &[Answer::No],
+                (false, false) => &[],
+            }
         }
         _ => &[],
     };
@@ -553,6 +571,10 @@ fn command_of(kind: DecisionKind, answer: Answer) -> Option<CommandId> {
             Answer::Yes,
         ) => CommandId::Card(CardCmd::Yes),
         (DecisionKind::Consent, Answer::Always) => CommandId::Card(CardCmd::Always),
+        (DecisionKind::RoomsOn, Answer::Yes) => CommandId::Room(RoomCmd::Confirm),
+        (DecisionKind::RoomsOn, Answer::No) => CommandId::Room(RoomCmd::Keep),
+        (DecisionKind::RoomInvite, Answer::Yes) => CommandId::Room(RoomCmd::Accept),
+        (DecisionKind::RoomInvite, Answer::No) => CommandId::Room(RoomCmd::Decline),
         (
             DecisionKind::Consent
             | DecisionKind::Pair
@@ -614,6 +636,7 @@ pub fn tui_offer(state: &TuiState, facts: &LogFacts) -> (Option<Decision>, usize
                 digest: digest(&[name, &item.source, &item.summary, &item.detail]),
                 armed: ready && *kind != DecisionKind::Pair,
                 answers,
+                typing: in_front && typing,
             }
         }
     };
@@ -869,6 +892,7 @@ mod tests {
             digest: digest(&["permission", "tool-1"]),
             armed: true,
             answers: vec![Answer::Yes, Answer::No],
+            typing: false,
         };
         let pair = offer(true);
         let for_pair = decide(&judge, &pair, Answer::Yes);
@@ -1039,7 +1063,9 @@ mod tests {
 
     #[test]
     fn an_answer_is_the_key_of_the_cards_own_registry_row_and_only_if_it_has_one() {
-        use DecisionKind::{Budget, Consent, Pair, PeerMessage, Permission, ServerPermission};
+        use DecisionKind::{
+            Budget, Consent, Pair, PeerMessage, Permission, RoomInvite, RoomsOn, ServerPermission,
+        };
         let pressed = |kind, answer| char_of(key_for(kind, answer));
         assert_eq!(pressed(Permission, Answer::Yes), Some('y'));
         assert_eq!(pressed(Permission, Answer::Session), Some('s'));
@@ -1054,6 +1080,12 @@ mod tests {
         assert_eq!(pressed(ServerPermission, Answer::No), Some('n'));
         assert_eq!(pressed(ServerPermission, Answer::Session), None);
         assert_eq!(pressed(ServerPermission, Answer::Always), None);
+        // The room's two cards: the switch confirmation and the invite.
+        assert_eq!(pressed(RoomsOn, Answer::Yes), Some('y'));
+        assert_eq!(pressed(RoomsOn, Answer::No), Some('n'));
+        assert_eq!(pressed(RoomInvite, Answer::Yes), Some('y'));
+        assert_eq!(pressed(RoomInvite, Answer::No), Some('n'));
+        assert_eq!(pressed(RoomInvite, Answer::Always), None);
         // The card has no row for it, so it is not offered and nothing is pressed.
         assert_eq!(pressed(Consent, Answer::Session), None);
         assert_eq!(pressed(Pair, Answer::Always), None);

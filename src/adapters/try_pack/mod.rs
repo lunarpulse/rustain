@@ -9,8 +9,9 @@
 //! validated [`Catalog`] or [`RoomCatalog`] is what a runner consumes, so a scene is
 //! added by adding its file, never by branching on its name.
 //!
-//! The one command that reaches the catalogs is `rustain try --room --playbook`, which
-//! prints the room pack's page ([`try_room`]); no run, live or replay, is part of it.
+//! `rustain try --room --playbook` prints the room pack's page ([`try_room`]): the live,
+//! by-hand journey. `rustain try --room [--scene N]` replays the same scenes on this machine
+//! ([`try_room_run`]): real rustains on real terminals, and no provider key.
 //!
 //! [`OwnedRun`] (slice 2) is the launcher a run is built on: it starts a closed relay and
 //! one isolated rustain per named actor, and removes them again. It replays nothing yet and
@@ -41,6 +42,10 @@ mod mirror;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod pty;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+mod room_console;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+mod room_player;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod runner;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod screen;
@@ -61,7 +66,10 @@ pub use model::{
     RoomScene, RoomSide, RoomStep, RoomTransfer, SCENE_VERSION, SIDES, Scene, SceneCommand, Side,
     Step, StopReason, Transfer, Turn, Usage,
 };
-pub use playbook::{SIZE_REFERENCE_BYTES, live_pages, replay_banner, size_line, ux_block};
+pub use playbook::{
+    SIZE_REFERENCE_BYTES, live_pages, replay_banner, room_replay_banner, room_window_line,
+    size_line, ux_block,
+};
 pub use provider::{
     ActorScript, Bindings, CONVERSATION_TOOL, PeerBlockRef, RequestKind, Responder, Seen,
     Stop as ScriptStop, StopCause, scripts_for_room, scripts_for_scenes,
@@ -90,6 +98,84 @@ pub use runner::{ReplayOptions, replay as replay_run};
 pub use screen::{
     Color as PaneColor, Frame as PaneFrame, Run as PaneRun, Screen, Style as PaneStyle,
 };
+
+/// Run `rustain try --room [--scene N]`: the exit code. A scene that is not in the pack, a host
+/// or build that cannot run a replay, and a scene that did not hold are each said once and are
+/// a non-zero exit.
+pub async fn try_room_run(scene: Option<u8>) -> i32 {
+    // Before the host is looked at or anything is made: the scene must exist.
+    let planned = RoomCatalog::embedded()
+        .map_err(|error| error.to_string())
+        .and_then(|catalog| {
+            catalog
+                .plan(scene)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+    if let Err(error) = planned {
+        warn(&format!("{error}. Nothing was started."));
+        return 2;
+    }
+    room_replay(scene).await
+}
+
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+async fn room_replay(scene: Option<u8>) -> i32 {
+    use std::io::IsTerminal as _;
+    if !(std::io::stdin().is_terminal()
+        || std::io::stdout().is_terminal()
+        || std::io::stderr().is_terminal())
+    {
+        warn(ROOM_NO_TERMINAL);
+        return 2;
+    }
+    let binary = match runner::own_binary() {
+        Ok(binary) => binary,
+        Err(error) => {
+            warn(&error);
+            return 2;
+        }
+    };
+    let size = runner::binary_size(&binary);
+    let options = room_player::RoomReplayOptions {
+        binary,
+        scene,
+        runtime_root: None,
+        watch_bound: std::time::Duration::from_secs(900),
+    };
+    match room_player::replay_room(options).await {
+        Err(sentence) => {
+            warn(&sentence);
+            2
+        }
+        Ok(ledger) => {
+            // The scene lines were said as each scene ended.
+            for line in ledger.summary() {
+                say(&line);
+            }
+            say(
+                "Replay run: model replies and spend are recorded. Measures are taken only in a live or by-hand run.",
+            );
+            if let Some(bytes) = size {
+                say(&playbook::size_line(bytes));
+            }
+            i32::from(!ledger.held())
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
+async fn room_replay(scene: Option<u8>) -> i32 {
+    let _ = scene;
+    warn(&RunRefusal::Unsupported.statement());
+    2
+}
+
+/// What is said when nobody could open the windows the room run waits for.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+const ROOM_NO_TERMINAL: &str = "rustain try --room needs a terminal: it names the windows to \
+    open (`rustain try --pane NAME`) and waits for them. Run it in one. To read what the scenes \
+    do without running them: rustain try --room --playbook. Nothing was started.";
 
 /// Watch a pane of a live run: a build or platform without the run refuses, with the
 /// reason a run is refused, before anything is touched.

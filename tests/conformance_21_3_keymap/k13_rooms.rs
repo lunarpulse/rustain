@@ -332,6 +332,7 @@ fn words_of_a_row(name: &str) -> Option<String> {
         "rooms_turn_on" => format!("[{}] Turn on", key_of(Context::RoomDoor, RoomCmd::TurnOn)),
         "room_new" => format!("[{}] New room", key_of(Context::RoomDoor, RoomCmd::New)),
         "room_members" => format!("[{}] Members", key_of(Context::RoomDoor, RoomCmd::Members)),
+        "room_say" => format!("[{}] Say", key_of(Context::RoomDoor, RoomCmd::Say)),
         "member_invite" => format!("[{}] Invite", key_of(Context::RoomDoor, RoomCmd::Invite)),
         "invite_limit" => format!("[{}] Limit", key_of(Context::RoomInvite, RoomCmd::Limit)),
         "share_summary" => format!(
@@ -343,7 +344,8 @@ fn words_of_a_row(name: &str) -> Option<String> {
 }
 
 /// Plain navigation keys: the page spells them out, the registry names the key.
-const NAVIGATION: [(&str, Key); 6] = [
+const NAVIGATION: [(&str, Key); 7] = [
+    ("esc", Key::Esc),
     ("left", Key::Left),
     ("right", Key::Right),
     ("page_up", Key::PageUp),
