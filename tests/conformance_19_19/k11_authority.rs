@@ -543,7 +543,25 @@ async fn k11_roster_frames_follow_the_audience_writer_rows_mirror_tally_and_a_pe
     let rows = writer_view
         .rows
         .expect("the writer is sent the roster rows");
-    assert!(!rows.is_empty(), "the writer's rows name the local agent");
+    // The consulting peer's node is the peer's own row: remote, never a `local` child, and
+    // with nothing to open or instruct.
+    assert!(
+        !rows.is_empty(),
+        "the writer's rows name the consulting peer"
+    );
+    assert!(
+        rows.iter().all(|row| row.remote
+            && matches!(
+                row.key,
+                rustain::domain::models::roster::RosterKey::Remote { .. }
+            )),
+        "a peer-owned node is a peer row, not a local one: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.targets.is_empty() && row.open.is_none()),
+        "a peer-owned node cannot be opened or instructed: {rows:?}"
+    );
     let mirror_view = next_roster_frame(&mut mirror).await;
     assert!(
         mirror_view.rows.is_none() && mirror_view.targets.is_none(),

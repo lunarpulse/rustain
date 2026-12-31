@@ -18,7 +18,7 @@
 //!
 //! This module is pure: no clock, no I/O, no wire. The daemon feeds it and sends its view.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -296,6 +296,9 @@ pub struct ChildFact {
     /// The failed attempt's key text, when `state` is `Failed`.
     pub attempt: Option<String>,
     pub generation: u64,
+    /// `Some(peer)` when this node is a paired peer's (ownership `Peer`), not this daemon's own
+    /// child: it is shown as that peer's row, never as a `local` one.
+    pub peer: Option<String>,
 }
 
 /// What a paired host reported about a session of its own.
@@ -561,8 +564,20 @@ impl RosterProjection {
 
     fn build(&self) -> (Vec<RosterRow>, Vec<RosterTarget>, RosterTally) {
         let mut built: Vec<(RosterRow, Vec<RosterTarget>)> = Vec::new();
+        let mut node_peers: BTreeSet<&str> = BTreeSet::new();
         for child in &self.facts.children {
-            built.push(local_row(child));
+            match &child.peer {
+                None => built.push(local_row(child)),
+                // A peer that is paired has its own row; any other peer's node is one row of
+                // that peer, however many nodes it has.
+                Some(peer)
+                    if !self.facts.pairs.iter().any(|pair| pair.peer == *peer)
+                        && node_peers.insert(peer) =>
+                {
+                    built.push(peer_node_row(child, peer));
+                }
+                Some(_) => {}
+            }
         }
         for pair in &self.facts.pairs {
             built.push(self.remote_row(pair));
@@ -861,6 +876,35 @@ impl RosterRow {
     pub fn is_room_item(&self) -> bool {
         matches!(self.key, RosterKey::Room { .. })
     }
+}
+
+/// The row of a peer's node that no pairing row stands for: `remote`, with no target, so it can
+/// be neither jumped to as an ask nor instructed, and it never counts under NEEDS YOU.
+fn peer_node_row(child: &ChildFact, peer: &str) -> (RosterRow, Vec<RosterTarget>) {
+    let (group, status) = match child.state {
+        ChildState::Working => (RosterGroup::Working, "working"),
+        ChildState::Asking | ChildState::WaitingOther => (RosterGroup::Waiting, "waiting"),
+        ChildState::Finished => (RosterGroup::Finished, "finished"),
+        ChildState::Failed { .. } => (RosterGroup::Finished, "failed"),
+    };
+    let row = RosterRow {
+        key: RosterKey::Remote {
+            peer: peer.to_owned(),
+            incarnation: None,
+        },
+        label: child.label.clone(),
+        remote: true,
+        group,
+        status: status.to_owned(),
+        reason: None,
+        spend: None,
+        waiting_since: child.waiting_since,
+        stale: false,
+        in_room: None,
+        targets: Vec::new(),
+        open: None,
+    };
+    (row, Vec::new())
 }
 
 fn local_row(child: &ChildFact) -> (RosterRow, Vec<RosterTarget>) {

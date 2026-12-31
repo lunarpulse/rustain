@@ -51,6 +51,7 @@ fn child(label: &str, state: ChildState, since: Option<i64>) -> ChildFact {
         waiting_since: since,
         attempt: Some("1".to_owned()),
         generation: 1,
+        peer: None,
     }
 }
 
@@ -327,4 +328,64 @@ fn the_roster_is_bounded_for_a_writer_but_counts_every_agent() {
     let mirror = view.for_mirror();
     assert!(mirror.rows.is_none() && mirror.targets.is_none());
     assert_eq!(mirror.tally.total, MAX_ROWS + 5);
+}
+
+fn peer_node(label: &str, peer: &str, state: ChildState) -> ChildFact {
+    ChildFact {
+        peer: Some(peer.to_owned()),
+        ..child(label, state, Some(5))
+    }
+}
+
+#[test]
+fn a_peers_node_is_a_remote_row_with_no_target_and_never_a_local_child() {
+    let mut roster = RosterProjection::new();
+    roster.apply(event(
+        1,
+        SourceFacts::Children(vec![
+            child("worker", ChildState::Working, None),
+            peer_node("a2a-inbound", "stranger", ChildState::Asking),
+            peer_node("a2a-inbound", "stranger", ChildState::Working),
+        ]),
+    ));
+    let view = roster.view(1, 1);
+    let rows = view.rows.expect("rows");
+    assert_eq!(
+        rows.len(),
+        2,
+        "one local child and one row for the peer: {rows:?}"
+    );
+    let node = rows.iter().find(|row| row.remote).expect("the peer's row");
+    assert_eq!(
+        node.key,
+        RosterKey::Remote {
+            peer: "stranger".to_owned(),
+            incarnation: None
+        }
+    );
+    assert!(node.targets.is_empty() && node.open.is_none(), "{node:?}");
+    assert_ne!(
+        node.group,
+        RosterGroup::NeedsYou,
+        "a peer's node asks nothing of the operator"
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| !row.remote)
+            .all(|row| matches!(row.key, RosterKey::Local { .. }))
+    );
+    assert!(view.targets.expect("targets").is_empty());
+}
+
+#[test]
+fn a_peers_node_adds_no_row_when_that_peer_is_paired() {
+    let mut roster = RosterProjection::new();
+    roster.apply(event(1, SourceFacts::Pairs(vec![pair("srv")])));
+    roster.apply(event(
+        2,
+        SourceFacts::Children(vec![peer_node("a2a-inbound", "srv", ChildState::Working)]),
+    ));
+    let rows = roster.view(1, 1).rows.expect("rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].label, "srv-host");
 }
