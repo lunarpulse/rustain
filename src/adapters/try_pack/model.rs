@@ -34,7 +34,7 @@ pub const ALLOWED_KEYS: [&str; 14] = [
     "esc",
 ];
 /// Every `await` kind, in the order of the ADR's operation table.
-pub const AWAIT_KINDS: [&str; 10] = [
+pub const AWAIT_KINDS: [&str; 12] = [
     "visible",
     "pair_decision",
     "permission_decision",
@@ -45,6 +45,8 @@ pub const AWAIT_KINDS: [&str; 10] = [
     "ask",
     "fact",
     "answered",
+    "held",
+    "overlap",
 ];
 /// Every `input` kind.
 pub const INPUT_KINDS: [&str; 3] = ["text", "key", "decide"];
@@ -263,6 +265,22 @@ pub enum Await {
         reference: String,
         timeout_ms: u64,
     },
+    /// The recorded provider holds the model turn named `ref`: the request that asked for it
+    /// reached the provider with its actor's own credential, and the answer is not yet sent.
+    Held {
+        #[serde(rename = "ref")]
+        reference: String,
+        timeout_ms: u64,
+    },
+    /// One screen of this side shows every one of `texts` at once while the turn named `ref` is
+    /// still held; then that turn is released. The overlap is read from the product's own
+    /// screen, in one snapshot, never from two separate looks.
+    Overlap {
+        #[serde(rename = "ref")]
+        reference: String,
+        texts: Vec<String>,
+        timeout_ms: u64,
+    },
 }
 
 impl Await {
@@ -278,7 +296,9 @@ impl Await {
             | Self::ControlLink { timeout_ms, .. }
             | Self::Ask { timeout_ms, .. }
             | Self::Fact { timeout_ms, .. }
-            | Self::Answered { timeout_ms, .. } => *timeout_ms,
+            | Self::Answered { timeout_ms, .. }
+            | Self::Held { timeout_ms, .. }
+            | Self::Overlap { timeout_ms, .. } => *timeout_ms,
         }
     }
 }
@@ -377,6 +397,11 @@ pub struct Turn {
     pub content: Vec<ContentBlock>,
     pub stop_reason: StopReason,
     pub usage: Usage,
+    /// A rendezvous: the provider claims this turn when it matches, then does not send it
+    /// until a step of the scene releases the hold of this name (`overlap`), within a bound.
+    /// It lets a scene show a second event while this model request is still outstanding.
+    #[serde(default)]
+    pub hold: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -439,8 +464,9 @@ pub const ROOM_SIDES: [&str; 5] = ["dev", "test", "docs", "design", "relay"];
 /// Navigation and submit keys, plus the keys the room's own screens fix (EXPERIENCE.md,
 /// "Interaction Primitives" and the 28.1 screens). A key that answers an invite or the
 /// rooms switch is never here: those are typed `decide` steps.
-pub const ROOM_KEYS: [(&str, &str); 21] = [
+pub const ROOM_KEYS: [(&str, &str); 26] = [
     ("enter", "Enter"),
+    ("esc", "Esc"),
     ("tab", "Tab"),
     ("shift_tab", "Shift+Tab"),
     ("up", "Up"),
@@ -458,7 +484,11 @@ pub const ROOM_KEYS: [(&str, &str); 21] = [
     ("rooms_turn_on", "[t] Turn on"),
     ("room_new", "[n] New room"),
     ("room_members", "[m] Members"),
+    ("room_say", "[r] Say"),
     ("member_invite", "[i] Invite"),
+    ("member_coop", "[o] Co-operator"),
+    ("room_actions", "[a] Actions"),
+    ("room_leave", "[L] Leave"),
     ("invite_limit", "[l] Limit"),
     ("share_summary", "[u] Share this summary"),
 ];

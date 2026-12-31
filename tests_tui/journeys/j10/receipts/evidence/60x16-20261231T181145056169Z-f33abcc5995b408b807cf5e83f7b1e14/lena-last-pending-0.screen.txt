@@ -1,0 +1,16 @@
+│   · received│                                             
+│     ✗ yuki-dev  declined│                                 
+│     ⚠ nina-ux   unreachable│                              
+│       peer `nina-ux` is configured but its AgentCard is│  
+│   not cached — discovery starts at startup and keeps│     
+│   retrying in the background (after 1 s, backing off to│  
+│   every 60 s, at the configured address only) until the│  
+│   peer answers with a valid card, so it may still be in│  
+│   flight. This send was not queued; send again once the│  
+│   peer is up. If it stays refused, check the peer's│      
+│   address, pin and certificate: roster, pin and local│    
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

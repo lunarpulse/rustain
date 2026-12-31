@@ -1,0 +1,33 @@
+2026-12-31T18:18:39.445895Z  INFO rustain::infrastructure::startup: Starting rustain...
+2026-12-31T18:18:39.455686Z  INFO rustain::adapters::daemon::policy_startup: interaction policy resolved conflicts=0
+2026-12-31T18:18:39.455701Z  INFO rustain::adapters::daemon::policy_startup: policy policy=notification urgency: `immediate` (yours: `immediate`, team: not configured) — source: individual (a2a-interaction.toml)
+2026-12-31T18:18:39.455703Z  INFO rustain::adapters::daemon::policy_startup: policy policy=response automation: `notify-and-wait` (yours: `notify-and-wait`, team: not configured) — source: individual (a2a-interaction.toml)
+2026-12-31T18:18:39.455703Z  INFO rustain::adapters::daemon::policy_startup: policy policy=sharing breadth: none (yours) — no team norm is configured.
+2026-12-31T18:18:39.455704Z  INFO rustain::adapters::daemon::policy_startup: policy policy=effective consent per sender: no journaled consent grants recorded — TOML policy precedence is the only live source
+2026-12-31T18:18:39.460203Z  INFO rustain::adapters::daemon: durable node recovery complete restored=0 suspended=0 failed=0
+2026-12-31T18:18:39.466857Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:40459/
+2026-12-31T18:18:39.466857Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:33067/
+2026-12-31T18:18:39.466879Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:33067
+2026-12-31T18:18:39.466879Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:40459
+2026-12-31T18:18:39.466949Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:33067
+2026-12-31T18:18:39.466959Z DEBUG rustls::client::hs: No cached session for IpAddress(V4(Ipv4Addr([127, 0, 0, 1])))
+2026-12-31T18:18:39.466963Z DEBUG rustls::client::hs: Not resuming any session
+2026-12-31T18:18:39.466962Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:40459
+2026-12-31T18:18:39.466969Z DEBUG rustls::client::hs: No cached session for IpAddress(V4(Ipv4Addr([127, 0, 0, 1])))
+2026-12-31T18:18:39.466972Z DEBUG rustls::client::hs: Not resuming any session
+2026-12-31T18:18:39.468005Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:18:39.468024Z DEBUG rustls::client::tls13: Not resuming
+2026-12-31T18:18:39.468078Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:18:39.468082Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:18:39.468472Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:18:39.468477Z DEBUG rustls::client::tls13: Not resuming
+2026-12-31T18:18:39.468632Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:18:39.468637Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:18:39.469534Z  INFO rustain::sandbox: Sandbox on (Landlock ABI 11): tool commands can write only inside the workspace, temp and cache directories. Signals and abstract Unix sockets cannot reach processes outside it; services reachable over Unix socket files (D-Bus, tmux, Docker, X11) act outside the sandbox. Adapter "auto" set by built-in default.
+2026-12-31T18:18:39.470161Z  INFO rustain::adapters::filesystem: session scratch sweep removed=0 retained=0
+2026-12-31T18:18:39.476174Z  WARN rustain::adapters::a2a::server: The workspace A2A config names a credential variable for a peer; it is ignored. A peer's credential is used only for an alias your user profile lists ([tools.config.a2a.<alias>] auth).
+2026-12-31T18:18:39.476295Z ERROR rustain::adapters::daemon: daemon A2A listener stopped: A2A server.peerKeys binds CONFLICT_JUN_DEV_KEY to jun-dev, but jun-dev is not listed in your user profile; a key can be bound only to a peer whose pin your user profile owns
+2026-12-31T18:18:39.476362Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:18:39.476418Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:18:39.476435Z  WARN rustain::adapters::a2a::egress: A2A AgentCard refresh failed; retrying in the background peer_id=marcus-arch category="unreachable"
+2026-12-31T18:18:39.476510Z ERROR rustain::infrastructure::startup: Daemon subcommand failed: A2A listener failed to start: A2A server.peerKeys binds CONFLICT_JUN_DEV_KEY to jun-dev, but jun-dev is not listed in your user profile; a key can be bound only to a peer whose pin your user profile owns

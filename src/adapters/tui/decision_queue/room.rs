@@ -80,6 +80,18 @@ impl RoomInviteDecision {
     fn can_accept(&self) -> bool {
         self.card.blocked.is_none() && self.in_room.is_none() && self.limit.is_some()
     }
+
+    /// Whether a key now would accept: an accept is offered and no answer is on its way.
+    #[must_use]
+    pub fn accepts(&self) -> bool {
+        self.can_accept() && !self.sent && !self.closed()
+    }
+
+    /// Whether the card still takes an answer (a decline at least).
+    #[must_use]
+    pub fn answerable(&self) -> bool {
+        !self.sent && !self.closed()
+    }
 }
 
 /// What a turn-off, a leave or a removal card remembers: what it asks, of which room, and the
@@ -143,6 +155,42 @@ pub(super) fn confirm_rail(kind: DecisionKind) -> Vec<(String, &'static str)> {
         (key_command(Context::RoomsOn, RoomCmd::Keep), no),
         (esc_key(), "Later"),
     ]
+}
+
+/// What a room card would authorize, as text for the decision port's digest: the limit and the
+/// fallback an invite would accept with, the room's turn-off, and exactly which successor (or
+/// none) a creator's leave has chosen. A digest that left these out would let a vote bound to
+/// the card before the choice act on the card after it.
+#[must_use]
+pub fn consent_fingerprint(subject: &DecisionSubject) -> String {
+    match subject {
+        DecisionSubject::RoomInvite(payload) => format!(
+            "invite;limit={:?};fallback={};blocked={};in_room={};sent={}",
+            payload.limit,
+            payload.fallback,
+            payload.card.blocked.is_some(),
+            payload.in_room.is_some(),
+            payload.sent
+        ),
+        DecisionSubject::RoomsOn(payload) => format!("rooms-on;path={}", payload.path),
+        DecisionSubject::RoomConfirm(payload) => match &payload.ask {
+            Ask::LeaveForGood(succession) => {
+                let chosen = succession
+                    .chosen
+                    .and_then(|index| succession.options.get(index))
+                    .map_or_else(
+                        || "nothing chosen".to_owned(),
+                        |option| match &option.peer {
+                            Some(peer) => format!("successor {peer:?}"),
+                            None => "no successor: archive".to_owned(),
+                        },
+                    );
+                format!("leave-for-good;{chosen}")
+            }
+            other => format!("{other:?};room={};who={}", payload.room, payload.who),
+        },
+        _ => String::new(),
+    }
 }
 
 /// The identity of the turn-on confirmation.

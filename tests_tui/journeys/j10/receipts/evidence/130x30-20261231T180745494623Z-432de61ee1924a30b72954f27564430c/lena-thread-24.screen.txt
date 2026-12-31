@@ -1,0 +1,30 @@
+│   nina-ux unreachable│                                                                                                          
+┃ ✗ → outbound ✗ refused via A2A · peer 1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a047aaf6eb39e8a52 · task — · peer┃     
+┃   `n┌Thread · sent · jun-dev────────────────────────────────────────────────────────────────────────────────────────────┐und┃   
+┃   (a│thread · jun-dev · ri_cSPwAepH8zf5xhcoCg4M2T1RytVasG4n                                                             │may┃   
+┃   st│  you       ri_cSPwAepH8zf5xhcoCg4M2T1RytVasG4n                                                                    │ress,┃ 
+┃   pi│      ACT1-STORY-19-21 Story: route ownership through the distribution rail. Acceptance: preserve lines; do not    │       
+┃ ✗ → │      auto-ack. Evidence: ACT1-VIEW-SENTINEL.                                                                      │       
+┃   ru│                                                                                                                   │       
+┃   "d│⚠ At least one peer answered over a loopback bind, where every local caller is the same principal — the rows above │       
+│ ℹ Te│are that host's items for all local callers, not this caller's alone.                                              │       
+│   Re│                                                                                                                   │       
+│   No│                                                                                                                   │       
+│   Pe│                                                                                                                   │       
+│   - │                                                                                                                   │       
+│   - │                                                                                                                   │       
+│   - │                                                                                                                   │       
+│   - │                                                                                                                   │       
+│ ℹ Pe│                                                                                                                   │       
+│     │                                                                                                                   │       
+│     │                                                                                                                   │dged│  
+│     │  [x] Retract                                                                                                      │       
+│     │  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] Close                                                │       
+│     └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘│      
+│   ⚠ At least one peer answered over a loopback bind, where every local caller is the same principal — the rows above are that│  
+│   host's items for all local callers, not this caller's alone.│                                                                 
+^X l Messages                                                                                                                     
+ (daemon) │ attached │ Normal │ Ready                                                                                Log !1 log: 5
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

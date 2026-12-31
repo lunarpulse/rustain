@@ -1,0 +1,24 @@
+┌Mission Control · Messages────────────────────────────────────────────────────┐
+│ Agents  ▸Messages                                                            │
+│2026-12-31 18:19:05Z ← inbound ⏸ awaiting-approval · peer                     │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│rustain-1798741145532588383-9dfc6baac7d6f6b6 · task parked awaiting operator  │
+│approval                                                                      │
+│2026-12-31 18:19:07Z ← inbound ↓ item-received · peer                         │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d · recipient item received from lena-po    │
+│2026-12-31 18:19:07Z ← inbound ✓ accepted via A2A · peer                      │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│rustain-1798741145532588383-9dfc6baac7d6f6b6 · task accepted and executing    │
+│2026-12-31 18:19:07Z ← inbound ! surfaced · peer                              │
+│1220c127691f93f09f0a1b47e44e68d768b876cf8512bff8dba3db6b96aaaf5ea5d3 · task   │
+│a2a-in/p-cGVlcjoxMjIwYzEyNzY5MWY5M2YwOWYwYTFiNDdlNDRlNjhkNzY4Yjg3NmNmODUxMmJmZ│
+│jhkYmEzZGI2Yjk2YWFhZjVlYTVkMw/t-cnVzdGFpbi0xNzk4NzQxMTQ1NTMyNTg4MzgzLTlkZmM2Ym│
+│FhYzdkNmY2YjY · peer interaction recorded · notification immediate            │
+│[j/k] Scroll  [/] Search  [←/→] Tab  [Esc] Back                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ ( │ attached │ Normal │ ↑109 ↓19 │ Ready Needs you (1) ^X q · 1 agent ^X j next
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -95,9 +95,11 @@ fn shipped_pack_is_scenes_0_to_8_with_their_prerequisites() {
     }
 }
 
-/// Scene 4 is the notice: the draft is typed and never sent, the ask is on srv's side before
-/// hq is told, the jump comes after the notice and the reply after the jump, and srv is
-/// waited on for that one reply last.
+/// Scene 4 is the notice: hq's writer launches a worker and approves it, the worker's own model
+/// request is held while the draft is typed and srv's ask arrives, one hq screen shows the notice
+/// and the working worker together, only then is the worker released; the draft is typed and
+/// never sent, the ask is on srv's side before hq is told, the jump comes after the notice and
+/// the reply after the jump, and srv is waited on for that one reply last.
 #[test]
 fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
     let file = EMBEDDED_SCENES
@@ -114,14 +116,41 @@ fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
     };
     let draft = at(&typed("hq", "Remind me to check the digest figures"));
     let asked = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "ask");
-    let notice = sees_at(&scene, "hq", "Needs you (1)").expect("hq waits for the notice");
+    let launch = at(&|s| s["side"] == "hq" && s["await"]["kind"] == "permission_decision");
+    let allowed = at(&|s| {
+        s["side"] == "hq" && s["input"]["kind"] == "decide" && s["input"]["ref"] == "worker_launch"
+    });
+    let held = at(&|s| s["side"] == "hq" && s["await"]["kind"] == "held");
+    let notice = at(&|s| {
+        s["side"] == "hq"
+            && s["await"]["kind"] == "overlap"
+            && s["await"]["ref"] == "worker_hold"
+            && s["await"]["texts"]
+                .as_array()
+                .is_some_and(|texts| texts.iter().any(|text| text == "Needs you (1)"))
+    });
+    let finished = sees_at(
+        &scene,
+        "hq",
+        "The worker says the digest figures look consistent.",
+    )
+    .expect("hq sees the worker's result reach its own turn");
+    assert!(
+        launch < allowed && allowed < held && held < draft && draft < asked,
+        "the launch is approved and the worker's request held before the draft and the ask"
+    );
+    assert!(
+        asked < notice && notice < finished,
+        "the worker is released only by the overlap, after srv's ask"
+    );
     let jump = press_at(&scene, "hq", "ctrl_x_j").expect("hq jumps");
+    assert!(finished < jump, "the jump follows the finished worker");
     let reply = at(&typed("hq", "Yes, send the weekly digest today."));
     let send = press_at(&scene, "hq", "ctrl_x_enter").expect("hq sends the reply");
     let answered = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "answered");
     let kept = sees_at(&scene, "hq", "Remind me to check the digest figures")
         .expect("hq sees the draft again");
-    assert!(asked < notice && notice < jump && jump < reply && reply < send && send < answered);
+    assert!(notice < jump && jump < reply && reply < send && send < answered);
     assert!(
         draft < asked && answered < kept,
         "the draft outlives the jump"
@@ -141,6 +170,156 @@ fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
         turns.last().unwrap()["expect"],
         "Yes, send the weekly digest today."
     );
+}
+
+/// Scene 4's recorded worker: hq's own `task` of exactly a description and a prompt, one turn
+/// for the worker held until the overlap, and nothing else that could start a process.
+#[test]
+fn scene_4_records_one_plain_task_and_one_held_worker_turn() {
+    let file = EMBEDDED_SCENES
+        .iter()
+        .find(|s| s.file == "04-notice.json")
+        .expect("scene 4 is embedded");
+    let scene: Value = serde_json::from_str(file.json).unwrap();
+    assert!(
+        scene["personas"]["srv"]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|turn| turn.get("hold").is_none())
+    );
+    let hq = scene["personas"]["hq"]["turns"].as_array().unwrap();
+    let held: Vec<&Value> = hq
+        .iter()
+        .filter(|turn| turn.get("hold").is_some())
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["hold"], "worker_hold");
+    let calls: Vec<&Value> = hq
+        .iter()
+        .flat_map(|turn| turn["content"].as_array().unwrap())
+        .filter(|block| block["type"] == "tool_use")
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "one delegation and no other tool in hq's script"
+    );
+    assert_eq!(calls[0]["name"], "task");
+    let mut keys: Vec<&str> = calls[0]["input"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["description", "prompt"]);
+}
+
+/// The shipped pack with scene 4 replaced by `text` must be rejected, with `needle` in the message.
+fn rejects_notice(text: &str, needle: &str) {
+    let mut files: Vec<SceneSource<'_>> = embedded()
+        .into_iter()
+        .filter(|source| source.file != "04-notice.json")
+        .collect();
+    files.push(source("04-notice.json", text));
+    let message = Catalog::from_sources(&files)
+        .expect_err("the pack must be rejected")
+        .to_string();
+    assert!(
+        message.contains(needle),
+        "expected `{needle}` in:\n{message}"
+    );
+}
+
+/// The pack admits one delegation shape. Any other (a key, a caller, a hold nothing releases, a
+/// release of nothing) is rejected when the pack is read, naming what is wrong.
+#[test]
+fn a_task_of_any_other_shape_and_a_hold_without_its_release_are_rejected() {
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let file = EMBEDDED_SCENES
+            .iter()
+            .find(|s| s.file == "04-notice.json")
+            .unwrap();
+        let mut scene: Value = serde_json::from_str(file.json).unwrap();
+        change(&mut scene);
+        scene.to_string()
+    };
+    for key in [
+        "subagent_type",
+        "task_id",
+        "tier_hint",
+        "model",
+        "backend",
+        "resume",
+        "background",
+        "tasks",
+        "isolation",
+        "worktree",
+    ] {
+        let text = edit(&|scene| {
+            scene["personas"]["hq"]["turns"][0]["content"][0]["input"][key] = json!("x");
+        });
+        rejects_notice(&text, &format!("`{key}` is refused"));
+    }
+    // Only hq's agent delegates.
+    let text = edit(&|scene| {
+        let call = scene["personas"]["hq"]["turns"][0]["content"][0].clone();
+        scene["personas"]["srv"]["turns"][0]["content"] = json!([call]);
+        scene["personas"]["srv"]["turns"][0]["stop_reason"] = json!("tool_use");
+    });
+    rejects_notice(&text, "hq's agent only");
+    // A hold nothing releases, and a release of a turn that is not held.
+    let text = edit(&|scene| {
+        let steps = scene["steps"].as_array_mut().unwrap();
+        steps.retain(|step| step["await"]["kind"] != "overlap");
+    });
+    rejects_notice(&text, "is never released by an `overlap` step");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["ref"] = json!("nothing_held");
+            }
+        }
+    });
+    rejects_notice(&text, "is not the `hold` of a model turn");
+    // An overlap shows two things at least; a single text proves no overlap.
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["texts"] = json!(["Needs you (1)"]);
+            }
+        }
+    });
+    rejects_notice(&text, "at least two things");
+    // An overlap needs the earlier wait for the held request; one text may not lie inside
+    // another; only hq's pane is read; one name is one claimed request.
+    let text = edit(&|scene| {
+        let steps = scene["steps"].as_array_mut().unwrap();
+        steps.retain(|step| step["await"]["kind"] != "held");
+    });
+    rejects_notice(&text, "needs an earlier `held` wait");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["texts"] = json!(["Needs you (1)", "Needs you"]);
+            }
+        }
+    });
+    rejects_notice(&text, "none repeats or lies inside another");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["side"] = json!("srv");
+            }
+        }
+    });
+    rejects_notice(&text, "only hq's pane is read for an overlap");
+    let text = edit(&|scene| {
+        let turns = scene["personas"]["hq"]["turns"].as_array_mut().unwrap();
+        turns[2]["hold"] = json!("worker_hold");
+    });
+    rejects_notice(&text, "holds two turns");
 }
 
 #[test]
@@ -2309,7 +2488,7 @@ fn the_playbook_says_what_each_key_is_in_the_words_of_the_screen() {
         "test presses ^X j.",
         "dev types \"auth-flow\".",
         "dev waits until \"You are not in a room.\" is on screen (at most 10 s).",
-        "test waits until \"Kira invited your agent\" is on screen (at most 15 s).",
+        "test waits until \"Asks you: auth-flow\" is on screen (at most 15 s).",
     ] {
         assert!(
             page.contains(&format!(". {line}\n")),
@@ -2363,14 +2542,22 @@ fn scene_9_turns_rooms_on_in_every_writer_before_anyone_is_invited() {
             "{side}: off {off}, on {on}, create {create}"
         );
     }
-    for side in ["test", "docs"] {
-        let invited = sees_at(&scene, side, "Kira invited your agent").unwrap();
+    for (side, agent) in [("test", "mina-agent"), ("docs", "joon-agent")] {
+        let arrived = sees_at(&scene, side, "Asks you: auth-flow").unwrap();
+        let card = sees_at(
+            &scene,
+            side,
+            &format!("invited your agent \"{agent}\" to a room."),
+        )
+        .unwrap();
+        let limit = press_at(&scene, side, "invite_limit").unwrap();
         let accepted = decide_at(&scene, side, "accept").unwrap();
         let joined = sees_at(&scene, side, "Joined auth-flow.").unwrap();
         assert!(
-            create < invited && invited < accepted && accepted < joined,
-            "{side}"
+            create < arrived && arrived < card && card < limit && limit < accepted,
+            "{side}: the card is read and its limit set before it is accepted"
         );
+        assert!(accepted < joined, "{side}");
     }
     // The creator never answers an invite, and nobody answers one for another operator.
     assert_eq!(decide_at(&scene, "dev", "accept"), None);
@@ -2383,14 +2570,48 @@ fn scene_15_turns_rooms_on_for_design_then_invites_and_catches_it_up() {
     let off = sees_at(&scene, "design", "Rooms are off.").unwrap();
     let on = decide_at(&scene, "design", "turn_on").unwrap();
     let invite = press_at(&scene, "dev", "member_invite").unwrap();
-    let invited = sees_at(&scene, "design", "Kira invited your agent").unwrap();
+    let arrived = sees_at(&scene, "design", "Asks you: auth-flow").unwrap();
     let accepted = decide_at(&scene, "design", "accept").unwrap();
-    let card = sees_at(&scene, "design", "You joined late. Where things stand:").unwrap();
-    let shared = press_at(&scene, "design", "share_summary").unwrap();
-    assert!(off < on && on < invited && invite < invited && invited < accepted);
-    assert!(accepted < card && card < shared);
+    let card = sees_at(&scene, "design", "earlier entries, oldest first.").unwrap();
+    assert!(off < on && on < arrived && invite < arrived && arrived < accepted);
+    assert!(accepted < card, "the catch-up card is read after joining");
+    // The card and the record show who said the line before Pearl joined.
+    let counted = sees_at(&scene, "design", "(Kira, creator): 1 entry").unwrap();
+    let line = sees_at(&scene, "design", "(Kira, creator) -> room").unwrap();
+    assert!(card < counted && counted < line);
+    // Kira's line is said before design is invited.
+    assert!(press_at(&scene, "dev", "room_say").unwrap() < invite);
+    // No summary exists in a room that did no work, so nothing is shared with design's agent.
+    assert_eq!(press_at(&scene, "design", "share_summary"), None);
     assert!(sees_at(&scene, "dev", "4 members | you created it").is_some());
     assert!(sees_at(&scene, "dev", "3 members | you created it").is_some());
+}
+
+#[test]
+fn a_room_scene_may_be_as_long_as_a_whole_journey_but_not_longer() {
+    let steps = |count: usize| {
+        Value::Array(
+            (0..count)
+                .map(|_| {
+                    json!({"side": "dev", "await": {"kind": "visible", "text": "x", "timeout_ms": 1000}})
+                })
+                .collect(),
+        )
+    };
+    let (file, text) = room_file(9, "long", json!([]), steps(128), json!({}));
+    room_load_alone(&file, &text).expect("128 steps are a room scene");
+    let (file, text) = room_file(9, "long", json!([]), steps(129), json!({}));
+    let error = room_load_alone(&file, &text).expect_err("129 steps are too many");
+    assert!(error.contains("129 steps; at most 128"), "{error}");
+    // A control-centre scene keeps its own bound.
+    let (file, text) = scene(
+        9,
+        "long",
+        json!([]),
+        json!(vec![visible("hq", "x"); 65]),
+        json!({}),
+    );
+    assert_rejects(&file, &text, "65 steps; at most 64");
 }
 
 #[test]
@@ -2458,35 +2679,21 @@ fn a_scene_needing_another_names_it_on_its_page() {
 }
 
 #[test]
-fn try_room_prints_the_page_and_refuses_everything_else() {
+fn try_room_prints_the_page_and_refuses_what_is_not_the_room_pack() {
     let catalog = RoomCatalog::embedded().unwrap();
     assert_eq!(
-        try_room(true, Some(15), true).unwrap(),
+        try_room(true, Some(15)).unwrap(),
         catalog.render_playbook(Some(15)).unwrap()
     );
     assert_eq!(
-        try_room(true, None, true).unwrap(),
+        try_room(true, None).unwrap(),
         catalog.render_playbook(None).unwrap()
     );
-
-    for scene in [None, Some(9), Some(15)] {
-        let error = try_room(true, scene, false).unwrap_err();
-        assert_eq!(error, RoomTryError::NoRun);
-        let sentence = error.to_string();
-        assert!(sentence.contains("not part of this build"), "{sentence}");
-        assert!(sentence.contains("--playbook"), "{sentence}");
-        for promise in ["soon", "later", "will", "next", "coming", "release", "202"] {
-            assert!(
-                !sentence.to_lowercase().contains(promise),
-                "no promise (`{promise}`): {sentence}"
-            );
-        }
-    }
-    let error = try_room(false, None, true).unwrap_err();
+    let error = try_room(false, None).unwrap_err();
     assert_eq!(error, RoomTryError::NeedsRoom);
     assert!(error.to_string().contains("--room"));
     assert!(matches!(
-        try_room(true, Some(10), true),
+        try_room(true, Some(10)),
         Err(RoomTryError::Pack(
             rustain::adapters::try_pack::PackUseError::Unknown(UnknownScene(10))
         ))
@@ -2505,7 +2712,8 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
             room,
             scene,
             playbook,
-        }) => assert!(room && scene == Some(15) && playbook),
+            states,
+        }) => assert!(room && scene == Some(15) && playbook && !states),
         other => panic!("unexpected: {other:?}"),
     }
     assert!(matches!(
@@ -2513,7 +2721,8 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
         Some(Command::Try {
             room: true,
             scene: None,
-            playbook: false
+            playbook: false,
+            states: false
         })
     ));
     // A scene alone selects a scene of the control-centre pack; whether it exists is the
@@ -2523,10 +2732,23 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
         Some(Command::Try {
             room: false,
             scene: Some(15),
-            playbook: false
+            playbook: false,
+            states: false
+        })
+    ));
+    assert!(matches!(
+        parse(&["rustain", "try", "--room", "--states"]),
+        Some(Command::Try {
+            room: true,
+            scene: None,
+            playbook: false,
+            states: true
         })
     ));
     for refused in [
+        &["rustain", "try", "--states"][..],
+        &["rustain", "try", "--room", "--states", "--scene", "9"][..],
+        &["rustain", "try", "--room", "--states", "--playbook"][..],
         &["rustain", "try", "--playbook"][..],
         &["rustain", "try", "--mode", "live", "--room"][..],
         &["rustain", "try", "--mode", "fast"][..],

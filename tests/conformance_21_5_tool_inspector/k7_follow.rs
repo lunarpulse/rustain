@@ -44,6 +44,7 @@ fn complete(f: &mut Fixture) {
         StreamChunk::ToolResult {
             id: "wire-follow".into(),
             operator_private: false,
+            writer_only: false,
             content: rows(60),
             is_error: false,
             diff: D::NotAWrite,

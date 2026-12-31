@@ -1,0 +1,16 @@
+┃   rustain-1798740707152574997-173130e02298202f · inbound┃ 
+┃   A2A task acceptance is disabled by policy┃              
+┃   (`server.admission` = "deny"); credential accepted:┃    
+┃   loopback┃                                               
+│ ℹ Team interaction policy│                                
+│   Response mode: notify-and-wait│                         
+│   Notification urgency: immediate│                        
+│   Peers:│                                                 
+│   - jun-dev│                                              
+│   (12209f7b75b6c5a15b0cc5023bffb5e609a597724cb95cf5a5f7d│ 
+│   92d26de1823eedd): not granted│                          
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

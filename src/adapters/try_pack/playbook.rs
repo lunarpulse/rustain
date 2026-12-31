@@ -53,6 +53,51 @@ pub fn replay_banner(actors: &[&str]) -> String {
     text
 }
 
+/// What the room replay says before it starts: the windows to open, one per actor and the
+/// console, what is recorded and what is real.
+#[must_use]
+pub fn room_replay_banner(actors: &[&str]) -> String {
+    let mut text = String::new();
+    text.push_str("rustain try --room: a replay of the room scenes on this machine\n\n");
+    text.push_str(
+        "What you will see. Open one terminal per window below; each shows one rustain's \
+         real screen, read-only. Nothing you type there reaches the run, and the run waits \
+         until every window of the actors is open. The console is the scene list.\n",
+    );
+    for actor in actors {
+        let _ = writeln!(text, "  rustain try --pane {actor}");
+    }
+    text.push_str("  rustain try --pane console\n\n");
+    text.push_str(
+        "What is recorded. Nothing is asked of a model in these scenes, so there is no model \
+         reply to record and no spend: a figure the console or a pane shows is marked \
+         (recorded). Every rustain says REPLAY in its status row, and a decision the run makes \
+         for an operator is marked the same way.\n\n",
+    );
+    text.push_str(
+        "What is real. One rustain per actor, a closed relay, the pairing of each actor with \
+         dev with its two verified votes, the rooms switch (each actor starts with rooms off \
+         and the scene turns them on through the rustain's own card), the invites and their \
+         answers, all on loopback, with no provider key, no account and no other state of \
+         yours: everything the run makes lives in one directory and is removed when it ends.\n\n",
+    );
+    text.push_str(
+        "Same playbook, live: rustain try --room --playbook prints what to do by hand on \
+         three machines.\n",
+    );
+    text
+}
+
+/// What the room replay says when it starts actors a later scene names: the extra windows.
+#[must_use]
+pub fn room_window_line(actors: &[&str]) -> String {
+    let mut text = String::from("A new rustain joins now. Open a second window for it:");
+    for actor in actors {
+        let _ = write!(text, "\n  rustain try --pane {actor}");
+    }
+    text
+}
+
 /// What is said about the size of this executable, against D-108's reference. A fact, not
 /// a gate.
 #[must_use]

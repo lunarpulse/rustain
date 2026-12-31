@@ -33,7 +33,7 @@
     {"side": "srv", "input": {"kind": "decide", "ref": "srv_plain", "choice": "deny"}},
     {"side": "hq", "await": {"kind": "visible", "text": "I did not write the note.", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "key", "value": "esc"}},
-    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "Noted: check the digest figures.", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "text", "value": "/share"}},
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},

@@ -1,0 +1,30 @@
+│ ℹ Peer item inventory · 1 row│                                                                                                  
+│     ✓ dev2  acknowledged│                                                                                                       
+│       item ri_TMCDgZjfNtyuLxsrDVR3BAY9rABrwXil · arrival 1 · task rustain-1798741046266143314-25c130270b8df9ff · acknowledged│  
+│   · 1 replies│                                                                                                                  
+│   ⚠ At least one peer answered over a loopback bind, where every local caller is the same principal — the rows above are that│  
+│   host's items for all local callers, not this caller's alone.│                                                                 
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+^X s Mission Control                                                                                                              
+ anthropic/claude-sonnet-4-6 │ Normal │ effort default │ Ready │ █ coding                                   Log !1 log: 10 ^X menu
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

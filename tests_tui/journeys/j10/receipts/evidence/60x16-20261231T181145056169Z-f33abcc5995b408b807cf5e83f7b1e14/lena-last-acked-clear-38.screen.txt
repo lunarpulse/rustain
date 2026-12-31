@@ -1,0 +1,16 @@
+│   (12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6ac│ 
+│   f023c308c9189f2): not granted│                          
+│ ℹ Peer item inventory · 3 rows│                           
+│     ✓ jun-dev  acknowledged│                              
+│       item ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z · arrival│ 
+│   1 · task rustain-1798740707152530304-660124bee956de50│  
+│   · acknowledged│                                         
+│     ⚠ nina-ux  unreachable│                               
+│     ● tom-dev  delivered│                                 
+│       item ri_VlqEPivaxPiB-TaR5S90PVHmVsev94LR · arrival│ 
+│   1 · task rustain-1798740707152563175-3015dd0c64760078│  
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

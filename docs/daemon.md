@@ -671,8 +671,86 @@ are each refused in a sentence the page shows (`Daemon: ...`), and an accepted s
 receipt `Handed to the daemon's agent · not read back`: the daemon keeps no journal of an
 instruction, so nothing says the child read it. A connection that ends with a send unanswered
 leaves it `Unknown`, never resent. A v29 build on either side is refused at the handshake. The
-daemon launches no child agents of its own today, so the nodes it can instruct are those its
-registry holds as owned and running (a test build arms one through `test-instrumentation`).
+nodes it can instruct are the local children the daemon itself started (next section) while
+they run; once one has settled, or after a restart, the old target is refused in words and
+nothing is sent. Without `local-engage` the attached client does not offer the editor.
+
+### The daemon's own local child agent (Story 26.11)
+
+A daemon whose profile's tools adapter is `composite` offers its model the same foreground
+`task` tool the standalone terminal has, and runs it the same way: one in-process worker on the
+daemon's own provider and tools, blocking the calling turn until it returns its final text. It
+is composed on the **first activity**, never at idle startup: an idle daemon holds no provider,
+worker or extra process for it. A profile whose tools are not the composite (including the
+`builtin-*` adapters, whether or not A2A peers upgrade them) is unchanged: no `task` tool, no
+worker.
+
+What starts a worker, and what does not:
+
+- **Only the writer's own turn.** A launch needs the turn the local, trusted, read-write
+  writer typed, a writer still attached, and that writer's **one-call approval** of the `task`
+  card (the card shows the exact `description` and `prompt`). A paired peer's turn, a room's, a
+  local session's, a cron job's, a channel message's, an ACP prompt and a child's own `task` call
+  are refused in words before any provider request, whoever is attached and whatever the text
+  claims. The gate is asked again immediately before the worker starts; losing the writer, a
+  cancel or a daemon stop between the card and the start starts nothing. With no writer
+  attached nothing starts. Approving the launch is not approving the worker's calls, and `a`
+  on the launch card counts as once: no standing grant answers a launch.
+- **A plain foreground worker only.** `description` and `prompt` are the whole input. A named
+  agent, a resumed or background task, a model hint, an isolation request or any other key is
+  refused naming the key, and a daemon configured with `[subagents] isolation = "worktree"`
+  refuses every launch (it never substitutes the shared workspace). The worker holds the
+  builtin tools only: no `task`, MCP server, peer tool, shared-memory, plan, skill-activation or
+  question tool, and no reader of another task's spooled output. It carries the launching turn's
+  taint. **A worker has a command tool (`Bash`) only where the sandbox confines the commands a
+  child starts** (Landlock); under the no-op sandbox the model is offered none, so no command it
+  could start would outlive its owner. A profile that excludes the builtin tools cannot delegate.
+  A profile may narrow the worker
+  further with `[tools.config.delegation] leaf_tools = ["Read", "Write", "Edit"]`: the worker
+  then holds exactly those tools, advertised and enforced at dispatch, and a call outside the
+  list is refused as an unavailable tool. The list only narrows, and a daemon whose
+  `delegation` table has another key or whose list is empty, blank or not a list of names does
+  not start. `[tools.config.delegation] enabled = false` offers no `task` at all and starts
+  nothing. `rustain try` writes both for its actors (hq may delegate, srv may not) so the one
+  worker its replay allows can run no command and start no process the model chooses
+  (`docs/try-it-pack.md`).
+- **The worker's calls are the writer's.** A call of the worker that needs approval raises the
+  ordinary exact-input permission card to the writer, with the worker named as its source. No
+  standing grant (tool, server, session or workspace file), no `subagents.auto_approve` and no
+  `a` answers it: `a` counts as `y` (once) and saves nothing. A read-only mirror, a peer, a share
+  link and a channel reply cannot decide it or read its input. Detached when the worker's call is
+  raised: only a read-only call proceeds and a mutating one is skipped, with the same note as any
+  unattended call. Already offered before the writer left: the card is retained without a
+  timeout and issued again, in order, only to the next writer.
+- **Cost and limits are the standalone ones.** Every model attempt of a worker is charged once to
+  the daemon's session usage ledger, on the route that served it, and the configured
+  `[subagents]` allowances (`child_token_limit`, `child_cost_limit_micros`, `child_time_limit_secs`),
+  the live-worker caps and the delegation authority apply as in the terminal. An unpriced
+  attempt under a cost cap is refused before it is sent. A configured daily spend cap
+  (`[budget] daily_limit_usd`) refuses every launch in words: a worker's spend cannot be
+  reserved against it, so budgeted delegation under a daily cap is not offered.
+- **The worker's answer is the writer's.** A turn in which a worker answered is private to the
+  attached writer as a whole: the answer may quote what the operator told the worker, and the
+  parent's continuation may reflect it. A read-only mirror, a peer or a share link is sent
+  neither live; the attach snapshot and paged history keep the rows in place with a neutral
+  line, and the marking is stored with the conversation, so it holds after a restart. Later
+  turns that quote it from memory are not covered.
+- **Stop.** Interrupting the turn or stopping the daemon cancels the worker and its pending
+  cards, waits for it to settle and frees its slot before reporting the stop; nothing of it runs
+  afterwards. A stop closes delegation first. If the end of a worker or of the processes its
+  commands started cannot be proved, an interrupt says so as an error notice, is not a clean
+  stop and launches no further worker until the daemon restarts, and `daemon stop` exits with an
+  error instead of `Daemon stopped`.
+- **Restart.** A worker is never resumed. Its journaled node history, the conversation, the
+  spool and the usage records stay as recorded; a worker that was still running is marked
+  cancelled (only the daemon's own workers are touched, once, after a note per worker is
+  saved), and the next attach reads `Interrupted by restart; not resumed` in the
+  conversation. Its mailbox, approvals and model continuation are gone, and the old row refuses an
+  instruction.
+
+The delegation authority is admitted at the first activity from the same per-user store the
+terminal uses; a workspace whose authority another process holds or whose history cannot be
+verified gets no `task` tool, and the daemon log says why.
 
 **Room items (Story 28.6).** What a shared room asks of this operator is a sixth roster source,
 read from the room's own record and invites. Each item is one row under NEEDS YOU, said as
@@ -838,8 +916,9 @@ and the operator's hooks run as before. A cron job's reply is committed to the o
 conversation as an assistant row; it does not bar grants, so a standing grant still answers
 the operator's next turn.
 
-The daemon launches no child agents today. If it does, no standing grant answers a child
-agent's call. `subagents.auto_approve` is unchanged; the daemon does not read it.
+No standing grant answers a local child agent's call, or the `task` that launches it (see
+[The daemon's own local child agent](#the-daemons-own-local-child-agent-story-2611)).
+`subagents.auto_approve` is unchanged; the daemon does not read it.
 
 Two things are called unattended. A turn with **no writer attached** gets the
 deny-by-default policy above. A **cron or channel turn** is never answered by a standing grant

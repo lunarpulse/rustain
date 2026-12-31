@@ -122,8 +122,19 @@
           "additionalProperties": false,
           "required": ["kind", "ref", "timeout_ms"],
           "properties": {
-            "kind": { "const": "answered" },
+            "kind": { "enum": ["answered", "held"] },
             "ref": { "$ref": "#/$defs/identifier" },
+            "timeout_ms": { "$ref": "#/$defs/timeout_ms" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "ref", "texts", "timeout_ms"],
+          "properties": {
+            "kind": { "const": "overlap" },
+            "ref": { "$ref": "#/$defs/identifier" },
+            "texts": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/text" } },
             "timeout_ms": { "$ref": "#/$defs/timeout_ms" }
           }
         }
@@ -208,6 +219,7 @@
       "required": ["expect", "content", "stop_reason", "usage"],
       "properties": {
         "expect": { "$ref": "#/$defs/operand" },
+        "hold": { "$ref": "#/$defs/identifier" },
         "content": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/content_block" } },
         "stop_reason": { "enum": ["end_turn", "tool_use", "max_tokens"] },
         "usage": {

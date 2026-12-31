@@ -1,0 +1,131 @@
+2026-12-31T18:19:03.028464Z  INFO rustain::infrastructure::startup: Starting rustain...
+2026-12-31T18:19:03.031810Z  INFO rustain::adapters::daemon::policy_startup: interaction policy resolved conflicts=0
+2026-12-31T18:19:03.031818Z  INFO rustain::adapters::daemon::policy_startup: policy policy=notification urgency: `immediate` (yours: `immediate`, team: not configured) — source: individual (a2a-interaction.toml)
+2026-12-31T18:19:03.031819Z  INFO rustain::adapters::daemon::policy_startup: policy policy=response automation: `notify-and-wait` (yours: `notify-and-wait`, team: not configured) — source: individual (a2a-interaction.toml)
+2026-12-31T18:19:03.031820Z  INFO rustain::adapters::daemon::policy_startup: policy policy=sharing breadth: none (yours) — no team norm is configured.
+2026-12-31T18:19:03.031820Z  INFO rustain::adapters::daemon::policy_startup: policy policy=effective consent per sender: no journaled consent grants recorded — TOML policy precedence is the only live source
+2026-12-31T18:19:03.039826Z  INFO rustain::adapters::daemon: durable node recovery complete restored=0 suspended=0 failed=0
+2026-12-31T18:19:03.055131Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:42931/
+2026-12-31T18:19:03.055132Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:45009/
+2026-12-31T18:19:03.055162Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:42931
+2026-12-31T18:19:03.055168Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:45009
+2026-12-31T18:19:03.055248Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:42931
+2026-12-31T18:19:03.055254Z DEBUG rustls::client::hs: No cached session for IpAddress(V4(Ipv4Addr([127, 0, 0, 1])))
+2026-12-31T18:19:03.055256Z DEBUG rustls::client::hs: Not resuming any session
+2026-12-31T18:19:03.055267Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:45009
+2026-12-31T18:19:03.055282Z DEBUG rustls::client::hs: No cached session for IpAddress(V4(Ipv4Addr([127, 0, 0, 1])))
+2026-12-31T18:19:03.055288Z DEBUG rustls::client::hs: Not resuming any session
+2026-12-31T18:19:03.055855Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:03.055870Z DEBUG rustls::client::tls13: Not resuming
+2026-12-31T18:19:03.055936Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:03.055942Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:03.056096Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:03.056100Z DEBUG rustls::client::tls13: Not resuming
+2026-12-31T18:19:03.056154Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:03.056158Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:03.058245Z  INFO rustain::sandbox: Sandbox on (Landlock ABI 11): tool commands can write only inside the workspace, temp and cache directories. Signals and abstract Unix sockets cannot reach processes outside it; services reachable over Unix socket files (D-Bus, tmux, Docker, X11) act outside the sandbox. Adapter "auto" set by built-in default.
+2026-12-31T18:19:03.058339Z  INFO rustain::adapters::filesystem: session scratch sweep removed=0 retained=0
+2026-12-31T18:19:03.058383Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:03.058518Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:03.069784Z  INFO rustain::adapters::a2a::server: A2A listener bound bound_addr=0.0.0.0:51653
+2026-12-31T18:19:03.069918Z  WARN rustain::adapters::a2a::server: A2A pending task file is missing; no approval-pending tasks restored path=/home/lunarpulse/r21h-c3szftam/marcus-arch/.rustain/a2a-pending.json
+2026-12-31T18:19:03.070175Z DEBUG rustain::adapters::daemon::server: A2aCatalogChanged before the daemon runtime is built; catalogue unchanged peer_id=lena-po skill_count=0
+2026-12-31T18:19:03.070190Z DEBUG rustain::adapters::daemon::server: A2aCatalogChanged before the daemon runtime is built; catalogue unchanged peer_id=jun-dev skill_count=0
+2026-12-31T18:19:03.070191Z  INFO rustain::adapters::daemon::lifecycle: daemon lifecycle ready (Story 12.4: attach server + scheduler live, headless turn runtime lazy) idle_secs=14400 daily_reset=04:00
+2026-12-31T18:19:03.105264Z DEBUG rustls::server::hs: decided upon suite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:03.106613Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:03.142605Z DEBUG rustls::server::hs: decided upon suite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:03.143591Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:03.975624Z DEBUG rustls::server::hs: decided upon suite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:03.976559Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:05.045323Z  INFO rustain::infrastructure::startup: Starting rustain...
+2026-12-31T18:19:05.551995Z DEBUG rustls::server::hs: decided upon suite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:05.627960Z  INFO rustain::infrastructure::startup: Anthropic provider initialized (model: claude-sonnet-4-6)
+2026-12-31T18:19:05.628505Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.628519Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630086Z  INFO provider: router registered: anthropic
+2026-12-31T18:19:05.630153Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630156Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630219Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630220Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630263Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630265Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630308Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630310Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630359Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630360Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630400Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630401Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630442Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630443Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630555Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630556Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630636Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630638Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630730Z DEBUG globset: glob `Glob("*")` converted to regex: `"(?-u)^.*$"`
+2026-12-31T18:19:05.630732Z DEBUG globset: built glob set; 0 literals, 0 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 1 regexes
+2026-12-31T18:19:05.630823Z  INFO provider: router active: anthropic -> anthropic
+2026-12-31T18:19:05.631781Z DEBUG reqwest::connect: starting new connection: http://127.0.0.1:34637/
+2026-12-31T18:19:05.631800Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:34637
+2026-12-31T18:19:05.632018Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:34637
+2026-12-31T18:19:05.651833Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:05.654223Z  WARN rustain::infrastructure::model_discovery: Model discovery for 'anthropic' returned 0 models. provider=anthropic
+2026-12-31T18:19:12.629971Z DEBUG reqwest::connect: starting new connection: http://127.0.0.1:34637/
+2026-12-31T18:19:12.629995Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:34637
+2026-12-31T18:19:12.630102Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:34637
+2026-12-31T18:19:12.636721Z DEBUG rustain::adapters::anthropic: Response received from http://127.0.0.1:34637 status=200 OK
+2026-12-31T18:19:12.646931Z DEBUG reqwest::connect: starting new connection: http://127.0.0.1:34637/
+2026-12-31T18:19:12.646956Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:34637
+2026-12-31T18:19:12.647061Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:34637
+2026-12-31T18:19:12.648159Z DEBUG rustain::adapters::anthropic: Response received from http://127.0.0.1:34637 status=200 OK
+2026-12-31T18:19:19.992426Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:45009/
+2026-12-31T18:19:19.992719Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:45009
+2026-12-31T18:19:19.992845Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:45009
+2026-12-31T18:19:19.997091Z DEBUG rustls::client::hs: Resuming session
+2026-12-31T18:19:20.005547Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:42931/
+2026-12-31T18:19:20.005583Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:42931
+2026-12-31T18:19:20.005745Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:42931
+2026-12-31T18:19:20.005774Z DEBUG rustls::client::hs: Resuming session
+2026-12-31T18:19:20.006685Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:20.006700Z DEBUG rustls::client::tls13: Resuming using PSK
+2026-12-31T18:19:20.006762Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:20.006769Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:20.006875Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:20.006882Z DEBUG rustls::client::tls13: Resuming using PSK
+2026-12-31T18:19:20.006930Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:20.006934Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:20.134675Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:20.138668Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:53.745834Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:45009/
+2026-12-31T18:19:53.745881Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:45009
+2026-12-31T18:19:53.745991Z DEBUG reqwest::connect: starting new connection: https://127.0.0.1:42931/
+2026-12-31T18:19:53.745997Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:42931
+2026-12-31T18:19:53.746047Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:45009
+2026-12-31T18:19:53.746074Z DEBUG rustls::client::hs: Resuming session
+2026-12-31T18:19:53.746167Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:42931
+2026-12-31T18:19:53.746171Z DEBUG rustls::client::hs: Resuming session
+2026-12-31T18:19:53.749445Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:53.749458Z DEBUG rustls::client::tls13: Resuming using PSK
+2026-12-31T18:19:53.749505Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:53.749514Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:53.749562Z DEBUG rustls::client::hs: Using ciphersuite TLS13_AES_256_GCM_SHA384
+2026-12-31T18:19:53.749565Z DEBUG rustls::client::tls13: Resuming using PSK
+2026-12-31T18:19:53.749599Z DEBUG rustls::client::tls13: TLS1.3 encrypted extensions: ServerExtensions { unknown_extensions: {10}, .. }
+2026-12-31T18:19:53.749601Z DEBUG rustls::client::hs: ALPN protocol is None
+2026-12-31T18:19:53.753765Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:19:53.753788Z DEBUG rustls::common_state: Sending warning alert CloseNotify
+2026-12-31T18:20:58.829346Z DEBUG reqwest::connect: starting new connection: http://127.0.0.1:34637/
+2026-12-31T18:20:58.829557Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:34637
+2026-12-31T18:20:58.829656Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:34637
+2026-12-31T18:20:58.842006Z DEBUG rustain::adapters::anthropic: Response received from http://127.0.0.1:34637 status=200 OK
+2026-12-31T18:20:58.848064Z DEBUG reqwest::connect: starting new connection: http://127.0.0.1:34637/
+2026-12-31T18:20:58.848078Z DEBUG hyper_util::client::legacy::connect::http: connecting to 127.0.0.1:34637
+2026-12-31T18:20:58.848152Z DEBUG hyper_util::client::legacy::connect::http: connected to 127.0.0.1:34637
+2026-12-31T18:20:58.849185Z DEBUG rustain::adapters::anthropic: Response received from http://127.0.0.1:34637 status=200 OK
+2026-12-31T18:21:30.088283Z  INFO rustain::infrastructure::startup: Starting rustain...
+2026-12-31T18:21:32.002633Z  INFO rustain::adapters::daemon::lifecycle: daemon received SIGTERM
+2026-12-31T18:21:32.003346Z  INFO rustain::adapters::daemon::lifecycle: daemon graceful shutdown begin
+2026-12-31T18:21:32.003552Z  INFO rustain::adapters::daemon::lifecycle: daemon SessionBoundary boundary=shutdown
+2026-12-31T18:21:32.003592Z DEBUG rustain::adapters::daemon::lifecycle: on_session_end invoked with the per-process conversation transcript boundary=shutdown transcript_len=8
+2026-12-31T18:21:32.010952Z  INFO rustain::adapters::daemon::lifecycle: daemon graceful shutdown complete
+2026-12-31T18:21:32.011123Z DEBUG rustain::adapters::a2a::tls: A2A TLS listener: receiver dropped; stopping accept pump

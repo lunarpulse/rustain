@@ -2456,6 +2456,7 @@ async fn run_turn_body(
                                             content: "Tool execution cancelled".to_string(),
                                             is_error: true,
                                             operator_private: false,
+                                            writer_only: false,
                                             diff: crate::domain::models::WriteDiffState::NotAWrite,
                                             images: vec![],
                                         },
@@ -2480,6 +2481,7 @@ async fn run_turn_body(
                                     content: result.content.clone(),
                                     is_error: result.is_error,
                                     operator_private: false,
+                                    writer_only: false,
                                     // AskUserQuestion answer — not a file write.
                                     diff: crate::domain::models::WriteDiffState::NotAWrite,
                                     images: vec![],
@@ -2752,6 +2754,9 @@ async fn run_turn_body(
                                         is_error,
                                         operator_private: batch_with_idx[i].1.tool_name
                                             == crate::domain::models::team_proposal::TEAM_PROPOSAL_TOOL_NAME,
+                                        writer_only: tools.results_are_operator_private(
+                                            &batch_with_idx[i].1.tool_name,
+                                        ),
                                         diff,
                                         images: images.clone(),
                                     },

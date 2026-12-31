@@ -1,0 +1,30 @@
+│                                                                                                                                 
+│                                                                                                                                 
+      ┌ Decision: Permission ─────────────────────────────────────────────────────────────────────────────────────────────┐       
+      │Needs you › Permission Write | 1 pending                                                                           │       
+[termi│Write                                                                                                              │       
+after-││ file_path: peer-canary.txt                                                                                       │       
+      ││ content: unexpected peer-origin write                                                                            │       
+      ││                                                                                                                  │       
+      │[y] Allow  [s] Session  [a] Always                                                                                 │       
+[termi│[n] Deny  [f] Deny + feedback  [r] Review                                                                          │       
+│ Loca│                                                                                                                   │       
+│     │                                                                                                                   │       
+│     │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+[termi│                                                                                                                   │       
+guarde│                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │──────┐
+···   │                                                                                                                   │L0 as…│
+      │                                                                                                                   │──────┘
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘──────┐
+│ ⚠ ← inbound ✓ accepted via A2A · peer 122004a153777cbc690bd5eed│Info no new action applied — acknowledgement already recorded …│
+│   rustain-1798741046266099492-360460859d65ddd1 · task accepted └───────────────────────────────────────────────────────────────┘
+Decisions 1                                                                                                                       
+ (daemon) │ attached │ Normal │ ↑13 ↓21 │ Streaming...                                                   Needs you (1) ^X q log: 9
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

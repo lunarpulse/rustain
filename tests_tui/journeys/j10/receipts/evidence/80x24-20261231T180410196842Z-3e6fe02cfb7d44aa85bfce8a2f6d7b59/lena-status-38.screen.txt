@@ -1,0 +1,24 @@
+│   rustain-1798740252216802917-3564644bea22d14a · acknowledged│                
+│     ⚠ nina-ux  unreachable│                                                   
+│     ● tom-dev  delivered│                                                     
+│       item ri_usrxove9CczaWEr0eylzP3K6i3EXzyK0 · arrival 1 · task│            
+│   rustain-1798740252216835128-c0341cc8002c063b · received│                    
+│   ⚠ At least one peer answered over a loopback bind, where every local│       
+│   caller is the same principal — the rows above are that host's items for│    
+│   all local callers, not this caller's alone.│                                
+│ ℹ Team interaction policy│                                                    
+│   Response mode: notify-and-wait│                                             
+│   Notification urgency: immediate│                                            
+│   Peers:│                                                                     
+│   - jun-dev│                                                                  
+│   (12209f7b75b6c5a15b0cc5023bffb5e609a597724cb95cf5a5f7d92d26de1823eedd):│    
+│   not granted│                                                                
+│   - nina-ux│                                                                  
+│   (1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a047aaf6eb39e8a52):│    
+│   not granted│                                                                
+│   - tom-dev│                                                                  
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ Ready          Log !1 ^X d detach log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

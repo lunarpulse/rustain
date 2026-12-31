@@ -1,0 +1,30 @@
+You:                                                                                                                              
+Update ADR-047 with the persist-before-publish decision using the ordinary local Write tool.                                      
+      ┌ Decision: Permission ─────────────────────────────────────────────────────────────────────────────────────────────┐       
+      │Needs you › Permission Write | 1 pending                                                                           │       
+      │Write                                                                                                              │       
+│ ┄ ● ││ file_path: ADR-047.md                                                                                            │       
+│ ⠇ Wr││ content: # ADR-047: Peer consultation delivery                                                                   │       
+│     ││                                                                                                                  │       
+      ││ Status: accepted                                                                                                 │       
+      │… more not shown — [r] Review first                                                                                │       
+      │[y] Allow  [s] Session  [a] Always                                                                                 │       
+      │[n] Deny  [f] Deny + feedback  [r] Review                                                                          │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │       
+      │                                                                                                                   │──────┐
+      │                                                                                                                   │odels.│
+      │                                                                                                                   │──────┘
+      │                                                                                                                   │──────┐
+      │                                                                                                                   │e onl…│
+      │                                                                                                                   │──────┘
+      └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘──────┐
+                                                                  │Info Mouse scroll enabled. Hold Shift to select text for copy.│
+                                                                  └──────────────────────────────────────────────────────────────┘
+Decisions 1                                                                                                                       
+ anthropic/claude-sonnet-4-6 │ Normal │ effort default │ Executing tools... │ █ coding    Log !1 Needs you (1) ^X q log: 6 ^X menu
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

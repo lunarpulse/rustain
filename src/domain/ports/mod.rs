@@ -38,6 +38,7 @@ mod hook_runner;
 mod inbound_peer_runtime;
 #[allow(unused_imports)]
 mod isolation_provider;
+mod launch_gate;
 mod ledger_journal_sink;
 pub mod local_trace;
 #[allow(unused_imports)]
@@ -83,7 +84,6 @@ mod security;
 pub mod self_update;
 #[allow(unused_imports)]
 mod session_holder;
-#[allow(unused_imports)]
 mod session_port;
 #[allow(unused_imports)]
 mod skill_exposure;
@@ -138,6 +138,10 @@ pub use inbound_peer_runtime::{
     InboundPeerTask, StagedPeerResult,
 };
 pub use isolation_provider::IsolationProvider;
+pub use launch_gate::{
+    CALL_CONTEXT, CallContext, LAUNCH_FACTS, LAUNCH_LABEL, LAUNCH_TAINTED, LaunchClaim,
+    LaunchFacts, LaunchGate, LaunchRefusal, LaunchStage,
+};
 pub use ledger_journal_sink::{LedgerJournalError, LedgerJournalSink};
 pub use memory::MemoryPort;
 pub use node_orchestrator::{DispatchGroup, ForkJoinRequest, Orchestrator};

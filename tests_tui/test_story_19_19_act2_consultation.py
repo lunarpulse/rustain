@@ -294,7 +294,6 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
             config = workspace / ".rustain"
             config.mkdir()
             (config / "a2a.json").write_text(json.dumps({
-                "server": {"admission": "allow"},
                 "agents": {peer: {"url": endpoint} for peer, endpoint in endpoints.items() if peer != alias},
             }))
             (config / "a2a-interaction.toml").write_text(
@@ -306,7 +305,8 @@ def test_act2_consultation_adr_fanout(columns, monkeypatch):
                 '[permissions]\nalways_tools = ["Read"]\n\n[notifications]\ninfo_ttl_secs = 30\n')
             environments[alias] = {
                 **os.environ, **stub.env("scene-" + alias, homes[alias]),
-                "TERM": "xterm-256color", "RUSTAIN_CONFIG_DIR": str(config),
+                "TERM": "xterm-256color",
+                "RUSTAIN_CONFIG_DIR": harness.operator_a2a_profile(config, 'admission = "allow"'),
                 "RUSTAIN_DATA_DIR": str(data_roots[alias]),
                 "RUSTAIN_LOG_PATH": str(root / (alias + ".runtime.log")),
             }

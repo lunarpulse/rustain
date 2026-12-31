@@ -244,6 +244,18 @@ impl ToolSetPort for SessionTools {
         self.inner.is_parallel_safe(tool_name) || is_ours(tool_name)
     }
 
+    fn results_are_operator_private(&self, tool_name: &str) -> bool {
+        self.inner.results_are_operator_private(tool_name)
+    }
+
+    fn refusal_before_approval(
+        &self,
+        tool_name: &str,
+        route: Option<crate::domain::models::turn::TurnRoute>,
+    ) -> Option<String> {
+        self.inner.refusal_before_approval(tool_name, route)
+    }
+
     async fn set_execution_context(
         &self,
         conversation_id: String,

@@ -1,0 +1,24 @@
+┌Thread · sent · dev2──────────────────────────────────────────────────────────┐
+│thread · dev2 · ri_nvsJKhN26nVFByAJ_s2nIF_eeQxjVvGf                           │
+│  you       ri_nvsJKhN26nVFByAJ_s2nIF_eeQxjVvGf                               │
+│      # ADR-047: Peer consultation delivery                                   │
+│                                                                              │
+│      Status: accepted                                                        │
+│                                                                              │
+│      Decision: Persist received peer rows before publishing live cards.      │
+│                                                                              │
+│      Rationale: Pending consultation responses retain their own queue        │
+│ownership.                                                                    │
+│                                                                              │
+│      Evidence marker: ADR047-LIVE-PUBLISH-AFTER-PERSIST                      │
+│  dev2      rr_08k5VXEoEaoqAvaUo8OLuVrrIVxqxk1V                               │
+│      Discussed dev2: retain queue ownership.                                 │
+│⚠ At least one peer answered over a loopback bind, where every local caller is│
+│  [f] Follow up  [x] Retract                                                  │
+│  [c] Copy  [/] Search  [v] Rendered  [PgUp/PgDn] Scroll  [Esc] Close         │
+└──────────────────────────────────────────────────────────────────────────────┘
+^X s Mission Control                                                            
+ anthropic/claude-sonnet-4-6 │ Normal │ Ready │ █ coding  Log !1 log: 10 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

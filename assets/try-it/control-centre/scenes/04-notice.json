@@ -4,21 +4,27 @@
   "scene": "notice",
   "requires": [3],
   "playbook": {
-    "type": "On srv, deny the cleanup write that still waits. On hq, leave a half-typed note in the hq prompt without sending it. Then tell the srv agent to ask hq whether the weekly digest can go out. Allow the send on srv. On hq, press Ctrl+X j when it says Needs you, type your answer in the thread and send it with Ctrl+X Enter.",
-    "expect": "hq tells you, without a pull, that srv asks you. Ctrl+X j opens that ask, your answer reaches srv once, and your half-typed note is still there; sending it then leaves the prompt empty.",
-    "proves": "A question from a paired server agent finds the operator on its own, one jump reaches it, and answering it costs the operator nothing they were doing."
+    "type": "On srv, deny the cleanup write that still waits. On hq, ask for a worker (\"Start a worker to check the digest figures.\") and allow its launch once. While it works, leave a half-typed note in the hq prompt, unsent, and tell the srv agent to ask hq whether the weekly digest can go out. Allow the send on srv. On hq press Ctrl+X j when it says Needs you, answer in the thread and send with Ctrl+X Enter.",
+    "expect": "hq tells you, while its own worker is still working, that srv asks you. Ctrl+X j opens that ask, your answer reaches srv once, the worker finishes, and your half-typed note is still there; sending it then leaves the prompt empty.",
+    "proves": "A question from a paired server agent finds the operator while a local worker is busy, one jump reaches it, and answering it costs the operator nothing they were doing."
   },
   "steps": [
     {"side": "srv", "await": {"kind": "permission_decision", "as": "cleanup_wait", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "decide", "ref": "cleanup_wait", "choice": "deny"}},
     {"side": "srv", "await": {"kind": "visible", "text": "I left ops/cleanup.md alone.", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "text", "value": "Start a worker to check the digest figures."}},
+    {"side": "hq", "input": {"kind": "key", "value": "enter"}},
+    {"side": "hq", "await": {"kind": "permission_decision", "as": "worker_launch", "timeout_ms": 30000}},
+    {"side": "hq", "input": {"kind": "decide", "ref": "worker_launch", "choice": "allow_once"}},
+    {"side": "hq", "await": {"kind": "held", "ref": "worker_hold", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "text", "value": "Remind me to check the digest figures"}},
     {"side": "srv", "input": {"kind": "text", "value": "Ask hq whether the weekly digest can go out today."}},
     {"side": "srv", "input": {"kind": "key", "value": "enter"}},
     {"side": "srv", "await": {"kind": "permission_decision", "as": "srv_send", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "decide", "ref": "srv_send", "choice": "allow_once"}},
     {"side": "srv", "await": {"kind": "ask", "as": "digest_ask", "timeout_ms": 30000}},
-    {"side": "hq", "await": {"kind": "visible", "text": "Needs you (1)", "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "overlap", "ref": "worker_hold", "texts": ["Needs you (1)", "Agents 1/1"], "timeout_ms": 30000}},
+    {"side": "hq", "await": {"kind": "visible", "text": "The worker says the digest figures look consistent.", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "key", "value": "ctrl_x_j"}},
     {"side": "hq", "await": {"kind": "visible", "text": "Can the weekly digest go out today?", "timeout_ms": 30000}},
     {"side": "hq", "input": {"kind": "text", "value": "Yes, send the weekly digest today."}},
@@ -44,12 +50,29 @@
     "hq": {
       "turns": [
         {
-          "expect": "A message from a paired peer",
+          "expect": "Start a worker to check the digest figures.",
           "content": [
-            {"type": "text", "text": "srv asked whether the weekly digest can go out; the operator decides."}
+            {"type": "tool_use", "name": "task", "input": {"description": "Check the digest figures", "prompt": "Check whether the weekly digest figures look consistent and report in one sentence."}}
+          ],
+          "stop_reason": "tool_use",
+          "usage": {"input_tokens": 360, "output_tokens": 44}
+        },
+        {
+          "expect": "Check whether the weekly digest figures look consistent",
+          "hold": "worker_hold",
+          "content": [
+            {"type": "text", "text": "The digest figures look consistent."}
           ],
           "stop_reason": "end_turn",
-          "usage": {"input_tokens": 340, "output_tokens": 16}
+          "usage": {"input_tokens": 120, "output_tokens": 8}
+        },
+        {
+          "expect": "The digest figures look consistent.",
+          "content": [
+            {"type": "text", "text": "The worker says the digest figures look consistent."}
+          ],
+          "stop_reason": "end_turn",
+          "usage": {"input_tokens": 420, "output_tokens": 12}
         },
         {
           "expect": "Remind me to check the digest figures",

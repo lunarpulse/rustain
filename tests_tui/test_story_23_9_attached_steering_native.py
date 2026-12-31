@@ -73,11 +73,12 @@ def _tool_stream(tool_id, name, payload):
 class _Stub:
     """Loopback Anthropic server answering tool-carrying requests from an ordered script.
 
-    A step is `("tool", tool_id, held)` or `("text", reply, held)`. A held step sends the response
+    A step is `("tool", tool_id, held)`, `("call", (tool_id, name, input), held)` or
+    `("text", reply, held)`. A held step sends the response
     head, sets `entered`, and writes nothing more until `release` is set.
     """
 
-    def __init__(self, stack, steps):
+    def __init__(self, stack, steps, models=False):
         self.errors = queue.Queue()
         self.lock = threading.Lock()
         self.steps = list(steps)
@@ -105,7 +106,9 @@ class _Stub:
                 try:
                     path = urlsplit(self.path).path
                     assert path in ("/api.json", "/v1/models", "/models"), path
-                    self.respond(b"{}" if path == "/api.json" else b'{"data":[],"has_more":false}')
+                    listed = (b'{"data":[{"id":"claude-sonnet-4-6","type":"model","display_name":"stub"}],'
+                              b'"has_more":false}' if models else b'{"data":[],"has_more":false}')
+                    self.respond(b"{}" if path == "/api.json" else listed)
                 except Exception:
                     owner.errors.put(traceback.format_exc())
                     self.close_connection = True
@@ -131,6 +134,9 @@ class _Stub:
                         kind, value, _held = owner.steps[step]
                         if kind == "tool":
                             head, tail = _tool_stream(value, "Glob", {"pattern": "*.txt"}), b""
+                        elif kind == "call":
+                            # Story 26.11: a tool call of the script's own choosing.
+                            head, tail = _tool_stream(*value), b""
                         else:
                             head, tail = base._start_text(value + "\n"), base._finish()
                     self.send_response(200)
@@ -201,7 +207,7 @@ class _Stub:
 
 
 class _World:
-    def __init__(self, monkeypatch, stack, root, steps):
+    def __init__(self, monkeypatch, stack, root, steps, models=False):
         monkeypatch.setattr(harness, "TERM_COLS", 80)
         monkeypatch.setattr(harness, "TERM_ROWS", 24)
         self.stack = stack
@@ -216,7 +222,7 @@ class _World:
         stack.callback(lambda: __import__("shutil").rmtree(self.data, ignore_errors=True))
         self.binary = harness._resolve_binary()[0].resolve()
         assert self.binary.is_file(), f"RUSTAIN_TUI_BINARY does not name a file: {self.binary}"
-        self.stub = _Stub(stack, steps)
+        self.stub = _Stub(stack, steps, models=models)
         safe = {name: os.environ[name] for name in ("PATH", "LANG", "LC_ALL") if name in os.environ}
         monkeypatch.setattr(harness, "_load_env", lambda: dict(safe))
         monkeypatch.setattr(harness, "ENV_FILE", root / "no-dotenv-file")

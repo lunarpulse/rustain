@@ -196,6 +196,204 @@ mod replay {
         );
     }
 
+    /// Scene 4 with `plain 4`, optionally with one decision answered `deny` (a negative
+    /// control). The launcher's output and each window's last screen.
+    fn notice(deny: Option<&str>) -> (i32, String) {
+        let root = root();
+        let mut mode = vec!["plain", "4"];
+        if let Some(binding) = deny {
+            mode.extend(["deny", binding]);
+        }
+        let mut child = launcher(root.path(), &mode);
+        let open = windows(root.path(), &mut child);
+        let (code, mut out) = finish(child, &open, Duration::from_secs(900));
+        out.push_str(&format!("\n{}", shown(&open)));
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("root").count(),
+            0,
+            "the run's directory was removed\n{out}"
+        );
+        (code, out)
+    }
+
+    #[test]
+    fn the_notice_arrives_while_a_real_local_worker_is_still_working_on_hq() {
+        let (code, out) = notice(None);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: held")),
+            "{out}"
+        );
+        assert!(!out.contains("DID NOT HOLD"), "{out}");
+        // The overlap is a fact of the product's own screen, read in one snapshot while the
+        // worker's model request was still outstanding.
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("overlap: one screen showed")
+                    && line.contains("Needs you (1)")),
+            "{out}"
+        );
+        // Every model request of hq's own listener matched the script, the worker's included.
+        let counts: Vec<usize> = out
+            .lines()
+            .find(|line| line.starts_with("hq:"))
+            .expect("hq's request counts")
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        assert!(
+            counts.len() >= 2 && counts[0] == counts[1],
+            "hq's turns asked for and matched differ: {out}"
+        );
+    }
+
+    /// The ids of `pid` and everything below it, and of every process whose environment names
+    /// `root` (the run's own directories). The sandbox's file helper, which a worker's file
+    /// tool may start inside the daemon, is below the launcher and so is in the set.
+    fn run_processes(pid: u32, root: &Path) -> std::collections::BTreeSet<u32> {
+        let mut parents = Vec::new();
+        let mut marked = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                let after = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+                let mut fields = after.split_whitespace();
+                let _state = fields.next();
+                if let Some(ppid) = fields.next().and_then(|p| p.parse::<u32>().ok()) {
+                    parents.push((id, ppid));
+                }
+            }
+            if let Ok(environ) = std::fs::read(entry.path().join("environ")) {
+                let needle = root.to_string_lossy();
+                if environ
+                    .windows(needle.len())
+                    .any(|window| window == needle.as_bytes())
+                {
+                    marked.insert(id);
+                }
+            }
+        }
+        let mut found = std::collections::BTreeSet::from([pid]);
+        loop {
+            let before = found.len();
+            for (id, ppid) in &parents {
+                if found.contains(ppid) {
+                    found.insert(*id);
+                }
+            }
+            if found.len() == before {
+                break;
+            }
+        }
+        found.extend(marked);
+        found
+    }
+
+    fn alive(id: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                != Some("Z")
+        })
+    }
+
+    #[test]
+    fn a_run_interrupted_while_the_worker_request_is_held_leaves_no_process_and_no_directory() {
+        let root = root();
+        // The overlap is reached and never released: the run sits at the outstanding worker
+        // request until it is signalled from outside.
+        let mut child = launcher(root.path(), &["plain", "4", "stall", "worker_hold"]);
+        let open = windows(root.path(), &mut child);
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let hq = open[0].screen.lock().expect("screen").clone();
+            if hq.contains("Needs you (1)") && hq.contains("Agents 1/1") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never held\n{}", shown(&open));
+            assert!(
+                child.try_wait().expect("wait").is_none(),
+                "the launcher ended before the hold\n{}",
+                shown(&open)
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let before = run_processes(child.id(), root.path());
+        assert!(before.len() > 3, "the run's processes: {before:?}");
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("kill");
+        let (code, out) = finish(child, &open, Duration::from_secs(120));
+        assert_ne!(code, 0, "{out}");
+        assert!(
+            out.contains("interrupted") || out.contains("DID NOT HOLD"),
+            "{out}"
+        );
+        let end = Instant::now() + Duration::from_secs(30);
+        while before.iter().any(|id| alive(*id)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let left: Vec<u32> = before.iter().copied().filter(|id| alive(*id)).collect();
+        assert!(left.is_empty(), "processes of the run survived: {left:?}");
+        let naming: Vec<u32> = run_processes(u32::MAX, root.path())
+            .into_iter()
+            .filter(|id| *id != u32::MAX && alive(*id))
+            .collect();
+        assert!(
+            naming.is_empty(),
+            "a process still names the run's directory: {naming:?}"
+        );
+        assert_eq!(std::fs::read_dir(root.path()).expect("root").count(), 0);
+    }
+
+    #[test]
+    fn refusing_the_worker_launch_fails_the_wait_for_the_worker_and_nothing_else() {
+        let (code, out) = notice(Some("worker_launch"));
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: DID NOT HOLD")
+                    && line.contains("Step 8 of")),
+            "step 8 is the wait for the worker's request: {out}"
+        );
+        // The cause is that no worker request was made: the parent's next request carried the
+        // refusal where the script expected the worker's prompt, and nothing else was asked.
+        assert!(
+            out.contains(
+                "does not contain \"Check whether the weekly digest figures look consistent\""
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("overlap: one screen showed"), "{out}");
+    }
+
+    #[test]
+    fn withholding_the_server_ask_fails_the_wait_for_the_ask_and_not_the_launch() {
+        let (code, out) = notice(Some("srv_send"));
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: DID NOT HOLD")
+                    && line.contains("Step 14 of")),
+            "step 14 is the wait for srv's ask, after the worker was held: {out}"
+        );
+        // srv never handed an ask over: its next request carried the refusal where the script
+        // expected `Handed over`.
+        assert!(
+            out.contains("srv turn") && out.contains("does not contain \"Handed over\""),
+            "{out}"
+        );
+        assert!(!out.contains("overlap: one screen showed"), "{out}");
+    }
+
     #[test]
     fn an_ask_made_while_the_relay_is_cut_never_reaches_srv_and_the_next_one_does() {
         let root = root();

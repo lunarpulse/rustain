@@ -1,0 +1,24 @@
+                                                                                
+                                                                                
+[terminal] ⤷ Assistant:                                                         
+[awaiting your response]                                                        
+                                                                                
+                                                                                
+                                                                                
+[terminal] You:                                                                 
+Check this selected story assignment against ADR-047 and propose the exact      
+finding to Lena and Jun; never send it.                                         
+                                                                                
+                                                                                
+                                                                                
+[terminal]                                                                      
+│ The architecture finding is a draft for your review. I have not sent it.      
+│                                                                               
+│                                                                               
+                                                                                
+                                                                                
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ │ attached │ Normal │ ↑109 ↓19 │  Needs you (1) ^X q · 1 agent ^X j next log: 7
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

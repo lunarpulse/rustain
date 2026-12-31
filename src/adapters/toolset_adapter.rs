@@ -1212,13 +1212,13 @@ impl ToolSetAdapter {
         };
 
         // A command that ended on its own keeps whatever it deliberately left running (unless
-        // the host reaps descendants). Only a cancelled call whose group is not proved gone
-        // stays registered, for `settle_commands` to finish and judge: a number kept for
+        // the host reaps descendants: then a group not proved gone stays too). Otherwise only a
+        // cancelled call whose group is not proved gone stays registered, for `settle_commands` to finish and judge: a number kept for
         // longer could by then name another program's group.
-        command_group.settle(gone || !was_cancelled);
+        command_group.settle(gone || (!was_cancelled && !self.reap_descendants));
         #[cfg(feature = "test-acp-fixture")]
         let gone = gone && !confined.is_some_and(|c| c.inject_group_present);
-        if confined.is_some() && !gone {
+        if (confined.is_some() || self.reap_descendants) && !gone {
             // The command's process group could not be proved empty: that is an unproved
             // stop, never an ordinary completion, cancellation or timeout.
             stdout_task.abort();

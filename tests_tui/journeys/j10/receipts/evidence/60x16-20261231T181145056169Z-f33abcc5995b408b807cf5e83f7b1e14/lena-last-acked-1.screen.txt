@@ -1,0 +1,16 @@
+│   1 · task rustain-1798740707152530304-660124bee956de50│  
+│   · acknowledged│                                         
+│     ● tom-dev   delivered│                                
+│       item ri_VlqEPivaxPiB-TaR5S90PVHmVsev94LR · arrival│ 
+│   1 · task rustain-1798740707152563175-3015dd0c64760078│  
+│   · received│                                             
+│     ✗ yuki-dev  declined│                                 
+│     ⚠ nina-ux   unreachable│                              
+│       peer `nina-ux` is configured but its AgentCard is│  
+│   not cached — discovery starts at startup and keeps│     
+│   retrying in the background (after 1 s, backing off to│  
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

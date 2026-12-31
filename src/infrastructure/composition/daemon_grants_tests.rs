@@ -108,6 +108,7 @@ async fn scenario(dir: &Path) {
             include_builtin: true,
         },
         None,
+        None,
     )
     .expect("the daemon composes");
     let rt = core

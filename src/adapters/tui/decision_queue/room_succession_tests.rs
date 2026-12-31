@@ -289,3 +289,41 @@ fn stay_and_later_send_nothing() {
     assert!(press(&mut state, PaneKey::Char('n')).is_empty());
     assert!(!state.decisions.contains_key(&key));
 }
+
+#[test]
+fn which_successor_or_none_a_leave_has_chosen_is_in_what_a_vote_is_bound_to() {
+    use super::room::{RoomConfirmPayload, consent_fingerprint};
+    use crate::adapters::tui::room_door::{Succession, SuccessorOption};
+    let option = |who: &str, peer: Option<PeerId>| SuccessorOption {
+        peer,
+        who: who.to_owned(),
+        note: String::new(),
+    };
+    let leave = |chosen: Option<usize>| {
+        DecisionSubject::RoomConfirm(Box::new(RoomConfirmPayload {
+            ask: Ask::LeaveForGood(Succession {
+                options: vec![
+                    option("Mina", Some(peer(2))),
+                    option("Joon", Some(peer(3))),
+                    option("No successor", None),
+                ],
+                cursor: 0,
+                chosen,
+            }),
+            room: "auth-flow".to_owned(),
+            who: String::new(),
+            path: String::new(),
+            incarnation: 1,
+        }))
+    };
+    let prints: Vec<String> = [None, Some(0), Some(1), Some(2)]
+        .into_iter()
+        .map(|chosen| consent_fingerprint(&leave(chosen)))
+        .collect();
+    for (a, one) in prints.iter().enumerate() {
+        for other in &prints[a + 1..] {
+            assert_ne!(one, other, "a changed choice must change what is voted on");
+        }
+    }
+    assert!(prints[3].contains("archive") && !prints[1].contains("archive"));
+}

@@ -43,6 +43,11 @@ pub enum ContentBlockType {
         text: String,
         after_text_bytes: usize,
     },
+    /// Persisted server-authored marker on an assistant row of a turn in which a delegated
+    /// worker answered (Story 26.11): the answer may quote what the operator told the worker in
+    /// private, so the whole turn is the writer's alone. Every renderer and public projection
+    /// skips the block; the attach projections withhold the row from everyone but the writer.
+    OperatorPrivateTurn,
     PlanCard,
     PlanSummary,
     PlanDeviation,

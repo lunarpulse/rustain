@@ -69,8 +69,18 @@ children die with it; nothing cleans old runs up for you.
 
 The run refuses to start as root, on a kernel older than Linux 5.11, and when descriptor 63 is
 already open in your shell (`63<file`); it refuses a pack whose scenes call a tool that is not
-known to start no process, because a child of such a tool is outside the run's teardown. Each
-refusal is said before anything is made.
+known to start no process, because a child of such a tool is outside the run's teardown. The one
+exception is hq's own foreground worker (`task` with exactly a `description` and a `prompt`, called
+by hq's agent; scene 4): it runs inside hq's daemon, not as a process of its own, and the model
+can choose no process for it to start. (Its file tools go through the sandbox's own file helper,
+which rustain may start inside the daemon's process group the first time a file is read or
+written; it is not chosen by the model and ends with the daemon, and the run's teardown checks it
+with every other process of the run.) It is asked for
+by hq's writer and runs only after the writer allows the launch card, with a profile the run wrote
+that limits the worker to `Read`, `Write` and `Edit`; the daemon holds the worker to that at
+dispatch, so a request for any other tool is refused there as well as in the check made before the
+run starts. A named agent, a model or backend choice, a resumed, background, batched or isolated
+task, or any other key on the call refuses the pack. Each refusal is said before anything is made.
 
 ## Live mode: the by-hand journey
 
@@ -106,9 +116,16 @@ correlated answer was never seen.
 A scene is a file: add `assets/try-it/control-centre/scenes/NN-slug.json` (see
 `scene-v1.example.json`). `rustain try --scene NN` replays it after its prerequisites, and the
 runner has no code for any scene by name. Two things a file cannot bring with it: a scene whose
-model reads a file needs that file in `assets/try-it/control-centre/fixtures/srv/` and in the
-runner's fixture list, and a scene may call only tools known to start no process
-(`converse_with_peer`, `Read`, `Write`, `Edit`). A `view_link` or `control_link` wait reads the
+model reads a file needs that file in `assets/try-it/control-centre/fixtures/srv/` and in the runner's fixture list, and a scene may call only tools known to start no process
+(`converse_with_peer`, `Read`, `Write`, `Edit`) and hq's plain `task` above. A model turn may
+carry `"hold": "<name>"`: the scripted provider claims it when its request arrives and sends it
+only when an `overlap` step of the scene releases that name (or fails the run after 60 s). One
+name is one claimed request. A `held` wait ends when that request has reached the provider, and
+the scene's `overlap` of that name (hq only, after the `held` wait) ends when one frame of hq's
+pane shows every one of its `texts`, each a different thing, while the turn is held and no
+decision card is in front or queued; it then releases the turn and waits until the provider
+took the release. An `answered` wait also needs exactly one reply to the ask, now and when the
+scene ends. A `view_link` or `control_link` wait reads the
 link srv's `/share` door shows (scenes 5 and 6); a scene moves it to hq with `transfer`, as it does
 a pairing link. A scene may press `esc` (to close the door or a reader) but never a letter that
 answers a card: a card is answered by a `decide` step.

@@ -21,6 +21,8 @@ use super::model::{
 use super::provider::CONVERSATION_TOOL;
 
 const MAX_STEPS: usize = 64;
+/// The room pack's scenes are longer: they are whole journeys of several operators.
+const MAX_ROOM_STEPS: usize = 128;
 const MAX_TURNS: usize = 32;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_PLAYBOOK_BYTES: usize = 600;
@@ -29,6 +31,46 @@ const MAX_TOOL_NAME_LEN: usize = 64;
 const TEMPLATE_MARKERS: [&str; 3] = ["{{", "{%", "${"];
 /// The two instances of the control-centre pack, which may talk to one another.
 const CONTROL_CENTRE_ACTORS: [&str; 2] = ["hq", "srv"];
+/// The one delegation tool a pack may script: a foreground worker started by hq's writer.
+pub const TASK_TOOL: &str = "task";
+/// The only keys of a scripted `task` call. Anything else a `task` can carry (a named agent, a
+/// model or backend, a resumed, background, batched or isolated task) is refused.
+const TASK_KEYS: [&str; 2] = ["description", "prompt"];
+
+/// Why a scripted `task` call is not the one operation a pack may use, or `None` when it is:
+/// the generic foreground worker, called by hq, with exactly a literal `description` and
+/// `prompt` and nothing else. The same rule is applied when a scene is validated, when a
+/// replay is preflighted over every selected scene, and (independently of both) by the daemon
+/// when the call is dispatched.
+#[must_use]
+pub fn task_call_refusal(actor: &str, input: &Value) -> Option<String> {
+    if actor != "hq" {
+        return Some(format!(
+            "`{TASK_TOOL}` is called by hq's agent only, not by {actor}"
+        ));
+    }
+    let Some(map) = input.as_object() else {
+        return Some(format!("`{TASK_TOOL}` input must be an object"));
+    };
+    if let Some(extra) = map.keys().find(|key| !TASK_KEYS.contains(&key.as_str())) {
+        return Some(format!(
+            "`{TASK_TOOL}` takes only {}; `{}` is refused",
+            TASK_KEYS.join(" and "),
+            extra.escape_debug()
+        ));
+    }
+    for key in TASK_KEYS {
+        match map.get(key).and_then(Value::as_str) {
+            Some(text) if !text.trim().is_empty() => {}
+            _ => {
+                return Some(format!(
+                    "`{TASK_TOOL}` needs `{key}` as a literal, non-empty string"
+                ));
+            }
+        }
+    }
+    None
+}
 
 /// Who a persona speaks as and who it may name in a conversation tool call (RR-267-2).
 #[derive(Clone, Copy)]
@@ -119,12 +161,57 @@ pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
         &scene.requires,
         &scene.playbook,
         scene.steps.len(),
+        MAX_STEPS,
     );
 
+    let holds = declared_holds(scene);
     let mut bindings: HashMap<&str, Binding<Actor>> = HashMap::new();
+    let mut released: Vec<&str> = Vec::new();
+    let mut awaited: Vec<&str> = Vec::new();
+    for (index, hold) in holds.iter().enumerate() {
+        if holds[..index].contains(hold) {
+            issues.push(Issue::new(
+                "personas",
+                format!("`{hold}` holds two turns; one name is one claimed request"),
+            ));
+        }
+    }
     for (index, step) in scene.steps.iter().enumerate() {
         let at = format!("steps[{index}]");
-        check_step(&mut issues, &at, step.side, &step.operation, &mut bindings);
+        if let Operation::Await(Await::Held { reference, .. }) = &step.operation {
+            awaited.push(reference);
+        }
+        if let Operation::Await(Await::Overlap { reference, .. }) = &step.operation {
+            if !awaited.contains(&reference.as_str()) {
+                issues.push(Issue::new(
+                    format!("{at}.await.ref"),
+                    format!("an `overlap` of `{reference}` needs an earlier `held` wait for it"),
+                ));
+            }
+            if released.contains(&reference.as_str()) {
+                issues.push(Issue::new(
+                    format!("{at}.await.ref"),
+                    format!("the hold `{reference}` is released once"),
+                ));
+            }
+            released.push(reference);
+        }
+        check_step(
+            &mut issues,
+            &at,
+            step.side,
+            &step.operation,
+            &mut bindings,
+            &holds,
+        );
+    }
+    for hold in &holds {
+        if !released.contains(hold) {
+            issues.push(Issue::new(
+                "steps",
+                format!("the turn held as `{hold}` is never released by an `overlap` step"),
+            ));
+        }
     }
 
     for (actor, persona) in scene.personas.present() {
@@ -133,9 +220,19 @@ pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
             actor: actor.side().as_str(),
             actors: &CONTROL_CENTRE_ACTORS,
         };
-        check_persona(&mut issues, &base, persona, &bindings, Some(speaker));
+        check_persona(&mut issues, &base, persona, &bindings, Some(speaker), true);
     }
     issues
+}
+
+/// The names of the turns a scene holds, in order of appearance.
+fn declared_holds(scene: &Scene) -> Vec<&str> {
+    scene
+        .personas
+        .present()
+        .flat_map(|(_, persona)| persona.turns.iter())
+        .filter_map(|turn| turn.hold.as_deref())
+        .collect()
 }
 
 /// What every scene file has, whatever the version: number, slug, prerequisites, page text
@@ -147,6 +244,7 @@ fn check_header(
     requires: &[u8],
     playbook: &Playbook,
     steps: usize,
+    max_steps: usize,
 ) {
     if id > MAX_SCENE_ID {
         issues.push(Issue::new(
@@ -161,10 +259,10 @@ fn check_header(
     if steps == 0 {
         issues.push(Issue::new("steps", "a scene needs at least one step"));
     }
-    if steps > MAX_STEPS {
+    if steps > max_steps {
         issues.push(Issue::new(
             "steps",
-            format!("{steps} steps; at most {MAX_STEPS}"),
+            format!("{steps} steps; at most {max_steps}"),
         ));
     }
 }
@@ -288,9 +386,10 @@ fn check_step<'a>(
     side: Side,
     operation: &'a Operation,
     bindings: &mut HashMap<&'a str, Binding<Actor>>,
+    holds: &[&str],
 ) {
     match operation {
-        Operation::Await(await_) => check_await(issues, at, side, await_, bindings),
+        Operation::Await(await_) => check_await(issues, at, side, await_, bindings, holds),
         Operation::Input(input) => check_input(issues, at, side, input, bindings),
         Operation::Transfer(transfer) => check_transfer(issues, at, side, transfer, bindings),
         Operation::Command(command) => check_command(issues, at, side, command),
@@ -344,12 +443,69 @@ fn check_await<'a>(
     side: Side,
     await_: &'a Await,
     bindings: &mut HashMap<&'a str, Binding<Actor>>,
+    holds: &[&str],
 ) {
     check_timeout(issues, at, await_.timeout_ms());
     let at = format!("{at}.await");
     let (binding, kind) = match await_ {
         Await::Visible { text, .. } => {
             check_text(issues, &format!("{at}.text"), text, MAX_TEXT_BYTES);
+            return;
+        }
+        Await::Held { reference, .. } | Await::Overlap { reference, .. } => {
+            if !holds.contains(&reference.as_str()) {
+                issues.push(Issue::new(
+                    format!("{at}.ref"),
+                    format!("`{reference}` is not the `hold` of a model turn of this scene"),
+                ));
+            }
+            if let Await::Overlap { texts, .. } = await_ {
+                if texts.len() < 2 {
+                    issues.push(Issue::new(
+                        format!("{at}.texts"),
+                        "an overlap shows at least two things on one screen",
+                    ));
+                }
+                let squeezed: Vec<String> = texts
+                    .iter()
+                    .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect();
+                for (index, text) in squeezed.iter().enumerate() {
+                    let other = squeezed
+                        .iter()
+                        .enumerate()
+                        .any(|(at, other)| at != index && (other.contains(text.as_str())));
+                    if other {
+                        issues.push(Issue::new(
+                            format!("{at}.texts[{index}]"),
+                            "each text of an overlap is a different thing: none repeats or lies inside another",
+                        ));
+                    }
+                }
+                for (index, text) in texts.iter().enumerate() {
+                    check_text(
+                        issues,
+                        &format!("{at}.texts[{index}]"),
+                        text,
+                        MAX_TEXT_BYTES,
+                    );
+                }
+            }
+            let needs_hq = matches!(await_, Await::Overlap { .. });
+            if !(side == Side::Hq || (!needs_hq && side == Side::Srv)) {
+                issues.push(Issue::new(
+                    &at,
+                    format!(
+                        "`{}` cannot {}: only hq's pane is read for an overlap",
+                        side.as_str(),
+                        if needs_hq {
+                            "show an overlap"
+                        } else {
+                            "hold a turn"
+                        }
+                    ),
+                ));
+            }
             return;
         }
         Await::Answered { reference, .. } => {
@@ -580,6 +736,7 @@ fn check_persona<A>(
     persona: &Persona,
     bindings: &HashMap<&str, Binding<A>>,
     speaker: Option<Speaker<'_>>,
+    holds_allowed: bool,
 ) {
     if persona.turns.is_empty() {
         issues.push(Issue::new(
@@ -614,6 +771,19 @@ fn check_persona<A>(
                 )),
                 Some(_) => {}
             },
+        }
+        if let Some(hold) = &turn.hold {
+            if !holds_allowed {
+                issues.push(Issue::new(
+                    format!("{at}.hold"),
+                    "this pack holds no model turn",
+                ));
+            } else if !is_identifier(hold, MAX_IDENT_LEN) {
+                issues.push(Issue::new(
+                    format!("{at}.hold"),
+                    format!("`{hold}` is not an identifier: ASCII letter first, then letters, digits or `_`, at most {MAX_IDENT_LEN}"),
+                ));
+            }
         }
         check_content(issues, &at, turn.stop_reason, &turn.content, speaker);
     }
@@ -655,6 +825,11 @@ fn check_content(
                     && name == CONVERSATION_TOOL
                 {
                     check_conversation_input(issues, &format!("{at}.input"), input, speaker);
+                }
+                if name == TASK_TOOL
+                    && let Some(why) = task_call_refusal(speaker.map_or("", |s| s.actor), input)
+                {
+                    issues.push(Issue::new(format!("{at}.input"), why));
                 }
             }
         }
@@ -760,6 +935,7 @@ pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
         &scene.requires,
         &scene.playbook,
         scene.steps.len(),
+        MAX_ROOM_STEPS,
     );
 
     let mut bindings: HashMap<&str, Binding<RoomActor>> = HashMap::new();
@@ -784,7 +960,7 @@ pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
             actor: actor.as_str(),
             actors: &ROOM_ACTORS,
         };
-        check_persona(&mut issues, &base, persona, &bindings, Some(speaker));
+        check_persona(&mut issues, &base, persona, &bindings, Some(speaker), false);
     }
     issues
 }

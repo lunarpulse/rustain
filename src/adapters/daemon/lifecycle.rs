@@ -310,7 +310,11 @@ pub async fn run_lifecycle(mut rt: DaemonRuntime) -> Result<()> {
     if let Some(task) = link_task {
         let _ = task.await;
     }
-    graceful_shutdown(&rt, server_shutdown, server_handle).await;
+    if !graceful_shutdown(&rt, server_shutdown, server_handle).await {
+        anyhow::bail!(
+            "delegated work could not be proved stopped; the daemon did not stop cleanly"
+        );
+    }
     Ok(())
 }
 
@@ -324,10 +328,12 @@ pub(super) async fn graceful_shutdown(
     rt: &DaemonRuntime,
     server_shutdown: tokio_util::sync::CancellationToken,
     server_handle: tokio::task::JoinHandle<()>,
-) {
+) -> bool {
     // Close hook admission FIRST, atomically with runner installation: a queued writer turn can no
     // longer start a check once the stop began.
     rt.core.hook_gate().close();
+    // Delegation closes at the same moment: no worker is admitted while the stop proceeds.
+    rt.core.close_delegation();
     // Signal cron before dropping the forwarder's completion receiver.
     rt.scheduler.request_shutdown();
     tracing::info!("daemon graceful shutdown begin");
@@ -374,20 +380,29 @@ pub(super) async fn graceful_shutdown(
             tracing::warn!(error = %e, "daemon: scheduler adapter shutdown_loop failed");
         }
     };
-    tokio::join!(
+    let ((), (), delegated_proved, ()) = tokio::join!(
         flush,
         rt.core.shutdown_mcp(DAEMON_MCP_REAP_BOUND),
+        rt.core.shutdown_delegated(DAEMON_MCP_REAP_BOUND),
         stop_scheduler
     );
+    if !delegated_proved {
+        tracing::error!("daemon shutdown: delegated work could not be proved stopped");
+    }
 
     // Keep the channel open through pending reply fallback and scheduler teardown.
     if let Err(e) = rt.channel.shutdown_loop().await {
         tracing::warn!(error = %e, "daemon: channel adapter shutdown_loop failed");
     }
 
+    if !delegated_proved {
+        // `daemon stop` reads this after the process is gone: a stop is not reported clean.
+        pidfile::mark_unproved(&rt.pid_path);
+    }
     socket::cleanup(&rt.socket_path);
     pidfile::remove(&rt.pid_path);
     tracing::info!("daemon graceful shutdown complete");
+    delegated_proved
 }
 
 #[cfg(all(test, unix))]

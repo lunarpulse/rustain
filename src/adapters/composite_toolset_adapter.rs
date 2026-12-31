@@ -145,13 +145,62 @@ struct SubagentCallContext<'a> {
     parent_ctx_tokens: u32,
     parent_trace: Option<&'a crate::domain::models::TraceContext>,
     parent_effort: crate::domain::models::reasoning::Reasoning,
-    /// The call's scheduler route; only a trusted interactive `task` call opens
-    /// a Session Visit capture (candidate, default off).
-    #[cfg(feature = "session-visit")]
+    /// The call's scheduler route. A trusted interactive `task` call may open a Session Visit
+    /// capture (candidate, default off); a host's launch gate judges every launch by it.
     route: Option<crate::domain::models::turn::TurnRoute>,
     /// What the host of this call's turn says about background work; `None` is a call no
     /// host described, never another call's.
     background: Option<&'a crate::domain::ports::BackgroundHost>,
+}
+
+/// The refusal text of a launch a host's gate stopped.
+fn launch_error(content: String) -> ToolResult {
+    ToolResult {
+        tool_use_id: String::new(),
+        content,
+        is_error: true,
+        images: Vec::new(),
+    }
+}
+
+/// A gated host launches one plain foreground worker: a description and a prompt. Any other
+/// option (a named agent, a resumed or background task, a model hint, an isolation request)
+/// is refused in words, never dropped or replaced by something else.
+fn unsupported_launch_options(tool: &str, input: &serde_json::Value) -> Option<String> {
+    if tool != "task" {
+        return Some(format!(
+            "Subagent launch refused: '{tool}' is not available here. Only a plain foreground task is."
+        ));
+    }
+    let object = input.as_object()?;
+    let mut extra: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "description" | "prompt"))
+        .collect();
+    if extra.is_empty() {
+        // Both are literal, non-blank text: a blank or mistyped one starts nothing.
+        let wrong: Vec<&str> = ["description", "prompt"]
+            .into_iter()
+            .filter(|key| {
+                object
+                    .get(*key)
+                    .is_some_and(|value| value.as_str().is_none_or(|text| text.trim().is_empty()))
+            })
+            .collect();
+        if wrong.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "Subagent launch refused: {} must be non-empty text. Nothing was started.",
+            wrong.join(" and ")
+        ));
+    }
+    extra.sort_unstable();
+    Some(format!(
+        "Subagent launch refused: this host runs a plain foreground task only (a description and a prompt); unsupported option(s): {}. Nothing was started.",
+        extra.join(", ")
+    ))
 }
 
 impl SubagentCallContext<'_> {
@@ -160,7 +209,6 @@ impl SubagentCallContext<'_> {
         parent_ctx_tokens: 0,
         parent_trace: None,
         parent_effort: crate::domain::models::reasoning::Reasoning::ModelDefault,
-        #[cfg(feature = "session-visit")]
         route: None,
         background: None,
     };
@@ -271,6 +319,33 @@ impl CompositeToolsetAdapter {
         skill_restriction: Option<&crate::domain::models::SkillToolRestriction>,
         ctx: SubagentCallContext<'_>,
     ) -> Result<ToolResult, ToolError> {
+        // Story 26.11: a host that gates launches offers only the plain foreground `task`, and
+        // its gate decides before anything is resolved, reserved or started. Both checks read
+        // the call's own facts, never the model's input.
+        let gated = provider
+            .launch_gate()
+            .filter(|_| capability_id.tool != "read_task_output")
+            .cloned();
+        let call = crate::domain::ports::CALL_CONTEXT
+            .try_with(|call| *call)
+            .unwrap_or_default();
+        let facts = crate::domain::ports::LaunchFacts {
+            route: ctx.route,
+            conversation_id: ctx.conversation_id.to_owned(),
+            lease: call.lease,
+            tainted: call.tainted,
+        };
+        if let Some(gate) = &gated {
+            if let Some(refusal) = unsupported_launch_options(&capability_id.tool, &input) {
+                return Ok(launch_error(refusal));
+            }
+            if let Err(refusal) = gate
+                .admit(&facts, crate::domain::ports::LaunchStage::Call)
+                .await
+            {
+                return Ok(launch_error(refusal.0));
+            }
+        }
         crate::domain::models::DelegationRestrictions::write_to_rail(
             &mut input,
             agent_restriction,
@@ -305,6 +380,16 @@ impl CompositeToolsetAdapter {
             input.get("background").and_then(serde_json::Value::as_bool) == Some(true);
         let (call, counted) = call_scope(ctx.background, &capability_id.tool, wants_background)?;
         let invocation = provider.invoke_scoped(capability_id, input, cancel, call, visit_root);
+        let invocation = async {
+            match gated {
+                Some(_) => {
+                    crate::domain::ports::LAUNCH_FACTS
+                        .scope(facts, invocation)
+                        .await
+                }
+                None => invocation.await,
+            }
+        };
         // The counted origin is carried into this one future, never inherited by a task.
         let result = match counted {
             Some(origin) => {
@@ -343,6 +428,25 @@ impl CompositeToolsetAdapter {
         provider: Arc<crate::adapters::subagent::SubagentProvider>,
     ) {
         let _ = self.subagent_provider.set(provider);
+    }
+
+    /// Story 26.11 — publish the subagent provider's capabilities (`task`,
+    /// `read_task_output`) to the registry without the rest of a full discovery. A host that
+    /// installs the provider after its composite exists (the daemon) calls this once.
+    pub async fn register_subagent_capabilities(&self) {
+        let Some(provider) = self.subagent_provider.get() else {
+            return;
+        };
+        match self
+            .capability_registry
+            .discover_and_register_all(provider.as_ref(), "subagent")
+            .await
+        {
+            // The never-replaced slot: a later `populate_registry` swaps its own list, and a
+            // dropped handle would deregister what it registered.
+            Ok(handles) => self.a2a_subscription_handles.lock().await.extend(handles),
+            Err(error) => tracing::warn!(%error, "subagent capability registration failed"),
+        }
     }
 
     /// Story 17.4a — wire the discovery-only A2A provider after composition.
@@ -1205,7 +1309,6 @@ impl ToolSetPort for CompositeToolsetAdapter {
                         parent_ctx_tokens: invocation.parent_ctx_tokens,
                         parent_trace: invocation.parent_trace,
                         parent_effort: invocation.parent_effort,
-                        #[cfg(feature = "session-visit")]
                         route: invocation.route,
                         background: invocation.background,
                     },
@@ -1230,6 +1333,28 @@ impl ToolSetPort for CompositeToolsetAdapter {
         }
         self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
             .await
+    }
+
+    fn results_are_operator_private(&self, tool_name: &str) -> bool {
+        // A worker's answer may quote what the operator told it in private: where the host
+        // gates launches, the result of a launch is the operator's, not an observer's.
+        self.subagent_target(tool_name)
+            .is_some_and(|(provider, id)| id.tool == "task" && provider.launch_gate().is_some())
+    }
+
+    fn refusal_before_approval(
+        &self,
+        tool_name: &str,
+        route: Option<crate::domain::models::turn::TurnRoute>,
+    ) -> Option<String> {
+        let (provider, id) = self.subagent_target(tool_name)?;
+        if id.tool == "read_task_output" {
+            return None;
+        }
+        provider
+            .launch_gate()?
+            .route_refusal(route)
+            .map(|refusal| refusal.0)
     }
 
     async fn prepare_detach(&self) -> Result<TransitionState, TransitionError> {

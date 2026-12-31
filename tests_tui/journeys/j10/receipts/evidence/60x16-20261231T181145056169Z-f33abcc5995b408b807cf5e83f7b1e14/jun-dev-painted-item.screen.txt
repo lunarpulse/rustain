@@ -1,0 +1,16 @@
+┌Thread · story_assignment─────────────────────────────────┐
+│  item actions · ri_9NyFU_v63d2ggh9-m1uuZLQgVz5nDB3Z      │
+│  story_assignment                                        │
+│  story_assignment ·                                      │
+│122004a153777cbc690bd5eed4ac78fb5b0fa74428bb8a98ee62fea817│
+│2be68acc0b                                                │
+│  received thread ·                                       │
+│  [r] Respond  [a] Acknowledge  [u] Use as context        │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/│
+│  PgDn] Scroll  [Esc] Close                               │
+└──────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1            
+ │ attached │  Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

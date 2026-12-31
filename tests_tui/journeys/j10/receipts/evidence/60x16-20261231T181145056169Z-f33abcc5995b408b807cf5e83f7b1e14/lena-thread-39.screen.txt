@@ -1,0 +1,16 @@
+┌Thread · sent · jun-dev───────────────────────────────────┐
+│      not auto-ack. Evidence: ACT1-VIEW-SENTINEL.         │
+│                                                          │
+│⚠ At least one peer answered over a loopback bind, where  │
+│every local caller is the same principal — the rows above │
+│are that host's items for all local callers, not this     │
+│caller's alone.                                           │
+│  [x] Retract                                             │
+│  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [E│
+│  sc] Close                                               │
+└──────────────────────────────────────────────────────────┘
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready          Log !1 log: 5
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

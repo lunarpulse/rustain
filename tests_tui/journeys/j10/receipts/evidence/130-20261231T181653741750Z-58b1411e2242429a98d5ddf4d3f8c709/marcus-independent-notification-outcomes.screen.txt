@@ -1,0 +1,30 @@
+You:                                                                                                                              
+Update ADR-047 with the persist-before-publish decision using the ordinary local Write tool.                                      
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+│ ┄ ✓ Write ADR-047.md +5 −3 · 1.3s                                                                                               
+│                                                                                                                                 
+│ Local file operation completed.                                                                                                 
+│                                                                                                                                 
+│                                                                                                                                 
+                                                                                                                                  
+                                                                                                                                  
+│ ℹ Send · architecture_update · jun awaiting their approval · dev2 awaiting their approval│                                      
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                                                                                  
+                                                                 ┌───────────────────────────────────────────────────────────────┐
+                                                                 │Info Sandbox on (Landlock ABI 11): tool commands can write onl…│
+                                                                 └───────────────────────────────────────────────────────────────┘
+                                                                  ┌──────────────────────────────────────────────────────────────┐
+                                                                  │Info Mouse scroll enabled. Hold Shift to select text for copy.│
+                                                                  └──────────────────────────────────────────────────────────────┘
+^X s Mission Control                                                                                                              
+ anthropic/claude-sonnet-4-6 │ Normal │ ↑29 ↓9 │ effort default │ Ready │ █ coding                           Log !1 log: 8 ^X menu
+┌ Message ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                                │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

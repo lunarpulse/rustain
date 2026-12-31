@@ -1,0 +1,24 @@
+│   (1220367233e308c30de970857993d46d4bb21f0ec46b9c89365a047aaf6eb39e8a52):│    
+│   not granted│                                                                
+│   - tom-dev│                                                                  
+│   (12207c270e6c549e4517d8aa1dfdc07e1b23656865fe66fd9c5698f036e74ec82a48):│    
+│   not granted│                                                                
+│   - yuki-dev│                                                                 
+│   (12201e24eb80ec5d6c83153ee0ff17503c7d375e4314b24a5e6acf023c308c9189f2):│    
+│   not granted│                                                                
+│ ℹ Peer item inventory · 3 rows│                                               
+│     ✓ jun-dev  acknowledged│                                                  
+│       item ri_CQPOEC9rzQDSooAnOxj2dQHksC8OB6c_ · arrival 1 · task│            
+│   rustain-1798740252216802917-3564644bea22d14a · acknowledged│                
+│     ⚠ nina-ux  unreachable│                                                   
+│     ● tom-dev  delivered│                                                     
+│       item ri_usrxove9CczaWEr0eylzP3K6i3EXzyK0 · arrival 1 · task│            
+│   rustain-1798740252216835128-c0341cc8002c063b · received│                    
+│   ⚠ At least one peer answered over a loopback bind, where every local│       
+│   caller is the same principal — the rows above are that host's items for│    
+│   all local callers, not this caller's alone.│                                
+^X l Messages                                                                   
+ (daemon) │ attached │ Normal │ Ready          Log !1 ^X d detach log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

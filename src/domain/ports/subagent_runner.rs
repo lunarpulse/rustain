@@ -201,6 +201,11 @@ pub trait SubagentRunner: Send + Sync {
     /// Story 23.7: the wave owned by `coordinator` is complete; a runner whose
     /// workspaces pin a baseline per wave releases it once no child is live.
     async fn close_scope(&self, _coordinator: &AgentId) {}
+
+    /// Story 26.11: wait until no child this runner started is still live. The caller has
+    /// already cancelled what it wants gone; this only joins it. A runner that starts nothing
+    /// of its own has nothing to wait for.
+    async fn drain(&self) {}
 }
 
 #[cfg(test)]

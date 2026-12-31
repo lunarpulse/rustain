@@ -207,6 +207,7 @@ pub(crate) fn public_transcript_message(
                         | ContentBlockType::ResponseSpan(_)
                         | ContentBlockType::Timeline(_)
                         | ContentBlockType::EphemeralDisplay
+                        | ContentBlockType::OperatorPrivateTurn
                         | ContentBlockType::AcpNotice { .. }
                 )
             })
@@ -246,6 +247,28 @@ pub(crate) fn public_transcript_message(
     }
 }
 
+/// The row as one attach audience may read it: the writer's own is the public projection; for
+/// anyone else a row marked [`ContentBlockType::OperatorPrivateTurn`] keeps its place (history
+/// paging counts rows) and role but none of its words, calls or results.
+pub(crate) fn audience_transcript_message(
+    message: &crate::domain::models::ChatMessage,
+    writer: bool,
+) -> crate::domain::models::ChatMessage {
+    use crate::domain::models::ContentBlockType;
+    let mut projected = public_transcript_message(message);
+    if !writer
+        && message
+            .content_blocks
+            .contains(&ContentBlockType::OperatorPrivateTurn)
+    {
+        projected.content = "[Part of this turn is private to the operator.]".to_owned();
+        projected.content_blocks.clear();
+        projected.tool_calls.clear();
+        projected.images.clear();
+    }
+    projected
+}
+
 /// Authenticated local task handoffs never become observer history.
 fn public_tool_text(content: &str) -> &str {
     #[cfg(feature = "session-visit")]
@@ -264,6 +287,7 @@ fn public_chunk(chunk: &StreamChunk) -> StreamChunk {
             content,
             is_error,
             operator_private,
+            writer_only,
             diff,
             images: _,
         } => StreamChunk::ToolResult {
@@ -271,6 +295,7 @@ fn public_chunk(chunk: &StreamChunk) -> StreamChunk {
             content: public_tool_text(content).to_owned(),
             is_error: *is_error,
             operator_private: *operator_private,
+            writer_only: *writer_only,
             diff: diff.clone(),
             images: Vec::new(),
         },
@@ -544,6 +569,39 @@ impl RawEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_private_turn_row_keeps_its_place_but_only_the_writer_reads_it() {
+        use crate::domain::models::{ChatMessage, ContentBlockType, MessageRole};
+        let row = ChatMessage {
+            id: "m".into(),
+            role: MessageRole::Assistant,
+            content: "quoted: SECRET".into(),
+            content_blocks: vec![ContentBlockType::OperatorPrivateTurn],
+            ..Default::default()
+        };
+        let writer = audience_transcript_message(&row, true);
+        assert_eq!(writer.content, "quoted: SECRET");
+        assert!(
+            !writer
+                .content_blocks
+                .contains(&ContentBlockType::OperatorPrivateTurn)
+        );
+        let other = audience_transcript_message(&row, false);
+        assert_eq!(
+            (other.id.as_str(), other.role),
+            ("m", MessageRole::Assistant)
+        );
+        assert!(!other.content.contains("SECRET") && other.content_blocks.is_empty());
+        let plain = ChatMessage {
+            content_blocks: vec![],
+            ..row
+        };
+        assert_eq!(
+            audience_transcript_message(&plain, false).content,
+            "quoted: SECRET"
+        );
+    }
+
     use super::*;
     use tokio_util::sync::CancellationToken;
 
@@ -1004,6 +1062,7 @@ mod tests {
                 content: "Proposal for private-alias".into(),
                 is_error: false,
                 operator_private: true,
+                writer_only: false,
                 diff: WriteDiffState::NotAWrite,
                 images: vec![],
             },
@@ -1042,6 +1101,7 @@ mod tests {
             content: "ordinary tool result".into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images: vec![],
         };
@@ -1184,6 +1244,7 @@ mod tests {
                 content: payload.to_owned(),
                 is_error: false,
                 operator_private: false,
+                writer_only: false,
                 diff: WriteDiffState::NotAWrite,
                 images: vec![],
             });
@@ -1271,6 +1332,7 @@ mod tests {
             content: "[image: image/png]".into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images: vec![image.clone()],
         };
@@ -1340,6 +1402,7 @@ mod tests {
             content: String::new(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: Default::default(),
             images: vec![image],
         };

@@ -1,0 +1,24 @@
+┌Thread · story_assignment─────────────────────────────────────────────────────┐
+│  item actions · ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d                          │
+│  story_assignment · peer-tainted                                             │
+│  Context received: 1 text body · 254 bytes                                   │
+│      STORY-047: publish the received card before persisting its row. Jun owns│
+│      implementation; Marcus checks the architecture. Acceptance: an arriving │
+│      item is visible before its durable append. Please identify conflicts    │
+│      with ADR-047; do not send automatically.                                │
+│                                                                              │
+│  ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d · acknowledged                          │
+│acknowledgement recorded for ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d — receipt onl│
+│y; does not answer or select context                                          │
+│item ri_W6sd1bMPso2X4GbnPCa7mPCsdum6gX1d selected as peer context for this dae│
+│mon conversation — clears on /clear or daemon restart; view and acknowledgemen│
+│t do not select it                                                            │
+│  [r] Respond  [u] Stop using as context                                      │
+│  [Tab] Response  [c] Copy  [/] Search  [v] Source  [PgUp/PgDn] Scroll  [Esc] │
+│  Close                                                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+Asks you: a2a-inbound · Agents 0/1 · Decisions 1                                
+ (daem │ attached │ Normal │ Ready Needs you (1) ^X q · 1 agent ^X j next log: 4
+┌ Message ─────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘

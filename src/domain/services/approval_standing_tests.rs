@@ -266,3 +266,59 @@ async fn a_host_that_keeps_children_from_grants_keeps_the_subagent_policy() {
         "auto_approve = allow still answers a child"
     );
 }
+
+// ── Story 26.11 (F26.11-01): a decision is bound to the writer lease that made it ──
+
+#[tokio::test]
+async fn a_decision_under_a_lease_that_moved_on_consumes_nothing_and_a_live_one_does() {
+    let (rt, _saves) = runtime(AutoApprovePolicy::Ask, false);
+    let (id, rx) = rt
+        .request(
+            ApprovalSource::ForegroundSubagent {
+                conversation_id: "child".into(),
+                parent_tool_call_id: "t".into(),
+                subagent_type: "in-process".into(),
+            },
+            "Write".into(),
+            serde_json::json!({"file_path": "a"}),
+            ToolRisk::Standard,
+            None,
+            None,
+        )
+        .await;
+    let id = id.expect("a card");
+    let dead = |_lease: u64| false;
+    assert!(
+        !rt.resolve_leased(
+            &id,
+            ApprovalOutcome::Once,
+            PermissionResolution::Operator,
+            7,
+            &dead
+        )
+        .await,
+        "a departed writer's decision was consumed"
+    );
+    assert!(
+        rt.pending_review(
+            &id,
+            crate::domain::services::approval_runtime::ReviewScope::AllTools
+        )
+        .await
+        .is_some(),
+        "the card did not stay pending for the writer who holds the lease now"
+    );
+    let live = |lease: u64| lease == 9;
+    assert!(
+        rt.resolve_leased(
+            &id,
+            ApprovalOutcome::Once,
+            PermissionResolution::Operator,
+            9,
+            &live
+        )
+        .await
+    );
+    assert_eq!(rt.take_decision_lease(&id).await, Some(9));
+    assert!(rx.await.is_ok());
+}

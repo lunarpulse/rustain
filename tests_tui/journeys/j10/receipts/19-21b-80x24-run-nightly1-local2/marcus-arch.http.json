@@ -1,0 +1,46 @@
+[
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "sequence": 1
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "sequence": 2
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "sequence": 3
+  },
+  {
+    "method": "GET",
+    "path": "/.well-known/agent-card.json",
+    "sequence": 4
+  },
+  {
+    "method": "POST",
+    "path": "/",
+    "rpc_method": "message/send",
+    "request_sha256": "118bae67b9594f00a6faa0c0831aba7e3b10c22b746684fde9f393ce1892b291",
+    "message_id": "rustain-1798741145532588383-9dfc6baac7d6f6b6",
+    "text_parts": [
+      "STORY-047: publish the received card before persisting its row.\nJun owns implementation; Marcus checks the architecture.\nAcceptance: an arriving item is visible before its durable append.\nPlease identify conflicts with ADR-047; do not send automatically."
+    ],
+    "text_sha256": [
+      "623d90349736f77d332d0eafe85dab2a735e828cdd66e5fa723b59e87e7a4513"
+    ],
+    "text_bytes": [
+      254
+    ],
+    "message_type": "story_assignment",
+    "metadata_keys": [
+      "x-rustain-authorship",
+      "x-rustain-item-capability",
+      "x-rustain-message-type",
+      "x-rustain-send-authorization"
+    ],
+    "sequence": 5
+  }
+]

@@ -59,7 +59,7 @@ mod assistant_turn;
 mod roster_actions;
 mod roster_instruct;
 mod roster_projection;
-use assistant_turn::{AssistantTurnBuffer, PendingChannelReply};
+use assistant_turn::{AssistantTurnBuffer, PendingChannelReply, record_blocked_action};
 mod channel_link;
 mod cron_completion;
 mod effort;
@@ -935,6 +935,9 @@ struct ConnRegistry {
     /// The highest connection id of a writer that has left the registry (ids only grow).
     /// A writer whose id is at or below it is gone, whatever `last_writer_conn_id` says.
     writers_gone: Arc<AtomicU64>,
+    /// Story 26.11: a delegated worker has answered in the open operator turn, so the rest of
+    /// the turn's content goes to the writer alone (see `fanout`); cleared when the turn ends.
+    private_turn: bool,
 }
 
 impl ConnRegistry {
@@ -2720,7 +2723,12 @@ impl AttachServer {
                 transcript: conv
                     .messages
                     .iter()
-                    .map(crate::infrastructure::runtime::event_bus::public_transcript_message)
+                    .map(|row| {
+                        crate::infrastructure::runtime::event_bus::audience_transcript_message(
+                            row,
+                            trusted_local && granted_mode == AttachMode::ReadWrite,
+                        )
+                    })
                     .collect(),
                 permission_mode: self.core.security.current_mode(),
                 channels: vec![ChannelKind::Terminal],
@@ -4219,6 +4227,9 @@ impl AttachServer {
                 before_index,
                 count,
             } => {
+                let writer = tier == ConnectionTier::TrustedLocal
+                    && self.conn_standing(conn_id).await.map(|(mode, _)| mode)
+                        == Some(AttachMode::ReadWrite);
                 let (messages, has_more) = {
                     let conv = self.conversation.lock().await;
                     let count = count.max(1);
@@ -4226,8 +4237,13 @@ impl AttachServer {
                     let end = end.min(conv.messages.len());
                     let start = end.saturating_sub(count);
                     (
-                        conv.messages[start..end].iter()
-                            .map(crate::infrastructure::runtime::event_bus::public_transcript_message)
+                        conv.messages[start..end]
+                            .iter()
+                            .map(|row| {
+                                crate::infrastructure::runtime::event_bus::audience_transcript_message(
+                                    row, writer,
+                                )
+                            })
                             .collect(),
                         start > 0,
                     )
@@ -4981,17 +4997,24 @@ impl AttachServer {
         // resolver is told so rather than left to assume its decision applied.
         let refusal = match (refusal, runtime) {
             (None, Some(runtime)) => {
+                let live = |lease| self.writer_lease_live(lease);
+                let perm = crate::domain::models::PermissionResolution::Operator;
                 if runtime
                     .approval
-                    .resolve(
-                        &request_id,
-                        outcome,
-                        crate::domain::models::PermissionResolution::Operator,
-                    )
+                    .resolve_leased(&request_id, outcome, perm, conn_id, &live)
                     .await
                 {
                     None
                 } else {
+                    // Lost the race, or the lease moved on: a card still pending is the
+                    // successor's to be offered, so the claim on it is withdrawn.
+                    self.approval_gate
+                        .issues
+                        .lock()
+                        .await
+                        .deciding
+                        .remove(&request_id);
+                    self.approval_gate.replay.send_modify(|wake| *wake += 1);
                     Some(ApprovalRefusal::NoLongerPending)
                 }
             }
@@ -5964,39 +5987,6 @@ async fn run_approval_gate(
     if let Some(release) = gate.exit_hold.lock().await.take() {
         gate.exit_entered.add_permits(1);
         let _ = release.await;
-    }
-}
-
-/// Record a denied-while-unattended action as a durable, visible, resumable
-/// transcript message (AC6 #5). The on-attach render + summary is 12.2c.
-async fn record_blocked_action(
-    conversation: &Arc<Mutex<Conversation>>,
-    storage: &Arc<dyn crate::domain::ports::StoragePort>,
-    tool: &str,
-    history_source: crate::domain::models::HistorySource,
-) {
-    let mut conv = conversation.lock().await;
-    conv.messages.push(ChatMessage {
-        id: generate_message_id(),
-        role: MessageRole::System,
-        content: format!(
-            "\u{23f8} Skipped: {tool} needed approval — no one was attached. Re-run or approve now."
-        ),
-        content_blocks: vec![],
-        tool_calls: vec![],
-        created_at: crate::domain::models::session_meta::now_unix(),
-        token_count: None,
-        stop_reason: None,
-        synthetic: true,
-        images: vec![],
-        origin: ChannelKind::Terminal,
-        authorship: crate::domain::models::Authorship::HumanWritten,
-        send_authorization: crate::domain::models::SendAuthorization::Unknown,
-        retracted_at_ms: None,
-        history_source,
-    });
-    if let Err(e) = storage.save_conversation(&conv).await {
-        tracing::warn!(error = %e, "daemon: persisting blocked-action record failed");
     }
 }
 

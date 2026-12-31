@@ -19,6 +19,7 @@ pub mod decide;
 pub mod decide_paint;
 mod fallback;
 mod form;
+mod invite_more;
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_tests;
@@ -181,6 +182,8 @@ pub struct RoomDoor {
     waiting: usize,
     seen: Vec<(EntryHash, ReceivedState)>,
     form: Option<Form>,
+    /// The picker of paired agents to invite into the room that exists.
+    picker: Option<invite_more::InvitePicker>,
     /// Agents to invite once the form's room exists.
     to_invite: Vec<PeerId>,
     members_open: bool,
@@ -272,6 +275,7 @@ impl RoomDoor {
             waiting: 0,
             seen: Vec::new(),
             form: None,
+            picker: None,
             to_invite: Vec::new(),
             members_open: false,
             selected: 0,
@@ -330,6 +334,7 @@ impl RoomDoor {
             self.form.is_some()
                 || self.item_form.is_some()
                 || self.limit_form.is_some()
+                || self.picker.is_some()
                 || self.say.writing,
         ) {
             (false, _) => None,
@@ -344,8 +349,10 @@ impl RoomDoor {
         if self.writer != writer {
             self.writer = writer;
             self.incarnation += 1;
-            // Nothing asked as the old writer is answered to this one.
+            // Nothing asked as the old writer is answered to this one, and a picker opened as
+            // it belongs to it.
             self.pending.clear();
+            self.picker = None;
         }
     }
 
@@ -751,6 +758,7 @@ impl RoomDoor {
                 if let Some(form) = &mut self.form {
                     form.offer(peers.clone());
                 }
+                self.offer_invite_picker(peers);
             }
             InviteOutcome::Invited { view, .. } => {
                 if matches!(self.pending.front(), Some(Pending::Invite(_))) {
@@ -819,6 +827,12 @@ impl RoomDoor {
                     self.answer_refusals.push((invite, *reason));
                 } else if let Some(form) = &mut self.form {
                     form.error = Some(reason.words().to_owned());
+                } else if let Some(picker) =
+                    self.picker.as_mut().filter(|picker| picker.peers.is_none())
+                {
+                    // The list of paired agents was refused: the picker says why and offers
+                    // the way out and the retry.
+                    picker.error = Some(reason.words().to_owned());
                 } else if let Some(Pending::Invite(who)) = self.pending.front().cloned() {
                     self.pending.pop_front();
                     self.notice = Some(Notice::InviteRefused {
@@ -907,6 +921,8 @@ impl RoomDoor {
             self.limit_form_key(cmd);
         } else if self.reader.is_some() {
             self.reader_key(cmd);
+        } else if self.picker.is_some() {
+            self.picker_key(cmd);
         } else if self.form.is_some() {
             self.form_key(cmd);
         } else if self.say.writing {
@@ -1037,6 +1053,12 @@ impl RoomDoor {
                     self.outbox.push(ClientFrame::RoomInvite {
                         action: InviteAction::Invite { peer },
                     });
+                } else if let (true, Room::In(view)) =
+                    (self.writer && self.members_open, &self.room)
+                    && lifecycle::you_create(view)
+                    && self.picker.is_none()
+                {
+                    self.open_invite_picker();
                 }
             }
             _ => {}

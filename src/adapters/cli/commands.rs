@@ -197,7 +197,7 @@ pub fn cli_command() -> clap::Command {
     )
     .mut_subcommand("try", |command| {
         let others = |own: &'static str| {
-            ["room", "scene", "playbook", TRY_PANE, TRY_HQ, TRY_SRV, TRY_MODE]
+            ["room", "scene", "playbook", "states", TRY_PANE, TRY_HQ, TRY_SRV, TRY_MODE]
                 .into_iter()
                 .filter(move |id| *id != own)
                 .collect::<Vec<_>>()
@@ -623,7 +623,7 @@ pub enum Command {
         #[arg(long)]
         id: bool,
     },
-    /// Try the control-centre scenes, or print the shared-room scenes' page.
+    /// Try the control-centre scenes, or the shared-room scenes.
     ///
     /// `try` plays the control-centre scenes on this machine: two isolated rustains and a
     /// closed relay, with recorded model replies, no provider key, no account and none of
@@ -633,9 +633,19 @@ pub enum Command {
     /// first. `try --mode live` prints the pages to follow by hand with your own provider
     /// and measures an observer's record read from standard input.
     ///
-    /// `try --room --playbook` prints what each room scene asks you to do, what you
+    /// `try --room` replays the room scenes (9, and 15 which needs 9) the same way: one rustain
+    /// per actor on this machine, each on a terminal of its own, a console, and no provider
+    /// key. Each actor starts with rooms off and the scenes turn them on. Open the windows it
+    /// names (`try --pane dev`, `--pane test`, `--pane docs`, `--pane console`; design opens
+    /// at scene 15). `--scene N` plays that scene and the scenes it needs first.
+    ///
+    /// `try --room --states` shows the four states of a room that outlives its creator (a
+    /// co-operator acting, unattended, a successor, an archive) and replays the one whose key
+    /// you press, in the same windows. It only starts a state and judges nothing.
+    ///
+    /// `try --room --playbook` prints what each room scene asks you to do by hand, what you
     /// should see and what it proves, then exits. It starts nothing and needs no key,
-    /// network or terminal multiplexer. Room runs are not part of this build.
+    /// network or terminal multiplexer.
     Try {
         /// Use the room scenes
         #[arg(long)]
@@ -643,9 +653,12 @@ pub enum Command {
         /// Play only this scene and the scenes it needs first
         #[arg(long, value_name = "N")]
         scene: Option<u8>,
-        /// Print the playbook page and exit
+        /// Print the playbook page and exit instead of replaying
         #[arg(long, requires = "room")]
         playbook: bool,
+        /// Show the four room states and replay the one whose key (1 to 4) you press
+        #[arg(long, requires = "room", conflicts_with_all = ["scene", "playbook"])]
+        states: bool,
     },
 }
 

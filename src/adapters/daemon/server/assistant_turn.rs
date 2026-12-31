@@ -31,6 +31,9 @@ pub(super) struct AssistantTurnBuffer {
     calls: Vec<ToolCallInfo>,
     replay: Vec<ProviderReplayItem>,
     committed: Vec<String>,
+    /// A delegated worker answered in this operator turn (Story 26.11): every row the turn
+    /// commits carries [`ContentBlockType::OperatorPrivateTurn`].
+    private: bool,
 }
 
 impl AssistantTurnBuffer {
@@ -218,9 +221,11 @@ impl AttachServer {
                     self.commit_assistant_turn(turn, stop_reason).await;
                     turn.clear();
                 }
+                self.mark_private_turn(turn).await;
                 if *stop_reason != StopReason::ToolUse {
                     // The operator turn is over: its results have all arrived.
                     turn.committed.clear();
+                    turn.private = false;
                 }
                 if let Some(router) = &self.urgency_router {
                     let queued = router.idle_queue_snapshot().await;
@@ -244,10 +249,13 @@ impl AttachServer {
                 is_error,
                 diff,
                 images,
+                writer_only,
                 ..
             } => {
+                turn.private |= *writer_only;
                 self.attach_tool_result(turn, id, content, *is_error, diff, images)
                     .await;
+                self.mark_private_turn(turn).await;
                 self.operator_turn_active.store(true, Ordering::Release);
             }
             _ => {}
@@ -353,6 +361,33 @@ impl AttachServer {
         }
     }
 
+    /// Mark every row this turn has committed as the writer's alone once a worker has answered
+    /// in it, and save when a row changed (a restart keeps the marking).
+    async fn mark_private_turn(&self, turn: &AssistantTurnBuffer) {
+        if !turn.private {
+            return;
+        }
+        let mut conversation = self.conversation.lock().await;
+        let mut changed = false;
+        for row in conversation
+            .messages
+            .iter_mut()
+            .filter(|row| turn.committed.contains(&row.id))
+        {
+            if !row
+                .content_blocks
+                .contains(&ContentBlockType::OperatorPrivateTurn)
+            {
+                row.content_blocks
+                    .push(ContentBlockType::OperatorPrivateTurn);
+                changed = true;
+            }
+        }
+        if changed && let Err(error) = self.core.storage.save_conversation(&conversation).await {
+            tracing::warn!(%error, "persisting the private-turn marking failed");
+        }
+    }
+
     /// Commit one provider response without merging it with other responses.
     async fn commit_assistant_turn(
         &self,
@@ -409,6 +444,39 @@ impl AttachServer {
     }
 }
 
+/// Record a denied-while-unattended action as a durable, visible, resumable
+/// transcript message (AC6 #5). The on-attach render + summary is 12.2c.
+pub(super) async fn record_blocked_action(
+    conversation: &Arc<Mutex<Conversation>>,
+    storage: &Arc<dyn crate::domain::ports::StoragePort>,
+    tool: &str,
+    history_source: crate::domain::models::HistorySource,
+) {
+    let mut conv = conversation.lock().await;
+    conv.messages.push(ChatMessage {
+        id: generate_message_id(),
+        role: MessageRole::System,
+        content: format!(
+            "\u{23f8} Skipped: {tool} needed approval — no one was attached. Re-run or approve now."
+        ),
+        content_blocks: vec![],
+        tool_calls: vec![],
+        created_at: crate::domain::models::session_meta::now_unix(),
+        token_count: None,
+        stop_reason: None,
+        synthetic: true,
+        images: vec![],
+        origin: ChannelKind::Terminal,
+        authorship: crate::domain::models::Authorship::HumanWritten,
+        send_authorization: crate::domain::models::SendAuthorization::Unknown,
+        retracted_at_ms: None,
+        history_source,
+    });
+    if let Err(e) = storage.save_conversation(&conv).await {
+        tracing::warn!(error = %e, "daemon: persisting blocked-action record failed");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::mock_core;
@@ -446,6 +514,7 @@ mod tests {
             content: content.into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images,
         }

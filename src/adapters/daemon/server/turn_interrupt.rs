@@ -1042,6 +1042,17 @@ impl AttachServer {
                     if survivors > 0 {
                         self.note_unproved_cleanup(generation.0);
                         tracing::warn!(survivors, "a cancelled command's process group could not be proved gone");
+                        self.core.close_delegation();
+                    }
+                    // A delegated child the turn left running is cancelled with it: wait until
+                    // it has settled, so no request, effect or slot of it outlives the stop.
+                    if !self.core.settle_delegated(std::time::Duration::from_secs(10)).await {
+                        self.note_unproved_cleanup(generation.0);
+                        // Not proved ended: no further worker is launched until the daemon
+                        // restarts, and the operator is told so in words.
+                        self.core.close_delegation();
+                        #[rustfmt::skip]
+                        let _ = self.domain_tx.send(AppEvent::SystemNotice { conversation_id: None, level: crate::domain::models::NoticeLevel::Error, message: "A delegated worker could not be proved stopped; the stop is not clean and no further worker will be launched until the daemon restarts.".into() }); // CONFORMANCE_EXCEPTION_EVENTBUS_BYPASS: 26.11 F02 — the interrupt owner reports that delegated work could not be proved stopped
                     }
                     self.close_interrupted_turn().await;
                     self.await_operator_fence().await;

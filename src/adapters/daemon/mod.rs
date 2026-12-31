@@ -38,6 +38,8 @@ mod conversation_compose;
 mod conversation_receiver;
 #[cfg(unix)]
 mod crash;
+#[cfg(unix)]
+pub mod launch_gate;
 #[cfg(all(unix, feature = "p2p"))]
 mod lazy_owner;
 #[cfg(unix)]
@@ -608,6 +610,7 @@ async fn run_daemon_foreground(
     let (event_bus, domain_rx) = crate::infrastructure::runtime::event_bus::EventBus::new(
         config.runtime.event_bus.raw_capacity.max(1),
     );
+    let event_bus = std::sync::Arc::new(event_bus);
     let domain_tx = event_bus.domain_tx.clone();
     let (channel_turn_tx, channel_turn_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::domain::models::ChannelTurnRequest>();
@@ -622,12 +625,19 @@ async fn run_daemon_foreground(
         let clock = clock.clone();
         std::sync::Arc::new(move || clock.wall_now_ms())
     };
+    // Story 26.11: the delegation authority is admitted at the first activity, after this tree
+    // exists; a cascade kill revokes through the slot that admission fills.
+    let authority_slot =
+        crate::infrastructure::composition::daemon_children::AuthoritySlot::default();
     let node_tree =
         crate::infrastructure::subagent::NodeTree::with_event_tx(domain_tx.clone(), now_fn)
             .with_journal(node_journal.clone())
             .with_host_binding(crate::infrastructure::subagent::current_host_binding(
                 &workspace,
-            ));
+            ))
+            .with_on_cascade_kill(
+                crate::infrastructure::composition::daemon_children::revoke_hook(&authority_slot),
+            );
     let recovery = crate::infrastructure::subagent::NodeRecovery::reconcile(
         &node_journal,
         &node_tree,
@@ -636,10 +646,14 @@ async fn run_daemon_foreground(
     )
     .await
     .map_err(|error| anyhow::anyhow!("recovering durable nodes: {error}"))?;
+    // Story 26.11: the daemon never resumes a foreground child, so one the restart lost is
+    // settled now, journaled and non-runnable, and the operator is told on attach.
+    let interrupted = crate::infrastructure::subagent::NodeRecovery::lost_workers(&node_tree).await;
     tracing::info!(
         restored = recovery.restored.len(),
         suspended = recovery.suspended.len(),
         failed = recovery.failed.len(),
+        interrupted = interrupted.len(),
         "durable node recovery complete"
     );
     // Periodically escalate `Waiting` nodes whose persisted wall-clock dwell
@@ -706,6 +720,17 @@ async fn run_daemon_foreground(
     #[cfg(not(target_os = "linux"))]
     let sessions_binding: Option<crate::adapters::local_sessions::SessionsBinding> = None;
 
+    let policy = crate::infrastructure::composition::daemon_children::delegation_policy(&selection)
+        .map_err(|error| anyhow::anyhow!("daemon profile: {error}"))?;
+    let delegation = crate::infrastructure::composition::daemon_children::DaemonDelegation::new(
+        workspace.clone(),
+        node_tree.clone(),
+        node_journal.clone(),
+        event_bus.clone(),
+        launch_gate::DaemonLaunchGate::new(config_swap.clone()),
+        authority_slot,
+        policy.leaf_tools.clone(),
+    );
     let core = std::sync::Arc::new(
         crate::infrastructure::composition::build_daemon_core(
             &workspace,
@@ -722,6 +747,7 @@ async fn run_daemon_foreground(
             team_proposals.clone(),
             resolved_mcp,
             sessions_binding,
+            policy.enabled.then(|| delegation.clone()),
         )
         .map_err(|e| anyhow::anyhow!("composing daemon core: {e}"))?,
     );
@@ -732,6 +758,14 @@ async fn run_daemon_foreground(
     let conversation = std::sync::Arc::new(tokio::sync::Mutex::new(
         load_or_new_conversation(core.storage.as_ref()).await?,
     ));
+    // The note first, durably, then the settling: a restart between the two finds the workers
+    // still lost, and its note is not written twice.
+    if !interrupted.is_empty() {
+        let noted =
+            note_interrupted_children(&conversation, core.storage.as_ref(), &interrupted).await;
+        crate::infrastructure::subagent::NodeRecovery::cancel_lost_workers(&node_tree, &noted)
+            .await;
+    }
 
     // The recall provider stays the offline no-op (a real backend arrives with
     // Story 11.5); the seam is still DRIVEN every boundary with the REAL transcript.
@@ -844,6 +878,18 @@ async fn run_daemon_foreground(
     server
         .configure_consent_policy(effective_policy.clone())
         .await;
+    // Story 26.11: a launch needs the writer lease that decided its card, at admission and
+    // again immediately before the child starts.
+    {
+        let attached = std::sync::Arc::downgrade(&server);
+        delegation
+            .gate()
+            .bind_lease(std::sync::Arc::new(move |lease| {
+                attached
+                    .upgrade()
+                    .is_some_and(|server| server.writer_lease_live(lease))
+            }));
+    }
     // Story 28.1 — the writer's `CreateRoom` gets its store. Binding reads and creates
     // nothing; with rooms off every frame is refused before a key or file is touched.
     match crate::infrastructure::paths::data_dir_path() {
@@ -2242,6 +2288,12 @@ async fn run_daemon_stop(workspace: PathBuf) -> Result<()> {
         if !pidfile::process_alive(pf.pid) {
             pidfile::remove(&pid_path);
             socket::cleanup(&pf.socket_path);
+            if pidfile::take_unproved(&pid_path, pf.pid) {
+                anyhow::bail!(
+                    "Daemon exited (PID: {}), but a delegated worker could not be proved ended: it may still be running or have left processes behind. Check before relying on the stop.",
+                    pf.pid
+                );
+            }
             println!("Daemon stopped (PID: {}).", pf.pid);
             return Ok(());
         }
@@ -2428,6 +2480,65 @@ fn now_unix() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Story 26.11: say, in the conversation the next attach reads, that a restart ended delegated
+/// work. The words are the contract: nothing of that work was resumed or is resumable.
+#[cfg(unix)]
+const INTERRUPTED_BY_RESTART: &str = "Interrupted by restart; not resumed";
+
+/// One note per lost worker, keyed by the worker's own id so a repeat after a restart adds
+/// none. Returns the workers whose note is durable: only those may be settled, so a failed
+/// save loses no note (the next boot finds the worker still lost and tries again).
+#[cfg(unix)]
+async fn note_interrupted_children(
+    conversation: &std::sync::Arc<tokio::sync::Mutex<crate::domain::models::Conversation>>,
+    storage: &dyn crate::domain::ports::StoragePort,
+    lost: &[crate::domain::models::AgentId],
+) -> Vec<crate::domain::models::AgentId> {
+    use crate::domain::models::{
+        Authorship, ChannelKind, ChatMessage, MessageRole, SendAuthorization,
+    };
+    let mut conv = conversation.lock().await;
+    let noted = |conv: &crate::domain::models::Conversation, id: &str| {
+        conv.messages
+            .iter()
+            .any(|m| m.content.starts_with(INTERRUPTED_BY_RESTART) && m.content.contains(id))
+    };
+    let before = conv.messages.len();
+    for id in lost {
+        let name = id.to_string();
+        if noted(&conv, &name) {
+            continue;
+        }
+        conv.messages.push(ChatMessage {
+            id: crate::domain::models::generate_message_id(),
+            role: MessageRole::System,
+            content: format!(
+                "{INTERRUPTED_BY_RESTART}: delegated worker {name} was still running when the daemon stopped. Its earlier results stay as recorded; it was not restarted."
+            ),
+            content_blocks: vec![],
+            tool_calls: vec![],
+            created_at: crate::domain::models::session_meta::now_unix(),
+            token_count: None,
+            stop_reason: None,
+            synthetic: true,
+            images: vec![],
+            origin: ChannelKind::Terminal,
+            authorship: Authorship::HumanWritten,
+            send_authorization: SendAuthorization::Unknown,
+            retracted_at_ms: None,
+            history_source: Default::default(),
+        });
+    }
+    if conv.messages.len() > before
+        && let Err(error) = storage.save_conversation(&conv).await
+    {
+        tracing::warn!(%error, "daemon: persisting the interrupted-workers note failed; the workers stay unsettled");
+        conv.messages.truncate(before);
+        return Vec::new();
+    }
+    lost.to_vec()
 }
 
 /// Story 12.2b AC4 — restore the daemon's per-process conversation from the

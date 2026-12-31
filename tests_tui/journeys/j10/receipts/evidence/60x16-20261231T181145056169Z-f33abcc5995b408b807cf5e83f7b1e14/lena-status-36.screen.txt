@@ -1,0 +1,16 @@
+│   · acknowledged│                                         
+│     ⚠ nina-ux  unreachable│                               
+│     ● tom-dev  delivered│                                 
+│       item ri_VlqEPivaxPiB-TaR5S90PVHmVsev94LR · arrival│ 
+│   1 · task rustain-1798740707152563175-3015dd0c64760078│  
+│   · received│                                             
+│   ⚠ At least one peer answered over a loopback bind,│     
+│   where every local caller is the same principal — the│   
+│   rows above are that host's items for all local│         
+│   callers, not this caller's alone.│                      
+│ ℹ Team interaction policy│                                
+^X l Messages                                               
+ (daemon) │ attached │ Normal │ Ready  Log !1 log: 5 ^X menu
+┌ Message ─────────────────────────────────────────────────┐
+│                                                          │
+└──────────────────────────────────────────────────────────┘

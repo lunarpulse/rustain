@@ -45,7 +45,7 @@
     {"side": "hq", "await": {"kind": "visible", "text": "Ended: the host revoked this link.", "timeout_ms": 30000}},
     {"side": "srv", "input": {"kind": "key", "value": "esc"}},
     {"side": "hq", "input": {"kind": "key", "value": "esc"}},
-    {"side": "hq", "await": {"kind": "visible", "text": "Told srv to go ahead.", "timeout_ms": 30000}}
+    {"side": "hq", "await": {"kind": "visible", "text": "Noted: check the digest figures.", "timeout_ms": 30000}}
   ],
   "personas": {
     "srv": {
