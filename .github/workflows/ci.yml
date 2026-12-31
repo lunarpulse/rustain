@@ -5,6 +5,7 @@ name: CI
 # pushes the same SHA to gate/<name>-r2). A push to `main` runs nothing: the SHA
 # is already proven, and scripts/release-check.sh refuses a tag whose commit has
 # no green push run of this file. Dispatch on `main` refreshes the Rust caches.
+# macOS runs in nightly-proofs.yml, which the tag needs as well.
 on:
   push:
     branches: ["gate/**"]
@@ -33,13 +34,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Toolchain is pinned by rust-toolchain.toml (Grand Plan P0-5); the action ref
-      # matches it so the runner installs exactly one toolchain. Bump both together.
-      # Two clippy sets outgrew the 16 GiB runner (exit 143). No-op outside GitHub Actions:
-      # the local gate runs every `run` step of this file.
+      # Compile headroom on the 16 GiB runner. No-op outside GitHub Actions: the local gate
+      # runs every `run` step of this file.
       - name: Add swap for the compile peak
         run: |
           [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
+      # Toolchain is pinned by rust-toolchain.toml (Grand Plan P0-5); the action ref
+      # matches it so the runner installs exactly one toolchain. Bump both together.
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -86,18 +87,32 @@ jobs:
 
       # Two feature sets, the two that reach users: the default build and the
       # released build (release.yml's `--features`).
+      #
+      # Memory: checking the library takes about 6 GiB and its unit tests about 9 GiB, so
+      # the hosted runner checks the library first (with the smallest test binary, which
+      # brings in the dev-dependency features), then the rest two at a time.
       - name: Clippy (default)
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || cargo clippy --test skills -- -D warnings
+          cargo clippy --all-targets -j 2 -- -D warnings
 
       - name: Clippy (shipped set)
-        run: cargo clippy --all-targets --features self-update,relay-server,a2a,p2p,telegram,cron,slack -- -D warnings
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || cargo clippy --test skills --features self-update,relay-server,a2a,p2p,telegram,cron,slack -- -D warnings
+          cargo clippy --all-targets --features self-update,relay-server,a2a,p2p,telegram,cron,slack -j 2 -- -D warnings
 
       # Run only bans: aggregate `cargo deny check` is intentionally excluded because this
       # repository has no `[licenses]` allowlist and its baseline `lru 0.16.3` advisory makes
       # that broader check red.
       - name: Dependency bans
         run: |
-          cargo install --locked cargo-deny
+          if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            v=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+            curl -sSfL -o "$RUNNER_TEMP/$v.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$v.tar.gz"
+            echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/$v.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/$v.tar.gz" -C "$RUNNER_TEMP"
+            export PATH="$RUNNER_TEMP/$v:$PATH"
+          fi
           cargo deny check bans
 
   test:
@@ -105,6 +120,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
+      # GitHub Actions: the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
+        run: |
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -126,15 +146,14 @@ jobs:
       # (src/domain/ports/capability_provider.rs) fail this job if a root is unowned
       # or if no invocation in any workflow enables the features a gated root needs.
       #
-      # `--tests`, never `--all-targets`: the latter selects every binary
-      # explicitly and so overrides `test = false` on the `rustain` binary
-      # (Cargo.toml), whose src/main.rs re-declares every library module. That
-      # compiled and ran every library unit test twice, and gave each flaky one two
-      # chances to fail the job.
+      # The library's unit tests compile first and alone: that one compiler process needs
+      # about 13 GiB with the shipped features, and the library beside it another 8 GiB
+      # (measured 2026-12-31), more than the 16 GiB runner has.
       - name: Test
         run: |
           set -o pipefail
-          cargo test --locked --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --lib --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --tests --no-run -j 2 2>&1 | tee -a test-output.log
           cargo test --locked --tests --no-fail-fast 2>&1 | tee -a test-output.log
       - name: Annotate test failures
         if: failure()
@@ -175,7 +194,8 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --tests --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --lib --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --tests --no-run -j 2 2>&1 | tee -a test-output.log
           cargo test --locked --features a2a,test-instrumentation,p2p,relay-server,telegram,cron,slack,self-update,p2p-test-utils,test-fake-mcp,test-acp-fixture --tests --no-fail-fast 2>&1 | tee -a test-output.log
       # A deleted or ignored test leaves the suite green, so these two are checked by
       # name. No-op outside GitHub Actions: the local gate keeps no test-output.log.
@@ -185,66 +205,6 @@ jobs:
       - name: Annotate test failures
         if: failure()
         run: python3 .github/scripts/annotate-test-failures.py test-output.log
-
-  # One macOS job, not two: each hosted macOS job is a separate chance that no
-  # runner is acquired, which cancels the job and turns the whole run red.
-  macos-unit:
-    name: macOS (install script, daemon/ProcInspector)
-    runs-on: macos-latest
-    # The lib test binary compiled for the two daemon filters doubled with the
-    # epic-20 auth series (5:09 -> 10:47 warm, over 15 min cold), so 15 minutes
-    # cancelled the job on cold or busy runners.
-    # The lib test target alone compiled past 27 minutes on a cold cache (run 52729643600).
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      # The rel-4 harness with stubbed downloads, under macOS's /bin/sh and zsh and
-      # its BSD tools; Linux shells run it from `cargo test` (tests/install_script.rs).
-      - name: Install script harness (/bin/sh, zsh)
-        run: |
-          sh tests/install_script/harness.sh
-          INSTALL_SH=zsh sh tests/install_script/harness.sh
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Diagnose macOS mounts and volumes
-        run: |
-          sw_vers || true
-          mount || true
-          df || true
-          for p in / /System/Volumes/Data /Users /Users/runner "$HOME" "$TMPDIR"; do
-            stat -f '%N dev=%d fsid=%i type=%T mode=%Sp owner=%Su:%Sg' "$p" || true
-          done
-          echo "--- ancestors of HOME and TMPDIR (ACLs)"
-          bash scripts/ci/macos-dedicated-volume.sh ancestors "$HOME"
-          bash scripts/ci/macos-dedicated-volume.sh ancestors "$TMPDIR"
-
-      - name: Run macOS daemon lib tests
-        run: |
-          cargo test --features telegram,cron,slack --lib adapters::daemon::pidfile
-          cargo test --features telegram,cron,slack --lib adapters::daemon::procargs
-
-      # The daemon tests create their data directories in the parent chosen by
-      # tests/common/data_root_parent.rs ($HOME unless RUSTAIN_TEST_DATA_PARENT is
-      # set). On the shared user volume every path has two mount aliases ("/" and
-      # /System/Volumes/Data share a device id) and the product refuses it (D-44),
-      # so this step points that parent at a dedicated, uniquely mounted APFS
-      # volume. The lib tests above stay off the volume.
-      - name: Attach a dedicated APFS volume
-        run: bash scripts/ci/macos-dedicated-volume.sh attach 2
-
-      # tests/daemon_crash_recovery.rs is a module of the `daemon` area binary;
-      # the filter keeps this job to that module's non-ignored tests.
-      - name: Run macOS daemon integration tests (non-ignored)
-        run: |
-          set -euo pipefail
-          RUSTAIN_TEST_DATA_PARENT="$RUSTAIN_VOL_DATA_PARENT" cargo test --test daemon daemon_crash_recovery::
-
-      - name: Detach the dedicated APFS volume
-        if: always()
-        run: bash scripts/ci/macos-dedicated-volume.sh detach
 
   tui-tests:
     name: Python TUI Tests (core lane)
