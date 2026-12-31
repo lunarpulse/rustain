@@ -50,11 +50,12 @@ pub enum TeamAction {
     ///
     /// Offline and read-only; no daemon or provider is needed.
     Status,
-    /// Revoke a sender's standing consent in this workspace's durable room journal.
+    /// Revoke a sender's standing consent in this workspace's durable room journal, and
+    /// withdraw the conversation consent given with `t` at that peer's pairing.
     ///
     /// Offline; a running daemon applies the revoke on the next message it receives or status read.
     Untrust {
-        /// Roster alias with a pinned key, or a full PeerId.
+        /// Roster alias with a pinned key, a pairing's alias (`agent-<8 hex>`), or a full PeerId.
         target: String,
     },
 }

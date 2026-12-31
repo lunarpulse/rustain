@@ -317,3 +317,36 @@ def test_the_live_mode_prints_the_pages_and_measures_an_observers_record(world):
     assert "starts nothing and spends nothing" in done.stdout
     assert "result:      met" in done.stdout
     assert list(runtime.iterdir()) == []
+
+
+def _live(world, record, passes=True):
+    root, runtime, env = world
+    done = subprocess.run([str(_binary()), "try", "--mode", "live"], env=env, text=True,
+                          input=record, capture_output=True, timeout=60)
+    assert (done.returncode == 0) == passes, done.stdout + done.stderr
+    return done.stdout
+
+
+@MARK
+def test_the_live_measure_counts_srv_three_and_hq_four_with_starts_and_queued_cards_apart(world):
+    """D-172: srv at most 3 counted actions, hq at most 4, under 300 s from the first line;
+    each side's first start and attach and every queued-card opening are reported apart."""
+    met = ("action\t0\tsrv\tstart\tworked\naction\t1\tsrv\tattach\tworked\n"
+           "action\t2\tsrv\tcommand\tworked\naction\t3\tsrv\tconsent\tworked\n"
+           "action\t4\tsrv\tqueued\tworked\naction\t5\tsrv\tconfirmation\tworked\n"
+           "action\t6\thq\tstart\tworked\naction\t7\thq\tattach\tworked\n"
+           "action\t8\thq\tpaste\tworked\naction\t9\thq\tconsent\tworked\n"
+           "action\t10\thq\tquestion\tworked\naction\t11\thq\tconfirmation\tworked\n"
+           "asked\tt1/m1\nanswered\t299.9\tt1/m1\n")
+    out = _live(world, met)
+    assert "result:      met" in out, out
+    for needed in ("srv actions: 3 (at most 3", "hq actions:  4 (at most 4",
+                   "srv apart:    first start 1, first attach 1, queued cards opened 1",
+                   "hq  apart:    first start 1, first attach 1, queued cards opened 0"):
+        assert needed in out, out
+    # srv's fourth counted action (a repeated start) is a miss that names srv's limit.
+    out = _live(world, "action\t0\tsrv\tstart\tworked\n" + met, passes=False)
+    assert "not met: srv needed 4 counted actions, and the limit is 3" in out, out
+    # Exactly 300 s is a miss that names the time.
+    out = _live(world, met.replace("299.9", "300"), passes=False)
+    assert "not met: it took 300.0 s, starts included, and the limit is under 300 s" in out, out

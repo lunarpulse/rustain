@@ -63,6 +63,7 @@
     "test_story_26_4_pack.py": "native_nightly",
     "test_story_26_10_model_send.py": "native_nightly",
     "test_story_26_3_conversation.py": "native_nightly",
+    "test_story_26_12_one_answer.py": "native_nightly",
     "test_story_28_1_room.py": "native_nightly",
     "test_story_28_2_talk.py": "native_nightly",
     "test_story_28_2_requests.py": "native_nightly",

@@ -2704,14 +2704,43 @@ pub(crate) async fn revoke_peer(
             }
         }
     }
+    // The ceremonies this peer ever had, named before the revoke: their consent records are the
+    // exact ones to retire. Unknown when the pairing record cannot be read.
+    let owned_ceremonies = match &verdict {
+        PeerRevokeVerdict::Remove {
+            peer_id: Some(peer),
+            ..
+        } => Some(peer_authority::ceremonies_of(workspace, peer)),
+        _ => None,
+    };
     let journal = Pairings::for_workspace(workspace);
     let revoked = journal.revoke(target);
-    // The consent records of the pairings that just ended go with them (housekeeping: with no
-    // promoted grant they count for nothing already).
-    if let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() {
-        peer_authority::sweep_consent(workspace, &store);
-    }
-    match revoked {
+    // The consent records of the pairings that just ended go with them, durably and by name:
+    // with no promoted grant they count for nothing, but a record that outlived its pairing
+    // could be attributed to a later one by an edit of the workspace journal. Another peer's
+    // records are never touched. When they cannot be taken out the revoke says so and fails
+    // (it is safe to run again).
+    // Ceremonies an earlier revoke left owed are the ledger's ended ones: retired by name too.
+    let consent_ended = match owned_ceremonies {
+        Some(Err(reason)) => Err(reason),
+        owned => {
+            let owned = owned.and_then(Result::ok).unwrap_or_default();
+            match peer_authority::ended_ceremonies(workspace) {
+                Ok(ended) => {
+                    let named: Vec<_> = owned
+                        .iter()
+                        .chain(ended.iter())
+                        .map(|(ceremony, _)| *ceremony)
+                        .collect();
+                    let mut keys: Vec<_> = owned.iter().map(|(_, key)| *key).collect();
+                    keys.dedup();
+                    peer_authority::end_revoked_consent(workspace, &named, &keys)
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+    };
+    let mut outcome = match revoked {
         Ok(RevokeOutcome::Removed {
             alias,
             peer,
@@ -2809,7 +2838,17 @@ pub(crate) async fn revoke_peer(
                 event,
             }
         }
+    };
+    if let Err(reason) = consent_ended {
+        outcome.failed = true;
+        outcome.text.push_str(&format!(
+            "\nThe conversation consent records of ended pairings could not be taken out \
+             ({reason}). They count for nothing while no pairing stands, and the next pairing \
+             with that peer ends them or does not go on; run `rustain peer revoke {target}` \
+             again once the files are writable."
+        ));
     }
+    outcome
 }
 
 /// Append the room-journal record of a revocation.
