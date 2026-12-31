@@ -2209,7 +2209,6 @@ pub async fn run() -> Result<()> {
     );
     tools_adapter.set_activator(Arc::clone(&skill_activator));
     tools_adapter.set_skill_cache(Arc::clone(&shared_skill_cache));
-    tools_adapter.set_plan_manager(plan_manager.clone());
     tools_adapter.set_event_tx(domain_tx.clone());
 
     // Story 9.7 Phase B — late-init slot for CapabilityRegistry.
@@ -2793,7 +2792,6 @@ pub async fn run() -> Result<()> {
             let tools_factory_sandbox_policy = sandbox_policy_ref.clone();
             let tools_factory_skill_activator = skill_activator.clone();
             let tools_factory_skill_cache = shared_skill_cache.clone();
-            let tools_factory_plan_manager = plan_manager.clone();
             let tools_factory_domain_tx = domain_tx.clone();
             #[cfg(all(target_os = "linux", feature = "sandbox"))]
             let tools_factory_sessions_dir = tools_sessions_dir.clone();
@@ -2934,7 +2932,6 @@ pub async fn run() -> Result<()> {
                 }
                 adapter.set_activator(tools_factory_skill_activator.clone());
                 adapter.set_skill_cache(tools_factory_skill_cache.clone());
-                adapter.set_plan_manager(tools_factory_plan_manager.clone());
                 adapter.set_event_tx(tools_factory_domain_tx.clone());
                 Ok(Arc::new(adapter) as Arc<dyn crate::domain::ports::ToolSetPort>)
             });

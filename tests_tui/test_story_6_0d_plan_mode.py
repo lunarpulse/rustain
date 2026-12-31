@@ -27,7 +27,7 @@ import harness
 from fixtures.scene_provider import SceneStub
 from harness import RustainTUI, mode_segment
 from decision_frame_helpers import open_decision
-from keys import CTRL_P, ENTER, SHIFT_TAB
+from keys import CTRL_P, CTRL_T, ENTER, ESC, SHIFT_TAB
 
 
 # ── Structural / non-API tests ─────────────────────────────────────────────
@@ -350,6 +350,71 @@ def test_scene_plan_is_shown_again_once_after_leaving_and_re_entering_plan_mode(
             {"reentry": True, "body": True},
             {"reentry": False, "body": False},
         ], rows
+
+
+def test_scene_exit_plan_card_keeps_its_own_plan_while_another_tab_plans(tmp_path, monkeypatch):
+    """The approval card names the plan file its turn was given and shows its text, and approving
+    it executes that file, although another tab entered Plan mode with its own plan before the
+    request (DF-EXIT-PLAN-EMPTY-CARD)."""
+    line = "SCENE-CARD-PLAN-LINE"
+    approved = "has been approved. Execute it."
+    turns = [
+        ("card one", "end_turn", _text("first reply")),
+        ("other tab", "end_turn", _text("other tab reply")),
+        ("card two", "tool_use", _tool("exit_plan_mode", summary="Card summary")),
+        ("Plan sent for user approval.", "end_turn", _text("plan awaiting operator")),
+        (approved, "end_turn", _text("plan approved turn finished")),
+    ]
+
+    def told_plan(row):
+        found = re.search(r"plan file at (\S+\.md)\)", row["last_user"])
+        assert found, row
+        return Path(found.group(1))
+
+    with _scene_tui(tmp_path, monkeypatch, "plancard", turns,
+                    last_user_max=1000) as (tui, stub, _persona, workspace):
+        _enter_mode(tui, "plan", "PLAN")
+        _run_turn(tui, stub, "card one", 1, "first reply")
+        plan = told_plan(_turn_rows(stub)[0])
+        assert plan.parent == workspace.resolve() / ".rustain" / "plans", plan
+        plan.write_text(f"# Plan\n{line}\n", encoding="utf-8")
+
+        # A second tab makes a plan of its own.
+        tui.send_message("/plan off")
+        tui.wait_until(lambda s: mode_segment(s) == "Normal", "Normal after /plan off")
+        tui.send(CTRL_T)
+        tui.wait_until(lambda s: "Welcome to Rustain" in s, "a fresh second tab")
+        tui.send(ESC)
+        tui.send("2")
+        tui.wait_until(lambda s: "Welcome to Rustain" in s, "the second tab in front")
+        tui.send("i")
+        tui.send_message("/plan on")
+        tui.wait_until(lambda s: mode_segment(s) == "PLAN", "PLAN in the second tab")
+        _run_turn(tui, stub, "other tab", 2, "other tab reply")
+        other = told_plan(_turn_rows(stub)[1])
+        assert other != plan, other
+
+        tui.send(ESC)
+        tui.send("1")
+        tui.wait_until(lambda s: "first reply" in s, "the first tab in front")
+        tui.send("i")
+        # This turn is between two reminders: its model knows only the plan it was told of before.
+        tui.send_message("card two")
+        tui.wait_until(
+            lambda s: len(_turn_rows(stub)) == 4 and _ready(s)
+            and ("plan awaiting operator" in s or "Decision: Plan approval" in s),
+            "the exit_plan_mode turn's reply with Ready", timeout=15,
+        )
+        open_decision(tui, "Plan approval", ("[y] Approve",), timeout=20)
+        _screen, text = _stable_sheet(
+            tui, "Decision: Plan approval", lambda _s, t: "Summary: Card summary" in t, timeout=15)
+        assert f"Plan Approval — {plan.name}" in text, text
+        assert line in text, text
+
+        tui.send("y")
+        tui.wait_until(lambda s: len(_turn_rows(stub)) == 5 and "plan approved turn finished" in s,
+                       "the approved plan's turn", timeout=15)
+        assert _turn_rows(stub)[4]["last_user"] == f"The plan at {plan} {approved}", _turn_rows(stub)[4]
 
 
 def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):

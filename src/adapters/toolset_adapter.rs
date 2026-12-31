@@ -19,7 +19,6 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::apply_patch::{PatchHunk, parse_apply_patch, resolve_workspace_path};
-use crate::adapters::plan_manager::PlanManager;
 use crate::adapters::skill_activation::SkillActivator;
 use crate::domain::errors::ToolError;
 use crate::domain::events::{AppEvent, ToolProgressEvent};
@@ -102,14 +101,9 @@ pub struct ToolSetAdapter {
     /// Active checkpoint context for the current tool-executing turn.
     /// Set by `set_execution_context` before any tools run; cleared between turns.
     current_context: Arc<Mutex<Option<ToolExecutionContext>>>,
-    /// Current plan file path for `exit_plan_mode` resolution.
-    current_plan_file: Arc<Mutex<Option<std::path::PathBuf>>>,
     /// Optional skill activator for `activate_skill` tool execution.
     #[allow(dead_code)]
     activator: Option<Arc<SkillActivator>>,
-    /// Optional plan manager for `exit_plan_mode` tool execution.
-    #[allow(dead_code)]
-    plan_manager: Option<Arc<PlanManager>>,
     /// Optional event bus sender for emitting plan approval events.
     #[allow(dead_code)]
     event_tx: Option<tokio::sync::mpsc::UnboundedSender<AppEvent>>,
@@ -515,9 +509,7 @@ impl ToolSetAdapter {
             write_locks: Arc::new(Mutex::new(HashMap::new())),
             storage,
             current_context: Arc::new(Mutex::new(None)),
-            current_plan_file: Arc::new(Mutex::new(None)),
             activator: None,
-            plan_manager: None,
             event_tx: None,
             progress_tx: Arc::new(Mutex::new(None)),
             tool_progress_config: Arc::new(Mutex::new(ToolProgressConfig::default())),
@@ -973,11 +965,6 @@ impl ToolSetAdapter {
         self.meta_search_engine = Some(engine);
     }
 
-    #[allow(dead_code)]
-    pub fn set_plan_manager(&mut self, plan_manager: Arc<PlanManager>) {
-        self.plan_manager = Some(plan_manager);
-    }
-
     /// Story 23.7: end every Bash command's whole process group when it
     /// finishes (see the field), for children whose workspace is captured.
     pub fn set_reap_descendants(&mut self) {
@@ -999,11 +986,6 @@ impl ToolSetAdapter {
     #[allow(dead_code)]
     pub async fn set_tool_progress_config(&self, cfg: ToolProgressConfig) {
         *self.tool_progress_config.lock().await = cfg;
-    }
-
-    #[allow(dead_code)]
-    pub async fn set_plan_file(&self, path: Option<std::path::PathBuf>) {
-        *self.current_plan_file.lock().await = path;
     }
 
     async fn execute_bash(
@@ -2351,7 +2333,7 @@ impl ToolSetPort for ToolSetAdapter {
             }
             "activate_skill" => self.execute_activate_skill(&input).await,
             "skill_view" => self.execute_skill_view(&input, "", cancel).await,
-            "exit_plan_mode" => self.execute_exit_plan_mode(&input).await,
+            "exit_plan_mode" => self.execute_exit_plan_mode(&input, None).await,
             "propose_plan" => self.execute_propose_plan(&input).await,
             "remember" => self.execute_remember(&input).await,
             "remember_fact" => self.execute_remember_fact(&input).await,
@@ -2405,8 +2387,8 @@ impl ToolSetPort for ToolSetAdapter {
         }
     }
 
-    /// The read-back tool needs the calling session, which only the invocation carries (never
-    /// the adapter's shared execution context).
+    /// The read-back tool needs the calling session and `exit_plan_mode` the plan its turn was
+    /// given; only the invocation carries them (never the adapter's shared execution context).
     async fn execute_invocation(
         &self,
         tool_name: &str,
@@ -2427,6 +2409,12 @@ impl ToolSetPort for ToolSetAdapter {
                 &input,
             )
             .await;
+        }
+        if tool_name == "exit_plan_mode" {
+            let given = invocation
+                .plan_file
+                .map(|path| (invocation.conversation_id, path));
+            return self.execute_exit_plan_mode(&input, given).await;
         }
         self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
             .await
@@ -2554,30 +2542,36 @@ impl ToolSetAdapter {
 }
 
 impl ToolSetAdapter {
+    /// `given`: the conversation of the call's turn and the plan file its model was told to
+    /// write. Without one the request carries no plan.
     async fn execute_exit_plan_mode(
         &self,
         input: &serde_json::Value,
+        given: Option<(&str, &std::path::Path)>,
     ) -> Result<ToolResult, ToolError> {
         let summary = input
             .get("summary")
             .and_then(|v| v.as_str())
             .unwrap_or("Plan ready for review.");
 
-        let plan_path = self.current_plan_file.lock().await.clone();
-        let plan_path = plan_path.unwrap_or_default();
-
-        let contents = if let Some(ref pm) = self.plan_manager {
-            pm.read_plan(&plan_path).await.unwrap_or_default()
-        } else {
-            String::new()
-        };
-
         if let Some(ref tx) = self.event_tx {
-            let context = self.current_context.lock().await;
-            let conversation_id = context
-                .as_ref()
-                .map(|c| c.conversation_id.clone())
-                .unwrap_or_default();
+            let (conversation_id, plan_path, contents) = match given {
+                Some((conversation, path)) => (
+                    conversation.to_owned(),
+                    path.to_path_buf(),
+                    crate::adapters::plan_manager::read_existing_plan(path)
+                        .await
+                        .unwrap_or_default(),
+                ),
+                None => {
+                    let context = self.current_context.lock().await;
+                    let conversation = context
+                        .as_ref()
+                        .map(|c| c.conversation_id.clone())
+                        .unwrap_or_default();
+                    (conversation, PathBuf::new(), String::new())
+                }
+            };
             let _ = tx.send(AppEvent::PlanApprovalRequested {
                 conversation_id,
                 plan_path,
