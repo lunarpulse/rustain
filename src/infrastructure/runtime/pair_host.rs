@@ -33,7 +33,7 @@ use crate::adapters::pair_session::{
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
 use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
-use crate::domain::services::pairing::AuthorityTuple;
+use crate::domain::services::pairing::{AuthorityTuple, CeremonyId, PublicKey};
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -206,6 +206,26 @@ fn verdict_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Option<Conve
     }
 }
 
+fn consent_request(ceremony: &CeremonyId, peer: &PublicKey) -> PeerOwnerRequest {
+    PeerOwnerRequest::RecordConsent {
+        ceremony: hex::encode(ceremony.0),
+        peer: hex::encode(peer.0),
+    }
+}
+
+/// The owner's answer to a consent record: recorded, or why not.
+fn consent_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Result<(), String> {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => Ok(()),
+        Ok(PeerOwnerOutcome::Refused { reason } | PeerOwnerOutcome::Unknown { reason }) => {
+            Err(reason)
+        }
+        Ok(_) => Err("the daemon answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => Err("no rustain daemon is running".to_owned()),
+        Err(OwnerCallError::Failed(reason)) => Err(reason),
+    }
+}
+
 fn state_request(peer: &PeerId) -> PeerOwnerRequest {
     PeerOwnerRequest::ConversationState {
         peer: peer.as_str().to_owned(),
@@ -327,6 +347,13 @@ impl OwnerPort for IpcOwner {
         )
     }
 
+    fn record_consent(&self, ceremony: &CeremonyId, peer: &PublicKey) -> Result<(), String> {
+        consent_of(
+            self.runtime
+                .block_on(owner_call(&self.workspace, consent_request(ceremony, peer))),
+        )
+    }
+
     fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {
         verdict_of(
             self.runtime
@@ -386,6 +413,12 @@ impl OwnerPort for InProcessOwner {
             tuple: tuple.clone(),
         };
         handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
+    }
+
+    fn record_consent(&self, ceremony: &CeremonyId, peer: &PublicKey) -> Result<(), String> {
+        consent_of(Ok(self
+            .runtime
+            .block_on(self.owner.handle(consent_request(ceremony, peer)))))
     }
 
     fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {

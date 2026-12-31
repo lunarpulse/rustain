@@ -77,8 +77,9 @@ pub struct ConversationPolicy {
     session_wakes: Option<usize>,
 }
 
-/// Where the operator's per-pairing conversation consent is read from. Asked afresh at each
-/// lookup, so a revoke or a re-pair is seen at once and nothing is cached.
+/// Where the operator's per-pairing conversation consent is read from: the tool-protected
+/// consent record, matched to the promoted grant of the journal. Asked afresh at each lookup, so
+/// a revoke or a re-pair is seen at once and nothing is cached.
 #[derive(Clone)]
 pub struct Consent {
     peer: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
@@ -99,10 +100,14 @@ impl Consent {
         let any = workspace.to_path_buf();
         Self {
             peer: std::sync::Arc::new(move |peer| {
-                crate::adapters::peer_authority::talk_consent(&for_peer, peer)
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_consent(&for_peer, peer, &store)
+                })
             }),
             exists: std::sync::Arc::new(move || {
-                crate::adapters::peer_authority::talk_consent_exists(&any)
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_consent_exists(&any, &store)
+                })
             }),
         }
     }

@@ -301,36 +301,43 @@ impl Snapshot {
         }
     }
 
-    /// Whether the pairing that is authority now with `peer` carries the operator's
-    /// conversation consent (set at the words of exactly that pairing).
-    pub fn talk_with(&self, peer: &PeerId) -> bool {
+    /// The pairing that is authority now with `peer`: the newest promoted, joined grant.
+    pub fn promoted_for(&self, peer: &PeerId) -> Option<&Grant> {
         self.promoted()
             .filter(|grant| grant.remote == peer.as_str())
             .max_by_key(|grant| grant.generation)
-            .is_some_and(|grant| grant.talk)
     }
 
-    /// Whether the conversation machinery has a reason to exist for a pairing: a promoted
-    /// pairing with consent, or a pairing being proven or promoted right now that carries it
-    /// (the transport that proof brings up composes conversation for it). Says nothing about
-    /// any peer's rule.
-    pub fn talk_in_progress_or_standing(
+    /// Every grant that may carry conversation consent now: the promoted pairings, and a
+    /// pairing being proven or promoted right now (the transport that proof brings up composes
+    /// conversation for it). A grant is only a candidate: consent is a separate record the
+    /// ceremony's grant must match.
+    pub fn consent_candidates(
         &self,
         now: &crate::domain::services::pairing::ClockReading,
-    ) -> bool {
-        self.promoted().any(|grant| grant.talk)
-            || self.grants_ledger().is_some_and(|ledger| {
-                ledger.grants().any(|grant| {
-                    grant.talk
-                        && match grant.state {
-                            GrantState::Proving => {
-                                grant.expires.is_some_and(|deadline| deadline.is_live(now))
-                            }
-                            GrantState::Committing => true,
-                            _ => false,
-                        }
-                })
+    ) -> Vec<&Grant> {
+        let mut found: Vec<&Grant> = self.promoted().collect();
+        if let Some(ledger) = self.grants_ledger() {
+            found.extend(ledger.grants().filter(|grant| match grant.state {
+                GrantState::Proving => grant.expires.is_some_and(|deadline| deadline.is_live(now)),
+                GrantState::Committing => true,
+                _ => false,
+            }));
+        }
+        found
+    }
+
+    /// Every ceremony whose consent record may stand: any grant that is not ended.
+    pub fn live_ceremonies(&self) -> Vec<CeremonyId> {
+        self.grants_ledger()
+            .map(|ledger| {
+                ledger
+                    .grants()
+                    .filter(|grant| grant.state != GrantState::Cancelled)
+                    .map(|grant| grant.ceremony)
+                    .collect()
             })
+            .unwrap_or_default()
     }
 
     /// Every promoted grant that is pairing authority now (see [`Snapshot::joined`]).
@@ -1407,12 +1414,6 @@ impl PairJournal {
             tracing::warn!("{notice}");
         }
         self.any_paired()
-    }
-
-    /// Record the operator's conversation consent on the pending grant of `ceremony`, durably,
-    /// before the local yes is sent. `Ok(false)`: the grant is not pending (nothing recorded).
-    pub fn consent_talk(&self, ceremony: &CeremonyId) -> Result<bool, JournalError> {
-        self.transact(|ledger| Ok(ledger.consent_talk(ceremony)))
     }
 
     /// End a live grant. Never removes an existing pin, a committed pairing or a route.

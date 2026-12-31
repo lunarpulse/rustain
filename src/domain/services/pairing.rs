@@ -1016,14 +1016,6 @@ pub struct Grant {
     /// when none was recorded).
     #[serde(default)]
     pub route_stamp: i64,
-    /// The operator said, with the `t` answer to this ceremony's words on this host, that
-    /// their agent and this peer may talk. Part of the pairing record itself: it is set only
-    /// by [`EndpointLedger::consent_talk`] on a grant that is still *pending*, it reaches
-    /// authority only when this grant is promoted, and it ends with the grant (a revoke, a
-    /// decline, a failure, a re-pair that supersedes it). A record from before this field
-    /// reads as no consent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub talk: bool,
     /// Set only by [`EndpointLedger::begin_promote`], i.e. after matching evidence:
     /// recovery completes a `Committing` grant only when this is set, so no
     /// recovery ever turns an unproven grant into ordinary trust.
@@ -1279,7 +1271,6 @@ impl EndpointLedger {
                 route_base: String::new(),
                 route_new: String::new(),
                 route_stamp: 0,
-                talk: false,
                 proven: false,
                 seq: self.next_seq,
             },
@@ -1499,18 +1490,6 @@ impl EndpointLedger {
             {
                 other.state = GrantState::Cancelled;
             }
-        }
-    }
-
-    /// Record the operator's conversation consent on the pending grant of `ceremony`. Only a
-    /// grant that is still *pending* (before the local yes) takes it: `true` when it did.
-    pub fn consent_talk(&mut self, ceremony: &CeremonyId) -> bool {
-        match self.grants.get_mut(&hex::encode(ceremony.0)) {
-            Some(grant) if grant.state == GrantState::Pending => {
-                grant.talk = true;
-                true
-            }
-            _ => false,
         }
     }
 

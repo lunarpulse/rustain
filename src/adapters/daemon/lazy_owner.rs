@@ -95,6 +95,35 @@ impl LazyPeerOwner {
     }
 }
 
+/// Record the consent for the pending grant of `ceremony` with the peer holding key `peer`:
+/// refused unless the journal holds exactly that pending grant, and unless no tool command of
+/// this daemon's session could write the conversation directory (judged before it is created).
+fn record_consent(
+    server: &super::server::AttachServer,
+    workspace: &std::path::Path,
+    ceremony: &str,
+    peer: &str,
+) -> Result<(), String> {
+    use crate::domain::services::pairing::{GrantState, Hex};
+    let parse = |text: &str| hex::decode(text).map_err(|_| "a malformed identifier".to_owned());
+    let ceremony = Hex(parse(ceremony)?
+        .try_into()
+        .map_err(|_| "a malformed ceremony".to_owned())?);
+    let key = Hex(parse(peer)?
+        .try_into()
+        .map_err(|_| "a malformed peer key".to_owned())?);
+    let grant = crate::adapters::peer_authority::Pairings::for_workspace(workspace)
+        .grant(&ceremony)
+        .map_err(|error| format!("the pairing record cannot be read ({error})"))?
+        .filter(|grant| grant.state == GrantState::Pending && grant.key == key)
+        .ok_or_else(|| "no pending pairing of that ceremony with that peer".to_owned())?;
+    let _ = grant;
+    let root = super::conversation_receiver::conversation_root(server, workspace, None)
+        .map_err(|error| format!("{error:#}"))?;
+    crate::adapters::conversation::consent::ConsentStore::at(root)
+        .record(workspace, &ceremony, &key)
+}
+
 /// Whether this daemon will let `peer`'s conversation messages through, from the policy it
 /// composes from (the profile it started with, and the pairing's own consent) and from whether
 /// its transport carries conversation (`carries`: `None` while no transport is up yet, in which
@@ -140,6 +169,12 @@ fn conversation_state(
                 .to_owned(),
             failed: false,
         },
+        Some(rule) if !rule.agent_sends => PeerOwnerOutcome::Rendered {
+            text: "your profile's rule for this peer does not let your agent send to it (its \
+                   messages to you are let in)"
+                .to_owned(),
+            failed: false,
+        },
         _ => PeerOwnerOutcome::Done,
     }
 }
@@ -181,6 +216,27 @@ impl PeerOwnerPort for LazyPeerOwner {
     }
 
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+        // The consent of a pairing is recorded here, by the daemon: only it knows what its
+        // session's tool commands could write, so only it makes the protected directory.
+        if let PeerOwnerRequest::RecordConsent { ceremony, peer } = &request {
+            let Some(server) = self.server.upgrade() else {
+                return PeerOwnerOutcome::Refused {
+                    reason: "the daemon is stopping".to_owned(),
+                };
+            };
+            let (workspace, ceremony, peer) =
+                (self.workspace.clone(), ceremony.clone(), peer.clone());
+            return tokio::task::spawn_blocking(move || {
+                match record_consent(&server, &workspace, &ceremony, &peer) {
+                    Ok(()) => PeerOwnerOutcome::Done,
+                    Err(reason) => PeerOwnerOutcome::Refused { reason },
+                }
+            })
+            .await
+            .unwrap_or(PeerOwnerOutcome::Unknown {
+                reason: "the consent could not be recorded".to_owned(),
+            });
+        }
         // Asked with this daemon's own policy in hand; brings nothing up and changes nothing.
         if let PeerOwnerRequest::ConversationState { peer } = &request {
             let (workspace, selection) = (self.workspace.clone(), self.selection.clone());

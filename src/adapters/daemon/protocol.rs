@@ -1327,6 +1327,12 @@ pub enum PeerOwnerRequest {
         /// The tuple asked about.
         tuple: AuthorityTuple,
     },
+    /// Record the operator's conversation consent for the **pending** grant of `ceremony`
+    /// whose peer endpoint key is `peer` (both hex), in the daemon's tool-protected
+    /// conversation directory, before the local yes is sent. `Done`: it is recorded. `Refused`:
+    /// it is not, and why (no such pending grant, or a directory a tool could write). The
+    /// daemon checks both against the journal; nothing here names a path.
+    RecordConsent { ceremony: String, peer: String },
     /// Whether this daemon will let `peer`'s conversation messages through, asked once a
     /// pairing that carries the operator's consent stands, so the receipt says only what is
     /// true. `Done`: it will. `Rendered { failed: false }`: it will, with the condition in the

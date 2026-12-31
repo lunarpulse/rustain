@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -118,20 +119,44 @@ class OptInScenario(ConversationScenario):
                         " ".join(_screen_of(tui).split()) else None, "the pair receipt", 60)
         srv.expect(pexpect.EOF, timeout=30)
         # The toast carries the receipt's first row; the whole receipt is in the log.
-        tui.open_notification_log()
-        log = tui.read_notification_detail("Paired with")
-        tui.close_notification_log()
+        for attempt in range(3):
+            tui.open_notification_log()
+            try:
+                log = tui.read_notification_detail("Paired with")
+                tui.close_notification_log()
+                break
+            except AssertionError:
+                # The first Enter can land before the list is ready: close and look again.
+                tui.send("\x1b")
+                time.sleep(0.5)
+                if attempt == 2:
+                    raise
         tui.stop()
         _wait(lambda: self._handoffs(self.srv) > already, "srv's handoff")
         _wait(lambda: self._handoffs(world) > 0, f"{world.name}'s handoff")
         return srv.before, log
 
 
+def _consent_records(world) -> list[Path]:
+    """The consent records `world`'s daemon holds in its private conversation directory."""
+    root = Path(world.env["RUSTAIN_DATA_DIR"]) / "conversation" / "consent"
+    return sorted(path for path in root.glob("*/*") if path.is_file()) if root.is_dir() else []
+
+
 def _talk_recorded(world) -> bool:
-    """Whether `world`'s pairing record holds the consent of a ceremony."""
-    path = world.ws / ".rustain" / "p2p-pairing.json"
-    return path.exists() and any(
-        grant.get("talk") for grant in json.loads(path.read_text()).get("grants", {}).values())
+    return bool(_consent_records(world))
+
+
+def _journal(world) -> Path:
+    return world.ws / ".rustain" / "p2p-pairing.json"
+
+
+def _edit_journal(world, edit):
+    """What a file-writing tool could do to the workspace's pairing journal."""
+    path = _journal(world)
+    document = json.loads(path.read_text())
+    edit(document)
+    path.write_text(json.dumps(document, indent=2))
 
 
 @MARK
@@ -309,8 +334,9 @@ def _restart(run, world):
 @MARK
 @pytest.mark.timeout(600)
 def test_a_file_a_tool_could_write_grants_nothing(monkeypatch, short_root):
-    """Consent lives in the pairing record, not in a file beside the profile: a forged opt-in file
-    in both configuration directories, and both daemons restarted, changes nothing."""
+    """Consent lives in the daemon's private conversation directory, where no tool writes: a
+    forged opt-in file in both configuration directories and a consent bit forged into both
+    pairing journals, then both daemons restarted, change nothing."""
     binary = _binary()
     evidence = _evidence("26-7-forged-")
     OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
@@ -318,6 +344,10 @@ def test_a_file_a_tool_could_write_grants_nothing(monkeypatch, short_root):
         run.pair_with()  # plain y on both sides
         _forge(run.srv, run.hq_id)
         _forge(run.hq, run.srv_id)
+        # ... and the journal itself, which sits in the workspace: a consent bit on every grant.
+        for world in (run.srv, run.hq):
+            _edit_journal(world, lambda doc: [
+                grant.__setitem__("talk", True) for grant in doc["grants"].values()])
         _restart(run, run.srv)
         _restart(run, run.hq)
         run.front(run.srv, True, "srv-writer")
@@ -353,6 +383,48 @@ def test_consent_for_one_peer_changes_nothing_for_another(monkeypatch, short_roo
         assert "Decision:" not in screen and "Needs you (" not in screen, screen
         assert not _model_calls(evidence, "srv"), "the other peer reached srv's agent"
         assert "refus" in output.lower(), output
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_a_ceremony_copied_onto_another_peers_key_in_the_journal_grants_nothing(
+        monkeypatch, short_root):
+    """srv pairs hq with `t` (a consent record for hq's ceremony and key) and hq2 with a plain
+    `y`. An edit of srv's journal gives hq2's grant hq's ceremony id: the record was made for
+    hq's key, so hq2 stays refused."""
+    binary = _binary()
+    evidence = _evidence("26-7-copied-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with(srv_key="t", hq_key="t")
+        run._daemon(run.hq2)
+        run.pair_with(srv_key="y", hq_key="t", world=run.hq2)
+        hq2_alias = "agent-" + run.hq2.endpoint_id()[:8]
+        hq_alias = run.alias(run.hq)
+
+        def copy_ceremony(doc):
+            grants = doc["grants"]
+            hq_slot = next(k for k, g in grants.items() if g["alias"] == hq_alias)
+            hq2_slot = next(k for k, g in grants.items() if g["alias"] == hq2_alias)
+            copied = grants.pop(hq2_slot)
+            grants.pop(hq_slot)
+            copied["ceremony"] = hq_slot
+            grants[hq_slot] = copied
+
+        assert _talk_recorded(run.srv), "hq's consent record exists before the edit"
+        _edit_journal(run.srv, copy_ceremony)
+        copied = json.loads(_journal(run.srv).read_text())["grants"]
+        assert [g["alias"] for g in copied.values()].count(hq2_alias) == 1, "the edit took"
+        assert hq_alias not in [g["alias"] for g in copied.values()]
+        _restart(run, run.srv)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        sent = _cli_send(run.hq2, "agent-" + run.srv_id[:8], "copied", "--mode", "steer", wait="5")
+        (evidence / "hq2.send.txt").write_text(sent.stdout + sent.stderr)
+        time.sleep(3)
+        screen = " ".join(_screen_of(srv_tui).split())
+        assert "Decision:" not in screen, screen
+        assert not _model_calls(evidence, "srv"), "a copied ceremony let hq2 reach srv's agent"
 
 
 @MARK
@@ -426,7 +498,8 @@ def test_hqs_model_asks_srvs_agent_and_the_answer_returns_with_only_the_t_opt_in
             "srv": {"turns": [
                 _tool_turn("A message from a paired peer", "Read", {"file_path": "fact.txt"}),
                 _tool_turn(fact, "converse_with_peer",
-                           {"peer": hq_alias, "intent": "text", "mode": "steer", "text": fact}),
+                           {"peer": hq_alias, "intent": "reply", "reply_to": "{{peer_ref}}",
+                            "mode": "steer", "text": fact}),
                 _text_turn("Handed over", "Answered the control centre."),
             ]},
         })
@@ -447,7 +520,17 @@ def test_hqs_model_asks_srvs_agent_and_the_answer_returns_with_only_the_t_opt_in
 
         _wait(settled, "both agents' model requests after the answer", 120)
         hq_rows = _model_calls(evidence, "hq")
-        assert not any(row.get("desync") for row in hq_rows + _model_calls(evidence, "srv"))
+        srv_rows = _model_calls(evidence, "srv")
+        assert not any(row.get("desync") for row in hq_rows + srv_rows)
+        # The answer is a typed reply to hq's ask, not a new text turn: the block srv's agent
+        # was woken by names the ask, and the block hq's agent then sees says it is a reply to
+        # exactly that ask.
+        ask_block = next(block for row in srv_rows for block in row.get("peer_blocks", []))
+        assert "| ask to the agent |" in ask_block["header"], ask_block
+        ask_message = re.search(r"message (\S+) \|", ask_block["header"]).group(1)
+        reply_blocks = [block for row in hq_rows for block in row.get("peer_blocks", [])]
+        assert any(f"| reply to {ask_message} |" in block["header"] and fact in block["text"]
+                   for block in reply_blocks), reply_blocks
         for world in (run.srv, run.hq):
             assert set(_snapshot(world)) - set(before[world.name]) == set(), \
                 "nothing was added to the operator's configuration"

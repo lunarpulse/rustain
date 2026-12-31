@@ -737,25 +737,56 @@ pub fn is_current(workspace: &Path, tuple: &AuthorityTuple) -> bool {
         if confirmed.snapshot.current(tuple).is_some())
 }
 
-/// Whether the pairing that stands now with `peer` in `workspace` carries the operator's
-/// conversation consent, given at the words of that very pairing with the `t` answer. Never
-/// true for a peer that is not paired, for a pairing made with a plain yes, or when the state
-/// cannot be confirmed. Consent is this workspace's own: another workspace's pairing with the
-/// same peer says nothing here.
+/// Whether the operator's conversation consent stands for `peer` in `workspace`: the pairing
+/// that is authority now with that peer is a grant of some ceremony, and the tool-protected
+/// consent record of **that ceremony, for that exact endpoint key and this workspace**, exists
+/// (see [`crate::adapters::conversation::consent`]). The journal alone is never enough: a
+/// forged or edited journal names no consent record into being, and a ceremony copied onto
+/// another peer's key does not match the key the record was made for.
 #[must_use]
-pub fn talk_consent(workspace: &Path, peer: &PeerId) -> bool {
-    matches!(gather(workspace), Gathered::Confirmed(confirmed)
-        if confirmed.snapshot.talk_with(peer))
+pub fn talk_consent(
+    workspace: &Path,
+    peer: &PeerId,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> bool {
+    match gather(workspace) {
+        Gathered::Confirmed(confirmed) => confirmed
+            .snapshot
+            .promoted_for(peer)
+            .is_some_and(|grant| store.holds(workspace, &grant.ceremony, &grant.key)),
+        _ => false,
+    }
 }
 
-/// Whether `workspace` has a pairing with conversation consent standing or being brought up
-/// now: the question that decides whether a daemon composes conversation at all. It names no
-/// peer and grants no peer anything.
+/// Whether `workspace` has a pairing, standing or being brought up now, that carries consent:
+/// the question that decides whether a daemon composes conversation at all. It names no peer
+/// and grants no peer anything.
 #[must_use]
-pub fn talk_consent_exists(workspace: &Path) -> bool {
+pub fn talk_consent_exists(
+    workspace: &Path,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> bool {
     let now = Journal::for_workspace(workspace).clock_reading();
-    matches!(gather(workspace), Gathered::Confirmed(confirmed)
-        if confirmed.snapshot.talk_in_progress_or_standing(&now))
+    match gather(workspace) {
+        Gathered::Confirmed(confirmed) => confirmed
+            .snapshot
+            .consent_candidates(&now)
+            .iter()
+            .any(|grant| store.holds(workspace, &grant.ceremony, &grant.key)),
+        _ => false,
+    }
+}
+
+/// Take out the consent records of every ceremony that no longer has a live grant here (a
+/// declined, failed, revoked or superseded pairing). Best effort and never an authority: a
+/// record without a promoted grant already counts for nothing.
+pub fn sweep_consent(
+    workspace: &Path,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) {
+    if let Gathered::Confirmed(confirmed) = gather(workspace) {
+        store.sweep(workspace, &confirmed.snapshot.live_ceremonies());
+    }
 }
 
 /// Whether any promoted pairing stands in `workspace`.
@@ -1139,19 +1170,6 @@ impl Pairings {
     /// then be owed and the same command settles it.
     pub fn revoke(&self, target: &str) -> Result<RevokeOutcome, JournalError> {
         self.0.revoke(target)
-    }
-
-    /// Record the operator's conversation consent on the pending grant of `ceremony`, durably
-    /// and before the local yes. `Ok(false)`: that grant is not pending, nothing was recorded.
-    ///
-    /// # Errors
-    ///
-    /// The state cannot be read, confirmed durable or written.
-    pub fn consent_talk(
-        &self,
-        ceremony: &crate::domain::services::pairing::CeremonyId,
-    ) -> Result<bool, JournalError> {
-        self.0.consent_talk(ceremony)
     }
 
     /// Whether a live probe-only grant names `peer`.

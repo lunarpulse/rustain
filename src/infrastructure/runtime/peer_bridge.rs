@@ -1775,6 +1775,7 @@ impl OwnerCore {
             | PeerOwnerRequest::EndProof { .. }
             | PeerOwnerRequest::FinishProof { .. }
             | PeerOwnerRequest::Ready { .. }
+            | PeerOwnerRequest::RecordConsent { .. }
             | PeerOwnerRequest::ConversationState { .. } => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
@@ -1796,6 +1797,9 @@ impl OwnerCore {
             // The daemon's own owner answers this with its policy in hand
             // (`LazyPeerOwner`); a bare transport owner can only say whether it carries the
             // conversation link at all.
+            PeerOwnerRequest::RecordConsent { .. } => PeerOwnerOutcome::Refused {
+                reason: "only the daemon's own owner records a consent".to_owned(),
+            },
             PeerOwnerRequest::ConversationState { .. } => {
                 if self.conversation.is_some() {
                     PeerOwnerOutcome::Done
@@ -2701,7 +2705,13 @@ pub(crate) async fn revoke_peer(
         }
     }
     let journal = Pairings::for_workspace(workspace);
-    match journal.revoke(target) {
+    let revoked = journal.revoke(target);
+    // The consent records of the pairings that just ended go with them (housekeeping: with no
+    // promoted grant they count for nothing already).
+    if let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() {
+        peer_authority::sweep_consent(workspace, &store);
+    }
+    match revoked {
         Ok(RevokeOutcome::Removed {
             alias,
             peer,
