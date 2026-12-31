@@ -202,6 +202,15 @@ pub(crate) async fn run_acp_recorded(
         // the owned-session cleanup has completed.
         std::process::exit(1);
     }
+    // The SDK can finish while a response still waits on a full stdout that the client no
+    // longer reads. Returning would make the runtime's shutdown wait for that write for good.
+    let flush = tokio::task::spawn_blocking(|| std::io::Write::flush(&mut std::io::stdout()));
+    if tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+        .await
+        .is_err()
+    {
+        std::process::exit(1);
+    }
     result
 }
 
