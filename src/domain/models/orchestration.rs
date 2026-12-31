@@ -23,7 +23,7 @@
 //!   projection (synthesis sees failed/cancelled children too).
 //!
 //! This module is import-pure: it references only `crate::domain` types so the
-//! hexagonal boundary (`conformance.rs::test_domain_no_adapter_or_infra_imports`)
+//! dependency guard (`tests/conformance_dependency_direction.rs`)
 //! holds.
 
 use serde::{Deserialize, Serialize};

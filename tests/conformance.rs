@@ -1,10 +1,13 @@
 //! Architecture conformance tests — verify hexagonal invariants.
 //!
 //! These tests scan source files to enforce dependency rules:
-//! - domain/ imports NOTHING from adapters/ or infrastructure/
 //! - domain/ imports NOTHING from crossterm, ratatui, tokio, futures, reqwest, arc-swap
-//! - adapters/ imports from domain/ only (no adapter-to-adapter cross-imports)
 //! - The directory structure matches the hexagonal layout spec
+//!
+//! The layer rules (domain refers to nothing in adapters/infrastructure; only startup
+//! and `main.rs` refer to startup; only the CLI, startup and `main.rs` refer to the CLI;
+//! the CLI stays out of the TUI) live in `conformance_dependency_direction.rs`, which
+//! reads tokens rather than `use` lines.
 
 use std::fs;
 use std::path::Path;
@@ -98,38 +101,6 @@ fn test_domain_no_forbidden_crate_imports() {
 }
 
 // Covers: Architecture invariant (hexagonal directory structure)
-/// AC1 / Task 3.6: Domain layer must not import from adapters/ or infrastructure/.
-#[test]
-fn test_domain_no_adapter_or_infra_imports() {
-    let forbidden_paths = ["crate::adapters", "crate::infrastructure"];
-    let domain_dir = Path::new("src/domain");
-    let files = collect_rs_files(domain_dir);
-
-    let mut violations = Vec::new();
-    for file in &files {
-        for (line_num, import) in get_imports(file) {
-            for forbidden in &forbidden_paths {
-                if import.contains(forbidden) {
-                    violations.push(format!(
-                        "{}:{} — imports from {} in: {}",
-                        file.display(),
-                        line_num,
-                        forbidden,
-                        import
-                    ));
-                }
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "Domain imports adapters/infrastructure:\n{}",
-        violations.join("\n")
-    );
-}
-
-// Covers: Architecture invariant (hexagonal directory structure)
 /// AC1: Hexagonal directory structure exists with all required modules.
 #[test]
 fn test_hexagonal_directory_structure() {
@@ -177,56 +148,6 @@ fn test_hexagonal_directory_structure() {
         missing.is_empty(),
         "Missing required files:\n{}",
         missing.join("\n")
-    );
-}
-
-// Covers: Architecture invariant (hexagonal directory structure)
-/// Adapters must not import from other adapters (no adapter-to-adapter).
-/// Exception: adapters/tui/ submodules can import from each other.
-#[test]
-fn test_no_cross_adapter_imports() {
-    let adapter_groups = [("src/adapters/tui", "tui"), ("src/adapters/cli", "cli")];
-
-    let allowed_imports: &[(&str, &str)] = &[(
-        "src/adapters/tui/handlers/config.rs",
-        "crate::adapters::cli::commands::Cli",
-    )];
-
-    let mut violations = Vec::new();
-
-    for (dir, group_name) in &adapter_groups {
-        let files = collect_rs_files(Path::new(dir));
-        for file in &files {
-            for (line_num, import) in get_imports(file) {
-                for (_, other_group) in &adapter_groups {
-                    if other_group != group_name
-                        && import.contains(&format!("crate::adapters::{}", other_group))
-                    {
-                        let file_str = file.display().to_string();
-                        if allowed_imports
-                            .iter()
-                            .any(|(path, imp)| file_str.contains(path) && import.contains(imp))
-                        {
-                            continue;
-                        }
-                        violations.push(format!(
-                            "{}:{} — adapter `{}` imports from adapter `{}`: {}",
-                            file.display(),
-                            line_num,
-                            group_name,
-                            other_group,
-                            import
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    assert!(
-        violations.is_empty(),
-        "Cross-adapter imports found:\n{}",
-        violations.join("\n")
     );
 }
 

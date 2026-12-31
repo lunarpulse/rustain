@@ -27,11 +27,9 @@ use crate::domain::models::sandbox::SandboxPolicy;
 ///
 /// # Conformance note
 ///
-/// This trait MUST NOT contain `use` imports from `crate::adapters` or
-/// `crate::infrastructure`. Return/adapter types are referenced via full
-/// inline paths (e.g., `crate::adapters::sandbox::SandboxError`) per the
-/// hexagonal dependency rule enforced by
-/// `tests/conformance.rs::test_domain_no_adapter_or_infra_imports`.
+/// The domain must not refer to `crate::adapters` or `crate::infrastructure`, by
+/// import or by inline path. The references below are held as exceptions by
+/// `tests/conformance_dependency_direction.rs`; the list may only shrink.
 #[async_trait]
 pub trait SandboxManager: Send + Sync {
     /// Stable identifier for logs, the adapter-status panel (Story 8.5), and
