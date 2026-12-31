@@ -73,18 +73,24 @@ fn own_wait(
     (earlier.feed == later.feed && earlier.seq < later.seq).then_some(slot)
 }
 
-/// Whether `peer` is the founder or the successor of a valid `succession`: it held the
-/// creator's authority at some point of the room's life.
-fn had_authority(graph: &Graph<'_>, verdict: &[EntryStatus], peer: &PeerId) -> bool {
-    graph
-        .nodes
-        .iter()
-        .find(|node| node.feed == super::super::fold_graph::CREATOR_FEED)
-        .is_some_and(|node| node.entry.entry().author == *peer)
-        || graph.nodes.iter().enumerate().any(|(at, node)| {
-            verdict[at] == EntryStatus::Valid
-                && matches!(&node.body, Body::Succession(body) if body.successor == *peer)
-        })
+/// Whether `peer` held the creator's authority in the causal past of `at`: the successor of the
+/// last valid `succession` that `at` has in its past, or the founder when it has none. A later
+/// holder, or one `at` has not seen take over, is not named by an answer written there.
+fn creator_at(graph: &Graph<'_>, verdict: &[EntryStatus], peer: &PeerId, at: usize) -> bool {
+    let last = graph.order.iter().rev().find_map(|&node| {
+        let Body::Succession(body) = &graph.nodes[node].body else {
+            return None;
+        };
+        (verdict[node] == EntryStatus::Valid && graph.seen_by(node, at)).then_some(&body.successor)
+    });
+    match last {
+        Some(successor) => successor == peer,
+        None => graph
+            .nodes
+            .iter()
+            .find(|node| node.feed == super::super::fold_graph::CREATOR_FEED)
+            .is_some_and(|node| node.entry.entry().author == *peer),
+    }
 }
 
 /// Judge the approval entries of `graph`, voiding the ones that name no wait of their own.
@@ -140,7 +146,7 @@ pub(super) fn judge(graph: &Graph<'_>, verdict: &mut [EntryStatus]) -> Approvals
                         verdict[node] = void(VoidReason::NotAnswerable, Some(body.wait));
                     } else if let Some(first) = held.applied_entry {
                         verdict[node] = void(VoidReason::AlreadyApplied, Some(first));
-                    } else if !had_authority(graph, verdict, &body.creator)
+                    } else if !creator_at(graph, verdict, &body.creator, node)
                         || !out.settings.iter().any(|setting| {
                             setting.peer == held.owner
                                 && setting.membership == held.membership
