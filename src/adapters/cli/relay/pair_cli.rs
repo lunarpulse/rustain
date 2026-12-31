@@ -439,6 +439,7 @@ mod tests {
             room: true,
             scene: None,
             playbook: true,
+            states: false,
         };
         let refusal =
             super::join_local_run(Some(std::path::Path::new("/run")), Some(9), Some(&command))

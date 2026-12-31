@@ -465,8 +465,15 @@ pub async fn run() -> Result<()> {
         room,
         scene,
         playbook,
+        states,
     }) = &cli.command
     {
+        if *room && *states {
+            return match crate::adapters::try_pack::try_room_states().await {
+                0 => Ok(()),
+                code => Err(SubcommandExit(code).into()),
+            };
+        }
         if *room && !*playbook {
             return match crate::adapters::try_pack::try_room_run(*scene).await {
                 0 => Ok(()),

@@ -2396,10 +2396,43 @@ fn scene_15_turns_rooms_on_for_design_then_invites_and_catches_it_up() {
     let card = sees_at(&scene, "design", "earlier entries, oldest first.").unwrap();
     assert!(off < on && on < arrived && invite < arrived && arrived < accepted);
     assert!(accepted < card, "the catch-up card is read after joining");
+    // The card and the record show who said the line before Pearl joined.
+    let counted = sees_at(&scene, "design", "(Kira, creator): 1 entry").unwrap();
+    let line = sees_at(&scene, "design", "(Kira, creator) -> room").unwrap();
+    assert!(card < counted && counted < line);
+    // Kira's line is said before design is invited.
+    assert!(press_at(&scene, "dev", "room_say").unwrap() < invite);
     // No summary exists in a room that did no work, so nothing is shared with design's agent.
     assert_eq!(press_at(&scene, "design", "share_summary"), None);
     assert!(sees_at(&scene, "dev", "4 members | you created it").is_some());
     assert!(sees_at(&scene, "dev", "3 members | you created it").is_some());
+}
+
+#[test]
+fn a_room_scene_may_be_as_long_as_a_whole_journey_but_not_longer() {
+    let steps = |count: usize| {
+        Value::Array(
+            (0..count)
+                .map(|_| {
+                    json!({"side": "dev", "await": {"kind": "visible", "text": "x", "timeout_ms": 1000}})
+                })
+                .collect(),
+        )
+    };
+    let (file, text) = room_file(9, "long", json!([]), steps(128), json!({}));
+    room_load_alone(&file, &text).expect("128 steps are a room scene");
+    let (file, text) = room_file(9, "long", json!([]), steps(129), json!({}));
+    let error = room_load_alone(&file, &text).expect_err("129 steps are too many");
+    assert!(error.contains("129 steps; at most 128"), "{error}");
+    // A control-centre scene keeps its own bound.
+    let (file, text) = scene(
+        9,
+        "long",
+        json!([]),
+        json!(vec![visible("hq", "x"); 65]),
+        json!({}),
+    );
+    assert_rejects(&file, &text, "65 steps; at most 64");
 }
 
 #[test]
@@ -2500,7 +2533,8 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
             room,
             scene,
             playbook,
-        }) => assert!(room && scene == Some(15) && playbook),
+            states,
+        }) => assert!(room && scene == Some(15) && playbook && !states),
         other => panic!("unexpected: {other:?}"),
     }
     assert!(matches!(
@@ -2508,7 +2542,8 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
         Some(Command::Try {
             room: true,
             scene: None,
-            playbook: false
+            playbook: false,
+            states: false
         })
     ));
     // A scene alone selects a scene of the control-centre pack; whether it exists is the
@@ -2518,10 +2553,23 @@ fn the_try_command_takes_playbook_only_with_room_and_a_scene_with_or_without_it(
         Some(Command::Try {
             room: false,
             scene: Some(15),
-            playbook: false
+            playbook: false,
+            states: false
+        })
+    ));
+    assert!(matches!(
+        parse(&["rustain", "try", "--room", "--states"]),
+        Some(Command::Try {
+            room: true,
+            scene: None,
+            playbook: false,
+            states: true
         })
     ));
     for refused in [
+        &["rustain", "try", "--states"][..],
+        &["rustain", "try", "--room", "--states", "--scene", "9"][..],
+        &["rustain", "try", "--room", "--states", "--playbook"][..],
         &["rustain", "try", "--playbook"][..],
         &["rustain", "try", "--mode", "live", "--room"][..],
         &["rustain", "try", "--mode", "fast"][..],

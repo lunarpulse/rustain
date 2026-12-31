@@ -349,8 +349,10 @@ impl RoomDoor {
         if self.writer != writer {
             self.writer = writer;
             self.incarnation += 1;
-            // Nothing asked as the old writer is answered to this one.
+            // Nothing asked as the old writer is answered to this one, and a picker opened as
+            // it belongs to it.
             self.pending.clear();
+            self.picker = None;
         }
     }
 
@@ -825,6 +827,12 @@ impl RoomDoor {
                     self.answer_refusals.push((invite, *reason));
                 } else if let Some(form) = &mut self.form {
                     form.error = Some(reason.words().to_owned());
+                } else if let Some(picker) =
+                    self.picker.as_mut().filter(|picker| picker.peers.is_none())
+                {
+                    // The list of paired agents was refused: the picker says why and offers
+                    // the way out and the retry.
+                    picker.error = Some(reason.words().to_owned());
                 } else if let Some(Pending::Invite(who)) = self.pending.front().cloned() {
                     self.pending.pop_front();
                     self.notice = Some(Notice::InviteRefused {

@@ -680,8 +680,13 @@ fn room_sheet(
         }
         if let Some(picker) = &door.picker {
             body.push(String::new());
-            for row in picker.rows(keys) {
-                body.extend(wrap(&row, width));
+            // The viewport follows the picker's cursor, not the member that was selected: the
+            // operator must see where a pick and an invite go.
+            for (index, row) in picker.rows(keys).iter().enumerate() {
+                if index == picker.focus_row() {
+                    focus = Some(body.len());
+                }
+                body.extend(wrap(row, width));
             }
         }
         body.push(String::new());

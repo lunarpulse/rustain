@@ -50,15 +50,44 @@ pub struct Row {
     pub look: String,
 }
 
+/// `text` in lines of at most `width` characters, broken between words (a word longer than a
+/// line is cut). Nothing is dropped.
+fn wrapped(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        while word.chars().count() > width {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            let cut: String = word.chars().take(width).collect();
+            word = &word[cut.len()..];
+            lines.push(cut);
+        }
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// The console's text for the rows and relay lines: one string, rows separated by `\n`.
 #[must_use]
-pub fn paint(rows: &[Row], relay: &[String]) -> String {
+pub fn paint(title: &str, rows: &[Row], relay: &[String]) -> String {
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "rustain try --room{:>width$}",
+        "{title}{:>width$}",
         "REPLAY: recorded replies",
-        width = 60
+        width = 78_usize.saturating_sub(title.len())
     );
     text.push('\n');
     let _ = writeln!(text, "{:<4} {:<22} {:<9} Watch", "", "Scene", "Status");
@@ -74,14 +103,20 @@ pub fn paint(rows: &[Row], relay: &[String]) -> String {
     }
     text.push('\n');
     if let Some(row) = rows.iter().find(|row| row.status == Status::Playing) {
-        let _ = writeln!(text, "Now, scene {}: {}", row.id, row.now);
-        let _ = writeln!(text, "Look for: {}", row.look);
+        for line in wrapped(&format!("Now, scene {}: {}", row.id, row.now), COLS - 1) {
+            let _ = writeln!(text, "{line}");
+        }
+        for line in wrapped(&format!("Look for: {}", row.look), COLS - 1) {
+            let _ = writeln!(text, "{line}");
+        }
         text.push('\n');
     }
     text.push_str("Relay (self-hosted; closed to every key the run did not name)\n");
     let skip = relay.len().saturating_sub(RELAY_LINES);
     for line in &relay[skip..] {
-        let _ = writeln!(text, "{line}");
+        for part in wrapped(line, COLS - 1).into_iter().take(2) {
+            let _ = writeln!(text, "{part}");
+        }
     }
     text.push('\n');
     text.push_str("Spend figures are recorded (recorded), not live: this pack asks no model.\n");
@@ -117,7 +152,6 @@ impl Console {
     pub fn show(&self, text: &str) {
         let mut bytes = b"\x1b[2J\x1b[H".to_vec();
         for line in text.lines() {
-            let line: String = line.chars().take(COLS - 1).collect();
             bytes.extend_from_slice(line.as_bytes());
             bytes.extend_from_slice(b"\r\n");
         }
@@ -155,7 +189,11 @@ mod tests {
     #[test]
     fn the_console_says_replay_names_the_scene_in_play_and_keeps_only_the_newest_relay_lines() {
         let relay: Vec<String> = (0..10).map(|n| format!("relay line {n}")).collect();
-        let text = paint(&[row(9, Status::Matched), row(15, Status::Playing)], &relay);
+        let text = paint(
+            "rustain try --room",
+            &[row(9, Status::Matched), row(15, Status::Playing)],
+            &relay,
+        );
         assert!(text.contains("REPLAY: recorded replies"));
         assert!(text.contains("  9  scene-9") && text.contains("matched"));
         assert!(text.contains("Now, scene 15: do it") && text.contains("Look for: see it"));
@@ -168,8 +206,34 @@ mod tests {
     }
 
     #[test]
+    fn a_long_instruction_reaches_the_screen_whole_and_wrapped() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir(dir.path().join("m")).expect("m");
+        let console = Console::open(dir.path()).expect("console");
+        let mut playing = row(15, Status::Playing);
+        playing.now = "In a second window, start the design instance and pair it with dev. \
+            Pearl turns rooms on. Kira says one line, then invites design to auth-flow from \
+            the Members block. Pearl reads the invite and accepts, then opens the room."
+            .into();
+        playing.look = "Pearl's writer starts with rooms off. After she accepts, her room opens \
+            on a catch-up card. Kira's room then shows 4 members, you created it."
+            .into();
+        console.show(&paint("rustain try --room", &[playing], &[]));
+        let shown = console
+            .text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(shown.contains("then opens the room."), "{shown}");
+        assert!(
+            shown.contains("shows 4 members, you created it."),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn a_console_with_nothing_in_play_has_no_now_line() {
-        let text = paint(&[row(9, Status::Waiting)], &[]);
+        let text = paint("rustain try --room", &[row(9, Status::Waiting)], &[]);
         assert!(!text.contains("Now, scene"));
     }
 }

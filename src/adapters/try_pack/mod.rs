@@ -31,6 +31,7 @@ mod playbook;
 mod provider;
 mod render;
 mod room_catalog;
+mod room_states;
 mod run;
 mod strict;
 mod validate;
@@ -41,6 +42,8 @@ mod child;
 mod mirror;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod pty;
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+mod room_binding;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
 mod room_console;
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
@@ -78,6 +81,7 @@ pub use room_catalog::{
     EMBEDDED_ROOM_SCENES, ROOM_SCENE_EXAMPLE_V2, ROOM_SCENE_SCHEMA_V2, RoomCatalog, RoomPlan,
     RoomTryError, try_room,
 };
+pub use room_states::{ALL as ROOM_STATES, RoomState, panel as room_states_panel};
 pub use run::{
     ConfigSeed, OwnedRun, ProviderEnv, RefusalSink, RunRefusal, RunSpec, SeedFile, StartStep,
 };
@@ -116,11 +120,11 @@ pub async fn try_room_run(scene: Option<u8>) -> i32 {
         warn(&format!("{error}. Nothing was started."));
         return 2;
     }
-    room_replay(scene).await
+    room_replay(scene, None).await
 }
 
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
-async fn room_replay(scene: Option<u8>) -> i32 {
+async fn room_replay(scene: Option<u8>, state: Option<RoomState>) -> i32 {
     use std::io::IsTerminal as _;
     if !(std::io::stdin().is_terminal()
         || std::io::stdout().is_terminal()
@@ -140,6 +144,7 @@ async fn room_replay(scene: Option<u8>) -> i32 {
     let options = room_player::RoomReplayOptions {
         binary,
         scene,
+        state,
         runtime_root: None,
         watch_bound: std::time::Duration::from_secs(900),
     };
@@ -165,10 +170,74 @@ async fn room_replay(scene: Option<u8>) -> i32 {
 }
 
 #[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
-async fn room_replay(scene: Option<u8>) -> i32 {
-    let _ = scene;
+async fn room_replay(scene: Option<u8>, state: Option<RoomState>) -> i32 {
+    let _ = (scene, state);
     warn(&RunRefusal::Unsupported.statement());
     2
+}
+
+/// Run `rustain try --room --states`: the panel, then the state its key names. The panel only
+/// starts a state and judges nothing; the exit code is that of the replay.
+pub async fn try_room_states() -> i32 {
+    states_replay().await
+}
+
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+async fn states_replay() -> i32 {
+    use std::io::IsTerminal as _;
+    if !std::io::stdin().is_terminal() {
+        warn(
+            "rustain try --room --states needs a terminal: it shows the four states and starts \
+             the one whose key (1 to 4) you press. Nothing was started.",
+        );
+        return 2;
+    }
+    say(room_states::panel().trim_end_matches('\n'));
+    match read_state_key() {
+        Some(state) => room_replay(None, Some(state)).await,
+        None => {
+            say("Nothing was started.");
+            0
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "relay-server", feature = "p2p")))]
+async fn states_replay() -> i32 {
+    warn(&RunRefusal::Unsupported.statement());
+    2
+}
+
+/// One key from the terminal, without a line: `1` to `4` name a state; `q`, Ctrl-D or a closed
+/// terminal leave. Any other key is asked again. The terminal's modes are put back.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+fn read_state_key() -> Option<RoomState> {
+    // SAFETY: plain termios calls on standard input, whose state is saved and restored.
+    unsafe {
+        let mut saved: libc::termios = std::mem::zeroed();
+        let raw = libc::tcgetattr(0, &mut saved) == 0;
+        if raw {
+            let mut cbreak = saved;
+            cbreak.c_lflag &= !(libc::ICANON | libc::ECHO);
+            cbreak.c_cc[libc::VMIN] = 1;
+            cbreak.c_cc[libc::VTIME] = 0;
+            libc::tcsetattr(0, libc::TCSANOW, &cbreak);
+        }
+        let chosen = loop {
+            let mut byte = 0_u8;
+            let count = libc::read(0, (&mut byte as *mut u8).cast(), 1);
+            if count <= 0 || byte == b'q' || byte == 4 {
+                break None;
+            }
+            if let Some(state) = RoomState::from_key(byte) {
+                break Some(state);
+            }
+        };
+        if raw {
+            libc::tcsetattr(0, libc::TCSANOW, &saved);
+        }
+        chosen
+    }
 }
 
 /// What is said when nobody could open the windows the room run waits for.

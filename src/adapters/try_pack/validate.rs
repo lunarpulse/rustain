@@ -21,6 +21,8 @@ use super::model::{
 use super::provider::CONVERSATION_TOOL;
 
 const MAX_STEPS: usize = 64;
+/// The room pack's scenes are longer: they are whole journeys of several operators.
+const MAX_ROOM_STEPS: usize = 128;
 const MAX_TURNS: usize = 32;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_PLAYBOOK_BYTES: usize = 600;
@@ -119,6 +121,7 @@ pub fn validate_scene(scene: &Scene) -> Vec<Issue> {
         &scene.requires,
         &scene.playbook,
         scene.steps.len(),
+        MAX_STEPS,
     );
 
     let mut bindings: HashMap<&str, Binding<Actor>> = HashMap::new();
@@ -147,6 +150,7 @@ fn check_header(
     requires: &[u8],
     playbook: &Playbook,
     steps: usize,
+    max_steps: usize,
 ) {
     if id > MAX_SCENE_ID {
         issues.push(Issue::new(
@@ -161,10 +165,10 @@ fn check_header(
     if steps == 0 {
         issues.push(Issue::new("steps", "a scene needs at least one step"));
     }
-    if steps > MAX_STEPS {
+    if steps > max_steps {
         issues.push(Issue::new(
             "steps",
-            format!("{steps} steps; at most {MAX_STEPS}"),
+            format!("{steps} steps; at most {max_steps}"),
         ));
     }
 }
@@ -760,6 +764,7 @@ pub fn validate_room_scene(scene: &RoomScene) -> Vec<Issue> {
         &scene.requires,
         &scene.playbook,
         scene.steps.len(),
+        MAX_ROOM_STEPS,
     );
 
     let mut bindings: HashMap<&str, Binding<RoomActor>> = HashMap::new();

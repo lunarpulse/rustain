@@ -54,6 +54,7 @@ use crate::adapters::tui::keymap::{CommandId, Context, Host, Key};
 use crate::adapters::tui::notification_log::LogFacts;
 use crate::adapters::tui::pair_ui;
 use crate::adapters::tui::presentation::Surface;
+use crate::adapters::tui::room_door::Ask;
 use crate::adapters::tui::state::TuiState;
 
 /// The descriptor number the child's end of the port has. Fixed so that the child needs no
@@ -113,6 +114,10 @@ pub struct Decision {
     /// (an invite's limit), and no answer is armed until it is closed.
     #[serde(default)]
     pub typing: bool,
+    /// A pairing card's three words and nothing else: the comparison both panes must agree
+    /// on before either is answered.
+    #[serde(default)]
+    pub words: Option<String>,
 }
 
 /// What `current` says.
@@ -321,6 +326,7 @@ pub fn pair_decision(
         armed,
         answers,
         typing: false,
+        words: Some(words),
     }
 }
 
@@ -510,6 +516,7 @@ fn kind_name(kind: DecisionKind) -> &'static str {
         DecisionKind::PeerMessage => "peer_message",
         DecisionKind::RoomsOn => "rooms_on",
         DecisionKind::RoomInvite => "room_invite",
+        DecisionKind::RoomLeave => "room_leave",
         _ => "other",
     }
 }
@@ -532,6 +539,11 @@ fn answers_of(item: &DecisionItem) -> Vec<Answer> {
             &[Answer::Yes, Answer::No]
         }
         (DecisionKind::RoomsOn, _) => &[Answer::Yes, Answer::No],
+        // A creator's leave offers its `y` only once a successor, or none, is chosen.
+        (DecisionKind::RoomLeave, DecisionSubject::RoomConfirm(payload)) => match &payload.ask {
+            Ask::LeaveForGood(succession) if succession.chosen.is_none() => &[Answer::No],
+            _ => &[Answer::Yes, Answer::No],
+        },
         // An accept is offered only once nothing blocks it and the operator's own limit is
         // set; a decline is always there until the answer is on its way.
         (DecisionKind::RoomInvite, DecisionSubject::RoomInvite(payload)) => {
@@ -571,8 +583,12 @@ fn command_of(kind: DecisionKind, answer: Answer) -> Option<CommandId> {
             Answer::Yes,
         ) => CommandId::Card(CardCmd::Yes),
         (DecisionKind::Consent, Answer::Always) => CommandId::Card(CardCmd::Always),
-        (DecisionKind::RoomsOn, Answer::Yes) => CommandId::Room(RoomCmd::Confirm),
-        (DecisionKind::RoomsOn, Answer::No) => CommandId::Room(RoomCmd::Keep),
+        (DecisionKind::RoomsOn | DecisionKind::RoomLeave, Answer::Yes) => {
+            CommandId::Room(RoomCmd::Confirm)
+        }
+        (DecisionKind::RoomsOn | DecisionKind::RoomLeave, Answer::No) => {
+            CommandId::Room(RoomCmd::Keep)
+        }
         (DecisionKind::RoomInvite, Answer::Yes) => CommandId::Room(RoomCmd::Accept),
         (DecisionKind::RoomInvite, Answer::No) => CommandId::Room(RoomCmd::Decline),
         (
@@ -637,6 +653,7 @@ pub fn tui_offer(state: &TuiState, facts: &LogFacts) -> (Option<Decision>, usize
                 armed: ready && *kind != DecisionKind::Pair,
                 answers,
                 typing: in_front && typing,
+                words: None,
             }
         }
     };
@@ -893,6 +910,7 @@ mod tests {
             armed: true,
             answers: vec![Answer::Yes, Answer::No],
             typing: false,
+            words: None,
         };
         let pair = offer(true);
         let for_pair = decide(&judge, &pair, Answer::Yes);
@@ -1064,7 +1082,8 @@ mod tests {
     #[test]
     fn an_answer_is_the_key_of_the_cards_own_registry_row_and_only_if_it_has_one() {
         use DecisionKind::{
-            Budget, Consent, Pair, PeerMessage, Permission, RoomInvite, RoomsOn, ServerPermission,
+            Budget, Consent, Pair, PeerMessage, Permission, RoomInvite, RoomLeave, RoomsOn,
+            ServerPermission,
         };
         let pressed = |kind, answer| char_of(key_for(kind, answer));
         assert_eq!(pressed(Permission, Answer::Yes), Some('y'));
@@ -1086,6 +1105,8 @@ mod tests {
         assert_eq!(pressed(RoomInvite, Answer::Yes), Some('y'));
         assert_eq!(pressed(RoomInvite, Answer::No), Some('n'));
         assert_eq!(pressed(RoomInvite, Answer::Always), None);
+        assert_eq!(pressed(RoomLeave, Answer::Yes), Some('y'));
+        assert_eq!(pressed(RoomLeave, Answer::No), Some('n'));
         // The card has no row for it, so it is not offered and nothing is pressed.
         assert_eq!(pressed(Consent, Answer::Session), None);
         assert_eq!(pressed(Pair, Answer::Always), None);

@@ -19,6 +19,10 @@ pub(super) struct InvitePicker {
     pub peers: Option<Vec<PairedPeer>>,
     pub picked: Vec<bool>,
     pub cursor: usize,
+    /// How many agents are paired with this host, whoever is in the room already.
+    pub paired: usize,
+    /// Why the host would not list them.
+    pub error: Option<String>,
 }
 
 impl InvitePicker {
@@ -33,6 +37,8 @@ impl InvitePicker {
             .collect();
         self.picked = peers.iter().map(|peer| kept.contains(&peer.peer)).collect();
         self.cursor = self.cursor.min(peers.len().saturating_sub(1));
+        self.paired = listed.len();
+        self.error = None;
         self.peers = Some(peers);
     }
 
@@ -46,14 +52,30 @@ impl InvitePicker {
             .collect()
     }
 
+    /// The row of [`Self::rows`] that holds the cursor: what the viewport follows.
+    pub(super) fn focus_row(&self) -> usize {
+        match &self.peers {
+            Some(peers) if !peers.is_empty() => 1 + self.cursor.min(peers.len() - 1),
+            _ => 0,
+        }
+    }
+
     /// The rows the members block shows under its own rows.
     pub(super) fn rows(&self, keys: &KeyHints) -> Vec<String> {
         let mut rows =
             vec!["Invite agents paired with you (an invite expires after 24 hours):".to_owned()];
         match &self.peers {
-            None => rows.push("Looking for paired agents...".to_owned()),
+            None => match &self.error {
+                Some(why) => rows.push(format!("Could not list the paired agents: {why}")),
+                None => rows.push("Looking for paired agents...".to_owned()),
+            },
+            Some(peers) if peers.is_empty() && self.paired == 0 => {
+                rows.push("No agent is paired with you yet.".to_owned());
+            }
             Some(peers) if peers.is_empty() => {
-                rows.push("No other agent is paired with you.".to_owned());
+                rows.push(
+                    "Every agent paired with you is already in this room or invited.".to_owned(),
+                );
             }
             Some(peers) => {
                 for (index, peer) in peers.iter().enumerate() {
@@ -69,6 +91,14 @@ impl InvitePicker {
                     ));
                 }
             }
+        }
+        if self.error.is_some() {
+            rows.push(format!(
+                "{} Try again  [{}] Close",
+                keys.rail(RoomCmd::Invite),
+                keys.label_at(RoomCmd::Close, 1),
+            ));
+            return rows;
         }
         rows.push(format!(
             "{} Pick  {} Invite  [{}] Close",
@@ -107,6 +137,13 @@ impl RoomDoor {
         let count = picker.peers.as_ref().map_or(0, Vec::len);
         match cmd {
             RoomCmd::Close => self.picker = None,
+            // After a refused list the same key asks again.
+            RoomCmd::Invite | RoomCmd::Char('i') if picker.error.is_some() => {
+                picker.error = None;
+                self.outbox.push(ClientFrame::RoomInvite {
+                    action: InviteAction::ListInvitable,
+                });
+            }
             RoomCmd::Up => picker.cursor = picker.cursor.saturating_sub(1),
             RoomCmd::Down => picker.cursor = (picker.cursor + 1).min(count.saturating_sub(1)),
             RoomCmd::Toggle => {

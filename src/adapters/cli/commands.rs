@@ -197,7 +197,7 @@ pub fn cli_command() -> clap::Command {
     )
     .mut_subcommand("try", |command| {
         let others = |own: &'static str| {
-            ["room", "scene", "playbook", TRY_PANE, TRY_HQ, TRY_SRV, TRY_MODE]
+            ["room", "scene", "playbook", "states", TRY_PANE, TRY_HQ, TRY_SRV, TRY_MODE]
                 .into_iter()
                 .filter(move |id| *id != own)
                 .collect::<Vec<_>>()
@@ -639,6 +639,10 @@ pub enum Command {
     /// names (`try --pane dev`, `--pane test`, `--pane docs`, `--pane console`; design opens
     /// at scene 15). `--scene N` plays that scene and the scenes it needs first.
     ///
+    /// `try --room --states` shows the four states of a room that outlives its creator (a
+    /// co-operator acting, unattended, a successor, an archive) and replays the one whose key
+    /// you press, in the same windows. It only starts a state and judges nothing.
+    ///
     /// `try --room --playbook` prints what each room scene asks you to do by hand, what you
     /// should see and what it proves, then exits. It starts nothing and needs no key,
     /// network or terminal multiplexer.
@@ -652,6 +656,9 @@ pub enum Command {
         /// Print the playbook page and exit instead of replaying
         #[arg(long, requires = "room")]
         playbook: bool,
+        /// Show the four room states and replay the one whose key (1 to 4) you press
+        #[arg(long, requires = "room", conflicts_with_all = ["scene", "playbook"])]
+        states: bool,
     },
 }
 

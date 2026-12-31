@@ -98,7 +98,7 @@ const ALLOWLIST: &[Allow] = &[
     ("src/domain/services/approval_presentation.rs", &["… more not shown — [r] Review first"], OWNER_PERMANENT, "domain `MORE_MARKER` (TM-09 T5), truth-checked by the card tests against the `r` row"),
     ("src/domain/services/team_policy.rs", &["Standing trust is granted from a sender's consent card ([a] Always allow)"], OWNER_PERMANENT, "standing-trust doctrine text, truth-checked against the consent card"),
     // the printed room playbook names keys in words; `k13_rooms` checks every word against the room rows
-    ("src/adapters/try_pack/model.rs", &["Shift+Tab", "^X Enter", "^X j", "^X o", "[t] Turn on", "[n] New room", "[m] Members", "[i] Invite", "[l] Limit", "[r] Say", "[u] Share this summary"], OWNER_PERMANENT, "the room playbook's `ROOM_KEYS` words: a printed page, not a key handler; `k13_rooms` pins each word to its registry row"),
+    ("src/adapters/try_pack/model.rs", &["Shift+Tab", "^X Enter", "^X j", "^X o", "[t] Turn on", "[n] New room", "[m] Members", "[i] Invite", "[l] Limit", "[r] Say", "[o] Co-operator", "[L] Leave", "[u] Share this summary"], OWNER_PERMANENT, "the room playbook's `ROOM_KEYS` words: a printed page, not a key handler; `k13_rooms` pins each word to its registry row"),
     // `Tab` here is a browser-style tab (P2 matches the word), not a key
     ("src/infrastructure/runtime/event_loop.rs", &["Tab save timed out"], OWNER_PERMANENT, "a tab warning, not a key"),
     ("src/adapters/cli/peer/rows.rs", &["         Awaiting your decision.  [y] Confirm and pin", "         Awaiting your decision.  [y] Update the address"], OWNER_PERMANENT, "shared CLI/TUI peer-add card copy: `cli` may not import `tui` (adapter ratchet); the keys are truth-checked against the Confirm rows by K11"),

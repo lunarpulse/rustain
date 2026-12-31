@@ -1536,6 +1536,7 @@ mod tests {
             armed: true,
             answers: vec![Answer::Yes, Answer::No],
             typing: false,
+            words: None,
         });
         assert_eq!(text_allowed(&state), Err("permission".to_owned()));
     }

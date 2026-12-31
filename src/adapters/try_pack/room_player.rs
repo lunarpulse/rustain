@@ -32,8 +32,10 @@ use super::model::{
 use super::playbook;
 use super::provider::{Responder, scripts_for_room};
 use super::pty::{Pane, PaneSize, PaneSpec, Panes};
+use super::room_binding::{Bound, Standing, judge_binding, model_turns, pairing_words_agree};
 use super::room_catalog::{RoomCatalog, RoomPlan};
-use super::room_console::{CONSOLE, Console, Row, Status, paint};
+use super::room_console::{Console, Row, Status, paint};
+use super::room_states::{self, Act, RoomState};
 use super::run::{
     ConfigSeed, OwnedRun, ProviderEnv, RefusalSink, RunSpec, SeedFile, Stop, StopSignal,
     provider_environment,
@@ -55,7 +57,7 @@ const PAIR_BOUND_MS: u64 = 60_000;
 const CHILDLESS_TOOLS: [&str; 4] = ["converse_with_peer", "Read", "Write", "Edit"];
 /// The card kinds whose digest changes while the operator works in them (the limit of an invite
 /// shows on the card), so a decision on one binds to the card's kind and identity.
-const LIVE_CARDS: [&str; 2] = ["room_invite", "rooms_on"];
+const LIVE_CARDS: [&str; 3] = ["room_invite", "rooms_on", "room_leave"];
 
 /// Who each actor is on a screen: operator, agent and domain as its user configuration
 /// declares them.
@@ -91,6 +93,8 @@ pub fn room_key_bytes(name: &str) -> Option<&'static [u8]> {
         "room_members" => b"m",
         "room_say" => b"r",
         "member_invite" => b"i",
+        "member_coop" => b"o",
+        "room_leave" => b"L",
         "invite_limit" => b"l",
         "share_summary" => b"u",
         _ => return None,
@@ -190,6 +194,8 @@ pub struct RoomReplayOptions {
     pub binary: PathBuf,
     /// The scene to play with the scenes it needs first; `None` is the whole pack.
     pub scene: Option<u8>,
+    /// Play one of the four states of story 28.8 instead: scene 9, then the state.
+    pub state: Option<RoomState>,
     /// Where the run's directory is made; `None` is the host's runtime directory.
     pub runtime_root: Option<PathBuf>,
     /// How long the run waits for each window to be open.
@@ -205,13 +211,6 @@ enum Fail {
 
 type Done = Result<(), Fail>;
 
-/// A decision the scene awaited: the pane that showed it and what it showed.
-#[derive(Debug, Clone)]
-struct Bound {
-    pane: String,
-    decision: Decision,
-}
-
 /// Play the room pack. `Err` is a refusal before anything was started; `Ok` is what happened,
 /// which holds only if the ledger does.
 ///
@@ -223,7 +222,7 @@ pub async fn replay_room(options: RoomReplayOptions) -> Result<RunLedger, String
     let catalog =
         RoomCatalog::embedded().map_err(|error| format!("{error}. Nothing was started."))?;
     let plan = catalog
-        .plan(options.scene)
+        .plan(options.state.map_or(options.scene, |_| Some(9)))
         .map_err(|error| format!("{error}. Nothing was started."))?;
     refuse_unplayable(&plan)?;
     if !crate::adapters::run_port::descriptor_free() {
@@ -308,13 +307,20 @@ pub async fn replay_room(options: RoomReplayOptions) -> Result<RunLedger, String
             panes: &mut panes,
             responder: &responder,
             console: &console,
-            rows: console_rows(&plan),
+            title: if options.state.is_some() {
+                "rustain try --room --states"
+            } else {
+                "rustain try --room"
+            },
+            painted_relay: std::cell::Cell::new(0),
+            rows: console_rows(&plan, options.state),
             relay: relay_lines,
             relay_mark: 0,
             binary: options.binary.clone(),
             started: Vec::new(),
             pairs: 0,
             decisions: BTreeMap::new(),
+            invites: BTreeMap::new(),
             last_open: BTreeMap::new(),
             ledger: &mut ledger,
         };
@@ -334,13 +340,22 @@ pub async fn replay_room(options: RoomReplayOptions) -> Result<RunLedger, String
 }
 
 /// The console's rows for a plan: every scene waiting, with who to watch.
-fn console_rows(plan: &RoomPlan<'_>) -> Vec<Row> {
+fn console_rows(plan: &RoomPlan<'_>, state: Option<RoomState>) -> Vec<Row> {
     let first = plan
         .scenes()
         .first()
         .map(|scene| actors_of(scene))
         .unwrap_or_default();
-    plan.scenes()
+    let state_row = state.map(|state| Row {
+        id: state.scene_id(),
+        name: state.slug().to_owned(),
+        status: Status::Waiting,
+        watch: state.watch().to_owned(),
+        now: state.proves().to_owned(),
+        look: state.look().to_owned(),
+    });
+    let rows = plan
+        .scenes()
         .iter()
         .map(|scene| {
             let named = actors_of(scene);
@@ -368,7 +383,15 @@ fn console_rows(plan: &RoomPlan<'_>) -> Vec<Row> {
                 look: scene.playbook.expect.clone(),
             }
         })
-        .collect()
+        .collect::<Vec<Row>>();
+    rows.into_iter().chain(state_row).collect()
+}
+
+/// How a scene ended, for the loop.
+enum Settled {
+    Held,
+    NotHeld,
+    Ended(String),
 }
 
 /// Everything a room replay holds while it plays.
@@ -377,6 +400,9 @@ struct RoomPlayer<'a> {
     panes: &'a mut Panes,
     responder: &'a Responder,
     console: &'a Console,
+    title: &'static str,
+    /// Where the relay's log stood when the console was last painted.
+    painted_relay: std::cell::Cell<usize>,
     rows: Vec<Row>,
     relay: Arc<Mutex<RelayLog>>,
     relay_mark: usize,
@@ -386,6 +412,8 @@ struct RoomPlayer<'a> {
     /// How many pairings were made: each pairing's `rustain pair` terminal has its own name.
     pairs: usize,
     decisions: BTreeMap<String, Bound>,
+    /// The invite each writer was shown, by identity: a later sight must be the same one.
+    invites: BTreeMap<String, String>,
     last_open: BTreeMap<String, Instant>,
     ledger: &'a mut RunLedger,
 }
@@ -419,52 +447,178 @@ impl RoomPlayer<'_> {
             self.repaint();
             let mut done = 0;
             let result = self.scene(scene, options, &mut done).await;
-            self.decisions.clear();
-            let (outcome, ended) = match result {
-                Ok(()) => (SceneOutcome::Held, None),
-                Err(Fail::Step(reason)) => (
-                    SceneOutcome::DidNotHold(format!(
-                        "Step {} of {}: {reason}",
-                        done + 1,
-                        scene.steps.len()
-                    )),
-                    None,
-                ),
-                Err(Fail::Stopped(reason)) => (
-                    SceneOutcome::DidNotHold(format!(
-                        "Step {} of {}: the run ended: {reason}",
-                        done + 1,
-                        scene.steps.len()
-                    )),
-                    Some(reason),
-                ),
-            };
-            self.rows[index].status = if outcome == SceneOutcome::Held {
-                Status::Matched
-            } else {
-                Status::Differs
-            };
+            let row = (scene.id, scene.scene.clone(), scene.playbook.proves.clone());
+            match self.settle(index, row, result, done, scene.steps.len()) {
+                Settled::Held => {}
+                Settled::NotHeld => return Ok(()),
+                Settled::Ended(reason) => return Err(reason),
+            }
+        }
+        if let Some(state) = options.state {
+            let index = plan.scenes().len();
+            self.rows[index].status = Status::Playing;
             self.repaint();
-            let row = SceneRow {
-                id: scene.id,
-                name: scene.scene.clone(),
-                proves: scene.playbook.proves.clone(),
-                outcome: outcome.clone(),
-                steps: done,
-            };
-            say(&row.line());
-            if let SceneOutcome::DidNotHold(reason) = &outcome {
-                end_provider(self.responder, reason);
-            }
-            self.ledger.scene(row);
-            if let Some(reason) = ended {
+            let acts = room_states::acts(state);
+            let mut done = 0;
+            let result = self.acts(&acts, &mut done).await;
+            let row = (
+                state.scene_id(),
+                state.slug().to_owned(),
+                state.proves().to_owned(),
+            );
+            if let Settled::Ended(reason) = self.settle(index, row, result, done, acts.len()) {
                 return Err(reason);
-            }
-            if outcome != SceneOutcome::Held {
-                return Ok(());
             }
         }
         Ok(())
+    }
+
+    /// Say how a scene (or a state) ended, on the console, in the ledger and on standard
+    /// output; a scene that did not hold ends the provider.
+    fn settle(
+        &mut self,
+        index: usize,
+        (id, name, proves): (u8, String, String),
+        result: Done,
+        done: usize,
+        total: usize,
+    ) -> Settled {
+        self.decisions.clear();
+        // These journeys ask no model: a scene that held but asked one did not hold what it
+        // claims (nothing reaches an agent from a room that nobody named it in).
+        let result = match result {
+            Ok(()) if model_turns(&self.responder.seen()) > 0 => Err(Fail::Step(
+                "a model was asked for a turn; these scenes ask none".to_owned(),
+            )),
+            other => other,
+        };
+        let (outcome, ended) = match result {
+            Ok(()) => (SceneOutcome::Held, None),
+            Err(Fail::Step(reason)) => (
+                SceneOutcome::DidNotHold(format!("Step {} of {total}: {reason}", done + 1)),
+                None,
+            ),
+            Err(Fail::Stopped(reason)) => (
+                SceneOutcome::DidNotHold(format!(
+                    "Step {} of {total}: the run ended: {reason}",
+                    done + 1
+                )),
+                Some(reason),
+            ),
+        };
+        self.rows[index].status = if outcome == SceneOutcome::Held {
+            Status::Matched
+        } else {
+            Status::Differs
+        };
+        self.repaint();
+        let row = SceneRow {
+            id,
+            name,
+            proves,
+            outcome: outcome.clone(),
+            steps: done,
+        };
+        say(&row.line());
+        if let SceneOutcome::DidNotHold(reason) = &outcome {
+            end_provider(self.responder, reason);
+        }
+        self.ledger.scene(row);
+        match (ended, outcome) {
+            (Some(reason), _) => Settled::Ended(reason),
+            (None, SceneOutcome::Held) => Settled::Held,
+            (None, SceneOutcome::DidNotHold(_)) => Settled::NotHeld,
+        }
+    }
+
+    /// Perform the acts of a state, in order.
+    async fn acts(&mut self, acts: &[Act], done: &mut usize) -> Done {
+        for act in acts {
+            self.act(act).await?;
+            *done += 1;
+            self.repaint();
+        }
+        Ok(())
+    }
+
+    async fn act(&mut self, act: &Act) -> Done {
+        match *act {
+            Act::Key(actor, key) => {
+                let bytes = room_key_bytes(key)
+                    .ok_or_else(|| Fail::Step("a key the room replay does not know".into()))?;
+                self.wait_for_a_room_card_to_take_keys(actor).await?;
+                self.type_into(actor, bytes)
+            }
+            Act::Sees(actor, text, ms) => {
+                let wanted = squeezed(text);
+                let side = Self::side_of(actor)?;
+                self.until(&format!("`{text}` on {actor}"), ms, |me| {
+                    me.side_text(side).contains(&wanted).then_some(())
+                })
+                .await
+            }
+            Act::Fresh(actor, text, ms, members) => self.fresh(actor, text, ms, members).await,
+            Act::Card(actor, kind) => {
+                let found = self.await_card(actor, kind, 10_000).await?;
+                self.decisions.insert(actor.to_owned(), found);
+                Ok(())
+            }
+            Act::Decide(actor, choice) => self.decide(actor, choice).await,
+            Act::Stop(actor) => self
+                .run
+                .stop_actor(actor)
+                .map_err(|refusal| Fail::Step(refusal.statement())),
+        }
+    }
+
+    fn side_of(actor: &str) -> Result<RoomSide, Fail> {
+        match actor {
+            "dev" => Ok(RoomSide::Dev),
+            "test" => Ok(RoomSide::Test),
+            "docs" => Ok(RoomSide::Docs),
+            "design" => Ok(RoomSide::Design),
+            _ => Err(Fail::Step(format!(
+                "{actor} is not an actor of the room pack"
+            ))),
+        }
+    }
+
+    /// Wait `ms` milliseconds, looking at the run's own end every beat.
+    async fn pause(&mut self, ms: u64) -> Done {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            if let Some(reason) = self.stop_reason().await {
+                return Err(Fail::Stopped(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// A band that is not pushed is read from a fresh door, as a person reads it: close the
+    /// door, open it, and look, again and again until `text` is there or `ms` has passed.
+    async fn fresh(&mut self, actor: &str, text: &str, ms: u64, members: bool) -> Done {
+        let wanted = squeezed(text);
+        let side = Self::side_of(actor)?;
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.type_into(actor, b"\x1b")?;
+            self.pause(600).await?;
+            self.type_into(actor, b"\x18o")?;
+            self.pause(1_200).await?;
+            if members && !self.side_text(side).contains("MEMBERS") {
+                self.type_into(actor, b"m")?;
+                self.pause(500).await?;
+            }
+            if self.side_text(side).contains(&wanted) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Fail::Step(format!(
+                    "`{text}` on {actor} did not happen within {ms} ms"
+                )));
+            }
+            self.pause(1_500).await?;
+        }
     }
 
     fn reason(fail: Fail) -> String {
@@ -475,9 +629,10 @@ impl RoomPlayer<'_> {
 
     fn repaint(&self) {
         let relay = self.relay.lock();
+        self.painted_relay.set(relay.mark());
         let lines: Vec<String> = relay.since(0).cloned().collect();
         drop(relay);
-        self.console.show(&paint(&self.rows, &lines));
+        self.console.show(&paint(self.title, &self.rows, &lines));
     }
 
     /// One scene: start and pair the actors it names that are not up yet, then its steps.
@@ -589,6 +744,11 @@ impl RoomPlayer<'_> {
 
     /// Whether the run should end now, looking for at most one beat.
     async fn stop_reason(&mut self) -> Option<String> {
+        // A line the relay reports while a step waits is on the console now, not at the next
+        // step.
+        if self.relay.lock().mark() != self.painted_relay.get() {
+            self.repaint();
+        }
         if let Some(stop) = self.responder.stopped() {
             return Some(format!("the scripted provider stopped: {stop}"));
         }
@@ -650,6 +810,7 @@ impl RoomPlayer<'_> {
         self.type_into(actor, format!("\x1b[200~{link}\x1b[201~").as_bytes())?;
         let theirs = self.await_card(actor, "pair", PAIR_BOUND_MS).await?;
         let ours = self.await_card(&name, "pair", PAIR_BOUND_MS).await?;
+        pairing_words_agree(&theirs.decision, &ours.decision).map_err(Fail::Step)?;
         self.decisions.insert("pair_theirs".to_owned(), theirs);
         self.decisions.insert("pair_ours".to_owned(), ours);
         self.decide("pair_theirs", RoomChoice::Confirm).await?;
@@ -731,7 +892,7 @@ impl RoomPlayer<'_> {
                             .filter(char::is_ascii)
                             .collect();
                         let tail: String =
-                            screen[screen.len().saturating_sub(240)..].iter().collect();
+                            screen[screen.len().saturating_sub(900)..].iter().collect();
                         Err(Fail::Step(format!(
                             "{reason}; the screen ended with: {}",
                             squeezed(&tail)
@@ -765,32 +926,35 @@ impl RoomPlayer<'_> {
         self.until(&format!("a {kind} card on {pane}"), timeout_ms, |me| {
             let client = me.panes.get(&pane)?.port()?.clone();
             let state = client.current().ok()?;
-            match state.decision {
-                // A room's card counts once it is in front and its 500 ms have passed
-                // (`armed`): the queue may be showing its list, which a person opens first.
-                Some(card)
-                    if card.kind == kind
-                        && !card.answers.is_empty()
-                        && (card.armed || !LIVE_CARDS.contains(&kind.as_str())) =>
-                {
-                    Some(Bound {
-                        pane: pane.clone(),
-                        decision: card,
-                    })
+            let Some(card) = state.decision.clone() else {
+                if state.queued > 0 {
+                    me.open_queue(&pane);
                 }
-                Some(card) => {
-                    if card.kind == kind {
-                        me.open_queue(&pane);
-                    }
-                    None
+                return None;
+            };
+            // A room's card counts once it is in front and its 500 ms have passed (`armed`):
+            // the queue may be showing its list, which a person opens first.
+            let ready = card.kind == kind
+                && !card.answers.is_empty()
+                && (card.armed || !LIVE_CARDS.contains(&kind.as_str()));
+            if !ready {
+                if card.kind == kind {
+                    me.open_queue(&pane);
                 }
-                None => {
-                    if state.queued > 0 {
-                        me.open_queue(&pane);
+                return None;
+            }
+            let bound = Bound::observe(&pane, &state)?;
+            // A second sight of an invite the scene already observed is the same invite (its
+            // limit was set meanwhile), never another one.
+            if kind == "room_invite" {
+                match me.invites.get(&pane) {
+                    Some(first) if *first != bound.decision.id => return None,
+                    _ => {
+                        me.invites.insert(pane.clone(), bound.decision.id.clone());
                     }
-                    None
                 }
             }
+            Some(bound)
         })
         .await
     }
@@ -849,7 +1013,17 @@ impl RoomPlayer<'_> {
                 .current()
                 .map_err(|error| Fail::Step(format!("{pane} did not answer: {error}")))?;
             match state.decision {
-                Some(card) if !card.typing => {
+                // The card's own field is open, and the card is the invite this writer was
+                // shown: the text goes to that field.
+                Some(card) if card.typing => {
+                    return match self.invites.get(pane) {
+                        Some(seen) if *seen != card.id => Err(Fail::Step(format!(
+                            "the field open on {pane} is not the invite that was awaited"
+                        ))),
+                        _ => Ok(()),
+                    };
+                }
+                Some(card) => {
                     if Instant::now() >= deadline {
                         return Err(Fail::Step(format!(
                             "text was typed into {pane} over a {} card",
@@ -860,14 +1034,14 @@ impl RoomPlayer<'_> {
                         return Err(Fail::Stopped(reason));
                     }
                 }
-                _ => return Ok(()),
+                None => return Ok(()),
             }
         }
     }
 
     /// A room's card takes no key in its first 500 ms: a person's key before then is dropped,
-    /// so a person waits. So does the replay, within [`FIELD_BOUND`]; after that the key is
-    /// sent anyway and the scene's next wait says what became of it.
+    /// so a person waits. So does the replay, within [`FIELD_BOUND`]; a card that still takes
+    /// none then fails the step, and no key is sent.
     async fn wait_for_a_room_card_to_take_keys(&mut self, pane: &str) -> Done {
         let Some(client) = self.panes.get(pane).and_then(|pane| pane.port()).cloned() else {
             return Ok(());
@@ -879,11 +1053,14 @@ impl RoomPlayer<'_> {
                 .map_err(|error| Fail::Step(format!("{pane} did not answer: {error}")))?;
             match state.decision {
                 Some(card)
-                    if LIVE_CARDS.contains(&card.kind.as_str())
-                        && !card.armed
-                        && !card.typing
-                        && Instant::now() < deadline =>
+                    if LIVE_CARDS.contains(&card.kind.as_str()) && !card.armed && !card.typing =>
                 {
+                    if Instant::now() >= deadline {
+                        return Err(Fail::Step(format!(
+                            "the {} card on {pane} never took keys",
+                            card.kind
+                        )));
+                    }
                     if let Some(reason) = self.stop_reason().await {
                         return Err(Fail::Stopped(reason));
                     }
@@ -932,7 +1109,6 @@ impl RoomPlayer<'_> {
             .cloned()
             .ok_or_else(|| Fail::Step("the decision to answer was never awaited".into()))?;
         let answer = room_answer(choice);
-        let live = LIVE_CARDS.contains(&bound.decision.kind.as_str());
         let deadline = Instant::now() + DECIDE_BOUND;
         loop {
             let client = self
@@ -944,25 +1120,30 @@ impl RoomPlayer<'_> {
             let state = client
                 .current()
                 .map_err(|error| Fail::Step(format!("{} did not answer: {error}", bound.pane)))?;
-            let card = match &state.decision {
-                Some(now)
-                    if live && now.kind == bound.decision.kind && now.id == bound.decision.id =>
-                {
-                    now.clone()
+            let card = match judge_binding(&bound, &state) {
+                Standing::Same(card) => card,
+                Standing::Changed(why) => return Err(Fail::Step(why)),
+                Standing::Absent if Instant::now() < deadline => {
+                    if let Some(reason) = self.stop_reason().await {
+                        return Err(Fail::Stopped(reason));
+                    }
+                    continue;
                 }
-                _ => bound.decision.clone(),
+                Standing::Absent => {
+                    return Err(Fail::Step(format!(
+                        "the card awaited on {} is gone",
+                        bound.pane
+                    )));
+                }
             };
             let outcome = client
                 .decide(&state, &card, answer)
                 .map_err(|error| Fail::Step(format!("{} did not answer: {error}", bound.pane)))?;
             match outcome {
                 Outcome::Applied => return Ok(()),
-                Outcome::Unarmed | Outcome::NotOffered if live && Instant::now() < deadline => {
-                    if let Some(reason) = self.stop_reason().await {
-                        return Err(Fail::Stopped(reason));
-                    }
-                }
-                Outcome::Unarmed if Instant::now() < deadline => {
+                // Too early, or not yet offered (an invite offers an accept only once its limit
+                // is set): looked at again within the bound.
+                Outcome::Unarmed | Outcome::NotOffered if Instant::now() < deadline => {
                     if let Some(reason) = self.stop_reason().await {
                         return Err(Fail::Stopped(reason));
                     }
@@ -1034,7 +1215,7 @@ mod tests {
         let named: Vec<Vec<&str>> = plan.scenes().iter().map(|s| actors_of(s)).collect();
         assert_eq!(named[0], ["dev", "test", "docs"]);
         assert!(named[1].contains(&"design"));
-        let rows = console_rows(&plan);
+        let rows = console_rows(&plan, None);
         assert_eq!(rows[0].watch, "dev, test, docs");
         assert!(rows[1].watch.starts_with("window 2: design"));
     }

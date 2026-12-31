@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -35,13 +36,67 @@ def _binary() -> Path:
     return path
 
 
+SENTINEL_CONFIG = 'model = "sentinel-do-not-use"\n'
+
+
+class Sentinel:
+    """A listener standing where an operator's provider, proxy and daemon would be. The run
+    must never reach it: its environment is its own."""
+
+    def __init__(self):
+        self.server = socket.socket()
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(8)
+        self.server.settimeout(0.2)
+        self.hits = 0
+        self.stopped = False
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.getsockname()[1]}"
+
+    def _accept(self):
+        while not self.stopped:
+            try:
+                connection, _ = self.server.accept()
+            except (socket.timeout, OSError):
+                continue
+            self.hits += 1
+            connection.close()
+
+    def stop(self):
+        self.stopped = True
+        self.thread.join(2)
+        self.server.close()
+
+
+def owned_processes(runtime):
+    """Every process whose command line or environment names this run's directory."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            text = (entry / "cmdline").read_bytes() + (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if str(runtime).encode() in text:
+            found.append(entry.name)
+    return found
+
+
 @pytest.fixture
 def world():
-    """A runtime root and a home of their own, and no key of any provider in the environment."""
+    """A runtime root and a home of their own. The operator's configuration, provider, key and
+    proxy are sentinels: the run must neither read the one nor reach the others, and every
+    process it made must be gone when it ends."""
     with tempfile.TemporaryDirectory(prefix="r281-", dir=os.path.expanduser("~")) as directory:
         root = Path(directory)
         runtime = root / "run"
         runtime.mkdir(mode=0o700)
+        sentinel = Sentinel()
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(root / "home"),
@@ -49,9 +104,25 @@ def world():
             "RUSTAIN_DATA_DIR": str(root / "data"),
             "RUSTAIN_CONFIG_DIR": str(root / "config"),
             "TERM": "xterm-256color",
+            "ANTHROPIC_BASE_URL": sentinel.url,
+            "ANTHROPIC_API_KEY": "sentinel-key-do-not-use",
+            "HTTPS_PROXY": sentinel.url,
+            "HTTP_PROXY": sentinel.url,
+            "ALL_PROXY": sentinel.url,
         }
         (root / "home").mkdir()
-        yield root, runtime, env
+        (root / "config").mkdir()
+        config = root / "config" / "config.toml"
+        config.write_text(SENTINEL_CONFIG)
+        before = (config.read_text(), config.stat().st_mtime_ns)
+        try:
+            yield root, runtime, env
+        finally:
+            sentinel.stop()
+        assert sentinel.hits == 0, "the run reached the operator's provider or proxy"
+        assert (config.read_text(), config.stat().st_mtime_ns) == before, \
+            "the run touched the operator's configuration"
+        assert owned_processes(runtime) == [], "a process of the run outlived it"
 
 
 def _wait(predicate, what, timeout=120.0):
@@ -66,10 +137,15 @@ def _wait(predicate, what, timeout=120.0):
 def _start(binary, env, *args):
     """The launcher as a person starts it: on a terminal (its stdin), its output read here."""
     master, slave = os.openpty()
-    launcher = subprocess.Popen(
-        [str(binary), "try", "--room", *args], env=env, stdin=slave,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    os.close(slave)
+    try:
+        launcher = subprocess.Popen(
+            [str(binary), "try", "--room", *args], env=env, stdin=slave,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
     launcher.terminal = master
     return launcher
 
@@ -137,8 +213,12 @@ class Window:
         self.child.close(force=True)
 
 
-def _windows(binary, env, runtime, names):
-    return {name: Window(binary, env, runtime, name) for name in names}
+def _windows(binary, env, runtime, names, into):
+    """Open the windows, each registered in `into` as it starts, so that a failure on a later
+    one still leaves the earlier ones to be closed."""
+    for name in names:
+        into[name] = Window(binary, env, runtime, name)
+    return into
 
 
 def _held(out):
@@ -149,6 +229,10 @@ def _held(out):
 def _close(windows, launcher):
     for window in windows.values():
         window.close()
+    terminal = getattr(launcher, "terminal", None)
+    if terminal is not None:
+        os.close(terminal)
+        launcher.terminal = None
     if launcher.poll() is None:
         launcher.kill()
         out, err = launcher.communicate()
@@ -199,7 +283,7 @@ def test_scene_9_creates_a_room_of_three_from_rooms_off_and_ends_clean(world):
     launcher = _start(binary, env, "--scene", "9")
     windows = {}
     try:
-        windows = _windows(binary, env, runtime, ["dev", "test", "docs", "console"])
+        _windows(binary, env, runtime, ["dev", "test", "docs", "console"], windows)
         for name in ("dev", "test", "docs"):
             windows[name].sees("REPLAY", 120)
         out, err = _finish(launcher, 600)
@@ -224,7 +308,7 @@ def test_the_whole_pack_adds_design_as_a_fourth_instance_in_a_second_window(worl
     launcher = _start(binary, env)
     windows = {}
     try:
-        windows = _windows(binary, env, runtime, ["dev", "test", "docs", "console"])
+        _windows(binary, env, runtime, ["dev", "test", "docs", "console"], windows)
         assert not any(runtime.glob("rustain-try-*/m/design.sock")), "design is not up yet"
         windows["design"] = Window(binary, env, runtime, "design")
         windows["design"].sees("REPLAY", 120)
@@ -247,17 +331,29 @@ def test_what_a_viewer_types_reaches_nobody_and_decides_nothing(world):
     binary = _binary()
     launcher = _start(binary, env, "--scene", "9")
     windows = {}
+    typing = threading.Event()
+    burst = "\x18ot" + "yyyynnnn" + "\r" + "\x18oiL" + " " + "\x1b"
+    def keep_typing():
+        while not typing.is_set():
+            for window in list(windows.values()):
+                try:
+                    window.type(burst)
+                except OSError:
+                    pass
+            time.sleep(0.15)
+    typer = threading.Thread(target=keep_typing, daemon=True)
     try:
-        windows = _windows(binary, env, runtime, ["dev", "test", "docs"])
+        _windows(binary, env, runtime, ["dev", "test", "docs"], windows)
         for window in windows.values():
             window.sees("REPLAY", 120)
-        burst = "\x18ot" + "yyyynnnn" + "\r"
-        for _ in range(3):
-            for window in windows.values():
-                window.type(burst)
-            time.sleep(1.0)
+        # From now until the run ends, every window is typed into as fast as a terminal takes it:
+        # through the pairing, at every card, and at the confirmed joins. The scene holds only
+        # if none of it reached a writer (rooms were on before `Rooms are off.`, an invite
+        # answered, a room left).
+        typer.start()
         out, err = _finish(launcher, 600)
     finally:
+        typing.set()
         _close(windows, launcher)
     assert launcher.returncode == 0, "\n".join(line for line in (out + err).splitlines() if "scene " in line or "ended" in line)
     assert _held(out) == ["scene 9 create-room"], out
@@ -275,7 +371,6 @@ def test_an_interrupted_room_run_ends_clean_and_does_not_hold(world, sig):
         launcher.send_signal(sig)
         out, err = _finish(launcher, 60)
     finally:
-        if launcher.poll() is None:
-            launcher.kill()
+        _close({}, launcher)
     assert launcher.returncode not in (0, None)
     assert list(runtime.iterdir()) == []

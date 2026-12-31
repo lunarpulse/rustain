@@ -716,6 +716,9 @@ mod live {
         child: Child,
         /// Set once the child was reaped, with how it ended.
         exit: Option<String>,
+        /// This run stopped the daemon on purpose ([`OwnedRun::stop_actor`]): its ending is
+        /// not a reason for the run to stop.
+        retired: bool,
     }
 
     impl RunActor {
@@ -846,6 +849,7 @@ mod live {
             home,
             child,
             exit: None,
+            retired: false,
         })
     }
 
@@ -1399,6 +1403,9 @@ mod live {
         pub async fn wait_for_stop(&mut self) -> Stop {
             loop {
                 for actor in &mut self.parts.actors {
+                    if actor.retired {
+                        continue;
+                    }
                     if let Some(status) = actor.reap() {
                         return Stop::ActorExited {
                             actor: actor.name().to_owned(),
@@ -1411,6 +1418,26 @@ mod live {
                     () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
+        }
+
+        /// End one actor's daemon now, as a person closing their machine does: its process
+        /// group is killed and reaped, the run goes on without it, and its ending is no reason
+        /// for the run to stop. The actor stays in the run (its home, its identity).
+        ///
+        /// # Errors
+        /// The actor is not part of this run.
+        pub fn stop_actor(&mut self, name: &str) -> Result<(), RunRefusal> {
+            let actor = self
+                .parts
+                .actors
+                .iter_mut()
+                .find(|actor| actor.name() == name)
+                .ok_or_else(|| {
+                    RunRefusal::Spec("the actor to stop is not part of this run".to_owned())
+                })?;
+            actor.finish();
+            actor.retired = true;
+            Ok(())
         }
 
         /// Cut the closed relay: its listeners close and every session through it ends.
@@ -1532,6 +1559,7 @@ mod live {
                 home: ActorHome::create(&actors, "hq").expect("home"),
                 child: quick,
                 exit: None,
+                retired: false,
             };
             actor.finish();
             assert!(

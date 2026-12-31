@@ -31,11 +31,15 @@
     {"side": "design", "input": {"kind": "key", "value": "invite_limit"}},
     {"side": "design", "input": {"kind": "text", "value": "60k"}},
     {"side": "design", "input": {"kind": "key", "value": "enter"}},
-    {"side": "design", "input": {"kind": "decide", "ref": "invite_design", "choice": "accept"}},
+    {"side": "design", "await": {"kind": "room_invite_decision", "as": "invite_design_set", "timeout_ms": 10000}},
+    {"side": "design", "input": {"kind": "decide", "ref": "invite_design_set", "choice": "accept"}},
     {"side": "design", "await": {"kind": "visible", "text": "Joined auth-flow.", "timeout_ms": 10000}},
     {"side": "design", "input": {"kind": "key", "value": "esc"}},
     {"side": "design", "input": {"kind": "key", "value": "ctrl_x_o"}},
     {"side": "design", "await": {"kind": "visible", "text": "earlier entries, oldest first.", "timeout_ms": 10000}},
+    {"side": "design", "await": {"kind": "visible", "text": "(Kira, creator): 1 entry", "timeout_ms": 10000}},
+    {"side": "design", "await": {"kind": "visible", "text": "(Kira, creator) -> room", "timeout_ms": 10000}},
+    {"side": "design", "await": {"kind": "visible", "text": "the --retries default is 3.", "timeout_ms": 10000}},
     {"side": "dev", "await": {"kind": "visible", "text": "4 members | you created it", "timeout_ms": 10000}}
   ],
   "personas": {}

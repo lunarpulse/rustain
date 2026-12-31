@@ -28,7 +28,7 @@
     "steps": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 64,
+      "maxItems": 128,
       "items": { "$ref": "#/$defs/step" }
     },
     "personas": {
@@ -61,7 +61,7 @@
       "enum": [
         "enter", "esc", "tab", "shift_tab", "up", "down", "left", "right",
         "page_up", "page_down", "home", "end", "space", "ctrl_x_enter", "ctrl_x_j",
-        "ctrl_x_o", "rooms_turn_on", "room_new", "room_members", "room_say", "member_invite",
+        "ctrl_x_o", "rooms_turn_on", "room_new", "room_members", "room_say", "member_invite", "member_coop", "room_leave",
         "invite_limit", "share_summary"
       ]
     },
