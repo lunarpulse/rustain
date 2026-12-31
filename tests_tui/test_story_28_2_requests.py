@@ -266,6 +266,45 @@ def allow_room_say(tui, what):
 
 
 @MARK
+def test_room_wake_cannot_launch_a_worker(monkeypatch, short_root):
+    """Story 26.11 AC2, the room route. Mina's own prompt whose model asks for a worker raises
+    the launch card (the control: this daemon offers `task` and asks its writer; she declines).
+    A named wake whose model asks for a worker is refused in words before any card or child
+    request, though Mina's writer is attached: the model reads the refusal, no `task` card is
+    painted, and no request carries the delegated prompt."""
+    from test_story_28_3_requests import card_of, prompt
+    own_child, room_child = "S2611-OWN-CHILD-PROMPT", "S2611-ROOM-CHILD-PROMPT"
+    refusal = "this turn came from a shared room"
+    doc = say_scene({"hq": [
+        tool_turn("t2611 control", "task", {"description": "delegate", "prompt": own_child}),
+        text_turn("Permission denied by user", "Not launched."),
+        tool_turn(WAKE_NOTICE, "task", {"description": "delegate", "prompt": room_child}),
+        text_turn(refusal, "Understood."),
+    ]})
+    with talk_scenario(monkeypatch, short_root, "no-worker", scene_doc=doc) as run:
+        writers = room_of_three(run)
+        kira, mina = writers[KIRA], writers[MINA]
+        prompt(mina, "t2611 control")
+        card = card_of(mina, "task", "Mina's own launch", 60)
+        assert own_child in flat(_screen_of(mina)), card
+        time.sleep(1.0)
+        mina.send("n")
+        _wait(lambda: "Permission task" not in flat(_screen_of(mina)), "the launch declined", 30)
+        _wait(lambda: len(model_rows(run, "hq")) >= 2, "the model read the decline", 60)
+
+        ensure_door(kira)
+        named_say(kira, run.alias(MINA), "please delegate this to a worker")
+        _wait(lambda: len(model_rows(run, "hq")) >= 4, "Mina's model read the refusal", 90)
+        time.sleep(3)
+        rows = model_rows(run, "hq")
+        assert len(rows) == 4, rows
+        assert not any(row["desync"] for row in rows), rows
+        assert not any(room_child in row["last_user"] for row in rows), "a worker asked the model"
+        screen = flat(_screen_of(mina))
+        assert "Permission task" not in screen and "Needs you" not in screen, screen
+
+
+@MARK
 def test_room_say_answers_the_naming_and_reaches_every_record(monkeypatch, short_root):
     """The model of a named agent calls `room_say`: the Elevated card of that room turn on its
     host, one `y`, and the reply is in every member's record, as the agent's own answer to the

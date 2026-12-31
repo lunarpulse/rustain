@@ -166,12 +166,14 @@ pub(crate) fn on_key(state: &mut TuiState, key: Key, host: Host) -> InputAction 
 fn copy_row(state: &mut TuiState) {
     let mission = &state.mission_control;
     let detail = mission.pane == McPane::Detail && mission.fit().wide;
-    let text = mission.selected_row().map(|row| {
-        if detail {
-            row.detail.as_str()
-        } else {
-            row.text.as_str()
-        }
+    let built = mission
+        .selected_row()
+        .filter(|row| detail && row.lazy_detail)
+        .and_then(|row| super::agents::detail_for(state, &row.id));
+    let text = mission.selected_row().map(|row| match &built {
+        Some(built) => built.as_str(),
+        None if detail => row.detail.as_str(),
+        None => row.text.as_str(),
     });
     let outcome = text.map(|text| {
         (text.len() <= crate::adapters::tui::tool_inspector::source::COPY_MAX_BYTES)

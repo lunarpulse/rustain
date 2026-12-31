@@ -199,7 +199,10 @@ def test_unattended(monkeypatch, short_root):
         screen = band_of(joon, "Unattended:", "Joon's unattended band")
         assert "no co-operator is" in screen
         joon.send("a")  # the Actions list: every row that needs an authority says why
-        time.sleep(1.0)
+        actions = flat(seen(joon, "Invite an agent... unavailable", "Joon's Actions list"))
+        assert "Invite an agent... unavailable: the room is unattended" in actions, actions
+        assert "Remove a member... unavailable: the room is unattended" in actions, actions
+        assert "only the creator or a co-operator" not in actions, actions
         evidence_screen(run.evidence, "joon.unattended", joon)
 
 

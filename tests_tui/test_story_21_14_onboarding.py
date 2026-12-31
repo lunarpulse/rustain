@@ -83,7 +83,7 @@ def card_ok(screen, title, rail, mode="Normal"):
     return body and rail_row and chrome_ok(screen, mode)
 
 
-LIVE_EMPTY = ("No agents active.",)
+LIVE_EMPTY = ("No agents yet.",)
 
 
 def hub_ok(screen, empty=LIVE_EMPTY, mode="Normal"):

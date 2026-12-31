@@ -246,6 +246,22 @@ fn an_unattended_room_refuses_an_invite_and_a_removal_and_queues_nothing() {
 }
 
 #[test]
+fn an_unattended_room_gives_a_plain_member_the_same_reason() {
+    let mut view = room(3, false);
+    view.standing = Standing::Unattended;
+    let mut door = door_of(view);
+    door.on_key(RoomCmd::Actions);
+    says(
+        &door,
+        &[
+            "Invite an agent... unavailable: the room is unattended",
+            "Remove a member... unavailable: the room is unattended",
+        ],
+    );
+    silent(&door, &["only the creator or a co-operator"]);
+}
+
+#[test]
 fn the_actions_list_gives_the_reason_of_each_thing_that_cannot_be_done() {
     let mut view = room(2, true);
     view.standing = Standing::Unattended;

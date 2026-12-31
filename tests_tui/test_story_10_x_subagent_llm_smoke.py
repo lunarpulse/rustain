@@ -385,7 +385,7 @@ def _assert_finished_roster(tui):
     so the tab paints its empty state with no `in-process` row left."""
     _open_agents_hub(tui)
     screen = tui.wait_until(
-        lambda s: "No agents active." in s and not _agent_rows(s),
+        lambda s: "No agents yet." in s and not _agent_rows(s),
         "the empty Agents roster after the child completed", timeout=15)
     assert "Agents 1/1" not in harness.strip_row(screen), screen
     tui.send(ESC)

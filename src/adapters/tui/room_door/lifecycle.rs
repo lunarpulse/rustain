@@ -275,10 +275,12 @@ impl RoomDoor {
             Some("this client only watches")
         } else if current(view, &view.you).is_none() || !active(view) {
             Some("the room is read-only")
+        } else if unattended(view) {
+            // Nobody holds the authority in an unattended room, so this is the true reason for
+            // every member, not "only the creator or a co-operator".
+            Some("the room is unattended")
         } else if !manager(view) {
             Some("only the creator or a co-operator")
-        } else if unattended(view) {
-            Some("the room is unattended")
         } else {
             None
         }

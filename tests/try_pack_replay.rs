@@ -26,7 +26,54 @@ mod replay {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use rustain::adapters::try_pack::{MirrorMessage, read_mirror_message};
+    use rustain::adapters::try_pack::{
+        Catalog, MirrorMessage, Selection, read_mirror_message, scripts_for_scenes,
+    };
+
+    /// The model turns the pack scripts for `scene` and its prerequisites: what each actor's
+    /// listener must be asked for, once each, and no more.
+    fn scripted(scene: u8) -> std::collections::BTreeMap<String, usize> {
+        let catalog = Catalog::embedded().expect("the shipped pack validates");
+        let plan = catalog.plan(Selection::Scene(scene)).expect("the scene");
+        scripts_for_scenes(&plan)
+            .into_iter()
+            .map(|script| (script.actor, script.turns.len()))
+            .collect()
+    }
+
+    /// What the launcher reported for `actor`: `(turns asked for, turns that matched)`.
+    fn reported(out: &str, actor: &str) -> (usize, usize) {
+        let line = out
+            .lines()
+            .find(|line| line.starts_with(&format!("{actor}: ")))
+            .unwrap_or_else(|| panic!("no request counts for {actor}: {out}"));
+        let numbers: Vec<usize> = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        (numbers[0], numbers[1])
+    }
+
+    /// The scene lines that held, in the order they ran.
+    fn held_scenes(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter(|line| line.starts_with("scene ") && line.contains(": held"))
+            .map(|line| line.split(':').next().unwrap_or_default())
+            .collect()
+    }
+
+    /// Every scripted turn of the selected scene and its prerequisites was asked for once and
+    /// matched, per actor: a prerequisite played twice, or a turn skipped or repeated, shows
+    /// as a different count.
+    fn assert_each_turn_once(out: &str, scene: u8) {
+        for (actor, turns) in scripted(scene) {
+            assert_eq!(
+                reported(out, &actor),
+                (turns, turns),
+                "{actor}'s scripted turns, each asked for and matched once: {out}"
+            );
+        }
+    }
 
     /// A window a person looks at: a thread keeps its last screen, so a failure can say
     /// what each window showed.
@@ -158,6 +205,7 @@ mod replay {
             .map(|line| line.split(':').next().unwrap_or_default())
             .collect();
         assert_eq!(held, ["scene 0 set-up", "scene 1 pair"], "{out}");
+        assert_eq!(held_scenes(&out), held, "{out}");
         assert!(!out.contains("DID NOT HOLD"), "{out}");
         assert!(out.lines().any(|line| line == "HELD"), "{out}");
         assert_eq!(
@@ -194,6 +242,7 @@ mod replay {
                 .any(|line| line.ends_with("queued yes, admitted yes, answered yes")),
             "the ask has all three receipts: {out}"
         );
+        assert_each_turn_once(&out, 3);
     }
 
     /// Scene 4 with `plain 4`, optionally with one decision answered `deny` (a negative
@@ -246,6 +295,20 @@ mod replay {
             counts.len() >= 2 && counts[0] == counts[1],
             "hq's turns asked for and matched differ: {out}"
         );
+        // Scene 4 is a file added after the runner was written: its own turns and those of
+        // scenes 0 to 3 it requires each ran once, nothing else.
+        assert_eq!(
+            held_scenes(&out),
+            [
+                "scene 0 set-up",
+                "scene 1 pair",
+                "scene 2 ask",
+                "scene 3 reply-and-steer",
+                "scene 4 notice"
+            ],
+            "{out}"
+        );
+        assert_each_turn_once(&out, 4);
     }
 
     /// The ids of `pid` and everything below it, and of every process whose environment names

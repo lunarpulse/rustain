@@ -283,7 +283,8 @@ impl Wire {
                 tool: tool.clone(),
                 source: source.clone(),
                 input: String::new(),
-                complete: false,
+                // A sender-consent card carries its whole text and has no streamed input.
+                complete: tool == "a2a/sender-consent",
             }),
             DaemonFrame::ApprovalInputChunk {
                 request_id, data, ..
@@ -1022,6 +1023,245 @@ async fn a_scheduled_turn_cannot_launch_a_worker_even_with_a_writer_attached() {
         writer.cards.iter().all(|c| c.tool != "task"),
         "a launch card was raised"
     );
+    fx.stop().await;
+}
+
+/// How many approval cards for the `task` tool a writer's frames (one JSON frame a line) hold.
+fn launch_cards(frames: &str) -> usize {
+    frames
+        .lines()
+        .filter(|line| {
+            line.starts_with("{\"approvalRequest\"") && line.contains("\"tool\":\"task\"")
+        })
+        .count()
+}
+
+/// The words of the gate's refusal, as the model reads them in the next request.
+const NOT_THE_OPERATORS_TURN: &str = "Delegation starts only from the operator's own turn";
+
+/// What a turn that someone else started must leave behind when its model asks for a worker:
+/// no launch card for any writer, no request of a child, and a refusal the model reads. The
+/// requests are the daemon's provider's whole log, the cards the writer's whole attachment.
+#[cfg(feature = "a2a")]
+fn assert_no_worker_started(requests: &[Value], writer: &Wire, origin: &str) {
+    assert!(
+        tool_names(&requests[0]).iter().any(|name| name == "task"),
+        "{origin}: the daemon offers `task`, so what follows is the gate's refusal: {:?}",
+        tool_names(&requests[0])
+    );
+    assert!(
+        mentions(&requests[1], NOT_THE_OPERATORS_TURN),
+        "{origin}: the refusal reaches the model: {}",
+        requests[1]
+    );
+    assert!(
+        requests.iter().all(|request| !is_worker_request(request)),
+        "{origin}: a child agent made a provider request"
+    );
+    assert!(
+        writer.cards.iter().all(|card| card.tool != "task"),
+        "{origin}: a launch card reached the writer: {:?}",
+        writer.cards
+    );
+}
+
+/// The same daemon still launches for its writer: the refusals above are about who asked,
+/// not a daemon that cannot delegate. `next` is the index of the stub's next scripted reply.
+#[cfg(feature = "a2a")]
+async fn writer_still_launches(stub: &Stub, writer: &mut Wire, next: usize) {
+    stub.script(next, task_call(CHILD_PROMPT));
+    stub.script(next + 1, Reply::text(CHILD_RESULT));
+    stub.script(next + 2, Reply::text(PARENT_DONE));
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the writer's own launch to finish",
+            |_| Some(ApprovalOutcome::Once),
+            |_| stub.requests().len() >= next + 3,
+        )
+        .await;
+    let requests = stub.requests();
+    assert!(
+        is_worker_request(&requests[next + 1]),
+        "the writer's own turn launched a worker: {}",
+        requests[next + 1]
+    );
+    assert!(mentions(&requests[next + 2], CHILD_RESULT));
+    let launches = writer.cards.iter().filter(|c| c.tool == "task").count();
+    assert_eq!(launches, 1, "{:?}", writer.cards);
+}
+
+/// A model-requested `task` in a turn that another local session woke is refused in words
+/// before any card or child request, though a writer is attached to the receiving daemon, and
+/// the same daemon launches for that writer's own prompt afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_another_local_session_woke_cannot_launch_a_worker_with_a_writer_attached() {
+    use crate::conformance_27_1_slice3_messages::{model_send, pair};
+    use rustain::adapters::daemon::protocol::SessionAccept;
+    const WAKE: &str = "S2611-LOCAL-SESSION-WAKE-WITH-A-WORKER";
+
+    let p = pair().await;
+    p.ca.allow(&p.b_sel).await;
+    p.cb.set_policy(SessionAccept::Allow).await;
+    p.b.stub.script(0, task_call(CHILD_PROMPT));
+    p.b.stub.script(1, Reply::text("S2611-LOCAL-DONE"));
+    let mut a_turn = 0;
+    model_send(
+        &p.a,
+        &p.ca,
+        &mut a_turn,
+        json!({"session": p.b_sel, "text": WAKE}),
+        "S2611-LOCAL-PROMPT",
+    )
+    .await;
+    // B's own model asked for the worker in the turn the message started: its second request
+    // carries the refusal, and nothing follows.
+    let requests = p.b.stub.wait_for_requests(2, TURN).await;
+    p.cb.wait_idle().await;
+    assert!(
+        mentions(&requests[0], WAKE),
+        "the wake is what B's model saw"
+    );
+    assert_eq!(
+        p.b.stub.requests().len(),
+        2,
+        "nothing ran after the refusal"
+    );
+    assert!(
+        mentions(&requests[1], NOT_THE_OPERATORS_TURN)
+            && mentions(&requests[1], "another local session"),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        p.b.stub
+            .requests()
+            .iter()
+            .all(|request| !is_worker_request(request)),
+        "a child agent made a provider request"
+    );
+    assert_eq!(
+        launch_cards(&p.cb.frames_json()),
+        0,
+        "a launch card reached B's writer"
+    );
+
+    // Positive control: B's writer types a prompt and approves the one launch card.
+    p.cb.set_auto(true);
+    p.b.stub.script(2, task_call(CHILD_PROMPT));
+    p.b.stub.script(3, Reply::text(CHILD_RESULT));
+    p.b.stub.script(4, Reply::text(PARENT_DONE));
+    p.cb.say(PROMPT).await;
+    let requests = p.b.stub.wait_for_requests(5, TURN).await;
+    assert!(is_worker_request(&requests[3]), "{}", requests[3]);
+    assert!(mentions(&requests[4], CHILD_RESULT));
+    assert_eq!(
+        launch_cards(&p.cb.frames_json()),
+        1,
+        "exactly the writer's own launch raised a card"
+    );
+}
+
+/// A model-requested `task` in a turn a paired peer started over the real A2A listener, after
+/// the operator consented to that peer, is refused the same way with a writer attached; the
+/// writer's own prompt then launches.
+#[cfg(feature = "a2a")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_turn_cannot_launch_a_worker_even_with_a_writer_attached() {
+    use crate::common::daemon_proc::{DaemonProc, poll_until};
+    const PEER_MARKER: &str = "S2611-PEER-OPERATOR-APPROVED-LAUNCH-A-WORKER";
+
+    let stub = Stub::start().await;
+    let env = Env::new(&stub);
+    std::fs::create_dir_all(env.workspace.join(".rustain")).unwrap();
+    // A drafted reply runs a real model turn (the default mode parks without one).
+    std::fs::write(
+        env.workspace.join(".rustain/a2a-interaction.toml"),
+        "[interaction.defaults]\nresponse_mode = \"notify-and-draft\"\n",
+    )
+    .unwrap();
+    env.write_profile(
+        PROFILE,
+        &format!(
+            "{}\n[tools.config.a2a_server]\nadmission = \"ask\"\nallow_v1 = true\n",
+            profile_toml(PROFILE, "coding", None)
+        ),
+    );
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let address = format!("127.0.0.1:{port}");
+    let flag = format!("--serve-a2a={address}");
+    let mut daemon = DaemonProc {
+        proc: env.spawn(
+            &[
+                "--profile",
+                PROFILE,
+                flag.as_str(),
+                "daemon",
+                "start",
+                "--foreground",
+            ],
+            false,
+        ),
+    };
+    daemon.wait_ready(&env, START).await;
+    poll_until(START, "the A2A listener", || {
+        std::net::TcpStream::connect(&address).ok().map(|_| ())
+    })
+    .await;
+    stub.script(0, task_call(CHILD_PROMPT));
+    stub.script(1, Reply::text("S2611-PEER-DONE"));
+    let mut fx = Fx {
+        stub,
+        env,
+        daemon: Some(daemon),
+    };
+    let mut writer = fx.writer().await;
+
+    let sent = reqwest::Client::new()
+        .post(format!("http://{address}/"))
+        .header("A2A-Version", "1.0")
+        .json(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "s2611-peer",
+                    "role": "ROLE_USER",
+                    "parts": [{ "text": PEER_MARKER }],
+                    "metadata": {},
+                },
+                "configuration": { "returnImmediately": true },
+            },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        sent["result"]["task"]["status"]["state"], "TASK_STATE_AUTH_REQUIRED",
+        "{sent}"
+    );
+    assert!(fx.requests().is_empty(), "nothing ran before the consent");
+    // The writer answers the peer's consent card and nothing else is asked of it.
+    let stub = &fx.stub;
+    writer
+        .pump(
+            "the peer's turn and its refusal",
+            |card| (card.tool != "task").then_some(ApprovalOutcome::Once),
+            |_| stub.requests().len() >= 2,
+        )
+        .await;
+    let requests = fx.requests();
+    assert!(requests.iter().all(|r| mentions(r, PEER_MARKER)));
+    assert_no_worker_started(&requests, &writer, "a paired peer's turn");
+    assert!(mentions(&requests[1], "a paired peer"), "{}", requests[1]);
+    assert_eq!(fx.requests().len(), 2, "nothing ran after the refusal");
+
+    writer_still_launches(&fx.stub, &mut writer, 2).await;
     fx.stop().await;
 }
 

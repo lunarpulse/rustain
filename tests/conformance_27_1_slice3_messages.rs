@@ -73,10 +73,10 @@ fn registry_root() -> tempfile::TempDir {
     crate::common::data_root_parent::registry_root("s271w-")
 }
 
-struct Node {
-    daemon: DaemonProc,
-    env: Env,
-    stub: Stub,
+pub(crate) struct Node {
+    pub(crate) daemon: DaemonProc,
+    pub(crate) env: Env,
+    pub(crate) stub: Stub,
 }
 
 impl Node {
@@ -106,8 +106,8 @@ impl Node {
 
 /// One attachment over the real socket. A background task reads every frame into a list, so
 /// no read is ever cancelled; the test waits on that list.
-struct Client {
-    mode: AttachMode,
+pub(crate) struct Client {
+    pub(crate) mode: AttachMode,
     write: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
     frames: Arc<Mutex<Vec<DaemonFrame>>>,
     auto: Arc<AtomicBool>,
@@ -202,7 +202,7 @@ impl Client {
     }
 
     /// Answer every approval request with "once" from now on.
-    fn set_auto(&self, on: bool) {
+    pub(crate) fn set_auto(&self, on: bool) {
         self.auto.store(on, Ordering::SeqCst);
     }
 
@@ -210,7 +210,7 @@ impl Client {
         self.frames.lock().unwrap().len()
     }
 
-    fn frames_json(&self) -> String {
+    pub(crate) fn frames_json(&self) -> String {
         self.frames
             .lock()
             .unwrap()
@@ -225,7 +225,7 @@ impl Client {
         write_frame(&mut *half, frame).await.expect("write a frame");
     }
 
-    async fn say(&self, text: &str) {
+    pub(crate) async fn say(&self, text: &str) {
         self.send(&ClientFrame::UserMessage {
             text: text.to_owned(),
             images: vec![],
@@ -304,21 +304,21 @@ impl Client {
     }
 
     /// This session's own selector and its policy, as the daemon says them.
-    async fn own(&self) -> String {
+    pub(crate) async fn own(&self) -> String {
         match self.sessions(SessionsAction::Status).await {
             SessionsOutcome::State { own: Some(own), .. } => own,
             other => panic!("no own selector: {other:?}"),
         }
     }
 
-    async fn policy(&self) -> SessionAccept {
+    pub(crate) async fn policy(&self) -> SessionAccept {
         match self.sessions(SessionsAction::Status).await {
             SessionsOutcome::State { policy, .. } => policy,
             other => panic!("no state: {other:?}"),
         }
     }
 
-    async fn allow(&self, selector: &str) {
+    pub(crate) async fn allow(&self, selector: &str) {
         match self
             .sessions(SessionsAction::AllowSend {
                 selector: selector.to_owned(),
@@ -341,14 +341,14 @@ impl Client {
         }
     }
 
-    async fn set_policy(&self, accept: SessionAccept) {
+    pub(crate) async fn set_policy(&self, accept: SessionAccept) {
         match self.sessions(SessionsAction::Policy { accept }).await {
             SessionsOutcome::State { policy, .. } => assert_eq!(policy, accept),
             other => panic!("the policy change was refused: {other:?}"),
         }
     }
 
-    async fn wait_idle(&self) {
+    pub(crate) async fn wait_idle(&self) {
         let end = tokio::time::Instant::now() + TURN;
         loop {
             if let SessionsOutcome::State { sessions, .. } =
@@ -490,7 +490,7 @@ fn block_header_of(selector: &str) -> String {
 
 /// One model turn of `client`'s daemon in which its model calls `send_session_message` with
 /// `input`. The client answers the permission prompt. Returns what the tool told the model.
-async fn model_send(
+pub(crate) async fn model_send(
     node: &Node,
     client: &Client,
     turns: &mut usize,
@@ -520,17 +520,17 @@ fn assert_not_sent(result: &str, selector: &str) {
     assert!(result.contains("Nothing was sent"), "{result}");
 }
 
-struct Pair {
-    ca: Client,
-    cb: Client,
-    a: Node,
-    b: Node,
-    a_sel: String,
-    b_sel: String,
+pub(crate) struct Pair {
+    pub(crate) ca: Client,
+    pub(crate) cb: Client,
+    pub(crate) a: Node,
+    pub(crate) b: Node,
+    pub(crate) a_sel: String,
+    pub(crate) b_sel: String,
     _xdg: tempfile::TempDir,
 }
 
-async fn pair() -> Pair {
+pub(crate) async fn pair() -> Pair {
     let xdg = registry_root();
     let a = Node::start(xdg.path(), true).await;
     let b = Node::start(xdg.path(), true).await;

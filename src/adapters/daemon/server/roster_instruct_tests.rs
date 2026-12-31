@@ -208,6 +208,29 @@ async fn story26_5_an_unknown_settled_peer_or_idle_child_is_refused_in_words_and
 }
 
 #[tokio::test]
+async fn story26_5_a_paired_peers_node_is_no_local_row_of_the_roster() {
+    let world = world().await;
+    let child = running_child(&world.server).await;
+    let peer = AgentId::new();
+    let (peer_handle, _peer_inbox) = handle(&peer);
+    let tree = &world.server.node_tree;
+    tree.register_peer(peer.clone(), peer_handle).await.unwrap();
+    tree.try_set_state(&peer, NodeState::Running).await.unwrap();
+    let listed: Vec<AgentId> = world
+        .server
+        .roster_children()
+        .await
+        .into_iter()
+        .map(|fact| fact.agent_id)
+        .collect();
+    assert_eq!(
+        listed,
+        vec![child.id],
+        "only the owned child is a local row"
+    );
+}
+
+#[tokio::test]
 async fn story26_5_an_empty_or_oversized_instruction_and_a_missing_correlation_are_refused() {
     let world = world().await;
     let mut child = running_child(&world.server).await;
