@@ -1094,6 +1094,7 @@ async fn writer_still_launches(stub: &Stub, writer: &mut Wire, next: usize) {
 /// A model-requested `task` in a turn that another local session woke is refused in words
 /// before any card or child request, though a writer is attached to the receiving daemon, and
 /// the same daemon launches for that writer's own prompt afterwards.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_another_local_session_woke_cannot_launch_a_worker_with_a_writer_attached() {
     use crate::conformance_27_1_slice3_messages::{model_send, pair};

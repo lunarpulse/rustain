@@ -216,18 +216,22 @@ async fn story26_5_a_paired_peers_node_is_no_local_row_of_the_roster() {
     let tree = &world.server.node_tree;
     tree.register_peer(peer.clone(), peer_handle).await.unwrap();
     tree.try_set_state(&peer, NodeState::Running).await.unwrap();
-    let listed: Vec<AgentId> = world
-        .server
-        .roster_children()
-        .await
-        .into_iter()
-        .map(|fact| fact.agent_id)
+    let facts = world.server.roster_children().await;
+    let local: Vec<&AgentId> = facts
+        .iter()
+        .filter(|fact| fact.peer.is_none())
+        .map(|fact| &fact.agent_id)
         .collect();
     assert_eq!(
-        listed,
-        vec![child.id],
-        "only the owned child is a local row"
+        local,
+        vec![&child.id],
+        "only the owned child is a local fact"
     );
+    let node = facts
+        .iter()
+        .find(|fact| fact.agent_id == peer)
+        .expect("the node");
+    assert!(node.peer.is_some(), "the peer's node is named as a peer's");
 }
 
 #[tokio::test]
