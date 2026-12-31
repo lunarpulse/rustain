@@ -46,6 +46,8 @@ fn main() {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let rustc_ver = rustc_version(&rustc).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=RUSTC_VERSION={rustc_ver}");
+    // Only tests/trybuild_type_walls.rs reads this, so no path reaches the product.
+    println!("cargo:rustc-env=BUILD_RUSTC={}", rustc.to_string_lossy());
 
     // Target triple (set by Cargo during cross-compilation)
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());

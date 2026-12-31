@@ -452,17 +452,8 @@ fn k8_rustc_line_is_the_compiler_cargo_selected() {
 #[cfg(not(feature = "local-engage"))]
 #[test]
 fn a_build_without_local_engage_contains_no_engage_symbol() {
-    let bytes = std::fs::read(env!("CARGO_BIN_EXE_rustain")).expect("the rustain binary");
-    let contains = |needle: &str| {
-        bytes
-            .windows(needle.len())
-            .any(|window| window == needle.as_bytes())
-    };
-    assert!(
-        contains("mark_tainted") && contains("NodeTree"),
-        "positive control: the binary must keep symbol names (build it with the test profile)"
-    );
-    for symbol in [
+    // grep, not a scan here: the binary is hundreds of megabytes and this test is unoptimized.
+    let engage = [
         "agent_engagement",
         "subagent/local_engagement",
         "EngageEditor",
@@ -473,9 +464,33 @@ fn a_build_without_local_engage_contains_no_engage_symbol() {
         "LocalEngagementView",
         "EngageRegistry",
         "engage_submit",
-    ] {
+    ];
+    let controls = ["mark_tainted", "NodeTree"];
+    let mut grep = Command::new("grep");
+    grep.env("LC_ALL", "C").args(["-a", "-o", "-F"]);
+    for symbol in engage.iter().chain(&controls) {
+        grep.args(["-e", symbol]);
+    }
+    let out = grep
+        .arg(env!("CARGO_BIN_EXE_rustain"))
+        .output()
+        .expect("grep runs");
+    assert!(
+        out.status.success(),
+        "grep reads the whole binary and finds the controls: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let found: std::collections::BTreeSet<&str> = std::str::from_utf8(&out.stdout)
+        .expect("grep -o prints only the ASCII needles")
+        .lines()
+        .collect();
+    assert!(
+        controls.iter().all(|symbol| found.contains(symbol)),
+        "positive control: the binary must keep symbol names (build it with the test profile)"
+    );
+    for symbol in engage {
         assert!(
-            !contains(symbol),
+            !found.contains(symbol),
             "{symbol} is compiled into a build without local-engage"
         );
     }

@@ -15,7 +15,7 @@ fn render_drill(body: &DrillBody) -> String {
     body.as_render_str().to_string()
 }
 
-fn main() {
+pub fn main() {
     // DrillBody is nameable from outside the crate (it is `pub`) and its sole
     // public accessor `as_render_str` compiles. Pinning the function value keeps
     // this test live without constructing the DTO.

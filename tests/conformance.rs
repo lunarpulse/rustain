@@ -151,6 +151,19 @@ fn test_hexagonal_directory_structure() {
     );
 }
 
+/// A `mod` in `src/main.rs` compiles the library a second time in every build, test and lint:
+/// about 8 GiB of compiler memory, enough to lose a 16 GiB hosted runner.
+#[test]
+fn the_binary_uses_the_library_instead_of_redeclaring_its_modules() {
+    let main = std::fs::read_to_string("src/main.rs").expect("src/main.rs");
+    let declared: Vec<&str> = main
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .filter(|line| line.split_whitespace().any(|word| word == "mod"))
+        .collect();
+    assert!(declared.is_empty(), "src/main.rs declares {declared:?}");
+}
+
 // Covers: Architecture invariant (shared utility adoption), AC6
 /// Raw `env::var()` must not appear outside the shared utility and known exceptions.
 ///

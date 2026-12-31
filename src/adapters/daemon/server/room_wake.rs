@@ -204,17 +204,19 @@ impl RoomWake {
             .map(|hold| (hold.waker.clone(), hold.target.clone()))
             .collect();
         self.windows.lock().entry(*room).or_default().settle(&pairs);
+        // The window runs from here, not from the task's first poll, which a busy runtime delays.
+        let boundary = tokio::time::Instant::now() + WAKE_WINDOW;
         for hold in standing {
             if self.expiring.lock().insert(hold.hold) {
-                self.expire_later(*room, hold.hold);
+                self.expire_later(*room, hold.hold, boundary);
             }
         }
     }
 
-    fn expire_later(&self, room: RoomId, hold: EntryHash) {
+    fn expire_later(&self, room: RoomId, hold: EntryHash, boundary: tokio::time::Instant) {
         let (host, this) = (self.host.clone(), self.me.clone());
         self.runtime.spawn(async move {
-            tokio::time::sleep(WAKE_WINDOW).await;
+            tokio::time::sleep_until(boundary).await;
             let (Some(host), Some(this)) = (host.upgrade(), this.upgrade()) else {
                 return;
             };
@@ -1141,8 +1143,10 @@ mod tests {
             "one second before the boundary it stands"
         );
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        // Virtual time: a timer tick lets the expiry task run and its blocking release finish.
-        for _ in 0..2_000_000 {
+        // Virtual time: a timer tick lets the expiry task run and its blocking release finish
+        // (the clock stands still while blocking work runs). One virtual second at most, so
+        // a hold released later than its boundary fails.
+        for _ in 0..1_000 {
             if rig.standing() == 0 {
                 break;
             }

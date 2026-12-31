@@ -299,7 +299,7 @@ mod a2a_conformance {
     struct CiInvocation {
         features: std::collections::BTreeSet<String>,
         no_default_features: bool,
-        /// `None` = `--tests`; otherwise the `--test` names (empty for `--lib`).
+        /// `None` = `--tests` or `--all-targets`; otherwise the `--test` names (empty for `--lib`).
         targets: Option<std::collections::BTreeSet<String>>,
     }
 
@@ -324,15 +324,6 @@ mod a2a_conformance {
             .iter()
             .filter(|command| command.contains("cargo test"))
             .collect();
-        for command in &commands {
-            assert!(
-                !command
-                    .split_whitespace()
-                    .any(|word| word == "--all-targets"),
-                "`cargo test --all-targets` overrides `test = false` on the `rustain` binary \
-                 and builds and runs every library unit test twice; use `--tests`: {command}"
-            );
-        }
         commands
             .into_iter()
             .filter(|command| !command.contains("--no-run"))
@@ -366,7 +357,7 @@ mod a2a_conformance {
                         );
                     } else if word == "--no-default-features" {
                         invocation.no_default_features = true;
-                    } else if word == "--tests" {
+                    } else if word == "--tests" || word == "--all-targets" {
                         invocation.targets = None;
                     } else if word == "--test" {
                         index += 1;

@@ -2,7 +2,7 @@ name: Feature lanes
 
 # Manual-only home of the hosted lanes for features that are default-off and not
 # in the release set (owner decision D-139: they no longer run per push). The
-# jobs stay here, unchanged, because the lib guard
+# jobs stay here because the lib guard
 # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` reads every
 # workflow for the invocation that enables a feature-gated test root, and the
 # local gate (tools/local-gate/gate.py) builds its T3 lanes from these jobs. Run
@@ -18,52 +18,21 @@ env:
   RUSTAIN_REQUIRE_LANDLOCK: "1"
 
 jobs:
-  skills-validation:
-    name: Skills Validation Feature
+  # Every default-off feature that needs no heavy dependency, in one build. They used to
+  # have a lane each, and three of those repeated the whole suite. Not proven here: that
+  # each feature also compiles without the others; a feature proves that when it joins
+  # the shipped set.
+  default-off:
+    name: Default-off Features
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Test with skills-validation feature (lib only)
-        run: cargo test --lib --features skills-validation
-
-  # Story 23.11 (D-77): the loopback-only MCP OAuth slice is compile-time off in
-  # `default` and the release set. This lane executes its witnesses (hermetic
-  # numeric-loopback TLS fixture; no external traffic) and the `mcp-oauth` lib tests.
-  mcp-oauth:
-    name: MCP OAuth Feature (default-off, loopback-only)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test the MCP OAuth witnesses and lib
+      # Compile headroom on the 16 GiB runner (exit 143 without it). No-op outside
+      # GitHub Actions: the local gate runs every `run` step of this file.
+      - name: Add swap for the compile peak
         run: |
-          set -o pipefail
-          cargo test --features test-mcp-oauth --lib --test mcp --no-fail-fast 2>&1 | tee test-output.log
-      - name: Annotate test failures
-        if: failure()
-        run: python3 .github/scripts/annotate-test-failures.py test-output.log
-
-  session-visit:
-    name: Session Visit + Local Engage Features (default-off)
-    runs-on: ubuntu-latest
-    steps:
-      # Full history, like the default `test` job: this lane runs the same whole suite, whose
-      # baseline-integrity tests (tests/conformance.rs) run `git show <SHA>:<path>`.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+          [ -z "${GITHUB_ACTIONS:-}" ] || sudo sh -c 'fallocate -l 8G /mnt/swap-extra && chmod 600 /mnt/swap-extra && mkswap /mnt/swap-extra && swapon /mnt/swap-extra'
       - uses: dtolnay/rust-toolchain@1.98.1
       - uses: rui314/setup-mold@v1
       - uses: Swatinem/rust-cache@v2
@@ -76,84 +45,19 @@ jobs:
       - name: Install pinned source-metric parser
         run: python3 -m pip install -r tools/ci/requirements-metrics.txt
 
-      # Default-off features (visit-candidate-landing, engage-landing): clippy and the whole suite
-      # with `session-visit,local-engage` on, so the gated Visit and Engage code, keymap rows and
-      # ratchets never rot. `local-engage` implies `session-visit`; Visit alone must stay
-      # warning-free, which the `cargo check` step proves. The lib guard
-      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts these
-      # invocations for any root gated on either feature. Compile jobs run with `-j 2` for the
-      # same memory reason as the a2a lane.
-      - name: Check (session-visit alone)
-        run: cargo check --locked --all-targets --features session-visit -j 2
-      - name: Clippy (session-visit,local-engage)
-        run: cargo clippy --all-targets --features session-visit,local-engage -j 2 -- -D warnings
-      - name: Test with session-visit,local-engage features (lib + whole suite)
+      - name: Clippy
+        run: cargo clippy --all-targets --features skills-validation,test-mcp-oauth,session-visit,local-engage,tool-output-offload,lsp-diagnostics,test-instrumentation -j 2 -- -D warnings
+      # The TUI witness of Story 23.3 runs in the same step because it uses the binary the
+      # suite just built; the core TUI lane's binary skips it (tests_tui/skip-allowlist.json).
+      - name: Test
         run: |
           set -o pipefail
-          cargo test --features session-visit,local-engage --tests --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features session-visit,local-engage --tests --no-fail-fast 2>&1 | tee -a test-output.log
-      # The bounded-read counter is process-global, so its root keeps its own binary and
-      # needs `test-instrumentation`.
-      - name: Local Engage bounded reads (instrumented)
-        run: cargo test --locked --features session-visit,local-engage,test-instrumentation --test conformance_local_engage_reads -j 2
-
-      # Default-off feature (Story 23.12, language-server diagnostics): clippy and the
-      # feature's own lib witnesses (registration, framing, confinement, the scripted
-      # server and the native Landlock + seccomp probe), so the gated code never rots.
-      - name: Clippy (lsp-diagnostics)
-        run: cargo clippy --all-targets --features lsp-diagnostics -j 2 -- -D warnings
-      - name: Test with lsp-diagnostics feature (lib witnesses)
-        run: |
-          set -o pipefail
-          cargo test --lib --features lsp-diagnostics lsp_diagnostics 2>&1 | tee test-output.log
-          cargo test --lib --features lsp-diagnostics sandbox::seccomp 2>&1 | tee -a test-output.log
-          cargo test --lib --features lsp-diagnostics toolset_adapter::tests::diagnostics 2>&1 | tee -a test-output.log
-      - name: Annotate test failures
-        if: failure()
-        run: python3 .github/scripts/annotate-test-failures.py test-output.log
-
-  tool-output-offload:
-    name: Tool Output Offload Feature (default-off)
-    runs-on: ubuntu-latest
-    steps:
-      # Full history, like the default `test` job: this lane runs the same whole suite, whose
-      # baseline-integrity tests (tests/conformance.rs) run `git show <SHA>:<path>`.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: rui314/setup-mold@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      # This lane executes tests/conformance.rs, including its fail-closed metric.
-      - name: Install pinned source-metric parser
-        run: python3 -m pip install -r tools/ci/requirements-metrics.txt
-
-      # Default-off feature (story 23.3, D-73): clippy and the whole suite with the feature on,
-      # so the gated offload enablement and its sandbox read-denial witness never rot. The lib guard
-      # `every_integration_test_root_runs_in_a_ci_lane_with_its_features` counts this
-      # invocation for any root gated on `tool-output-offload`. Two compile jobs for the same
-      # memory reason as the a2a lane.
-      - name: Clippy (tool-output-offload)
-        run: cargo clippy --all-targets --features tool-output-offload -j 2 -- -D warnings
-      - name: Test with tool-output-offload feature (lib + whole suite)
-        run: |
-          set -o pipefail
-          cargo test --features tool-output-offload,test-instrumentation --tests --no-run -j 2 2>&1 | tee test-output.log
-          cargo test --features tool-output-offload,test-instrumentation --tests --no-fail-fast 2>&1 | tee -a test-output.log
-      # The TUI leg of the same story runs here, against a binary built with the feature
-      # (the core TUI lane's default binary skips it loudly; see tests_tui/skip-allowlist.json).
-      - name: TUI offload witness (feature binary)
-        run: |
-          cargo build --features tool-output-offload -j 2
           pip install -e "./tests_tui[dev]"
+          cargo test --locked --features skills-validation,test-mcp-oauth,session-visit,local-engage,tool-output-offload,lsp-diagnostics,test-instrumentation --lib --no-run -j 2 2>&1 | tee test-output.log
+          cargo test --locked --features skills-validation,test-mcp-oauth,session-visit,local-engage,tool-output-offload,lsp-diagnostics,test-instrumentation --tests --no-run -j 2 2>&1 | tee -a test-output.log
+          cargo test --locked --features skills-validation,test-mcp-oauth,session-visit,local-engage,tool-output-offload,lsp-diagnostics,test-instrumentation --tests --no-fail-fast 2>&1 | tee -a test-output.log
           pytest tests_tui/test_story_23_3_offload_tui.py -v --timeout=180
         env:
-          RUSTAIN_REQUIRE_LANDLOCK: "1"
           RUSTAIN_TUI_OFFLOAD: "1"
           RUSTAIN_TUI_BINARY: ${{ github.workspace }}/target/debug/rustain
       - name: Annotate test failures
