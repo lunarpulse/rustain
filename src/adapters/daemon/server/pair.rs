@@ -41,6 +41,12 @@ pub trait PairPort: Send + Sync {
     /// The person's answer. `decision` is the token of the comparison it answers.
     /// `false` when there is nothing to answer.
     fn command(&self, yes: bool, decision: u64) -> bool;
+    /// *The words match, and allow conversation with this peer*: a yes that is also the
+    /// writer's explicit opt-in. A port that cannot record one answers as a plain yes would
+    /// not: it refuses, so a talk-yes is never silently taken for a plain one.
+    fn command_talk(&self, _decision: u64) -> bool {
+        false
+    }
     /// The identity of the current pairing: a timer or queued act of an earlier one
     /// can tell it is not talking about this one.
     fn generation(&self) -> Option<u64>;
@@ -239,6 +245,12 @@ impl AttachServer {
                         .await;
                 }
             }
+            PairAction::VoteTalk { decision } => {
+                if !port.command_talk(decision) {
+                    self.pair_reply(conn_id, DaemonFrame::PairState { view: port.view() })
+                        .await;
+                }
+            }
             PairAction::Sync => {
                 self.pair_reply(conn_id, DaemonFrame::PairState { view: port.view() })
                     .await;
@@ -373,6 +385,7 @@ mod tests {
                 peer_key: "peer-key".into(),
                 proved_relay: "https://relay.example/".into(),
                 generation: 1,
+                conversation: None,
             }),
             ..comparing()
         };

@@ -80,6 +80,8 @@ mod share_reader;
 mod share_say;
 #[cfg(all(unix, feature = "p2p"))]
 mod share_serve;
+#[cfg(feature = "test-instrumentation")]
+mod test_child;
 // Story 26.4: the share feed reads the transcript through `project_rows`; the counts and the
 // rest of the view are for the slices that serve decisions.
 #[cfg(unix)]
@@ -933,6 +935,8 @@ async fn run_daemon_foreground(
         )
         .await;
     arm_node_recovery_harness(&server).await?;
+    #[cfg(feature = "test-instrumentation")]
+    test_child::arm(&server).await?;
 
     // Story 18.1b, AC5b — the A2A listener is a SIBLING `tokio::spawn` inside
     // this daemon's lifecycle. It shares this `node_tree`, this

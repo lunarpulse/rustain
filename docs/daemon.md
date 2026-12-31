@@ -32,6 +32,11 @@ can_interrupt = false # true: this peer's interrupt stops the exact running step
 agent_sends = false   # local agent's permission to send to this peer, default false
 ```
 
+You do not have to write this by hand: answering the words of a pairing with `t` instead of `y`
+records, in that pairing's own record, that your agent and that one peer may talk; see
+`docs/relay-pairing.md`, "Conversation consent at pairing". A rule you write here for the same
+peer wins over it, and it changes nothing for any other peer.
+
 Use the peer ID, not its alias, for the policy key. `allow` permits automatic
 queueing. `can_interrupt = true` lets that paired peer's `interrupt` message stop
 the step that was running when it arrived (it is independent of `accept`, and a
@@ -648,6 +653,27 @@ holds a writer connection to the daemon for the whole run, so `rustain attach` f
 terminal is read-only meanwhile; it never takes a lease another client holds. A standalone
 jump is one cycle over its own agents and the paired servers' asks, oldest wait first.
 
+**Instructing a local child (Story 26.5, protocol 30).** In a build with `local-engage`,
+`Enter` (or `Ctrl+X j` on a child that asks) on a local child's row of the attached Agents tab
+opens the same agent page the standalone terminal has, with the same private instruction
+editor (`e`; `Ctrl+X Enter` sends). The attached client holds no registry, so the page shows the
+roster row and the page the daemon sent when it opened, and a send is one
+`ClientFrame::InstructChild` (a request number, the editor's correlation, the child's agent id
+and the text, which prints only as its length) answered to that connection alone by
+`DaemonFrame::InstructResult`. The daemon judges it at its effect, with the authority it applies
+to every writer act: the connection must be trusted-local, read-write and hold the writer lease
+(checked at dispatch and again immediately before the hand-over), so a read-only attachment, a
+peer connection and a writer that lost the lease are refused and nothing is sent. The daemon
+resolves the child itself: only a running, owned, local node of its own registry is instructed;
+a paired peer's node, a child that has finished, one that is waiting or suspended, a name the
+registry does not know, an empty or over-long (8 KiB) text and a mailbox that does not take it
+are each refused in a sentence the page shows (`Daemon: ...`), and an accepted send ends at the
+receipt `Handed to the daemon's agent · not read back`: the daemon keeps no journal of an
+instruction, so nothing says the child read it. A connection that ends with a send unanswered
+leaves it `Unknown`, never resent. A v29 build on either side is refused at the handshake. The
+daemon launches no child agents of its own today, so the nodes it can instruct are those its
+registry holds as owned and running (a test build arms one through `test-instrumentation`).
+
 **Room items (Story 28.6).** What a shared room asks of this operator is a sixth roster source,
 read from the room's own record and invites. Each item is one row under NEEDS YOU, said as
 `room` (`docs room: bundle, revision 2 room bundle to decide`), counted once and owning one
@@ -663,7 +689,7 @@ opens in its place. The client then brings that room's own decision card in fron
 attachment is sent the count only. The room's name and labels are other members' words and
 reach a row clipped and made safe.
 
-The roster frames are protocol version 28 (shared with the approval fallback frames); the room items above, and the room target and detail they carry, are version 29. The daemon joins five sources (six with a room), each replaced whole
+The roster frames are protocol version 28 (shared with the approval fallback frames); the room items above, and the room target and detail they carry, are version 29; the instruction to a local child below is version 30. The daemon joins five sources (six with a room), each replaced whole
 at its own watermark: the pairings that qualify now, its own children (priced from their own
 operations, never guessed), what paired hosts reported, the asks and held messages of the paired
 conversation, and the dialogs a guest link really offered the writer's reader. A reported

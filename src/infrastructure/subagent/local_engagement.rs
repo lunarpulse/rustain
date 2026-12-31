@@ -114,6 +114,10 @@ pub enum LocalEngageStatus {
         reason: LocalEngageRefusal,
     },
     Unknown,
+    /// Attached hosts only (Story 26.5, protocol 30): the daemon put the instruction into the
+    /// agent's mailbox. An attached host keeps no journal to read a receipt or a reply back
+    /// from, so this is the last word of the send; it does not say the agent read it.
+    Handed,
 }
 
 #[derive(Clone, PartialEq, Eq)]

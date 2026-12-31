@@ -165,6 +165,11 @@ def creator_card(tui, what, timeout=150.0):
     raise AssertionError(f"{what}: no card\n{_screen_of(tui)}")
 
 
+def glued(screen: str) -> str:
+    """The screen with its frame glyph and every space taken out."""
+    return "".join(screen.replace("│", " ").split())
+
+
 def set_clocks(clocks, seconds):
     for clock in clocks.values():
         clock.write_text(str(seconds))
@@ -214,6 +219,22 @@ def one_wait(run, writers, clocks, probe, wake, answer):
     # The answered card closes with Esc; the wait is over everywhere before the clocks go back: nothing left of it on the page.
     _press_until(kira, ESC, lambda screen: "Decision:" not in screen, "the card closed", 30)
     _wait(lambda: "Approvals:" not in door_text(kira), "the wait cleared on the creator's page", 90)
+    # The room names the answer to every member, and a reopened door reads the same text.
+    sentence = "(creator) answered"
+    outcome = "allowed once." if answer == "allow" else "denied."
+    for who in (KIRA, MINA, JOON):
+        _wait(lambda who=who: glued(sentence) in glued(door_text(writers[who])),
+              f"the named answer on {who}'s page", 120)
+        # A narrow screen wraps inside words: compare with every space taken out.
+        record = glued(door_text(writers[who]))
+        assert glued(f"for Mina: {outcome}") in record, (who, record)
+        assert glued(probe) not in record and glued("written from the room") not in record, \
+            "the call is on the room's record"
+        assert glued("accepted the creator's answer") in record, (who, record)
+        again = glued(door_text(writers[who]))  # a second fresh open: the same words
+        assert glued(f"for Mina: {outcome}") in again and \
+            glued("accepted the creator's answer") in again, again
+        leave_door(writers[who])
     set_clocks(clocks, 0)
     leave_door(kira)
     return card

@@ -93,9 +93,20 @@ pub struct RosterClient {
     pages: BTreeMap<String, String>,
     announced: BTreeSet<TargetKey>,
     last_jump: Option<TargetKey>,
+    /// Instructions sent to local children and not yet answered (the attached agent page).
+    #[cfg(feature = "local-engage")]
+    pub(crate) in_flight: crate::adapters::tui::attached_agent::InFlight,
 }
 
 impl RosterClient {
+    /// Queue one frame whose request number this client mints, and return the number.
+    #[cfg(feature = "local-engage")]
+    pub(crate) fn queue(&mut self, make: impl FnOnce(u32) -> ClientFrame) -> u32 {
+        self.next_request = self.next_request.wrapping_add(1);
+        let request = self.next_request;
+        self.outbox.push_back(make(request));
+        request
+    }
     /// The standalone host's switch (the owner's collect opt-in is on).
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -259,6 +270,8 @@ pub fn apply_view(state: &mut TuiState, view: RosterView) -> bool {
         notifications::info(state, NoticeSource::Peer, toast);
     }
     crate::adapters::tui::mission_control::agents::sync(state);
+    #[cfg(feature = "local-engage")]
+    crate::adapters::tui::attached_agent::sync(state);
     true
 }
 
@@ -271,6 +284,8 @@ pub fn lost(state: &mut TuiState) {
     client.pending = None;
     client.outbox.clear();
     crate::adapters::tui::mission_control::agents::sync(state);
+    #[cfg(feature = "local-engage")]
+    crate::adapters::tui::attached_agent::lost(state);
 }
 
 fn request_open(
@@ -461,6 +476,13 @@ fn show(state: &mut TuiState, pending: Pending, detail: RosterDetail) {
     }
     match detail {
         RosterDetail::Child { page } => {
+            #[cfg(feature = "local-engage")]
+            let agent = match &pending.target {
+                TargetRef::Child { agent_id, .. } if state.roster.attached() => {
+                    Some(agent_id.clone())
+                }
+                _ => None,
+            };
             let mut text = page;
             if text.len() > PAGE_BYTES {
                 let mut end = PAGE_BYTES;
@@ -474,8 +496,15 @@ fn show(state: &mut TuiState, pending: Pending, detail: RosterDetail) {
                 .map(|line| inert(line, 400))
                 .collect::<Vec<_>>()
                 .join("\n");
-            state.roster.pages.insert(pending.row, text);
+            state.roster.pages.insert(pending.row, text.clone());
             crate::adapters::tui::mission_control::agents::sync(state);
+            // Attached, a local child opens its agent page with the instruction editor (the
+            // standalone terminal's own); the detail pane keeps the same page beneath it.
+            #[cfg(feature = "local-engage")]
+            if let Some(agent) = agent {
+                crate::adapters::tui::attached_agent::open(state, &agent, &text);
+                return;
+            }
             notifications::info(
                 state,
                 NoticeSource::Peer,

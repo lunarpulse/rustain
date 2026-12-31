@@ -27,13 +27,13 @@ use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::daemon::server::PeerOwnerPort;
 use crate::adapters::pair_rendezvous::Rendezvous;
 use crate::adapters::pair_session::{
-    Command, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session, SessionEnv,
-    relay_label,
+    Command, ConversationVerdict, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session,
+    SessionEnv, relay_label,
 };
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
 use crate::domain::models::{PairEnding, PairView, PeerId, RelayConfigState, RelayMode};
-use crate::domain::services::pairing::AuthorityTuple;
+use crate::domain::services::pairing::{AuthorityTuple, CeremonyId, PublicKey};
 use crate::infrastructure::runtime::peer_bridge::{OwnerCallError, owner_call};
 
 /// This host's identity key, the same one the peer transport signs with.
@@ -190,6 +190,48 @@ fn handed_off(
     }
 }
 
+/// The owner's answer to "will you let this peer's conversation through": `None` when it did
+/// not say (an older daemon does not know the question, or none runs).
+fn verdict_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Option<ConversationVerdict> {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => Some(ConversationVerdict::On),
+        Ok(PeerOwnerOutcome::Rendered {
+            text,
+            failed: false,
+        }) => Some(ConversationVerdict::Limited(text)),
+        Ok(PeerOwnerOutcome::Rendered { text, failed: true }) => {
+            Some(ConversationVerdict::NotOn(text))
+        }
+        _ => None,
+    }
+}
+
+fn consent_request(ceremony: &CeremonyId, peer: &PublicKey) -> PeerOwnerRequest {
+    PeerOwnerRequest::RecordConsent {
+        ceremony: hex::encode(ceremony.0),
+        peer: hex::encode(peer.0),
+    }
+}
+
+/// The owner's answer to a consent record: recorded, or why not.
+fn consent_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Result<(), String> {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => Ok(()),
+        Ok(PeerOwnerOutcome::Refused { reason } | PeerOwnerOutcome::Unknown { reason }) => {
+            Err(reason)
+        }
+        Ok(_) => Err("the daemon answered something else".to_owned()),
+        Err(OwnerCallError::NoDaemon) => Err("no rustain daemon is running".to_owned()),
+        Err(OwnerCallError::Failed(reason)) => Err(reason),
+    }
+}
+
+fn state_request(peer: &PeerId) -> PeerOwnerRequest {
+    PeerOwnerRequest::ConversationState {
+        peer: peer.as_str().to_owned(),
+    }
+}
+
 /// The owner's answer to "do you hold this tuple's route".
 fn readiness_of(
     outcome: Result<PeerOwnerOutcome, OwnerCallError>,
@@ -305,6 +347,20 @@ impl OwnerPort for IpcOwner {
         )
     }
 
+    fn record_consent(&self, ceremony: &CeremonyId, peer: &PublicKey) -> Result<(), String> {
+        consent_of(
+            self.runtime
+                .block_on(owner_call(&self.workspace, consent_request(ceremony, peer))),
+        )
+    }
+
+    fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {
+        verdict_of(
+            self.runtime
+                .block_on(owner_call(&self.workspace, state_request(peer))),
+        )
+    }
+
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
         let request = PeerOwnerRequest::Ready {
             tuple: tuple.clone(),
@@ -357,6 +413,18 @@ impl OwnerPort for InProcessOwner {
             tuple: tuple.clone(),
         };
         handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
+    }
+
+    fn record_consent(&self, ceremony: &CeremonyId, peer: &PublicKey) -> Result<(), String> {
+        consent_of(Ok(self
+            .runtime
+            .block_on(self.owner.handle(consent_request(ceremony, peer)))))
+    }
+
+    fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {
+        verdict_of(Ok(self
+            .runtime
+            .block_on(self.owner.handle(state_request(peer)))))
     }
 
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
@@ -481,6 +549,10 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
         )
     }
 
+    fn command_talk(&self, decision: u64) -> bool {
+        PairHost::command(self, Command::YesTalk { decision })
+    }
+
     fn generation(&self) -> Option<u64> {
         PairHost::generation(self)
     }
@@ -544,6 +616,10 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
         } else {
             Command::No { decision }
         })
+    }
+
+    fn vote_talk(&mut self, decision: u64) -> bool {
+        self.host.command(Command::YesTalk { decision })
     }
 
     fn poll(&mut self) -> Option<Option<PairView>> {

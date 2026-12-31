@@ -368,14 +368,19 @@ impl RoomApprovals {
     async fn repair(&self, room: &RoomId) {
         let rows = self.journal.lock().rows();
         for row in rows.into_iter().filter(|row| row.room == *room) {
-            let (at, wait, creator, outcome) =
-                (row.room, row.wait, row.creator.clone(), row.outcome);
+            let (at, wait, creator, outcome, authority) = (
+                row.room,
+                row.wait,
+                row.creator.clone(),
+                row.outcome,
+                row.authority,
+            );
             if !row.applied {
                 let done = self
                     .blocking(move |host| {
                         host.approval_applied_recorded(&at, &wait).unwrap_or(false)
                             || host
-                                .approval_publish_applied(&at, wait, creator, outcome)
+                                .approval_publish_applied(&at, wait, creator, outcome, authority)
                                 .is_ok()
                     })
                     .await
@@ -658,11 +663,15 @@ impl FallbackBackend for RoomApprovals {
             RoomAnswer::AllowOnce(_) => FallbackOutcome::AllowOnce,
             RoomAnswer::Deny => FallbackOutcome::Deny,
         };
+        // The authority the answer was accepted under, taken under the gate: a handover that
+        // arrives before the record is written or repaired does not void it.
+        let authority = self.host.approval_authority_of(room, signer).ok().flatten();
         let owed = Owed {
             room: *room,
             wait,
             creator: signer.clone(),
             outcome: recorded,
+            authority,
             applied: false,
             cleared: false,
         };
@@ -680,7 +689,7 @@ impl FallbackBackend for RoomApprovals {
                 let (at, creator) = (*room, signer.clone());
                 let _ = self
                     .blocking(move |host| {
-                        host.approval_publish_applied(&at, wait, creator, recorded)
+                        host.approval_publish_applied(&at, wait, creator, recorded, authority)
                             .and_then(|_| host.approval_publish_clear(&at, wait))
                     })
                     .await;

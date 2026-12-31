@@ -3,6 +3,7 @@
 //! Transport- and daemon-neutral: nothing here names the daemon or the peer transport.
 
 pub mod attempts;
+pub mod consent;
 #[cfg(test)]
 mod local_tests;
 #[cfg(test)]

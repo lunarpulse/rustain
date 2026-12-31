@@ -178,3 +178,12 @@ async fn proto19_a_v17_candidate_is_refused_before_any_owner_operation_and_nothi
 async fn proto19_the_build_before_the_route_revision_is_refused_before_any_owner_operation() {
     an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(18).await;
 }
+
+/// Story 26.5 (protocol 30): the build before `InstructChild` (v29) is refused at the handshake
+/// by this build's real attach server. An old client could not name the new frame and an old
+/// daemon would drop it unread, so the instruction path exists only between two builds that
+/// both know it; the refusal comes before any owner operation, and nothing persists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proto30_the_build_before_the_instruct_frame_is_refused_at_the_handshake() {
+    an_older_build_is_refused_before_any_owner_operation_and_nothing_persists(29).await;
+}

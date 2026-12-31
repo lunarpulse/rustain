@@ -95,6 +95,90 @@ impl LazyPeerOwner {
     }
 }
 
+/// Record the consent for the pending grant of `ceremony` with the peer holding key `peer`:
+/// refused unless the journal holds exactly that pending grant, and unless no tool command of
+/// this daemon's session could write the conversation directory (judged before it is created).
+fn record_consent(
+    server: &super::server::AttachServer,
+    workspace: &std::path::Path,
+    ceremony: &str,
+    peer: &str,
+) -> Result<(), String> {
+    use crate::domain::services::pairing::{GrantState, Hex};
+    let parse = |text: &str| hex::decode(text).map_err(|_| "a malformed identifier".to_owned());
+    let ceremony = Hex(parse(ceremony)?
+        .try_into()
+        .map_err(|_| "a malformed ceremony".to_owned())?);
+    let key = Hex(parse(peer)?
+        .try_into()
+        .map_err(|_| "a malformed peer key".to_owned())?);
+    let grant = crate::adapters::peer_authority::Pairings::for_workspace(workspace)
+        .grant(&ceremony)
+        .map_err(|error| format!("the pairing record cannot be read ({error})"))?
+        .filter(|grant| grant.state == GrantState::Pending && grant.key == key)
+        .ok_or_else(|| "no pending pairing of that ceremony with that peer".to_owned())?;
+    let _ = grant;
+    let root = super::conversation_receiver::conversation_root(server, workspace, None)
+        .map_err(|error| format!("{error:#}"))?;
+    crate::adapters::conversation::consent::ConsentStore::at(root)
+        .record(workspace, &ceremony, &key)
+}
+
+/// Whether this daemon will let `peer`'s conversation messages through, from the policy it
+/// composes from (the profile it started with, and the pairing's own consent) and from whether
+/// its transport carries conversation (`carries`: `None` while no transport is up yet, in which
+/// case the pairing that brings it up composes conversation then). `Done`: it will.
+/// `Rendered { failed: false }`: it will, with a condition. `Rendered { failed: true }`: it will
+/// not, and the text says why.
+fn conversation_state(
+    workspace: &std::path::Path,
+    selection: &crate::domain::models::profile::ProfileSelection,
+    carries: Option<bool>,
+    peer: &str,
+) -> PeerOwnerOutcome {
+    use crate::adapters::conversation::policy::{Accept, ConversationPolicy};
+    let no = |text: &str| PeerOwnerOutcome::Rendered {
+        text: text.to_owned(),
+        failed: true,
+    };
+    let Ok(peer) = PeerId::parse(peer) else {
+        return no("the peer is not a peer id");
+    };
+    let loaded = ConversationPolicy::load_selection(selection, workspace);
+    if !loaded.valid {
+        return no("your profile's conversation policy is invalid, so conversation stays off");
+    }
+    let policy = loaded.policy;
+    if policy.profile_enabled() == Some(false) {
+        return no("your profile sets enabled = false, which keeps conversation off");
+    }
+    let listed = policy.listed_rule(&peer);
+    if listed.is_some_and(|rule| rule.accept == Accept::Refuse) {
+        return no("your profile's rule for this peer refuses its messages");
+    }
+    if carries == Some(false) {
+        return no(crate::infrastructure::runtime::peer_bridge::CONVERSATION_NOT_COMPOSED);
+    }
+    if policy.rule(&peer).is_none() {
+        return no("the pairing's consent is not in effect");
+    }
+    match listed {
+        Some(rule) if rule.accept == Accept::Hold => PeerOwnerOutcome::Rendered {
+            text: "your profile's rule for this peer holds its messages for you, and the consent \
+                   does not change that"
+                .to_owned(),
+            failed: false,
+        },
+        Some(rule) if !rule.agent_sends => PeerOwnerOutcome::Rendered {
+            text: "your profile's rule for this peer does not let your agent send to it (its \
+                   messages to you are let in)"
+                .to_owned(),
+            failed: false,
+        },
+        _ => PeerOwnerOutcome::Done,
+    }
+}
+
 /// Whether `request` is a step of a pairing that may bring the peer transport up now: a
 /// route step for a promoted pairing, the handoff of the **exact** current tuple, or the
 /// proof probe of the exact live probe-only grant.
@@ -132,6 +216,40 @@ impl PeerOwnerPort for LazyPeerOwner {
     }
 
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+        // The consent of a pairing is recorded here, by the daemon: only it knows what its
+        // session's tool commands could write, so only it makes the protected directory.
+        if let PeerOwnerRequest::RecordConsent { ceremony, peer } = &request {
+            let Some(server) = self.server.upgrade() else {
+                return PeerOwnerOutcome::Refused {
+                    reason: "the daemon is stopping".to_owned(),
+                };
+            };
+            let (workspace, ceremony, peer) =
+                (self.workspace.clone(), ceremony.clone(), peer.clone());
+            return tokio::task::spawn_blocking(move || {
+                match record_consent(&server, &workspace, &ceremony, &peer) {
+                    Ok(()) => PeerOwnerOutcome::Done,
+                    Err(reason) => PeerOwnerOutcome::Refused { reason },
+                }
+            })
+            .await
+            .unwrap_or(PeerOwnerOutcome::Unknown {
+                reason: "the consent could not be recorded".to_owned(),
+            });
+        }
+        // Asked with this daemon's own policy in hand; brings nothing up and changes nothing.
+        if let PeerOwnerRequest::ConversationState { peer } = &request {
+            let (workspace, selection) = (self.workspace.clone(), self.selection.clone());
+            let carries = self.cell.get().map(|owner| owner.carries_conversation());
+            let peer = peer.clone();
+            return tokio::task::spawn_blocking(move || {
+                conversation_state(&workspace, &selection, carries, &peer)
+            })
+            .await
+            .unwrap_or(PeerOwnerOutcome::Unknown {
+                reason: "the conversation state could not be read".to_owned(),
+            });
+        }
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
         }

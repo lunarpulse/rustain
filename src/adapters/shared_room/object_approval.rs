@@ -139,6 +139,13 @@ pub struct FallbackAppliedBody {
     pub wait: EntryHash,
     pub creator: PeerId,
     pub outcome: FallbackOutcome,
+    /// The entry that shows `creator` held the creator's authority when the host accepted its
+    /// answer: the `succession` that installed it, or the genesis for the founder. The fold
+    /// judges the authority at that entry, so a handover that arrives before the record is
+    /// written (or repaired) does not void an answer that was valid when it was accepted. Without
+    /// it the authority is judged at this entry itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<EntryHash>,
 }
 
 impl FallbackAppliedBody {

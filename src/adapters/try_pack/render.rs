@@ -94,7 +94,11 @@ fn render_commands(page: &mut String, scene: &Scene) {
 fn command_line(side: Side, command: &SceneCommand) -> String {
     let side = side.as_str();
     match command {
-        SceneCommand::Pair {} => format!("{side}: run `rustain pair`."),
+        SceneCommand::Pair {} => format!(
+            "{side}: run `rustain pair`. Where the words are compared, type `t` instead of `y` to \
+             say they match and that your agent and the peer may talk: that is your own opt-in, \
+             and no profile edit is needed. On hq the same is the `t` key on the words card."
+        ),
         SceneCommand::PeerRevoke { peer } => format!(
             "{side}: run `rustain peer revoke <name of {}>`; `rustain peer list` shows the name.",
             peer.side().as_str()

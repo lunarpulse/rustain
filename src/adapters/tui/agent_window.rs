@@ -43,6 +43,9 @@ pub struct AgentWindowState {
     row: Option<AgentRowView>,
     /// The agent has left the roster.
     pub gone: bool,
+    /// The facts are the daemon's page, not a local registry's row: the header says only what
+    /// the roster row said (a name, a state, who owns it) and the body is the daemon's page.
+    daemon: bool,
     /// The transcript the window last showed (kept when the agent leaves the roster).
     tail: String,
     /// The protected local instruction editor's view of this window (never the draft text).
@@ -64,6 +67,7 @@ fn content(
     agent_id: &AgentId,
     row: Option<&AgentRowView>,
     gone: bool,
+    daemon: bool,
     entries: &[AgentRowView],
     tail: &str,
 ) -> (String, ArtifactBody) {
@@ -73,6 +77,7 @@ fn content(
         header.push('\n');
     }
     match row {
+        Some(row) if daemon => header.push_str(&agent_panel::daemon_facts(row)),
         Some(row) => header.push_str(&agent_panel::facts(row, entries)),
         None => {
             header.push_str("Agent: ");
@@ -89,18 +94,29 @@ impl AgentWindowState {
     /// A window on `agent_id`: its facts from the roster, its transcript from the cached tail.
     #[must_use]
     pub fn new(agent_id: AgentId, entries: &[AgentRowView], tail: &str) -> Self {
+        Self::build(agent_id, entries, tail, false)
+    }
+
+    /// A window on a child of the daemon (attached host): `tail` is the page the daemon sent.
+    #[must_use]
+    pub fn of_daemon(agent_id: AgentId, entries: &[AgentRowView], tail: &str) -> Self {
+        Self::build(agent_id, entries, tail, true)
+    }
+
+    fn build(agent_id: AgentId, entries: &[AgentRowView], tail: &str, daemon: bool) -> Self {
         let row = entries
             .iter()
             .find(|entry| entry.agent_id == agent_id)
             .cloned();
         let gone = row.is_none();
-        let (header, body) = content(&agent_id, row.as_ref(), gone, entries, tail);
+        let (header, body) = content(&agent_id, row.as_ref(), gone, daemon, entries, tail);
         Self {
             text: ArtifactWindowState::new(agent_id.as_str().to_owned(), header, body)
                 .with_empty_text(NO_OUTPUT),
             agent_id,
             row,
             gone,
+            daemon,
             tail: tail.to_owned(),
             #[cfg(feature = "local-engage")]
             engagement: Default::default(),
@@ -128,6 +144,7 @@ impl AgentWindowState {
             &self.agent_id,
             self.row.as_ref(),
             self.gone,
+            self.daemon,
             entries,
             &self.tail,
         );
@@ -205,6 +222,10 @@ pub fn open(state: &mut TuiState, agent_id: AgentId) {
 /// the frame). A vanished agent's cache entry is gone, so the window keeps the transcript it
 /// last showed ([`AgentWindowState::follow`]).
 pub fn refresh(state: &mut TuiState) {
+    // The attached host holds no registry: its page follows the daemon's roster instead.
+    if state.roster.attached() {
+        return;
+    }
     let Some(window) = state.agent_window.as_mut() else {
         return;
     };
@@ -246,6 +267,10 @@ pub fn search_editing(state: &TuiState) -> bool {
 /// paints no hint and the key is inert.
 #[must_use]
 pub fn pause_label(state: &TuiState) -> Option<&'static str> {
+    // Attached, the page is a view of the daemon's child: pausing is the standalone host's.
+    if state.roster.attached() {
+        return None;
+    }
     let row = state.agent_window.as_ref().filter(|w| !w.gone)?.row()?;
     agent_panel::pause_label(row.current_status)
 }
@@ -253,29 +278,26 @@ pub fn pause_label(state: &TuiState) -> Option<&'static str> {
 /// Whether `x` is offered now.
 #[must_use]
 pub fn can_kill(state: &TuiState) -> bool {
-    state
-        .agent_window
-        .as_ref()
-        .filter(|window| !window.gone)
-        .and_then(AgentWindowState::row)
-        .is_some_and(agent_panel::can_kill)
+    !state.roster.attached()
+        && state
+            .agent_window
+            .as_ref()
+            .filter(|window| !window.gone)
+            .and_then(AgentWindowState::row)
+            .is_some_and(agent_panel::can_kill)
 }
 
 pub(crate) fn on_key(state: &mut TuiState, key: Key, host: Host) -> InputAction {
     #[cfg(feature = "local-engage")]
     if crate::adapters::tui::agent_engagement::shielded(state) {
-        if host == Host::Local && is_top(state) && key == Key::Esc {
+        if is_top(state) && key == Key::Esc {
             reducer::back(state);
         }
         return InputAction::Consumed;
     }
     #[cfg(feature = "local-engage")]
     if crate::adapters::tui::agent_engagement::editing(state) {
-        return if host == Host::Local {
-            crate::adapters::tui::agent_engagement::on_key(state, key)
-        } else {
-            InputAction::Consumed
-        };
+        return crate::adapters::tui::agent_engagement::on_key(state, key);
     }
     text::on_key_in(
         state,
@@ -958,11 +980,12 @@ mod tests {
             &agent.agent_id,
             Some(&agent),
             false,
+            false,
             std::slice::from_ref(&agent),
             &"x".repeat(TAIL_BYTES),
         );
         assert!(header.contains("Transcript: the last 8 KiB"), "{header}");
-        let (header, _) = content(&agent.agent_id, Some(&agent), false, &[], "short");
+        let (header, _) = content(&agent.agent_id, Some(&agent), false, false, &[], "short");
         assert!(!header.contains("Transcript:"));
     }
 

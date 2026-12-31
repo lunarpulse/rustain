@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub use super::roster_wire::{RosterDetail, RosterOutcome, RosterRequest};
+pub use super::roster_wire::{InstructOutcome, RosterDetail, RosterOutcome, RosterRequest};
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};
@@ -142,7 +142,14 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// decoded. Local IPC only. The peer wire gains the room profile 8 operations `spend`, `limit`,
 /// `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`, which an older build
 /// refuses as unknown.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// v30 (Stories 26.7 and 26.5): `PairAction::VoteTalk`, the words-card answer that means "the
+/// words match and my agent and this peer may talk"; `PeerOwnerRequest::ConversationState`;
+/// and `ClientFrame::InstructChild` with `DaemonFrame::InstructResult`, the writer's
+/// instruction to one running local child and the answer to that connection alone. A v29 peer
+/// on either side knows none of them; the exact-match version makes the combination fail at
+/// the handshake, so nothing is misread, dropped or taken for a plain yes. Local IPC only.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -903,6 +910,21 @@ pub enum ClientFrame {
         request: u32,
         action: crate::adapters::daemon::roster_wire::RosterRequest,
     },
+    /// The writer's instruction to one running local child of this daemon (Story 26.5,
+    /// protocol 30). The same gate as every writer act: TrustedLocal, read-write **and** the
+    /// connection holding the writer lease, checked at dispatch and again immediately before the
+    /// instruction is handed over; a read-only attachment, a peer connection and a connection
+    /// that lost the lease are refused and nothing is sent. The daemon resolves the child
+    /// itself: only a running, owned, local node of its own registry is instructed, never a
+    /// paired peer's node and never one that has settled. `correlation` is the client's key of
+    /// this one send, echoed by the answer ([`DaemonFrame::InstructResult`]); a correlation is
+    /// handed over at most once.
+    InstructChild {
+        request: u32,
+        correlation: String,
+        agent_id: crate::domain::models::AgentId,
+        text: crate::adapters::share::PrivateText,
+    },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
     /// pairing stands. TrustedLocal **and** the writer, checked at dispatch on
@@ -1252,6 +1274,15 @@ pub enum PairAction {
         #[serde(default)]
         decision: u64,
     },
+    /// *The words match, and let my agent and this peer talk*: a `Vote { yes: true }` that is
+    /// also the writer's explicit conversation consent (the `t` key of the words card),
+    /// recorded in this ceremony's own pairing record. Names the comparison like any yes. The
+    /// one way to give the consent; a daemon of an older protocol cannot decode it, which is
+    /// why the protocol version moved to 30.
+    VoteTalk {
+        #[serde(default)]
+        decision: u64,
+    },
     /// Report the current state again (a surface that just attached or resumed).
     Sync,
 }
@@ -1311,6 +1342,22 @@ pub enum PeerOwnerRequest {
     Ready {
         /// The tuple asked about.
         tuple: AuthorityTuple,
+    },
+    /// Record the operator's conversation consent for the **pending** grant of `ceremony`
+    /// whose peer endpoint key is `peer` (both hex), in the daemon's tool-protected
+    /// conversation directory, before the local yes is sent. `Done`: it is recorded. `Refused`:
+    /// it is not, and why (no such pending grant, or a directory a tool could write). The
+    /// daemon checks both against the journal; nothing here names a path.
+    RecordConsent { ceremony: String, peer: String },
+    /// Whether this daemon will let `peer`'s conversation messages through, asked once a
+    /// pairing that carries the operator's consent stands, so the receipt says only what is
+    /// true. `Done`: it will. `Rendered { failed: false }`: it will, with the condition in the
+    /// text. `Rendered { failed: true }`: it will not, and the text says why (the profile turns
+    /// conversation off or refuses the peer, the daemon needs a restart). Brings nothing up and
+    /// changes nothing.
+    ConversationState {
+        /// The peer (its peer id) whose consent was just recorded.
+        peer: String,
     },
     /// One paired-conversation message (Story 26.3). The text rides this local
     /// socket to the owner and nowhere else; every answer about it is body-free.
@@ -2243,6 +2290,12 @@ pub enum DaemonFrame {
         request: u32,
         outcome: crate::adapters::daemon::roster_wire::RosterOutcome,
     },
+    /// The answer to a [`ClientFrame::InstructChild`], to its connection alone.
+    InstructResult {
+        request: u32,
+        correlation: String,
+        outcome: crate::adapters::daemon::roster_wire::InstructOutcome,
+    },
     /// Pushed to the writer that opened a link: what its reader shows next. Never to a mirror
     /// or a peer attachment.
     ShareReader { event: ReaderEvent },
@@ -2956,6 +3009,12 @@ mod tests {
                 request: 5,
                 effort: Reasoning::Off,
             },
+            ClientFrame::InstructChild {
+                request: 4,
+                correlation: "c-1".into(),
+                agent_id: crate::domain::models::AgentId::new(),
+                text: crate::adapters::share::PrivateText::new("look at the logs"),
+            },
             ClientFrame::Detach,
         ]
     }
@@ -3362,6 +3421,18 @@ mod tests {
                 request: 6,
                 outcome: EffortOutcome::Refused {
                     reason: EffortRefusal::ReadOnly,
+                },
+            },
+            DaemonFrame::InstructResult {
+                request: 4,
+                correlation: "c-1".into(),
+                outcome: InstructOutcome::Accepted,
+            },
+            DaemonFrame::InstructResult {
+                request: 5,
+                correlation: "c-2".into(),
+                outcome: InstructOutcome::Refused {
+                    reason: "That agent is not running. Nothing was sent.".into(),
                 },
             },
             DaemonFrame::Detached,

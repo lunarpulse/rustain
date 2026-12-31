@@ -844,6 +844,12 @@ fn exactly_one_production_caller_reaches_send_to() {
         .position(|name| name.ends_with("adapters/daemon/server/roster_actions.rs"))
         .expect("the roster acts answer through `AttachServer::send_to`");
     callers.remove(roster);
+    // The writer's instruction to a local child (Story 26.5, protocol 30) is answered through it.
+    let instruct = callers
+        .iter()
+        .position(|name| name.ends_with("adapters/daemon/server/roster_instruct.rs"))
+        .expect("the instruct frame answers through `AttachServer::send_to`");
+    callers.remove(instruct);
     // Story 26.3 adds exactly one more: the conversation sender link, which is
     // itself composed nowhere in production until slice 6 (no owner binds it).
     callers.sort();

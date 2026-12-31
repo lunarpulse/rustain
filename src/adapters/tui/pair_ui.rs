@@ -42,6 +42,12 @@ pub trait PairControl: Send {
     /// `decision` is the token of the comparison the answer is for (0 when no
     /// comparison is on screen, the only case in which a `no` names none).
     fn vote(&mut self, yes: bool, decision: u64) -> bool;
+    /// *The words match, and allow conversation with this peer*: a yes that is also the
+    /// writer's explicit opt-in. A host that cannot carry it refuses (a plain yes is never
+    /// sent in its place).
+    fn vote_talk(&mut self, _decision: u64) -> bool {
+        false
+    }
     /// A new view since the last call, if one arrived (`Some(None)`: nothing is
     /// pending). Hosts whose updates arrive as frames return `None` always.
     fn poll(&mut self) -> Option<Option<PairView>>;
@@ -57,7 +63,7 @@ pub trait PairControl: Send {
 pub struct PairUi {
     control: Option<Box<dyn PairControl>>,
     writer: bool,
-    outbox: VecDeque<(bool, u64)>,
+    outbox: VecDeque<(bool, u64, bool)>,
     paint: pair::PaintMark,
     comparison: u64,
     view: Option<PairView>,
@@ -320,6 +326,21 @@ pub fn armed(state: &TuiState) -> bool {
 /// The person's answer to the words. Dropped before the words are armed and
 /// whenever the frame does not offer it.
 pub fn answer(state: &mut TuiState, yes: bool) {
+    answer_with(state, yes, false);
+}
+
+/// `t` on the words card: *the words match, and let my agent and this peer talk*. Dropped
+/// exactly where a `y` is; a plain `y` never carries the opt-in.
+pub fn answer_talk(state: &mut TuiState) {
+    if matches!(
+        pair::payload(state).map(|p| p.rail),
+        Some(PairRail::Compare)
+    ) {
+        answer_with(state, true, true);
+    }
+}
+
+fn answer_with(state: &mut TuiState, yes: bool, talk: bool) {
     let now = state.notifications.now();
     let Some(payload) = pair::payload(state) else {
         return;
@@ -342,7 +363,7 @@ pub fn answer(state: &mut TuiState, yes: bool) {
     };
     // Both answers name the comparison on screen (zero before there is one): a
     // delayed *no* is as stale as a delayed *yes*.
-    state.pair.outbox.push_back((yes, decision));
+    state.pair.outbox.push_back((yes, decision, talk));
     // The frame answers at once about what this side did and claims nothing more:
     // `y` waits for the peer, `n` is only a request (CC-15).
     if let Some(PairStage::Comparing { voted, .. }) = state.pair.view.as_mut().map(|v| &mut v.stage)
@@ -379,7 +400,7 @@ pub fn escape(state: &mut TuiState) {
                 .as_ref()
                 .is_some_and(|view| !view.is_final())
             {
-                state.pair.outbox.push_back((false, 0));
+                state.pair.outbox.push_back((false, 0, false));
             } else {
                 state.pair.view = None;
                 pair::remove(state);
@@ -392,12 +413,14 @@ pub fn escape(state: &mut TuiState) {
 /// Both hosts' tick: send what the person answered, read what the pairing did,
 /// and keep the countdown honest.
 pub fn tick(state: &mut TuiState) {
-    while let Some((yes, decision)) = state.pair.outbox.pop_front() {
-        let sent = state
-            .pair
-            .control
-            .as_mut()
-            .is_some_and(|control| control.vote(yes, decision));
+    while let Some((yes, decision, talk)) = state.pair.outbox.pop_front() {
+        let sent = state.pair.control.as_mut().is_some_and(|control| {
+            if talk {
+                control.vote_talk(decision)
+            } else {
+                control.vote(yes, decision)
+            }
+        });
         if !sent {
             notifications::warning(
                 state,
@@ -518,7 +541,7 @@ fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRa
                 let tail = if *voted {
                     format!("You confirmed. Waiting for {peer}...  n: cancel")
                 } else {
-                    "Same words: y.  Different: n.".to_owned()
+                    "Same words: y (t: and talk).  Different: n.".to_owned()
                 };
                 return (
                     format!(
@@ -548,7 +571,8 @@ fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRa
                         "{head}\n{peer} shows the same three words if you reached the right \
                          machine.\nCompare them with the server operator in another channel \
                          (call or chat).\nSame words: press y.  Different words: press n to \
-                         cancel with {peer}.\n\n{left}  Actions become live 500 ms after first \
+                         cancel with {peer}.\nSame words, and let your agent and {peer} talk: \
+                         press t instead of y.\n\n{left}  Actions become live 500 ms after first \
                          paint."
                     ),
                     summary,
@@ -664,6 +688,7 @@ mod tests {
     #[derive(Default)]
     struct Script {
         opened: Vec<String>,
+        talk_votes: Vec<u64>,
         votes: Vec<bool>,
         decisions: Vec<u64>,
         views: VecDeque<Option<PairView>>,
@@ -701,6 +726,10 @@ mod tests {
             let mut script = self.0.lock();
             script.votes.push(yes);
             script.decisions.push(decision);
+            true
+        }
+        fn vote_talk(&mut self, decision: u64) -> bool {
+            self.0.lock().talk_votes.push(decision);
             true
         }
         fn poll(&mut self) -> Option<Option<PairView>> {
@@ -834,6 +863,59 @@ mod tests {
         assert_eq!(script.lock().votes, vec![true]);
     }
 
+    /// 26.7 AC6: `t` on the words card is a yes that is also the opt-in, at no extra act: it is
+    /// dropped exactly where a `y` is, names its comparison, and a plain `y` never carries it.
+    #[test]
+    fn the_talk_key_is_a_yes_with_the_opt_in_and_a_plain_yes_carries_none() {
+        for talk in [true, false] {
+            let (mut state, script) = rig(true);
+            assert!(intercept_paste(&mut state, LINK));
+            script.lock().views.push_back(Some(comparing(false)));
+            tick(&mut state);
+            let press = |state: &mut TuiState| {
+                if talk {
+                    answer_talk(state);
+                } else {
+                    answer(state, true);
+                }
+                tick(state);
+            };
+            press(&mut state);
+            assert!(script.lock().votes.is_empty() && script.lock().talk_votes.is_empty());
+            pair::payload(&state).expect("payload").painted.mark();
+            tick(&mut state);
+            press(&mut state);
+            assert!(
+                script.lock().votes.is_empty() && script.lock().talk_votes.is_empty(),
+                "inside the window"
+            );
+            let now = state.notifications.now();
+            state.pair.armed_at = Some(now);
+            press(&mut state);
+            let seen = script.lock();
+            if talk {
+                assert_eq!(
+                    (seen.talk_votes.clone(), seen.votes.clone()),
+                    (vec![7], vec![])
+                );
+            } else {
+                assert_eq!(
+                    (seen.talk_votes.clone(), seen.votes.clone()),
+                    (vec![], vec![true])
+                );
+            }
+        }
+        // Once the yes is given, only `n` remains: a late `t` sends nothing.
+        let (mut state, script) = rig(true);
+        assert!(intercept_paste(&mut state, LINK));
+        script.lock().views.push_back(Some(comparing(true)));
+        tick(&mut state);
+        state.pair.armed_at = Some(state.notifications.now());
+        answer_talk(&mut state);
+        tick(&mut state);
+        assert!(script.lock().talk_votes.is_empty());
+    }
+
     #[test]
     fn n_claims_nothing_until_the_outcome_is_authoritative() {
         let (mut state, script) = rig(true);
@@ -904,6 +986,7 @@ mod tests {
             peer_key: "peer-key".into(),
             proved_relay: "https://relay.example/".into(),
             generation: 1,
+            conversation: None,
         };
         script.lock().views.push_back(Some(PairView {
             issuer: false,

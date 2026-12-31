@@ -4,9 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::fold::{MemberState, Projection};
-use super::object::EntryHash;
-use super::object_approval::WaitClass;
+use super::fold::{MemberState, Projection, VerifiedSet};
+use super::object::{Actor, EntryHash, Hash32};
+use super::object_approval::{FallbackOutcome, WaitClass};
+use super::view::{PostKind, PostView};
 use crate::domain::models::PeerId;
 
 /// One current member's setting, as the record folds it.
@@ -93,4 +94,67 @@ impl ApprovalsView {
             deadlock_eligible: false,
         }
     }
+}
+
+/// The record's lines for the answers the creator gave as the fallback: who answered, for whom
+/// and what the waiting host accepted. The words are the host's own and carry only public facts:
+/// the member's agent and operator labels and the outcome, never the call. An answer stays on
+/// the record after its wait is cleared or its members have gone, under the labels they declared.
+pub(super) fn answer_posts(set: &VerifiedSet, projection: &Projection) -> Vec<PostView> {
+    // The labels a membership declared; the creator is named by its latest membership.
+    let owner_of = |peer: &PeerId, membership: &Hash32| {
+        projection
+            .members()
+            .iter()
+            .find(|member| member.peer == *peer && member.membership == *membership)
+            .map(|member| &member.descriptor)
+    };
+    // The creator's labels are those of the membership its answer's causal past holds.
+    let creator_of = |peer: &PeerId, membership: Option<&Hash32>| {
+        membership.and_then(|membership| owner_of(peer, membership))
+    };
+    // Labels are what other hosts declared: the same neutralisation as the record's headers, so
+    // none of them can pose as a role or a tag in the host's own wording.
+    let label = |text: &str| super::declared::declared(text);
+    let mut posts = Vec::new();
+    for wait in projection.approval_waits() {
+        let (Some((creator, outcome)), Some(hash)) = (&wait.applied, wait.applied_entry) else {
+            continue;
+        };
+        let Some(entry) = set.get(&hash) else {
+            continue;
+        };
+        let owner = owner_of(&wait.owner, &wait.membership);
+        let word = match outcome {
+            FallbackOutcome::AllowOnce => "allowed once",
+            FallbackOutcome::Deny => "denied",
+        };
+        let text = format!(
+            "{} (creator) answered {}'s approval for {}: {word}.",
+            creator_of(creator, wait.applied_membership.as_ref()).map_or_else(
+                || "the creator".to_owned(),
+                |held| label(&held.operator_label)
+            ),
+            owner.map_or_else(|| "a member".to_owned(), |held| label(&held.agent_name)),
+            owner.map_or_else(
+                || "its operator".to_owned(),
+                |held| label(&held.operator_label)
+            ),
+        );
+        posts.push(PostView {
+            entry: hash,
+            author: entry.entry().author.clone(),
+            agent_name: owner.map(|held| held.agent_name.clone()),
+            operator_label: owner.map(|held| held.operator_label.clone()),
+            actor: Actor::Operator,
+            at_ms: entry.entry().at_ms,
+            text,
+            outcomes: Vec::new(),
+            names: Vec::new(),
+            reply_to: None,
+            kind: PostKind::Fallback,
+            item: None,
+        });
+    }
+    posts
 }

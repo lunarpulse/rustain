@@ -378,13 +378,13 @@ Also inherits: Markdown body.
 |---|---|---|---|---|
 | `p` | Pause the agent, or resume it when suspended | local | portable |  |
 | `x` | Ask to kill the agent and its subtree; a decision confirms it | local | portable |  |
-| `c` | Copy the agent transcript's original text (refused above 8 MiB), never the sanitized display | local | portable |  |
-| `/` | Show only the transcript lines that contain a query | local | portable |  |
-| `Esc` | Clear a kept filter, else back to the frame beneath | local | portable |  |
-| `Ctrl+C` | Back to the frame beneath without cancelling work | local | portable |  |
-| `Ctrl+X` | Open the Ctrl+X menu above the agent window | local | portable |  |
-| `Ctrl+P` | Open the command palette above the agent window | local | portable |  |
-| `Ctrl+Q` | Ask to quit without closing the agent window | local | portable |  |
+| `c` | Copy the agent transcript's original text (refused above 8 MiB), never the sanitized display | local, attached | portable |  |
+| `/` | Show only the transcript lines that contain a query | local, attached | portable |  |
+| `Esc` | Clear a kept filter, else back to the frame beneath | local, attached | portable |  |
+| `Ctrl+C` | Back to the frame beneath without cancelling work | local, attached | portable |  |
+| `Ctrl+X` | Open the Ctrl+X menu above the agent window | local, attached | portable |  |
+| `Ctrl+P` | Open the command palette above the agent window | local, attached | portable |  |
+| `Ctrl+Q` | Ask to quit without closing the agent window | local, attached | portable |  |
 
 ## Adapters
 

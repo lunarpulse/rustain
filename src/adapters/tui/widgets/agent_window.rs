@@ -144,6 +144,7 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
         Some(Status::Replied { .. }) => "Receipt: Replied".into(),
         Some(Status::Refused { reason }) => format!("Receipt: Refused · {reason:?}"),
         Some(Status::Unknown) => "Receipt: Unknown · unconfirmed; not retried".into(),
+        Some(Status::Handed) => "Receipt: Handed to the daemon's agent · not read back".into(),
     };
     // Receipt outranks all optional metadata, even in a one-row viewport.
     frame.render_widget(Line::raw(receipt), row(y));
@@ -161,6 +162,14 @@ fn paint_editor(frame: &mut Frame<'_>, rect: Rect, state: &TuiState, show_caret:
     let notice = w.notice.or_else(|| engage::send_block(state));
     let note = notice.map(|why| format!("Send unavailable: {why}"));
     if let Some(line) = &note {
+        detail_rows(&mut details, line, width);
+    }
+    // What the daemon said of a refused send (attached host), in its own words.
+    let daemon = w
+        .daemon_note
+        .as_deref()
+        .map(|words| format!("Daemon: {}", sanitize_display_line(words)));
+    if let Some(line) = &daemon {
         detail_rows(&mut details, line, width);
     }
     // The latest `Unknown` send stays visible, read-only, under a warning.

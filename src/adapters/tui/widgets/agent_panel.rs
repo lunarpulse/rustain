@@ -223,6 +223,18 @@ fn scalar(text: &str) -> String {
     crate::domain::services::peer_text::sanitize_display_line(text)
 }
 
+/// The header of the page of a child of the daemon (attached host): only what the roster row
+/// said. Its numbers (model, turns, tokens, spend) are in the daemon's page below, never here.
+#[must_use]
+pub fn daemon_facts(entry: &AgentRowView) -> String {
+    format!(
+        "Agent: {}\nStatus: {}\nOwnership: {} owned by the daemon",
+        scalar(&entry.subagent_type),
+        status_word(entry),
+        ownership_glyph(entry.ownership),
+    )
+}
+
 /// The facts of an agent, one per line: the header of the agent window and the head of the
 /// detail preview. `entries` is the whole roster (the children are listed from it).
 #[must_use]
