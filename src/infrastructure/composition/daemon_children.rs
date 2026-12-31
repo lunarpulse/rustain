@@ -90,6 +90,9 @@ pub struct InstallParts<'a> {
     pub sandbox_policy: Arc<tokio::sync::RwLock<SandboxPolicy>>,
     pub ledger: Arc<dyn UsageLedgerPort>,
     pub config: Arc<arc_swap::ArcSwap<AppConfig>>,
+    /// The sandbox confines the commands a child starts; without it the worker has no command
+    /// tool.
+    pub commands_confined: bool,
 }
 
 impl DaemonDelegation {
@@ -199,21 +202,25 @@ impl DaemonDelegation {
         // attempt writes its own receipt to the session ledger.
         let (runner, _) = with_configured_limits(runner, &config, true);
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
-        let provider = Arc::new(
-            foreground_provider(
-                runner,
-                Arc::new(self.node_tree.clone()),
-                // A daemon offers no named agents: the registry is empty and stays so.
-                Arc::new(tokio::sync::RwLock::new(
-                    crate::adapters::agent_registry::AgentRegistry::new(),
-                )),
-                Arc::new(parts.models),
-                prepared.spool.clone(),
-                parts.config,
-                true,
-            )
-            .with_launch_gate(self.gate.clone()),
-        );
+        let commands_confined = parts.commands_confined;
+        let provider = foreground_provider(
+            runner,
+            Arc::new(self.node_tree.clone()),
+            // A daemon offers no named agents: the registry is empty and stays so.
+            Arc::new(tokio::sync::RwLock::new(
+                crate::adapters::agent_registry::AgentRegistry::new(),
+            )),
+            Arc::new(parts.models),
+            prepared.spool.clone(),
+            parts.config,
+            true,
+        )
+        .with_launch_gate(self.gate.clone());
+        let provider = Arc::new(if commands_confined {
+            provider
+        } else {
+            provider.without_commands()
+        });
         parts.composite.set_subagent_provider(provider.clone());
         let _ = self.installed.set(Installed {
             provider,
@@ -258,6 +265,10 @@ impl RuntimeLifecycle for DaemonDelegation {
         // The worker's commands: every process group is ended and waited for; one that could
         // not be proved gone makes the stop an unclean one.
         installed.child_tools.settle_commands().await == 0
+    }
+
+    fn close(&self) {
+        self.gate.close();
     }
 
     async fn shutdown(&self) -> bool {

@@ -935,6 +935,9 @@ struct ConnRegistry {
     /// The highest connection id of a writer that has left the registry (ids only grow).
     /// A writer whose id is at or below it is gone, whatever `last_writer_conn_id` says.
     writers_gone: Arc<AtomicU64>,
+    /// Story 26.11: a delegated worker has answered in the open operator turn, so the rest of
+    /// the turn's content goes to the writer alone (see `fanout`); cleared when the turn ends.
+    private_turn: bool,
 }
 
 impl ConnRegistry {
@@ -2720,7 +2723,12 @@ impl AttachServer {
                 transcript: conv
                     .messages
                     .iter()
-                    .map(crate::infrastructure::runtime::event_bus::public_transcript_message)
+                    .map(|row| {
+                        crate::infrastructure::runtime::event_bus::audience_transcript_message(
+                            row,
+                            trusted_local && granted_mode == AttachMode::ReadWrite,
+                        )
+                    })
                     .collect(),
                 permission_mode: self.core.security.current_mode(),
                 channels: vec![ChannelKind::Terminal],
@@ -4219,6 +4227,9 @@ impl AttachServer {
                 before_index,
                 count,
             } => {
+                let writer = tier == ConnectionTier::TrustedLocal
+                    && self.conn_standing(conn_id).await.map(|(mode, _)| mode)
+                        == Some(AttachMode::ReadWrite);
                 let (messages, has_more) = {
                     let conv = self.conversation.lock().await;
                     let count = count.max(1);
@@ -4226,8 +4237,13 @@ impl AttachServer {
                     let end = end.min(conv.messages.len());
                     let start = end.saturating_sub(count);
                     (
-                        conv.messages[start..end].iter()
-                            .map(crate::infrastructure::runtime::event_bus::public_transcript_message)
+                        conv.messages[start..end]
+                            .iter()
+                            .map(|row| {
+                                crate::infrastructure::runtime::event_bus::audience_transcript_message(
+                                    row, writer,
+                                )
+                            })
                             .collect(),
                         start > 0,
                     )
@@ -4998,6 +5014,7 @@ impl AttachServer {
                         .await
                         .deciding
                         .remove(&request_id);
+                    self.approval_gate.replay.send_modify(|wake| *wake += 1);
                     Some(ApprovalRefusal::NoLongerPending)
                 }
             }

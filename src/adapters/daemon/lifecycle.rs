@@ -332,6 +332,8 @@ pub(super) async fn graceful_shutdown(
     // Close hook admission FIRST, atomically with runner installation: a queued writer turn can no
     // longer start a check once the stop began.
     rt.core.hook_gate().close();
+    // Delegation closes at the same moment: no worker is admitted while the stop proceeds.
+    rt.core.close_delegation();
     // Signal cron before dropping the forwarder's completion receiver.
     rt.scheduler.request_shutdown();
     tracing::info!("daemon graceful shutdown begin");
@@ -393,6 +395,10 @@ pub(super) async fn graceful_shutdown(
         tracing::warn!(error = %e, "daemon: channel adapter shutdown_loop failed");
     }
 
+    if !delegated_proved {
+        // `daemon stop` reads this after the process is gone: a stop is not reported clean.
+        pidfile::mark_unproved(&rt.pid_path);
+    }
     socket::cleanup(&rt.socket_path);
     pidfile::remove(&rt.pid_path);
     tracing::info!("daemon graceful shutdown complete");

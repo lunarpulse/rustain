@@ -236,6 +236,16 @@ impl Wire {
         }
     }
 
+    /// Detach and read until the daemon closes the attachment: it closes only once its own
+    /// registration of this connection is gone, so afterwards no writer is attached.
+    async fn leave(&mut self) {
+        write_frame(&mut self.stream, &ClientFrame::Detach)
+            .await
+            .expect("detach");
+        self.pump("the daemon to drop the attachment", |_| None, |w| w.eof)
+            .await;
+    }
+
     async fn say(&mut self, text: &str) {
         write_frame(
             &mut self.stream,
@@ -593,8 +603,8 @@ async fn a_launch_raised_with_no_writer_starts_nothing() {
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
     fx.stub.wait_for_requests(1, TURN).await;
-    drop(writer);
-    // A mirror proves the writer is gone before the held reply is released.
+    // The daemon has dropped the writer's registration before the held reply is released.
+    writer.leave().await;
     let mut mirror = fx.mirror().await;
     release.release();
     mirror
@@ -807,7 +817,11 @@ async fn an_instruction_reaches_the_running_worker_and_a_settled_one_refuses_it(
     // The worker quotes the private instruction in its answer.
     fx.stub
         .script(2, Reply::text(&format!("{CHILD_RESULT} {INSTRUCTION}")));
-    fx.stub.script(3, Reply::text(PARENT_DONE));
+    // The parent reflects what the worker quoted: the whole turn is the writer's alone.
+    fx.stub.script(
+        3,
+        Reply::text(&format!("{PARENT_DONE} reflects {INSTRUCTION}")),
+    );
     let mut mirror = fx.mirror().await;
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
@@ -890,12 +904,65 @@ async fn an_instruction_reaches_the_running_worker_and_a_settled_one_refuses_it(
         "{:?}",
         writer.results
     );
+    assert!(
+        writer.raw.contains(&format!("{PARENT_DONE} reflects")),
+        "the writer's own turn is whole"
+    );
+    // A mirror that attaches late, and paged history, are withheld the turn's words; the
+    // writer's own history carries them.
+    let history = ClientFrame::HistoryRequest {
+        before_index: None,
+        count: 100,
+    };
+    let mut late = fx.mirror().await;
+    write_frame(&mut late.stream, &history).await.unwrap();
+    late.pump("the history", |_| None, |w| w.raw.contains("History {"))
+        .await;
+    for private in [INSTRUCTION, "reflects"] {
+        assert!(
+            !late.raw.contains(private),
+            "a late mirror was sent {private}"
+        );
+    }
+    assert!(late.raw.contains("private to the operator"));
+    let mark = writer.raw.len();
+    write_frame(&mut writer.stream, &history).await.unwrap();
+    writer
+        .pump(
+            "the history",
+            |_| None,
+            |w| w.raw[mark..].contains("History {"),
+        )
+        .await;
+    assert!(
+        writer.raw[mark..].contains(INSTRUCTION),
+        "the writer's history lost its own turn"
+    );
     fx.stop().await;
     mirror.pump("the mirror to end", |_| None, |w| w.eof).await;
     assert!(
         !mirror.raw.contains(INSTRUCTION),
         "the mirror was sent the private instruction"
     );
+    assert!(
+        !mirror.raw.contains(PARENT_DONE),
+        "the live mirror was sent the parent's continuation"
+    );
+    // After a cold reopen the marking is still on the stored turn.
+    fx.daemon = Some(spawn_daemon_ready(&fx.env, PROFILE, START).await);
+    let reopened_mirror = fx.mirror().await;
+    for private in [INSTRUCTION, "reflects"] {
+        assert!(
+            !reopened_mirror.raw.contains(private),
+            "a reopened mirror was sent {private}"
+        );
+    }
+    let reopened = fx.successor_writer().await;
+    assert!(
+        reopened.raw.contains(INSTRUCTION),
+        "the writer's reopened history lost its own turn"
+    );
+    fx.stop().await;
 }
 
 // ───────────────────────────── AC2: origin ─────────────────────────────
@@ -1025,7 +1092,7 @@ async fn a_worker_call_first_raised_with_no_writer_is_skipped_and_noted() {
         )
         .await;
     fx.stub.wait_for_requests(2, TURN).await;
-    drop(writer);
+    writer.leave().await;
     let mut mirror = fx.mirror().await;
     release.release();
     mirror
@@ -1277,6 +1344,39 @@ async fn the_launch_is_offered_alone_and_not_to_a_profile_without_builtins() {
     assert!(
         !tool_names(&fx.requests()[0]).iter().any(|n| n == "task"),
         "a profile without builtin tools was offered a worker that has them"
+    );
+    fx.stop().await;
+}
+
+/// F26.11-06: where the sandbox does not confine the commands a child starts, the worker is
+/// not offered a command tool at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_has_no_command_tool_where_the_sandbox_confines_nothing() {
+    let mut fx = Fx::start("[sandbox]\nadapter = \"noop\"\n").await;
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::text(CHILD_RESULT));
+    fx.stub.script(2, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    let parent = tool_names(&requests[0]);
+    assert!(parent.iter().any(|n| n == "Bash"), "{parent:?}");
+    let worker = requests
+        .iter()
+        .find(|r| is_worker_request(r))
+        .expect("the worker's request");
+    let names = tool_names(worker);
+    assert!(names.iter().any(|n| n == "Read"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.eq_ignore_ascii_case("bash")),
+        "{names:?}"
     );
     fx.stop().await;
 }

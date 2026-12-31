@@ -65,6 +65,8 @@ pub trait RuntimeLifecycle: Send + Sync {
     /// A cancelled turn has been joined: wait until everything it delegated has settled.
     /// `true` only when that, including the processes it started, is proved.
     async fn settle_turn(&self) -> bool;
+    /// Close admission now: nothing further is launched. Idempotent, synchronous.
+    fn close(&self);
     /// The daemon stops: close admission, cancel what was admitted and wait for it. `true`
     /// only when everything admitted is proved ended.
     async fn shutdown(&self) -> bool;
@@ -170,6 +172,13 @@ impl DaemonCore {
             );
         }
         proved
+    }
+
+    /// Close delegation's admission now (the stop began, or an end could not be proved).
+    pub fn close_delegation(&self) {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.close();
+        }
     }
 
     /// The daemon stops: close delegation, cancel what it admitted, wait for it within `bound`.
@@ -2608,6 +2617,7 @@ mod tests {
         async fn settle_turn(&self) -> bool {
             self.0
         }
+        fn close(&self) {}
         async fn shutdown(&self) -> bool {
             self.0
         }
