@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::budget::BudgetStateStore;
+use crate::adapters::plan_manager::PlanManager;
 use crate::adapters::provider::ProviderRegistry;
 use crate::domain::models::{AppConfig, SandboxPolicy};
 use crate::domain::ports::ConfigStorePort;
@@ -15,7 +16,6 @@ use crate::domain::ports::Orchestrator;
 use crate::domain::ports::ProfileResolver;
 use crate::domain::ports::{StreamingProvider, UsageLedgerPort};
 use crate::domain::services::approval_runtime::ApprovalRuntime;
-use crate::domain::services::plan_manager::PlanManager;
 use crate::domain::services::plan_mode_injector::DefaultPlanInjector;
 use crate::infrastructure::composition::ComposeContext;
 use crate::infrastructure::runtime::agent_core::AgentCore;

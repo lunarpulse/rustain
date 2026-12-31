@@ -46,8 +46,7 @@ pub struct TabState {
     pub focused_item_id: Option<String>,
     pub feedback_blocks: BTreeMap<String, FeedbackBlock>,
     /// Story 19.17: inactive tabs retain typed send rows with their blocks.
-    pub team_send_blocks:
-        BTreeMap<String, Vec<crate::adapters::tui::handlers::team_command::TeamSendRow>>,
+    pub team_send_blocks: BTreeMap<String, Vec<crate::domain::models::team_send::TeamSendRow>>,
     /// Story 19.16g — the unpresented seen-through boundary of this tab's
     /// `team-log` block. Moves with the block, so an inactive tab's visit is
     /// committed only when that tab actually presents it.
@@ -58,7 +57,7 @@ pub struct TabState {
     pub turn_cancel: CancellationToken,
     /// Story 7.4: pending context carryover for fresh tab + summary injection.
     pub pending_context_carryover: Option<String>,
-    pub context_warn_level: crate::adapters::tui::state::ContextWarnLevel,
+    pub context_warn_level: crate::domain::models::tab::ContextWarnLevel,
     pub read_only: bool,
     /// Whether this tab was created with a new conversation of this process and has not been
     /// given another one since: the only case in which its first conversation receiver can
@@ -147,7 +146,7 @@ impl TabState {
             turn_queue: TurnQueue::default(),
             turn_cancel,
             pending_context_carryover: None,
-            context_warn_level: crate::adapters::tui::state::ContextWarnLevel::None,
+            context_warn_level: crate::domain::models::tab::ContextWarnLevel::None,
             read_only: false,
             fresh_conversation: true,
         }
@@ -220,7 +219,7 @@ impl TabState {
             turn_queue: TurnQueue::default(),
             turn_cancel,
             pending_context_carryover: None,
-            context_warn_level: crate::adapters::tui::state::ContextWarnLevel::None,
+            context_warn_level: crate::domain::models::tab::ContextWarnLevel::None,
             read_only: false,
             fresh_conversation: false,
         }
@@ -610,4 +609,12 @@ mod tests {
         let _ = id_a;
         let _ = id_b;
     }
+}
+
+/// Story 7.4: context warning escalation level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextWarnLevel {
+    None,
+    Warn,
+    Crit,
 }

@@ -1271,7 +1271,7 @@ pub async fn run(
                             let facts = if presentation::is_open(&state, presentation::Surface::NotificationLog)
                                 || presentation::is_open(&state, presentation::Surface::Decision)
                                 || presentation::is_open(&state, presentation::Surface::DecisionQueue) {
-                                notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::adapters::tui::state::ContextWarnLevel::None)
+                                notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::domain::models::tab::ContextWarnLevel::None)
                             } else { notification_log::LogFacts::default() };
                             let mut pane_action: Option<InputAction> = None;
                             if let Some(effect) = crate::adapters::tui::app::try_with_card_focus_reconcile(
@@ -1712,7 +1712,7 @@ pub async fn run(
                                     state.needs_redraw = true;
                                 }
                                 InputAction::FocusDecisions => {
-                                    let facts = notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::adapters::tui::state::ContextWarnLevel::None);
+                                    let facts = notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::domain::models::tab::ContextWarnLevel::None);
                                     crate::adapters::tui::decision_queue::open_waiting(&mut state, &facts);
                                 }
                                 InputAction::Decision(effect @ (DE::SkipCascadeSkip | DE::SkipCascadeContinue | DE::SkipCascadeCancel)) => {
@@ -2895,7 +2895,7 @@ pub async fn run(
                                             }
                                         }
                                         session_index.set_active(Some(&conversation.id));
-                                        let facts = notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::adapters::tui::state::ContextWarnLevel::None);
+                                        let facts = notice_actions::log_facts(&conversation, &streaming, Some(&tab_manager), state.context_warn_level != crate::domain::models::tab::ContextWarnLevel::None);
                                         dq::prune_closed(&mut state, &facts);
                                         presentation::reducer::close(&mut state, presentation::Surface::DecisionQueue);
                                         dq::open(&mut state, &key);
@@ -4631,33 +4631,33 @@ pub async fn run(
                                             u.prompt_tokens().saturating_mul(100) / cw
                                         });
                                         match state.context_warn_level {
-                                            crate::adapters::tui::state::ContextWarnLevel::None => {
+                                            crate::domain::models::tab::ContextWarnLevel::None => {
                                                 if (80..95).contains(&pct) {
                                                     handlers::context_warning::handle_upsert_context_warning(&mut state, &conversation.id, pct);
                                                     state.context_warn_level =
-                                                        crate::adapters::tui::state::ContextWarnLevel::Warn;
+                                                        crate::domain::models::tab::ContextWarnLevel::Warn;
                                                 } else if pct >= 95 {
                                                     handlers::context_warning::handle_upsert_context_warning(&mut state, &conversation.id, pct);
                                                     state.context_warn_level =
-                                                        crate::adapters::tui::state::ContextWarnLevel::Crit;
+                                                        crate::domain::models::tab::ContextWarnLevel::Crit;
                                                 }
                                             }
-                                            crate::adapters::tui::state::ContextWarnLevel::Warn => {
+                                            crate::domain::models::tab::ContextWarnLevel::Warn => {
                                                 if pct >= 95 {
                                                     handlers::context_warning::handle_upsert_context_warning(&mut state, &conversation.id, pct);
                                                     state.context_warn_level =
-                                                        crate::adapters::tui::state::ContextWarnLevel::Crit;
+                                                        crate::domain::models::tab::ContextWarnLevel::Crit;
                                                 } else if pct < 80 {
                                                     handlers::context_warning::handle_clear_context_warning(&mut state, &conversation.id);
                                                     state.context_warn_level =
-                                                        crate::adapters::tui::state::ContextWarnLevel::None;
+                                                        crate::domain::models::tab::ContextWarnLevel::None;
                                                 }
                                             }
-                                            crate::adapters::tui::state::ContextWarnLevel::Crit => {
+                                            crate::domain::models::tab::ContextWarnLevel::Crit => {
                                                 if pct < 80 {
                                                     handlers::context_warning::handle_clear_context_warning(&mut state, &conversation.id);
                                                     state.context_warn_level =
-                                                        crate::adapters::tui::state::ContextWarnLevel::None;
+                                                        crate::domain::models::tab::ContextWarnLevel::None;
                                                 }
                                             }
                                         }
@@ -5701,7 +5701,7 @@ pub async fn run(
                                         );
                                         // Clear context warning
                                         handlers::context_warning::handle_clear_context_warning(&mut state, &conversation_id);
-                                        state.context_warn_level = crate::adapters::tui::state::ContextWarnLevel::None;
+                                        state.context_warn_level = crate::domain::models::tab::ContextWarnLevel::None;
                                     }
                                     state.compacting = false;
                                     state.needs_redraw = true;

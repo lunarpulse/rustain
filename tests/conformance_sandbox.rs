@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use rustain::adapters::sandbox::{NoOpSandbox, SandboxAdapterKind};
+use rustain::adapters::sandbox::NoOpSandbox;
+use rustain::domain::models::sandbox::SandboxAdapterKind;
 use rustain::domain::models::sandbox::SandboxPolicy;
 use rustain::domain::ports::SandboxManager;
 

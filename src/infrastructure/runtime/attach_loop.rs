@@ -1179,9 +1179,8 @@ fn begin_attached_team_send(
     recipients: &[String],
     message_type: crate::domain::models::SemanticMessageType,
 ) -> AttachedTeamRequest {
-    use crate::adapters::tui::handlers::team_command::{
-        TeamSendRow, render_team_send_summary, show_team_send,
-    };
+    use crate::adapters::tui::handlers::team_command::{render_team_send_summary, show_team_send};
+    use crate::domain::models::team_send::TeamSendRow;
     state.team_send_next_id += 1;
     let block_id = format!("team-send-{}", state.team_send_next_id);
     let rows: Vec<_> = recipients
@@ -1497,13 +1496,11 @@ fn apply_attached_team_frame(
                 let message_type = *message_type;
                 let rows = recipients
                     .into_iter()
-                    .map(
-                        |alias| crate::adapters::tui::handlers::team_command::TeamSendRow {
-                            alias,
-                            outcome: None,
-                            message_type,
-                        },
-                    )
+                    .map(|alias| crate::domain::models::team_send::TeamSendRow {
+                        alias,
+                        outcome: None,
+                        message_type,
+                    })
                     .collect();
                 state.team_send_blocks.insert(block_id.clone(), rows);
             }

@@ -21,7 +21,7 @@
 
 use crate::domain::models::provider_capabilities::ProviderCapabilities;
 
-use super::ExposureKind;
+use crate::domain::models::tool_exposure::ExposureKind;
 
 /// Per-provider strategy compatibility level.
 ///

@@ -1123,7 +1123,7 @@ impl LocalTurnDriver {
             use crate::infrastructure::telemetry::{ProviderId, emit_tool_after_render};
             let provider_id = ProviderId::Anthropic;
             let catalog_len = tool_defs.len();
-            let diagnostics = crate::adapters::tool_exposure::RenderDiagnostics::clean();
+            let diagnostics = crate::domain::models::tool_exposure::RenderDiagnostics::clean();
             emit_tool_after_render(provider_id, catalog_len, &diagnostics, &telemetry).await;
         }
         // FR41 — Tier-1 skill catalog + system prompt. Composed after the final

@@ -34,7 +34,7 @@ use crate::domain::models::skill_catalog_delta::SkillCatalogDelta;
 pub trait SkillExposurePort: Send + Sync {
     /// Stable identifier for logs, telemetry (Story 9.5 `skill_exposure.kind`
     /// metric), and status panels (Story 8.5 widget).
-    fn kind(&self) -> crate::adapters::skill_exposure::SkillExposureKind;
+    fn kind(&self) -> crate::domain::models::skill_exposure::SkillExposureKind;
 
     /// Build the per-turn skill payload for a given provider.
     ///
@@ -50,8 +50,8 @@ pub trait SkillExposurePort: Send + Sync {
         catalog: &FilteredSkillCatalog,
         provider: &ProviderCapabilities,
     ) -> Result<
-        crate::adapters::skill_exposure::SkillRenderOutcome,
-        crate::adapters::skill_exposure::SkillExposureError,
+        crate::domain::models::skill_exposure::SkillRenderOutcome,
+        crate::domain::models::skill_exposure::SkillExposureError,
     >;
 
     /// React to upstream catalog changes (filesystem watcher, profile switch
@@ -65,7 +65,7 @@ pub trait SkillExposurePort: Send + Sync {
     async fn on_catalog_changed(
         &self,
         delta: &SkillCatalogDelta,
-    ) -> Result<(), crate::adapters::skill_exposure::SkillExposureError>;
+    ) -> Result<(), crate::domain::models::skill_exposure::SkillExposureError>;
 }
 
 #[cfg(test)]
@@ -79,8 +79,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SkillExposurePort for FakeSkillExposure {
-        fn kind(&self) -> crate::adapters::skill_exposure::SkillExposureKind {
-            crate::adapters::skill_exposure::SkillExposureKind::L1Metadata
+        fn kind(&self) -> crate::domain::models::skill_exposure::SkillExposureKind {
+            crate::domain::models::skill_exposure::SkillExposureKind::L1Metadata
         }
 
         async fn render(
@@ -88,8 +88,8 @@ mod tests {
             _catalog: &FilteredSkillCatalog,
             _provider: &ProviderCapabilities,
         ) -> Result<
-            crate::adapters::skill_exposure::SkillRenderOutcome,
-            crate::adapters::skill_exposure::SkillExposureError,
+            crate::domain::models::skill_exposure::SkillRenderOutcome,
+            crate::domain::models::skill_exposure::SkillExposureError,
         > {
             unimplemented!()
         }
@@ -97,7 +97,7 @@ mod tests {
         async fn on_catalog_changed(
             &self,
             _delta: &SkillCatalogDelta,
-        ) -> Result<(), crate::adapters::skill_exposure::SkillExposureError> {
+        ) -> Result<(), crate::domain::models::skill_exposure::SkillExposureError> {
             unimplemented!()
         }
     }

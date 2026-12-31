@@ -5,11 +5,12 @@
 
 use clap::Parser;
 use rustain::adapters::cli::commands::Cli;
-use rustain::adapters::tool_exposure::{
-    Capability, CapabilityMatrix, ExposureKind, ExposurePayload, RenderDiagnostics, RenderOutcome,
-    StaticFullExposure,
-};
+use rustain::adapters::tool_exposure::{Capability, CapabilityMatrix, StaticFullExposure};
 use rustain::domain::models::project_context::ProjectContext;
+use rustain::domain::models::tool_exposure::ExposureKind;
+use rustain::domain::models::tool_exposure::ExposurePayload;
+use rustain::domain::models::tool_exposure::RenderDiagnostics;
+use rustain::domain::models::tool_exposure::RenderOutcome;
 use rustain::domain::models::{
     AppConfig, FilteredCatalog, ProviderCapabilities, ToolAnnotations, ToolDescriptor, ToolId,
     TransportKind,

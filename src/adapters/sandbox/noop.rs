@@ -17,8 +17,8 @@
 use async_trait::async_trait;
 use tokio::process::Command;
 
-use super::{SandboxAdapterKind, SandboxError};
 use crate::domain::models::sandbox::SandboxPolicy;
+use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError};
 use crate::domain::ports::SandboxManager;
 
 /// Zero-enforcement sandbox adapter — composition default.

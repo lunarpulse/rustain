@@ -3,8 +3,8 @@
 //! Covers rendering-level verification of compaction-related UI state
 //! using the TestHarness and domain-model round-trips.
 
-use rustain::adapters::tui::state::ContextWarnLevel;
 use rustain::domain::models::conversation::{CompactionState, PersistedConversation};
+use rustain::domain::models::tab::ContextWarnLevel;
 use rustain::domain::models::tab::TabManager;
 use rustain::domain::models::{
     Conversation, FeedbackBlock, FeedbackLevel, generate_conversation_id,

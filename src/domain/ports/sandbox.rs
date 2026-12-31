@@ -34,7 +34,7 @@ use crate::domain::models::sandbox::SandboxPolicy;
 pub trait SandboxManager: Send + Sync {
     /// Stable identifier for logs, the adapter-status panel (Story 8.5), and
     /// capability matching: `NoOp` or `Landlock`.
-    fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind;
+    fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind;
 
     /// The Linux file worker, when the workspace was selected for enforced
     /// file operations. Other backends do not supply an authority.
@@ -64,8 +64,9 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _writable_roots: &[std::path::PathBuf],
         _workspace: Option<&std::path::Path>,
-    ) -> Result<std::sync::Arc<dyn SandboxManager>, crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<std::sync::Arc<dyn SandboxManager>, crate::domain::models::sandbox::SandboxError>
+    {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this adapter cannot confine a child to its own checkout".to_string(),
         })
@@ -87,7 +88,7 @@ pub trait SandboxManager: Send + Sync {
         &self,
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError>;
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError>;
 
     /// Confine `cmd` to the strict one-document profile (Story 23.12) before
     /// `spawn()`: read-only access to `profile.read_paths` only, no writes, no
@@ -100,8 +101,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::DocumentOnlyProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine a one-document child".into(),
         })
@@ -118,8 +119,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::ExternalAgentProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine an external agent".into(),
         })
@@ -138,8 +139,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::HookProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine a hook check".into(),
         })

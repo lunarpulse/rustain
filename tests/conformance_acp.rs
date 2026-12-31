@@ -5685,8 +5685,8 @@ async fn fr41_acp_turn_lists_only_the_trusted_skill_through_build_acp_core() {
 
     use rustain::adapters::acp::agent::AcpCoreFactory;
     use rustain::adapters::acp::run::serve_acp_with_acp_core_factory;
-    use rustain::adapters::skill_exposure::SkillExposureKind;
     use rustain::adapters::skill_registry::SkillRegistry;
+    use rustain::domain::models::skill_exposure::SkillExposureKind;
     use rustain::domain::models::{
         AppConfig, CompletionOptions, Message, ModelDescriptor, SkillDef, SkillSource, StopReason,
         StreamChunk,

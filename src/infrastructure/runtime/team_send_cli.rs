@@ -6,8 +6,9 @@ use crate::adapters::daemon::protocol::{
     ClientFrame, DaemonFrame, ProtocolError, RecipientAction, RecipientActionOutcome,
     RecipientActionTarget, frame_too_large_notice, read_frame, write_frame,
 };
-use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_rows};
+use crate::adapters::tui::handlers::team_command::render_team_send_rows;
 use crate::domain::models::SendActionId;
+use crate::domain::models::team_send::TeamSendRow;
 use std::io::Write;
 use std::path::Path;
 use tokio::io::{AsyncRead, AsyncWrite};

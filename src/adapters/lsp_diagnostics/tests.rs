@@ -15,8 +15,10 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::adapters::filesystem::FileSystemStorage;
 use crate::adapters::sandbox::landlock::{MIN_ABI, SCOPE_ABI};
-use crate::adapters::sandbox::{LandlockSandbox, NoOpSandbox, SandboxAdapterKind, SandboxError};
+use crate::adapters::sandbox::{LandlockSandbox, NoOpSandbox};
 use crate::domain::models::checkpoint::CheckpointId;
+use crate::domain::models::sandbox::SandboxAdapterKind;
+use crate::domain::models::sandbox::SandboxError;
 use crate::domain::models::sandbox::{DocumentGrant, DocumentOnlyProfile, SandboxPolicy};
 use crate::domain::models::{ChatMessage, Conversation, MessageRole};
 

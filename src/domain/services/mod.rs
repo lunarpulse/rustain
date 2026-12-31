@@ -43,7 +43,6 @@ pub mod peer_reach_filter;
 pub mod peer_text;
 pub mod permission_chain;
 pub mod plan_effort;
-pub mod plan_manager;
 pub mod plan_mode_injector;
 pub mod plan_parser;
 pub use delegation_decider::{DelegationDecider, DelegationReason, DelegationSuggestion};

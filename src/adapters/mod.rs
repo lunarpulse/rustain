@@ -67,6 +67,7 @@ pub mod path_confinement;
 pub mod pem_tls;
 pub mod persona_adapter;
 pub mod persona_file;
+pub mod plan_manager;
 pub mod policy;
 pub mod profile_resolver;
 pub mod project_context_loader;

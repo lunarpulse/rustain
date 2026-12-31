@@ -32,7 +32,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::domain::models::sandbox::SandboxPolicy;
 
-use super::super::{SandboxAdapterKind, SandboxError};
+use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError};
 
 /// The device files a process writes when it starts, as in the captured spike
 /// profile.

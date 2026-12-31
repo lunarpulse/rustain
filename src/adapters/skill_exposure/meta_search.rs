@@ -8,13 +8,13 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::{
-    SkillExposureError, SkillExposureKind, SkillExposurePayload, SkillRenderDiagnostics,
-    SkillRenderOutcome,
-};
 use crate::domain::models::filtered_skill_catalog::FilteredSkillCatalog;
 use crate::domain::models::provider_capabilities::ProviderCapabilities;
 use crate::domain::models::skill_catalog_delta::SkillCatalogDelta;
+use crate::domain::models::skill_exposure::{
+    SkillExposureError, SkillExposureKind, SkillExposurePayload, SkillRenderDiagnostics,
+    SkillRenderOutcome,
+};
 use crate::domain::models::tool_descriptor::ToolDescriptor;
 use crate::domain::ports::SkillExposurePort;
 use crate::domain::ports::search::MetaSearchEngine;

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::adapters::sandbox::SandboxAdapterKind;
+use crate::domain::models::sandbox::SandboxAdapterKind;
 use crate::domain::ports::SandboxManager;
 
 pub use registry::{AgentProfile, Grants, ProfileError};

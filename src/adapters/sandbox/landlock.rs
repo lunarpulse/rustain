@@ -39,10 +39,10 @@ use landlock::{
 };
 use tokio::process::Command;
 
-use super::{SandboxAdapterKind, SandboxError};
 #[cfg(feature = "lsp-diagnostics")]
 use crate::domain::models::sandbox::DocumentOnlyProfile;
 use crate::domain::models::sandbox::{ExternalAgentProfile, HookProfile, SandboxPolicy};
+use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError};
 use crate::domain::ports::SandboxManager;
 
 /// The minimum Landlock ABI (Linux 6.2): `REFER` and `TRUNCATE`.

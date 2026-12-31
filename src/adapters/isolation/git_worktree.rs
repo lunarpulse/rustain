@@ -43,8 +43,8 @@ use async_trait::async_trait;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::adapters::sandbox::SandboxAdapterKind;
 use crate::domain::clock::{Clock, SystemClock};
+use crate::domain::models::sandbox::SandboxAdapterKind;
 use crate::domain::models::{
     IsolationError, IsolationHandle, ProvisioningTier, SandboxPolicy, UnifiedDiff,
 };

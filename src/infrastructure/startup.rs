@@ -11,6 +11,7 @@ use crate::adapters::cli::session::SessionAction;
 use crate::adapters::filesystem::FileSystemStorage;
 use crate::adapters::ledger::FileUsageLedger;
 use crate::adapters::persona_adapter::PersonaAdapter;
+use crate::adapters::plan_manager::PlanManager;
 use crate::adapters::project_context_loader::ProjectContextLoader;
 use crate::adapters::security_adapter::SecurityAdapter;
 use crate::adapters::skill_activation::SkillActivator;
@@ -26,7 +27,6 @@ use crate::domain::ports::{
     ClipboardPort, PersonaPort, ProfileResolver, SecurityPort, StoragePort, StreamingProvider,
     ToolSetPort, WorkspaceRegistryReaderPort,
 };
-use crate::domain::services::plan_manager::PlanManager;
 use crate::domain::services::plan_mode_injector::{DefaultPlanInjector, PlanModeInjector};
 use crate::infrastructure::runtime::app_state::AppState;
 use crate::infrastructure::runtime::event_loop;

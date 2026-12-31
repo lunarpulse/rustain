@@ -19,13 +19,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::apply_patch::{PatchHunk, parse_apply_patch, resolve_workspace_path};
+use crate::adapters::plan_manager::PlanManager;
 use crate::adapters::skill_activation::SkillActivator;
 use crate::domain::errors::ToolError;
 use crate::domain::events::{AppEvent, ToolProgressEvent};
 use crate::domain::models::checkpoint::CheckpointId;
 use crate::domain::models::{SandboxPolicy, ToolDefinition, ToolProgressConfig, ToolResult};
 use crate::domain::ports::{StoragePort, ToolSetPort};
-use crate::domain::services::plan_manager::PlanManager;
 
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub type FileWorker = Arc<tokio::sync::Mutex<crate::adapters::workspace_worker::WorkspaceWorker>>;

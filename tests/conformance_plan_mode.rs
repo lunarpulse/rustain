@@ -13,12 +13,12 @@
 use std::sync::Arc;
 
 use rustain::adapters::noop::NoOpToolSet;
+use rustain::adapters::plan_manager::PlanManager;
 use rustain::domain::models::{
     ChatMessage, Conversation, MessageRole, PermissionMode, PlanApprovalOutcome, SandboxPolicy,
 };
 use rustain::domain::ports::ToolSetPort;
 use rustain::domain::services::permission_chain::{self, PermissionDecision};
-use rustain::domain::services::plan_manager::PlanManager;
 use rustain::domain::services::plan_mode_injector::{DefaultPlanInjector, PlanModeInjector};
 
 // ── AC1: PlanManager ────────────────────────────────────────────────────────

@@ -7,7 +7,7 @@
 //! `tests/conformance_tool_exposure_metrics_privacy.rs` greps this file
 //! for forbidden field references.
 
-use crate::adapters::tool_exposure::RenderDiagnostics;
+use crate::domain::models::tool_exposure::RenderDiagnostics;
 use crate::infrastructure::telemetry::active_ratio_window::ActiveRatioWindow;
 
 /// Closed-enum provider identifier. Phase A: 3 variants; Phase B may extend

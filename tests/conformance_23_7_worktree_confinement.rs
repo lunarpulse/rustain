@@ -38,8 +38,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rustain::adapters::isolation::{GitWorktreeIsolationProvider, RUN_SCOPE};
 use rustain::adapters::sandbox::landlock::{MIN_ABI, require_landlock};
-use rustain::adapters::sandbox::{NoOpSandbox, SandboxAdapterKind, SandboxError, deny_network};
+use rustain::adapters::sandbox::{NoOpSandbox, deny_network};
 use rustain::adapters::toolset_adapter::ToolSetAdapter;
+use rustain::domain::models::sandbox::SandboxAdapterKind;
+use rustain::domain::models::sandbox::SandboxError;
 use rustain::domain::models::{
     AppConfig, IsolationError, IsolationHandle, PermissionMode, SandboxPolicy,
 };

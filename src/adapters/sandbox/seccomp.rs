@@ -17,7 +17,7 @@
 
 use libc::c_long;
 
-use super::{SandboxAdapterKind, SandboxError};
+use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError};
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JEQ_K: u16 = 0x15;
