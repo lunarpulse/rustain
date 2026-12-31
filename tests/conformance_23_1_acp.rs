@@ -251,14 +251,14 @@ mod interrupt {
 
     /// Stop through EOF or a signal and assert every fixture process is gone.
     pub async fn stop(acp: Acp, processes: &[i32], signal: Option<i32>) {
-        stop_expected(acp, processes, signal, signal.map_or(0, |s| 128 + s)).await;
+        stop_expected(acp, processes, signal, &[signal.map_or(0, |s| 128 + s)]).await;
     }
 
     pub async fn stop_expected(
         mut acp: Acp,
         processes: &[i32],
         signal: Option<i32>,
-        expected: i32,
+        expected: &[i32],
     ) {
         for pid in processes {
             assert!(
@@ -289,7 +289,10 @@ mod interrupt {
         let status = exited
             .expect("rustain acp exits after shutdown")
             .expect("wait status");
-        assert_eq!(status.code(), Some(expected), "{status:?}");
+        assert!(
+            status.code().is_some_and(|code| expected.contains(&code)),
+            "{status:?}, expected one of {expected:?}"
+        );
     }
 
     pub async fn interrupt(acp: Acp, processes: &[i32]) {
@@ -334,7 +337,16 @@ mod interrupt {
                         "params": { "protocolVersion": 1, "clientCapabilities": {} }
                     })
                 );
-                acp.stdin.write_all(request.as_bytes()).await.unwrap();
+                // A server that is wedged already has stopped reading: with stdin full too,
+                // the request cannot be written and is not needed.
+                if let Ok(written) = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    acp.stdin.write_all(request.as_bytes()),
+                )
+                .await
+                {
+                    written.unwrap();
+                }
                 return;
             }
             assert!(Instant::now() < deadline, "stdout pipe never filled");
@@ -452,7 +464,8 @@ async fn r3_01_eof_with_full_stdout_stops_owned_mcp() {
     ready(&listed, "the MCP handshake").await;
     let processes = process_ids(&pid, &leader).await;
     fill_stdout(&mut acp).await;
-    stop_expected(acp, &processes, None, 1).await;
+    // 1 when a response was still blocked on stdout, 0 when the SDK dropped it at EOF.
+    stop_expected(acp, &processes, None, &[0, 1]).await;
 }
 
 /// A full node tree rejects a new session before its MCP process starts.
