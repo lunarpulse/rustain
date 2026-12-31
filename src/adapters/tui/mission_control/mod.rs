@@ -750,14 +750,16 @@ impl MissionControlState {
     /// The detail preview of the selected row wrapped to `width`, cached by (tab, selected id,
     /// width, content revision): an unchanged repaint reuses the rows and clones nothing but
     /// the handle; a changed selection, width or refresh rebuilds them once.
-    pub fn detail_rows(&self, width: usize) -> std::sync::Arc<Vec<String>> {
-        let (id, text) = match self.resolved() {
-            Resolved::Found(index) => self
-                .rows()
-                .get(index)
-                .map_or(("", ""), |row| (row.id.as_str(), row.detail.as_str())),
-            _ => ("", ""),
+    pub fn detail_rows(
+        &self,
+        width: usize,
+        lazy: impl FnOnce(&str) -> Option<String>,
+    ) -> std::sync::Arc<Vec<String>> {
+        let found = match self.resolved() {
+            Resolved::Found(index) => self.rows().get(index),
+            _ => None,
         };
+        let id = found.map_or("", |row| row.id.as_str());
         let revision = self.list().map_or(0, |list| list.rev);
         if let Some(cache) = self.detail_cache.borrow().as_ref()
             && cache.tab == self.tab
@@ -767,6 +769,15 @@ impl MissionControlState {
         {
             return cache.rows.clone();
         }
+        let built;
+        let text = match found {
+            Some(row) if row.lazy_detail => {
+                built = lazy(&row.id).unwrap_or_default();
+                built.as_str()
+            }
+            Some(row) => row.detail.as_str(),
+            None => "",
+        };
         let safe = crate::domain::services::peer_text::sanitize_tool_text_block(text);
         let mut out = Vec::new();
         for line in safe.lines().take(DETAIL_MAX_LINES) {

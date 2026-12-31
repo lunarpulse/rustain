@@ -341,7 +341,9 @@ fn paint_list(frame: &mut Frame<'_>, area: Rect, state: &TuiState) -> Fit {
                 Rect::new(body.x + master_width, y, 1, 1),
             );
         }
-        let lines = mission.detail_rows(usize::from(detail_width));
+        let lines = mission.detail_rows(usize::from(detail_width), |id| {
+            crate::adapters::tui::mission_control::agents::detail_for(state, id)
+        });
         let slice = viewer::slice(
             &mission.detail,
             lines.len(),

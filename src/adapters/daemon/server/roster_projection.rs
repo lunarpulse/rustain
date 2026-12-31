@@ -633,7 +633,10 @@ impl AttachServer {
         facts
     }
 
-    async fn roster_children(&self) -> Vec<ChildFact> {
+    /// The daemon's own children. A paired peer's node (ownership `Peer`) is a local mailbox for
+    /// someone else's agent: it is not owned, cannot be instructed, and is never a `local` row
+    /// (RR-265c-4); a peer reaches the roster through its own pairing and status facts.
+    pub(in crate::adapters::daemon::server) async fn roster_children(&self) -> Vec<ChildFact> {
         let usage = self.node_tree.roster_usage().await;
         let views = self.node_tree.roster_views().await;
         let attempts = self.node_tree.terminal_attempts().await;
@@ -641,7 +644,7 @@ impl AttachServer {
         let mut facts: Vec<ChildFact> = Vec::new();
         for view in views
             .iter()
-            .filter(|view| view.current_status != NodeState::Failed)
+            .filter(|view| view.current_status != NodeState::Failed && owned_here(view.ownership))
         {
             facts.push(ChildFact {
                 agent_id: view.agent_id.clone(),
@@ -653,7 +656,10 @@ impl AttachServer {
                 generation: 1,
             });
         }
-        for attempt in attempts {
+        for attempt in attempts
+            .into_iter()
+            .filter(|attempt| owned_here(attempt.row.ownership))
+        {
             let settled = self.node_tree.attempt_settled(&scope, &attempt.key).await;
             facts.push(ChildFact {
                 agent_id: attempt.row.agent_id.clone(),
@@ -851,6 +857,11 @@ fn read_pairs(workspace: &std::path::Path) -> Vec<PairFact> {
             }
         })
         .collect()
+}
+
+/// Whether a registry node is a child of this daemon rather than a paired peer's node.
+fn owned_here(ownership: crate::domain::models::OwnershipKind) -> bool {
+    !matches!(ownership, crate::domain::models::OwnershipKind::Peer)
 }
 
 #[cfg(test)]

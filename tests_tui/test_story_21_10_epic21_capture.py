@@ -1761,7 +1761,7 @@ def inspect_synth_hub(cols: int, rows: int, tab: str, *, order: tuple[str, ...] 
                       rail: str = "[←/→] Tab  [Esc] Back") -> str:
     marked = marked or tab
     row = "  ".join(("▸" if name == marked else " ") + name for name in order)
-    return inspect_synth_window(cols, rows, f"Mission Control · {tab}", [row, "No agents active."], [rail])
+    return inspect_synth_window(cols, rows, f"Mission Control · {tab}", [row, "No agents yet."], [rail])
 
 
 def inspect_synth_monitor(cols: int, rows: int, *, close: bool = True, tear: bool = False, hub: bool = False,
@@ -3014,7 +3014,7 @@ def onboard_hub_ok(screen: str, cols: int, rows: int) -> bool:
     cells = grid(screen)
     inside = ["".join(cells[index][window.left + 1:window.right]) for index in range(window.top + 1, window.bottom)]
     return (not onboard_title_rows(screen) and onboard_chrome_ok(screen, rows)
-            and any("▸Agents" in row for row in inside) and any("No agents active." in row for row in inside))
+            and any("▸Agents" in row for row in inside) and any("No agents yet." in row for row in inside))
 
 
 def onboard_help_ok(screen: str, cols: int, rows: int) -> bool:

@@ -251,8 +251,11 @@ async fn the_agents_empty_state_says_so() {
     let mut rig = rig(80, 24).await;
     open_tab(&mut rig, &world).await;
     let painted = body_lines(&rig).join("\n");
-    assert!(painted.contains("No agents active."), "{painted}");
-    assert!(painted.contains("delegate or use plan mode"), "{painted}");
+    assert!(painted.contains("No agents yet."), "{painted}");
+    assert!(
+        painted.contains("pair with a server agent (/pair)"),
+        "{painted}"
+    );
     // Nothing to act on: the rail offers neither Open, Pause nor Kill.
     let rail = rail_line(&rig);
     assert!(!rail.contains("Open") && !rail.contains("Kill"), "{rail}");
@@ -882,7 +885,9 @@ async fn hub_copy_takes_the_selected_row_or_its_detail() {
         .state
         .mission_control
         .selected_row()
-        .map(|row| row.detail.clone())
+        .and_then(|row| {
+            rustain::adapters::tui::mission_control::agents::detail_for(&rig.f.h.state, &row.id)
+        })
         .expect("a selected row");
     assert!(
         want_detail.starts_with("Group: WORKING\nAgent: reviewer-agent"),
@@ -903,6 +908,7 @@ async fn hub_copy_refuses_above_the_bound_and_without_a_selection_copies_nothing
         id: "big".to_owned(),
         text: "big row".to_owned(),
         detail: "x".repeat(8 * 1024 * 1024 + 1),
+        lazy_detail: false,
         compact: None,
         keep: Vec::new(),
     }]);

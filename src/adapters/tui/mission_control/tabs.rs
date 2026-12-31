@@ -13,6 +13,9 @@ pub struct McRow {
     pub id: String,
     pub text: String,
     pub detail: String,
+    /// The detail is not held: whoever shows it builds it for this row alone, from the live
+    /// state (a roster of hundreds builds one detail, not hundreds).
+    pub lazy_detail: bool,
     /// A reordering of `text` that puts what must survive truncation first (a decision before
     /// an identifier); the painter uses it when cutting `text` to the width would lose a part
     /// of `keep`.
@@ -27,9 +30,17 @@ impl McRow {
             id: id.to_owned(),
             text: text.to_owned(),
             detail: detail.to_owned(),
+            lazy_detail: false,
             compact: None,
             keep: Vec::new(),
         }
+    }
+
+    /// The row's detail is built on demand, when it is selected or copied.
+    #[must_use]
+    pub fn with_lazy_detail(mut self) -> Self {
+        self.lazy_detail = true;
+        self
     }
 
     /// Give the row its safety-first narrow form.

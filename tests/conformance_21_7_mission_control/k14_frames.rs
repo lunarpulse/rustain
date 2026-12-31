@@ -233,7 +233,7 @@ async fn mission_surfaces_are_whole_frames_at_80_by_24() {
         Some("▸Agents")
     );
     assert!(
-        rows.iter().any(|row| row.contains("No agents active.")),
+        rows.iter().any(|row| row.contains("No agents yet.")),
         "{rows:?}"
     );
 

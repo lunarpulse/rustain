@@ -27,8 +27,14 @@ pub struct AgentsList {
     pub note: Option<String>,
 }
 
-/// The zero state (the old panel's words).
-pub const EMPTY: &str = "No agents active. Ask the assistant to delegate or use plan mode.";
+/// The zero state: the roster is empty, so say how it fills (Story 26.5, AC1).
+pub const EMPTY: &str = "No agents yet. Start one, or pair with a server agent (/pair).";
+
+#[cfg(test)]
+thread_local! {
+    /// How many details this thread built (the witness that a refresh builds none).
+    static DETAIL_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Build the tab from the roster and the cached tails of their output: NEEDS YOU, WAITING ON
 /// SOMEONE ELSE, WORKING, then FINISHED, the oldest first in each group and ties in the
@@ -117,18 +123,13 @@ pub fn list_with(
                 agent_panel::where_word(entry.ownership).to_owned(),
             ];
             keep.extend(words.spend.clone());
-            // The spend line sits after the facts, so the head of the detail stays as pinned.
-            let body = agent_panel::detail_text(entry, entries, tail).replacen(
-                "\n\nRecent output:",
-                &format!("\nSpend: {}\n\nRecent output:", accounts.spend_line(entry)),
-                1,
-            );
-            let detail = format!("Group: {}\n{body}", group.word());
+            // The detail is built for the selected row alone, by [`detail_for`].
             let row = McRow::new(
                 entry.agent_id.as_str(),
                 &agent_panel::row_text_with(entry, tail, &words),
-                &detail,
+                "",
             )
+            .with_lazy_detail()
             .with_compact(agent_panel::compact_text_with(entry, &words), keep);
             Keyed {
                 group,
@@ -146,6 +147,51 @@ pub fn list_with(
         rows,
         note,
     }
+}
+
+/// The detail preview of one agent: its group, the facts, the spend line and the tail of its
+/// output. Built only for the row that is selected or copied, never for the whole roster.
+fn detail_of(
+    entry: &AgentRowView,
+    entries: &[AgentRowView],
+    tail: &str,
+    accounts: &Accounts<'_>,
+    settled: &HashSet<AgentId>,
+) -> String {
+    #[cfg(test)]
+    DETAIL_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    // The spend line sits after the facts, so the head of the detail stays as pinned.
+    let body = agent_panel::detail_text(entry, entries, tail).replacen(
+        "\n\nRecent output:",
+        &format!("\nSpend: {}\n\nRecent output:", accounts.spend_line(entry)),
+        1,
+    );
+    format!(
+        "Group: {}\n{body}",
+        attention::group_of(entry, settled).word()
+    )
+}
+
+/// The detail of the local agent a row id names, from the registry's cache; `None` once the
+/// agent has left it.
+#[must_use]
+pub fn detail_for(state: &TuiState, id: &str) -> Option<String> {
+    let panel = &state.agent_panel_state;
+    let entry = panel
+        .cached_entries
+        .iter()
+        .find(|entry| entry.agent_id.as_str() == id)?;
+    let tail = panel
+        .spool_tail_cache
+        .get(&entry.agent_id)
+        .map_or("", String::as_str);
+    Some(detail_of(
+        entry,
+        &panel.cached_entries,
+        tail,
+        &Accounts::new(&panel.usage, &panel.parent_finished),
+        state.attention.settled(),
+    ))
 }
 
 /// The agent a row id names.
@@ -261,8 +307,16 @@ mod tests {
             "{}",
             built.rows[0].text
         );
-        assert!(built.rows[0].detail.contains("Recent output:\n  asking"));
-        assert!(built.rows[0].detail.starts_with("Group: NEEDS YOU\n"));
+        assert!(built.rows[0].lazy_detail && built.rows[0].detail.is_empty());
+        let detail = detail_of(
+            &waiting,
+            std::slice::from_ref(&waiting),
+            "asking\n",
+            &Accounts::default(),
+            &HashSet::new(),
+        );
+        assert!(detail.contains("Recent output:\n  asking"));
+        assert!(detail.starts_with("Group: NEEDS YOU\n"));
         assert_eq!(built.note, None, "one group needs no heading");
         assert_eq!(
             built.rows[0].keep,
@@ -483,18 +537,43 @@ mod tests {
             text(&charged.agent_id)
         );
         assert!(text(&failed.agent_id).contains("failed (its parent finished)"));
+        let accounts = Accounts::new(&usage, &finished);
         let detail = |id: &AgentId| {
-            built
-                .rows
+            let one = entries
                 .iter()
-                .find(|row| row.id == id.as_str())
-                .map(|row| row.detail.clone())
-                .expect("the row")
+                .find(|entry| entry.agent_id == *id)
+                .expect("the entry");
+            detail_of(one, &entries, "", &accounts, &HashSet::new())
         };
         assert!(
             detail(&bare.agent_id).contains("Spend: not reported"),
             "a child with no accounting says so, never a guessed amount"
         );
         assert!(detail(&priced.agent_id).contains("Spend: $0.42 of $2.00"));
+    }
+
+    #[test]
+    fn story26_5_a_refresh_of_hundreds_of_agents_builds_the_detail_of_the_selected_one_only() {
+        let mut state = TuiState::new(130, 30);
+        state.agent_panel_state.cached_entries = (0..300)
+            .map(|n| entry(&format!("worker-{n}"), NodeState::Running))
+            .collect();
+        let chosen = state.agent_panel_state.cached_entries[7].agent_id.clone();
+        DETAIL_BUILDS.with(|builds| builds.set(0));
+        sync(&mut state);
+        assert_eq!(
+            DETAIL_BUILDS.with(std::cell::Cell::get),
+            0,
+            "a refresh builds no detail"
+        );
+        let row = state
+            .mission_control
+            .list_for(McTab::Agents)
+            .and_then(|list| list.rows().iter().find(|row| row.id == chosen.as_str()))
+            .expect("the row");
+        assert!(row.detail.is_empty(), "no row holds a detail");
+        let detail = detail_for(&state, chosen.as_str()).expect("the selected agent");
+        assert!(detail.contains("worker-7"), "{detail}");
+        assert_eq!(DETAIL_BUILDS.with(std::cell::Cell::get), 1);
     }
 }
