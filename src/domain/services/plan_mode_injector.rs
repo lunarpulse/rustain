@@ -4,11 +4,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::domain::models::{Conversation, MessageRole};
 
 /// Trait for plan-mode reminder injection.
-#[async_trait::async_trait]
 pub trait PlanModeInjector: Send + Sync {
     /// Called before each turn when Plan mode is active.
     /// Returns `Some(reminder)` when a reminder should be injected into the next user message.
-    async fn pre_turn(&self, conv: &Conversation, plan_file: &Path) -> Option<String>;
+    ///
+    /// `existing_plan` is the plan file's text when the file exists (empty when it cannot be
+    /// read) and `None` when it does not. The caller reads it, and only when
+    /// [`reentry_pending`](Self::reentry_pending) is true.
+    fn pre_turn(
+        &self,
+        conv: &Conversation,
+        plan_file: &Path,
+        existing_plan: Option<&str>,
+    ) -> Option<String>;
+
+    /// Whether the re-entry reminder can still fire for this activation, so the caller
+    /// need not look for the plan file otherwise.
+    fn reentry_pending(&self) -> bool;
 
     /// Reset the re-entry flag so that the next `pre_turn` will fire the re-entry reminder
     /// if the plan file already exists.
@@ -84,14 +96,17 @@ impl Default for DefaultPlanInjector {
     }
 }
 
-#[async_trait::async_trait]
 impl PlanModeInjector for DefaultPlanInjector {
-    async fn pre_turn(&self, conv: &Conversation, plan_file: &Path) -> Option<String> {
-        // Re-entry: file exists AND we haven't fired re-entry this activation.
-        if plan_file.exists() && !self.reentry_fired.swap(true, Ordering::SeqCst) {
-            let contents = tokio::fs::read_to_string(plan_file)
-                .await
-                .unwrap_or_default();
+    fn pre_turn(
+        &self,
+        conv: &Conversation,
+        plan_file: &Path,
+        existing_plan: Option<&str>,
+    ) -> Option<String> {
+        // Re-entry: a plan exists AND we haven't fired re-entry this activation.
+        if let Some(contents) = existing_plan
+            && !self.reentry_fired.swap(true, Ordering::SeqCst)
+        {
             return Some(format!(
                 "<plan-mode-reentry>\nResuming Plan mode. Existing plan at {}:\n\n{}\n</plan-mode-reentry>",
                 plan_file.display(),
@@ -116,6 +131,10 @@ impl PlanModeInjector for DefaultPlanInjector {
             )),
             _ => None,
         }
+    }
+
+    fn reentry_pending(&self) -> bool {
+        !self.reentry_fired.load(Ordering::SeqCst)
     }
 
     fn reset_reentry(&self) {
@@ -169,96 +188,98 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn ephemeral_assistant_rows_do_not_advance_reminder_cadence() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
+    fn plan_file() -> std::path::PathBuf {
+        std::path::PathBuf::from("/plans/plan.md")
+    }
+
+    #[test]
+    fn ephemeral_assistant_rows_do_not_advance_reminder_cadence() {
         let injector = DefaultPlanInjector::new();
         let mut conv = make_conv(0);
         conv.messages.push(ChatMessage {
             content_blocks: vec![crate::domain::models::ContentBlockType::EphemeralDisplay],
             ..Default::default()
         });
-        let reminder = injector.pre_turn(&conv, &plan_file).await.unwrap();
+        let reminder = injector.pre_turn(&conv, &plan_file(), None).unwrap();
         assert!(reminder.contains("<plan-mode>"));
     }
 
-    #[tokio::test]
-    async fn turn_0_returns_full_reminder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
+    #[test]
+    fn turn_0_returns_full_reminder() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(0);
-        let reminder = injector.pre_turn(&conv, &plan_file).await;
-        assert!(reminder.is_some());
-        let r = reminder.unwrap();
+        let r = injector.pre_turn(&conv, &plan_file(), None).unwrap();
         assert!(r.contains("<plan-mode>"));
         assert!(r.contains("Plan mode is active"));
-        assert!(r.contains(&plan_file.display().to_string()));
+        assert!(r.contains(&plan_file().display().to_string()));
     }
 
-    #[tokio::test]
-    async fn turn_5_returns_sparse_reminder() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
+    #[test]
+    fn turn_5_returns_sparse_reminder() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(5);
-        let reminder = injector.pre_turn(&conv, &plan_file).await;
-        assert!(reminder.is_some());
-        let r = reminder.unwrap();
+        let r = injector.pre_turn(&conv, &plan_file(), None).unwrap();
         assert!(r.contains("<plan-mode-reminder>"));
         assert!(r.contains("Reminder: Plan mode is still active"));
     }
 
-    #[tokio::test]
-    async fn turn_3_returns_none() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
+    #[test]
+    fn turn_3_returns_none() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(3);
-        let reminder = injector.pre_turn(&conv, &plan_file).await;
-        assert!(reminder.is_none());
+        assert!(injector.pre_turn(&conv, &plan_file(), None).is_none());
     }
 
-    #[tokio::test]
-    async fn reentry_fires_when_file_exists() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
-        tokio::fs::write(&plan_file, "existing plan").await.unwrap();
+    #[test]
+    fn reentry_fires_when_a_plan_exists() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(3); // normally no reminder at turn 3
-        let reminder = injector.pre_turn(&conv, &plan_file).await;
-        assert!(reminder.is_some());
-        let r = reminder.unwrap();
+        let r = injector
+            .pre_turn(&conv, &plan_file(), Some("existing plan"))
+            .unwrap();
         assert!(r.contains("<plan-mode-reentry>"));
         assert!(r.contains("existing plan"));
     }
 
-    #[tokio::test]
-    async fn reentry_fires_only_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
-        tokio::fs::write(&plan_file, "existing plan").await.unwrap();
+    #[test]
+    fn reentry_fires_only_once() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(3);
-        let r1 = injector.pre_turn(&conv, &plan_file).await;
-        assert!(r1.is_some());
-        // Second call should follow normal cadence (turn 3 -> None)
-        let r2 = injector.pre_turn(&conv, &plan_file).await;
-        assert!(r2.is_none());
+        assert!(injector.reentry_pending());
+        assert!(
+            injector
+                .pre_turn(&conv, &plan_file(), Some("existing plan"))
+                .is_some()
+        );
+        assert!(!injector.reentry_pending());
+        // Second call follows the normal cadence (turn 3 -> None).
+        assert!(
+            injector
+                .pre_turn(&conv, &plan_file(), Some("existing plan"))
+                .is_none()
+        );
     }
 
-    #[tokio::test]
-    async fn reset_reentry_allows_second_firing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plan_file = tmp.path().join("plan.md");
-        tokio::fs::write(&plan_file, "existing plan").await.unwrap();
+    #[test]
+    fn a_missing_plan_leaves_reentry_pending() {
         let injector = DefaultPlanInjector::new();
         let conv = make_conv(3);
-        let r1 = injector.pre_turn(&conv, &plan_file).await;
-        assert!(r1.is_some());
+        assert!(injector.pre_turn(&conv, &plan_file(), None).is_none());
+        assert!(injector.reentry_pending());
+        assert!(
+            injector
+                .pre_turn(&conv, &plan_file(), Some("late plan"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reset_reentry_allows_second_firing() {
+        let injector = DefaultPlanInjector::new();
+        let conv = make_conv(3);
+        assert!(injector.pre_turn(&conv, &plan_file(), Some("p")).is_some());
         injector.reset_reentry();
-        let r2 = injector.pre_turn(&conv, &plan_file).await;
-        assert!(r2.is_some());
+        assert!(injector.reentry_pending());
+        assert!(injector.pre_turn(&conv, &plan_file(), Some("p")).is_some());
     }
 }

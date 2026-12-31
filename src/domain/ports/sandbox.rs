@@ -2,6 +2,11 @@ use async_trait::async_trait;
 
 use crate::domain::models::sandbox::SandboxPolicy;
 
+/// What a sandbox hands out when it enforces file operations on one workspace. The domain
+/// only carries it; the adapter that created it is the one that can read what is inside
+/// (`WorkspaceBinding::of`).
+pub trait WorkspaceAuthority: std::any::Any + Send + Sync {}
+
 /// OS-level sandbox enforcement (ADR-06-04, amended by ADR-23-1-01).
 ///
 /// **Orthogonal** to `PermissionMode` and `PermissionChain::check`:
@@ -34,12 +39,12 @@ use crate::domain::models::sandbox::SandboxPolicy;
 pub trait SandboxManager: Send + Sync {
     /// Stable identifier for logs, the adapter-status panel (Story 8.5), and
     /// capability matching: `NoOp` or `Landlock`.
-    fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind;
+    fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind;
 
     /// The Linux file worker, when the workspace was selected for enforced
     /// file operations. Other backends do not supply an authority.
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+    fn workspace_binding(&self) -> Option<&dyn WorkspaceAuthority> {
         None
     }
 
@@ -64,8 +69,9 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _writable_roots: &[std::path::PathBuf],
         _workspace: Option<&std::path::Path>,
-    ) -> Result<std::sync::Arc<dyn SandboxManager>, crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<std::sync::Arc<dyn SandboxManager>, crate::domain::models::sandbox::SandboxError>
+    {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this adapter cannot confine a child to its own checkout".to_string(),
         })
@@ -87,7 +93,7 @@ pub trait SandboxManager: Send + Sync {
         &self,
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError>;
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError>;
 
     /// Confine `cmd` to the strict one-document profile (Story 23.12) before
     /// `spawn()`: read-only access to `profile.read_paths` only, no writes, no
@@ -100,8 +106,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::DocumentOnlyProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine a one-document child".into(),
         })
@@ -118,8 +124,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::ExternalAgentProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine an external agent".into(),
         })
@@ -138,8 +144,8 @@ pub trait SandboxManager: Send + Sync {
         &self,
         _cmd: &mut tokio::process::Command,
         _profile: &crate::domain::models::sandbox::HookProfile,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
-        Err(crate::adapters::sandbox::SandboxError::Unsupported {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+        Err(crate::domain::models::sandbox::SandboxError::Unsupported {
             adapter: self.kind(),
             reason: "this sandbox cannot confine a hook check".into(),
         })
@@ -150,8 +156,25 @@ pub trait SandboxManager: Send + Sync {
 mod tests {
     use super::*;
 
+    struct FakeSandbox;
+
+    #[async_trait]
+    impl SandboxManager for FakeSandbox {
+        fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind {
+            crate::domain::models::sandbox::SandboxAdapterKind::NoOp
+        }
+
+        async fn apply(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_trait_object_safe() {
-        let _: Box<dyn SandboxManager> = Box::new(crate::adapters::sandbox::NoOpSandbox);
+        let _: Box<dyn SandboxManager> = Box::new(FakeSandbox);
     }
 }

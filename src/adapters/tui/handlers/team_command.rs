@@ -13,6 +13,7 @@ use crate::adapters::tui::state::TuiState;
 use crate::adapters::tui::text_geometry as geom;
 use crate::domain::events::AppEvent;
 use crate::domain::models::NoticeLevel;
+use crate::domain::models::team_send::TeamSendRow;
 use crate::domain::services::transparency::{
     ATTRIBUTION_CAVEAT, STRUCTURAL_REPLAY_CLAIM, TransparencyExport, TransparencyRow,
 };
@@ -829,16 +830,6 @@ pub(crate) fn show_team_board(state: &mut TuiState, message: String) {
         message,
     );
     state.needs_redraw = true;
-}
-
-/// Typed, action-local row state. The block text is always a projection of
-/// these rows, never mutated by line number or completion order. The action's
-/// type travels with each row so every redraw renders the same projection.
-#[derive(Clone)]
-pub struct TeamSendRow {
-    pub alias: String,
-    pub outcome: Option<crate::domain::models::RecipientOutcome>,
-    pub message_type: crate::domain::models::SemanticMessageType,
 }
 
 /// Story 19.25 D7: the one line under a `retro_request` action's send rows.

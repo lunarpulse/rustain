@@ -16,7 +16,7 @@
 //! supported; elsewhere [`deny_network`] refuses, so a caller that needs the
 //! guarantee fails closed.
 
-use super::SandboxError;
+use crate::domain::models::sandbox::SandboxError;
 
 /// Syscalls that fail with `EACCES`.
 #[cfg(all(

@@ -10,6 +10,7 @@ use crate::adapters::tui::refresh_tracker::RefreshTracker;
 use crate::domain::models::ImageAttachment;
 use crate::domain::models::autocomplete::{AutocompleteKind, AutocompleteSuggestion};
 use crate::domain::models::palette::{PaletteAction, PaletteEntry, PaletteScope};
+use crate::domain::models::tab::ContextWarnLevel;
 use crate::domain::models::tab::TabId;
 use crate::domain::models::turn::TurnId;
 use crate::domain::models::view_state::SummaryTier;
@@ -1061,14 +1062,6 @@ pub enum SkipCascadeChoice {
     CascadeSkip,
     ContinueAnyway,
     CancelSkip,
-}
-
-/// Story 7.4: context warning escalation level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextWarnLevel {
-    None,
-    Warn,
-    Crit,
 }
 
 /// A provider column in the model selector dialog (Story 7.2 AC2).
@@ -2257,8 +2250,7 @@ pub struct TuiState {
     /// Feedback blocks displayed in conversation, keyed by block ID.
     pub feedback_blocks: BTreeMap<String, FeedbackBlock>,
     /// Story 19.17: per-action rows remain typed beside their visible blocks.
-    pub team_send_blocks:
-        BTreeMap<String, Vec<crate::adapters::tui::handlers::team_command::TeamSendRow>>,
+    pub team_send_blocks: BTreeMap<String, Vec<crate::domain::models::team_send::TeamSendRow>>,
     pub team_send_next_id: u64,
     /// Source of the sent-thread read generations (`/team thread` and reopen).
     pub thread_read_generation: u64,

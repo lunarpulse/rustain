@@ -33,3 +33,13 @@ pub enum RecipientOutcome {
     NoUsableAnswer,
     NotSent,
 }
+
+/// Typed, action-local row state. The block text is always a projection of
+/// these rows, never mutated by line number or completion order. The action's
+/// type travels with each row so every redraw renders the same projection.
+#[derive(Clone)]
+pub struct TeamSendRow {
+    pub alias: String,
+    pub outcome: Option<super::RecipientOutcome>,
+    pub message_type: super::SemanticMessageType,
+}

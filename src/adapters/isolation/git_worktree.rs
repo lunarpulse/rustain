@@ -43,8 +43,8 @@ use async_trait::async_trait;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::adapters::sandbox::SandboxAdapterKind;
 use crate::domain::clock::{Clock, SystemClock};
+use crate::domain::models::sandbox::SandboxAdapterKind;
 use crate::domain::models::{
     IsolationError, IsolationHandle, ProvisioningTier, SandboxPolicy, UnifiedDiff,
 };
@@ -658,7 +658,12 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         }
         state.checkouts.insert(canonical.clone(), record);
         tracing::info!("git worktree isolation active");
-        IsolationHandle::managed(canonical, ProvisioningTier::GitWorktree, created_at_ms)
+        Ok(IsolationHandle::managed(
+            canonical.clone(),
+            canonical,
+            ProvisioningTier::GitWorktree,
+            created_at_ms,
+        ))
     }
 
     async fn diff(&self, h: &IsolationHandle) -> Result<UnifiedDiff, IsolationError> {

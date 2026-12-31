@@ -39,10 +39,10 @@ use landlock::{
 };
 use tokio::process::Command;
 
-use super::{SandboxAdapterKind, SandboxError};
 #[cfg(feature = "lsp-diagnostics")]
 use crate::domain::models::sandbox::DocumentOnlyProfile;
 use crate::domain::models::sandbox::{ExternalAgentProfile, HookProfile, SandboxPolicy};
+use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError};
 use crate::domain::ports::SandboxManager;
 
 /// The minimum Landlock ABI (Linux 6.2): `REFER` and `TRUNCATE`.
@@ -728,8 +728,10 @@ impl SandboxManager for LandlockSandbox {
         SandboxAdapterKind::Landlock
     }
 
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
-        self.workspace_binding.as_ref()
+    fn workspace_binding(&self) -> Option<&dyn crate::domain::ports::WorkspaceAuthority> {
+        self.workspace_binding
+            .as_ref()
+            .map(|binding| binding as &dyn crate::domain::ports::WorkspaceAuthority)
     }
 
     fn check_held_writable_roots(

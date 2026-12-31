@@ -1,9 +1,9 @@
 //! K18 / AC21: one stable conversation row, with first-settlement notices.
 use rustain::adapters::tui::{
-    handlers::team_command::{TeamSendRow, render_team_send_summary},
-    state::TuiState,
+    handlers::team_command::render_team_send_summary, state::TuiState,
     widgets::feedback_block::render_feedback_lines,
 };
+use rustain::domain::models::team_send::TeamSendRow;
 use rustain::domain::models::{
     FeedbackBlock, FeedbackLevel, RecipientOutcome, SemanticMessageType, SendCause, tab::TabManager,
 };

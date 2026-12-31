@@ -550,7 +550,7 @@ pub fn app_state(workspace: &Path) -> (AppState, tokio::sync::mpsc::UnboundedRec
     use rustain::adapters::noop::{
         NoOpApprovalPersistence, NoOpMemory, NoOpProvider, NoOpStorage, NoOpUsageLedger,
     };
-    use rustain::domain::services::plan_manager::PlanManager;
+    use rustain::adapters::plan_manager::PlanManager;
     use rustain::domain::services::plan_mode_injector::DefaultPlanInjector;
     use rustain::infrastructure::composition::ComposeContext;
     use rustain::infrastructure::runtime::agent_core::AgentCore;

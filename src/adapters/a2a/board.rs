@@ -1540,7 +1540,7 @@ mod tests {
         let expected = "asked a question this verb cannot answer (task `task-1` cancelled) — /team send does not continue A2A input-required questions";
         assert_eq!(asked_question_label("task-1"), expected);
         let rows = crate::adapters::tui::handlers::team_command::render_team_send_rows(&[
-            crate::adapters::tui::handlers::team_command::TeamSendRow {
+            crate::domain::models::team_send::TeamSendRow {
                 alias: "peer".to_owned(),
                 outcome: Some(crate::domain::models::RecipientOutcome::AskedQuestion {
                     task_id: "task-1".to_owned(),

@@ -7,10 +7,12 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::{ExposureError, ExposureKind, ExposurePayload, RenderDiagnostics, RenderOutcome};
 use crate::domain::models::filtered_catalog::FilteredCatalog;
 use crate::domain::models::provider_capabilities::ProviderCapabilities;
 use crate::domain::models::tool_descriptor::ToolDescriptor;
+use crate::domain::models::tool_exposure::{
+    ExposureError, ExposureKind, ExposurePayload, RenderDiagnostics, RenderOutcome,
+};
 use crate::domain::ports::ToolExposurePort;
 use crate::domain::ports::search::MetaSearchEngine;
 

@@ -19,13 +19,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::apply_patch::{PatchHunk, parse_apply_patch, resolve_workspace_path};
+use crate::adapters::plan_manager::PlanManager;
 use crate::adapters::skill_activation::SkillActivator;
 use crate::domain::errors::ToolError;
 use crate::domain::events::{AppEvent, ToolProgressEvent};
 use crate::domain::models::checkpoint::CheckpointId;
 use crate::domain::models::{SandboxPolicy, ToolDefinition, ToolProgressConfig, ToolResult};
 use crate::domain::ports::{StoragePort, ToolSetPort};
-use crate::domain::services::plan_manager::PlanManager;
 
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 pub type FileWorker = Arc<tokio::sync::Mutex<crate::adapters::workspace_worker::WorkspaceWorker>>;
@@ -489,7 +489,7 @@ impl ToolSetAdapter {
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         let (file_worker_required, file_worker, read_authority) = {
             let manager = sandbox.load_full();
-            match manager.workspace_binding() {
+            match crate::adapters::workspace_worker::WorkspaceBinding::of(&**manager) {
                 Some(binding)
                     if canonical_workspace
                         .as_ref()
@@ -2484,9 +2484,12 @@ impl crate::adapters::lsp_diagnostics::DocumentReader for ToolSetAdapter {
 
     async fn object_token(&self, relative: &std::path::Path) -> Result<String, ToolError> {
         let manager = self.sandbox.load_full();
-        let binding = manager.workspace_binding().ok_or_else(|| {
-            ToolError::ExecutionFailed("Enforced workspace file authority is unavailable".into())
-        })?;
+        let binding = crate::adapters::workspace_worker::WorkspaceBinding::of(&**manager)
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "Enforced workspace file authority is unavailable".into(),
+                )
+            })?;
         binding
             .object_token(relative)
             .map_err(|error| ToolError::ExecutionFailed(format!("object identity: {error}")))

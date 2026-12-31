@@ -306,6 +306,13 @@ impl SubagentSpool {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::domain::ports::OutputTail for SubagentSpool {
+    async fn read_tail(&self, task_id: &str, max_bytes: usize) -> Result<String, std::io::Error> {
+        SubagentSpool::read_tail(self, task_id, max_bytes).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -762,6 +762,8 @@ impl SubagentRunner for InProcessSubagentRunner {
                 self.approval.clone(),
                 1024,
             );
+            #[cfg(any(test, feature = "test-instrumentation"))]
+            crate::adapters::tool_trace::install(&scheduler);
             let (tx, rx) = tokio::sync::oneshot::channel();
             diff_deliver = Some(tx);
             isolation_diff_rx = Some(rx);
@@ -8294,11 +8296,13 @@ mod tests {
         ) -> Result<crate::domain::models::IsolationHandle, crate::domain::models::IsolationError>
         {
             let temp = tempfile::tempdir_in(lower).unwrap();
-            crate::domain::models::IsolationHandle::new(
+            let canonical = temp.path().canonicalize().unwrap();
+            Ok(crate::domain::models::IsolationHandle::new(
                 temp,
+                canonical,
                 crate::domain::models::ProvisioningTier::ScratchCopy,
                 0,
-            )
+            ))
         }
 
         async fn diff(

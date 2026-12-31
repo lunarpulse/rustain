@@ -77,6 +77,8 @@ pub struct WorkspaceBinding {
     skill_reads: OnceLock<Arc<dyn crate::domain::ports::SecurityPort>>,
 }
 
+impl crate::domain::ports::WorkspaceAuthority for WorkspaceBinding {}
+
 impl WorkspaceBinding {
     pub(crate) fn new(path: PathBuf, root: File) -> io::Result<Self> {
         let held_root = root.try_clone()?;
@@ -86,6 +88,19 @@ impl WorkspaceBinding {
             held_root,
             skill_reads: OnceLock::new(),
         })
+    }
+
+    /// The binding `manager` enforces its workspace with. `None`: the workspace is not
+    /// enforced. A sandbox that returns another kind of authority is a bug and panics,
+    /// because reading it as `None` would drop enforcement silently.
+    pub(crate) fn of(manager: &dyn crate::domain::ports::SandboxManager) -> Option<&Self> {
+        let authority: &dyn std::any::Any = manager.workspace_binding()?;
+        match authority.downcast_ref::<Self>() {
+            Some(binding) => Some(binding),
+            None => {
+                panic!("a sandbox returned a workspace authority that is not a WorkspaceBinding")
+            }
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -946,5 +961,58 @@ pub fn run_worker() -> io::Result<()> {
             _ => return Err(protocol("unknown operation")),
         }
         output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::models::sandbox::{SandboxAdapterKind, SandboxError, SandboxPolicy};
+    use crate::domain::ports::{SandboxManager, WorkspaceAuthority};
+
+    struct Foreign;
+    impl WorkspaceAuthority for Foreign {}
+
+    /// A sandbox that hands out whatever authority it was built with.
+    struct Handing(Option<Box<dyn WorkspaceAuthority>>);
+
+    #[async_trait::async_trait]
+    impl SandboxManager for Handing {
+        fn kind(&self) -> SandboxAdapterKind {
+            SandboxAdapterKind::NoOp
+        }
+
+        fn workspace_binding(&self) -> Option<&dyn WorkspaceAuthority> {
+            self.0.as_deref()
+        }
+
+        async fn apply(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), SandboxError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn no_authority_means_the_workspace_is_not_enforced() {
+        assert!(WorkspaceBinding::of(&Handing(None)).is_none());
+    }
+
+    #[test]
+    fn the_binding_is_found_behind_the_reference() {
+        let root = std::fs::File::open(".").unwrap();
+        let binding = WorkspaceBinding::new(PathBuf::from("."), root).unwrap();
+        let sandbox = Handing(Some(Box::new(binding)));
+        let found = WorkspaceBinding::of(&sandbox).expect("a binding");
+        assert_eq!(found.path(), Path::new("."));
+    }
+
+    #[test]
+    #[should_panic(expected = "not a WorkspaceBinding")]
+    fn an_authority_of_another_type_fails_closed() {
+        let sandbox = Handing(Some(Box::new(Foreign)));
+        let _ = WorkspaceBinding::of(&sandbox);
     }
 }

@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::adapters::provider::{ProviderRegistry, ProviderRouter};
 use crate::adapters::skill_activation::{CatalogSkill, SkillActivator};
-use crate::adapters::skill_exposure::{
-    SkillExposurePayload, SkillFullEntry, SkillRenderDiagnostics,
-};
 use crate::domain::models::filtered_skill_catalog::FilteredSkillCatalog;
 use crate::domain::models::provider_capabilities::{ProviderCapabilities, TransportKind};
+use crate::domain::models::skill_exposure::SkillExposurePayload;
+use crate::domain::models::skill_exposure::SkillFullEntry;
+use crate::domain::models::skill_exposure::SkillRenderDiagnostics;
 use crate::domain::models::{SkillActivationSet, ToolDefinition};
 use crate::domain::ports::SkillExposurePort;
 use crate::domain::services::skill_context::{
@@ -179,11 +179,11 @@ pub async fn render_turn_skill_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::skill_exposure::{
-        SkillExposureError, SkillExposureKind, SkillRenderOutcome,
-    };
     use crate::adapters::skill_registry::SkillRegistry;
     use crate::domain::models::skill_catalog_delta::SkillCatalogDelta;
+    use crate::domain::models::skill_exposure::SkillExposureError;
+    use crate::domain::models::skill_exposure::SkillExposureKind;
+    use crate::domain::models::skill_exposure::SkillRenderOutcome;
     use crate::domain::models::{ActiveSkill, SkillDef, SkillSource};
     use async_trait::async_trait;
     use std::path::PathBuf;

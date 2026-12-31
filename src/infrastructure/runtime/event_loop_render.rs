@@ -74,7 +74,7 @@ pub fn render(
         conversation,
         streaming,
         tab_manager_for_bar,
-        state.context_warn_level != crate::adapters::tui::state::ContextWarnLevel::None,
+        state.context_warn_level != crate::domain::models::tab::ContextWarnLevel::None,
     );
     // Items of a conversation that no longer exists can never be decided.
     crate::adapters::tui::decision_queue::prune_closed(state, &log_facts);

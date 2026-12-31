@@ -490,7 +490,7 @@ async fn wait_task_completed(recipient: &Recipient, task: &str) {
 fn local_view_app_state(workspace: &Path) -> AppState {
     use clap::Parser;
     use rustain::adapters::noop::{NoOpProvider, NoOpStorage};
-    use rustain::domain::services::plan_manager::PlanManager;
+    use rustain::adapters::plan_manager::PlanManager;
     use rustain::domain::services::plan_mode_injector::DefaultPlanInjector;
     use rustain::infrastructure::composition::ComposeContext;
     use rustain::infrastructure::runtime::agent_core::AgentCore;

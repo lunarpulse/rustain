@@ -14,10 +14,10 @@ use arc_swap::ArcSwap;
 use tokio::sync::broadcast;
 
 use rustain::adapters::noop::NoOpProvider;
+use rustain::adapters::plan_manager::PlanManager;
 use rustain::domain::events::AppEvent;
 use rustain::domain::models::{NoticeLevel, PermissionMode, SandboxPolicy, StreamChunk};
 use rustain::domain::ports::StreamingProvider;
-use rustain::domain::services::plan_manager::PlanManager;
 use rustain::domain::services::plan_mode_injector::DefaultPlanInjector;
 use rustain::infrastructure::composition::ComposeContext;
 use rustain::infrastructure::runtime::agent_core::AgentCore;

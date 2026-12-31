@@ -4,12 +4,13 @@
 //! opt-in fallback (StaticFullExposure), config wiring, composition-root binding,
 //! forward-compat type reservations, and the two-layer cache.
 
-use rustain::adapters::skill_exposure::{
-    L1MetadataExposure, SkillExposureKind, SkillExposurePayload, SkillRenderDiagnostics,
-    SkillRenderOutcome, StaticFullExposure,
-};
+use rustain::adapters::skill_exposure::{L1MetadataExposure, StaticFullExposure};
 use rustain::domain::models::filtered_skill_catalog::FilteredSkillCatalog;
 use rustain::domain::models::skill_catalog_delta::SkillCatalogDelta;
+use rustain::domain::models::skill_exposure::SkillExposureKind;
+use rustain::domain::models::skill_exposure::SkillExposurePayload;
+use rustain::domain::models::skill_exposure::SkillRenderDiagnostics;
+use rustain::domain::models::skill_exposure::SkillRenderOutcome;
 use rustain::domain::models::skill_metadata::SkillMetadata;
 use rustain::domain::models::{ProviderCapabilities, SkillSource, TransportKind};
 use rustain::domain::ports::SkillExposurePort;

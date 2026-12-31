@@ -100,7 +100,7 @@ the product and fed back to the stub.
 
     {"n":1,"method":"POST","path":"/v1/messages","persona":"scene-sam",
      "auth":"x-api-key","stream":true,"model":"claude-sonnet-4-6","turn":1,
-     "last_user":"<≤120 chars>","skills":[],"tool_names":["Read"],"tools":1,
+     "last_user":"<≤120 chars, or ≤ `--last-user-max` / `SceneStub(last_user_max=)`>","skills":[],"tool_names":["Read"],"tools":1,
      "tool_results":0,"desync":false}
 
 An OpenAI-wire row carries ``"path":"/v1/chat/completions"``, ``"auth":"bearer"``
@@ -1374,7 +1374,10 @@ class SceneStub:
     same launcher as the CI test and neither invents its own.
     """
 
-    def __init__(self, scene: Path, log: Path, port: int = 0) -> None:
+    def __init__(
+        self, scene: Path, log: Path, port: int = 0, last_user_max: int | None = None
+    ) -> None:
+        self.last_user_max = last_user_max
         self.scene_path = Path(scene)
         self.log_path = Path(log)
         self.requested_port = port
@@ -1394,6 +1397,11 @@ class SceneStub:
                 str(self.requested_port),
                 "--log",
                 str(self.log_path),
+                *(
+                    ["--last-user-max", str(self.last_user_max)]
+                    if self.last_user_max is not None
+                    else []
+                ),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1487,11 +1495,19 @@ class SceneStub:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global LAST_USER_MAX
     parser = argparse.ArgumentParser(description=__doc__, add_help=True)
     parser.add_argument("--scene", required=True, type=Path, help="scene JSON file")
     parser.add_argument("--port", type=int, default=0, help="TCP port (0 = kernel-assigned)")
     parser.add_argument("--log", required=True, type=Path, help="request log (JSONL)")
+    parser.add_argument(
+        "--last-user-max",
+        type=int,
+        default=LAST_USER_MAX,
+        help="characters of the last user text kept in `last_user` (default %(default)s)",
+    )
     args = parser.parse_args(argv)
+    LAST_USER_MAX = args.last_user_max
 
     try:
         scene = Scene(args.scene)

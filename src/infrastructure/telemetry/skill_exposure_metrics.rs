@@ -6,7 +6,7 @@
 //! `tests/conformance_skill_exposure_metrics_privacy.rs` greps this file
 //! for forbidden field references.
 
-use crate::adapters::skill_exposure::SkillRenderDiagnostics;
+use crate::domain::models::skill_exposure::SkillRenderDiagnostics;
 use crate::infrastructure::telemetry::active_ratio_window::ActiveRatioWindow;
 use crate::infrastructure::telemetry::tool_exposure_metrics::{MetricKind, ProviderId};
 

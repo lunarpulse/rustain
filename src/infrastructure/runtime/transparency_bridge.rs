@@ -963,7 +963,8 @@ async fn start_team_send(
         use crate::adapters::a2a::send::{
             SendRequest, coordinate_send, validate_send_request, validate_story_holders,
         };
-        use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_summary};
+        use crate::adapters::tui::handlers::team_command::render_team_send_summary;
+        use crate::domain::models::team_send::TeamSendRow;
         let Some(runtime) = app_state.a2a_send.clone() else {
             let sentence = "· A2A send runtime is not configured for this session.".to_owned();
             show_team_send(state, &block_id, sentence.clone());
@@ -1697,7 +1698,8 @@ fn follow_up_settled(
     outcome: &crate::domain::models::RecipientOutcome,
 ) {
     use crate::adapters::tui::handlers::recipient_actions::show_outcome;
-    use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_summary};
+    use crate::adapters::tui::handlers::team_command::render_team_send_summary;
+    use crate::domain::models::team_send::TeamSendRow;
     use crate::domain::models::{RecipientOutcome, SemanticMessageType};
 
     let summary = render_team_send_summary(&[TeamSendRow {
@@ -1757,7 +1759,7 @@ pub(crate) fn post_send_notices(state: &mut TuiState, notices: Vec<(bool, String
 pub(crate) fn settle_team_send_row(
     blocks: &mut std::collections::BTreeMap<
         String,
-        Vec<crate::adapters::tui::handlers::team_command::TeamSendRow>,
+        Vec<crate::domain::models::team_send::TeamSendRow>,
     >,
     feedback_blocks: &mut std::collections::BTreeMap<String, crate::domain::models::FeedbackBlock>,
     block_id: &str,
@@ -2467,7 +2469,7 @@ mod tests {
             Arc::new(tokio::sync::RwLock::new(
                 crate::domain::models::SandboxPolicy::Permissive,
             )),
-            Arc::new(crate::domain::services::plan_manager::PlanManager::new(
+            Arc::new(crate::adapters::plan_manager::PlanManager::new(
                 workspace.to_path_buf(),
             )),
             Arc::new(crate::domain::services::plan_mode_injector::DefaultPlanInjector::new()),
@@ -2868,8 +2870,9 @@ mod tests {
 
     #[test]
     fn a_background_team_send_settlement_updates_only_its_issuing_tab() {
-        use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_summary};
+        use crate::adapters::tui::handlers::team_command::render_team_send_summary;
         use crate::domain::models::RecipientOutcome;
+        use crate::domain::models::team_send::TeamSendRow;
         use crate::domain::models::{FeedbackBlock, FeedbackLevel};
 
         const BLOCK_ID: &str = "team-send-12";
@@ -2952,8 +2955,9 @@ mod tests {
     #[test]
     fn story19_25_settlement_redraw_keeps_the_retro_type_of_stored_rows() {
         use crate::adapters::tui::handlers::team_command::{
-            TEAM_SEND_RETRO_NOTE, TeamSendRow, render_team_send_summary,
+            TEAM_SEND_RETRO_NOTE, render_team_send_summary,
         };
+        use crate::domain::models::team_send::TeamSendRow;
         use crate::domain::models::{
             FeedbackBlock, FeedbackLevel, RecipientOutcome, SemanticMessageType,
         };
@@ -3494,9 +3498,10 @@ mod tests {
     #[test]
     fn agents_thread_follow_up_receipt_settles_by_outcome() {
         use super::super::thread_open::open_sent;
-        use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_summary};
+        use crate::adapters::tui::handlers::team_command::render_team_send_summary;
         use crate::adapters::tui::presentation::reducer;
         use crate::adapters::tui::state::{FollowUpReceipt, ThreadAccess};
+        use crate::domain::models::team_send::TeamSendRow;
         use crate::domain::models::{
             FeedbackBlock, FeedbackLevel, RecipientOutcome, SemanticMessageType,
         };
@@ -3617,8 +3622,9 @@ mod tests {
     /// A frame follow-up of `text` on [`sent_follow_up_frame`]'s thread whose `block` row is in
     /// flight, recorded exactly as [`follow_up_sent`] records a started one.
     fn follow_up_in_flight(state: &mut TuiState, block: &str, text: &str) {
-        use crate::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_summary};
+        use crate::adapters::tui::handlers::team_command::render_team_send_summary;
         use crate::adapters::tui::state::FollowUpReceipt;
+        use crate::domain::models::team_send::TeamSendRow;
         use crate::domain::models::{FeedbackBlock, FeedbackLevel, SemanticMessageType};
         let row = TeamSendRow {
             alias: "ada".to_owned(),
@@ -3955,10 +3961,9 @@ mod credential_tests {
         PeerFixture, RpcAnswer, TestLeaf, Validity, leaf_issued_by, self_signed_leaf, test_ca,
         write_pem,
     };
-    use crate::adapters::tui::handlers::team_command::{
-        TeamSendRow, render_team_send_summary, send_notices,
-    };
+    use crate::adapters::tui::handlers::team_command::{render_team_send_summary, send_notices};
     use crate::domain::events::AppEvent;
+    use crate::domain::models::team_send::TeamSendRow;
     use crate::domain::models::{
         A2aPeerSource, A2aPeerSpec, CapabilityId, RecipientOutcome, RedactedUrl, RejectReason,
         RoomEvent,

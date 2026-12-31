@@ -30,7 +30,7 @@ use crate::domain::models::provider_capabilities::ProviderCapabilities;
 pub trait ToolExposurePort: Send + Sync {
     /// Stable identifier for logs, status panels (Story 8.5 widget), and
     /// capability matching at session handshake.
-    fn kind(&self) -> crate::adapters::tool_exposure::ExposureKind;
+    fn kind(&self) -> crate::domain::models::tool_exposure::ExposureKind;
 
     /// Build the per-turn tool payload for a given provider.
     ///
@@ -49,8 +49,8 @@ pub trait ToolExposurePort: Send + Sync {
         catalog: &FilteredCatalog,
         provider: &ProviderCapabilities,
     ) -> Result<
-        crate::adapters::tool_exposure::RenderOutcome,
-        crate::adapters::tool_exposure::ExposureError,
+        crate::domain::models::tool_exposure::RenderOutcome,
+        crate::domain::models::tool_exposure::ExposureError,
     >;
 
     /// React to upstream catalog changes (MCP `notifications/tools/list_changed`,
@@ -69,7 +69,7 @@ pub trait ToolExposurePort: Send + Sync {
     async fn on_catalog_changed(
         &self,
         delta: &crate::domain::models::catalog_delta::CatalogDelta,
-    ) -> Result<(), crate::adapters::tool_exposure::ExposureError>;
+    ) -> Result<(), crate::domain::models::tool_exposure::ExposureError>;
 }
 
 #[cfg(test)]
@@ -84,8 +84,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolExposurePort for FakeExposure {
-        fn kind(&self) -> crate::adapters::tool_exposure::ExposureKind {
-            crate::adapters::tool_exposure::ExposureKind::StaticFull
+        fn kind(&self) -> crate::domain::models::tool_exposure::ExposureKind {
+            crate::domain::models::tool_exposure::ExposureKind::StaticFull
         }
 
         async fn render(
@@ -93,8 +93,8 @@ mod tests {
             _catalog: &FilteredCatalog,
             _provider: &ProviderCapabilities,
         ) -> Result<
-            crate::adapters::tool_exposure::RenderOutcome,
-            crate::adapters::tool_exposure::ExposureError,
+            crate::domain::models::tool_exposure::RenderOutcome,
+            crate::domain::models::tool_exposure::ExposureError,
         > {
             unimplemented!()
         }
@@ -102,7 +102,7 @@ mod tests {
         async fn on_catalog_changed(
             &self,
             _delta: &crate::domain::models::catalog_delta::CatalogDelta,
-        ) -> Result<(), crate::adapters::tool_exposure::ExposureError> {
+        ) -> Result<(), crate::domain::models::tool_exposure::ExposureError> {
             unimplemented!()
         }
     }

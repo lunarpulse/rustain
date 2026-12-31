@@ -24,7 +24,7 @@ use rustain::adapters::tui::decision_queue::{
     self, ArtifactCardMode, PendingArtifactCard, PendingConsolidationCard, PendingForgetCard,
     PendingPeerAdd, Responder, RetractTarget, TeamRetractPayload,
 };
-use rustain::adapters::tui::handlers::team_command::{TeamSendRow, render_team_send_rows};
+use rustain::adapters::tui::handlers::team_command::render_team_send_rows;
 use rustain::adapters::tui::state::{TuiState, TurnUsageRow, UsagePanelState};
 use rustain::adapters::tui::theme::Theme;
 use rustain::adapters::tui::widgets::result_row::{ResultRowSnapshot, render_result_row};
@@ -32,6 +32,7 @@ use rustain::adapters::tui::widgets::tool_block::render_tool_block_lines;
 use rustain::adapters::tui::widgets::{decision_frame, skill_trust_prompt, usage_panel};
 use rustain::domain::clock::MockClock;
 use rustain::domain::models::orchestration::SpokeResult;
+use rustain::domain::models::team_send::TeamSendRow;
 use rustain::domain::models::{
     AgentId, ArtifactId, ArtifactKind, CapabilityTokenId, ContentHash, EvidenceArtifact,
     HostBinding, MemoryEntry, MemoryFact, PeerTicket, ProvenanceTag, RecipientOutcome,

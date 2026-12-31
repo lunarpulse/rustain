@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn test_noop_constructs_all_eleven_slots() {
-        use crate::adapters::sandbox::SandboxAdapterKind;
+        use crate::domain::models::sandbox::SandboxAdapterKind;
         let core = AgentCore::test_noop();
         // Each load_full() must return a non-null Arc
         let p = core.persona.load_full();

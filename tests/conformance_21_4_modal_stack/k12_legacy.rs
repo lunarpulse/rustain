@@ -723,7 +723,7 @@ mod local_occlusion {
             events,
             ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence)),
             sandbox_policy,
-            Arc::new(rustain::domain::services::plan_manager::PlanManager::new(
+            Arc::new(rustain::adapters::plan_manager::PlanManager::new(
                 workspace.to_path_buf(),
             )),
             Arc::new(rustain::domain::services::plan_mode_injector::DefaultPlanInjector::new()),

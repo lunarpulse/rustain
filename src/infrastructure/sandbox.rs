@@ -262,7 +262,9 @@ impl ResolvedSandbox {
         address: &crate::infrastructure::session_store::SessionStoreAddress,
     ) -> anyhow::Result<crate::adapters::filesystem::FileSystemStorage> {
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
-        if let Some(binding) = self.manager.workspace_binding() {
+        if let Some(binding) =
+            crate::adapters::workspace_worker::WorkspaceBinding::of(self.manager.as_ref())
+        {
             let checked = binding.checked_for_store(address)?;
             let storage = storage.with_file_worker(checked)?;
             binding.bind_skill_reads(security);
@@ -546,12 +548,12 @@ fn narrowed_to_live(child: &SandboxPolicy, live: &SandboxPolicy) -> Option<Sandb
 
 #[async_trait::async_trait]
 impl SandboxManager for TrackedChildSandbox {
-    fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
+    fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind {
         self.inner.kind()
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+    fn workspace_binding(&self) -> Option<&dyn crate::domain::ports::WorkspaceAuthority> {
         self.inner.workspace_binding()
     }
 
@@ -567,11 +569,11 @@ impl SandboxManager for TrackedChildSandbox {
         &self,
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
-    ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+    ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
         // `policy` is the live session policy: the child's tool adapter shares the
         // session cell, so it is current at this very dispatch.
         let effective = narrowed_to_live(&self.ceiling, policy).ok_or_else(|| {
-            crate::adapters::sandbox::SandboxError::Unsupported {
+            crate::domain::models::sandbox::SandboxError::Unsupported {
                 adapter: self.inner.kind(),
                 reason: "a worktree child cannot run under a permissive policy".to_string(),
             }
@@ -670,14 +672,16 @@ fn existing_conversation_root() -> Option<PathBuf> {
 /// reaches it.
 pub(crate) fn admit_launch(
     policy: &SandboxPolicy,
-) -> Result<(), crate::adapters::sandbox::SandboxError> {
+) -> Result<(), crate::domain::models::sandbox::SandboxError> {
     if let SandboxPolicy::WorkspaceWrite { writable_roots, .. } = policy
         && let Some(root) = existing_conversation_root()
         && roots_reach(&root, writable_roots)
     {
-        return Err(crate::adapters::sandbox::SandboxError::RulesetBuildFailed(
-            SandboxResolveError::ConversationNamespaceExposed.to_string(),
-        ));
+        return Err(
+            crate::domain::models::sandbox::SandboxError::RulesetBuildFailed(
+                SandboxResolveError::ConversationNamespaceExposed.to_string(),
+            ),
+        );
     }
     Ok(())
 }
@@ -2134,14 +2138,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SandboxManager for RecordingSandbox {
-        fn kind(&self) -> crate::adapters::sandbox::SandboxAdapterKind {
-            crate::adapters::sandbox::SandboxAdapterKind::Landlock
+        fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind {
+            crate::domain::models::sandbox::SandboxAdapterKind::Landlock
         }
         async fn apply(
             &self,
             _cmd: &mut tokio::process::Command,
             policy: &SandboxPolicy,
-        ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
             self.0.lock().await.push(policy.clone());
             Ok(())
         }
@@ -2204,7 +2208,7 @@ mod tests {
         assert_eq!(r.session, SandboxSession::off());
         assert_eq!(
             r.manager.kind(),
-            crate::adapters::sandbox::SandboxAdapterKind::NoOp
+            crate::domain::models::sandbox::SandboxAdapterKind::NoOp
         );
     }
 
@@ -2266,7 +2270,7 @@ mod tests {
         assert!(matches!(r.policy, SandboxPolicy::WorkspaceWrite { .. }));
         assert_eq!(
             r.manager.kind(),
-            crate::adapters::sandbox::SandboxAdapterKind::NoOp
+            crate::domain::models::sandbox::SandboxAdapterKind::NoOp
         );
     }
 
@@ -2857,7 +2861,7 @@ mod tests {
             &self,
             _cmd: &mut tokio::process::Command,
             profile: &str,
-        ) -> Result<(), crate::adapters::sandbox::SandboxError> {
+        ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
             self.profiles.lock().unwrap().push(profile.to_string());
             Ok(())
         }
@@ -2930,7 +2934,7 @@ mod tests {
             );
             assert_eq!(
                 r.manager.kind(),
-                crate::adapters::sandbox::SandboxAdapterKind::MacosSeatbelt
+                crate::domain::models::sandbox::SandboxAdapterKind::MacosSeatbelt
             );
             let text = applied_profile(&r, &applier).await;
             let (writes, denies) = profile_operands(&text);
@@ -3095,7 +3099,7 @@ mod tests {
                 assert!(!r.session.status.is_enforced());
                 assert_eq!(
                     r.manager.kind(),
-                    crate::adapters::sandbox::SandboxAdapterKind::MacosRefusal
+                    crate::domain::models::sandbox::SandboxAdapterKind::MacosRefusal
                 );
                 for policy in [
                     r.policy.clone(),
@@ -3106,7 +3110,7 @@ mod tests {
                     assert!(
                         matches!(
                             r.manager.apply(&mut cmd, &policy).await,
-                            Err(crate::adapters::sandbox::SandboxError::Refused(_))
+                            Err(crate::domain::models::sandbox::SandboxError::Refused(_))
                         ),
                         "{mode:?} {policy:?}"
                     );
@@ -3137,7 +3141,7 @@ mod tests {
             );
             assert_eq!(
                 r.manager.kind(),
-                crate::adapters::sandbox::SandboxAdapterKind::NoOp
+                crate::domain::models::sandbox::SandboxAdapterKind::NoOp
             );
             assert!(crate::domain::models::yolo_permitted(&r.session).is_ok());
             assert_eq!(

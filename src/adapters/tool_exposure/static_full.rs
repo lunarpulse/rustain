@@ -15,10 +15,12 @@
 
 use async_trait::async_trait;
 
-use super::{ExposureError, ExposureKind, ExposurePayload, RenderDiagnostics, RenderOutcome};
 use crate::domain::models::catalog_delta::CatalogDelta;
 use crate::domain::models::filtered_catalog::FilteredCatalog;
 use crate::domain::models::provider_capabilities::ProviderCapabilities;
+use crate::domain::models::tool_exposure::{
+    ExposureError, ExposureKind, ExposurePayload, RenderDiagnostics, RenderOutcome,
+};
 use crate::domain::ports::ToolExposurePort;
 
 /// Phase A default exposure: full filtered catalog every turn.
