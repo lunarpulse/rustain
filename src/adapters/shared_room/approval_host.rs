@@ -8,8 +8,9 @@
 
 use std::time::Instant;
 
+use super::fold::EntryStatus;
 use super::local::{RoomHost, RoomRefusal, load_signer, refusal_of};
-use super::object::{Actor, EntryHash, RoomId};
+use super::object::{Actor, EntryHash, RoomId, SuccessionBody, VerifiedEntry};
 use super::object_approval::{
     ApprovalClearBody, ApprovalWaitBody, FallbackAppliedBody, FallbackOutcome, WaitClass,
 };
@@ -143,6 +144,37 @@ impl RoomHost {
         })
     }
 
+    /// The entry that shows `creator` holds the creator's authority in this host's record now:
+    /// the latest valid `succession` naming it, or the genesis for the founder. A `fallback_applied`
+    /// written later carries it, so the authority it was accepted under is the one judged.
+    ///
+    /// # Errors
+    ///
+    /// Rooms are off or the room cannot be read.
+    pub fn approval_authority_of(
+        &self,
+        room: &RoomId,
+        creator: &PeerId,
+    ) -> Result<Option<EntryHash>, RoomRefusal> {
+        self.read_room(room, |store| {
+            let projection = store.projected();
+            let installed = store
+                .set()
+                .iter()
+                .filter(|entry| entry.entry().kind == Kind::Succession)
+                .filter(|entry| projection.status(&entry.hash()) == Some(EntryStatus::Valid))
+                .filter(|entry| {
+                    SuccessionBody::from_value(&entry.entry().body)
+                        .is_ok_and(|body| body.successor == *creator)
+                })
+                .max_by_key(|entry| (entry.entry().at_ms, entry.hash()))
+                .map(VerifiedEntry::hash);
+            installed.or_else(|| {
+                (store.genesis().entry().author == *creator).then(|| store.genesis().hash())
+            })
+        })
+    }
+
     /// Whether this host's own `fallback_applied` for `wait` already stands in the record.
     ///
     /// # Errors
@@ -229,11 +261,13 @@ impl RoomHost {
         wait: EntryHash,
         creator: PeerId,
         outcome: FallbackOutcome,
+        authority: Option<EntryHash>,
     ) -> Result<EntryHash, RoomRefusal> {
         let body = FallbackAppliedBody {
             wait,
             creator,
             outcome,
+            authority,
         }
         .to_value()
         .map_err(|_| RoomRefusal::EntryRefused)?;

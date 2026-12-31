@@ -196,6 +196,7 @@ fn build_scene(data: &Path) -> Vec<Labeled> {
             wait,
             creator: role_peer("kira"),
             outcome: FallbackOutcome::AllowOnce,
+            authority: None,
         }
         .to_value()
         .expect("applied body"),

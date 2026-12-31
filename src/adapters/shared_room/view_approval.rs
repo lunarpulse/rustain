@@ -109,13 +109,9 @@ pub(super) fn answer_posts(set: &VerifiedSet, projection: &Projection) -> Vec<Po
             .find(|member| member.peer == *peer && member.membership == *membership)
             .map(|member| &member.descriptor)
     };
-    let creator_of = |peer: &PeerId| {
-        projection
-            .members()
-            .iter()
-            .rev()
-            .find(|member| member.peer == *peer)
-            .map(|member| &member.descriptor)
+    // The creator's labels are those of the membership its answer's causal past holds.
+    let creator_of = |peer: &PeerId, membership: Option<&Hash32>| {
+        membership.and_then(|membership| owner_of(peer, membership))
     };
     // Labels are what other hosts declared: the same neutralisation as the record's headers, so
     // none of them can pose as a role or a tag in the host's own wording.
@@ -135,7 +131,7 @@ pub(super) fn answer_posts(set: &VerifiedSet, projection: &Projection) -> Vec<Po
         };
         let text = format!(
             "{} (creator) answered {}'s approval for {}: {word}.",
-            creator_of(creator).map_or_else(
+            creator_of(creator, wait.applied_membership.as_ref()).map_or_else(
                 || "the creator".to_owned(),
                 |held| label(&held.operator_label)
             ),

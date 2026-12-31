@@ -30,6 +30,9 @@ pub(super) struct Owed {
     pub wait: EntryHash,
     pub creator: PeerId,
     pub outcome: FallbackOutcome,
+    /// The entry that showed `creator` held the creator's authority when the answer was accepted.
+    #[serde(default)]
+    pub authority: Option<EntryHash>,
     /// The `fallback_applied` was written.
     pub applied: bool,
     /// The `approval_clear` was written.
@@ -143,6 +146,7 @@ mod tests {
             wait: EntryHash::from_hash(Hash32::of(seed)),
             creator: PeerId::from_public_key(&[3; 32]).unwrap(),
             outcome: FallbackOutcome::AllowOnce,
+            authority: None,
             applied: false,
             cleared: false,
         }

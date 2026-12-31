@@ -179,6 +179,7 @@ fn applied_body(wait: &VerifiedEntry, creator: &PeerId, outcome: FallbackOutcome
         wait: wait.hash(),
         creator: creator.clone(),
         outcome,
+        authority: None,
     }
     .to_value()
     .expect("encodes")
@@ -611,4 +612,97 @@ fn an_applied_record_names_only_the_creator_of_its_own_causal_past() {
     let late_new = applied_by(&mut w, &held, &joon, &[&handed]);
     let projection = w.project(&[&on, &held, &handed, &late_new]);
     assert_eq!(status(&projection, &late_new), Some(EntryStatus::Valid));
+}
+
+/// A handover that arrives between the host's acceptance and the record's writing does not void
+/// an answer whose evidence shows the creator's authority at acceptance; evidence that shows
+/// none (a member who never held it) still voids.
+#[test]
+fn an_answer_carries_the_authority_it_was_accepted_under() {
+    use super::authority_tests::succession_body;
+    let mut w = World7::new();
+    let (kira, joon, mina) = (w.kira.peer(), w.joon.peer(), w.mina.peer());
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let other = wait(&mut w.mina, "req-2", WaitClass::Ordinary);
+    let handed = w.kira.push(&[], Kind::Succession, succession_body(&joon));
+    let genesis = w.genesis.hash();
+    let with = |w: &mut World7, held: &VerifiedEntry, who: &PeerId, shown: EntryHash| {
+        let body = FallbackAppliedBody {
+            wait: held.hash(),
+            creator: who.clone(),
+            outcome: FallbackOutcome::AllowOnce,
+            authority: Some(shown),
+        };
+        by_agent(
+            &mut w.mina,
+            &[&handed],
+            Kind::FallbackApplied,
+            body.to_value().expect("encodes"),
+        )
+    };
+    let late = with(&mut w, &held, &kira, genesis);
+    let projection = w.project(&[&on, &held, &other, &handed, &late]);
+    assert_eq!(
+        status(&projection, &late),
+        Some(EntryStatus::Valid),
+        "the founder's authority at acceptance is shown by the genesis"
+    );
+    let stranger = with(&mut w, &other, &mina, genesis);
+    let projection = w.project(&[&on, &held, &other, &handed, &late, &stranger]);
+    assert_eq!(
+        status(&projection, &stranger),
+        voided(VoidReason::NotAuthority, &other),
+        "a creator that never held authority shows none"
+    );
+}
+
+/// An old answer keeps the creator's labels of its own causal point when that creator is invited
+/// again under other labels.
+#[test]
+fn an_answer_line_keeps_the_creators_labels_after_a_rejoin() {
+    use super::authority_tests::succession_body;
+    use super::view::PostKind;
+    let mut w = World7::new();
+    let (kira, joon) = (w.kira.peer(), w.joon.peer());
+    let on = permission(&mut w.mina, true);
+    let held = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let done = applied(&mut w.mina, &held, &kira, FallbackOutcome::AllowOnce);
+    let handed = w
+        .kira
+        .push(&[&done], Kind::Succession, succession_body(&joon));
+    let who = signer(1);
+    let terms = w.project(&[]).terms().0.clone();
+    let invite = w
+        .joon
+        .push(&[&handed], Kind::Invite, invite_body(&who, &terms));
+    let accepted = sign_acceptance(
+        &who,
+        V7,
+        UnsignedAcceptance {
+            invite: invite.hash(),
+            terms_digest: terms.digest(),
+            descriptor: descriptor("Kirra", "dev"),
+        },
+    )
+    .expect("acceptance signs");
+    let join = w.joon.push(&[], Kind::Join, join_body(&accepted));
+    let entries = [&on, &held, &done, &handed, &invite, &join];
+    let projection = w.project(&entries);
+    assert_eq!(
+        status(&projection, &join),
+        Some(EntryStatus::Valid),
+        "the rejoin stands"
+    );
+    let view = w.view(&entries);
+    let texts: Vec<&str> = view
+        .posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Fallback)
+        .map(|post| post.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        ["Kira (creator) answered Mina-agent's approval for Mina: allowed once."]
+    );
 }
