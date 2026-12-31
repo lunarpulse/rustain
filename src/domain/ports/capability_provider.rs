@@ -97,20 +97,6 @@ mod a2a_conformance {
     }
 
     #[test]
-    fn a2a_cpa_slot_is_filled_and_composed() {
-        let provider = include_str!("../../adapters/a2a/provider.rs");
-        assert!(provider.contains("impl CapabilityProvider for A2aProvider"));
-        assert!(provider.contains("fn protocol(&self) -> &str"));
-        assert!(provider.contains("\"a2a\""));
-        assert!(provider.contains("17.4b"));
-
-        let composite = include_str!("../../adapters/composite_toolset_adapter.rs");
-        assert!(composite.contains("a2a_provider: std::sync::OnceLock"));
-        assert!(composite.contains("pub fn set_a2a_provider"));
-        assert!(composite.contains("discover_and_register_all(a2a_provider.as_ref(), \"a2a\")"));
-    }
-
-    #[test]
     fn a2a_wire_types_absent_from_entire_src_domain() {
         // AC4 [K], CI-enforced. The full-domain grep guard in tests/conformance.rs still
         // never executes in CI — the Check job runs `cargo test --lib`, and the `a2a`

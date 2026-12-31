@@ -2,10 +2,16 @@
 //!
 //! Reads the Rust tokens of every file under `src/` (comments, strings and raw
 //! strings are not code), resolves each path to the deepest module it names, and
-//! enforces three rules plus one carried over from the older line-based tests:
+//! enforces four rules plus one carried over from the older line-based tests:
 //!
 //! - `DOMAIN`:  `src/domain/**` refers to nothing outside `domain` (`adapters`,
 //!   `infrastructure`, or an item at the crate root).
+//! - `FILES`:   `src/domain/**` production code does not read, write, create, look up or
+//!   resolve files: no path or import beginning with `std::fs`, `tokio::fs` or
+//!   `std::os::<platform>::fs`, nothing from `tempfile` but `tempfile::TempDir`, and none of
+//!   the calls `.exists()`, `.try_exists()`, `.is_file()`, `.is_dir()`, `.is_symlink()`,
+//!   `.canonicalize()`, `.symlink_metadata()`, `.read_dir()`, `.read_link()`. Code that only
+//!   a test build compiles is exempt, decided as `production_edges` decides it.
 //! - `STARTUP`: only `src/main.rs` and `infrastructure/startup` refer to `infrastructure::startup`.
 //! - `CLI`:     only `adapters/cli/**` and those two refer to `adapters::cli`.
 //! - `CLI-TUI`: `adapters/cli/**` does not import `adapters::tui` (`use` leaves only; inline
@@ -40,7 +46,28 @@ const DOMAIN: &str = "DOMAIN";
 const STARTUP: &str = "STARTUP";
 const CLI: &str = "CLI";
 const CLI_TUI: &str = "CLI-TUI";
-const RULES: [&str; 4] = [DOMAIN, STARTUP, CLI, CLI_TUI];
+const FILES: &str = "FILES";
+const RULES: [&str; 5] = [DOMAIN, FILES, STARTUP, CLI, CLI_TUI];
+
+/// Keywords after which a `::` is a leading one, and which never start a path themselves.
+const KEYWORDS_BEFORE_PATH: [&str; 15] = [
+    "return", "in", "as", "if", "match", "else", "while", "let", "mut", "where", "dyn", "impl",
+    "for", "move", "break",
+];
+
+/// Calls that look a file up or resolve it on disk. `.metadata()` is left out: skill
+/// catalogues have a method of that name.
+const FILE_CALLS: [&str; 9] = [
+    "exists",
+    "try_exists",
+    "is_file",
+    "is_dir",
+    "is_symlink",
+    "canonicalize",
+    "symlink_metadata",
+    "read_dir",
+    "read_link",
+];
 
 /// A module path below the crate root; the root itself is empty.
 type Module = Vec<String>;
@@ -58,8 +85,24 @@ struct RelRef {
     alias: Option<String>,
     is_use: bool,
     glob: bool,
+    /// Written with a leading `::`: the first segment names a crate, never a local name.
+    rooted: bool,
     line: usize,
     /// Under `#[cfg(test)]` (or a `cfg` that names `test`) inside this file.
+    test: bool,
+}
+
+/// A file pulled in by `include!`, `include_str!` or `include_bytes!`.
+struct IncludeUse {
+    line: usize,
+    path: String,
+}
+
+/// One place that reads, writes, creates, looks up or resolves a file.
+struct FileUse {
+    line: usize,
+    /// What the `FILES` rule names: `std::fs`, `tempfile`, `.exists()`.
+    target: String,
     test: bool,
 }
 
@@ -79,11 +122,16 @@ struct Include {
 #[derive(Default)]
 struct ParsedFile {
     refs: Vec<RelRef>,
+    file_uses: Vec<FileUse>,
     mods: Vec<ModDecl>,
     inline_mods: Vec<Vec<String>>,
     includes: Vec<Include>,
     /// `#![cfg(test)]` at the top of the file.
     file_test: bool,
+    /// Lines of `extern crate self`.
+    extern_self: Vec<usize>,
+    /// `include!`, `include_str!` and `include_bytes!` with a literal path.
+    include_uses: Vec<IncludeUse>,
 }
 
 fn parse_file(path: &str, source: &str) -> ParsedFile {
@@ -96,7 +144,79 @@ fn parse_file(path: &str, source: &str) -> ParsedFile {
         test: false,
     };
     walk(&trees, &mut scope, &mut parsed);
+    if let Some(line) = parsed.extern_self.first() {
+        panic!(
+            "{path}:{line}: `extern crate self` gives the crate a second name the guard does not \
+             follow; nothing in src/ uses it, so it is refused"
+        );
+    }
     parsed
+}
+
+/// The `FILES` rule's name for a path (leading `::` already dropped), if it is file access.
+/// Only naming the type `tempfile::TempDir` is exempt: any path that goes on after it, with
+/// or without the `tempfile::` prefix, is not.
+fn banned_file_path(segments: &[String]) -> Option<&'static str> {
+    let second = segments.get(1).map(String::as_str);
+    match segments.first()?.as_str() {
+        "std" if second == Some("fs") => Some("std::fs"),
+        "std" if second == Some("os") && segments.get(3).is_some_and(|s| s == "fs") => {
+            Some("std::os::fs")
+        }
+        "tokio" if second == Some("fs") => Some("tokio::fs"),
+        "tempfile" if segments != ["tempfile", "TempDir"] => Some("tempfile"),
+        "TempDir" if segments.len() >= 2 => Some("tempfile"),
+        _ => None,
+    }
+}
+
+/// Platform modules of `std::os`, other than the file-descriptor and C-type ones.
+const OS_PLATFORMS: [&str; 22] = [
+    "unix",
+    "windows",
+    "linux",
+    "macos",
+    "wasi",
+    "android",
+    "freebsd",
+    "netbsd",
+    "openbsd",
+    "illumos",
+    "solaris",
+    "redox",
+    "hermit",
+    "ios",
+    "haiku",
+    "vxworks",
+    "fuchsia",
+    "emscripten",
+    "nto",
+    "horizon",
+    "aix",
+    "dragonfly",
+];
+
+/// What the `FILES` rule names for an import leaf. Beyond `banned_file_path`: a leaf that is
+/// itself `std`, `tokio`, `std::os` or `std::os::<platform>`, or a glob of one of them, brings
+/// in a parent of the file modules, which the guard does not follow under another name.
+/// `std::os::fd` is not one of them.
+fn banned_import(segments: &[String], glob: bool) -> Option<String> {
+    if let Some(target) = banned_file_path(segments) {
+        return Some(target.to_owned());
+    }
+    let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let parent = match names.as_slice() {
+        ["std"] | ["tokio"] | ["std", "os"] => true,
+        ["std", "os", platform] => OS_PLATFORMS.contains(platform),
+        _ => false,
+    };
+    parent.then(|| {
+        let mut target = segments.join("::");
+        if glob {
+            target.push_str("::*");
+        }
+        target
+    })
 }
 
 struct Scope {
@@ -236,21 +356,42 @@ fn walk(trees: &[TokenTree], scope: &mut Scope, out: &mut ParsedFile) {
                     .find(|&j| is_punct(trees.get(j), ';'))
                     .unwrap_or(trees.len());
                 let mut leaves = Vec::new();
-                use_tree(&trees[i + 1..end], Vec::new(), &mut leaves);
-                for leaf in leaves {
-                    out.refs.push(RelRef {
-                        inline: scope.inline.clone(),
-                        segments: leaf.segments,
-                        alias: leaf.alias,
-                        is_use: true,
-                        glob: leaf.glob,
-                        line: leaf.line,
-                        test: test_now,
-                    });
+                if use_tree(&trees[i + 1..end], Vec::new(), false, &mut leaves) {
+                    for leaf in leaves {
+                        if let Some(target) = banned_import(&leaf.segments, leaf.glob) {
+                            out.file_uses.push(FileUse {
+                                line: leaf.line,
+                                target,
+                                test: test_now,
+                            });
+                        }
+                        out.refs.push(RelRef {
+                            inline: scope.inline.clone(),
+                            segments: leaf.segments,
+                            alias: leaf.alias,
+                            is_use: true,
+                            glob: leaf.glob,
+                            rooted: leaf.rooted,
+                            line: leaf.line,
+                            test: test_now,
+                        });
+                    }
+                    pending_test = false;
+                    pending_path = None;
+                    i = end + 1;
+                } else {
+                    // Not an import (`use` inside macro arguments): scan the tokens as
+                    // ordinary ones, so no path after it is lost.
+                    i += 1;
                 }
-                pending_test = false;
-                pending_path = None;
-                i = end + 1;
+            }
+            TokenTree::Ident(ident)
+                if ident == "extern"
+                    && ident_of(trees.get(i + 1)).as_deref() == Some("crate")
+                    && ident_of(trees.get(i + 2)).as_deref() == Some("self") =>
+            {
+                out.extern_self.push(line_of(&trees[i]));
+                i += 3;
             }
             TokenTree::Ident(ident)
                 if ident == "mod"
@@ -287,6 +428,22 @@ fn walk(trees: &[TokenTree], scope: &mut Scope, out: &mut ParsedFile) {
                 }
             }
             TokenTree::Ident(ident)
+                if (ident == "include_str" || ident == "include_bytes")
+                    && is_punct(trees.get(i + 1), '!')
+                    && matches!(trees.get(i + 2), Some(TokenTree::Group(_))) =>
+            {
+                if let Some(TokenTree::Group(group)) = trees.get(i + 2) {
+                    let body: Vec<TokenTree> = group.stream().into_iter().collect();
+                    if let Some(path) = string_literal(body.first()) {
+                        out.include_uses.push(IncludeUse {
+                            line: line_of(&trees[i]),
+                            path,
+                        });
+                    }
+                }
+                i += 3;
+            }
+            TokenTree::Ident(ident)
                 if ident == "include"
                     && is_punct(trees.get(i + 1), '!')
                     && matches!(trees.get(i + 2), Some(TokenTree::Group(_))) =>
@@ -294,6 +451,10 @@ fn walk(trees: &[TokenTree], scope: &mut Scope, out: &mut ParsedFile) {
                 if let Some(TokenTree::Group(group)) = trees.get(i + 2) {
                     let body: Vec<TokenTree> = group.stream().into_iter().collect();
                     if let Some(path) = string_literal(body.first()) {
+                        out.include_uses.push(IncludeUse {
+                            line: line_of(&trees[i]),
+                            path: path.clone(),
+                        });
                         out.includes.push(Include {
                             inline: scope.inline.clone(),
                             path,
@@ -344,14 +505,45 @@ fn walk(trees: &[TokenTree], scope: &mut Scope, out: &mut ParsedFile) {
                 i += 1;
             }
             _ => {
-                if let Some((segments, next)) = path_at(trees, i) {
+                // A call that looks a file up: `.exists()`, `.canonicalize()`, ...
+                if let Some(name) = ident_of(trees.get(i))
+                    && FILE_CALLS.contains(&name.as_str())
+                    && is_punct(i.checked_sub(1).and_then(|j| trees.get(j)), '.')
+                    && !is_punct(i.checked_sub(2).and_then(|j| trees.get(j)), '.')
+                    && matches!(
+                        trees.get(i + 1),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    )
+                {
+                    out.file_uses.push(FileUse {
+                        line: line_of(&trees[i]),
+                        target: format!(".{name}()"),
+                        test: test_now,
+                    });
+                }
+                if let Some((segments, rooted, next)) = path_at(trees, i) {
                     if segments.len() >= 2 {
+                        let banned = banned_file_path(&segments).map(str::to_owned).or_else(|| {
+                            let last = segments.last()?;
+                            let owner = segments.get(segments.len() - 2)?;
+                            (FILE_CALLS.contains(&last.as_str())
+                                && (owner == "Path" || owner == "PathBuf"))
+                                .then(|| format!(".{last}()"))
+                        });
+                        if let Some(target) = banned {
+                            out.file_uses.push(FileUse {
+                                line: line_of(&trees[i]),
+                                target,
+                                test: test_now,
+                            });
+                        }
                         out.refs.push(RelRef {
                             inline: scope.inline.clone(),
                             segments,
                             alias: None,
                             is_use: false,
                             glob: false,
+                            rooted,
                             line: line_of(&trees[i]),
                             test: test_now,
                         });
@@ -365,16 +557,31 @@ fn walk(trees: &[TokenTree], scope: &mut Scope, out: &mut ParsedFile) {
     }
 }
 
-/// A path starting at `i`: `a::b::c`, or `$crate::a`. A path that continues one
-/// already started (`x::<T>::y`) or follows `.` or a lifetime tick is not a start.
-fn path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> {
+/// A path starting at `i`: `a::b::c`, `::a::b` (rooted: the first segment is a crate) or
+/// `$crate::a`. A path that continues one already started (`x::<T>::y`, `a::b`'s `b`) or
+/// follows `.` or a lifetime tick is not a start. Returns the segments, whether the path
+/// has a leading `::`, and the index after it.
+fn path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, bool, usize)> {
     let previous = i.checked_sub(1).and_then(|j| trees.get(j));
     let after_colons =
         is_punct(previous, ':') && is_punct(i.checked_sub(2).and_then(|j| trees.get(j)), ':');
+    // `::` that follows a name or a generic argument list continues a path; any other `::`
+    // (after `(`, `=`, `->`, `:` or a keyword such as `return`) is a leading one.
+    let continues = match i.checked_sub(3).and_then(|j| trees.get(j)) {
+        Some(TokenTree::Ident(ident)) => {
+            !KEYWORDS_BEFORE_PATH.contains(&ident_name(ident).as_str())
+        }
+        Some(TokenTree::Punct(p)) if p.as_char() == '>' => !matches!(
+            i.checked_sub(4).and_then(|j| trees.get(j)),
+            Some(TokenTree::Punct(arrow)) if matches!(arrow.as_char(), '-' | '=')
+        ),
+        _ => false,
+    };
+    let rooted = after_colons && !continues;
     // A single `.` is a field or method access; `..` is a range, and a path may follow it.
     let after_dot =
         is_punct(previous, '.') && !is_punct(i.checked_sub(2).and_then(|j| trees.get(j)), '.');
-    if after_dot || is_punct(previous, '\'') || after_colons {
+    if after_dot || is_punct(previous, '\'') || (after_colons && !rooted) {
         return None;
     }
     let (first, mut j) = if is_punct(trees.get(i), '$') {
@@ -385,6 +592,9 @@ fn path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> {
     } else {
         (ident_of(trees.get(i))?, i + 1)
     };
+    if KEYWORDS_BEFORE_PATH.contains(&first.as_str()) {
+        return None;
+    }
     let mut segments = vec![first];
     while is_punct(trees.get(j), ':')
         && matches!(trees.get(j), Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint)
@@ -398,42 +608,83 @@ fn path_at(trees: &[TokenTree], i: usize) -> Option<(Vec<String>, usize)> {
             None => break,
         }
     }
-    Some((segments, j))
+    Some((segments, rooted, j))
 }
 
-/// Flattens one `use` tree into its leaves.
-fn use_tree(trees: &[TokenTree], mut prefix: Vec<String>, out: &mut Vec<LeafRef>) {
+/// Flattens one `use` tree into its leaves. `false` when the tokens are not an import tree
+/// (a `use` inside macro arguments may be anything); the leaves are then not to be used.
+fn use_tree(
+    trees: &[TokenTree],
+    mut prefix: Vec<String>,
+    mut rooted: bool,
+    out: &mut Vec<LeafRef>,
+) -> bool {
     let mut i = 0;
-    while i < trees.len() {
-        match &trees[i] {
-            TokenTree::Ident(ident) => {
+    if prefix.is_empty() && is_punct(trees.first(), ':') && is_punct(trees.get(1), ':') {
+        rooted = true;
+        i = 2;
+    }
+    loop {
+        match trees.get(i) {
+            // `$crate` inside a `macro_rules!` body.
+            Some(TokenTree::Punct(p)) if p.as_char() == '$' => i += 1,
+            // An attribute on a leaf of a grouped import.
+            Some(TokenTree::Punct(p))
+                if p.as_char() == '#'
+                    && matches!(
+                        trees.get(i + 1),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket
+                    ) =>
+            {
+                i += 2
+            }
+            Some(TokenTree::Ident(ident)) => {
                 let name = ident_name(ident);
                 let line = line_of(&trees[i]);
                 i += 1;
                 if ident_of(trees.get(i)).as_deref() == Some("as") {
-                    let alias = ident_of(trees.get(i + 1));
+                    let Some(alias) = ident_of(trees.get(i + 1)) else {
+                        return false;
+                    };
+                    if i + 2 != trees.len() {
+                        return false;
+                    }
                     prefix.push(name);
-                    out.push(LeafRef::new(prefix, alias, false, line));
-                    return;
+                    out.push(LeafRef::new(prefix, Some(alias), false, rooted, line));
+                    return true;
                 }
                 prefix.push(name);
                 if i >= trees.len() {
-                    out.push(LeafRef::new(prefix, None, false, line));
-                    return;
+                    out.push(LeafRef::new(prefix, None, false, rooted, line));
+                    return true;
+                }
+                if is_punct(trees.get(i), ':') && is_punct(trees.get(i + 1), ':') {
+                    i += 2;
+                } else {
+                    return false;
                 }
             }
-            TokenTree::Punct(p) if p.as_char() == '*' => {
-                out.push(LeafRef::new(prefix, None, true, line_of(&trees[i])));
-                return;
+            Some(TokenTree::Punct(p)) if p.as_char() == '*' => {
+                if i + 1 != trees.len() {
+                    return false;
+                }
+                out.push(LeafRef::new(prefix, None, true, rooted, line_of(&trees[i])));
+                return true;
             }
-            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+            Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+                if i + 1 != trees.len() {
+                    return false;
+                }
                 let body: Vec<TokenTree> = group.stream().into_iter().collect();
+                let mut ok = true;
                 for part in body.split(|tree| is_punct(Some(tree), ',')) {
-                    use_tree(part, prefix.clone(), out);
+                    if !part.is_empty() {
+                        ok &= use_tree(part, prefix.clone(), rooted, out);
+                    }
                 }
-                return;
+                return ok;
             }
-            _ => i += 1,
+            _ => return false,
         }
     }
 }
@@ -443,11 +694,18 @@ struct LeafRef {
     segments: Vec<String>,
     alias: Option<String>,
     glob: bool,
+    rooted: bool,
     line: usize,
 }
 
 impl LeafRef {
-    fn new(mut segments: Vec<String>, alias: Option<String>, glob: bool, line: usize) -> Self {
+    fn new(
+        mut segments: Vec<String>,
+        alias: Option<String>,
+        glob: bool,
+        rooted: bool,
+        line: usize,
+    ) -> Self {
         // `use a::b::{self}` names `a::b`.
         let name_from = if segments.len() > 1 && segments.last().is_some_and(|last| last == "self")
         {
@@ -465,6 +723,7 @@ impl LeafRef {
             segments,
             alias,
             glob,
+            rooted,
             line,
         }
     }
@@ -508,6 +767,9 @@ struct FileFacts {
     /// Declared under `#[cfg(test)]`, or only compiled for tests.
     test: bool,
     refs: Vec<Ref>,
+    file_uses: Vec<FileUse>,
+    /// `(line, path of the included file as joined to this file's directory)`.
+    includes_at: Vec<(usize, String)>,
 }
 
 struct Ref {
@@ -516,6 +778,7 @@ struct Ref {
     alias: Option<String>,
     is_use: bool,
     glob: bool,
+    rooted: bool,
     line: usize,
     test: bool,
 }
@@ -578,9 +841,19 @@ impl Loader<'_> {
                     alias: r.alias.clone(),
                     is_use: r.is_use,
                     glob: r.glob,
+                    rooted: r.rooted,
                     line: r.line,
                     test: r.test,
                 }
+            })
+            .collect();
+        let file_uses = file
+            .file_uses
+            .iter()
+            .map(|u| FileUse {
+                line: u.line,
+                target: u.target.clone(),
+                test: u.test,
             })
             .collect();
         self.tree.files.push(FileFacts {
@@ -589,6 +862,12 @@ impl Loader<'_> {
             module: module.clone(),
             test,
             refs,
+            file_uses,
+            includes_at: file
+                .include_uses
+                .iter()
+                .map(|u| (u.line, path_string(&file_dir.join(&u.path))))
+                .collect(),
         });
         self.tree.modules.entry(module.clone()).or_insert(index);
         for inline in &file.inline_mods {
@@ -651,6 +930,21 @@ impl Loader<'_> {
     fn exists(&self, path: &str) -> bool {
         self.overlay.contains_key(path) || Path::new(path).is_file()
     }
+}
+
+/// `a/b/../c` as `a/c`.
+fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
 }
 
 fn path_string(path: &Path) -> String {
@@ -738,6 +1032,7 @@ type Bindings = BTreeMap<(Module, String), BTreeSet<Module>>;
 /// segment in the bindings of the module reached so far (`self::layers::x`).
 fn resolve_path(
     segments: &[String],
+    rooted: bool,
     module: &Module,
     bindings: &Bindings,
     modules: &BTreeMap<Module, usize>,
@@ -747,8 +1042,13 @@ fn resolve_path(
     };
     let mut skip = 1;
     let mut candidates: BTreeSet<Module> = BTreeSet::new();
+    // A path with a leading `::` starts at a crate: external, unless the crate is this one.
+    if rooted && first != "rustain" {
+        return Vec::new();
+    }
     match first.as_str() {
-        "crate" => {
+        // `rustain` is this crate's own name, as the binary and the tests write it.
+        "crate" | "rustain" => {
             candidates.insert(Vec::new());
         }
         "self" => {
@@ -813,7 +1113,13 @@ fn collect_bindings(tree: &Tree) -> Bindings {
     loop {
         let mut found: Vec<(Module, String, Module)> = Vec::new();
         for leaf in &uses {
-            for path in resolve_path(&leaf.segments, &leaf.module, &bindings, &tree.modules) {
+            for path in resolve_path(
+                &leaf.segments,
+                leaf.rooted,
+                &leaf.module,
+                &bindings,
+                &tree.modules,
+            ) {
                 if !leaf.glob {
                     if let Some(name) = &leaf.alias
                         && tree.modules.contains_key(&path)
@@ -857,7 +1163,7 @@ fn resolve_all(tree: &Tree) -> Vec<Resolved> {
     for (index, file) in tree.files.iter().enumerate() {
         for r in &file.refs {
             id += 1;
-            for path in resolve_path(&r.segments, &r.module, &bindings, &tree.modules) {
+            for path in resolve_path(&r.segments, r.rooted, &r.module, &bindings, &tree.modules) {
                 if !r.glob && path.is_empty() {
                     continue;
                 }
@@ -973,6 +1279,38 @@ fn scan(overlay: &Overlay) -> Report {
                 } else {
                     module_string(&target)
                 },
+            });
+        }
+    }
+    // The domain pulls no source file of the adapters or the infrastructure in by path.
+    for file in &tree.files {
+        if !under(&file.path, "src/domain") {
+            continue;
+        }
+        for (line, included) in &file.includes_at {
+            let target = normalize(included);
+            if under(&target, "src") && !under(&target, "src/domain") {
+                violations.push(Violation {
+                    rule: DOMAIN,
+                    file: file.path.clone(),
+                    line: *line,
+                    target: format!("include of {target}"),
+                });
+            }
+        }
+    }
+    // File access in domain production code. Test-only code is exempt, decided as
+    // `production_edges` decides it: by the file's and the site's own `cfg`.
+    for file in &tree.files {
+        if !under(&file.path, "src/domain") || file.test {
+            continue;
+        }
+        for site in file.file_uses.iter().filter(|site| !site.test) {
+            violations.push(Violation {
+                rule: FILES,
+                file: file.path.clone(),
+                line: site.line,
+                target: site.target.clone(),
             });
         }
     }
@@ -1791,4 +2129,342 @@ fn trading_one_exception_for_another_is_refused_although_the_total_holds() {
         problems.contains("not in ACCEPTED") && problems.contains(traded_file),
         "{problems}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The domain stands alone
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_domain_has_no_exception_and_no_pinned_total() {
+    for rule in [DOMAIN, FILES] {
+        assert!(
+            exceptions::EXCEPTIONS.iter().all(|(r, ..)| *r != rule),
+            "{rule} must have no exception"
+        );
+        assert!(
+            exceptions::PINNED_TOTALS.contains(&(rule, 0)),
+            "{rule} must be pinned at 0"
+        );
+    }
+}
+
+/// Plant `extra` in a domain file and expect exactly `expected` new `FILES` violations, each
+/// named by file, line and rule in the gate's message.
+fn assert_files_break(extra: &str, expected: usize) {
+    let report = scan_with(DOMAIN_FILE, extra);
+    let new = added(&report, FILES, DOMAIN_FILE);
+    assert_eq!(new.len(), expected, "found in: {extra}\n{new:?}");
+    let message = gate_message(&report);
+    for v in &new {
+        assert!(
+            message.contains(&format!("{}:{}", v.file, v.line)) && message.contains(FILES),
+            "the gate message must name file, line and rule for {v:?}:\n{message}"
+        );
+    }
+}
+
+#[test]
+fn file_access_by_path_fails() {
+    assert_files_break("fn __p() { let _ = std::fs::read(\"x\"); }", 1);
+    assert_files_break(
+        "async fn __p() { let _ = tokio::fs::read(\"x\").await; }",
+        1,
+    );
+    assert_files_break(
+        "fn __p() { let _ = std::os::unix::fs::symlink(\"a\", \"b\"); }",
+        1,
+    );
+    assert_files_break("fn __p() { let _ = ::std::fs::read(\"x\"); }", 1);
+    assert_files_break("fn __p() { let _ = tempfile::tempdir(); }", 1);
+}
+
+#[test]
+fn file_access_by_import_fails() {
+    assert_files_break("use std::fs;", 1);
+    assert_files_break("use std::fs::File;", 1);
+    assert_files_break("use std::{fs::File, io};", 1);
+    assert_files_break("use ::std::fs::File;", 1);
+    assert_files_break("use tokio::fs::File;", 1);
+    assert_files_break("use std::os::unix::fs::PermissionsExt;", 1);
+    assert_files_break("use tempfile::NamedTempFile;", 1);
+    assert_files_break("use tempfile::{TempDir, tempdir};", 1);
+}
+
+#[test]
+fn a_temp_dir_value_is_not_file_access() {
+    assert_files_break(
+        "use tempfile::TempDir;\nstruct __S(Option<tempfile::TempDir>);",
+        0,
+    );
+}
+
+#[test]
+fn a_lookup_call_fails() {
+    for call in [
+        "exists",
+        "try_exists",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "canonicalize",
+        "symlink_metadata",
+        "read_dir",
+        "read_link",
+    ] {
+        assert_files_break(
+            &format!("fn __p(p: &std::path::Path) {{ let _ = p.{call}(); }}"),
+            1,
+        );
+    }
+    assert_files_break(
+        "fn __p(p: &std::path::Path) -> bool { std::path::Path::exists(p) }",
+        1,
+    );
+    // `.metadata()` is left out on purpose: skill catalogues have a method of that name.
+    assert_files_break("fn __p(c: &Vec<u8>) { let _ = c.metadata(); }", 0);
+    // A field or a name that is not called is not a lookup.
+    assert_files_break(
+        "struct __F { exists: bool }\nfn __p(f: &__F) -> bool { f.exists }",
+        0,
+    );
+}
+
+#[test]
+fn test_only_file_access_passes() {
+    assert_files_break(
+        "#[cfg(test)]\nmod __tests { fn __p() { let _ = std::fs::read(\"x\"); let _ = std::path::Path::new(\"x\").exists(); } }",
+        0,
+    );
+    assert_files_break("#[cfg(test)]\nuse std::fs::File;", 0);
+    assert_files_break(
+        "#[cfg(all(test, unix))]\nfn __p() { let _ = tokio::fs::read(\"x\"); }",
+        0,
+    );
+}
+
+#[test]
+fn file_access_behind_test_instrumentation_is_not_test_only() {
+    assert_files_break(
+        "#[cfg(any(test, feature = \"test-instrumentation\"))]\nfn __p() { let _ = std::fs::read(\"x\"); }",
+        1,
+    );
+}
+
+#[test]
+fn file_access_in_comments_and_strings_passes() {
+    assert_files_break(
+        "// std::fs::read(\"x\") and p.exists()\n/* tokio::fs::read */\n/// use std::fs;\n\
+         const __S: &str = \"std::fs::read p.exists()\";\n\
+         const __R: &str = r#\"tempfile::tempdir()\"#;",
+        0,
+    );
+}
+
+#[test]
+fn file_access_in_a_macro_call_fails() {
+    assert_files_break("fn __p(p: &std::path::Path) { assert!(p.exists()); }", 1);
+}
+
+#[test]
+fn file_access_outside_the_domain_is_not_this_rules_business() {
+    let report = scan_with(ADAPTER_FILE, "fn __p() { let _ = std::fs::read(\"x\"); }");
+    assert!(added(&report, FILES, ADAPTER_FILE).is_empty());
+}
+
+// ── names of the crate itself ───────────────────────────────────────────────
+
+#[test]
+fn the_crate_is_reached_by_its_own_name() {
+    let new = added_in_daemon("use rustain::adapters::cli::commands::Cli;");
+    assert_eq!(new.len(), 1, "{new:?}");
+    let new =
+        added_in_daemon("fn __p() { let _ = ::rustain::adapters::cli::commands::Cli::default(); }");
+    assert_eq!(new.len(), 1, "{new:?}");
+    let new = added_in_daemon("use ::rustain::adapters::cli::commands::Cli;");
+    assert_eq!(new.len(), 1, "{new:?}");
+}
+
+#[test]
+fn the_crate_name_is_followed_in_a_file_only_the_binary_reaches() {
+    // The binary's own modules name the library as `rustain`; such a path is a path
+    // into the crate.
+    let overlay: Overlay = [
+        ("sample/lib.rs", "pub mod adapters;"),
+        ("sample/adapters/mod.rs", "pub mod cli;"),
+        ("sample/adapters/cli.rs", ""),
+        ("sample/main.rs", "mod entry;"),
+        ("sample/entry.rs", "use rustain::adapters::cli::Anything;"),
+    ]
+    .into_iter()
+    .map(|(path, source)| (path.to_owned(), source.to_owned()))
+    .collect();
+    let tree = load_roots(&overlay, &["sample/lib.rs", "sample/main.rs"]);
+    let reached: Vec<_> = resolve_all(&tree)
+        .iter()
+        .filter(|r| tree.files[r.file].path == "sample/entry.rs")
+        .map(|r| module_string(&deepest_module(&r.path, &tree.modules)))
+        .collect();
+    assert_eq!(reached, vec!["crate::adapters::cli".to_owned()]);
+}
+
+#[test]
+#[should_panic(expected = "extern crate self")]
+fn a_second_name_for_the_crate_is_refused() {
+    let overlay: Overlay = [("sample/lib.rs", "extern crate self as here;")]
+        .into_iter()
+        .map(|(path, source)| (path.to_owned(), source.to_owned()))
+        .collect();
+    load_roots(&overlay, &["sample/lib.rs"]);
+}
+
+#[test]
+fn the_refusal_of_a_second_crate_name_names_file_and_line() {
+    let result = std::panic::catch_unwind(|| {
+        let overlay: Overlay = [("sample/lib.rs", "\n\nextern crate self as here;")]
+            .into_iter()
+            .map(|(path, source)| (path.to_owned(), source.to_owned()))
+            .collect();
+        load_roots(&overlay, &["sample/lib.rs"]);
+    });
+    let message = *result
+        .expect_err("must panic")
+        .downcast::<String>()
+        .expect("a formatted message");
+    assert!(message.starts_with("sample/lib.rs:3:"), "{message}");
+}
+
+// ── `use` that is not an import, and `::` roots ─────────────────────────────
+
+#[test]
+fn a_use_inside_macro_arguments_does_not_hide_the_path() {
+    let new =
+        added_in_daemon("fn __p() { take!(use crate::adapters::cli::commands::cli_command()); }");
+    assert_eq!(new.len(), 1, "{new:?}");
+    // The tokens after the path are scanned too, and no path is counted twice.
+    let new = added_in_daemon(
+        "fn __p() { take!(use crate::adapters::cli::commands::A, other(crate::adapters::cli::peer::B)); }",
+    );
+    assert_eq!(new.len(), 2, "{new:?}");
+    // Without a `;`, a well-formed import is still one import.
+    let new = added_in_daemon("fn __p() { take!(use crate::adapters::cli::commands::A); }");
+    assert_eq!(new.len(), 1, "{new:?}");
+    // A real import is counted once, as before.
+    let new = added_in_daemon("use crate::adapters::cli::commands::A;");
+    assert_eq!(new.len(), 1, "{new:?}");
+}
+
+#[test]
+fn a_leading_colon_path_is_external_unless_it_names_this_crate() {
+    // `std` is a local alias for the CLI; `::std::..` is the standard library.
+    let new = added_in_daemon("use crate::adapters::cli as std;\nuse ::std::commands::Cli;");
+    assert_eq!(new.len(), 1, "{new:?}");
+    let new = added_in_daemon("use crate::adapters::cli as std;\nuse std::commands::Cli;");
+    assert_eq!(new.len(), 2, "{new:?}");
+    let new = added_in_daemon(
+        "use crate::adapters::cli as std;\nfn __p() { let _ = ::std::commands::Cli::default(); }",
+    );
+    assert_eq!(new.len(), 1, "{new:?}");
+}
+
+// ── review follow-ups ───────────────────────────────────────────────────────
+
+#[test]
+fn a_domain_include_of_adapter_source_fails() {
+    assert_domain_breaks(
+        "const __A: &str = include_str!(\"../adapters/a2a/provider.rs\");",
+        1,
+    );
+    assert_domain_breaks(
+        "const __A: &[u8] = include_bytes!(\"../adapters/a2a/provider.rs\");",
+        1,
+    );
+    assert_domain_breaks(
+        "const __A: &str = include_str!(\"../infrastructure/startup.rs\");",
+        1,
+    );
+    // `include!` of a source file outside the domain is the same reference.
+    let probe = "src/domain/../adapters/__probe_include.rs";
+    let mut overlay = Overlay::new();
+    overlay.insert(
+        DOMAIN_FILE.to_owned(),
+        format!(
+            "{}\ninclude!(\"../adapters/__probe_include.rs\");\n",
+            read_source(DOMAIN_FILE)
+        ),
+    );
+    overlay.insert(probe.to_owned(), String::new());
+    let report = scan(&overlay);
+    assert_eq!(added(&report, DOMAIN, DOMAIN_FILE).len(), 1);
+}
+
+#[test]
+fn a_domain_include_of_a_file_outside_src_or_inside_the_domain_passes() {
+    for path in [
+        "../../tests/fixtures/conformance/interleaved_streaming.jsonl",
+        "../../.github/workflows/ci.yml",
+        "services/pairing_words.txt",
+        "models/mod.rs",
+    ] {
+        let report = scan_with(
+            DOMAIN_FILE,
+            &format!("const __A: &str = include_str!(\"{path}\");"),
+        );
+        assert!(
+            added(&report, DOMAIN, DOMAIN_FILE).is_empty(),
+            "{path} must stay allowed"
+        );
+    }
+}
+
+#[test]
+fn only_naming_the_temp_dir_type_is_exempt() {
+    assert_files_break("fn __p() { let _ = tempfile::TempDir::new(); }", 1);
+    assert_files_break(
+        "use tempfile::TempDir;\nfn __p() { let _ = TempDir::new(); }",
+        1,
+    );
+    assert_files_break(
+        "use tempfile::TempDir;\nfn __p(_: Option<TempDir>, _: tempfile::TempDir) {}",
+        0,
+    );
+}
+
+#[test]
+fn a_keyword_never_starts_a_path() {
+    assert_files_break(
+        "fn __p() -> std::io::Result<Vec<u8>> { return ::std::fs::read(\"x\"); }",
+        1,
+    );
+    assert_domain_breaks(
+        "fn __p() { return ::rustain::adapters::cli::commands::Cli::default(); }",
+        1,
+    );
+}
+
+#[test]
+fn an_import_of_a_parent_of_the_file_modules_fails() {
+    for import in [
+        "use std::os::unix;",
+        "use std::os::unix::{self};",
+        "use std as s;",
+        "use std::*;",
+        "use tokio as t;",
+        "use tokio::*;",
+        "use std::os::*;",
+        "use std::os::unix::*;",
+        "use std::os;",
+        "use ::std::os::windows;",
+    ] {
+        assert_files_break(import, 1);
+    }
+    for import in [
+        "use std::os::fd;",
+        "use std::os::fd::AsRawFd;",
+        "use std::os::raw::c_int;",
+        "use std::{fmt, io};",
+        "use tokio::sync::Mutex;",
+    ] {
+        assert_files_break(import, 0);
+    }
 }

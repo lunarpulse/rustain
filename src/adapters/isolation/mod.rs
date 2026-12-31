@@ -157,7 +157,18 @@ impl IsolationProvider for CowIsolationProvider {
 
         init_git_baseline(temp_dir.path(), &self.sandbox).await?;
         tracing::info!(backend = ?backend, path = %temp_dir.path().display(), "isolation active");
-        IsolationHandle::new(temp_dir, backend, self.now_ms()?)
+        let canonical_root = std::fs::canonicalize(temp_dir.path()).map_err(|source| {
+            IsolationError::CanonicalizeRoot {
+                path: temp_dir.path().to_path_buf(),
+                source,
+            }
+        })?;
+        Ok(IsolationHandle::new(
+            temp_dir,
+            canonical_root,
+            backend,
+            self.now_ms()?,
+        ))
     }
 
     async fn diff(&self, h: &IsolationHandle) -> Result<UnifiedDiff, IsolationError> {
@@ -877,9 +888,10 @@ mod tests {
         // A handle whose stored canonical_root deliberately mismatches its live path.
         let temp = tempfile::TempDir::new().unwrap();
         let live_canon = temp.path().canonicalize().unwrap();
-        let mismatched = IsolationHandle::with_canonical_root_for_test(
+        let mismatched = IsolationHandle::new(
             temp,
             live_canon.join("not_the_live_root"),
+            ProvisioningTier::ScratchCopy,
             0,
         );
         let err = provider.stop(mismatched).await.unwrap_err();
@@ -890,7 +902,7 @@ mod tests {
         // Positive control: a consistent handle (stored root == live path) stops Ok.
         let ok_temp = tempfile::TempDir::new().unwrap();
         let ok_canon = ok_temp.path().canonicalize().unwrap();
-        let consistent = IsolationHandle::with_canonical_root_for_test(ok_temp, ok_canon, 0);
+        let consistent = IsolationHandle::new(ok_temp, ok_canon, ProvisioningTier::ScratchCopy, 0);
         provider
             .stop(consistent)
             .await

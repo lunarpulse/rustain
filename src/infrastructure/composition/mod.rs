@@ -1759,6 +1759,8 @@ pub fn build_daemon_core(
                     approval.clone(),
                     raw_capacity,
                 );
+                #[cfg(any(test, feature = "test-instrumentation"))]
+                crate::adapters::tool_trace::install(&tool_scheduler);
                 // Story C-3 (AD-3) — start the MCP servers LAST: every fallible
                 // factory step above has succeeded, so an `Err` can no longer
                 // leave children running behind a factory that never produced a
@@ -2054,6 +2056,8 @@ pub(crate) fn build_cli_core_deferred(
         approval.clone(),
         raw_capacity,
     );
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    crate::adapters::tool_trace::install(&tool_scheduler);
 
     let ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
         Arc::new(crate::adapters::ledger::FileUsageLedger::new());
@@ -2355,6 +2359,8 @@ pub(crate) fn build_acp_core_unstarted_with_probe(
         approval.clone(),
         raw_capacity,
     );
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    crate::adapters::tool_trace::install(&tool_scheduler);
     let ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
         Arc::new(crate::adapters::ledger::FileUsageLedger::new());
     // FR41 — the Tier-1 skill catalog's port, from the same `ComposeContext` the

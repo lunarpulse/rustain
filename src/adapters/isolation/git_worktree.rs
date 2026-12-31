@@ -658,7 +658,12 @@ impl IsolationProvider for GitWorktreeIsolationProvider {
         }
         state.checkouts.insert(canonical.clone(), record);
         tracing::info!("git worktree isolation active");
-        IsolationHandle::managed(canonical, ProvisioningTier::GitWorktree, created_at_ms)
+        Ok(IsolationHandle::managed(
+            canonical.clone(),
+            canonical,
+            ProvisioningTier::GitWorktree,
+            created_at_ms,
+        ))
     }
 
     async fn diff(&self, h: &IsolationHandle) -> Result<UnifiedDiff, IsolationError> {

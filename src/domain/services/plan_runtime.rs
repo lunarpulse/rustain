@@ -1407,7 +1407,7 @@ impl PlanRuntime {
         task_number: u32,
         agent_def: &AgentDef,
         runner: Arc<dyn crate::domain::ports::SubagentRunner>,
-        spool: Arc<crate::infrastructure::subagent::SubagentSpool>,
+        spool: Arc<dyn crate::domain::ports::OutputTail>,
         conversation: &mut crate::domain::models::Conversation,
         event_emitter: Arc<dyn EventEmitter>,
         default_model: &str,

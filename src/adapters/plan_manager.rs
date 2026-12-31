@@ -75,6 +75,13 @@ impl PlanManager {
     }
 }
 
+/// The plan file's text for plan-mode re-entry: `None` when nothing exists at `path`,
+/// and an empty string when something does but cannot be read as text.
+pub async fn read_existing_plan(path: &Path) -> Option<String> {
+    tokio::fs::metadata(path).await.ok()?;
+    Some(tokio::fs::read_to_string(path).await.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

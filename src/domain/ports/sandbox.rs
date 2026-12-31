@@ -2,6 +2,11 @@ use async_trait::async_trait;
 
 use crate::domain::models::sandbox::SandboxPolicy;
 
+/// What a sandbox hands out when it enforces file operations on one workspace. The domain
+/// only carries it; the adapter that created it is the one that can read what is inside
+/// (`WorkspaceBinding::of`).
+pub trait WorkspaceAuthority: std::any::Any + Send + Sync {}
+
 /// OS-level sandbox enforcement (ADR-06-04, amended by ADR-23-1-01).
 ///
 /// **Orthogonal** to `PermissionMode` and `PermissionChain::check`:
@@ -39,7 +44,7 @@ pub trait SandboxManager: Send + Sync {
     /// The Linux file worker, when the workspace was selected for enforced
     /// file operations. Other backends do not supply an authority.
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+    fn workspace_binding(&self) -> Option<&dyn WorkspaceAuthority> {
         None
     }
 
@@ -151,8 +156,25 @@ pub trait SandboxManager: Send + Sync {
 mod tests {
     use super::*;
 
+    struct FakeSandbox;
+
+    #[async_trait]
+    impl SandboxManager for FakeSandbox {
+        fn kind(&self) -> crate::domain::models::sandbox::SandboxAdapterKind {
+            crate::domain::models::sandbox::SandboxAdapterKind::NoOp
+        }
+
+        async fn apply(
+            &self,
+            _cmd: &mut tokio::process::Command,
+            _policy: &SandboxPolicy,
+        ) -> Result<(), crate::domain::models::sandbox::SandboxError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn test_trait_object_safe() {
-        let _: Box<dyn SandboxManager> = Box::new(crate::adapters::sandbox::NoOpSandbox);
+        let _: Box<dyn SandboxManager> = Box::new(FakeSandbox);
     }
 }

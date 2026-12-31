@@ -180,6 +180,16 @@ pub struct ToolScheduler {
     publish_results: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-instrumentation"))]
     approval_resume_change: RwLock<Option<ApprovalResumeChange>>,
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    step_observer: std::sync::OnceLock<Arc<dyn ToolStepObserver>>,
+}
+
+/// Test-only observation of the scheduler's order of events for one call: told, in order,
+/// each step a call goes through (`executed`, `settled`). Installed by the host; the
+/// scheduler itself keeps no record.
+#[cfg(any(test, feature = "test-instrumentation"))]
+pub trait ToolStepObserver: Send + Sync {
+    fn step(&self, step: &str, call_id: &str, detail: &str);
 }
 
 impl ToolScheduler {
@@ -209,7 +219,22 @@ impl ToolScheduler {
             publish_results: std::sync::atomic::AtomicBool::new(true),
             #[cfg(any(test, feature = "test-instrumentation"))]
             approval_resume_change: RwLock::new(None),
+            #[cfg(any(test, feature = "test-instrumentation"))]
+            step_observer: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Tell `observer` each step of every call from now on. The first observer stays.
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    pub fn set_step_observer(&self, observer: Arc<dyn ToolStepObserver>) {
+        let _ = self.step_observer.set(observer);
+    }
+
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    fn trace_step(&self, step: &str, call_id: &str, detail: &str) {
+        if let Some(observer) = self.step_observer.get() {
+            observer.step(step, call_id, detail);
+        }
     }
 
     /// Subscribe to transition events.  Receivers see events sent *after* the
@@ -877,7 +902,7 @@ impl ToolScheduler {
         }
         let duration_ms = (chrono::Utc::now().timestamp_millis() - started_ms).max(0) as u64;
         #[cfg(any(test, feature = "test-instrumentation"))]
-        crate::domain::services::tool_output_offload::trace_step(
+        self.trace_step(
             "executed",
             &req.id,
             match &exec {
@@ -938,7 +963,7 @@ impl ToolScheduler {
             }
         }
         #[cfg(any(test, feature = "test-instrumentation"))]
-        crate::domain::services::tool_output_offload::trace_step("settled", &req.id, "");
+        self.trace_step("settled", &req.id, "");
 
         // The only door to every observer: an oversized result is committed to the session's
         // store here, after the after-tool check settled and before the terminal transition is
@@ -1016,6 +1041,29 @@ mod tests {
     use async_trait::async_trait;
     use std::time::Duration;
 
+    /// An approval store that remembers nothing.
+    #[derive(Debug, Default)]
+    struct NoOpApprovalPersistence;
+
+    #[async_trait]
+    impl crate::domain::ports::ApprovalPersistencePort for NoOpApprovalPersistence {
+        async fn load(
+            &self,
+        ) -> Result<
+            crate::domain::services::approval_runtime::SessionApprovalSet,
+            crate::domain::errors::ApprovalPersistenceError,
+        > {
+            Ok(Default::default())
+        }
+
+        async fn save(
+            &self,
+            _scope: crate::domain::models::ApprovalScope,
+        ) -> Result<(), crate::domain::errors::ApprovalPersistenceError> {
+            Ok(())
+        }
+    }
+
     struct MockSecurity {
         mode: crate::domain::models::PermissionMode,
     }
@@ -1092,8 +1140,7 @@ mod tests {
             parallel_safe,
             delay_ms,
         });
-        let approval_runtime =
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let approval_runtime = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
         ToolScheduler::new(security, tools, approval_runtime, 16)
     }
 
@@ -1144,8 +1191,7 @@ mod tests {
                 self.execute(name, input, cancel).await
             }
         }
-        let approval =
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
         let mut events = approval.subscribe();
         let tools = Arc::new(Capture(std::sync::Mutex::new(
             std::collections::HashMap::new(),
@@ -1264,8 +1310,7 @@ mod tests {
             fn child(&self, _: crate::domain::ports::ChildSettlement) {}
             fn limit(&self, _: bool) {}
         }
-        let approval =
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
         let mut requests = approval.subscribe();
         let scheduler = ToolScheduler::new(
             Arc::new(MockSecurity {
@@ -1426,7 +1471,7 @@ mod tests {
                 mode: crate::domain::models::PermissionMode::Yolo,
             }),
             tools.clone(),
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence)),
+            ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence)),
             16,
         );
         let batch = |id: &str| {
@@ -1701,8 +1746,7 @@ mod tests {
             parallel_safe: false,
             delay_ms: 50,
         });
-        let approval_runtime =
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+        let approval_runtime = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
         let sched = ToolScheduler::new(security, tools, approval_runtime, 16);
         let batch: Vec<ToolCallRequest> = (0..3)
             .map(|i| ToolCallRequest {
@@ -1809,8 +1853,7 @@ mod tests {
             ("another session's wake", session, true, false, false),
         ];
         for (name, source, own_wake, hooks_tainted, runs) in cases {
-            let approval =
-                ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence));
+            let approval = ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence));
             let (granted, _rx) = approval
                 .request(
                     ApprovalSource::ForegroundTurn {
@@ -2020,7 +2063,7 @@ mod tests {
                 // `given_by_a`: nothing is loaded; an `a` on an earlier operator card gave it.
                 let approval = ApprovalRuntime::with_standing_grants(
                     16,
-                    Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                    Arc::new(NoOpApprovalPersistence),
                     crate::domain::models::AutoApprovePolicy::Ask,
                     if given_by_a {
                         Default::default()
@@ -2297,7 +2340,7 @@ mod tests {
         let scheduler = ToolScheduler::new(
             security.clone(),
             tools.clone(),
-            ApprovalRuntime::new(16, Arc::new(crate::adapters::noop::NoOpApprovalPersistence)),
+            ApprovalRuntime::new(16, Arc::new(NoOpApprovalPersistence)),
             16,
         );
         (
@@ -2370,7 +2413,7 @@ mod tests {
             grants.always_tools.insert("Bash".into());
             let approval = ApprovalRuntime::with_standing_grants(
                 16,
-                Arc::new(crate::adapters::noop::NoOpApprovalPersistence),
+                Arc::new(NoOpApprovalPersistence),
                 crate::domain::models::AutoApprovePolicy::Ask,
                 grants,
                 true,

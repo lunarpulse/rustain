@@ -749,11 +749,18 @@ impl IsolationProvider for CountingIsolation {
         let dir = tempfile::tempdir().map_err(|error| IsolationError::FailClosed {
             reason: error.to_string(),
         })?;
-        IsolationHandle::new(
+        let canonical = dir
+            .path()
+            .canonicalize()
+            .map_err(|error| IsolationError::FailClosed {
+                reason: error.to_string(),
+            })?;
+        Ok(IsolationHandle::new(
             dir,
+            canonical,
             rustain::domain::models::ProvisioningTier::ScratchCopy,
             0,
-        )
+        ))
     }
     async fn diff(&self, _h: &IsolationHandle) -> Result<UnifiedDiff, IsolationError> {
         assert!(

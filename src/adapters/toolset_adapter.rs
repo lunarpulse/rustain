@@ -489,7 +489,7 @@ impl ToolSetAdapter {
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
         let (file_worker_required, file_worker, read_authority) = {
             let manager = sandbox.load_full();
-            match manager.workspace_binding() {
+            match crate::adapters::workspace_worker::WorkspaceBinding::of(&**manager) {
                 Some(binding)
                     if canonical_workspace
                         .as_ref()
@@ -2484,9 +2484,12 @@ impl crate::adapters::lsp_diagnostics::DocumentReader for ToolSetAdapter {
 
     async fn object_token(&self, relative: &std::path::Path) -> Result<String, ToolError> {
         let manager = self.sandbox.load_full();
-        let binding = manager.workspace_binding().ok_or_else(|| {
-            ToolError::ExecutionFailed("Enforced workspace file authority is unavailable".into())
-        })?;
+        let binding = crate::adapters::workspace_worker::WorkspaceBinding::of(&**manager)
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "Enforced workspace file authority is unavailable".into(),
+                )
+            })?;
         binding
             .object_token(relative)
             .map_err(|error| ToolError::ExecutionFailed(format!("object identity: {error}")))

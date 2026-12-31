@@ -728,8 +728,10 @@ impl SandboxManager for LandlockSandbox {
         SandboxAdapterKind::Landlock
     }
 
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
-        self.workspace_binding.as_ref()
+    fn workspace_binding(&self) -> Option<&dyn crate::domain::ports::WorkspaceAuthority> {
+        self.workspace_binding
+            .as_ref()
+            .map(|binding| binding as &dyn crate::domain::ports::WorkspaceAuthority)
     }
 
     fn check_held_writable_roots(

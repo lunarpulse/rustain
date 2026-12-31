@@ -76,6 +76,8 @@ pub mod provider;
 pub mod rap;
 pub mod reasoning_catalog;
 pub mod relay_config;
+#[cfg(any(test, feature = "test-instrumentation"))]
+pub mod tool_trace;
 #[cfg(target_os = "linux")]
 pub(crate) mod trusted_fs;
 // Story 26.1 — who `relay serve --admission-workspace` carries. Same gate as

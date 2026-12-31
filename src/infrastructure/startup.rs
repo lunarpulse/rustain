@@ -2783,6 +2783,8 @@ pub async fn run() -> Result<()> {
                 approval_runtime.clone(),
                 1024,
             );
+            #[cfg(any(test, feature = "test-instrumentation"))]
+            crate::adapters::tool_trace::install(&subagent_scheduler);
 
             // Story 23.7: the managed worktree root lives in the protected data
             // directory, outside every child write grant; only selected
@@ -2921,7 +2923,9 @@ pub async fn run() -> Result<()> {
                 let (storage, isolated) = {
                     use std::os::unix::fs::OpenOptionsExt as _;
                     let manager = child_slot.load();
-                    if manager.workspace_binding().is_some() {
+                    if crate::adapters::workspace_worker::WorkspaceBinding::of(&***manager)
+                        .is_some()
+                    {
                         let attach = || -> anyhow::Result<_> {
                             let path = path.clone();
                             let root = std::fs::OpenOptions::new()

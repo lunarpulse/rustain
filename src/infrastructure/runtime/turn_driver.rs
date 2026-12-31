@@ -741,7 +741,14 @@ impl LocalTurnDriver {
         // Plan mode reminder injection (Story 6-0d AC2/AC8)
         if security.current_mode() == PermissionMode::Plan {
             if let Some(ref plan_path) = state.plan_file_path {
-                if let Some(reminder) = plan_injector.pre_turn(conversation, plan_path).await {
+                let existing_plan = if plan_injector.reentry_pending() {
+                    crate::adapters::plan_manager::read_existing_plan(plan_path).await
+                } else {
+                    None
+                };
+                if let Some(reminder) =
+                    plan_injector.pre_turn(conversation, plan_path, existing_plan.as_deref())
+                {
                     if let Some(first_user_msg) =
                         messages.iter_mut().find(|m| m.role == MessageRole::User)
                     {

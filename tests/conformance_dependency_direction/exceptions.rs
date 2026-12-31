@@ -10,7 +10,7 @@
 //! To remove a violation: fix the reference, delete or lower its entry, and lower the
 //! rule's pinned total by the same amount. Raising a pin or adding an entry is a
 //! visible second edit that review must refuse: the stories that follow
-//! (the domain stands alone, startup and the CLI become leaves) empty this list.
+//! (startup and the CLI become leaves) empty this list. The domain has no entry left.
 
 /// `(rule, file, target module, count)`, ordered by rule, then file, then target.
 #[rustfmt::skip]
@@ -77,15 +77,6 @@ pub const EXCEPTIONS: &[(&str, &str, &str, usize)] = &[
     ("CLI", "src/infrastructure/runtime/team_send_cli.rs", "crate::adapters::cli::team::send", 19),
     ("CLI", "src/infrastructure/runtime/transparency_bridge.rs", "crate::adapters::cli::commands", 1),
     ("CLI", "src/infrastructure/sandbox.rs", "crate::adapters::cli::doctor", 4),
-    // ── DOMAIN ──
-    ("DOMAIN", "src/domain/models/tab.rs", "crate::adapters::tui::handlers::team_command", 1),
-    ("DOMAIN", "src/domain/models/tab.rs", "crate::adapters::tui::state", 3),
-    ("DOMAIN", "src/domain/ports/sandbox.rs", "crate::adapters::sandbox", 11),
-    ("DOMAIN", "src/domain/ports/sandbox.rs", "crate::adapters::workspace_worker", 1),
-    ("DOMAIN", "src/domain/ports/skill_exposure.rs", "crate::adapters::skill_exposure", 9),
-    ("DOMAIN", "src/domain/ports/tool_exposure.rs", "crate::adapters::tool_exposure", 9),
-    ("DOMAIN", "src/domain/services/plan_runtime.rs", "crate::infrastructure::subagent", 1),
-    ("DOMAIN", "src/domain/services/tool_scheduler.rs", "crate::adapters::noop", 9),
     // ── STARTUP ──
     ("STARTUP", "src/adapters/cli/config_cmd.rs", "crate::infrastructure::startup", 2),
     ("STARTUP", "src/adapters/cli/migrate.rs", "crate::infrastructure::startup", 1),
@@ -190,7 +181,8 @@ pub const ACCEPTED: &[(&str, &str, &str, usize)] = &[
 
 /// The sum of the counts above for each rule. May only fall.
 pub const PINNED_TOTALS: &[(&str, usize)] = &[
-    ("DOMAIN", 44),
+    ("DOMAIN", 0),
+    ("FILES", 0),
     ("STARTUP", 13),
     ("CLI", 286),
     ("CLI-TUI", 0),

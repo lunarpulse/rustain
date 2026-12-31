@@ -93,24 +93,6 @@ pub async fn publish(
     }
 }
 
-/// Test-only observation of the scheduler's order of events for one call: a line
-/// `<step> <call id> <detail>` appended to the file named by `RUSTAIN_TEST_TOOL_TRACE`.
-/// Absent the variable (and in every build without `test-instrumentation`) nothing happens.
-#[cfg(any(test, feature = "test-instrumentation"))]
-pub fn trace_step(step: &str, call_id: &str, detail: &str) {
-    use std::io::Write as _;
-    let Some(path) = std::env::var_os("RUSTAIN_TEST_TOOL_TRACE") else {
-        return;
-    };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{step} {call_id} {detail}");
-    }
-}
-
 /// Original payload bytes: the text plus every image's data.
 fn payload_len(out: &ToolResult) -> usize {
     out.content.len() + out.images.iter().map(|i| i.data.len()).sum::<usize>()

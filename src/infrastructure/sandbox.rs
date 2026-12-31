@@ -262,7 +262,9 @@ impl ResolvedSandbox {
         address: &crate::infrastructure::session_store::SessionStoreAddress,
     ) -> anyhow::Result<crate::adapters::filesystem::FileSystemStorage> {
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
-        if let Some(binding) = self.manager.workspace_binding() {
+        if let Some(binding) =
+            crate::adapters::workspace_worker::WorkspaceBinding::of(self.manager.as_ref())
+        {
             let checked = binding.checked_for_store(address)?;
             let storage = storage.with_file_worker(checked)?;
             binding.bind_skill_reads(security);
@@ -551,7 +553,7 @@ impl SandboxManager for TrackedChildSandbox {
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
-    fn workspace_binding(&self) -> Option<&crate::adapters::workspace_worker::WorkspaceBinding> {
+    fn workspace_binding(&self) -> Option<&dyn crate::domain::ports::WorkspaceAuthority> {
         self.inner.workspace_binding()
     }
 

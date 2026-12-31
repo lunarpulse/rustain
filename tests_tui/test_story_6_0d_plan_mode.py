@@ -75,7 +75,8 @@ PLAN_DENIAL = "Plan mode is active; you cannot modify state. Revise the plan or 
 
 
 @contextmanager
-def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=False):
+def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=False,
+               last_user_max=None):
     """One isolated 80x24 leg: loopback SceneStub, scratch HOME and workspace, no ambient env.
 
     ``allowed_tools=[]`` pre-allows nothing, so any tool the mode policy does not itself
@@ -109,7 +110,7 @@ def _scene_tui(tmp_path, monkeypatch, name, turns, needles=None, private_home=Fa
         else:
             home = root / "home"
             home.mkdir()
-        stub = stack.enter_context(SceneStub(scene, root / "requests.jsonl"))
+        stub = stack.enter_context(SceneStub(scene, root / "requests.jsonl", last_user_max=last_user_max))
         env = {**stub.env(persona, home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         if private_home:
             env.update({
@@ -308,6 +309,47 @@ def test_scene_modes_gate_real_tool_execution(tmp_path, monkeypatch):
         assert rows[5]["last_user"] == auto_result, rows[5]
         # YOLO Bash: real shell output, which the command text itself does not contain.
         assert "yolo_marker" in rows[7]["last_user"] and "yolo_marker" not in yolo_command, rows[7]
+
+
+def test_scene_plan_is_shown_again_once_after_leaving_and_re_entering_plan_mode(tmp_path, monkeypatch):
+    """Leaving Plan mode and entering it again through the real ``/plan`` handler shows the
+    existing plan to the model on the first request after re-entry, and not on the second.
+
+    The plan's path is read from the first request's plan-mode reminder (the stub keeps a longer
+    ``last_user`` for this leg), the plan is written there, and the request log's needles say
+    whether the re-entry envelope and a line of the plan arrived.
+    """
+    reentry, body = "<plan-mode-reentry>", "SCENE-PLAN-BODY-LINE"
+    turns = [
+        ("reentry one", "end_turn", _text("first reply")),
+        ("reentry two", "end_turn", _text("second reply")),
+        ("reentry three", "end_turn", _text("third reply")),
+    ]
+    with _scene_tui(tmp_path, monkeypatch, "planreentry", turns,
+                    needles={"reentry": reentry, "body": body},
+                    last_user_max=1000) as (tui, stub, persona, workspace):
+        _enter_mode(tui, "plan", "PLAN")
+        _run_turn(tui, stub, "reentry one", 1, "first reply")
+        first = _turn_rows(stub)[0]["last_user"]
+        found = re.search(r"plan file at (\S+\.md)\)", first)
+        assert found, first
+        plan = Path(found.group(1))
+        assert plan.parent == workspace.resolve() / ".rustain" / "plans", plan
+        plan.write_text(f"# Plan\n{body}\n", encoding="utf-8")
+
+        tui.send_message("/plan off")
+        tui.wait_until(lambda s: mode_segment(s) == "Normal", "Normal after /plan off")
+        tui.send_message("/plan on")
+        tui.wait_until(lambda s: mode_segment(s) == "PLAN", "PLAN after re-entering")
+        _run_turn(tui, stub, "reentry two", 2, "second reply")
+        _run_turn(tui, stub, "reentry three", 3, "third reply")
+
+        rows = _turn_rows(stub)
+        assert [r["request_observations"]["needle_present"] for r in rows] == [
+            {"reentry": False, "body": False},
+            {"reentry": True, "body": True},
+            {"reentry": False, "body": False},
+        ], rows
 
 
 def test_scene_exit_plan_approval_starts_normal_turn(tmp_path, monkeypatch):

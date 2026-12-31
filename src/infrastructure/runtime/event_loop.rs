@@ -488,6 +488,8 @@ pub async fn run(
         approval_runtime.clone(),
         config.runtime.event_bus.raw_capacity,
     );
+    #[cfg(any(test, feature = "test-instrumentation"))]
+    crate::adapters::tool_trace::install(&tool_scheduler);
 
     // Story 16.9: wire progress channel to ToolScheduler
     let mut progress_rx = progress_rx;
@@ -5440,7 +5442,7 @@ pub async fn run(
                                                 task_number,
                                                 &agent_def,
                                                 Arc::clone(subagent_provider.runner()),
-                                                Arc::clone(subagent_provider.spool()),
+                                                subagent_provider.spool().clone(),
                                                 &mut conversation,
                                                 Arc::clone(&app_state.event_bus) as Arc<dyn crate::domain::ports::EventEmitter>,
                                                 &config.model,

@@ -37,6 +37,9 @@ mod conformance;
 #[path = "../conformance_26_2_peer_authority_gate.rs"]
 mod conformance_26_2_peer_authority_gate;
 
+#[path = "../conformance_a2a_cpa_slot.rs"]
+mod conformance_a2a_cpa_slot;
+
 #[path = "../conformance_cancel_race.rs"]
 mod conformance_cancel_race;
 

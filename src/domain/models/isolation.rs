@@ -28,49 +28,41 @@ impl std::fmt::Debug for IsolationHandle {
 }
 
 impl IsolationHandle {
+    /// `canonical_root` is the resolved location of `temp_dir`, resolved by the provider
+    /// that created it: the domain does not touch the file system.
     pub fn new(
         temp_dir: tempfile::TempDir,
+        canonical_root: PathBuf,
         backend: ProvisioningTier,
         created_at_ms: u64,
-    ) -> Result<Self, IsolationError> {
+    ) -> Self {
         let path = temp_dir.path().to_path_buf();
-        let canonical_root =
-            path.canonicalize()
-                .map_err(|source| IsolationError::CanonicalizeRoot {
-                    path: path.clone(),
-                    source,
-                })?;
-        Ok(Self {
+        Self {
             temp_dir: Some(temp_dir),
             path,
             canonical_root,
             backend,
             created_at_ms,
             stopped: false,
-        })
+        }
     }
 
     /// A handle over a checkout the backend itself owns and removes on
     /// `stop` (no temporary directory to drop): the Git worktree backend.
     pub fn managed(
         path: PathBuf,
+        canonical_root: PathBuf,
         backend: ProvisioningTier,
         created_at_ms: u64,
-    ) -> Result<Self, IsolationError> {
-        let canonical_root =
-            path.canonicalize()
-                .map_err(|source| IsolationError::CanonicalizeRoot {
-                    path: path.clone(),
-                    source,
-                })?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             temp_dir: None,
             path,
             canonical_root,
             backend,
             created_at_ms,
             stopped: false,
-        })
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -92,29 +84,6 @@ impl IsolationHandle {
     pub fn mark_stopped(mut self) {
         self.stopped = true;
         let _ = self.temp_dir.take();
-    }
-}
-
-#[cfg(test)]
-impl IsolationHandle {
-    /// Test-only ctor that injects a `canonical_root` independent of `path`'s
-    /// live resolution, so the §3.7 #6 `stop()` canonical-guard can be armed (a
-    /// mismatched root → `TeardownRefused`). Production always canonicalizes at
-    /// `new`; this seam exists solely to simulate a post-`start` swap.
-    pub(crate) fn with_canonical_root_for_test(
-        temp_dir: tempfile::TempDir,
-        canonical_root: PathBuf,
-        created_at_ms: u64,
-    ) -> Self {
-        let path = temp_dir.path().to_path_buf();
-        Self {
-            temp_dir: Some(temp_dir),
-            path,
-            canonical_root,
-            backend: ProvisioningTier::ScratchCopy,
-            created_at_ms,
-            stopped: false,
-        }
     }
 }
 

@@ -46,6 +46,7 @@ mod memory;
 mod node_orchestrator;
 #[allow(unused_imports)]
 mod oauth_refresh;
+mod output_tail;
 #[allow(unused_imports)]
 mod patch_applier;
 #[allow(unused_imports)]
@@ -141,6 +142,7 @@ pub use ledger_journal_sink::{LedgerJournalError, LedgerJournalSink};
 pub use memory::MemoryPort;
 pub use node_orchestrator::{DispatchGroup, ForkJoinRequest, Orchestrator};
 pub use oauth_refresh::{OAuthRefreshPort, RefreshFailure, RefreshedTokens};
+pub use output_tail::OutputTail;
 pub use patch_applier::{PatchApplier, PatchApplyError};
 pub use patch_apply_executor::{PatchApplyExecutor, PatchApplyPortError};
 pub use patch_apply_resolver::{PatchApplyResolver, PatchResolvePortError};
@@ -158,7 +160,7 @@ pub use provider_info::ProviderInfoPort;
 pub use recall_provider::RecallProviderPort;
 pub use room_journal::{RoomJournal, RoomJournalError, RoomJournalReader};
 pub use room_role_projection::{RoomRoleProjectionQuery, RoomRoleState};
-pub use sandbox::SandboxManager;
+pub use sandbox::{SandboxManager, WorkspaceAuthority};
 pub use scheduler::SchedulerPort;
 pub use security::SecurityPort;
 pub use session_holder::{HeldSession, HolderState, SessionHolderPort};
