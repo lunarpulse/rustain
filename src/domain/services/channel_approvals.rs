@@ -173,6 +173,9 @@ pub enum OfferError {
     NotPending,
     /// Only `Safe` and `Standard` requests can be decided from a channel.
     RiskNotChannelApprovable,
+    /// A child agent's call, or the launch of one, is the local writer's alone
+    /// (Story 26.11): its exact input is private to the writer.
+    ChildCall,
     /// The pending input yields no target/change summary: a channel decision
     /// would be blind, so none is offered.
     NoSummary,
@@ -389,6 +392,15 @@ impl ChannelApprovalBroker {
         // from a channel; there is no policy switch for it.
         if !matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard) {
             return Err(OfferError::RiskNotChannelApprovable);
+        }
+        if review.tool == "task"
+            || matches!(
+                review.source,
+                crate::domain::models::ApprovalSource::ForegroundSubagent { .. }
+                    | crate::domain::models::ApprovalSource::BackgroundAgent { .. }
+            )
+        {
+            return Err(OfferError::ChildCall);
         }
         let summary = bounded_summary(&review.tool, &review.input).ok_or(OfferError::NoSummary)?;
         self.sweep(now).await;

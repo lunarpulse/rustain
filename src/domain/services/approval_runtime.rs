@@ -293,18 +293,16 @@ pub struct GuestView {
     pub eligible: bool,
 }
 
-/// Whether a guest may decide `review`: an ordinary call of the operator's own turn (or its
-/// subagent), by risk. Elevated and blocked calls, sender consent and every other party's
-/// call are counts only. This one predicate is asked at the offer and again, with the
-/// record's own restriction, inside [`ApprovalRuntime::resolve_guarded`].
+/// Whether a guest may decide `review`: an ordinary call of the operator's own turn, by risk.
+/// Elevated and blocked calls, sender consent and every other party's call are counts only,
+/// and so is a child agent's (Story 26.11). This one predicate is asked
+/// at the offer and again, with the record's own restriction, inside
+/// [`ApprovalRuntime::resolve_guarded`].
 #[must_use]
 pub fn guest_eligible(review: &PendingReview) -> bool {
     matches!(review.risk, ToolRisk::Safe | ToolRisk::Standard)
         && !is_sender_consent(&review.tool, &review.source)
-        && matches!(
-            review.source,
-            ApprovalSource::ForegroundTurn { .. } | ApprovalSource::ForegroundSubagent { .. }
-        )
+        && matches!(review.source, ApprovalSource::ForegroundTurn { .. })
 }
 
 /// Pub/sub runtime for tool-call approvals.
@@ -319,6 +317,9 @@ pub struct ApprovalRuntime {
     rejected_count: AtomicUsize,
     next_seq: AtomicU64,
     shut_down: AtomicBool,
+    /// The writer lease that decided each request a leased resolve consumed, until the
+    /// scheduler that waited on it takes it (Story 26.11).
+    decided_by: tokio::sync::Mutex<HashMap<RequestId, u64>>,
 }
 impl ApprovalRuntime {
     /// Construct a new runtime. `event_capacity` defaults to 1024 when 0.
@@ -370,6 +371,7 @@ impl ApprovalRuntime {
             rejected_count: AtomicUsize::new(0),
             next_seq: AtomicU64::new(0),
             shut_down: AtomicBool::new(false),
+            decided_by: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -532,13 +534,16 @@ impl ApprovalRuntime {
         let restricted = tainted || (source.from_other_party() && !source.is_operators_own_wake());
         // Unattended work (a cron or channel turn) is answered by no standing grant either, nor
         // is a child where the host keeps children from them; neither loses the subagent policy.
+        // Story 26.11: in such a host the launch itself (`task`) is the same: approving it
+        // approves one launch, never the tool for good, and not the child's contents.
         let unattended = unattended
             || (!self.children_ride_grants
-                && matches!(
-                    source,
-                    ApprovalSource::ForegroundSubagent { .. }
-                        | ApprovalSource::BackgroundAgent { .. }
-                ));
+                && (tool == "task"
+                    || matches!(
+                        source,
+                        ApprovalSource::ForegroundSubagent { .. }
+                            | ApprovalSource::BackgroundAgent { .. }
+                    )));
 
         // Compute the fingerprint up front for all paths.
         // Non-finite floats in the input are a hard reject (ADR-14-6-01).
@@ -719,7 +724,29 @@ impl ApprovalRuntime {
         outcome: ApprovalOutcome,
         resolver: PermissionResolution,
     ) -> bool {
-        self.resolve_inner(id, outcome, resolver, None).await
+        self.resolve_inner(id, outcome, resolver, None, None).await
+    }
+
+    /// [`Self::resolve`] for a decision made under writer lease `lease`: the lease is asked
+    /// (`live`) while the pending table is held, so a handoff between the writer's checks and
+    /// the consumption of the record consumes nothing and leaves the card pending for the
+    /// writer that now holds the lease. The consumed decision remembers its lease
+    /// ([`Self::take_decision_lease`]).
+    pub async fn resolve_leased(
+        &self,
+        id: &RequestId,
+        outcome: ApprovalOutcome,
+        resolver: PermissionResolution,
+        lease: u64,
+        live: &(dyn Fn(u64) -> bool + Send + Sync),
+    ) -> bool {
+        self.resolve_inner(id, outcome, resolver, None, Some((lease, live)))
+            .await
+    }
+
+    /// The lease that decided request `id`, once; `None` for a decision no lease made.
+    pub async fn take_decision_lease(&self, id: &RequestId) -> Option<u64> {
+        self.decided_by.lock().await.remove(id)
     }
 
     /// [`Self::resolve`] for an allow-listed channel user's decision: the sender travels with
@@ -730,8 +757,14 @@ impl ApprovalRuntime {
         outcome: ApprovalOutcome,
         sender: crate::domain::models::work_record::ChannelRef,
     ) -> bool {
-        self.resolve_inner(id, outcome, PermissionResolution::Channel, Some(sender))
-            .await
+        self.resolve_inner(
+            id,
+            outcome,
+            PermissionResolution::Channel,
+            Some(sender),
+            None,
+        )
+        .await
     }
 
     async fn resolve_inner(
@@ -740,9 +773,21 @@ impl ApprovalRuntime {
         outcome: ApprovalOutcome,
         resolver: PermissionResolution,
         channel: Option<crate::domain::models::work_record::ChannelRef>,
+        lease: Option<(u64, &(dyn Fn(u64) -> bool + Send + Sync))>,
     ) -> bool {
-        let record = self.pending.write().await.remove(id);
+        let record = {
+            let mut pending = self.pending.write().await;
+            if let Some((lease, live)) = lease
+                && !live(lease)
+            {
+                return false;
+            }
+            pending.remove(id)
+        };
         if let Some(record) = record {
+            if let Some((lease, _)) = lease {
+                self.decided_by.lock().await.insert(id.clone(), lease);
+            }
             // `[a]` on the sender-consent card is persisted by the consent
             // manager as a peer-scoped journal grant. It must not leak into
             // ApprovalRuntime's tool-wide session/persistence policy.

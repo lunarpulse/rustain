@@ -577,7 +577,10 @@ impl SubagentRunner for InProcessSubagentRunner {
                 agent_id.clone(),
             );
         }
-        let subagent_type = String::from("in-process"); // overridden by caller via TaskHandle
+        // The launching host may name its workers (a gated host does, for its restart recovery).
+        let subagent_type = crate::domain::ports::LAUNCH_LABEL
+            .try_with(|label| (*label).to_owned())
+            .unwrap_or_else(|_| String::from("in-process")); // overridden by caller via TaskHandle
 
         // 4. Generate the task id; the node identity is caller-chosen.
         let task_id = match &owned {
@@ -632,7 +635,12 @@ impl SubagentRunner for InProcessSubagentRunner {
                 spec.effective_model.clone(),
                 spec.tools_allow.clone(),
             )
-            .with_inherited_skill_restriction(spec.inherited_skill_restriction.clone()),
+            .with_inherited_skill_restriction(spec.inherited_skill_restriction.clone())
+            .with_inherited_taint(
+                crate::domain::ports::LAUNCH_TAINTED
+                    .try_with(|tainted| *tainted)
+                    .unwrap_or(false),
+            ),
         );
         let metrics_rx_for_register = child_state.metrics.subscribe();
         let mut metrics_rx_for_bridge = child_state.metrics.subscribe();
@@ -1282,6 +1290,10 @@ impl SubagentRunner for InProcessSubagentRunner {
         if let Some(ack) = self.capture_acks.lock().await.remove(agent_id) {
             let _ = ack.send(());
         }
+    }
+
+    async fn drain(&self) {
+        self.live_children.idle().await;
     }
 }
 
@@ -3816,11 +3828,12 @@ async fn run_child(
                     subagent_type: "in-process".to_string(),
                 };
 
-                let provenance = if registry.is_tainted(&agent_id).await {
-                    crate::domain::models::ProvenanceTag::SelfOriginated
-                } else {
-                    crate::domain::models::ProvenanceTag::UserOriginated
-                };
+                let provenance =
+                    if child_state.inherited_taint || registry.is_tainted(&agent_id).await {
+                        crate::domain::models::ProvenanceTag::SelfOriginated
+                    } else {
+                        crate::domain::models::ProvenanceTag::UserOriginated
+                    };
 
                 // A child of counted work spends the lineage's units for anything it
                 // delegates itself; every other child's calls carry no host statement.

@@ -3,6 +3,9 @@
 
 #[cfg(feature = "meta-search")]
 pub mod catalog_observer_registry;
+#[cfg(unix)]
+pub mod daemon_children;
+pub mod foreground_children;
 
 use std::sync::Arc;
 
@@ -627,6 +630,23 @@ pub fn build_session(
             available: vec!["basic".into(), "workspace".into()],
         }),
     }
+}
+
+/// Story 26.11 — the tools of a daemon's local child: the builtin file, search and command
+/// tools over the daemon's own storage and sandbox, with no shared memory slot, no skill
+/// activation and no delegation. Its commands end their whole process group when they
+/// finish, so the daemon's stop can prove none outlives the child.
+pub(crate) fn build_child_tools(ctx: &ComposeContext) -> Arc<dyn ToolSetPort> {
+    let mut adapter = ToolSetAdapter::new(
+        ctx.workspace_path.clone(),
+        Arc::clone(&ctx.storage),
+        Arc::clone(&ctx.sandbox_slot),
+        Arc::clone(&ctx.sandbox_policy),
+    );
+    adapter.hide_activate_skill_tool();
+    adapter.set_skill_cache(Arc::clone(&ctx.skill_cache));
+    adapter.set_reap_descendants();
+    Arc::new(adapter)
 }
 
 pub fn build_tools(
@@ -1457,6 +1477,10 @@ pub fn build_daemon_core(
     // Story 27.1: `Some` only for a daemon launched with `RUSTAIN_LOCAL_SESSIONS=1`;
     // `None` composes exactly the tool set this daemon had before.
     local_sessions: Option<crate::adapters::local_sessions::SessionsBinding>,
+    // Story 26.11: the daemon's local child agent. `Some` only for a daemon that composed one;
+    // `None` composes exactly the tool set this daemon had before. It is installed only on a
+    // profile whose own tools adapter is the composite.
+    delegation: Option<Arc<daemon_children::DaemonDelegation>>,
 ) -> Result<crate::adapters::daemon::runtime::DaemonCore, AdapterCompositionError> {
     use crate::adapters::daemon::runtime::{DaemonCore, DaemonTurnRuntime};
     use crate::adapters::filesystem::FileSystemStorage;
@@ -1496,6 +1520,10 @@ pub fn build_daemon_core(
         resolved_mcp.mcp_servers,
         resolved_mcp.include_builtin,
     );
+    // Story 26.11: a worker holds the builtin tools, so a profile that leaves them out of its
+    // own catalogue (`include_builtin_tools = false`) cannot delegate: the worker would be
+    // wider than its parent.
+    let delegation_profile = picked_tools_name == "composite" && daemon_mcp.include_builtin;
     // Story C-3 (AD-10) — one announce per boot. A non-composite profile cannot
     // host MCP servers, so say so rather than staying silent (the TUI has the
     // same rule); the A2A upgrade notice below is unchanged.
@@ -1627,6 +1655,7 @@ pub fn build_daemon_core(
         let factory_admission = Arc::clone(&admission);
         let factory_hook_gate = hook_gate.clone();
         let factory_local_sessions = local_sessions;
+        let factory_delegation = delegation.clone().filter(|_| delegation_profile);
         #[cfg(feature = "a2a")]
         let a2a_egress = a2a_egress.clone();
         #[cfg(feature = "mcp")]
@@ -1648,14 +1677,23 @@ pub fn build_daemon_core(
                     &factory_sandbox,
                 );
                 // Live, connection-holding parts — first activity only.
-                let provider: Arc<dyn StreamingProvider> = {
+                let (provider, models): (Arc<dyn StreamingProvider>, _) = {
                     let layer = crate::infrastructure::startup::init_provider_layer(&config.load());
                     crate::infrastructure::model_discovery::spawn_headless(
                         layer.discovery_targets,
                         layer.registry.clone(),
                     );
-                    layer.router as Arc<dyn StreamingProvider>
+                    // The model-info adapter of a child's model resolution reads the same
+                    // router and registry the parent's turns use.
+                    let models = foreground_children::ModelInfo::new(
+                        layer.router.clone(),
+                        layer.registry.clone(),
+                    );
+                    (layer.router as Arc<dyn StreamingProvider>, models)
                 };
+                // One ledger for the parent's turns and every child's attempts.
+                let usage_ledger: Arc<dyn crate::domain::ports::UsageLedgerPort> =
+                    Arc::new(crate::adapters::ledger::FileUsageLedger::new());
                 let tools = build_tools(&tools_name, None, &ctx)?;
                 // Story 27.1: the opted-in daemon's one added read-only tool. The
                 // wrapper forwards `as_any`, so the composite downcasts below and
@@ -1761,6 +1799,29 @@ pub fn build_daemon_core(
                 );
                 #[cfg(any(test, feature = "test-instrumentation"))]
                 crate::adapters::tool_trace::install(&tool_scheduler);
+                // Story 26.11: the local child agent, on the composite only. The child holds
+                // the builtin tools alone (never `task`, MCP or a peer tool) and is judged by
+                // this daemon's own approval runtime, which no standing grant answers for it.
+                if let Some(delegation) = &factory_delegation
+                    && let Some(composite) = tools.as_any().downcast_ref::<
+                        crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter,
+                    >()
+                {
+                    let child_tools = build_child_tools(&ctx);
+                    delegation.install(daemon_children::InstallParts {
+                        composite,
+                        provider: provider.clone(),
+                        models,
+                        storage: storage.clone(),
+                        security: security.clone(),
+                        child_tools,
+                        approval: approval.clone(),
+                        event_capacity: raw_capacity,
+                        sandbox_policy: ctx.sandbox_policy.clone(),
+                        ledger: usage_ledger.clone(),
+                        config: config.clone(),
+                    });
+                }
                 // Story C-3 (AD-3) — start the MCP servers LAST: every fallible
                 // factory step above has succeeded, so an `Err` can no longer
                 // leave children running behind a factory that never produced a
@@ -1788,7 +1849,7 @@ pub fn build_daemon_core(
                     context: Arc::new(arc_swap::ArcSwap::from_pointee(context)),
                     storage: storage.clone(),
                     fs_storage: fs_storage.clone(),
-                    usage_ledger: Arc::new(crate::adapters::ledger::FileUsageLedger::new()),
+                    usage_ledger,
                     telemetry: crate::infrastructure::telemetry::ActiveRatioWindow::new_in_memory(),
                     plan_injector: Arc::new(
                         crate::domain::services::plan_mode_injector::DefaultPlanInjector::new(),
@@ -1810,7 +1871,7 @@ pub fn build_daemon_core(
         )
     };
 
-    Ok(DaemonCore::new(
+    let core = DaemonCore::new(
         workspace.to_path_buf(),
         config,
         memory,
@@ -1821,7 +1882,11 @@ pub fn build_daemon_core(
         factory,
     )
     .with_mcp_admission(admission)
-    .with_hook_gate(hook_gate))
+    .with_hook_gate(hook_gate);
+    Ok(match delegation.filter(|_| delegation_profile) {
+        Some(delegation) => core.with_lifecycle(delegation),
+        None => core,
+    })
 }
 
 /// Composition for CLI one-shot commands (`rustain ask`, future `rustain run`).

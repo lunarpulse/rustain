@@ -1231,6 +1231,7 @@ fn test_e2e_tool_use_conversation_state() {
         content: "file contents here".to_string(),
         is_error: false,
         operator_private: false,
+        writer_only: false,
         diff: rustain::domain::models::WriteDiffState::NotAWrite,
         images: Vec::new(),
     });

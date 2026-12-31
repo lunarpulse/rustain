@@ -37,6 +37,9 @@ mod daemon_channel_link;
 #[path = "../daemon_agent_roster.rs"]
 mod daemon_agent_roster;
 
+#[path = "../daemon_local_child.rs"]
+mod daemon_local_child;
+
 #[path = "../conformance_23_8_daemon_trace.rs"]
 mod conformance_23_8_daemon_trace;
 

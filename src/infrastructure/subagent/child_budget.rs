@@ -46,6 +46,16 @@ impl ChildBudgetPolicy {
         })
     }
 
+    /// Story 26.11: a policy that enforces nothing but measures every attempt, so a child with
+    /// no allowance still shows its measured spend. No allowance is not no measurement.
+    pub fn measure_only(pricing: HashMap<String, PricingConfig>) -> Self {
+        Self {
+            tokens: None,
+            cost_micros: None,
+            pricing: Arc::new(pricing),
+        }
+    }
+
     /// The configured token allowance, when there is one.
     pub fn tokens(&self) -> Option<u64> {
         self.tokens

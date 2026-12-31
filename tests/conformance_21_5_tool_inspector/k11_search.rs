@@ -695,6 +695,7 @@ fn live_tail_replacement_and_completion_recompute_without_retyping() {
         StreamChunk::ToolResult {
             id: "wire-search".into(),
             operator_private: false,
+            writer_only: false,
             content: "alpha guard\nALPHA guard\nquiet control".into(),
             is_error: false,
             diff: D::NotAWrite,

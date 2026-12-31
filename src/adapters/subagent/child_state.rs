@@ -41,6 +41,9 @@ pub struct ChildState {
     /// The skill restriction inherited from the delegating turn (second axis,
     /// immutable for the child's life).
     pub inherited_skill_restriction: Option<crate::domain::models::SkillToolRestriction>,
+    /// The launching turn was tainted (Story 26.11): every call of this child is judged as a
+    /// tainted one from its first, whatever the child itself has read.
+    pub inherited_taint: bool,
     pub status: watch::Sender<NodeState>,
     pub metrics: watch::Sender<AgentMetrics>,
 }
@@ -64,6 +67,7 @@ impl ChildState {
             effective_model: Arc::new(ArcSwap::from_pointee(initial_model)),
             tools_allow: Arc::new(ArcSwap::from_pointee(initial_tools)),
             inherited_skill_restriction: None,
+            inherited_taint: false,
             status: status_tx,
             metrics: metrics_tx,
         }
@@ -77,6 +81,12 @@ impl ChildState {
         restriction: Option<crate::domain::models::SkillToolRestriction>,
     ) -> Self {
         self.inherited_skill_restriction = restriction;
+        self
+    }
+
+    #[must_use]
+    pub fn with_inherited_taint(mut self, tainted: bool) -> Self {
+        self.inherited_taint = tainted;
         self
     }
 

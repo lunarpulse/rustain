@@ -141,7 +141,12 @@ fn identity_free(kind: &RawEventKind) -> bool {
 /// Non-event frames are decided elsewhere.
 pub(super) fn writer_only(frame: &DaemonFrame) -> bool {
     match frame {
-        DaemonFrame::Event(event) => !identity_free(&event.kind),
+        DaemonFrame::Event(event) => {
+            !identity_free(&event.kind)
+                // A delegated worker's answer may quote what the operator told it in private
+                // (Story 26.11): the stream carries it to the writer only.
+                || matches!(&event.kind, RawEventKind::Provider(chunk) if chunk.is_writer_only())
+        }
         _ => false,
     }
 }

@@ -264,6 +264,7 @@ fn public_chunk(chunk: &StreamChunk) -> StreamChunk {
             content,
             is_error,
             operator_private,
+            writer_only,
             diff,
             images: _,
         } => StreamChunk::ToolResult {
@@ -271,6 +272,7 @@ fn public_chunk(chunk: &StreamChunk) -> StreamChunk {
             content: public_tool_text(content).to_owned(),
             is_error: *is_error,
             operator_private: *operator_private,
+            writer_only: *writer_only,
             diff: diff.clone(),
             images: Vec::new(),
         },
@@ -1004,6 +1006,7 @@ mod tests {
                 content: "Proposal for private-alias".into(),
                 is_error: false,
                 operator_private: true,
+                writer_only: false,
                 diff: WriteDiffState::NotAWrite,
                 images: vec![],
             },
@@ -1042,6 +1045,7 @@ mod tests {
             content: "ordinary tool result".into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images: vec![],
         };
@@ -1184,6 +1188,7 @@ mod tests {
                 content: payload.to_owned(),
                 is_error: false,
                 operator_private: false,
+                writer_only: false,
                 diff: WriteDiffState::NotAWrite,
                 images: vec![],
             });
@@ -1271,6 +1276,7 @@ mod tests {
             content: "[image: image/png]".into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images: vec![image.clone()],
         };
@@ -1340,6 +1346,7 @@ mod tests {
             content: String::new(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: Default::default(),
             images: vec![image],
         };

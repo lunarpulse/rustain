@@ -55,6 +55,11 @@ pub enum StreamChunk {
         /// Internal consumers retain the exact result; public projections omit it.
         #[serde(skip)]
         operator_private: bool,
+        /// Runtime-only (Story 26.11): the result is the writer's alone. It is streamed to the
+        /// attached writer and to nobody else, though it stays in the retained history: a
+        /// delegated worker's answer may quote what the operator told it in private.
+        #[serde(skip)]
+        writer_only: bool,
         /// UI-only display-diff state for completed Write calls (Story 19.1
         /// A3 — populated at the one infrastructure site, turn.rs, by reading
         /// the pre-write snapshot back through `StoragePort::read_snapshot`).
@@ -172,6 +177,17 @@ impl StreamChunk {
             Self::TurnComplete {
                 stop_reason: StopReason::EndTurn | StopReason::ToolUse,
                 explicit_terminal: true,
+            }
+        )
+    }
+
+    /// Whether this chunk is for the attached writer alone (Story 26.11).
+    pub fn is_writer_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolResult {
+                writer_only: true,
+                ..
             }
         )
     }

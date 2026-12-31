@@ -53,6 +53,23 @@ use crate::infrastructure::telemetry::ActiveRatioWindow;
 pub type TurnRuntimeFactory =
     Box<dyn Fn() -> Result<Arc<DaemonTurnRuntime>, AdapterCompositionError> + Send + Sync>;
 
+/// What a host adds around the one lazy runtime build and around the runtime's end (Story
+/// 26.11): async preparation before the first build, the async steps that need the built
+/// runtime, and the settling of delegated work after a cancelled turn or at shutdown.
+#[async_trait::async_trait]
+pub trait RuntimeLifecycle: Send + Sync {
+    /// Before the factory runs, once. Fallible work reports and degrades; it never panics.
+    async fn prepare(&self);
+    /// After the factory built `runtime`, before anything can use it.
+    async fn finish(&self, runtime: &DaemonTurnRuntime);
+    /// A cancelled turn has been joined: wait until everything it delegated has settled.
+    /// `true` only when that, including the processes it started, is proved.
+    async fn settle_turn(&self) -> bool;
+    /// The daemon stops: close admission, cancel what was admitted and wait for it. `true`
+    /// only when everything admitted is proved ended.
+    async fn shutdown(&self) -> bool;
+}
+
 /// The daemon's composed core: eager light parts + a lazily-built live runtime.
 ///
 /// Constructed by `composition::build_daemon_core`. The single
@@ -96,6 +113,8 @@ pub struct DaemonCore {
     /// Story C-3 (AD-3) — the gate between "start MCP children on first
     /// activity" and "shutdown reaps them"; shared with the factory.
     mcp_admission: Arc<McpAdmission>,
+    /// Story 26.11: the host's steps around the runtime build and its delegated work.
+    lifecycle: Option<Arc<dyn RuntimeLifecycle>>,
 }
 
 impl DaemonCore {
@@ -126,7 +145,42 @@ impl DaemonCore {
             factory,
             build_count: Arc::new(AtomicUsize::new(0)),
             mcp_admission: Arc::new(McpAdmission::default()),
+            lifecycle: None,
         }
+    }
+
+    /// Bind the host's lifecycle steps (Story 26.11). Absent, the core is exactly as before.
+    pub fn with_lifecycle(mut self, lifecycle: Arc<dyn RuntimeLifecycle>) -> Self {
+        self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    /// A cancelled turn was joined: wait, within `bound`, for the work it delegated to settle.
+    /// `false` when that could not be proved: the stop is then not a clean one.
+    pub async fn settle_delegated(&self, bound: std::time::Duration) -> bool {
+        let Some(lifecycle) = &self.lifecycle else {
+            return true;
+        };
+        let proved = tokio::time::timeout(bound, lifecycle.settle_turn())
+            .await
+            .unwrap_or(false);
+        if !proved {
+            tracing::warn!(
+                "delegated work could not be proved settled within {bound:?} of the stop"
+            );
+        }
+        proved
+    }
+
+    /// The daemon stops: close delegation, cancel what it admitted, wait for it within `bound`.
+    /// `false` when the end of that work could not be proved.
+    pub async fn shutdown_delegated(&self, bound: std::time::Duration) -> bool {
+        let Some(lifecycle) = &self.lifecycle else {
+            return true;
+        };
+        tokio::time::timeout(bound, lifecycle.shutdown())
+            .await
+            .unwrap_or(false)
     }
 
     /// Share the gate the factory's hook hosts were built with.
@@ -149,8 +203,15 @@ impl DaemonCore {
             .get_or_try_init(|| {
                 let count = self.build_count.clone();
                 let factory = &self.factory;
+                let lifecycle = self.lifecycle.clone();
                 async move {
+                    if let Some(lifecycle) = &lifecycle {
+                        lifecycle.prepare().await;
+                    }
                     let result = factory()?;
+                    if let Some(lifecycle) = &lifecycle {
+                        lifecycle.finish(&result).await;
+                    }
                     count.fetch_add(1, Ordering::SeqCst);
                     Ok(result)
                 }
@@ -2534,5 +2595,36 @@ mod tests {
             crate::domain::models::local_trace::OperationOutcome::Ok
         );
         span.1.validate().expect("a well-formed measured span");
+    }
+
+    /// Story 26.11 (F26.11-02): delegated work that cannot be proved ended is reported, not
+    /// swallowed, so neither an interrupt nor a stop is called clean.
+    struct Lifecycle(bool);
+
+    #[async_trait::async_trait]
+    impl RuntimeLifecycle for Lifecycle {
+        async fn prepare(&self) {}
+        async fn finish(&self, _: &DaemonTurnRuntime) {}
+        async fn settle_turn(&self) -> bool {
+            self.0
+        }
+        async fn shutdown(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn unproved_delegated_work_is_not_a_clean_stop() {
+        let bound = std::time::Duration::from_secs(1);
+        let unproved = noop_core().with_lifecycle(Arc::new(Lifecycle(false)));
+        assert!(!unproved.settle_delegated(bound).await);
+        assert!(!unproved.shutdown_delegated(bound).await);
+        let proved = noop_core().with_lifecycle(Arc::new(Lifecycle(true)));
+        assert!(proved.settle_delegated(bound).await);
+        assert!(proved.shutdown_delegated(bound).await);
+        assert!(
+            noop_core().settle_delegated(bound).await,
+            "no delegation: nothing to prove"
+        );
     }
 }
