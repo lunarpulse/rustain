@@ -305,6 +305,8 @@ impl Session {
             peer: None,
             remote: None,
             consent: None,
+            finished: false,
+            consent_note: None,
             saved: None,
             words: None,
             alias: None,
@@ -405,6 +407,11 @@ struct Worker {
     /// What recording the operator's `t` consent on this ceremony's grant came to, once this
     /// side answered with it. The record is the grant's own: it ends with the grant.
     consent: Option<Result<(), String>>,
+    /// The pairing was seen to succeed and its consent decision (stand a `t`, end the earlier
+    /// records) was made: nothing of this ceremony is left to discard.
+    finished: bool,
+    /// What the replaced pairing's consent could not be made to do, for the receipt.
+    consent_note: Option<String>,
     saved: Option<SavedCeremony>,
     words: Option<[&'static str; 3]>,
     alias: Option<String>,
@@ -468,12 +475,39 @@ impl Worker {
                 self.end(ending);
             }
         }
-        // A pairing that did not stand leaves no consent record behind (housekeeping: with
-        // no promoted grant it counted for nothing already).
+        // A pairing that did not succeed takes out its own candidate and nothing else: an
+        // earlier standing record of the same peer is as it was.
         if self.consent.is_some()
-            && let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard()
+            && !self.finished
+            && let Some(remote) = self.remote
         {
-            crate::adapters::peer_authority::sweep_consent(&self.env.workspace, &store);
+            crate::adapters::peer_authority::discard_talk_candidate(
+                &self.env.workspace,
+                &self.ceremony,
+                &remote,
+            );
+        }
+    }
+
+    /// The pairing was seen to succeed. Every other record of this peer's key is ended before
+    /// the new grant can count for consent, and a `t`'s candidate then becomes the standing
+    /// record; when the earlier records cannot be ended the peer is left withdrawn (it asks).
+    /// What did not go through is told on the receipt.
+    fn finish_consent(&mut self) {
+        let Some(remote) = self.remote else { return };
+        let talk = matches!(self.consent, Some(Ok(())));
+        self.finished = true;
+        if let Err(reason) = crate::adapters::peer_authority::finish_talk_consent(
+            &self.env.workspace,
+            &self.ceremony,
+            &remote,
+            talk,
+        ) {
+            if talk {
+                self.consent = Some(Err(reason));
+            } else {
+                self.consent_note = Some(reason);
+            }
         }
     }
 
@@ -490,6 +524,13 @@ impl Worker {
     /// What the receipt says about conversation, once the pairing stands: only what the
     /// running daemon will actually do.
     fn conversation_receipt(&self) -> Option<PairConversation> {
+        if self.consent.is_none()
+            && let Some(reason) = &self.consent_note
+        {
+            return Some(PairConversation::NotSaved {
+                reason: reason.clone(),
+            });
+        }
         Some(match self.consent.as_ref()? {
             Err(reason) => PairConversation::NotSaved {
                 reason: reason.clone(),
@@ -864,13 +905,24 @@ impl Worker {
             .words
             .map(|words| words.map(str::to_owned))
             .unwrap_or_default();
-        match conclude(
+        let conclusion = conclude(
             &self.journal,
             self.env.owner.as_ref(),
             &self.ceremony,
             REACH_BUDGET,
             REACH_PAUSE,
+        );
+        // Promoted and durable (live or not): the pairing succeeded, so its consent decision is
+        // made now, before anything is shown.
+        if matches!(
+            conclusion,
+            Conclusion::Paired { .. }
+                | Conclusion::SavedNotLive { .. }
+                | Conclusion::ReadinessUnknown { .. }
         ) {
+            self.finish_consent();
+        }
+        match conclusion {
             Conclusion::Paired {
                 rtt_ms,
                 peer,
@@ -2407,6 +2459,8 @@ mod tests {
             peer: None,
             remote: Some(remote),
             consent: None,
+            finished: false,
+            consent_note: None,
             saved: None,
             words: None,
             alias: None,
@@ -2449,7 +2503,9 @@ mod tests {
         let peer_key = public_key(&key(5));
 
         // Pending: a record exists, no grant is authority yet.
-        store.record(dir.path(), &id, &peer_key).expect("recorded");
+        store
+            .record_standing(dir.path(), &id, &peer_key)
+            .expect("recorded");
         assert!(!consent_of(dir.path(), &store), "pending is not authority");
         promote(&journal, &id);
         assert!(consent_of(dir.path(), &store), "promoted with its record");
@@ -2479,7 +2535,7 @@ mod tests {
         // key 6 (an edited journal).
         let dir = tempfile::tempdir().expect("dir");
         store
-            .record(dir.path(), &Hex([3_u8; 16]), &public_key(&key(6)))
+            .record_standing(dir.path(), &Hex([3_u8; 16]), &public_key(&key(6)))
             .expect("a record for another peer's key");
         let (journal, id) = provisional(dir.path());
         promote(&journal, &id);
@@ -2493,7 +2549,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         store
-            .record(dir.path(), &id, &public_key(&key(5)))
+            .record_standing(dir.path(), &id, &public_key(&key(5)))
             .expect("recorded");
         promote(&journal, &id);
         assert!(consent_of(dir.path(), &store));
@@ -2501,14 +2557,12 @@ mod tests {
             .revoke("agent-x")
             .expect("revoked");
         assert!(!consent_of(dir.path(), &store), "ended with the grant");
-        crate::adapters::peer_authority::sweep_consent(dir.path(), &store);
-        assert!(!store.holds(dir.path(), &id, &public_key(&key(5))), "swept");
 
         // Re-paired with a plain yes over a pairing that had consent: not inherited.
         let dir = tempfile::tempdir().expect("dir");
         let (journal, id) = provisional(dir.path());
         store
-            .record(dir.path(), &id, &public_key(&key(5)))
+            .record_standing(dir.path(), &id, &public_key(&key(5)))
             .expect("recorded");
         promote(&journal, &id);
         let second = Hex([4_u8; 16]);
@@ -2525,6 +2579,87 @@ mod tests {
             !consent_of(dir.path(), &store),
             "the new ceremony has no record"
         );
+    }
+
+    /// 26.12: `team untrust` withdraws the `t` of the pairing that is authority now, by alias or
+    /// peer id; with none standing it changes nothing; a later pairing with `t` is consent again
+    /// and a plain `y` re-pair over a withdrawn one inherits nothing.
+    #[test]
+    fn a_withdrawn_consent_is_none_until_a_later_pairing_gives_it_again() {
+        let root = tempfile::tempdir().expect("root");
+        let store = ConsentStore::at(root.path());
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let peer_key = public_key(&key(5));
+        let peer = peer_of(&key(5));
+        store
+            .record_standing(dir.path(), &id, &peer_key)
+            .expect("recorded");
+        promote(&journal, &id);
+
+        let listed = crate::adapters::peer_authority::talk_peers(dir.path(), &store);
+        assert_eq!(listed, vec![("agent-x".to_owned(), peer.clone())]);
+        assert_eq!(
+            crate::adapters::peer_authority::paired_peer(dir.path(), "agent-x"),
+            Some(peer.clone()),
+            "the alias names the pairing"
+        );
+        assert_eq!(
+            crate::adapters::peer_authority::paired_peer(dir.path(), "agent-nobody"),
+            None
+        );
+
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &peer, &store),
+            Ok(true)
+        );
+        assert!(
+            !crate::adapters::peer_authority::talk_standing(dir.path(), &peer, &store),
+            "withdrawn: the card is asked again"
+        );
+        assert!(
+            consent_of(dir.path(), &store),
+            "the policy grant of the `t` is as it was"
+        );
+        assert!(crate::adapters::peer_authority::talk_peers(dir.path(), &store).is_empty());
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &peer, &store),
+            Ok(false),
+            "nothing stands any more"
+        );
+
+        // Revoked, then paired again with `t`: a new ceremony, so the later decision stands.
+        Pairings::for_workspace(dir.path())
+            .revoke("agent-x")
+            .expect("revoked");
+        let second = Hex([4_u8; 16]);
+        journal
+            .begin_pending_routed(
+                second,
+                "agent-x",
+                public_key(&key(5)),
+                Some(RELAY.to_owned()),
+            )
+            .expect("second pending");
+        store
+            .record_standing(dir.path(), &second, &peer_key)
+            .expect("recorded");
+        promote(&journal, &second);
+        assert!(
+            crate::adapters::peer_authority::talk_standing(dir.path(), &peer, &store),
+            "the later `t` stands"
+        );
+        // Another peer's untrust withdraws nothing here.
+        let other = peer_of(&key(6));
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &other, &store),
+            Ok(false)
+        );
+        assert!(crate::adapters::peer_authority::talk_standing(
+            dir.path(),
+            &peer,
+            &store
+        ));
     }
 
     /// The consent a worker records, and what the receipt then says: only what the running

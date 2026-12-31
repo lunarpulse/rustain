@@ -258,7 +258,8 @@ const fn yes_no(value: bool) -> &'static str {
 pub struct Observation {
     /// `hq` or `srv`.
     pub side: String,
-    /// Command or start, paste, question, confirmation, consent or retry.
+    /// Command, start, attach, paste, question, confirmation, consent, retry or queued (the
+    /// opening of a queued card).
     pub action: String,
     /// Whether the input worked; a failed input counts too.
     pub worked: bool,
@@ -270,32 +271,45 @@ pub struct Observation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub actions: Vec<Observation>,
-    /// The ask HQ made, `THREAD/MESSAGE`, with when it was made.
+    /// The line each action was written on (its place in the record), parallel to `actions`.
+    pub action_seq: Vec<usize>,
+    /// The ask HQ made, `THREAD/MESSAGE`, and the line it was written on.
     pub asked: Option<String>,
-    /// Answered receipts the observer saw: handle and time.
-    pub answers: Vec<(String, Duration)>,
+    pub ask_seq: usize,
+    /// Answered receipts the observer saw: handle, time and the line it was written on.
+    pub answers: Vec<(String, Duration, usize)>,
+    /// Why the record is not one journey in order (a second ask, time running backwards).
+    pub problem: Option<String>,
 }
 
-const ACTIONS: [&str; 6] = [
+const ACTIONS: [&str; 9] = [
     "command",
+    "start",
+    "attach",
     "paste",
     "question",
     "confirmation",
     "consent",
     "retry",
+    "queued",
 ];
-/// The most actions each side may take, and the time it must stay under.
-pub const MAX_ACTIONS: usize = 3;
+/// D-172: the most counted actions srv may take, the most hq may take, and the time the whole
+/// journey must stay under (the first start and attach included in the time, not in the count).
+pub const MAX_SRV_ACTIONS: usize = 3;
+pub const MAX_HQ_ACTIONS: usize = 4;
 pub const LIMIT: Duration = Duration::from_secs(300);
 
 /// Read the observer's record. One line each, fields separated by a tab:
 /// `action SECONDS SIDE ACTION worked|failed`, `asked HANDLE`, `answered SECONDS HANDLE`.
+/// `queued` (opening a queued card with `Ctrl+X q` and Enter) is only ever `worked`: a failed
+/// opening is a `retry`.
 /// Blank lines and lines starting with `#` are skipped.
 ///
 /// # Errors
 /// A line that is not one of those, naming its number.
 pub fn parse_observed(text: &str) -> Result<Observed, String> {
     let mut observed = Observed::default();
+    let mut last_at: Option<Duration> = None;
     for (number, line) in text.lines().enumerate() {
         let number = number + 1;
         let line = line.trim();
@@ -314,6 +328,14 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
             // A value too large for a duration is not a time either.
             Duration::try_from_secs_f64(value).map_err(|_| bad("the time is too large"))
         };
+        // Time only moves forward in one observer's record: a line that goes back means the
+        // record is not that, and nothing is judged from it.
+        let mut note_time = |at: Duration, observed: &mut Observed| {
+            if last_at.is_some_and(|last| at < last) && observed.problem.is_none() {
+                observed.problem = Some(format!("line {number}: the time goes backwards"));
+            }
+            last_at = Some(at);
+        };
         match fields.as_slice() {
             ["action", at, side, action, outcome] => {
                 if !matches!(*side, "hq" | "srv") {
@@ -321,7 +343,8 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
                 }
                 if !ACTIONS.contains(action) {
                     return Err(bad(
-                        "the action is command, paste, question, confirmation, consent or retry",
+                        "the action is command, start, attach, paste, question, confirmation, \
+                         consent, retry or queued",
                     ));
                 }
                 let worked = match *outcome {
@@ -329,15 +352,33 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
                     "failed" => false,
                     _ => return Err(bad("the outcome is worked or failed")),
                 };
+                if *action == "queued" && !worked {
+                    return Err(bad("a queued card that did not open is a retry"));
+                }
+                let at = seconds(at)?;
+                note_time(at, &mut observed);
+                observed.action_seq.push(number);
                 observed.actions.push(Observation {
                     side: (*side).to_owned(),
                     action: (*action).to_owned(),
                     worked,
-                    at: seconds(at)?,
+                    at,
                 });
             }
-            ["asked", handle] => observed.asked = Some((*handle).to_owned()),
-            ["answered", at, handle] => observed.answers.push(((*handle).to_owned(), seconds(at)?)),
+            ["asked", handle] => {
+                if observed.asked.is_some() && observed.problem.is_none() {
+                    observed.problem = Some(format!("line {number}: a second ask"));
+                }
+                if observed.asked.is_none() {
+                    observed.asked = Some((*handle).to_owned());
+                    observed.ask_seq = number;
+                }
+            }
+            ["answered", at, handle] => {
+                let at = seconds(at)?;
+                note_time(at, &mut observed);
+                observed.answers.push(((*handle).to_owned(), at, number));
+            }
             _ => return Err(bad("not an action, asked or answered line")),
         }
     }
@@ -347,12 +388,27 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
 /// The result the UX block states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// At most three actions each and under 300 s, at HQ's first correlated answer.
+    /// At most three counted actions on srv, four on hq and under 300 s, at HQ's first
+    /// correlated answer.
     Met,
     /// A limit was passed; says which.
     NotMet(String),
     /// The observer never saw HQ's correlated answer: no result is claimed.
     Incomplete(String),
+    /// The record is not one journey in order (an answer before its ask, a second ask, time
+    /// running backwards): no result is claimed from it.
+    NotJudgeable(String),
+}
+
+/// What one side did that is reported beside its count and never in it (D-172).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Apart {
+    /// Its first successful daemon start (0 or 1). A failed or repeated start is counted.
+    pub starts: usize,
+    /// Its first successful attach (0 or 1). A failed or repeated attach is counted.
+    pub attaches: usize,
+    /// Openings of a queued card. Answering the card is an action and is counted.
+    pub queued: usize,
 }
 
 /// The by-hand journey reduced to what the story asks to print.
@@ -360,34 +416,83 @@ pub enum Verdict {
 pub struct Measure {
     pub hq_actions: usize,
     pub srv_actions: usize,
+    pub hq_apart: Apart,
+    pub srv_apart: Apart,
     pub elapsed: Option<Duration>,
     pub verdict: Verdict,
 }
 
+/// Seconds shown to a tenth, **truncated**: 299.99 s is a pass and is shown as 299.9, never as
+/// the failing boundary 300.0.
+fn tenths(duration: Duration) -> String {
+    let tenths = duration.as_millis() / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 impl Measure {
-    /// Start at the first action on either side; stop at the first answered receipt whose
-    /// handle is HQ's ask. An answer to anything else does not stop it, and an action after
-    /// the stop is not counted. Every action counts, a failed input and a retry too.
+    /// Start at the first action on either side (a start included); stop at the first answered
+    /// receipt whose handle is HQ's ask. An answer to anything else does not stop it, and an
+    /// action after the stop is not part of the journey. Every action counts, a failed input and
+    /// a retry too, except what is reported apart: each side's first successful start and first
+    /// successful attach, and every opening of a queued card.
     #[must_use]
     pub fn of(observed: &Observed) -> Self {
-        let start = observed.actions.iter().map(|action| action.at).min();
-        let stop = observed.asked.as_ref().and_then(|asked| {
-            observed
-                .answers
-                .iter()
-                .filter(|(handle, _)| handle == asked)
-                .map(|(_, at)| *at)
-                .min()
-        });
-        let counted = |side: &str| {
-            observed
-                .actions
-                .iter()
-                .filter(|action| action.side == side && stop.is_none_or(|stop| action.at <= stop))
-                .count()
+        let not_judgeable = |why: String| Self {
+            hq_actions: 0,
+            srv_actions: 0,
+            hq_apart: Apart::default(),
+            srv_apart: Apart::default(),
+            elapsed: None,
+            verdict: Verdict::NotJudgeable(why),
         };
-        let (hq_actions, srv_actions) = (counted("hq"), counted("srv"));
-        let (Some(start), Some(stop)) = (start, stop) else {
+        if let Some(problem) = &observed.problem {
+            return not_judgeable(problem.clone());
+        }
+        // The window is: the first action, HQ's ask, and the first answer for that ask written
+        // after it. Order is the order of the lines; the times only measure it.
+        let matching: Vec<&(String, Duration, usize)> = observed
+            .asked
+            .as_ref()
+            .map(|asked| {
+                observed
+                    .answers
+                    .iter()
+                    .filter(|(handle, _, _)| handle == asked)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if matching.iter().any(|(_, _, seq)| *seq < observed.ask_seq) {
+            return not_judgeable("an answer for HQ's ask is recorded before the ask".to_owned());
+        }
+        if observed.asked.is_some()
+            && observed
+                .action_seq
+                .first()
+                .is_none_or(|first| *first > observed.ask_seq)
+            && !observed.actions.is_empty()
+        {
+            return not_judgeable("HQ's ask is recorded before the first action".to_owned());
+        }
+        let start = observed.actions.first().map(|action| action.at);
+        let stop = matching.iter().min_by_key(|(_, _, seq)| *seq).copied();
+        let stop_seq = stop.map(|(_, _, seq)| *seq);
+        let counted = |side: &str| {
+            let (mut count, mut apart) = (0, Apart::default());
+            for (action, seq) in observed.actions.iter().zip(&observed.action_seq) {
+                if action.side != side || stop_seq.is_some_and(|stop| *seq > stop) {
+                    continue;
+                }
+                match (action.action.as_str(), action.worked) {
+                    ("start", true) if apart.starts == 0 => apart.starts = 1,
+                    ("attach", true) if apart.attaches == 0 => apart.attaches = 1,
+                    ("queued", _) => apart.queued += 1,
+                    _ => count += 1,
+                }
+            }
+            (count, apart)
+        };
+        let ((hq_actions, hq_apart), (srv_actions, srv_apart)) = (counted("hq"), counted("srv"));
+        let (Some(start), Some((_, stop, _))) = (start, stop) else {
             let why = if observed.asked.is_none() {
                 "the observer did not record HQ's ask"
             } else if start.is_none() {
@@ -398,27 +503,41 @@ impl Measure {
             return Self {
                 hq_actions,
                 srv_actions,
+                hq_apart,
+                srv_apart,
                 elapsed: None,
                 verdict: Verdict::Incomplete(why.to_owned()),
             };
         };
         let elapsed = stop.saturating_sub(start);
-        let verdict = if hq_actions > MAX_ACTIONS || srv_actions > MAX_ACTIONS {
-            Verdict::NotMet(format!(
-                "a side needed more than {MAX_ACTIONS} actions (hq {hq_actions}, srv {srv_actions})"
-            ))
-        } else if elapsed >= LIMIT {
-            Verdict::NotMet(format!(
-                "it took {:.1} s, and the limit is under {} s",
-                elapsed.as_secs_f64(),
+        let mut missed = Vec::new();
+        if srv_actions > MAX_SRV_ACTIONS {
+            missed.push(format!(
+                "srv needed {srv_actions} counted actions, and the limit is {MAX_SRV_ACTIONS}"
+            ));
+        }
+        if hq_actions > MAX_HQ_ACTIONS {
+            missed.push(format!(
+                "hq needed {hq_actions} counted actions, and the limit is {MAX_HQ_ACTIONS}"
+            ));
+        }
+        if elapsed >= LIMIT {
+            missed.push(format!(
+                "it took {} s, starts included, and the limit is under {} s",
+                tenths(elapsed),
                 LIMIT.as_secs()
-            ))
-        } else {
+            ));
+        }
+        let verdict = if missed.is_empty() {
             Verdict::Met
+        } else {
+            Verdict::NotMet(missed.join("; "))
         };
         Self {
             hq_actions,
             srv_actions,
+            hq_apart,
+            srv_apart,
             elapsed: Some(elapsed),
             verdict,
         }
@@ -430,20 +549,28 @@ impl Measure {
         let mut text = String::from("UX block\n");
         let _ = writeln!(
             text,
-            "  hq actions:  {} (at most {MAX_ACTIONS})",
-            self.hq_actions
+            "  srv actions: {} (at most {MAX_SRV_ACTIONS}; counted, starts and queued cards apart)",
+            self.srv_actions
         );
         let _ = writeln!(
             text,
-            "  srv actions: {} (at most {MAX_ACTIONS})",
-            self.srv_actions
+            "  hq actions:  {} (at most {MAX_HQ_ACTIONS}; counted, starts and queued cards apart)",
+            self.hq_actions
         );
+        for (side, apart) in [("srv", self.srv_apart), ("hq ", self.hq_apart)] {
+            let _ = writeln!(
+                text,
+                "  {side} apart:    first start {}, first attach {}, queued cards opened {} \
+                 (not counted)",
+                apart.starts, apart.attaches, apart.queued
+            );
+        }
         match self.elapsed {
             Some(elapsed) => {
                 let _ = writeln!(
                     text,
-                    "  elapsed:     {:.1} s (under {} s)",
-                    elapsed.as_secs_f64(),
+                    "  elapsed:     {} s (under {} s, starts included)",
+                    tenths(elapsed),
                     LIMIT.as_secs()
                 );
             }
@@ -456,6 +583,9 @@ impl Measure {
             }
             Verdict::Incomplete(why) => {
                 let _ = writeln!(text, "  result:      incomplete: {why}");
+            }
+            Verdict::NotJudgeable(why) => {
+                let _ = writeln!(text, "  result:      not judgeable: {why}");
             }
         }
         text
@@ -586,65 +716,194 @@ mod tests {
         Duration::from_secs_f64(seconds)
     }
 
+    /// One record in order: the actions, then HQ's ask, then the answers.
     fn journey(actions: &[(&str, f64)], answers: &[(&str, f64)]) -> Observed {
-        Observed {
-            actions: actions
-                .iter()
-                .map(|(side, seconds)| Observation {
-                    side: (*side).to_owned(),
-                    action: "command".to_owned(),
-                    worked: true,
-                    at: at(*seconds),
-                })
-                .collect(),
-            asked: Some("t1/m1".to_owned()),
-            answers: answers
-                .iter()
-                .map(|(handle, seconds)| ((*handle).to_owned(), at(*seconds)))
-                .collect(),
+        let mut text = String::new();
+        for (side, seconds) in actions {
+            text.push_str(&format!("action\t{seconds}\t{side}\tcommand\tworked\n"));
         }
+        text.push_str("asked\tt1/m1\n");
+        for (handle, seconds) in answers {
+            text.push_str(&format!("answered\t{seconds}\t{handle}\n"));
+        }
+        parse_observed(&text).expect("a record")
     }
 
     #[test]
-    fn the_measure_passes_at_three_actions_each_and_under_300_seconds() {
+    fn the_measure_passes_at_three_srv_actions_four_hq_actions_and_under_300_seconds() {
         let observed = journey(
             &[
                 ("srv", 0.0),
                 ("hq", 5.0),
                 ("hq", 9.0),
                 ("hq", 20.0),
+                ("hq", 25.0),
                 ("srv", 30.0),
+                ("srv", 31.0),
             ],
             &[("t1/m1", 120.0)],
         );
         let measure = Measure::of(&observed);
-        assert_eq!((measure.hq_actions, measure.srv_actions), (3, 2));
+        assert_eq!((measure.hq_actions, measure.srv_actions), (4, 3));
         assert_eq!(measure.elapsed, Some(at(120.0)));
         assert!(measure.met(), "{}", measure.block());
     }
 
     #[test]
-    fn a_fourth_action_a_retry_or_exactly_300_seconds_is_not_met() {
-        let fourth = journey(
-            &[("hq", 0.0), ("hq", 1.0), ("hq", 2.0), ("hq", 3.0)],
+    fn a_limit_passed_is_a_miss_that_names_it() {
+        let srv_fourth = journey(
+            &[("srv", 0.0), ("srv", 1.0), ("srv", 2.0), ("srv", 3.0)],
             &[("t1/m1", 10.0)],
         );
-        let measure = Measure::of(&fourth);
-        assert!(matches!(measure.verdict, Verdict::NotMet(_)));
-        assert!(measure.block().contains("not met"));
-        // A failed input counts like any other: a retry is a fourth action.
-        let mut retried = journey(&[("hq", 0.0), ("hq", 1.0), ("hq", 2.0)], &[("t1/m1", 10.0)]);
-        retried.actions.push(Observation {
-            side: "hq".into(),
-            action: "retry".into(),
-            worked: false,
-            at: at(5.0),
-        });
-        assert!(matches!(Measure::of(&retried).verdict, Verdict::NotMet(_)));
+        let measure = Measure::of(&srv_fourth);
+        assert!(
+            matches!(&measure.verdict, Verdict::NotMet(why) if why.contains("srv needed 4") && why.contains("limit is 3")),
+            "{}",
+            measure.block()
+        );
+        let hq_fifth = journey(
+            &[
+                ("hq", 0.0),
+                ("hq", 1.0),
+                ("hq", 2.0),
+                ("hq", 3.0),
+                ("hq", 4.0),
+            ],
+            &[("t1/m1", 10.0)],
+        );
+        let measure = Measure::of(&hq_fifth);
+        assert!(
+            matches!(&measure.verdict, Verdict::NotMet(why) if why.contains("hq needed 5") && why.contains("limit is 4")),
+            "{}",
+            measure.block()
+        );
+        // A failed input counts like any other: a retry is one more action.
+        let retried = Measure::of(
+            &parse_observed(
+                "action\t0\thq\tcommand\tworked\naction\t1\thq\tcommand\tworked\n\
+                 action\t2\thq\tcommand\tworked\naction\t3\thq\tcommand\tworked\n\
+                 action\t5\thq\tretry\tfailed\nasked\tt1/m1\nanswered\t10\tt1/m1\n",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(retried.verdict, Verdict::NotMet(_)));
         let exact = journey(&[("hq", 0.0)], &[("t1/m1", 300.0)]);
-        assert!(matches!(Measure::of(&exact).verdict, Verdict::NotMet(_)));
+        assert!(
+            matches!(&Measure::of(&exact).verdict, Verdict::NotMet(why) if why.contains("300")),
+            "exactly 300 s is a miss that names the time limit"
+        );
         let just_under = journey(&[("hq", 0.0)], &[("t1/m1", 299.9)]);
         assert!(Measure::of(&just_under).met());
+        let both = journey(
+            &[("srv", 0.0), ("srv", 1.0), ("srv", 2.0), ("srv", 3.0)],
+            &[("t1/m1", 400.0)],
+        );
+        let Verdict::NotMet(why) = Measure::of(&both).verdict else {
+            panic!("two limits passed");
+        };
+        assert!(
+            why.contains("srv needed") && why.contains("it took"),
+            "{why}"
+        );
+    }
+
+    fn record(lines: &[&str]) -> Measure {
+        let text = format!("{}\nasked\tt1/m1\nanswered\t290\tt1/m1\n", lines.join("\n"));
+        Measure::of(&parse_observed(&text).expect("a record"))
+    }
+
+    #[test]
+    fn the_first_successful_start_and_attach_are_reported_apart_and_every_other_one_counts() {
+        let one_each = record(&[
+            "action\t0\tsrv\tstart\tworked",
+            "action\t5\tsrv\tattach\tworked",
+            "action\t10\tsrv\tcommand\tworked",
+            "action\t11\thq\tstart\tworked",
+            "action\t12\thq\tattach\tworked",
+            "action\t13\thq\tpaste\tworked",
+        ]);
+        assert_eq!((one_each.srv_actions, one_each.hq_actions), (1, 1));
+        let apart = Apart {
+            starts: 1,
+            attaches: 1,
+            queued: 0,
+        };
+        assert_eq!((one_each.srv_apart, one_each.hq_apart), (apart, apart));
+        assert!(one_each.met());
+        // A failed start is an action; the start that then worked is the first successful one.
+        let failed = record(&[
+            "action\t0\tsrv\tstart\tfailed",
+            "action\t5\tsrv\tstart\tworked",
+        ]);
+        assert_eq!(failed.srv_actions, 1);
+        assert_eq!(failed.srv_apart.starts, 1);
+        // A second start, or a second attach, is an action too.
+        let repeated = record(&[
+            "action\t0\tsrv\tstart\tworked",
+            "action\t5\tsrv\tstart\tworked",
+            "action\t6\tsrv\tattach\tworked",
+            "action\t7\tsrv\tattach\tworked",
+        ]);
+        assert_eq!(repeated.srv_actions, 2);
+        assert_eq!(
+            (repeated.srv_apart.starts, repeated.srv_apart.attaches),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn the_clock_starts_at_the_first_record_line_a_start_included() {
+        // The start at 0 s is not counted, but the 300 s run from it.
+        let late = Measure::of(
+            &parse_observed(
+                "action\t0\tsrv\tstart\tworked\naction\t200\thq\tpaste\tworked\n\
+                 asked\tt1/m1\nanswered\t300\tt1/m1\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(late.elapsed, Some(at(300.0)));
+        assert!(matches!(late.verdict, Verdict::NotMet(_)));
+    }
+
+    #[test]
+    fn opening_a_queued_card_is_reported_apart_and_never_counted() {
+        let measure = record(&[
+            "action\t0\tsrv\tcommand\tworked",
+            "action\t1\tsrv\tconsent\tworked",
+            "action\t2\tsrv\tqueued\tworked",
+            "action\t3\tsrv\tconfirmation\tworked",
+            "action\t4\thq\tpaste\tworked",
+            "action\t5\thq\tconsent\tworked",
+            "action\t6\thq\tquestion\tworked",
+            "action\t7\thq\tqueued\tworked",
+            "action\t8\thq\tconfirmation\tworked",
+        ]);
+        assert_eq!((measure.srv_actions, measure.hq_actions), (3, 4));
+        assert_eq!((measure.srv_apart.queued, measure.hq_apart.queued), (1, 1));
+        assert!(measure.met(), "{}", measure.block());
+        assert!(parse_observed("action\t1\tsrv\tqueued\tfailed").is_err());
+    }
+
+    #[test]
+    fn the_block_prints_both_limits_counts_start_totals_and_queued_openings() {
+        let measure = record(&[
+            "action\t0\tsrv\tstart\tworked",
+            "action\t1\tsrv\tcommand\tworked",
+            "action\t2\thq\tattach\tworked",
+            "action\t3\thq\tqueued\tworked",
+            "action\t4\thq\tpaste\tworked",
+        ]);
+        let block = measure.block();
+        for needed in [
+            "srv actions: 1 (at most 3",
+            "hq actions:  1 (at most 4",
+            "srv apart:    first start 1, first attach 0, queued cards opened 0",
+            "hq  apart:    first start 0, first attach 1, queued cards opened 1",
+            "under 300 s, starts included",
+            "result:      met",
+        ] {
+            assert!(block.contains(needed), "{needed}: {block}");
+        }
     }
 
     #[test]
@@ -659,9 +918,70 @@ mod tests {
             Measure::of(&unasked).verdict,
             Verdict::Incomplete(_)
         ));
-        // An action after the stop is not part of the journey.
-        let late = journey(&[("hq", 0.0), ("srv", 50.0)], &[("t1/m1", 10.0)]);
-        assert_eq!(Measure::of(&late).srv_actions, 0);
+        // An action written after the answer is not part of the journey.
+        let late = Measure::of(
+            &parse_observed(
+                "action\t0\thq\tcommand\tworked\nasked\tt1/m1\nanswered\t10\tt1/m1\n\
+                 action\t50\tsrv\tcommand\tworked\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(late.srv_actions, 0);
+    }
+
+    /// F04: a record that is not one journey in order is not judged, whatever it would score.
+    #[test]
+    fn a_record_out_of_order_is_not_judgeable_never_met() {
+        let not_judgeable = |text: &str| {
+            let measure = Measure::of(&parse_observed(text).unwrap());
+            assert!(
+                matches!(measure.verdict, Verdict::NotJudgeable(_)) && !measure.met(),
+                "{text}: {}",
+                measure.block()
+            );
+            measure.block()
+        };
+        // The matching answer before the ask: it cannot be the ask's answer.
+        not_judgeable(
+            "action\t0\tsrv\tcommand\tworked\nanswered\t1\tt1/m1\nasked\tt1/m1\n\
+             action\t2\tsrv\tcommand\tworked\nanswered\t9\tt1/m1\n",
+        );
+        // A second ask.
+        not_judgeable(
+            "action\t0\tsrv\tcommand\tworked\nasked\tt1/m1\nasked\tt1/m2\n\
+             answered\t5\tt1/m1\n",
+        );
+        // Time running backwards, whatever the answer says: four srv commands that an early
+        // answer timestamp would have cut away.
+        let block = not_judgeable(
+            "action\t10\tsrv\tcommand\tworked\naction\t11\tsrv\tcommand\tworked\n\
+             action\t12\tsrv\tcommand\tworked\naction\t13\tsrv\tcommand\tworked\n\
+             asked\tt1/m1\nanswered\t1\tt1/m1\n",
+        );
+        assert!(block.contains("not judgeable"), "{block}");
+        // The ask before any action.
+        not_judgeable("asked\tt1/m1\naction\t0\tsrv\tcommand\tworked\nanswered\t5\tt1/m1\n");
+        // Same timestamp, answer first: the action written after the answer is not counted.
+        let same = Measure::of(
+            &parse_observed(
+                "action\t5\tsrv\tcommand\tworked\nasked\tt1/m1\nanswered\t5\tt1/m1\n\
+                 action\t5\tsrv\tcommand\tworked\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(same.srv_actions, 1);
+    }
+
+    /// 299.99 s is a pass and is not shown as the failing 300.0.
+    #[test]
+    fn a_pass_just_under_300_seconds_is_not_printed_as_the_failing_boundary() {
+        let measure = Measure::of(&journey(&[("hq", 0.0)], &[("t1/m1", 299.99)]));
+        assert!(measure.met());
+        let block = measure.block();
+        assert!(
+            block.contains("299.9 s") && !block.contains("300.0"),
+            "{block}"
+        );
     }
 
     #[test]

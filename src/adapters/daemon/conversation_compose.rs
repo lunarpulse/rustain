@@ -186,7 +186,11 @@ pub(super) fn compose(
     }
     let host = Arc::new(DaemonConversationHost::new(
         Arc::clone(&receiver),
-        deps.server.conversation_consent(),
+        // The writer's card, except for a peer this operator said `t` to at its pairing.
+        Arc::new(crate::adapters::conversation::consent::TalkConsent::new(
+            deps.server.conversation_consent(),
+            loaded.policy.clone(),
+        )),
     ));
     host.bind_scheduler(scheduler);
 

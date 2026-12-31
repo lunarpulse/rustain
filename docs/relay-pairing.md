@@ -175,17 +175,32 @@ instead of `y`: type `t` on the server, press `t` on the control centre (the car
 journey takes no extra act, and a plain `y` never gives the consent. There is no other way to
 give it: no flag, no slash command, no file to write.
 
-The consent is recorded **in the pairing's own record** in the peer authority store of this
-workspace, on the grant of that very ceremony, before the vote is sent. It is therefore:
+The consent is recorded in the **daemon's private conversation directory** (the sandbox keeps
+every tool out of it), keyed by this workspace, the ceremony and the peer's exact key, before the
+vote is sent. It counts only while the pairing of that very ceremony is the one that stands. It is
+therefore:
 
 - **per workspace and per ceremony:** another workspace's pairing with the same peer says
   nothing here, and a later pairing with the same peer starts without it;
+- **your own answer only:** it is made from the `t` you typed on this host, never from the
+  peer's;
 - **committed only with the pairing:** it counts once that pairing stands; a decline, an
   expiry or a failed probe ends the grant and the consent with it;
-- **ended by whatever ends the pairing:** `peer revoke`, or a newer pairing that replaces it,
-  with no separate cleanup that could be left undone;
-- **out of reach of the agent's tools:** it lives where the pairing authority lives, not in a
-  file beside the profile.
+- **ended by whatever ends the pairing:** `peer revoke`, or a newer pairing that replaces it
+  (even by another `t`: that is a new answer);
+- **out of reach of the agent's tools and of the workspace:** editing the pairing journal or a
+  file beside the profile cannot make it.
+
+The same answer is your answer for the sender: **the peer's conversation messages raise no
+sender-consent card** (the card that otherwise asks whether this sender may reach your agent).
+Only conversation messages: `rustain peer ping` still raises its card, a plain `y` keeps the card
+for everything, and every tool permission card (the agent's own `Read`, `Bash`, `converse_with_peer`)
+still asks as before. A profile that holds or refuses the peer still does. `rustain team untrust
+<alias>` takes the `t` back: it says "Withdrew the conversation consent", the next message of that
+peer raises the card again, and declining it delivers nothing. `rustain team status` lists a peer
+whose `t` stands as `trusted by pairing`. Unreadable or edited consent state raises the card; no
+message is admitted silently. Untrusting ends only this: the `t`'s other grants below stay until
+`peer revoke` ends the pairing.
 
 What it grants is what the profile would grant with `accept = "allow"` and `agent_sends = true`
 for that one peer, and never `can_interrupt`. It changes nothing for any other peer: with the

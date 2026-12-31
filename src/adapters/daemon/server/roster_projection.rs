@@ -633,9 +633,9 @@ impl AttachServer {
         facts
     }
 
-    /// The daemon's own children. A paired peer's node (ownership `Peer`) is a local mailbox for
-    /// someone else's agent: it is not owned, cannot be instructed, and is never a `local` row
-    /// (RR-265c-4); a peer reaches the roster through its own pairing and status facts.
+    /// The daemon's registry nodes as roster facts. A node of ownership `Peer` is a local
+    /// mailbox for someone else's agent: it is not owned and cannot be instructed, so its fact
+    /// names the peer and the roster shows it as that peer's row, never as `local` (RR-265c-4).
     pub(in crate::adapters::daemon::server) async fn roster_children(&self) -> Vec<ChildFact> {
         let usage = self.node_tree.roster_usage().await;
         let views = self.node_tree.roster_views().await;
@@ -644,7 +644,7 @@ impl AttachServer {
         let mut facts: Vec<ChildFact> = Vec::new();
         for view in views
             .iter()
-            .filter(|view| view.current_status != NodeState::Failed && owned_here(view.ownership))
+            .filter(|view| view.current_status != NodeState::Failed)
         {
             facts.push(ChildFact {
                 agent_id: view.agent_id.clone(),
@@ -654,12 +654,10 @@ impl AttachServer {
                 waiting_since: view.waiting_since,
                 attempt: None,
                 generation: 1,
+                peer: peer_of(view.ownership, &view.agent_id),
             });
         }
-        for attempt in attempts
-            .into_iter()
-            .filter(|attempt| owned_here(attempt.row.ownership))
-        {
+        for attempt in attempts {
             let settled = self.node_tree.attempt_settled(&scope, &attempt.key).await;
             facts.push(ChildFact {
                 agent_id: attempt.row.agent_id.clone(),
@@ -669,6 +667,7 @@ impl AttachServer {
                 waiting_since: None,
                 attempt: Some(attempt_text(&attempt.key)),
                 generation: 1,
+                peer: peer_of(attempt.row.ownership, &attempt.row.agent_id),
             });
         }
         facts
@@ -859,9 +858,21 @@ fn read_pairs(workspace: &std::path::Path) -> Vec<PairFact> {
         .collect()
 }
 
-/// Whether a registry node is a child of this daemon rather than a paired peer's node.
-fn owned_here(ownership: crate::domain::models::OwnershipKind) -> bool {
-    !matches!(ownership, crate::domain::models::OwnershipKind::Peer)
+/// The peer a registry node stands for: `None` for this daemon's own child. An inbound A2A
+/// node carries its submitter (the paired peer's id when it came from a pairing); any other
+/// peer node is its own peer, named by its node id.
+fn peer_of(
+    ownership: crate::domain::models::OwnershipKind,
+    node: &crate::domain::models::AgentId,
+) -> Option<String> {
+    if !matches!(ownership, crate::domain::models::OwnershipKind::Peer) {
+        return None;
+    }
+    #[cfg(feature = "a2a")]
+    if let Some((submitter, _)) = crate::adapters::a2a::exec::parse_inbound_node_id(node) {
+        return Some(submitter.as_str().to_owned());
+    }
+    Some(node.as_str().to_owned())
 }
 
 #[cfg(test)]

@@ -189,16 +189,14 @@ def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_conse
             assert _snapshot(world) == before[world.name], f"{world.name}'s configuration changed"
             assert _talk_recorded(world), f"{world.name}'s pairing record holds no consent"
 
-        # And it works, with no restart: hq sends, srv's writer grants the sender once, srv's
-        # agent is woken by it.
+        # And it works, with no restart: hq sends, srv's agent is woken by it. The `t` is the
+        # operator's answer for the sender too (26.12): no sender-consent card is raised.
         srv_tui = run.front(run.srv, True, "srv-writer")
         time.sleep(1.0)
         sent = _cli_send(run.hq, srv_alias, "disk is full on build-3", "--mode", "steer", wait="3")
         (evidence / "hq.send.txt").write_text(sent.stdout + sent.stderr)
-        _says(srv_tui, "Decision: Peer consent", "srv's sender-consent card", 60)
-        _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
-                     "always allow the sender's key")
         _wait(lambda: len(_model_calls(evidence, "srv")) == 1, "srv's agent woken by hq", 60)
+        assert "Decision: Peer consent" not in _screen_of(srv_tui), "a second card for the same yes"
         calls = _model_calls(evidence, "srv")
         assert "A message from a paired peer" in calls[0]["last_user"], calls
         for world in (run.srv, run.hq):
@@ -277,10 +275,8 @@ def test_a_rule_written_by_hand_for_the_peer_wins_over_the_opt_in_and_is_left_as
         time.sleep(1.0)
         sent = _cli_send(run.hq, srv_alias, "please look", "--mode", "steer", wait="3")
         (evidence / "hq.send.txt").write_text(sent.stdout + sent.stderr)
-        _says(srv_tui, "Decision: Peer consent", "srv's sender-consent card", 60)
-        _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
-                     "always allow the sender's key")
         card = _open_held_card(srv_tui, "the message the profile holds")
+        assert "Decision: Peer consent" not in _screen_of(srv_tui)
         assert "please look" in " ".join(card.split())
         assert not _model_calls(evidence, "srv"), \
             "the profile's hold stands: the opt-in did not let the message through"
@@ -312,10 +308,8 @@ def test_a_consent_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_after_one_
         sent = _cli_send(run.hq2, "agent-" + run.srv_id[:8], "after the restart", "--mode", "steer",
                          wait="3")
         (evidence / "hq2.send.txt").write_text(sent.stdout + sent.stderr)
-        _says(srv_tui, "Decision: Peer consent", "srv's sender-consent card", 60)
-        _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
-                     "always allow the sender's key")
         _wait(lambda: len(_model_calls(evidence, "srv")) == 1, "srv's agent woken by hq2", 60)
+        assert "Decision: Peer consent" not in _screen_of(srv_tui)
 
 
 def _forge(world, peer_endpoint):
@@ -519,6 +513,7 @@ def test_hqs_model_asks_srvs_agent_and_the_answer_returns_with_only_the_t_opt_in
             return len(_model_calls(evidence, "srv")) >= 3 and len(_model_calls(evidence, "hq")) >= 3
 
         _wait(settled, "both agents' model requests after the answer", 120)
+        assert not [card for card in asked if "peer consent" in card], asked  # 26.12: `t` covers it
         hq_rows = _model_calls(evidence, "hq")
         srv_rows = _model_calls(evidence, "srv")
         assert not any(row.get("desync") for row in hq_rows + srv_rows)

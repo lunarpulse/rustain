@@ -531,7 +531,10 @@ impl AttachServer {
                 .await;
                 return;
             };
-            match manager.render_team_status(&self.team_peers).await {
+            match manager
+                .render_team_status(&self.team_peers, &self.core.workspace)
+                .await
+            {
                 Ok(message) => {
                     let _ = self
                         .send_team_frame(
@@ -593,7 +596,7 @@ impl AttachServer {
                 return;
             };
             match manager
-                .revoke_sender_consent(&alias, &self.team_peers)
+                .revoke_sender_consent(&alias, &self.team_peers, &self.core.workspace)
                 .await
             {
                 Ok(message) => {
