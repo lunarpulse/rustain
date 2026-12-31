@@ -95,6 +95,55 @@ impl LazyPeerOwner {
     }
 }
 
+/// Whether this daemon will let `peer`'s conversation messages through, from the policy it
+/// composes from (the profile it started with, and the pairing's own consent) and from whether
+/// its transport carries conversation (`carries`: `None` while no transport is up yet, in which
+/// case the pairing that brings it up composes conversation then). `Done`: it will.
+/// `Rendered { failed: false }`: it will, with a condition. `Rendered { failed: true }`: it will
+/// not, and the text says why.
+fn conversation_state(
+    workspace: &std::path::Path,
+    selection: &crate::domain::models::profile::ProfileSelection,
+    carries: Option<bool>,
+    peer: &str,
+) -> PeerOwnerOutcome {
+    use crate::adapters::conversation::policy::{Accept, ConversationPolicy};
+    let no = |text: &str| PeerOwnerOutcome::Rendered {
+        text: text.to_owned(),
+        failed: true,
+    };
+    let Ok(peer) = PeerId::parse(peer) else {
+        return no("the peer is not a peer id");
+    };
+    let loaded = ConversationPolicy::load_selection(selection, workspace);
+    if !loaded.valid {
+        return no("your profile's conversation policy is invalid, so conversation stays off");
+    }
+    let policy = loaded.policy;
+    if policy.profile_enabled() == Some(false) {
+        return no("your profile sets enabled = false, which keeps conversation off");
+    }
+    let listed = policy.listed_rule(&peer);
+    if listed.is_some_and(|rule| rule.accept == Accept::Refuse) {
+        return no("your profile's rule for this peer refuses its messages");
+    }
+    if carries == Some(false) {
+        return no(crate::infrastructure::runtime::peer_bridge::CONVERSATION_NOT_COMPOSED);
+    }
+    if policy.rule(&peer).is_none() {
+        return no("the pairing's consent is not in effect");
+    }
+    match listed {
+        Some(rule) if rule.accept == Accept::Hold => PeerOwnerOutcome::Rendered {
+            text: "your profile's rule for this peer holds its messages for you, and the consent \
+                   does not change that"
+                .to_owned(),
+            failed: false,
+        },
+        _ => PeerOwnerOutcome::Done,
+    }
+}
+
 /// Whether `request` is a step of a pairing that may bring the peer transport up now: a
 /// route step for a promoted pairing, the handoff of the **exact** current tuple, or the
 /// proof probe of the exact live probe-only grant.
@@ -132,13 +181,21 @@ impl PeerOwnerPort for LazyPeerOwner {
     }
 
     async fn handle(&self, request: PeerOwnerRequest) -> PeerOwnerOutcome {
+        // Asked with this daemon's own policy in hand; brings nothing up and changes nothing.
+        if let PeerOwnerRequest::ConversationState { peer } = &request {
+            let (workspace, selection) = (self.workspace.clone(), self.selection.clone());
+            let carries = self.cell.get().map(|owner| owner.carries_conversation());
+            let peer = peer.clone();
+            return tokio::task::spawn_blocking(move || {
+                conversation_state(&workspace, &selection, carries, &peer)
+            })
+            .await
+            .unwrap_or(PeerOwnerOutcome::Unknown {
+                reason: "the conversation state could not be read".to_owned(),
+            });
+        }
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
-        }
-        // No transport yet: the pairing that brings it up composes conversation then, from the
-        // opt-in file as it is by that time. Nothing is composed to answer this.
-        if matches!(request, PeerOwnerRequest::ConversationState) {
-            return PeerOwnerOutcome::Done;
         }
         // Only a step of a pairing may bring the transport up, and it is judged before
         // anything is composed: a route step for a **promoted** pairing (matching key

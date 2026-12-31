@@ -73,19 +73,20 @@ pub struct PairReceipt {
     pub conversation: Option<PairConversation>,
 }
 
-/// What an explicit conversation opt-in at pairing (`--talk`, `/pair talk`) came to.
+/// What the `t` answer at a pairing's words (conversation consent) came to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum PairConversation {
-    /// The peer was written to the operator's opt-in file.
+    /// The consent is in this pairing's record **and** the running daemon will let the peer's
+    /// messages through.
     Allowed,
-    /// The file already carried the peer.
-    AlreadyAllowed,
-    /// Saved, but this host's running daemon has its peer transport up without conversation
-    /// and does not compose it again: it acts after the daemon is restarted once.
-    AllowedAfterRestart,
-    /// Nothing was written (the reason names the file and what is wrong with it). The pairing
-    /// itself is unaffected, and conversation with this peer stays as it was.
+    /// Recorded, and on, with a condition the operator should know.
+    Limited { reason: String },
+    /// Recorded, and **not** on: the reason says why (the profile turns conversation off or
+    /// refuses the peer, the daemon needs a restart).
+    NotOn { reason: String },
+    /// Nothing was recorded (the reason says why). The pairing itself is unaffected, and
+    /// conversation with this peer stays as it was.
     NotSaved { reason: String },
 }
 
@@ -375,24 +376,25 @@ impl PairEnding {
 }
 
 impl PairConversation {
-    /// The receipt row that says what the opt-in did, and what it did not widen.
+    /// The receipt row that says what the `t` answer came to, and only what is true of it.
     #[must_use]
     pub fn row(&self, alias: &str) -> String {
         match self {
-            Self::Allowed | Self::AlreadyAllowed => format!(
+            Self::Allowed => format!(
                 "Conversation with {alias}: on, as you asked. Your agent and {alias} may talk; \
-                 `rustain peer revoke {alias}` takes it back. A rule you wrote in your profile \
-                 for it wins, and a profile that sets enabled = false keeps conversation off."
+                 `rustain peer revoke {alias}` takes it back."
             ),
-            Self::AllowedAfterRestart => format!(
-                "Conversation with {alias}: saved, but NOT yet on. This daemon started its peer \
-                 transport without conversation and keeps it so until it restarts: run \
-                 `rustain daemon stop`, then `rustain daemon start`, once. The pairing is \
-                 unaffected; `rustain peer revoke {alias}` takes the opt-in back."
+            Self::Limited { reason } => format!(
+                "Conversation with {alias}: saved, but {reason}. `rustain peer revoke {alias}` \
+                 takes it back."
+            ),
+            Self::NotOn { reason } => format!(
+                "Conversation with {alias}: saved, but NOT on: {reason}. `rustain peer revoke \
+                 {alias}` takes it back."
             ),
             Self::NotSaved { reason } => format!(
                 "Conversation with {alias}: NOT turned on ({reason}). The pairing is unaffected; \
-                 fix that and pair again, or edit your profile."
+                 pair again and answer t to try again."
             ),
         }
     }

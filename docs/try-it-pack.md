@@ -83,9 +83,9 @@ Live mode starts nothing and spends nothing. You follow the pages on two hosts t
 rustain, with the provider you chose on each; the replies are the provider's, neither rustain says
 REPLAY, and there is no manual configuration edit, restart or pull: conversation is turned on at
 the pairing itself: where the words are compared, answer `t` instead of `y` (type `t` on srv,
-press `t` on hq). That writes `conversation-opt-in.toml` in each host's own configuration
-directory when you confirm (see "Conversation opt-in at pairing" in `docs/relay-pairing.md`) and
-costs no extra action, because it replaces the `y`. An observer writes one line
+press `t` on hq). That records the consent in each host's own pairing record when you confirm (see
+"Conversation consent at pairing" in `docs/relay-pairing.md`) and costs no extra action, because
+it replaces the `y`. An observer writes one line
 for every thing a person does (a command or start, a paste, a question, a confirmation, a consent,
 a retry; failed inputs and retries count), with a monotonic time in seconds, tab separated:
 

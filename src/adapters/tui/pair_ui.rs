@@ -37,11 +37,7 @@ const ARM_DELAY: Duration = Duration::from_millis(500);
 /// What a host gives the front door to act through.
 pub trait PairControl: Send {
     /// Read `token` and start presenting it. A refusal means nothing was claimed.
-    ///
-    /// `talk` is the writer's explicit conversation opt-in for this pairing (`/pair talk`):
-    /// at that operator's own *yes* the peer is written to their opt-in file. Off unless the
-    /// operator asked for it.
-    fn open(&mut self, token: &str, talk: bool) -> Result<(), PairEnding>;
+    fn open(&mut self, token: &str) -> Result<(), PairEnding>;
     /// The person's answer; `false` when it could not be handed on.
     /// `decision` is the token of the comparison the answer is for (0 when no
     /// comparison is on screen, the only case in which a `no` names none).
@@ -77,10 +73,6 @@ pub struct PairUi {
     last_detail: String,
     ended_noted: bool,
     observer_waiting: bool,
-    /// `/pair talk` was typed and its frame is open: the next link read opts in.
-    talk: bool,
-    /// The pairing now under way was started with the opt-in.
-    talk_on: bool,
 }
 
 impl PairUi {
@@ -196,12 +188,8 @@ fn read_link(state: &mut TuiState, token: &str) {
         return;
     }
     let now = state.notifications.now();
-    // The opt-in is one act for one pairing: typed with `/pair talk`, spent by the link it
-    // was typed for, and only while that frame is still the one on screen.
-    let talk = std::mem::take(&mut state.pair.talk) && pair::queued(state);
-    state.pair.talk_on = talk;
     let outcome = match state.pair.control.as_mut() {
-        Some(control) => control.open(token, talk),
+        Some(control) => control.open(token),
         None => Err(PairEnding::Failed {
             detail: "This build cannot pair: it needs Linux and the relay-server and p2p \
                      features."
@@ -252,27 +240,8 @@ fn ended_view(ending: PairEnding) -> PairView {
     }
 }
 
-/// What `/pair talk` asks for: the operator's conversation opt-in for the next link read.
-const TALK_ARG: &str = "talk";
-
-/// The card line that says an opt-in is asked for.
-const TALK_LINE: &str = "Conversation: ON for this pairing. If you both confirm the words, your \
-     agent and this peer may talk;\n`rustain peer revoke` takes it back. Nothing is written until \
-     you confirm.";
-
-/// `/pair [talk]`: the same frame, empty, waiting for a paste. `talk` is the operator's
-/// explicit conversation opt-in for the pairing that this frame is for.
-pub fn open_empty(state: &mut TuiState, args: Option<&str>) {
-    let args = args.map(str::trim).filter(|args| !args.is_empty());
-    if args.is_some_and(|args| args != TALK_ARG) {
-        notifications::info(
-            state,
-            NoticeSource::Peer,
-            "Usage: /pair, or /pair talk to also let your agent and the peer talk once you \
-             both confirm the words.",
-        );
-        return;
-    }
+/// `/pair`: the same frame, empty, waiting for a paste.
+pub fn open_empty(state: &mut TuiState) {
     if !state.pair.writer {
         notifications::warning(
             state,
@@ -282,18 +251,12 @@ pub fn open_empty(state: &mut TuiState, args: Option<&str>) {
         return;
     }
     if pair::queued(state) {
-        // The frame is already there: bring it back rather than make a second. The opt-in
-        // of a pairing that has begun is not changed from here.
-        if state.pair.view.is_none() {
-            state.pair.talk = args.is_some();
-            update(state, Arrival::Requested);
-        }
+        // The frame is already there: bring it back rather than make a second.
         reopen(state);
         return;
     }
     state.pair.view = None;
     state.pair.began = None;
-    state.pair.talk = args.is_some();
     update(state, Arrival::Requested);
 }
 
@@ -527,15 +490,6 @@ const STANDING: &str = "The link works once and expires 10 minutes after it is m
      out of the composer, the transcript and history.\nNothing is trusted until both of you \
      confirm the same three words.";
 
-/// The line the card carries while the pairing in progress was started with `/pair talk`.
-fn talk_note(state: &TuiState) -> String {
-    if state.pair.talk_on {
-        format!("\n{TALK_LINE}")
-    } else {
-        String::new()
-    }
-}
-
 /// The card's text, its breadcrumb summary and the keys it offers for `view`.
 fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRail) {
     let waiting_summary = "with a server agent".to_owned();
@@ -544,12 +498,7 @@ fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRa
             format!(
                 "Pair with a server agent\n\n1. On the server, run:  rustain pair\n2. It prints a \
                  one-time link. Paste it here; pairing starts when it is read.\n\nLink:  \
-                 (waiting for paste)\n\n{STANDING}{}",
-                if state.pair.talk {
-                    format!("\n{TALK_LINE}")
-                } else {
-                    String::new()
-                }
+                 (waiting for paste)\n\n{STANDING}"
             ),
             waiting_summary,
             PairRail::Link,
@@ -572,9 +521,8 @@ fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRa
             };
             (
                 format!(
-                    "Pair with a server agent\n\nLink:  ********\nContacting {relay}... {}s\n\n{STANDING}{}",
-                    elapsed_secs(state, state.pair.began),
-                    talk_note(state)
+                    "Pair with a server agent\n\nLink:  ********\nContacting {relay}... {}s\n\n{STANDING}",
+                    elapsed_secs(state, state.pair.began)
                 ),
                 summary,
                 PairRail::Link,
@@ -625,8 +573,7 @@ fn compose(state: &TuiState, view: Option<&PairView>) -> (String, String, PairRa
                          (call or chat).\nSame words: press y.  Different words: press n to \
                          cancel with {peer}.\nSame words, and let your agent and {peer} talk: \
                          press t instead of y.\n\n{left}  Actions become live 500 ms after first \
-                         paint.{}",
-                        talk_note(state)
+                         paint."
                     ),
                     summary,
                     PairRail::Compare,
@@ -741,7 +688,6 @@ mod tests {
     #[derive(Default)]
     struct Script {
         opened: Vec<String>,
-        talks: Vec<bool>,
         talk_votes: Vec<u64>,
         votes: Vec<bool>,
         decisions: Vec<u64>,
@@ -755,7 +701,7 @@ mod tests {
     struct Watching(Arc<Mutex<Vec<String>>>);
 
     impl PairControl for Watching {
-        fn open(&mut self, _: &str, _: bool) -> Result<(), PairEnding> {
+        fn open(&mut self, _: &str) -> Result<(), PairEnding> {
             Ok(())
         }
         fn vote(&mut self, _: bool, _: u64) -> bool {
@@ -771,10 +717,9 @@ mod tests {
     }
 
     impl PairControl for Fake {
-        fn open(&mut self, token: &str, talk: bool) -> Result<(), PairEnding> {
+        fn open(&mut self, token: &str) -> Result<(), PairEnding> {
             let mut script = self.0.lock();
             script.opened.push(token.to_owned());
-            script.talks.push(talk);
             script.refuse.clone().map_or(Ok(()), Err)
         }
         fn vote(&mut self, yes: bool, decision: u64) -> bool {
@@ -818,48 +763,6 @@ mod tests {
     }
 
     const LINK: &str = "rustain-pair-v1.aa.bb.cc.dd";
-
-    /// 26.7 AC6: the opt-in is an act typed for one pairing. A paste with no `/pair talk` opens
-    /// without it; `/pair talk` opens the next link with it and is spent by that link; anything
-    /// else after `/pair` is refused and arms nothing.
-    #[test]
-    fn the_conversation_opt_in_is_typed_for_one_pairing_and_nothing_else_arms_it() {
-        let (mut state, script) = rig(true);
-        assert!(intercept_paste(&mut state, LINK));
-        assert_eq!(script.lock().talks, [false], "a bare paste never opts in");
-
-        let (mut state, script) = rig(true);
-        open_empty(&mut state, Some("talk"));
-        assert!(
-            pair::payload(&state)
-                .is_some_and(|_| state.pair.last_detail.contains("Conversation: ON")),
-            "the frame says the opt-in is asked for"
-        );
-        assert!(intercept_paste(&mut state, LINK));
-        assert_eq!(script.lock().talks, [true]);
-        assert!(state.pair.last_detail.contains("Conversation: ON"));
-
-        // Spent: once the pairing has ended and the frame is gone, the next link is bare.
-        state.pair.view = None;
-        state.pair.began = None;
-        pair::remove(&mut state);
-        assert!(intercept_paste(&mut state, LINK));
-        assert_eq!(script.lock().talks, [true, false]);
-
-        // An unknown word arms nothing and opens nothing.
-        let (mut state, script) = rig(true);
-        open_empty(&mut state, Some("always"));
-        assert!(!pair::queued(&state));
-        assert!(intercept_paste(&mut state, LINK));
-        assert_eq!(script.lock().talks, [false]);
-
-        // `/pair talk` and then closing the frame: the paste that comes later is not covered.
-        let (mut state, script) = rig(true);
-        open_empty(&mut state, Some("talk"));
-        pair::remove(&mut state);
-        assert!(intercept_paste(&mut state, LINK));
-        assert_eq!(script.lock().talks, [false]);
-    }
 
     #[test]
     fn a_pasted_link_is_taken_whole_and_leaves_the_draft_alone() {

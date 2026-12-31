@@ -85,10 +85,10 @@ pub fn live_pages(selection: Selection) -> Result<String, PackUseError> {
         "Conversation is off by default on each host. The pairing is where you turn it on, for \
          that peer only: where the three words are compared, answer `t` instead of `y` (on srv, \
          type `t`; on hq, press `t`): the words match, and your agent and that peer may talk. \
-         When you confirm, each rustain writes the peer to `conversation-opt-in.toml` in its \
-         own configuration directory; a plain `y` writes nothing, a rule you wrote in your \
-         profile for the same peer wins, and `rustain peer revoke` takes the entry out again. \
-         The key replaces `y`, so it is no extra action for the observer to count.\n\n",
+         The answer is recorded in that pairing's own record on your host, so no file is \
+         written, a plain `y` records nothing, a rule you wrote in your profile for the same \
+         peer wins, and `rustain peer revoke` ends it with the pairing. The key replaces `y`, \
+         so it is no extra action for the observer to count.\n\n",
     );
     text.push_str(
         "The observer writes one line for each thing a person does, as it is done (a command \

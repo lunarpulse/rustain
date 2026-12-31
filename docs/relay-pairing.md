@@ -166,45 +166,41 @@ still need the receiver's consent. A fresh relay admission proves the pair is
 A probe answered over an already-warm relay session proves that traffic passed
 through that relay, not that the relay read its roster again.
 
-## Conversation opt-in at pairing
+## Conversation consent at pairing
 
 Paired conversation is off by default (`docs/daemon.md`, "Paired conversation policy"). To turn
-it on for the peer you are pairing with, without editing a profile, say so at the pairing:
+it on for the peer you are pairing with, without editing a profile, answer the words with `t`
+instead of `y`: type `t` on the server, press `t` on the control centre (the card says so).
+`t` means "the words match, and my agent and this peer may talk". It replaces the `y`, so the
+journey takes no extra act, and a plain `y` never gives the consent. There is no other way to
+give it: no flag, no slash command, no file to write.
 
-- **At the words:** answer `t` instead of `y` (type `t` on the server; press `t` on the control
-  centre, the card says so). `t` means "the words match, and my agent and this peer may talk". It
-  replaces the `y`, so the journey takes no extra act. A plain `y` never opts in.
-- **Or at the start**, the same opt-in decided earlier: on the server `rustain pair --talk` (not
-  with `--id`, no extra act); at the control centre (one more typed act): `/pair talk`, then paste the link (the frame says
-  `Conversation: ON for this pairing`). The opt-in belongs to that frame and to the one link it
-  reads; closing the frame, a bare `/pair`, or a paste without it leaves conversation off.
+The consent is recorded **in the pairing's own record** in the peer authority store of this
+workspace, on the grant of that very ceremony, before the vote is sent. It is therefore:
 
-Nothing is written when the command or the frame is typed. It is written when **you** confirm
-the three words (with `t`, or with `y` after starting with the opt-in): the peer's identity is added to `conversation-opt-in.toml` in your user
-configuration directory (beside `config.toml` and `profiles/`, mode `0600`), as one block
-that gives that peer `accept = "allow"` and `agent_sends = true`. The interrupt permission
-(`can_interrupt`) is never given this way. If the pairing then does not complete (the other side
-says `n`, the link expires, the probe fails), the block this session wrote is taken out again; a
-block that was already there is never this session's to remove. The receipt says whether the
-opt-in was saved or not; a file that cannot be read as an opt-in file is not overwritten, and the
-pairing goes on without it.
+- **per workspace and per ceremony:** another workspace's pairing with the same peer says
+  nothing here, and a later pairing with the same peer starts without it;
+- **committed only with the pairing:** it counts once that pairing stands; a decline, an
+  expiry or a failed probe ends the grant and the consent with it;
+- **ended by whatever ends the pairing:** `peer revoke`, or a newer pairing that replaces it,
+  with no separate cleanup that could be left undone;
+- **out of reach of the agent's tools:** it lives where the pairing authority lives, not in a
+  file beside the profile.
 
-Only a local operator act writes it: the flag or `/pair talk` of a writer on this host, judged
-like every other pairing frame at the daemon (same host, current writer). A peer message, a model
-tool call or a pasted link cannot.
+What it grants is what the profile would grant with `accept = "allow"` and `agent_sends = true`
+for that one peer, and never `can_interrupt`. It changes nothing for any other peer: with the
+profile silent about `enabled`, only a peer whose own pairing carries the consent is let in, and
+every other peer, including one the profile lists, is refused as if conversation were off. A rule
+the profile lists for the consenting peer wins (a `hold` stays a hold, a `refuse` stays a
+refusal), and an explicit `enabled = false` keeps conversation off for everyone.
 
-How it combines with a profile you wrote by hand: the profile always wins for the peer it lists
-(its `accept`, `agent_sends` and `can_interrupt` stand, the opt-in does not widen them), and an
-explicit `enabled = false` in your profile keeps conversation off. When the profile says nothing
-about `enabled`, any opt-in turns conversation on. The daemon reads the file whenever it looks up
-a peer's rule, so a later opt-in or a revoke acts on a running daemon; a daemon whose first
-pairing this is composes conversation then (no restart). A daemon that already has its peer
-transport up without conversation does not compose it again: the receipt then says "saved, but NOT
-yet on" and names the restart (`rustain daemon stop`, then `rustain daemon start`, once).
-
-`rustain peer revoke <alias>` removes the pairing and the opt-in block together and says so. The
-file goes with its last block; every other byte of it (a note you added) is kept, and every write
-is an atomic replacement under a directory lock.
+The receipt says only what the running daemon will do. `on, as you asked` means the daemon will
+let that peer's messages through. Otherwise it says why: the profile sets `enabled = false` or
+refuses the peer, the profile's own rule holds its messages for you, or this daemon brought its
+peer transport up without conversation and needs one restart (`rustain daemon stop`, then
+`rustain daemon start`). A first pairing on a fresh daemon composes conversation at once. A
+client that offers `t` to a daemon of an older protocol is refused at the handshake (protocol
+30), not silently answered with a plain yes.
 
 ## Probing and pinging a paired peer
 

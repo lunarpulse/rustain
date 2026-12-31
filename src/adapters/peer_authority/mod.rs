@@ -737,6 +737,27 @@ pub fn is_current(workspace: &Path, tuple: &AuthorityTuple) -> bool {
         if confirmed.snapshot.current(tuple).is_some())
 }
 
+/// Whether the pairing that stands now with `peer` in `workspace` carries the operator's
+/// conversation consent, given at the words of that very pairing with the `t` answer. Never
+/// true for a peer that is not paired, for a pairing made with a plain yes, or when the state
+/// cannot be confirmed. Consent is this workspace's own: another workspace's pairing with the
+/// same peer says nothing here.
+#[must_use]
+pub fn talk_consent(workspace: &Path, peer: &PeerId) -> bool {
+    matches!(gather(workspace), Gathered::Confirmed(confirmed)
+        if confirmed.snapshot.talk_with(peer))
+}
+
+/// Whether `workspace` has a pairing with conversation consent standing or being brought up
+/// now: the question that decides whether a daemon composes conversation at all. It names no
+/// peer and grants no peer anything.
+#[must_use]
+pub fn talk_consent_exists(workspace: &Path) -> bool {
+    let now = Journal::for_workspace(workspace).clock_reading();
+    matches!(gather(workspace), Gathered::Confirmed(confirmed)
+        if confirmed.snapshot.talk_in_progress_or_standing(&now))
+}
+
 /// Whether any promoted pairing stands in `workspace`.
 #[must_use]
 pub fn any_paired(workspace: &Path) -> bool {
@@ -1118,6 +1139,19 @@ impl Pairings {
     /// then be owed and the same command settles it.
     pub fn revoke(&self, target: &str) -> Result<RevokeOutcome, JournalError> {
         self.0.revoke(target)
+    }
+
+    /// Record the operator's conversation consent on the pending grant of `ceremony`, durably
+    /// and before the local yes. `Ok(false)`: that grant is not pending, nothing was recorded.
+    ///
+    /// # Errors
+    ///
+    /// The state cannot be read, confirmed durable or written.
+    pub fn consent_talk(
+        &self,
+        ceremony: &crate::domain::services::pairing::CeremonyId,
+    ) -> Result<bool, JournalError> {
+        self.0.consent_talk(ceremony)
     }
 
     /// Whether a live probe-only grant names `peer`.

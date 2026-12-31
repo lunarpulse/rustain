@@ -27,8 +27,8 @@ use crate::adapters::daemon::protocol::{PeerOwnerOutcome, PeerOwnerRequest};
 use crate::adapters::daemon::server::PeerOwnerPort;
 use crate::adapters::pair_rendezvous::Rendezvous;
 use crate::adapters::pair_session::{
-    Command, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session, SessionEnv,
-    relay_label,
+    Command, ConversationVerdict, HandOff, OwnerPort, OwnerProof, ProofRequest, Readiness, Session,
+    SessionEnv, relay_label,
 };
 use crate::adapters::pair_tls::TlsScope;
 use crate::adapters::pair_wire::{LinkError, PairLink, canonical_origin};
@@ -81,15 +81,7 @@ fn scope_for(workspace: &Path, origin: &str) -> Result<(TlsScope, bool, String),
 }
 
 /// The session environment for the server that mints a link.
-///
-/// `talk` is the operator's explicit conversation opt-in for this pairing (`rustain pair
-/// --talk`): it is refused here, before any link is minted, when the opt-in file's place
-/// cannot be resolved.
-pub fn issuer_env(
-    workspace: &Path,
-    owner: Arc<dyn OwnerPort>,
-    talk: bool,
-) -> Result<SessionEnv, String> {
+pub fn issuer_env(workspace: &Path, owner: Arc<dyn OwnerPort>) -> Result<SessionEnv, String> {
     let origin = match process_scope() {
         Some(scope) => scope.registrar_origin.clone(),
         None => configured_origins(workspace)
@@ -102,35 +94,23 @@ pub fn issuer_env(
                     .to_owned()
             })?,
     };
-    env_for(workspace, &origin, owner, talk)
+    env_for(workspace, &origin, owner)
 }
 
-/// The session environment for the endpoint that read `link`. `talk` as for [`issuer_env`].
+/// The session environment for the endpoint that read `link`.
 pub fn presenter_env(
     workspace: &Path,
     link: &PairLink,
     owner: Arc<dyn OwnerPort>,
-    talk: bool,
 ) -> Result<SessionEnv, String> {
-    env_for(workspace, &link.origin, owner, talk)
+    env_for(workspace, &link.origin, owner)
 }
 
 fn env_for(
     workspace: &Path,
     origin: &str,
     owner: Arc<dyn OwnerPort>,
-    talk: bool,
 ) -> Result<SessionEnv, String> {
-    // The store is where an opt-in would go; nothing is written unless the operator asked
-    // for it (`talk` now, or the confirming key at the words).
-    let conversation = crate::adapters::conversation::opt_in::OptInStore::in_config_dir().ok();
-    if talk && conversation.is_none() {
-        return Err(
-            "the config directory cannot be resolved, so the opt-in could not be \
-                    recorded. Nothing was made."
-                .to_owned(),
-        );
-    }
     let (tls, allow_private, relay_url) = scope_for(workspace, origin)?;
     let rendezvous = Rendezvous::new(origin, tls, allow_private)
         .map_err(|_| "the link names an origin this build will not contact.".to_owned())?;
@@ -140,8 +120,6 @@ fn env_for(
         rendezvous,
         relay_url,
         owner,
-        conversation,
-        talk,
     })
 }
 
@@ -212,13 +190,25 @@ fn handed_off(
     }
 }
 
-/// The owner's answer to "does your transport carry conversation": `None` when it did not
-/// say (an older daemon does not know the question, or none runs).
-fn conversation_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Option<bool> {
+/// The owner's answer to "will you let this peer's conversation through": `None` when it did
+/// not say (an older daemon does not know the question, or none runs).
+fn verdict_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Option<ConversationVerdict> {
     match outcome {
-        Ok(PeerOwnerOutcome::Done) => Some(true),
-        Ok(PeerOwnerOutcome::Refused { .. }) => Some(false),
+        Ok(PeerOwnerOutcome::Done) => Some(ConversationVerdict::On),
+        Ok(PeerOwnerOutcome::Rendered {
+            text,
+            failed: false,
+        }) => Some(ConversationVerdict::Limited(text)),
+        Ok(PeerOwnerOutcome::Rendered { text, failed: true }) => {
+            Some(ConversationVerdict::NotOn(text))
+        }
         _ => None,
+    }
+}
+
+fn state_request(peer: &PeerId) -> PeerOwnerRequest {
+    PeerOwnerRequest::ConversationState {
+        peer: peer.as_str().to_owned(),
     }
 }
 
@@ -337,11 +327,11 @@ impl OwnerPort for IpcOwner {
         )
     }
 
-    fn conversation_ready(&self) -> Option<bool> {
-        conversation_of(self.runtime.block_on(owner_call(
-            &self.workspace,
-            PeerOwnerRequest::ConversationState,
-        )))
+    fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {
+        verdict_of(
+            self.runtime
+                .block_on(owner_call(&self.workspace, state_request(peer))),
+        )
     }
 
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
@@ -398,10 +388,10 @@ impl OwnerPort for InProcessOwner {
         handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
     }
 
-    fn conversation_ready(&self) -> Option<bool> {
-        conversation_of(Ok(self
+    fn conversation_verdict(&self, peer: &PeerId) -> Option<ConversationVerdict> {
+        verdict_of(Ok(self
             .runtime
-            .block_on(self.owner.handle(PeerOwnerRequest::ConversationState))))
+            .block_on(self.owner.handle(state_request(peer)))))
     }
 
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
@@ -439,7 +429,7 @@ impl PairHost {
     /// Read a pasted link token and start presenting it. The token is parsed here
     /// and nowhere else; on any refusal the ending says why, and nothing was
     /// claimed unless it says so.
-    pub fn open(&self, token: &str, talk: bool) -> Result<(), PairEnding> {
+    pub fn open(&self, token: &str) -> Result<(), PairEnding> {
         let mut live = self.live.lock();
         if live
             .as_ref()
@@ -453,7 +443,7 @@ impl PairHost {
             LinkError::Version => PairEnding::Version,
             LinkError::NotALink | LinkError::Invalid => PairEnding::Invalid,
         })?;
-        let env = presenter_env(&self.workspace, &link, Arc::clone(&self.owner), talk)
+        let env = presenter_env(&self.workspace, &link, Arc::clone(&self.owner))
             .map_err(|detail| PairEnding::Failed { detail })?;
         *live = Some(Session::present(env, link));
         Ok(())
@@ -511,8 +501,8 @@ impl PairHost {
 }
 
 impl crate::adapters::daemon::server::pair::PairPort for PairHost {
-    fn open(&self, token: &str, talk: bool) -> Result<(), PairEnding> {
-        PairHost::open(self, token, talk)
+    fn open(&self, token: &str) -> Result<(), PairEnding> {
+        PairHost::open(self, token)
     }
 
     fn command(&self, yes: bool, decision: u64) -> bool {
@@ -580,8 +570,8 @@ impl LocalControl {
 }
 
 impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
-    fn open(&mut self, token: &str, talk: bool) -> Result<(), PairEnding> {
-        self.host.open(token, talk)?;
+    fn open(&mut self, token: &str) -> Result<(), PairEnding> {
+        self.host.open(token)?;
         self.changes = self.host.subscribe();
         self.generation = self.host.generation();
         Ok(())
@@ -686,8 +676,6 @@ mod tests {
                 .expect("origin"),
             relay_url: "https://relay.example/".to_owned(),
             owner,
-            conversation: None,
-            talk: false,
         };
         let link = PairLink {
             origin: "https://127.0.0.1:9".to_owned(),

@@ -405,7 +405,7 @@ impl CommandRegistry {
             },
             SlashCommandDef {
                 name: "pair".to_string(),
-                description: "Pair with a server agent: /pair opens the frame; paste the link `rustain pair` printed on the server. /pair talk also lets your agent and the peer talk once you both confirm".to_string(),
+                description: "Pair with a server agent: /pair opens the frame; paste the link `rustain pair` printed on the server".to_string(),
                 source: CommandSource::BuiltIn,
                 content: None,
                 usage: &[],

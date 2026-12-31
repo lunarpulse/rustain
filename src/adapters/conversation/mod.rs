@@ -5,7 +5,6 @@
 pub mod attempts;
 #[cfg(test)]
 mod local_tests;
-pub mod opt_in;
 #[cfg(test)]
 mod owned_tests;
 pub mod policy;

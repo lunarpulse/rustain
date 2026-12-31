@@ -1,14 +1,17 @@
 """Story 26.7 AC6: the by-hand journey needs no manual configuration edit.
 
 The shipped binary again: `rustain relay pair-local`, two fresh workspaces with a daemon each and
-**no policy of any kind** (an empty `config.toml`, no profile), `rustain pair --talk` on srv in a
-PTY, `/pair talk` and the pasted link at hq's attached writer, then a real message across the
-relay. Nothing in either configuration directory is written by the test or by a person: the only
-change is the file rustain writes itself when each operator confirms the words.
+**no policy of any kind** (an empty `config.toml`, no profile), `rustain pair` on srv in a PTY and
+the pasted link at hq's attached writer, each operator answering the words with `t` instead of
+`y` ("they match, and my agent and this peer may talk"), then a real message across the relay.
+Nothing in either configuration directory is written by the test or by a person; the consent is
+part of the pairing record each side keeps for that ceremony.
 
-Negative cases through the same front doors: without the opt-in the message is refused as it
-always was; a rule the operator wrote by hand for the peer wins over the opt-in and is left byte
-for byte as written; `peer revoke` takes the opt-in out again.
+Negative cases through the same front doors: a plain `y` leaves the message refused as it always
+was; a file a tool could write grants nothing; consent for one peer changes nothing for another;
+a rule the operator wrote by hand wins over the consent and is left byte for byte; a re-pair
+after a revoke does not inherit the old consent; the receipt never says "on" when the profile
+keeps conversation off.
 
 A one-host witness (see the 26.2 and 26.3 witnesses): it is not the two-machine run (26.9).
 """
@@ -16,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import stat
 import time
 from pathlib import Path
 
@@ -24,15 +26,35 @@ import pexpect
 import pytest
 
 from test_story_26_2_pairing import (  # noqa: F401  (fixtures and helpers of the 26.2 witness)
-    MARK, PRESS, Scenario, _binary, _evidence, _press_until, _screen_of, _srv_press_until, _wait,
+    LINK, MARK, PRESS, Scenario, _binary, _evidence, _press_until, _screen_of, _srv_press_until, _wait,
     short_root,
 )
 from test_story_26_3_conversation import (
-    ConversationScenario, _agent_turn, _cli_send, _model_calls, _open_held_card, _says,
-    peer_id_of_endpoint,
+    ConversationScenario, _agent_turn, _answer_cards, _cli_send, _model_calls, _open_held_card,
+    _reseat_scene, _says, _text_turn, _tool_turn, _typed, peer_id_of_endpoint,
 )
 
-OPT_IN_FILE = "conversation-opt-in.toml"
+# A file an earlier cut of this feature read beside the profile. Nothing writes or reads it now;
+# a witness forges one the way a file-writing tool could, to show it grants nothing.
+FORGED_FILE = "conversation-opt-in.toml"
+
+
+class RedactedLog:
+    """A terminal log that never keeps the one-time pairing link (a bearer value)."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.pending = ""
+
+    def write(self, text):
+        # A link is one line; only whole lines are kept, so a chunk boundary cannot split one.
+        self.pending += text
+        *lines, self.pending = self.pending.split("\n")
+        for line in lines:
+            self.stream.write(LINK.sub("rustain-pair-v1.<redacted>", line) + "\n")
+
+    def flush(self):
+        self.stream.flush()
 
 
 def _config(world) -> Path:
@@ -66,7 +88,8 @@ class OptInScenario(ConversationScenario):
         Scenario._daemon(self, world)
 
     def server_cli(self, *args):
-        log = self.stack.enter_context((self.evidence / "srv.pair.terminal.txt").open("w"))
+        log = RedactedLog(
+            self.stack.enter_context((self.evidence / "srv.pair.terminal.txt").open("w")))
         child = pexpect.spawn(str(self.srv.joined), ["pair", *args], cwd=str(self.srv.ws),
                               env=self.srv.env, encoding="utf-8", timeout=60,
                               dimensions=(self.height, self.width))
@@ -75,19 +98,16 @@ class OptInScenario(ConversationScenario):
         self.stack.callback(child.close, force=True)
         return child
 
-    def pair_with(self, srv_args, hq_slash, srv_key="y", hq_key="y", world=None):
-        """The ceremony, as two people do it: srv runs `rustain pair <srv_args>`; hq types
-        `hq_slash` (when given) and pastes the link; each confirms the words with its key (`y`:
+    def pair_with(self, srv_key="y", hq_key="y", world=None):
+        """The ceremony, as two people do it: srv runs `rustain pair`; hq pastes the link; each
+        confirms the words with its key (`y`:
         the words match; `t`: they match and let the agents talk). Returns srv's whole
         terminal and hq's receipt text."""
         already = self._handoffs(self.srv)
-        srv = self.server_cli(*srv_args)
+        srv = self.server_cli()
         link = self.mint_link(srv)
         world = world or self.hq
         tui = self.hq_tui(attached=True, world=world)
-        if hq_slash:
-            tui.send(hq_slash + "\r")
-            _says(tui, "Conversation: ON", "hq's frame says the opt-in is asked for")
         tui.send(PRESS.format(link))
         self.words_of(tui)
         card = " ".join(_screen_of(tui).replace("│", " ").split())
@@ -107,30 +127,19 @@ class OptInScenario(ConversationScenario):
         return srv.before, log
 
 
-def _only_added(world, before):
-    """What appeared in `world`'s configuration directory since `before`, and that nothing that
-    was there changed."""
-    after = _snapshot(world)
-    changed = {name for name in before if after.get(name) != before[name]}
-    assert not changed, f"{world.name}: files changed: {changed}"
-    return sorted(set(after) - set(before))
-
-
-def _block_of(world, peer_endpoint):
-    text = (_config(world) / OPT_IN_FILE).read_text()
-    peer = peer_id_of_endpoint(peer_endpoint)
-    assert f'[peers."{peer}"]' in text, text
-    return text
+def _talk_recorded(world) -> bool:
+    """Whether `world`'s pairing record holds the consent of a ceremony."""
+    path = world.ws / ".rustain" / "p2p-pairing.json"
+    return path.exists() and any(
+        grant.get("talk") for grant in json.loads(path.read_text()).get("grants", {}).values())
 
 
 @MARK
 @pytest.mark.timeout(420)
-@pytest.mark.parametrize("mode", ["keys", "flags"])
-def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_opt_in_out(
-        monkeypatch, short_root, mode):
-    """`keys`: the opt-in is the confirming key `t` instead of `y` on each words card, so the
-    journey takes exactly the acts it takes without an opt-in. `flags`: `rustain pair --talk` and
-    `/pair talk` (one more typed act on hq)."""
+def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_consent_out(
+        monkeypatch, short_root):
+    """The consent is the confirming key `t` instead of `y` on each words card, so the journey
+    takes exactly the acts it takes without it."""
     binary = _binary()
     evidence = _evidence("26-7-opt-in-")
     OptInScenario.turns = {"srv": [_agent_turn("Noted: build-3 disk.")]}
@@ -143,23 +152,17 @@ def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_opt_i
             assert before[world.name]["config.toml"] == hashlib.sha256(b"").hexdigest()
         srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
 
-        if mode == "keys":
-            srv_terminal, hq_receipt = run.pair_with([], None, srv_key="t", hq_key="t")
-        else:
-            srv_terminal, hq_receipt = run.pair_with(["--talk"], "/pair talk")
+        srv_terminal, hq_receipt = run.pair_with(srv_key="t", hq_key="t")
         (evidence / "hq.receipt.txt").write_text(hq_receipt)
         flat_srv = " ".join(srv_terminal.split())
         assert f"Conversation with {hq_alias}: on, as you asked." in flat_srv, flat_srv
         assert f"Conversation with {srv_alias}: on, as you asked." in hq_receipt, hq_receipt
 
-        # The only thing that changed in either directory is the file rustain wrote itself.
-        for world, other in ((run.srv, run.hq_id), (run.hq, run.srv_id)):
-            assert _only_added(world, before[world.name]) == [OPT_IN_FILE]
-            written = _config(world) / OPT_IN_FILE
-            assert stat.S_IMODE(written.stat().st_mode) == 0o600
-            text = _block_of(world, other)
-            assert 'accept = "allow"' in text and "agent_sends = true" in text
-            assert "can_interrupt" not in text, "an opt-in never grants the interrupt"
+        # Nothing was written to either configuration directory; the consent is in each side's
+        # own pairing record.
+        for world in (run.srv, run.hq):
+            assert _snapshot(world) == before[world.name], f"{world.name}'s configuration changed"
+            assert _talk_recorded(world), f"{world.name}'s pairing record holds no consent"
 
         # And it works, with no restart: hq sends, srv's writer grants the sender once, srv's
         # agent is woken by it.
@@ -174,23 +177,20 @@ def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_opt_i
         calls = _model_calls(evidence, "srv")
         assert "A message from a paired peer" in calls[0]["last_user"], calls
         for world in (run.srv, run.hq):
-            assert _only_added(world, before[world.name]) == [OPT_IN_FILE]
+            assert _snapshot(world) == before[world.name]
 
-        # Revoke removes what the opt-in added, and only that.
+        # Revoke takes the pairing, and the consent with it.
         revoked = run.srv.run(["peer", "revoke", hq_alias])
         (evidence / "srv.revoke.txt").write_text(revoked.stdout + revoked.stderr)
         assert revoked.returncode == 0, revoked.stdout + revoked.stderr
-        assert "Removed: the conversation opt-in made at pairing." in revoked.stdout
         assert _snapshot(run.srv) == before["srv"], "srv's configuration is as it was found"
-        assert OPT_IN_FILE in _snapshot(run.hq), "hq's own opt-in is its own to revoke"
-        revoked_hq = run.hq.run(["peer", "revoke", srv_alias])
-        assert "Removed: the conversation opt-in made at pairing." in revoked_hq.stdout
+        assert run.hq.run(["peer", "revoke", srv_alias]).returncode == 0
         assert _snapshot(run.hq) == before["hq"]
 
 
 @MARK
 @pytest.mark.timeout(420)
-def test_without_the_opt_in_the_message_is_refused_as_before_and_no_file_appears(
+def test_with_a_plain_yes_the_message_is_refused_as_before_and_no_file_appears(
         monkeypatch, short_root):
     binary = _binary()
     evidence = _evidence("26-7-no-opt-in-")
@@ -198,7 +198,7 @@ def test_without_the_opt_in_the_message_is_refused_as_before_and_no_file_appears
     with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
         before = {world.name: _snapshot(world) for world in (run.srv, run.hq)}
         srv_alias = run.alias(run.srv)
-        srv_terminal, hq_receipt = run.pair_with([], None)
+        srv_terminal, hq_receipt = run.pair_with()
         assert "Conversation with" not in " ".join(srv_terminal.split()), srv_terminal
         assert "Conversation with" not in hq_receipt, hq_receipt
         for world in (run.srv, run.hq):
@@ -240,12 +240,12 @@ def test_a_rule_written_by_hand_for_the_peer_wins_over_the_opt_in_and_is_left_as
         run._daemon(run.srv)
         before = _snapshot(run.srv)
 
-        srv_terminal, _ = run.pair_with(["--talk"], "/pair talk")
-        assert "Conversation with" in " ".join(srv_terminal.split())
+        srv_terminal, _ = run.pair_with(srv_key="t", hq_key="t")
+        assert "holds its messages for you" in " ".join(srv_terminal.split()), srv_terminal
         after = _snapshot(run.srv)
         assert {name for name in before if after[name] != before[name]} == set(), \
             "the hand-written profile and config.toml are byte for byte as written"
-        assert set(after) - set(before) == {OPT_IN_FILE}
+        assert set(after) == set(before), "nothing was added beside the hand-written files"
         assert (config / "profiles" / "mine.toml").read_text() == profile
 
         srv_tui = run.front(run.srv, True, "srv-writer")
@@ -263,7 +263,7 @@ def test_a_rule_written_by_hand_for_the_peer_wins_over_the_opt_in_and_is_left_as
 
 @MARK
 @pytest.mark.timeout(600)
-def test_an_opt_in_saved_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_after_one_restart(
+def test_a_consent_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_after_one_restart(
         monkeypatch, short_root):
     """srv pairs once without conversation (its transport comes up without it), then pairs a
     second control centre with `t`: the file is written, the receipt says a restart is needed,
@@ -272,14 +272,13 @@ def test_an_opt_in_saved_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_afte
     evidence = _evidence("26-7-restart-")
     OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
     with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
-        run.pair_with([], None)  # plain y on both: conversation stays off
-        assert OPT_IN_FILE not in _snapshot(run.srv)
+        run.pair_with()  # plain y on both: conversation stays off
         run._daemon(run.hq2)
-        srv_terminal, hq2_receipt = run.pair_with([], None, srv_key="t", hq_key="t", world=run.hq2)
+        srv_terminal, hq2_receipt = run.pair_with(srv_key="t", hq_key="t", world=run.hq2)
         flat = " ".join(srv_terminal.split())
-        assert "saved, but NOT yet on" in flat and "rustain daemon stop" in flat, flat
+        assert "saved, but NOT on" in flat and "rustain daemon stop" in flat, flat
         assert "on, as you asked" in hq2_receipt, "hq2's first pairing composes it at once"
-        assert OPT_IN_FILE in _snapshot(run.srv), "saved all the same"
+        assert _talk_recorded(run.srv), "saved all the same"
 
         run.kill(run.srv)
         run.restart(run.srv)
@@ -292,3 +291,163 @@ def test_an_opt_in_saved_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_afte
         _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
                      "always allow the sender's key")
         _wait(lambda: len(_model_calls(evidence, "srv")) == 1, "srv's agent woken by hq2", 60)
+
+
+def _forge(world, peer_endpoint):
+    """What a file-writing tool could put in the operator's configuration directory: a block for
+    a peer the operator never opted in."""
+    peer = peer_id_of_endpoint(peer_endpoint)
+    (_config(world) / FORGED_FILE).write_text(
+        f'[peers."{peer}"]\naccept = "allow"\nagent_sends = true\n')
+
+
+def _restart(run, world):
+    run.kill(world)
+    run.restart(world)
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_a_file_a_tool_could_write_grants_nothing(monkeypatch, short_root):
+    """Consent lives in the pairing record, not in a file beside the profile: a forged opt-in file
+    in both configuration directories, and both daemons restarted, changes nothing."""
+    binary = _binary()
+    evidence = _evidence("26-7-forged-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with()  # plain y on both sides
+        _forge(run.srv, run.hq_id)
+        _forge(run.hq, run.srv_id)
+        _restart(run, run.srv)
+        _restart(run, run.hq)
+        run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        sent = _cli_send(run.hq, run.alias(run.srv), "forged", "--mode", "steer", wait="3")
+        output = sent.stdout + sent.stderr
+        (evidence / "hq.send.txt").write_text(output)
+        assert sent.returncode != 0 and "not enabled" in output, output
+        time.sleep(2)
+        assert not _model_calls(evidence, "srv"), "a forged file woke srv's agent"
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_consent_for_one_peer_changes_nothing_for_another(monkeypatch, short_root):
+    """srv opts in to hq (`t`). A second control centre that srv paired with a plain `y` stays
+    refused at srv, before any prompt, though its own side asked to talk."""
+    binary = _binary()
+    evidence = _evidence("26-7-other-peer-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with(srv_key="t", hq_key="t")
+        run._daemon(run.hq2)
+        run.pair_with(srv_key="y", hq_key="t", world=run.hq2)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        sent = _cli_send(run.hq2, "agent-" + run.srv_id[:8], "from the other peer", "--mode",
+                         "steer", wait="5")
+        output = sent.stdout + sent.stderr
+        (evidence / "hq2.send.txt").write_text(output)
+        time.sleep(3)
+        screen = " ".join(_screen_of(srv_tui).split())
+        assert "Decision:" not in screen and "Needs you (" not in screen, screen
+        assert not _model_calls(evidence, "srv"), "the other peer reached srv's agent"
+        assert "refus" in output.lower(), output
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_the_receipt_does_not_say_on_when_the_profile_keeps_conversation_off(
+        monkeypatch, short_root):
+    binary = _binary()
+    evidence = _evidence("26-7-profile-off-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        config = _config(run.srv)
+        (config / "profiles").mkdir(exist_ok=True)
+        (config / "profiles" / "off.toml").write_text(
+            'name = "off"\nextends = "coding"\n\n[tools]\nadapter = "composite"\n\n'
+            '[tools.config.conversation]\nenabled = false\n')
+        (config / "config.toml").write_text('active_profile = "off"\n')
+        _restart(run, run.srv)
+        srv_terminal, _ = run.pair_with(srv_key="t", hq_key="t")
+        flat = " ".join(srv_terminal.split())
+        assert "on, as you asked" not in flat, flat
+        assert "enabled = false" in flat and "NOT on" in flat, flat
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_a_re_pair_without_t_does_not_inherit_a_revoked_consent(monkeypatch, short_root):
+    binary = _binary()
+    evidence = _evidence("26-7-repair-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        run.pair_with(srv_key="t", hq_key="t")
+        assert run.srv.run(["peer", "revoke", hq_alias]).returncode == 0
+        assert run.hq.run(["peer", "revoke", srv_alias]).returncode == 0
+        run.pair_with()  # plain y on both sides
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        sent = _cli_send(run.hq, srv_alias, "after the re-pair", "--mode", "steer", wait="5")
+        (evidence / "hq.send.txt").write_text(sent.stdout + sent.stderr)
+        time.sleep(3)
+        screen = " ".join(_screen_of(srv_tui).split())
+        assert "Decision:" not in screen, screen
+        assert not _model_calls(evidence, "srv"), "the revoked consent came back with the re-pair"
+
+
+@MARK
+@pytest.mark.timeout(900)
+def test_hqs_model_asks_srvs_agent_and_the_answer_returns_with_only_the_t_opt_in(
+        monkeypatch, short_root):
+    """The by-hand journey's own outcome: nothing written by anyone; pairing with `t` on both
+    sides; hq's operator states a task, hq's model calls the tool, srv's agent reads its fact and
+    answers through the tool, and hq's next model request carries the fact (a scripted turn plays
+    only if it does). The pack's cut-and-restore and two-host measurement are 26.9's."""
+    binary = _binary()
+    evidence = _evidence("26-7-model-")
+    OptInScenario.turns = {}
+    fact = "build-3 /var is 91% full"
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        before = {world.name: _snapshot(world) for world in (run.srv, run.hq)}
+        run.pair_with(srv_key="t", hq_key="t")
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        (run.srv.ws / "fact.txt").write_text(fact + "\n")
+        _reseat_scene(run, {
+            "hq": {"turns": [
+                _tool_turn("Check build-3", "converse_with_peer",
+                           {"peer": srv_alias, "intent": "ask_agent", "mode": "steer",
+                            "text": "Read fact.txt in your workspace and tell me what it says."}),
+                _text_turn("Handed over", "Asked the server agent."),
+                _text_turn(fact, "The server agent says /var on build-3 is nearly full."),
+            ]},
+            "srv": {"turns": [
+                _tool_turn("A message from a paired peer", "Read", {"file_path": "fact.txt"}),
+                _tool_turn(fact, "converse_with_peer",
+                           {"peer": hq_alias, "intent": "text", "mode": "steer", "text": fact}),
+                _text_turn("Handed over", "Answered the control centre."),
+            ]},
+        })
+        hq_tui = run.front(run.hq, True, "hq-writer")
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        _typed(hq_tui, "Check build-3 for me: ask the server agent what its fact file says.")
+        hq_tui.send("\r")
+        _says(hq_tui, "Permission converse_with_peer", "hq's permission card for the tool", 60)
+        _press_until(hq_tui, "y", lambda screen: "Permission converse_with_peer" not in screen,
+                     "allow the send once")
+        asked, last = [], {}
+
+        def settled():
+            _answer_cards(evidence, asked, last, "srv", srv_tui)
+            _answer_cards(evidence, asked, last, "hq", hq_tui)
+            return len(_model_calls(evidence, "srv")) >= 3 and len(_model_calls(evidence, "hq")) >= 3
+
+        _wait(settled, "both agents' model requests after the answer", 120)
+        hq_rows = _model_calls(evidence, "hq")
+        assert not any(row.get("desync") for row in hq_rows + _model_calls(evidence, "srv"))
+        for world in (run.srv, run.hq):
+            assert set(_snapshot(world)) - set(before[world.name]) == set(), \
+                "nothing was added to the operator's configuration"

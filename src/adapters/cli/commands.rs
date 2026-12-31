@@ -622,13 +622,6 @@ pub enum Command {
         /// relay's pairing service. Makes no link and needs no terminal.
         #[arg(long)]
         id: bool,
-        /// Also let this server's agent and the control centre's talk once you both
-        /// confirm the words: on your own `y`, rustain records that peer in
-        /// `conversation-opt-in.toml` in your config directory (no profile edit). Off unless
-        /// you pass it; `rustain peer revoke` takes it back; a rule you wrote in your profile
-        /// for that peer wins.
-        #[arg(long, conflicts_with = "id")]
-        talk: bool,
     },
     /// Try the control-centre scenes, or print the shared-room scenes' page.
     ///

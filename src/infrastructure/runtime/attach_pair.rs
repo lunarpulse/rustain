@@ -12,12 +12,11 @@ pub(super) struct AttachedPairControl {
 }
 
 impl crate::adapters::tui::pair_ui::PairControl for AttachedPairControl {
-    fn open(&mut self, token: &str, talk: bool) -> Result<(), crate::domain::models::PairEnding> {
+    fn open(&mut self, token: &str) -> Result<(), crate::domain::models::PairEnding> {
         self.frames
             .send(ClientFrame::Pair {
                 action: PairAction::Open {
                     link: PairSecret::new(token.to_owned()),
-                    talk,
                 },
             })
             .map_err(|_| crate::domain::models::PairEnding::Failed {

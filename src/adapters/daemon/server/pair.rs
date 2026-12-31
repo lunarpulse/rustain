@@ -37,7 +37,7 @@ const FINAL_VIEW_KEPT: Duration = Duration::from_secs(120);
 /// The daemon's view of the pairing of its host.
 pub trait PairPort: Send + Sync {
     /// Read a pasted link; start presenting it.
-    fn open(&self, token: &str, talk: bool) -> Result<(), PairEnding>;
+    fn open(&self, token: &str) -> Result<(), PairEnding>;
     /// The person's answer. `decision` is the token of the comparison it answers.
     /// `false` when there is nothing to answer.
     fn command(&self, yes: bool, decision: u64) -> bool;
@@ -227,7 +227,7 @@ impl AttachServer {
             return;
         };
         match action {
-            PairAction::Open { link, talk } => match port.open(link.expose(), talk) {
+            PairAction::Open { link } => match port.open(link.expose()) {
                 Ok(()) => self.spawn_pair_pump(port),
                 Err(ending) => {
                     self.pair_reply(
@@ -465,7 +465,6 @@ mod tests {
         let frame = ClientFrame::Pair {
             action: PairAction::Open {
                 link: PairSecret::new("rustain-pair-v1.SECRETSENTINEL".to_owned()),
-                talk: false,
             },
         };
         let text = format!("{frame:?}");

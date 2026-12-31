@@ -142,7 +142,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// decoded. Local IPC only. The peer wire gains the room profile 8 operations `spend`, `limit`,
 /// `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`, which an older build
 /// refuses as unknown.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// v30 (Story 26.7): `PairAction::VoteTalk`, the words-card answer that means "the words match
+/// and my agent and this peer may talk", and `PeerOwnerRequest::ConversationState`. A v29 peer
+/// on either side cannot decode them; the exact-match version makes a client that offers the
+/// answer to an older daemon fail at the handshake with a clear refusal, never silently take
+/// it for a plain yes. Local IPC only.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1242,14 +1248,8 @@ impl std::fmt::Debug for PairSecret {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PairAction {
-    /// Read this link and start presenting it. `talk` is the writer's explicit conversation
-    /// opt-in for this pairing (`/pair talk`): the peer is written to the operator's opt-in
-    /// file at that operator's own *yes*. Absent means off.
-    Open {
-        link: PairSecret,
-        #[serde(default)]
-        talk: bool,
-    },
+    /// Read this link and start presenting it.
+    Open { link: PairSecret },
     /// `true`: the words match. `false`: they differ (requests cancellation). A
     /// `true` names the one-use decision token of the comparison it answers; a frame
     /// without a matching token authorizes nothing.
@@ -1259,8 +1259,10 @@ pub enum PairAction {
         decision: u64,
     },
     /// *The words match, and let my agent and this peer talk*: a `Vote { yes: true }` that is
-    /// also the writer's explicit conversation opt-in (the `t` key of the words card). Names
-    /// the comparison like any yes.
+    /// also the writer's explicit conversation consent (the `t` key of the words card),
+    /// recorded in this ceremony's own pairing record. Names the comparison like any yes. The
+    /// one way to give the consent; a daemon of an older protocol cannot decode it, which is
+    /// why the protocol version moved to 30.
     VoteTalk {
         #[serde(default)]
         decision: u64,
@@ -1325,11 +1327,16 @@ pub enum PeerOwnerRequest {
         /// The tuple asked about.
         tuple: AuthorityTuple,
     },
-    /// Whether the owner's transport carries the paired conversation, asked after a
-    /// pairing opt-in so the receipt can say when a restart is needed. `Done`: it does,
-    /// or no transport exists yet (the pairing that brings it up composes conversation
-    /// then). `Refused`: a transport is up without it. Brings nothing up and changes nothing.
-    ConversationState,
+    /// Whether this daemon will let `peer`'s conversation messages through, asked once a
+    /// pairing that carries the operator's consent stands, so the receipt says only what is
+    /// true. `Done`: it will. `Rendered { failed: false }`: it will, with the condition in the
+    /// text. `Rendered { failed: true }`: it will not, and the text says why (the profile turns
+    /// conversation off or refuses the peer, the daemon needs a restart). Brings nothing up and
+    /// changes nothing.
+    ConversationState {
+        /// The peer (its peer id) whose consent was just recorded.
+        peer: String,
+    },
     /// One paired-conversation message (Story 26.3). The text rides this local
     /// socket to the owner and nowhere else; every answer about it is body-free.
     Converse {
