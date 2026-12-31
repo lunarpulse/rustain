@@ -301,6 +301,45 @@ impl Snapshot {
         }
     }
 
+    /// The pairing that is authority now with `peer`: the newest promoted, joined grant.
+    pub fn promoted_for(&self, peer: &PeerId) -> Option<&Grant> {
+        self.promoted()
+            .filter(|grant| grant.remote == peer.as_str())
+            .max_by_key(|grant| grant.generation)
+    }
+
+    /// Every grant that may carry conversation consent now: the promoted pairings, and a
+    /// pairing being proven or promoted right now (the transport that proof brings up composes
+    /// conversation for it). A grant is only a candidate: consent is a separate record the
+    /// ceremony's grant must match.
+    pub fn consent_candidates(
+        &self,
+        now: &crate::domain::services::pairing::ClockReading,
+    ) -> Vec<&Grant> {
+        let mut found: Vec<&Grant> = self.promoted().collect();
+        if let Some(ledger) = self.grants_ledger() {
+            found.extend(ledger.grants().filter(|grant| match grant.state {
+                GrantState::Proving => grant.expires.is_some_and(|deadline| deadline.is_live(now)),
+                GrantState::Committing => true,
+                _ => false,
+            }));
+        }
+        found
+    }
+
+    /// Every ceremony whose consent record may stand: any grant that is not ended.
+    pub fn live_ceremonies(&self) -> Vec<CeremonyId> {
+        self.grants_ledger()
+            .map(|ledger| {
+                ledger
+                    .grants()
+                    .filter(|grant| grant.state != GrantState::Cancelled)
+                    .map(|grant| grant.ceremony)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Every promoted grant that is pairing authority now (see [`Snapshot::joined`]).
     pub fn promoted(&self) -> impl Iterator<Item = &Grant> {
         self.grants_ledger()

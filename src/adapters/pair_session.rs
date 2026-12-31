@@ -43,7 +43,9 @@ use crate::adapters::pair_client::{
 use crate::adapters::pair_rendezvous::{CallError, Rendezvous};
 use crate::adapters::pair_wire::{ErrorCode, PairLink, StatusReply};
 use crate::adapters::peer_authority::{JournalError, Known, Pairings, Saved};
-use crate::domain::models::{PairEnding, PairReceipt, PairStage, PairView};
+use crate::domain::models::{
+    PairConversation, PairEnding, PairReceipt, PairStage, PairView, PeerId,
+};
 use crate::domain::services::pairing::{
     AuthorityTuple, CeremonyId, Grant, GrantState, LedgerRefusal, PROVING_WINDOW_SECS, Phase,
     Proof, PublicKey, Role,
@@ -65,6 +67,14 @@ pub enum Command {
     /// (carried by the view that showed the words): an answer meant for an earlier
     /// comparison, or one that was already used, is dropped and counts for nothing.
     Yes {
+        /// The comparison's token.
+        decision: u64,
+    },
+    /// *The words match, and let my agent and this peer talk*: a *yes* that is also the
+    /// operator's explicit conversation opt-in for this peer (a distinct key on the words
+    /// card, `t`). Bound to the comparison exactly like a plain *yes*; a plain *yes* never
+    /// opts in.
+    YesTalk {
         /// The comparison's token.
         decision: u64,
     },
@@ -131,9 +141,35 @@ pub trait OwnerPort: Send + Sync + 'static {
     /// `Done` only when the owner acknowledges exactly this tuple; a pairing that was
     /// replaced or revoked first is refused, never acknowledged.
     fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff;
+    /// Record the operator's conversation consent for the pending grant of `ceremony` with
+    /// the peer holding `peer`'s endpoint key, in the daemon's tool-protected directory. The
+    /// daemon checks the grant in the journal and judges the directory; nothing is recorded
+    /// otherwise.
+    fn record_consent(&self, _ceremony: &CeremonyId, _peer: &PublicKey) -> Result<(), String> {
+        Err("this owner cannot record a consent".to_owned())
+    }
+    /// Whether the running daemon will let `peer`'s conversation messages through now, asked
+    /// after the pairing stands and carries the operator's consent. `None`: not known (an owner
+    /// that cannot be asked).
+    fn conversation_verdict(&self, _peer: &PeerId) -> Option<ConversationVerdict> {
+        None
+    }
     /// Whether the owner holds `tuple`'s ordinary route now: the query that tells a lost
     /// acknowledgement from a refusal.
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness;
+}
+
+/// What the running daemon says about letting a consented peer's messages through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConversationVerdict {
+    /// Its messages are let through (queued; the agent may send to it).
+    On,
+    /// Saved and on, with a condition the operator should know (their own rule holds the
+    /// peer's messages for them).
+    Limited(String),
+    /// Not on, and why (the profile turns it off or refuses the peer, the daemon needs a
+    /// restart).
+    NotOn(String),
 }
 
 /// The answer to a proof probe.
@@ -267,6 +303,8 @@ impl Session {
             view: tx,
             inbox,
             peer: None,
+            remote: None,
+            consent: None,
             saved: None,
             words: None,
             alias: None,
@@ -362,6 +400,11 @@ struct Worker {
     view: Arc<watch::Sender<PairView>>,
     inbox: mpsc::Receiver<Command>,
     peer: Option<String>,
+    /// The other side's key, once the words are on screen.
+    remote: Option<PublicKey>,
+    /// What recording the operator's `t` consent on this ceremony's grant came to, once this
+    /// side answered with it. The record is the grant's own: it ends with the grant.
+    consent: Option<Result<(), String>>,
     saved: Option<SavedCeremony>,
     words: Option<[&'static str; 3]>,
     alias: Option<String>,
@@ -425,6 +468,51 @@ impl Worker {
                 self.end(ending);
             }
         }
+        // A pairing that did not stand leaves no consent record behind (housekeeping: with
+        // no promoted grant it counted for nothing already).
+        if self.consent.is_some()
+            && let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard()
+        {
+            crate::adapters::peer_authority::sweep_consent(&self.env.workspace, &store);
+        }
+    }
+
+    /// Record the operator's conversation consent for this ceremony and this peer's exact key,
+    /// at this side's own *yes* and before the vote, in the daemon's tool-protected directory.
+    /// It counts only while this ceremony's grant is the promoted pairing.
+    fn record_consent(&mut self) {
+        self.consent = Some(match self.remote {
+            Some(remote) => self.env.owner.record_consent(&self.ceremony, &remote),
+            None => Err("the peer's key is not known yet".to_owned()),
+        });
+    }
+
+    /// What the receipt says about conversation, once the pairing stands: only what the
+    /// running daemon will actually do.
+    fn conversation_receipt(&self) -> Option<PairConversation> {
+        Some(match self.consent.as_ref()? {
+            Err(reason) => PairConversation::NotSaved {
+                reason: reason.clone(),
+            },
+            Ok(()) => {
+                let verdict = self
+                    .remote
+                    .and_then(|remote| PeerId::from_public_key(&remote.0).ok())
+                    .and_then(|peer| self.env.owner.conversation_verdict(&peer));
+                match verdict {
+                    Some(ConversationVerdict::On) => PairConversation::Allowed,
+                    Some(ConversationVerdict::Limited(reason)) => {
+                        PairConversation::Limited { reason }
+                    }
+                    Some(ConversationVerdict::NotOn(reason)) => PairConversation::NotOn { reason },
+                    None => PairConversation::Limited {
+                        reason: "the running daemon could not be asked whether it will let \
+                                 its messages through"
+                            .to_owned(),
+                    },
+                }
+            }
+        })
     }
 
     /// Claim the link. `Some(ending)` when it did not take; for an unreachable
@@ -576,6 +664,7 @@ impl Worker {
         };
         let alias = alias_for(&remote);
         self.peer = Some(alias.clone());
+        self.remote = Some(remote);
         if let Err(error) = self.journal.begin_pending_routed(
             self.ceremony,
             &alias,
@@ -636,9 +725,16 @@ impl Worker {
         let mut quiet_since = Instant::now();
         loop {
             match self.inbox.recv_timeout(POLL) {
-                Ok(Command::Yes { decision }) if !self.voted && self.decision == Some(decision) => {
+                Ok(command)
+                    if yes_of(command).is_some_and(|(decision, _)| {
+                        !self.voted && self.decision == Some(decision)
+                    }) =>
+                {
                     // One use: a second `Yes` for this comparison finds no token.
                     self.decision = None;
+                    if yes_of(command).is_some_and(|(_, talk)| talk) {
+                        self.record_consent();
+                    }
                     if let Some(saved) = &self.saved {
                         let transcript = saved.transcript;
                         match self.api.vote(&id, self.role, &self.env.key, &transcript) {
@@ -657,7 +753,7 @@ impl Worker {
                 }
                 // A decision for another comparison, or one already used, counts for
                 // nothing and is never replayed.
-                Ok(Command::Yes { .. }) => {}
+                Ok(Command::Yes { .. } | Command::YesTalk { .. }) => {}
                 Ok(command) if cancels(command, self.token) => {
                     self.set(PairStage::Cancelling);
                     return Concluded::Ended(self.cancel_request());
@@ -788,6 +884,7 @@ impl Worker {
                 peer_key: peer,
                 proved_relay: relay,
                 generation,
+                conversation: self.conversation_receipt(),
             })),
             Conclusion::NotSaved(ending) => self.end(ending),
             Conclusion::Withdrawn { detail, unresolved } => {
@@ -1211,6 +1308,15 @@ fn withdraw(journal: &Pairings, grant: &Grant, why: String) -> Conclusion {
 /// the only stray zero is a delayed leave of an earlier session, and its effect is to
 /// cancel a pairing that has not shown its words yet. That fails closed: nothing was
 /// voted, nothing is trusted, and the person simply pairs again.
+/// The comparison a *yes* answers, and whether it carries the conversation opt-in.
+fn yes_of(command: Command) -> Option<(u64, bool)> {
+    match command {
+        Command::Yes { decision } => Some((decision, false)),
+        Command::YesTalk { decision } => Some((decision, true)),
+        Command::No { .. } => None,
+    }
+}
+
 fn cancels(command: Command, token: u64) -> bool {
     command == Command::No { decision: token }
 }
@@ -1252,6 +1358,7 @@ mod tests {
     use ed25519_dalek::Signer as _;
 
     use super::*;
+    use crate::adapters::conversation::consent::ConsentStore;
     use crate::adapters::pair_client::testing::{key, status};
     use crate::adapters::peer_authority::PairJournal;
     use crate::domain::services::pairing::{Hex, Vote, vote_message};
@@ -1411,6 +1518,11 @@ mod tests {
         readiness: parking_lot::Mutex<Readiness>,
         /// What the owner says to the preflight compatibility check.
         preflight: parking_lot::Mutex<Result<(), String>>,
+        /// What the owner says about letting the peer's conversation through (`None`: it
+        /// cannot be asked).
+        verdict: Option<ConversationVerdict>,
+        /// What recording a consent answers (`None`: this owner cannot).
+        consent: Option<Result<(), String>>,
         /// Runs on each probe (a test's way to act while the probe is in flight).
         during: Box<dyn Fn() + Send + Sync>,
         /// Runs when the handoff is asked for, before the owner answers.
@@ -1428,6 +1540,8 @@ mod tests {
                 handoffs: parking_lot::Mutex::new(Vec::new()),
                 handoff: parking_lot::Mutex::new(HandOff::Done),
                 preflight: parking_lot::Mutex::new(Ok(())),
+                verdict: None,
+                consent: None,
                 readiness: parking_lot::Mutex::new(Readiness::Ready),
                 during: Box::new(|| {}),
                 before_handoff: Box::new(|| {}),
@@ -1476,6 +1590,14 @@ mod tests {
             self.handoffs.lock().push(tuple.clone());
             (self.before_handoff)();
             self.handoff.lock().clone()
+        }
+        fn conversation_verdict(&self, _peer: &PeerId) -> Option<ConversationVerdict> {
+            self.verdict.clone()
+        }
+        fn record_consent(&self, _ceremony: &CeremonyId, _peer: &PublicKey) -> Result<(), String> {
+            self.consent
+                .clone()
+                .unwrap_or_else(|| Err("this owner cannot record a consent".to_owned()))
         }
         fn ready(&self, _tuple: &AuthorityTuple) -> Readiness {
             (self.during_ready)();
@@ -2249,6 +2371,226 @@ mod tests {
         );
         assert!(
             !cancels(Command::Yes { decision: 13 }, 13),
+            "a yes is not a no"
+        );
+    }
+
+    /// A worker for the consent steps alone, in `dir`, that has seen `remote`'s words.
+    fn consent_worker(dir: &std::path::Path, owner: FakeOwner, remote: PublicKey) -> Worker {
+        let rendezvous = Rendezvous::new(
+            "https://127.0.0.1:9",
+            crate::adapters::pair_tls::TlsScope::Normal,
+            true,
+        )
+        .expect("origin");
+        let (view, _) = watch::channel(PairView {
+            issuer: true,
+            relay: String::new(),
+            peer: None,
+            stage: PairStage::Contacting,
+        });
+        Worker {
+            api: PairApi::new(rendezvous.clone()),
+            journal: Pairings::for_workspace(dir),
+            env: SessionEnv {
+                workspace: dir.to_path_buf(),
+                key: key(1),
+                rendezvous,
+                relay_url: RELAY.to_owned(),
+                owner: Arc::new(owner),
+            },
+            role: Role::Issuer,
+            ceremony: Hex([3_u8; 16]),
+            relay: String::new(),
+            view: Arc::new(view),
+            inbox: mpsc::channel().1,
+            peer: None,
+            remote: Some(remote),
+            consent: None,
+            saved: None,
+            words: None,
+            alias: None,
+            expires_in_secs: None,
+            voted: false,
+            link_issuer: None,
+            contribution: [0; 32],
+            decision: None,
+            token: 0,
+        }
+    }
+
+    fn peer_of(key_: &SigningKey) -> PeerId {
+        PeerId::from_public_key(&public_key(key_).0).expect("identity")
+    }
+
+    fn consent_of(dir: &std::path::Path, store: &ConsentStore) -> bool {
+        crate::adapters::peer_authority::talk_consent(dir, &peer_of(&key(5)), store)
+    }
+
+    /// Pair `provisional`'s peer to the end through `owner`.
+    fn promote(journal: &PairJournal, id: &CeremonyId) {
+        let proof = evidence(journal, id);
+        let owner = FakeOwner::new(vec![proved(proof, 4)]);
+        assert!(matches!(
+            conclude(journal, &owner, id, BUDGET, PAUSE),
+            Conclusion::Paired { .. }
+        ));
+    }
+
+    /// 26.7 AC6: consent is a record in the tool-protected conversation directory, keyed by the
+    /// workspace, the ceremony and the exact endpoint key. It counts only while the journal
+    /// holds the promoted grant of that same ceremony and key; the journal alone grants nothing.
+    #[test]
+    fn consent_counts_only_with_its_record_and_the_matching_promoted_grant() {
+        let root = tempfile::tempdir().expect("root");
+        let store = ConsentStore::at(root.path());
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let peer_key = public_key(&key(5));
+
+        // Pending: a record exists, no grant is authority yet.
+        store.record(dir.path(), &id, &peer_key).expect("recorded");
+        assert!(!consent_of(dir.path(), &store), "pending is not authority");
+        promote(&journal, &id);
+        assert!(consent_of(dir.path(), &store), "promoted with its record");
+
+        // Another workspace with the same ceremony and key has no record of its own.
+        let other = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(other.path());
+        promote(&journal, &id);
+        assert!(!consent_of(other.path(), &store));
+
+        // Promoted with a plain yes (no record): nothing, whatever the journal says.
+        let plain = tempfile::tempdir().expect("dir");
+        let plain_store = ConsentStore::at(tempfile::tempdir().expect("root").path());
+        let (journal, id) = provisional(plain.path());
+        promote(&journal, &id);
+        assert!(!consent_of(plain.path(), &plain_store));
+    }
+
+    /// A ceremony copied onto another peer's key does not match the key the record was made
+    /// for, and a revoke or a re-pair ends the consent with the grant, sweep or no sweep.
+    #[test]
+    fn a_copied_ceremony_a_revoke_and_a_plain_re_pair_each_leave_no_consent() {
+        let root = tempfile::tempdir().expect("root");
+        let store = ConsentStore::at(root.path());
+
+        // The record was made for key 5's ceremony; the journal names the same ceremony on
+        // key 6 (an edited journal).
+        let dir = tempfile::tempdir().expect("dir");
+        store
+            .record(dir.path(), &Hex([3_u8; 16]), &public_key(&key(6)))
+            .expect("a record for another peer's key");
+        let (journal, id) = provisional(dir.path());
+        promote(&journal, &id);
+        assert!(
+            !consent_of(dir.path(), &store),
+            "the key the record was made for differs"
+        );
+
+        // Revoked after the pairing stood: no consent without any cleanup, and the sweep
+        // then takes the record out.
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        store
+            .record(dir.path(), &id, &public_key(&key(5)))
+            .expect("recorded");
+        promote(&journal, &id);
+        assert!(consent_of(dir.path(), &store));
+        Pairings::for_workspace(dir.path())
+            .revoke("agent-x")
+            .expect("revoked");
+        assert!(!consent_of(dir.path(), &store), "ended with the grant");
+        crate::adapters::peer_authority::sweep_consent(dir.path(), &store);
+        assert!(!store.holds(dir.path(), &id, &public_key(&key(5))), "swept");
+
+        // Re-paired with a plain yes over a pairing that had consent: not inherited.
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        store
+            .record(dir.path(), &id, &public_key(&key(5)))
+            .expect("recorded");
+        promote(&journal, &id);
+        let second = Hex([4_u8; 16]);
+        journal
+            .begin_pending_routed(
+                second,
+                "agent-x",
+                public_key(&key(5)),
+                Some(RELAY.to_owned()),
+            )
+            .expect("second pending");
+        promote(&journal, &second);
+        assert!(
+            !consent_of(dir.path(), &store),
+            "the new ceremony has no record"
+        );
+    }
+
+    /// The consent a worker records, and what the receipt then says: only what the running
+    /// daemon will actually do, never "on" from a record alone; a consent the daemon could not
+    /// record is said so, and nothing is said for a plain yes.
+    #[test]
+    fn the_receipt_says_what_the_daemon_will_do_and_nothing_without_the_consent() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (_journal, _id) = provisional(dir.path());
+        for (verdict, expected) in [
+            (Some(ConversationVerdict::On), PairConversation::Allowed),
+            (
+                Some(ConversationVerdict::Limited("your rule holds it".into())),
+                PairConversation::Limited {
+                    reason: "your rule holds it".into(),
+                },
+            ),
+            (
+                Some(ConversationVerdict::NotOn("enabled = false".into())),
+                PairConversation::NotOn {
+                    reason: "enabled = false".into(),
+                },
+            ),
+        ] {
+            let mut owner = FakeOwner::new(Vec::new());
+            owner.verdict = verdict.clone();
+            owner.consent = Some(Ok(()));
+            let mut worker = consent_worker(dir.path(), owner, public_key(&key(5)));
+            assert_eq!(
+                worker.conversation_receipt(),
+                None,
+                "a plain yes says nothing"
+            );
+            worker.record_consent();
+            assert_eq!(worker.consent, Some(Ok(())));
+            assert_eq!(worker.conversation_receipt(), Some(expected), "{verdict:?}");
+        }
+        // An owner that cannot be asked is not "on".
+        let mut owner = FakeOwner::new(Vec::new());
+        owner.consent = Some(Ok(()));
+        let mut worker = consent_worker(dir.path(), owner, public_key(&key(5)));
+        worker.record_consent();
+        assert!(matches!(
+            worker.conversation_receipt(),
+            Some(PairConversation::Limited { .. })
+        ));
+        // A consent the daemon refused to record is said so, never "on".
+        let mut owner = FakeOwner::new(Vec::new());
+        owner.consent = Some(Err("a tool could write that directory".into()));
+        owner.verdict = Some(ConversationVerdict::On);
+        let mut worker = consent_worker(dir.path(), owner, public_key(&key(5)));
+        worker.record_consent();
+        assert!(matches!(
+            worker.conversation_receipt(),
+            Some(PairConversation::NotSaved { .. })
+        ));
+    }
+
+    /// Only the talk yes carries the consent, and both name their comparison.
+    #[test]
+    fn only_the_talk_yes_carries_the_consent_and_both_name_their_comparison() {
+        assert_eq!(yes_of(Command::Yes { decision: 7 }), Some((7, false)));
+        assert_eq!(yes_of(Command::YesTalk { decision: 7 }), Some((7, true)));
+        assert_eq!(yes_of(Command::No { decision: 7 }), None);
+        assert!(
+            !cancels(Command::YesTalk { decision: 7 }, 7),
             "a yes is not a no"
         );
     }

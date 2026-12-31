@@ -1169,6 +1169,11 @@ impl TransportOwner {
         }
     }
 
+    /// Whether this owner's transport carries the paired conversation (composed with it).
+    pub(crate) fn carries_conversation(&self) -> bool {
+        self.core.conversation.is_some()
+    }
+
     /// Bind the paired-conversation sender (Story 26.3). Only the daemon's conversation
     /// composition calls this, and only when the operator's policy enabled conversation;
     /// without it the owner refuses every conversation request.
@@ -1769,7 +1774,9 @@ impl OwnerCore {
             | PeerOwnerRequest::RemoveRoute { .. }
             | PeerOwnerRequest::EndProof { .. }
             | PeerOwnerRequest::FinishProof { .. }
-            | PeerOwnerRequest::Ready { .. } => &self.control,
+            | PeerOwnerRequest::Ready { .. }
+            | PeerOwnerRequest::RecordConsent { .. }
+            | PeerOwnerRequest::ConversationState { .. } => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
             // An observation that did not run says nothing about what is installed.
@@ -1787,6 +1794,22 @@ impl OwnerCore {
             };
         };
         match request {
+            // The daemon's own owner answers this with its policy in hand
+            // (`LazyPeerOwner`); a bare transport owner can only say whether it carries the
+            // conversation link at all.
+            PeerOwnerRequest::RecordConsent { .. } => PeerOwnerOutcome::Refused {
+                reason: "only the daemon's own owner records a consent".to_owned(),
+            },
+            PeerOwnerRequest::ConversationState { .. } => {
+                if self.conversation.is_some() {
+                    PeerOwnerOutcome::Done
+                } else {
+                    PeerOwnerOutcome::Rendered {
+                        text: CONVERSATION_NOT_COMPOSED.to_owned(),
+                        failed: true,
+                    }
+                }
+            }
             PeerOwnerRequest::Probe { alias } => self.probe(&alias).await,
             PeerOwnerRequest::PairProbe { tuple } => self.pair_probe(tuple).await,
             PeerOwnerRequest::Ping {
@@ -2632,6 +2655,12 @@ pub(crate) async fn record_key_mismatch(
     }
 }
 
+/// What the receipt says when a daemon's peer transport came up without conversation and keeps
+/// it so until it restarts.
+pub(crate) const CONVERSATION_NOT_COMPOSED: &str = "this daemon brought its peer transport up \
+    without conversation and does not compose it again: run `rustain daemon stop`, then \
+    `rustain daemon start`, once";
+
 /// Journal a revocation, then remove the peer. Durable-first.
 ///
 /// The removal is one locked journal transaction ([`Pairings::revoke`]): the target is
@@ -2676,7 +2705,13 @@ pub(crate) async fn revoke_peer(
         }
     }
     let journal = Pairings::for_workspace(workspace);
-    match journal.revoke(target) {
+    let revoked = journal.revoke(target);
+    // The consent records of the pairings that just ended go with them (housekeeping: with no
+    // promoted grant they count for nothing already).
+    if let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() {
+        peer_authority::sweep_consent(workspace, &store);
+    }
+    match revoked {
         Ok(RevokeOutcome::Removed {
             alias,
             peer,

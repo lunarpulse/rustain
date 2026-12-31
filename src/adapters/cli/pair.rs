@@ -58,6 +58,10 @@ pub fn lines_for(view: &PairView) -> Vec<String> {
             format!("Words:     {}", words.join("  ")),
             "Are the same three words on the other screen?   Type y if they match, n if they differ."
                 .to_owned(),
+            format!(
+                "Type t instead of y if they match and you also want your agent and {peer} to be \
+                 able to talk (recorded in this pairing; `rustain peer revoke` takes it back)."
+            ),
             "Compare in another channel (call or chat). Nothing is trusted until both say y."
                 .to_owned(),
         ],
@@ -173,15 +177,21 @@ mod live {
     }
 
     /// The operator's answer to the comparison on screen, typed or replayed.
-    fn vote(session: &Session, stage: &PairStage, yes: bool) {
+    fn vote(session: &Session, stage: &PairStage, yes: bool, talk: bool) {
         match stage {
             PairStage::Comparing {
                 voted: false,
                 decision,
                 ..
             } if yes => {
-                session.send(Command::Yes {
-                    decision: *decision,
+                session.send(if talk {
+                    Command::YesTalk {
+                        decision: *decision,
+                    }
+                } else {
+                    Command::Yes {
+                        decision: *decision,
+                    }
                 });
             }
             PairStage::Comparing { decision, .. } if !yes => {
@@ -252,8 +262,9 @@ mod live {
                     let answer = line.trim().to_lowercase();
                     if live && matches!(view.stage, PairStage::Comparing { .. }) {
                         match answer.as_str() {
-                            "y" | "yes" => vote(&session, &view.stage, true),
-                            "n" | "no" => vote(&session, &view.stage, false),
+                            "y" | "yes" => vote(&session, &view.stage, true, false),
+                            "t" | "talk" => vote(&session, &view.stage, true, true),
+                            "n" | "no" => vote(&session, &view.stage, false, false),
                             _ => {}
                         }
                     }
@@ -271,7 +282,7 @@ mod live {
                     if let Some(answer) = answered {
                         println!("REPLAY: the script answered {}.", answer.name());
                         let _ = std::io::stdout().flush();
-                        vote(&session, &view.stage, answer == Answer::Yes);
+                        vote(&session, &view.stage, answer == Answer::Yes, false);
                     }
                 }
             }

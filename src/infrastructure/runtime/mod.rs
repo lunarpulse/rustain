@@ -13,6 +13,8 @@ pub(crate) mod attach_interrupt;
 mod attach_keys_split_tests;
 #[cfg(unix)]
 pub mod attach_loop;
+#[cfg(unix)]
+mod attach_pair;
 #[cfg(all(test, unix))]
 mod attach_room_tests;
 #[cfg(all(test, unix))]

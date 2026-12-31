@@ -32,6 +32,11 @@ can_interrupt = false # true: this peer's interrupt stops the exact running step
 agent_sends = false   # local agent's permission to send to this peer, default false
 ```
 
+You do not have to write this by hand: answering the words of a pairing with `t` instead of `y`
+records, in that pairing's own record, that your agent and that one peer may talk; see
+`docs/relay-pairing.md`, "Conversation consent at pairing". A rule you write here for the same
+peer wins over it, and it changes nothing for any other peer.
+
 Use the peer ID, not its alias, for the policy key. `allow` permits automatic
 queueing. `can_interrupt = true` lets that paired peer's `interrupt` message stop
 the step that was running when it arrived (it is independent of `accept`, and a

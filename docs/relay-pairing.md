@@ -166,6 +166,42 @@ still need the receiver's consent. A fresh relay admission proves the pair is
 A probe answered over an already-warm relay session proves that traffic passed
 through that relay, not that the relay read its roster again.
 
+## Conversation consent at pairing
+
+Paired conversation is off by default (`docs/daemon.md`, "Paired conversation policy"). To turn
+it on for the peer you are pairing with, without editing a profile, answer the words with `t`
+instead of `y`: type `t` on the server, press `t` on the control centre (the card says so).
+`t` means "the words match, and my agent and this peer may talk". It replaces the `y`, so the
+journey takes no extra act, and a plain `y` never gives the consent. There is no other way to
+give it: no flag, no slash command, no file to write.
+
+The consent is recorded **in the pairing's own record** in the peer authority store of this
+workspace, on the grant of that very ceremony, before the vote is sent. It is therefore:
+
+- **per workspace and per ceremony:** another workspace's pairing with the same peer says
+  nothing here, and a later pairing with the same peer starts without it;
+- **committed only with the pairing:** it counts once that pairing stands; a decline, an
+  expiry or a failed probe ends the grant and the consent with it;
+- **ended by whatever ends the pairing:** `peer revoke`, or a newer pairing that replaces it,
+  with no separate cleanup that could be left undone;
+- **out of reach of the agent's tools:** it lives where the pairing authority lives, not in a
+  file beside the profile.
+
+What it grants is what the profile would grant with `accept = "allow"` and `agent_sends = true`
+for that one peer, and never `can_interrupt`. It changes nothing for any other peer: with the
+profile silent about `enabled`, only a peer whose own pairing carries the consent is let in, and
+every other peer, including one the profile lists, is refused as if conversation were off. A rule
+the profile lists for the consenting peer wins (a `hold` stays a hold, a `refuse` stays a
+refusal), and an explicit `enabled = false` keeps conversation off for everyone.
+
+The receipt says only what the running daemon will do. `on, as you asked` means the daemon will
+let that peer's messages through. Otherwise it says why: the profile sets `enabled = false` or
+refuses the peer, the profile's own rule holds its messages for you, or this daemon brought its
+peer transport up without conversation and needs one restart (`rustain daemon stop`, then
+`rustain daemon start`). A first pairing on a fresh daemon composes conversation at once. A
+client that offers `t` to a daemon of an older protocol is refused at the handshake (protocol
+30), not silently answered with a plain yes.
+
 ## Probing and pinging a paired peer
 
 `rustain peer probe <alias>` sends one fixed, content-free challenge and reports

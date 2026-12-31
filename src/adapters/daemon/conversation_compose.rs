@@ -111,7 +111,7 @@ pub(super) fn compose(
             deps.server.queue_writer_notice(notice);
         }
     }
-    if !loaded.policy.enabled() {
+    if !loaded.policy.composes() {
         return None;
     }
     let root = match conversation_root(&deps.server, workspace, deps.attempts_dir.clone()) {

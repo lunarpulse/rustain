@@ -142,7 +142,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// decoded. Local IPC only. The peer wire gains the room profile 8 operations `spend`, `limit`,
 /// `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`, which an older build
 /// refuses as unknown.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// v30 (Story 26.7): `PairAction::VoteTalk`, the words-card answer that means "the words match
+/// and my agent and this peer may talk", and `PeerOwnerRequest::ConversationState`. A v29 peer
+/// on either side cannot decode them; the exact-match version makes a client that offers the
+/// answer to an older daemon fail at the handshake with a clear refusal, never silently take
+/// it for a plain yes. Local IPC only.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -1252,6 +1258,15 @@ pub enum PairAction {
         #[serde(default)]
         decision: u64,
     },
+    /// *The words match, and let my agent and this peer talk*: a `Vote { yes: true }` that is
+    /// also the writer's explicit conversation consent (the `t` key of the words card),
+    /// recorded in this ceremony's own pairing record. Names the comparison like any yes. The
+    /// one way to give the consent; a daemon of an older protocol cannot decode it, which is
+    /// why the protocol version moved to 30.
+    VoteTalk {
+        #[serde(default)]
+        decision: u64,
+    },
     /// Report the current state again (a surface that just attached or resumed).
     Sync,
 }
@@ -1311,6 +1326,22 @@ pub enum PeerOwnerRequest {
     Ready {
         /// The tuple asked about.
         tuple: AuthorityTuple,
+    },
+    /// Record the operator's conversation consent for the **pending** grant of `ceremony`
+    /// whose peer endpoint key is `peer` (both hex), in the daemon's tool-protected
+    /// conversation directory, before the local yes is sent. `Done`: it is recorded. `Refused`:
+    /// it is not, and why (no such pending grant, or a directory a tool could write). The
+    /// daemon checks both against the journal; nothing here names a path.
+    RecordConsent { ceremony: String, peer: String },
+    /// Whether this daemon will let `peer`'s conversation messages through, asked once a
+    /// pairing that carries the operator's consent stands, so the receipt says only what is
+    /// true. `Done`: it will. `Rendered { failed: false }`: it will, with the condition in the
+    /// text. `Rendered { failed: true }`: it will not, and the text says why (the profile turns
+    /// conversation off or refuses the peer, the daemon needs a restart). Brings nothing up and
+    /// changes nothing.
+    ConversationState {
+        /// The peer (its peer id) whose consent was just recorded.
+        peer: String,
     },
     /// One paired-conversation message (Story 26.3). The text rides this local
     /// socket to the owner and nowhere else; every answer about it is body-free.

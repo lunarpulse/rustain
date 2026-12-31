@@ -9,6 +9,13 @@
 //! when it finds one it says so in a fixed notice that carries none of its text.
 //! A policy that cannot be parsed is disabled, never partly applied.
 //!
+//! One operator decision sits beside the profile: the `t` answer at a pairing's words. It is
+//! recorded in that pairing's own record in the peer authority store (never a file a tool could
+//! write) and says only that this workspace's agent and that one peer may talk. It adds a rule
+//! for that peer when the profile does not list it, and lets conversation compose where the
+//! profile says nothing about `enabled`; it changes nothing for any other peer, and an explicit
+//! `enabled = false` always wins.
+//!
 //! ```toml
 //! [tools.config.conversation]
 //! enabled = true            # default false: nothing is received
@@ -60,9 +67,62 @@ pub struct PolicyError(String);
 #[derive(Clone, Debug, Default)]
 pub struct ConversationPolicy {
     enabled: bool,
+    /// What the profile wrote for `enabled`, if it wrote anything: an explicit value is the
+    /// operator's own decision and a pairing opt-in never overrides it.
+    profile_enabled: Option<bool>,
     peers: HashMap<PeerId, PeerRule>,
+    /// The operator's conversation consent, asked of the pairing record at every lookup.
+    consent: Option<Consent>,
     peer_wakes: Option<usize>,
     session_wakes: Option<usize>,
+}
+
+/// Where the operator's per-pairing conversation consent is read from: the tool-protected
+/// consent record, matched to the promoted grant of the journal. Asked afresh at each lookup, so
+/// a revoke or a re-pair is seen at once and nothing is cached.
+#[derive(Clone)]
+pub struct Consent {
+    peer: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+    exists: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for Consent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Consent")
+    }
+}
+
+impl Consent {
+    /// The consent recorded in `workspace`'s pairings.
+    #[must_use]
+    pub fn of_workspace(workspace: &Path) -> Self {
+        let for_peer = workspace.to_path_buf();
+        let any = workspace.to_path_buf();
+        Self {
+            peer: std::sync::Arc::new(move |peer| {
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_consent(&for_peer, peer, &store)
+                })
+            }),
+            exists: std::sync::Arc::new(move || {
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_consent_exists(&any, &store)
+                })
+            }),
+        }
+    }
+
+    /// Consent from two functions (a test's).
+    #[must_use]
+    pub fn from_fns(
+        peer: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+        exists: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            peer: std::sync::Arc::new(peer),
+            exists: std::sync::Arc::new(exists),
+        }
+    }
 }
 
 /// The policy and the notices the operator should see about how it was loaded.
@@ -81,6 +141,16 @@ pub const WORKSPACE_POLICY_IGNORED: &str = "A workspace file tries to set conver
 /// Fixed text: the profile permits interrupt for at least one peer, so such a peer's
 /// interrupt stops the exact running step it arrived in. It names no peer, alias or path.
 pub const INTERRUPT_PERMITTED: &str = "A profile sets can_interrupt for a peer. That peer's interrupt now stops the exact running step it arrives in, if the peer is paired and its rule is not refuse; without that permission an interrupt is refused and the step finishes.";
+
+/// What the `t` answer grants: automatic queueing from that peer and the agent's permission to
+/// send to it. Never the interrupt.
+fn consent_rule() -> PeerRule {
+    PeerRule {
+        accept: Accept::Allow,
+        can_interrupt: false,
+        agent_sends: true,
+    }
+}
 
 fn bad(what: &str) -> PolicyError {
     PolicyError(what.to_owned())
@@ -121,12 +191,15 @@ impl ConversationPolicy {
         }) {
             return Err(bad(&format!("unknown key {unknown}")));
         }
-        let enabled = match table.get("enabled") {
-            None => false,
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| bad("enabled must be true or false"))?,
+        let profile_enabled = match table.get("enabled") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| bad("enabled must be true or false"))?,
+            ),
         };
+        let enabled = profile_enabled == Some(true);
         let mut peers = HashMap::new();
         if let Some(listed) = table.get("peers") {
             let listed = listed
@@ -175,7 +248,9 @@ impl ConversationPolicy {
         }
         Ok(Self {
             enabled,
+            profile_enabled,
             peers,
+            consent: None,
             peer_wakes: count(table, "peer_wakes")?,
             session_wakes: count(table, "session_wakes")?,
         })
@@ -209,11 +284,13 @@ impl ConversationPolicy {
     ) -> LoadedPolicy {
         let mut notices = Vec::new();
         let mut valid = true;
-        let policy = Self::from_selection(selection).unwrap_or_else(|error| {
-            notices.push(error.to_string());
-            valid = false;
-            Self::disabled()
-        });
+        let policy = Self::from_selection(selection)
+            .map(|policy| policy.with_consent(Consent::of_workspace(workspace)))
+            .unwrap_or_else(|error| {
+                notices.push(error.to_string());
+                valid = false;
+                Self::disabled()
+            });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
@@ -232,11 +309,13 @@ impl ConversationPolicy {
     pub fn load(profile: &ResolvedProfile, workspace: &Path) -> LoadedPolicy {
         let mut notices = Vec::new();
         let mut valid = true;
-        let policy = Self::from_profile(profile).unwrap_or_else(|error| {
-            notices.push(error.to_string());
-            valid = false;
-            Self::disabled()
-        });
+        let policy = Self::from_profile(profile)
+            .map(|policy| policy.with_consent(Consent::of_workspace(workspace)))
+            .unwrap_or_else(|error| {
+                notices.push(error.to_string());
+                valid = false;
+                Self::disabled()
+            });
         if workspace_attempts_policy(workspace) {
             notices.push(WORKSPACE_POLICY_IGNORED.to_owned());
         }
@@ -253,12 +332,65 @@ impl ConversationPolicy {
         self.enabled
     }
 
-    /// The operator's rule for `peer`: hold with no interrupt unless listed.
-    /// `None` when conversation is off.
+    /// The operator's rule for `peer`: hold with no interrupt unless listed. `None` when
+    /// conversation is off for that peer.
+    ///
+    /// With `enabled = true` in the profile every peer has a rule (its listed one, else the
+    /// one its pairing's `t` consent grants, else hold). With `enabled` unwritten, only a peer
+    /// whose own pairing carries the consent has a rule, and the profile's rule for it, if any,
+    /// still wins; every other peer is refused as if conversation were off, and a dormant rule
+    /// the profile lists for one of them stays dormant. `enabled = false` is off for all.
     #[must_use]
     pub fn rule(&self, peer: &PeerId) -> Option<PeerRule> {
+        if self.profile_enabled == Some(false) {
+            return None;
+        }
+        let listed = self.peers.get(peer).copied();
+        let consented = self
+            .consent
+            .as_ref()
+            .is_some_and(|consent| (consent.peer)(peer));
+        match (self.enabled, consented) {
+            (true, _) => Some(
+                listed
+                    .or_else(|| consented.then(consent_rule))
+                    .unwrap_or_default(),
+            ),
+            (false, true) => Some(listed.unwrap_or_else(consent_rule)),
+            (false, false) => None,
+        }
+    }
+
+    /// Whether conversation should be composed at all: the profile enables it, or, with the
+    /// profile silent, a pairing of this workspace carries the operator's consent. This is the
+    /// machinery, not a permission: [`Self::rule`] decides, peer by peer.
+    #[must_use]
+    pub fn composes(&self) -> bool {
         self.enabled
-            .then(|| self.peers.get(peer).copied().unwrap_or_default())
+            || (self.profile_enabled.is_none()
+                && self
+                    .consent
+                    .as_ref()
+                    .is_some_and(|consent| (consent.exists)()))
+    }
+
+    /// What the profile wrote for `enabled`, if anything.
+    #[must_use]
+    pub fn profile_enabled(&self) -> Option<bool> {
+        self.profile_enabled
+    }
+
+    /// The rule the profile itself lists for `peer`.
+    #[must_use]
+    pub fn listed_rule(&self, peer: &PeerId) -> Option<PeerRule> {
+        self.peers.get(peer).copied()
+    }
+
+    /// Put the operator's conversation consent under this policy.
+    #[must_use]
+    pub fn with_consent(mut self, consent: Consent) -> Self {
+        self.consent = Some(consent);
+        self
     }
 
     /// The mailbox verdict inputs for one arrival, or `None` when it must be
@@ -484,5 +616,91 @@ mod tests {
         assert_eq!((limits.peer_wakes, limits.session_wakes), (2, 3));
         let default = ConversationPolicy::disabled().limits();
         assert_eq!((default.peer_wakes, default.session_wakes), (5, 20));
+    }
+
+    fn consenting(peers: &[PeerId], exists: bool) -> Consent {
+        let peers: Vec<PeerId> = peers.to_vec();
+        Consent::from_fns(move |peer| peers.contains(peer), move || exists)
+    }
+
+    /// 26.7 AC6: consent for one peer changes nothing for any other. With the profile silent
+    /// the consenting peer is allowed, an unconsenting peer is refused as if conversation were
+    /// off, and a rule the profile lists for it stays dormant.
+    #[test]
+    fn consent_for_one_peer_switches_nothing_on_for_another() {
+        let off = parse("").unwrap().with_consent(consenting(&[], false));
+        assert!(
+            !off.composes() && off.rule(&peer(1)).is_none(),
+            "no consent: as today"
+        );
+
+        let dormant = format!(
+            "[tools.config.conversation.peers.{}]\naccept = \"allow\"\ncan_interrupt = true\n\
+             agent_sends = true\n",
+            peer(2).as_str()
+        );
+        let on = parse(&dormant)
+            .unwrap()
+            .with_consent(consenting(&[peer(1)], true));
+        assert!(
+            on.composes(),
+            "the machinery exists for the consenting pairing"
+        );
+        let rule = on.rule(&peer(1)).unwrap();
+        assert_eq!((rule.accept, rule.agent_sends), (Accept::Allow, true));
+        assert!(!rule.can_interrupt, "consent never grants the interrupt");
+        assert!(on.ingest_policy(&peer(1)).unwrap().allow_unsolicited);
+        assert!(
+            on.rule(&peer(2)).is_none(),
+            "another peer is refused, its dormant rule too"
+        );
+        assert!(on.ingest_policy(&peer(2)).is_none());
+        assert!(!on.can_interrupt(&PrincipalKey::Peer(peer(2))));
+        assert!(on.rule(&peer(3)).is_none());
+    }
+
+    /// 26.7 AC6: a rule the operator wrote for the peer wins over consent, and an explicit
+    /// `enabled = false` keeps conversation off.
+    #[test]
+    fn a_hand_written_rule_and_an_explicit_off_win_over_the_consent() {
+        let written = format!(
+            "[tools.config.conversation]\nenabled = true\n\
+             [tools.config.conversation.peers.{}]\naccept = \"refuse\"\n\
+             [tools.config.conversation.peers.{}]\naccept = \"hold\"\ncan_interrupt = true\n",
+            peer(1).as_str(),
+            peer(2).as_str()
+        );
+        let policy = parse(&written)
+            .unwrap()
+            .with_consent(consenting(&[peer(1), peer(2)], true));
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Refuse);
+        assert!(policy.ingest_policy(&peer(1)).is_none(), "still refused");
+        let held = policy.rule(&peer(2)).unwrap();
+        assert_eq!(held.accept, Accept::Hold);
+        assert!(!held.agent_sends, "the hand-written rule is the whole rule");
+        // A peer the profile does not list, under `enabled = true`, takes its consent.
+        assert_eq!(policy.rule(&peer(3)).unwrap().accept, Accept::Hold);
+
+        let off = parse("[tools.config.conversation]\nenabled = false\n")
+            .unwrap()
+            .with_consent(consenting(&[peer(1)], true));
+        assert!(!off.composes() && off.rule(&peer(1)).is_none());
+    }
+
+    /// 26.7 AC6: consent is asked of the pairing record at every lookup, so ending the pairing
+    /// ends it on a running policy.
+    #[test]
+    fn consent_withdrawn_after_load_acts_on_the_running_policy() {
+        let given = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = given.clone();
+        let policy = parse("[tools.config.conversation]\nenabled = true\n")
+            .unwrap()
+            .with_consent(Consent::from_fns(
+                move |_| seen.load(std::sync::atomic::Ordering::SeqCst),
+                || true,
+            ));
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Allow);
+        given.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Hold);
     }
 }
