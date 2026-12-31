@@ -51,13 +51,25 @@ pub fn too_small(state: &TuiState) -> bool {
     state.terminal_width < 60 || state.terminal_height < 16
 }
 
-/// The local editor of the agent window on top owns every key and paste.
+/// The instruction editor of the agent window on top owns every key and paste.
 #[cfg(feature = "local-engage")]
-fn local_engagement_owns_input(state: &TuiState, host: Host) -> bool {
-    host == Host::Local
-        && state.pending_leader.is_none()
+fn local_engagement_owns_input(state: &TuiState) -> bool {
+    state.pending_leader.is_none()
         && crate::adapters::tui::agent_window::is_top(state)
         && crate::adapters::tui::agent_engagement::editing(state)
+}
+
+/// What the editor's action is to the host: the standalone host runs it; the attached host holds
+/// no registry, so a send becomes one request to the daemon and nothing else leaves it.
+#[cfg(feature = "local-engage")]
+fn engagement_effect(state: &mut TuiState, host: Host, action: InputAction) -> RouteEffect {
+    match host {
+        Host::Local => RouteEffect::Action(action),
+        Host::Attached => {
+            crate::adapters::tui::attached_agent::take(state, action);
+            RouteEffect::Consumed
+        }
+    }
 }
 
 /// The agent window on top shields a parked private draft: only its way back acts.
@@ -75,11 +87,11 @@ pub fn blocks_paste(state: &TuiState) -> bool {
 /// Borrowed text goes to the current editable owner, never its covered composer.
 pub fn paste(state: &mut TuiState, text: &str, host: Host) -> Option<InputAction> {
     #[cfg(feature = "local-engage")]
-    if host == Host::Local && (too_small(state) || !local_engagement_owns_input(state, host)) {
+    if too_small(state) || !local_engagement_owns_input(state) {
         crate::adapters::tui::agent_engagement::disarm(state);
     }
     #[cfg(feature = "local-engage")]
-    if host == Host::Local && local_engagement_shielded(state) {
+    if local_engagement_shielded(state) {
         return Some(InputAction::Consumed);
     }
     if too_small(state)
@@ -92,7 +104,7 @@ pub fn paste(state: &mut TuiState, text: &str, host: Host) -> Option<InputAction
         return Some(InputAction::Consumed);
     }
     #[cfg(feature = "local-engage")]
-    if local_engagement_owns_input(state, host) {
+    if local_engagement_owns_input(state) {
         return app::try_with_card_focus_reconcile(state, |state| {
             crate::adapters::tui::agent_engagement::paste(state, text);
             Some(InputAction::Consumed)
@@ -110,12 +122,12 @@ pub fn route(
     facts: &LogFacts,
 ) -> Option<RouteEffect> {
     #[cfg(feature = "local-engage")]
-    if host == Host::Local {
+    {
         let system = matches!(
             event,
             DomainInputEvent::Resize(..) | DomainInputEvent::FocusLost
         );
-        if system || too_small(state) || !local_engagement_owns_input(state, host) {
+        if system || too_small(state) || !local_engagement_owns_input(state) {
             crate::adapters::tui::agent_engagement::disarm(state);
         }
     }
@@ -130,15 +142,16 @@ pub fn route(
     }
     let key = Key::from_domain(event).unwrap_or(Key::Other);
     #[cfg(feature = "local-engage")]
-    if host == Host::Local && local_engagement_shielded(state) {
+    if local_engagement_shielded(state) {
         return Some(if key == Key::Esc {
-            RouteEffect::Action(crate::adapters::tui::agent_window::on_key(state, key, host))
+            let action = crate::adapters::tui::agent_window::on_key(state, key, host);
+            engagement_effect(state, host, action)
         } else {
             RouteEffect::Consumed
         });
     }
     #[cfg(feature = "local-engage")]
-    if local_engagement_owns_input(state, host) {
+    if local_engagement_owns_input(state) {
         if let DomainInputEvent::Paste(text) = event {
             crate::adapters::tui::agent_engagement::paste(state, text);
             return Some(RouteEffect::Consumed);
@@ -148,7 +161,7 @@ pub fn route(
             if key == Key::Esc {
                 crate::adapters::tui::agent_engagement::disarm(state);
             }
-            return Some(RouteEffect::Action(action));
+            return Some(engagement_effect(state, host, action));
         }
     }
     #[cfg(feature = "session-visit")]
@@ -422,9 +435,16 @@ pub fn route(
             crate::adapters::tui::artifact_window::on_key(state, key, host),
         ),
         Surface::ArtifactWindow => RouteEffect::Consumed,
-        // The agent and task windows are local: an attached host never opens one.
+        // The task window is local: an attached host never opens one. The agent window is the
+        // standalone host's own, and the attached host's where it holds the instruction editor
+        // (a local child of the daemon): state-only there, a send is queued for the daemon.
         Surface::AgentWindow if host == Host::Local => {
             RouteEffect::Action(crate::adapters::tui::agent_window::on_key(state, key, host))
+        }
+        #[cfg(feature = "local-engage")]
+        Surface::AgentWindow => {
+            let action = crate::adapters::tui::agent_window::on_key(state, key, host);
+            engagement_effect(state, host, action)
         }
         #[cfg(feature = "session-visit")]
         Surface::SessionVisit if host == Host::Local => RouteEffect::Action(
@@ -465,9 +485,9 @@ pub fn route(
         Surface::Tour if host == Host::Local => {
             RouteEffect::Action(crate::adapters::tui::tour::on_key(state, key, host))
         }
-        Surface::AgentWindow | Surface::TaskWindow | Surface::History | Surface::Tour => {
-            RouteEffect::Consumed
-        }
+        #[cfg(not(feature = "local-engage"))]
+        Surface::AgentWindow => RouteEffect::Consumed,
+        Surface::TaskWindow | Surface::History | Surface::Tour => RouteEffect::Consumed,
         Surface::Decision => match decision_queue::handle_domain_event(state, event, facts, host) {
             Some(PaneOutcome::Effect(effect)) if host == Host::Attached => {
                 RouteEffect::Decision(effect)

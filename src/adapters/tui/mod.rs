@@ -5,6 +5,8 @@ pub mod agent_engagement;
 pub mod agent_window;
 pub mod app;
 pub mod artifact_window;
+#[cfg(feature = "local-engage")]
+pub mod attached_agent;
 pub mod attached_roster;
 pub mod block_viewer;
 pub mod clipboard;

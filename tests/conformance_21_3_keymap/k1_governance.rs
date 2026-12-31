@@ -641,9 +641,11 @@ fn the_feature_build_keeps_the_engage_rows_in_the_registry() {
         resolve(cx, Host::Local, &[Key::Ctrl('x')]),
         Resolved::Pending
     ));
+    // Story 26.5 (protocol 30): the attached host holds the editor for a local child of the
+    // daemon, so its rows resolve there too.
     assert!(matches!(
         resolve(cx, Host::Attached, &[Key::Enter]),
-        Resolved::Miss
+        Resolved::Hit(_)
     ));
 }
 

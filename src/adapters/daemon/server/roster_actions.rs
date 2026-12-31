@@ -55,7 +55,7 @@ impl AttachServer {
     }
 
     /// The mode and tier connection `conn_id` was registered with, if it still is.
-    async fn conn_standing(&self, conn_id: u64) -> Option<(AttachMode, ConnectionTier)> {
+    pub(super) async fn conn_standing(&self, conn_id: u64) -> Option<(AttachMode, ConnectionTier)> {
         let reg = self.registry.lock().await;
         reg.conns
             .iter()

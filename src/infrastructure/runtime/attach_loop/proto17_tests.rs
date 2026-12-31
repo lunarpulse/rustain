@@ -112,7 +112,7 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
         30,
-        "this build declares 30 in its Attach (26.7: the t answer at a pairing's words, shared with 26.5's roster frames; 28.6 was 29)"
+        "this build declares 30 in its Attach (26.7: the t answer at a pairing's words; 26.5: instruct a child; 28.6 was 29)"
     );
 }
 

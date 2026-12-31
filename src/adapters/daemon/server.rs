@@ -57,6 +57,7 @@ use crate::infrastructure::runtime::event_bus::{RawEvent, RawEventKind};
 mod agent_roster;
 mod assistant_turn;
 mod roster_actions;
+mod roster_instruct;
 mod roster_projection;
 use assistant_turn::{AssistantTurnBuffer, PendingChannelReply};
 mod channel_link;
@@ -638,6 +639,7 @@ impl TeamSendTestHooks {
             | DaemonFrame::ShareResult { .. }
             | DaemonFrame::Roster { .. }
             | DaemonFrame::RosterResult { .. }
+            | DaemonFrame::InstructResult { .. }
             | DaemonFrame::ShareReader { .. }
             | DaemonFrame::PairState { .. }
             | DaemonFrame::PairNotice { .. }
@@ -4620,6 +4622,15 @@ impl AttachServer {
             }
             ClientFrame::Roster { request, action } => {
                 self.roster_frame(conn_id, request, action).await;
+            }
+            ClientFrame::InstructChild {
+                request,
+                correlation,
+                agent_id,
+                text,
+            } => {
+                self.instruct_frame(conn_id, request, correlation, agent_id, text)
+                    .await;
             }
             ClientFrame::PeerOwner { request } => {
                 // The connection loop serves these (it knows who attached and keeps

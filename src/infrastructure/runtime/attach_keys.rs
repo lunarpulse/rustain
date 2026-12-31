@@ -494,6 +494,7 @@ async fn route_attached_key(ctx: &mut KeyCtx<'_>, key: KeyEvent) -> KeyFlow {
     if invalid_decision_key(ctx.state, key)
         || crate::adapters::tui::thread_inspector::ignores_raw_key(ctx.state, &key)
         || crate::adapters::tui::mission_control::keys::ignores_raw_key(ctx.state, &key)
+        || crate::adapters::tui::agent_window::ignores_raw_key(ctx.state, &key)
     {
         return KeyFlow::Continue;
     }
