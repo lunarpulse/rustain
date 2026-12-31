@@ -317,8 +317,8 @@ mod a2a_conformance {
         let main = include_str!("../../main.rs");
         let declared: Vec<&str> = main
             .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("mod ") || line.starts_with("pub mod "))
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .filter(|line| line.split_whitespace().any(|word| word == "mod"))
             .collect();
         assert!(declared.is_empty(), "src/main.rs declares {declared:?}");
     }
@@ -326,7 +326,7 @@ mod a2a_conformance {
     struct CiInvocation {
         features: std::collections::BTreeSet<String>,
         no_default_features: bool,
-        /// `None` = `--tests`; otherwise the `--test` names (empty for `--lib`).
+        /// `None` = `--tests` or `--all-targets`; otherwise the `--test` names (empty for `--lib`).
         targets: Option<std::collections::BTreeSet<String>>,
     }
 
@@ -384,7 +384,7 @@ mod a2a_conformance {
                         );
                     } else if word == "--no-default-features" {
                         invocation.no_default_features = true;
-                    } else if word == "--tests" {
+                    } else if word == "--tests" || word == "--all-targets" {
                         invocation.targets = None;
                     } else if word == "--test" {
                         index += 1;

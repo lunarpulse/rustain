@@ -71,7 +71,13 @@ walls! {
 }
 
 /// The `rustain` library this binary links: Cargo names it when asked for the same build.
+/// A different profile, target or target directory is refused, not tested instead.
 fn linked_library() -> PathBuf {
+    let deps = std::env::current_exe()
+        .expect("this binary's path")
+        .parent()
+        .expect("deps directory")
+        .to_path_buf();
     let features: Vec<&str> = rustain::infrastructure::build_info::features()
         .iter()
         .filter(|feature| feature.built)
@@ -99,6 +105,8 @@ fn linked_library() -> PathBuf {
             "--no-run",
         ])
         .args(["--message-format=json", "--features", &features.join(",")])
+        .args((!cfg!(feature = "default")).then_some("--no-default-features"))
+        .args((!cfg!(debug_assertions)).then_some("--release"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("cargo runs");
@@ -107,7 +115,7 @@ fn linked_library() -> PathBuf {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout)
+    let library = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|message| {
@@ -118,7 +126,13 @@ fn linked_library() -> PathBuf {
         .flat_map(|message| message["filenames"].as_array().cloned().unwrap_or_default())
         .filter_map(|file| file.as_str().map(PathBuf::from))
         .find(|file| file.extension().is_some_and(|ext| ext == "rlib"))
-        .expect("cargo reports the rustain library")
+        .expect("cargo reports the rustain library");
+    assert_eq!(
+        library.parent(),
+        Some(deps.as_path()),
+        "the walls must check the library this test binary links"
+    );
+    library
 }
 
 /// A diagnostic without what moves when unrelated code does: the gutter, positions inside
@@ -147,10 +161,12 @@ fn essence(diagnostic: &str) -> Vec<String> {
 #[test]
 fn compile_time_type_walls() {
     let library = linked_library();
+    // Another compiler than the library's fails every case (E0514), so a wrong one is loud.
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let scratch = tempfile::tempdir().expect("scratch directory");
     let mut broken = Vec::new();
     for case in WALLS.iter().filter_map(|(_, compile_fail)| *compile_fail) {
-        let out = Command::new("rustc")
+        let out = Command::new(&rustc)
             .args([
                 "--edition",
                 "2024",

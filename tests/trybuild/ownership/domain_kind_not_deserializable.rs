@@ -10,7 +10,7 @@ trait AmbiguousIfDeserialize<Marker> {
 }
 
 impl<T: ?Sized> AmbiguousIfDeserialize<()> for T {}
-impl<T: ?Sized + DeserializeOwned> AmbiguousIfDeserialize<u8> for T {}
+impl<T: DeserializeOwned> AmbiguousIfDeserialize<u8> for T {}
 
 pub fn main() {
     // With no `Deserialize` impl, `Marker` resolves uniquely to `()`. Re-adding

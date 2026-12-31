@@ -474,7 +474,12 @@ fn a_build_without_local_engage_contains_no_engage_symbol() {
     let out = grep
         .arg(env!("CARGO_BIN_EXE_rustain"))
         .output()
-        .expect("grep reads the rustain binary");
+        .expect("grep runs");
+    assert!(
+        out.status.success(),
+        "grep reads the whole binary and finds the controls: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let found: std::collections::BTreeSet<&str> = std::str::from_utf8(&out.stdout)
         .expect("grep -o prints only the ASCII needles")
         .lines()
