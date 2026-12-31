@@ -204,17 +204,19 @@ impl RoomWake {
             .map(|hold| (hold.waker.clone(), hold.target.clone()))
             .collect();
         self.windows.lock().entry(*room).or_default().settle(&pairs);
+        // The window runs from here, not from the task's first poll, which a busy runtime delays.
+        let boundary = tokio::time::Instant::now() + WAKE_WINDOW;
         for hold in standing {
             if self.expiring.lock().insert(hold.hold) {
-                self.expire_later(*room, hold.hold);
+                self.expire_later(*room, hold.hold, boundary);
             }
         }
     }
 
-    fn expire_later(&self, room: RoomId, hold: EntryHash) {
+    fn expire_later(&self, room: RoomId, hold: EntryHash, boundary: tokio::time::Instant) {
         let (host, this) = (self.host.clone(), self.me.clone());
         self.runtime.spawn(async move {
-            tokio::time::sleep(WAKE_WINDOW).await;
+            tokio::time::sleep_until(boundary).await;
             let (Some(host), Some(this)) = (host.upgrade(), this.upgrade()) else {
                 return;
             };
@@ -1131,11 +1133,6 @@ mod tests {
         hold_on_record(&rig, 1).await;
         let standing = rig.host.standing_wake_holds(&rig.room).expect("reads");
         wake.holds(&rig.room, &standing);
-        // The expiry task must start its timer before the clock moves: a timer started after
-        // the advance ends one whole window late.
-        for _ in 0..1_000 {
-            tokio::task::yield_now().await;
-        }
         tokio::time::advance(WAKE_WINDOW - std::time::Duration::from_secs(1)).await;
         for _ in 0..1_000 {
             tokio::task::yield_now().await;
