@@ -1691,6 +1691,7 @@ mod tests {
             content: format!("r{id}"),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images,
         };

@@ -632,6 +632,23 @@ pub fn build_session(
     }
 }
 
+/// Story 26.11 — the tools of a daemon's local child: the builtin file, search and command
+/// tools over the daemon's own storage and sandbox, with no shared memory slot, no skill
+/// activation and no delegation. Its commands end their whole process group when they
+/// finish, so the daemon's stop can prove none outlives the child.
+pub(crate) fn build_child_tools(ctx: &ComposeContext) -> Arc<dyn ToolSetPort> {
+    let mut adapter = ToolSetAdapter::new(
+        ctx.workspace_path.clone(),
+        Arc::clone(&ctx.storage),
+        Arc::clone(&ctx.sandbox_slot),
+        Arc::clone(&ctx.sandbox_policy),
+    );
+    adapter.hide_activate_skill_tool();
+    adapter.set_skill_cache(Arc::clone(&ctx.skill_cache));
+    adapter.set_reap_descendants();
+    Arc::new(adapter)
+}
+
 pub fn build_tools(
     name: &str,
     _config: Option<&toml::Value>,
@@ -1495,7 +1512,6 @@ pub fn build_daemon_core(
     // 18.9b-a D1 — see `resolve_daemon_tools_adapter`. Resolved once per boot,
     // outside the first-activity factory below, so the disclosure fires once.
     let picked_tools_name = pick(PortDimension::Tools, "builtin-only");
-    let delegation_profile = picked_tools_name == "composite";
     // Story C-3 (AD-1) — the parity rule is applied to the profile's OWN tools
     // adapter, before the A2A upgrade below can change it.
     let configured_mcp = resolved_mcp.mcp_servers.len();
@@ -1504,6 +1520,10 @@ pub fn build_daemon_core(
         resolved_mcp.mcp_servers,
         resolved_mcp.include_builtin,
     );
+    // Story 26.11: a worker holds the builtin tools, so a profile that leaves them out of its
+    // own catalogue (`include_builtin_tools = false`) cannot delegate: the worker would be
+    // wider than its parent.
+    let delegation_profile = picked_tools_name == "composite" && daemon_mcp.include_builtin;
     // Story C-3 (AD-10) — one announce per boot. A non-composite profile cannot
     // host MCP servers, so say so rather than staying silent (the TUI has the
     // same rule); the A2A upgrade notice below is unchanged.
@@ -1785,7 +1805,7 @@ pub fn build_daemon_core(
                         crate::adapters::composite_toolset_adapter::CompositeToolsetAdapter,
                     >()
                 {
-                    let child_tools = build_tools("builtin-full", None, &ctx)?;
+                    let child_tools = build_child_tools(&ctx);
                     delegation.install(daemon_children::InstallParts {
                         composite,
                         provider: provider.clone(),

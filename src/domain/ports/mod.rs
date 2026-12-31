@@ -138,7 +138,8 @@ pub use inbound_peer_runtime::{
 };
 pub use isolation_provider::IsolationProvider;
 pub use launch_gate::{
-    LAUNCH_FACTS, LaunchClaim, LaunchFacts, LaunchGate, LaunchRefusal, LaunchStage,
+    CALL_CONTEXT, CallContext, LAUNCH_FACTS, LAUNCH_LABEL, LAUNCH_TAINTED, LaunchClaim,
+    LaunchFacts, LaunchGate, LaunchRefusal, LaunchStage,
 };
 pub use ledger_journal_sink::{LedgerJournalError, LedgerJournalSink};
 pub use memory::MemoryPort;

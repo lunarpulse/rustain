@@ -244,6 +244,10 @@ impl ToolSetPort for SessionTools {
         self.inner.is_parallel_safe(tool_name) || is_ours(tool_name)
     }
 
+    fn results_are_operator_private(&self, tool_name: &str) -> bool {
+        self.inner.results_are_operator_private(tool_name)
+    }
+
     fn refusal_before_approval(
         &self,
         tool_name: &str,

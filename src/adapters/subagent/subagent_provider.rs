@@ -489,6 +489,31 @@ pub(super) struct LedgerNote {
     pub(super) parent_ctx_tokens: u32,
 }
 
+/// The node label of a worker a gated host launched: how a restart recognises its own.
+use crate::infrastructure::subagent::node_recovery::DAEMON_WORKER_LABEL;
+
+/// The worker a gated host launches: the default worker without the tools that persist or
+/// steer anything outside the workspace and the writer's cards (shared memory, plans, skill
+/// activation, questions to a terminal that is not there). Advertised and executed under the
+/// same exclusion, like any agent definition's.
+fn daemon_worker_def() -> crate::domain::models::agent::AgentDef {
+    let mut def = crate::domain::models::agent::AgentDef::default_worker();
+    def.exclude_tools = Some(
+        [
+            "remember",
+            "remember_fact",
+            "propose_plan",
+            "exit_plan_mode",
+            "activate_skill",
+            "AskUserQuestion",
+            "propose_team_message",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+    def
+}
+
 /// A child's terminal output: its outcome flag and the text a caller reports.
 pub(super) struct Terminal {
     pub(super) is_error: bool,
@@ -1040,6 +1065,12 @@ impl CapabilityProvider for SubagentProvider {
             },
         ];
 
+        // A gated host offers the launch alone: reading another task's spool output is not part
+        // of it (Story 26.11).
+        if self.launch_gate.is_some() {
+            caps.retain(|cap| cap.name != "read_task_output");
+        }
+
         // Also advertise discovered custom agents from AgentRegistry.
         let guard = self.agent_registry.read().await;
         let agents = guard.agents();
@@ -1462,6 +1493,8 @@ impl SubagentProvider {
                 tracing::warn!(subagent_type = %stype, "Agent definition not found — falling back to default worker");
                 crate::domain::models::agent::AgentDef::default_worker()
             })
+        } else if self.launch_gate.is_some() {
+            daemon_worker_def()
         } else {
             crate::domain::models::agent::AgentDef::default_worker()
         };
@@ -1951,8 +1984,8 @@ impl SubagentProvider {
 
         // Story 26.11: the host's last word, immediately before anything starts. The claim
         // lives until the child has settled (or this call is dropped).
-        let claim = match self.admit_start().await {
-            Ok(claim) => claim,
+        let (claim, tainted) = match self.admit_start().await {
+            Ok(admitted) => admitted,
             Err(refusal) => return Ok(refusal),
         };
         // The host's stop cancels this child too, not only the turn that asked for it.
@@ -1980,9 +2013,19 @@ impl SubagentProvider {
             Err(refusal) => return Ok(refusal),
         };
         // Counted under the launching session, not one shared root parent.
-        let launched = self
-            .launch_child(spec, cancel.clone(), attempt, &conversation_id, launch_ctx)
-            .await;
+        let launch = self.launch_child(spec, cancel.clone(), attempt, &conversation_id, launch_ctx);
+        // A gated host's worker carries the host's label (its recovery identity) and the
+        // taint of the turn that launched it, set before it can run anything.
+        let launched = if self.launch_gate.is_some() {
+            crate::domain::ports::LAUNCH_LABEL
+                .scope(
+                    DAEMON_WORKER_LABEL,
+                    crate::domain::ports::LAUNCH_TAINTED.scope(tainted, launch),
+                )
+                .await
+        } else {
+            launch.await
+        };
         let mut handle = match launched {
             Ok(h) => h,
             Err(e) => {
@@ -2123,10 +2166,10 @@ impl SubagentProvider {
 
     /// Ask the host's gate at [`LaunchStage::BeforeStart`](crate::domain::ports::LaunchStage).
     /// A gated provider reached without the call's facts is refused: the route is unknown.
-    async fn admit_start(&self) -> Result<crate::domain::ports::LaunchClaim, ToolResult> {
+    async fn admit_start(&self) -> Result<(crate::domain::ports::LaunchClaim, bool), ToolResult> {
         use crate::domain::ports::{LAUNCH_FACTS, LaunchClaim, LaunchStage};
         let Some(gate) = &self.launch_gate else {
-            return Ok(LaunchClaim::none());
+            return Ok((LaunchClaim::none(), false));
         };
         let Ok(facts) = LAUNCH_FACTS.try_with(Clone::clone) else {
             return Err(launch_refused(
@@ -2135,6 +2178,7 @@ impl SubagentProvider {
         };
         gate.admit(&facts, LaunchStage::BeforeStart)
             .await
+            .map(|claim| (claim, facts.tainted))
             .map_err(|refusal| launch_refused(refusal.0))
     }
 

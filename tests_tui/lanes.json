@@ -55,6 +55,7 @@
     "test_story_26_10_interrupt.py": "native_nightly",
     "test_story_26_4_dialogs.py": "native_nightly",
     "test_story_26_5_instruct.py": "native_nightly",
+    "test_story_26_11_local_child.py": "native_nightly",
     "test_story_26_5_roster.py": "native_nightly",
     "test_story_26_4_control.py": "native_nightly",
     "test_story_26_4_issuer.py": "native_nightly",

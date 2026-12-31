@@ -2982,6 +2982,7 @@ pub async fn run() -> Result<()> {
                 crate::infrastructure::composition::foreground_children::with_configured_limits(
                     runner,
                     &app_config,
+                    false,
                 );
             // Story 23.8: child attempts record spans through the same (stateless)
             // recorder the foreground turn uses, only when capture is on.

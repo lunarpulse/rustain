@@ -224,37 +224,37 @@ enum AliasLink {
 
 pub struct NodeRecovery;
 
-/// The label a foreground child's node carries (the in-process runner's).
-const FOREGROUND_CHILD_LABEL: &str = "in-process";
+/// The node label of a worker a gated host (the daemon) launched: how a restart recognises its
+/// own, and only its own. A terminal's children carry another label and are never touched.
+pub const DAEMON_WORKER_LABEL: &str = "daemon-worker";
 
 impl NodeRecovery {
-    /// Story 26.11: a host that never resumes foreground children settles the ones a restart
-    /// lost. An attempt that was running or waiting when the process ended has no live handle,
-    /// mailbox, approval or model continuation any more; leaving it `Suspended` would offer a
-    /// resume nothing can honour. It is cancelled (journaled, never started again) and its id
-    /// is returned for the host to say so. A durably parked fork-join spoke is a different
-    /// thing and is left to whoever resumes it; so is every attempt that already finished.
-    pub async fn settle_lost_foreground(tree: &NodeTree, report: &RecoveryReport) -> Vec<AgentId> {
-        let parked: std::collections::HashSet<&AgentId> =
-            report.parked.iter().map(|park| &park.node).collect();
-        let lost: Vec<AgentId> = tree
-            .list()
+    /// Story 26.11: the daemon's workers a restart left `Suspended`. A worker that was running
+    /// or waiting when the process ended has no live handle, mailbox, approval or model
+    /// continuation any more. Found by what the tree holds now, not by this boot's fold, so a
+    /// restart that came between the journal's two writes still finds them.
+    pub async fn lost_workers(tree: &NodeTree) -> Vec<AgentId> {
+        tree.list()
             .await
             .into_iter()
             .filter(|entry| {
                 entry.current_status == NodeState::Suspended
-                    && entry.subagent_type == FOREGROUND_CHILD_LABEL
-                    && report.suspended.contains(&entry.agent_id)
-                    && !parked.contains(&entry.agent_id)
+                    && entry.subagent_type == DAEMON_WORKER_LABEL
             })
             .map(|entry| entry.agent_id)
-            .collect();
-        let mut settled = Vec::with_capacity(lost.len());
+            .collect()
+    }
+
+    /// Settle workers found by [`Self::lost_workers`]: cancelled (journaled, never started
+    /// again), so a resume that nothing can honour is not offered. Idempotent: a worker already
+    /// settled is left as it is.
+    pub async fn cancel_lost_workers(tree: &NodeTree, lost: &[AgentId]) -> usize {
+        let mut settled = 0;
         for id in lost {
-            match tree.try_set_state(&id, NodeState::Cancelled).await {
-                Ok(()) => settled.push(id),
+            match tree.try_set_state(id, NodeState::Cancelled).await {
+                Ok(()) => settled += 1,
                 Err(error) => {
-                    tracing::warn!(%error, "an interrupted foreground child could not be settled");
+                    tracing::warn!(%error, "an interrupted worker could not be settled");
                 }
             }
         }
@@ -1292,5 +1292,46 @@ mod tests {
                 .all(|entry| !matches!(entry.record, JournalRecord::ObligationDischarged { .. })),
             "recovery journals no discharge for what it does not restore"
         );
+    }
+
+    /// Story 26.11 (F26.11-08): only the daemon's own workers are found and settled, whatever
+    /// else the journal holds, and settling twice changes nothing.
+    #[tokio::test]
+    async fn lost_workers_are_only_the_daemons_and_settling_is_idempotent() {
+        let tree = NodeTree::with_event_tx(
+            tokio::sync::mpsc::unbounded_channel().0,
+            Arc::new(|| 1_700_000_000_000),
+        );
+        let mine = recovery_checkpoint(
+            "daemon-worker-1",
+            None,
+            crate::domain::models::WireOwnershipKind::Owned,
+            DAEMON_WORKER_LABEL,
+            NodeState::Suspended,
+            1,
+        );
+        let terminals = recovery_checkpoint(
+            "terminal-child-1",
+            None,
+            crate::domain::models::WireOwnershipKind::Owned,
+            "in-process",
+            NodeState::Suspended,
+            1,
+        );
+        tree.restore_checkpoint(mine.clone()).await.unwrap();
+        tree.restore_checkpoint(terminals.clone()).await.unwrap();
+        let lost = NodeRecovery::lost_workers(&tree).await;
+        assert_eq!(lost, vec![mine.id.clone()]);
+        assert_eq!(NodeRecovery::cancel_lost_workers(&tree, &lost).await, 1);
+        // A second boot finds nothing, and the terminal's child is untouched.
+        assert!(NodeRecovery::lost_workers(&tree).await.is_empty());
+        let states: Vec<_> = tree
+            .list()
+            .await
+            .into_iter()
+            .map(|entry| (entry.subagent_type, entry.current_status))
+            .collect();
+        assert!(states.contains(&("in-process".to_owned(), NodeState::Suspended)));
+        assert!(states.contains(&(DAEMON_WORKER_LABEL.to_owned(), NodeState::Cancelled)));
     }
 }

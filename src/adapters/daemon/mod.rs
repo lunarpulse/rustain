@@ -648,10 +648,7 @@ async fn run_daemon_foreground(
     .map_err(|error| anyhow::anyhow!("recovering durable nodes: {error}"))?;
     // Story 26.11: the daemon never resumes a foreground child, so one the restart lost is
     // settled now, journaled and non-runnable, and the operator is told on attach.
-    let interrupted = crate::infrastructure::subagent::NodeRecovery::settle_lost_foreground(
-        &node_tree, &recovery,
-    )
-    .await;
+    let interrupted = crate::infrastructure::subagent::NodeRecovery::lost_workers(&node_tree).await;
     tracing::info!(
         restored = recovery.restored.len(),
         suspended = recovery.suspended.len(),
@@ -758,8 +755,15 @@ async fn run_daemon_foreground(
     let conversation = std::sync::Arc::new(tokio::sync::Mutex::new(
         load_or_new_conversation(core.storage.as_ref()).await?,
     ));
+    // The note first, then the settling: a restart between the two finds the workers still
+    // lost and says it again, never the reverse.
     if !interrupted.is_empty() {
         note_interrupted_children(&conversation, core.storage.as_ref(), interrupted.len()).await;
+        crate::infrastructure::subagent::NodeRecovery::cancel_lost_workers(
+            &node_tree,
+            &interrupted,
+        )
+        .await;
     }
 
     // The recall provider stays the offline no-op (a real backend arrives with
@@ -873,19 +877,17 @@ async fn run_daemon_foreground(
     server
         .configure_consent_policy(effective_policy.clone())
         .await;
-    // Story 26.11: a launch needs the writer who answers its card, at admission and again
-    // immediately before the child starts.
+    // Story 26.11: a launch needs the writer lease that decided its card, at admission and
+    // again immediately before the child starts.
     {
         let attached = std::sync::Arc::downgrade(&server);
-        delegation.gate().bind_writer(std::sync::Arc::new(move || {
-            let attached = attached.clone();
-            Box::pin(async move {
-                match attached.upgrade() {
-                    Some(server) => server.approval_writer_attached().await,
-                    None => false,
-                }
-            })
-        }));
+        delegation
+            .gate()
+            .bind_lease(std::sync::Arc::new(move |lease| {
+                attached
+                    .upgrade()
+                    .is_some_and(|server| server.writer_lease_live(lease))
+            }));
     }
     // Story 28.1 — the writer's `CreateRoom` gets its store. Binding reads and creates
     // nothing; with rooms off every frame is refused before a key or file is touched.

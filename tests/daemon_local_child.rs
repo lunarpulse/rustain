@@ -72,6 +72,32 @@ impl Fx {
         self.wire(ConnectionTier::TrustedLocal, true).await
     }
 
+    /// A writer attachment once the daemon has let the previous writer go: a grant of
+    /// read-only means the slot is still held, so the attach is dropped and retried.
+    async fn successor_writer(&self) -> Wire {
+        let end = tokio::time::Instant::now() + TURN;
+        loop {
+            let (stream, ack, granted) = attach_raw(
+                &self.env.data_dir,
+                &self.socket(),
+                ConnectionTier::TrustedLocal,
+                true,
+            )
+            .await;
+            if granted == AttachMode::ReadWrite {
+                let mut wire = Wire::new(stream, true);
+                wire.raw = ack;
+                return wire;
+            }
+            drop(stream);
+            assert!(
+                tokio::time::Instant::now() < end,
+                "the writer slot never freed"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn mirror(&self) -> Wire {
         self.wire(ConnectionTier::TrustedLocal, false).await
     }
@@ -102,6 +128,22 @@ async fn attach(
     tier: ConnectionTier,
     want_writer: bool,
 ) -> (UnixStream, String) {
+    let (stream, ack, granted) = attach_raw(data_dir, socket, tier, want_writer).await;
+    let wanted = if want_writer {
+        AttachMode::ReadWrite
+    } else {
+        AttachMode::ReadOnly
+    };
+    assert_eq!(granted, wanted, "unexpected attach grant");
+    (stream, ack)
+}
+
+async fn attach_raw(
+    data_dir: &Path,
+    socket: &Path,
+    tier: ConnectionTier,
+    want_writer: bool,
+) -> (UnixStream, String, AttachMode) {
     let end = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut stream = loop {
         match UnixStream::connect(socket).await {
@@ -136,17 +178,9 @@ async fn attach(
         .expect("decode ack");
     let ack_text = format!("{ack:?}\n");
     match ack {
-        Some(DaemonFrame::AttachAck { granted_mode, .. }) => {
-            let wanted = if want_writer {
-                AttachMode::ReadWrite
-            } else {
-                AttachMode::ReadOnly
-            };
-            assert_eq!(granted_mode, wanted, "unexpected attach grant");
-        }
+        Some(DaemonFrame::AttachAck { granted_mode, .. }) => (stream, ack_text, granted_mode),
         other => panic!("AttachAck expected, got {other:?}"),
     }
-    (stream, ack_text)
 }
 
 /// One tool-approval card as the writer received it.
@@ -175,6 +209,7 @@ struct Wire {
     results: Vec<String>,
     notices: Vec<String>,
     rosters: Vec<rustain::domain::models::subagent_view::AgentRosterView>,
+    control: Option<rustain::domain::models::roster::RosterView>,
     active_generation: Option<rustain::adapters::daemon::protocol::TurnGeneration>,
     instructs: Vec<(String, rustain::adapters::daemon::protocol::InstructOutcome)>,
     /// Every frame, as bytes, for the leak scans.
@@ -193,6 +228,7 @@ impl Wire {
             results: Vec::new(),
             notices: Vec::new(),
             rosters: Vec::new(),
+            control: None,
             active_generation: None,
             instructs: Vec::new(),
             raw: String::new(),
@@ -253,6 +289,7 @@ impl Wire {
             }
             DaemonFrame::ApprovalClosed { request_id } => self.closed.push(request_id.clone()),
             DaemonFrame::ActiveTurn { generation, .. } => self.active_generation = *generation,
+            DaemonFrame::Roster { view } => self.control = Some(view.clone()),
             DaemonFrame::InstructResult {
                 correlation,
                 outcome,
@@ -290,7 +327,9 @@ impl Wire {
                 let waiting: Vec<Card> = self
                     .cards
                     .iter()
-                    .filter(|c| c.complete && !answered.contains(&c.id))
+                    .filter(|c| {
+                        c.complete && !answered.contains(&c.id) && !self.closed.contains(&c.id)
+                    })
                     .cloned()
                     .collect();
                 for card in waiting {
@@ -338,6 +377,11 @@ fn tool_names(request: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A request the worker sent: its first message is the delegated prompt, nothing else.
+fn is_worker_request(request: &Value) -> bool {
+    request["messages"][0]["content"][0]["text"] == CHILD_PROMPT
 }
 
 fn mentions(request: &Value, marker: &str) -> bool {
@@ -760,8 +804,11 @@ async fn an_instruction_reaches_the_running_worker_and_a_settled_one_refuses_it(
     fx.stub.script(0, task_call(CHILD_PROMPT));
     let (held, release) = Reply::tool_use("r1", "Read", &read).held();
     fx.stub.script(1, held);
-    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    // The worker quotes the private instruction in its answer.
+    fx.stub
+        .script(2, Reply::text(&format!("{CHILD_RESULT} {INSTRUCTION}")));
     fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut mirror = fx.mirror().await;
     let mut writer = fx.writer().await;
     writer.say(PROMPT).await;
     writer
@@ -812,11 +859,19 @@ async fn an_instruction_reaches_the_running_worker_and_a_settled_one_refuses_it(
         )
         .await;
     let requests = fx.requests();
+    let worker: Vec<_> = requests.iter().filter(|r| is_worker_request(r)).collect();
+    assert_eq!(worker.len(), 2, "the worker's two requests");
     assert!(
-        requests.iter().skip(2).any(|r| mentions(r, INSTRUCTION)),
-        "the worker's next request did not carry the instruction"
+        !mentions(worker[0], INSTRUCTION) && mentions(worker[1], INSTRUCTION),
+        "the instruction is in the worker's next request and not before it"
     );
-    assert!(!mentions(&requests[0], INSTRUCTION) && !mentions(&requests[1], INSTRUCTION));
+    assert!(
+        requests
+            .iter()
+            .filter(|r| !is_worker_request(r) && !mentions(r, CHILD_RESULT))
+            .all(|r| !mentions(r, INSTRUCTION)),
+        "the instruction reached the parent's requests"
+    );
     // The worker has settled: the same target is refused and nothing is sent.
     write_frame(&mut writer.stream, &send("late", "c2"))
         .await
@@ -829,7 +884,18 @@ async fn an_instruction_reaches_the_running_worker_and_a_settled_one_refuses_it(
         rustain::adapters::daemon::protocol::InstructOutcome::Refused { .. }
     ));
     assert_eq!(fx.requests().len(), requests.len());
+    // The writer saw the worker's answer; an observer was not sent what it quotes (F26.11-07).
+    assert!(
+        writer.results.iter().any(|r| r.contains(INSTRUCTION)),
+        "{:?}",
+        writer.results
+    );
     fx.stop().await;
+    mirror.pump("the mirror to end", |_| None, |w| w.eof).await;
+    assert!(
+        !mirror.raw.contains(INSTRUCTION),
+        "the mirror was sent the private instruction"
+    );
 }
 
 // ───────────────────────────── AC2: origin ─────────────────────────────
@@ -889,5 +955,515 @@ async fn a_scheduled_turn_cannot_launch_a_worker_even_with_a_writer_attached() {
         writer.cards.iter().all(|c| c.tool != "task"),
         "a launch card was raised"
     );
+    fx.stop().await;
+}
+
+// ───────────────────────────── AC4: writer loss ─────────────────────────────
+
+/// A launch card offered to a writer who then leaves is kept without a timeout and issued
+/// again to the next writer; the first writer's connection decides nothing, and the child runs
+/// only on the successor's one-call approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_card_offered_before_the_writer_left_is_reissued_to_the_successor() {
+    let mut fx = Fx::start("").await;
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::text(CHILD_RESULT));
+    fx.stub.script(2, Reply::text(PARENT_DONE));
+    let mut first = fx.writer().await;
+    first.say(PROMPT).await;
+    // The card is offered; the writer reads it and leaves without deciding.
+    first
+        .pump(
+            "the launch card",
+            |_| None,
+            |w| w.cards.iter().any(|c| c.complete),
+        )
+        .await;
+    drop(first);
+    assert_eq!(
+        fx.requests().len(),
+        1,
+        "nothing started while the card waited"
+    );
+    let mut second = fx.successor_writer().await;
+    second
+        .pump(
+            "the card reissued",
+            |card| (card.tool == "task").then_some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    assert!(
+        second
+            .cards
+            .iter()
+            .any(|c| c.tool == "task" && c.input.contains(CHILD_PROMPT))
+    );
+    assert_eq!(fx.requests().len(), 3);
+    assert!(mentions(&fx.requests()[2], CHILD_RESULT));
+    fx.stop().await;
+}
+
+/// A worker's call first raised with nobody attached is skipped (a read-only call would
+/// proceed): nothing is written, no card waits, and the skip is on record for the next attach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_call_first_raised_with_no_writer_is_skipped_and_noted() {
+    let mut fx = Fx::start("").await;
+    let target = fx.env.workspace.join("unattended.txt");
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    let (held, release) = write_call("w-u", &target, "UNATTENDED").held();
+    fx.stub.script(1, held);
+    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the launch card",
+            |card| (card.tool == "task").then_some(ApprovalOutcome::Once),
+            |w| w.cards.iter().any(|c| c.complete),
+        )
+        .await;
+    fx.stub.wait_for_requests(2, TURN).await;
+    drop(writer);
+    let mut mirror = fx.mirror().await;
+    release.release();
+    mirror
+        .pump("the turn", |_| None, |w| w.completes >= 1)
+        .await;
+    assert!(!target.exists(), "an unattended write ran");
+    assert!(
+        mentions(&fx.requests()[2], "no client is attached"),
+        "the worker was told why: {}",
+        fx.requests()[2]
+    );
+    let late = fx.successor_writer().await;
+    assert!(
+        late.raw.contains("Skipped: Write needed approval"),
+        "the skip is not on record for the next attach"
+    );
+    fx.stop().await;
+}
+
+// ───────────────────────────── AC6: cancel and stop ─────────────────────────────
+
+/// Interrupting the turn while the worker's card is pending closes the card; a late approval
+/// of it finds nothing, nothing is written and no further request follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_at_a_pending_worker_card_writes_nothing_and_closes_the_card() {
+    let mut fx = Fx::start("").await;
+    let target = fx.env.workspace.join("pending.txt");
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, write_call("w-p", &target, "PENDING"));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the worker's card",
+            |card| (!card.is_child()).then_some(ApprovalOutcome::Once),
+            |w| w.cards.iter().any(|c| c.is_child() && c.complete) && w.active_generation.is_some(),
+        )
+        .await;
+    let card = writer.cards.iter().find(|c| c.is_child()).cloned().unwrap();
+    let generation = writer.active_generation.unwrap();
+    write_frame(
+        &mut writer.stream,
+        &ClientFrame::InterruptTurn { generation },
+    )
+    .await
+    .unwrap();
+    let closed_id = card.id.clone();
+    writer
+        .pump(
+            "the card to close",
+            |_| None,
+            |w| w.closed.contains(&closed_id),
+        )
+        .await;
+    // A late yes for the old card grants nothing.
+    writer.decide(&card.id, ApprovalOutcome::Once).await;
+    writer
+        .pump("the stop", |_| None, |w| w.active_generation.is_none())
+        .await;
+    assert!(!target.exists(), "a cancelled worker's write ran");
+    assert_eq!(fx.requests().len(), 2, "no request followed the stop");
+    fx.stop().await;
+}
+
+/// Stopping the daemon while a launch card waits starts nothing and exits cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_the_daemon_with_a_launch_card_pending_starts_no_worker() {
+    let mut fx = Fx::start("").await;
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the launch card",
+            |_| None,
+            |w| w.cards.iter().any(|c| c.complete),
+        )
+        .await;
+    fx.stop().await;
+    assert_eq!(fx.requests().len(), 1, "a worker started during the stop");
+}
+
+// ───────────────────────────── AC5: limits and the ledger ─────────────────────────────
+
+/// Every usage row under the data directory, one per admitted provider attempt.
+fn usage_rows(data: &Path) -> Vec<Value> {
+    let Ok(entries) = std::fs::read_dir(data.join("usage")) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
+            for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+                if let Ok(row) = serde_json::from_str::<Value>(line) {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// One delegation under `[subagents] child_token_limit = limit`: the requests the stub saw and
+/// the session ledger's rows. The worker reads a file between its two requests.
+async fn limited_run(limit: u64) -> (Vec<Value>, usize, Wire) {
+    let mut fx = Fx::start(&format!("[subagents]\nchild_token_limit = {limit}\n")).await;
+    let read = json!({"file_path": fx.env.workspace.join("n.txt").to_str().unwrap()});
+    std::fs::write(fx.env.workspace.join("n.txt"), "x").unwrap();
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::tool_use("r1", "Read", &read));
+    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    let rows = usage_rows(&fx.env.data_dir).len();
+    fx.stop().await;
+    (requests, rows, writer)
+}
+
+/// An allowance that cannot cover the worker's request is refused before it is sent: no worker
+/// request exists, the parent is told why, and the ledger holds a row for each request that was
+/// actually sent and none for the refused one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_allowance_cannot_cover_is_refused_before_it_is_sent() {
+    let (requests, rows, _) = limited_run(6_000).await;
+    assert_eq!(
+        requests.len(),
+        3,
+        "parent, then its two continuations: no worker request"
+    );
+    assert!(mentions(&requests[1], "was not sent"), "{}", requests[1]);
+    assert_eq!(
+        rows,
+        requests.len(),
+        "one row per sent request, none for the refused one"
+    );
+}
+
+/// With an allowance that covers the worker, both of its requests run and each is charged
+/// once: the ledger has exactly one row per request the endpoint received.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_admitted_worker_attempt_is_charged_to_the_session_ledger_once() {
+    let (requests, rows, _) = limited_run(12_000).await;
+    assert_eq!(requests.len(), 4, "parent, worker twice, parent");
+    assert!(mentions(&requests[2], "tool_result"));
+    assert_eq!(rows, 4, "a row per attempt, no aggregate beside them");
+}
+
+/// Two workers started in one batch run side by side: each is admitted and charged once, and
+/// the ledger agrees with what the endpoint received.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_workers_are_each_charged_once() {
+    let mut fx = Fx::start("[subagents]\nchild_token_limit = 12000\n").await;
+    let (a, b) = (
+        json!({"description": "a", "prompt": "S2611-WORKER-A"}),
+        json!({"description": "b", "prompt": "S2611-WORKER-B"}),
+    );
+    fx.stub.script(
+        0,
+        Reply::tool_batch(&[("t-a", "task", &a), ("t-b", "task", &b)]),
+    );
+    fx.stub.script(1, Reply::text(CHILD_RESULT));
+    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        count_mentioning(&requests, "S2611-WORKER-A"),
+        2,
+        "the call and one worker request"
+    );
+    assert_eq!(count_mentioning(&requests, "S2611-WORKER-B"), 2);
+    assert_eq!(usage_rows(&fx.env.data_dir).len(), 4);
+    fx.stop().await;
+}
+
+// ───────────────────────────── review 26.11 witnesses ─────────────────────────────
+
+/// F26.11-04: with a daily spend cap configured a worker's spend cannot be reserved against it,
+/// so no worker starts and the model is told why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_cap_that_a_worker_cannot_be_reserved_against_refuses_the_launch() {
+    let mut fx = Fx::start("[budget]\ndaily_limit_usd = 5.0\n").await;
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    assert!(
+        requests.iter().all(|r| !is_worker_request(r)),
+        "a worker started"
+    );
+    assert!(mentions(&requests[1], "daily spend cap"), "{}", requests[1]);
+    fx.stop().await;
+}
+
+/// F26.11-05 and -12: the daemon offers the launch alone (no spool reader), and a profile that
+/// leaves the builtin tools out of its own catalogue cannot delegate at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_launch_is_offered_alone_and_not_to_a_profile_without_builtins() {
+    let mut fx = Fx::start("").await;
+    fx.stub.script(0, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump("the turn", |_| None, |w| w.completes >= 1)
+        .await;
+    let names = tool_names(&fx.requests()[0]);
+    assert!(names.iter().any(|n| n == "task"));
+    assert!(!names.iter().any(|n| n == "read_task_output"), "{names:?}");
+    fx.stop().await;
+
+    let profile = profile_toml(PROFILE, "coding", None).replace(
+        "adapter = \"composite\"",
+        "adapter = \"composite\"\nconfig = { include_builtin = false }",
+    );
+    let mut fx = Fx::start_profile("", &profile).await;
+    fx.stub.script(0, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump("the turn", |_| None, |w| w.completes >= 1)
+        .await;
+    assert!(
+        !tool_names(&fx.requests()[0]).iter().any(|n| n == "task"),
+        "a profile without builtin tools was offered a worker that has them"
+    );
+    fx.stop().await;
+}
+
+/// F26.11-03: a worker has no shared-memory or plan tool; the call is refused as an
+/// unavailable tool and nothing is written, with a writer attached or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_cannot_write_shared_memory() {
+    const MARK: &str = "S2611-MEMORY-MARKER-NEVER-PERSISTED";
+    let mut fx = Fx::start("").await;
+    let remember = json!({"content": MARK, "fact": MARK, "text": MARK});
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub
+        .script(1, Reply::tool_use("m1", "remember", &remember));
+    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let requests = fx.requests();
+    let second = requests
+        .iter()
+        .filter(|r| is_worker_request(r))
+        .nth(1)
+        .expect("second request");
+    assert!(
+        !tool_names(&requests[1])
+            .iter()
+            .any(|n| n == "remember" || n == "remember_fact"),
+        "the worker is offered a memory tool"
+    );
+    assert!(
+        mentions(second, "\"is_error\":true"),
+        "the call was not refused: {second}"
+    );
+    fx.stop().await;
+    let found = std::process::Command::new("grep")
+        .args(["-rl", MARK])
+        .arg(&fx.env.workspace)
+        .arg(&fx.env.data_dir)
+        .output()
+        .unwrap();
+    assert!(
+        found.stdout.is_empty(),
+        "the marker was persisted: {:?}",
+        String::from_utf8_lossy(&found.stdout)
+    );
+}
+
+fn pid_alive(pid: i32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+        && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|stat| !stat.contains(") Z"))
+            .unwrap_or(false)
+}
+
+/// F26.11-06: a command the worker started in the background does not outlive the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_commands_background_process_does_not_outlive_the_command() {
+    let mut fx = Fx::start("").await;
+    let pidfile = fx.env.workspace.join("bg.pid");
+    let command = format!("sleep 300 & echo $! > {}; echo started", pidfile.display());
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(
+        1,
+        Reply::tool_use("b1", "Bash", &json!({"command": command})),
+    );
+    fx.stub.script(2, Reply::text(CHILD_RESULT));
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    crate::common::daemon_proc::poll_until(
+        Duration::from_secs(10),
+        "the background process to end",
+        || (!pid_alive(pid)).then_some(()),
+    )
+    .await;
+    fx.stop().await;
+}
+
+/// F26.11-06: interrupting the turn ends the command the worker is running, and the stop is
+/// not reported complete before that is proved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupting_the_turn_ends_the_workers_running_command() {
+    let mut fx = Fx::start("").await;
+    let pidfile = fx.env.workspace.join("run.pid");
+    let command = format!("echo $$ > {}; exec sleep 300", pidfile.display());
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(
+        1,
+        Reply::tool_use("b2", "Bash", &json!({"command": command})),
+    );
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    writer
+        .pump(
+            "the command's card",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.cards.iter().any(|c| c.is_child() && c.complete) && w.active_generation.is_some(),
+        )
+        .await;
+    crate::common::daemon_proc::poll_until(Duration::from_secs(20), "the command to run", || {
+        std::fs::read_to_string(&pidfile)
+            .is_ok_and(|t| !t.trim().is_empty())
+            .then_some(())
+    })
+    .await;
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_alive(pid));
+    let generation = writer.active_generation.expect("a live turn");
+    write_frame(
+        &mut writer.stream,
+        &ClientFrame::InterruptTurn { generation },
+    )
+    .await
+    .unwrap();
+    writer
+        .pump("the stop", |_| None, |w| w.active_generation.is_none())
+        .await;
+    assert!(
+        !pid_alive(pid),
+        "the worker's command outlived the interrupted turn"
+    );
+    fx.stop().await;
+}
+
+/// F26.11-09: a priced worker with no allowance still shows its measured spend on the roster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncapped_priced_worker_shows_its_measured_spend() {
+    let config =
+        "[pricing.\"claude-sonnet-4-6\"]\ninput_per_million = 3.0\noutput_per_million = 15.0\n";
+    let mut fx = Fx::start(config).await;
+    std::fs::write(fx.env.workspace.join("n.txt"), "x").unwrap();
+    let read = json!({"file_path": fx.env.workspace.join("n.txt").to_str().unwrap()});
+    fx.stub.script(0, task_call(CHILD_PROMPT));
+    fx.stub.script(1, Reply::tool_use("r1", "Read", &read));
+    let (held, release) = Reply::text(CHILD_RESULT).held();
+    fx.stub.script(2, held);
+    fx.stub.script(3, Reply::text(PARENT_DONE));
+    let mut writer = fx.writer().await;
+    writer.say(PROMPT).await;
+    fx.stub.wait_for_requests(1, TURN).await;
+    writer
+        .pump(
+            "the worker's measured spend",
+            |_| Some(ApprovalOutcome::Once),
+            |w| {
+                w.control
+                    .as_ref()
+                    .and_then(|v| v.rows.as_ref())
+                    .is_some_and(|rows| {
+                        rows.iter().any(|r| {
+                            !r.remote && r.spend.as_deref().is_some_and(|s| s.contains('$'))
+                        })
+                    })
+            },
+        )
+        .await;
+    release.release();
+    writer
+        .pump(
+            "the turn",
+            |_| Some(ApprovalOutcome::Once),
+            |w| w.completes >= 1,
+        )
+        .await;
     fx.stop().await;
 }

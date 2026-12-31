@@ -57,6 +57,8 @@ struct Prepared {
 /// What the factory installed, for the steps that follow the (synchronous) build.
 struct Installed {
     provider: Arc<SubagentProvider>,
+    /// The tools of the workers, whose commands a stop must prove ended.
+    child_tools: Arc<dyn ToolSetPort>,
     authority: Arc<dyn AuthorityProvider>,
     root: CapabilityToken,
 }
@@ -167,6 +169,7 @@ impl DaemonDelegation {
             return false;
         };
         let config = parts.config.load_full();
+        let child_tools_for_stop = parts.child_tools.clone();
         let scheduler = crate::domain::services::tool_scheduler::ToolScheduler::new(
             parts.security.clone(),
             parts.child_tools.clone(),
@@ -194,7 +197,7 @@ impl DaemonDelegation {
         // The configured allowances apply as in the terminal. Every daemon child is metered
         // either way: it is routed through its own pinned target, so each admitted provider
         // attempt writes its own receipt to the session ledger.
-        let (runner, _) = with_configured_limits(runner, &config);
+        let (runner, _) = with_configured_limits(runner, &config, true);
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
         let provider = Arc::new(
             foreground_provider(
@@ -214,6 +217,7 @@ impl DaemonDelegation {
         parts.composite.set_subagent_provider(provider.clone());
         let _ = self.installed.set(Installed {
             provider,
+            child_tools: child_tools_for_stop,
             authority: prepared.authority.clone(),
             root: prepared.root.clone(),
         });
@@ -245,15 +249,19 @@ impl RuntimeLifecycle for DaemonDelegation {
         composite.register_subagent_capabilities().await;
     }
 
-    async fn settle_turn(&self) {
+    async fn settle_turn(&self) -> bool {
         self.gate.settled().await;
-        if let Some(installed) = self.installed.get() {
-            installed.provider.drain().await;
-        }
+        let Some(installed) = self.installed.get() else {
+            return true;
+        };
+        installed.provider.drain().await;
+        // The worker's commands: every process group is ended and waited for; one that could
+        // not be proved gone makes the stop an unclean one.
+        installed.child_tools.settle_commands().await == 0
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> bool {
         self.gate.close();
-        self.settle_turn().await;
+        self.settle_turn().await
     }
 }

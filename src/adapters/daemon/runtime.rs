@@ -63,9 +63,11 @@ pub trait RuntimeLifecycle: Send + Sync {
     /// After the factory built `runtime`, before anything can use it.
     async fn finish(&self, runtime: &DaemonTurnRuntime);
     /// A cancelled turn has been joined: wait until everything it delegated has settled.
-    async fn settle_turn(&self);
-    /// The daemon stops: close admission, cancel what was admitted and wait for it.
-    async fn shutdown(&self);
+    /// `true` only when that, including the processes it started, is proved.
+    async fn settle_turn(&self) -> bool;
+    /// The daemon stops: close admission, cancel what was admitted and wait for it. `true`
+    /// only when everything admitted is proved ended.
+    async fn shutdown(&self) -> bool;
 }
 
 /// The daemon's composed core: eager light parts + a lazily-built live runtime.
@@ -154,25 +156,31 @@ impl DaemonCore {
     }
 
     /// A cancelled turn was joined: wait, within `bound`, for the work it delegated to settle.
-    pub async fn settle_delegated(&self, bound: std::time::Duration) {
-        if let Some(lifecycle) = &self.lifecycle
-            && tokio::time::timeout(bound, lifecycle.settle_turn())
-                .await
-                .is_err()
-        {
-            tracing::warn!("delegated work did not settle within {bound:?} of the stop");
+    /// `false` when that could not be proved: the stop is then not a clean one.
+    pub async fn settle_delegated(&self, bound: std::time::Duration) -> bool {
+        let Some(lifecycle) = &self.lifecycle else {
+            return true;
+        };
+        let proved = tokio::time::timeout(bound, lifecycle.settle_turn())
+            .await
+            .unwrap_or(false);
+        if !proved {
+            tracing::warn!(
+                "delegated work could not be proved settled within {bound:?} of the stop"
+            );
         }
+        proved
     }
 
     /// The daemon stops: close delegation, cancel what it admitted, wait for it within `bound`.
-    pub async fn shutdown_delegated(&self, bound: std::time::Duration) {
-        if let Some(lifecycle) = &self.lifecycle
-            && tokio::time::timeout(bound, lifecycle.shutdown())
-                .await
-                .is_err()
-        {
-            tracing::warn!("delegated work did not settle within {bound:?} of the daemon stop");
-        }
+    /// `false` when the end of that work could not be proved.
+    pub async fn shutdown_delegated(&self, bound: std::time::Duration) -> bool {
+        let Some(lifecycle) = &self.lifecycle else {
+            return true;
+        };
+        tokio::time::timeout(bound, lifecycle.shutdown())
+            .await
+            .unwrap_or(false)
     }
 
     /// Share the gate the factory's hook hosts were built with.
@@ -2587,5 +2595,36 @@ mod tests {
             crate::domain::models::local_trace::OperationOutcome::Ok
         );
         span.1.validate().expect("a well-formed measured span");
+    }
+
+    /// Story 26.11 (F26.11-02): delegated work that cannot be proved ended is reported, not
+    /// swallowed, so neither an interrupt nor a stop is called clean.
+    struct Lifecycle(bool);
+
+    #[async_trait::async_trait]
+    impl RuntimeLifecycle for Lifecycle {
+        async fn prepare(&self) {}
+        async fn finish(&self, _: &DaemonTurnRuntime) {}
+        async fn settle_turn(&self) -> bool {
+            self.0
+        }
+        async fn shutdown(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn unproved_delegated_work_is_not_a_clean_stop() {
+        let bound = std::time::Duration::from_secs(1);
+        let unproved = noop_core().with_lifecycle(Arc::new(Lifecycle(false)));
+        assert!(!unproved.settle_delegated(bound).await);
+        assert!(!unproved.shutdown_delegated(bound).await);
+        let proved = noop_core().with_lifecycle(Arc::new(Lifecycle(true)));
+        assert!(proved.settle_delegated(bound).await);
+        assert!(proved.shutdown_delegated(bound).await);
+        assert!(
+            noop_core().settle_delegated(bound).await,
+            "no delegation: nothing to prove"
+        );
     }
 }

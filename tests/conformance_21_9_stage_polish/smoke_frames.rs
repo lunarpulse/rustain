@@ -66,6 +66,7 @@ pub fn smoke_conversation() -> Conversation {
         content: "fn main() {}".into(),
         is_error: false,
         operator_private: false,
+        writer_only: false,
         diff: WriteDiffState::NotAWrite,
         images: Vec::new(),
     });

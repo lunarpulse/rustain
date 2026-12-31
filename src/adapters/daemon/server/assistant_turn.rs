@@ -409,6 +409,39 @@ impl AttachServer {
     }
 }
 
+/// Record a denied-while-unattended action as a durable, visible, resumable
+/// transcript message (AC6 #5). The on-attach render + summary is 12.2c.
+pub(super) async fn record_blocked_action(
+    conversation: &Arc<Mutex<Conversation>>,
+    storage: &Arc<dyn crate::domain::ports::StoragePort>,
+    tool: &str,
+    history_source: crate::domain::models::HistorySource,
+) {
+    let mut conv = conversation.lock().await;
+    conv.messages.push(ChatMessage {
+        id: generate_message_id(),
+        role: MessageRole::System,
+        content: format!(
+            "\u{23f8} Skipped: {tool} needed approval — no one was attached. Re-run or approve now."
+        ),
+        content_blocks: vec![],
+        tool_calls: vec![],
+        created_at: crate::domain::models::session_meta::now_unix(),
+        token_count: None,
+        stop_reason: None,
+        synthetic: true,
+        images: vec![],
+        origin: ChannelKind::Terminal,
+        authorship: crate::domain::models::Authorship::HumanWritten,
+        send_authorization: crate::domain::models::SendAuthorization::Unknown,
+        retracted_at_ms: None,
+        history_source,
+    });
+    if let Err(e) = storage.save_conversation(&conv).await {
+        tracing::warn!(error = %e, "daemon: persisting blocked-action record failed");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::mock_core;
@@ -446,6 +479,7 @@ mod tests {
             content: content.into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: WriteDiffState::NotAWrite,
             images,
         }

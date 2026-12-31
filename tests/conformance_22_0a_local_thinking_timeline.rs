@@ -76,6 +76,7 @@ pub fn result(id: &str, content: &str) -> StreamChunk {
         content: content.into(),
         is_error: false,
         operator_private: false,
+        writer_only: false,
         diff: Default::default(),
         images: vec![],
     }

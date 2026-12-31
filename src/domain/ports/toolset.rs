@@ -221,6 +221,12 @@ pub trait ToolSetPort: Send + Sync {
             .unwrap_or(false)
     }
 
+    /// Story 26.11: whether the result of `tool_name` belongs to the operator alone, as a team
+    /// proposal's does: observers of the session are not sent its text.
+    fn results_are_operator_private(&self, _tool_name: &str) -> bool {
+        false
+    }
+
     /// Story 26.11: a reason this call may not start at all, known from its route alone. Asked
     /// before the permission chain raises any approval, so a launch no one may make is never
     /// offered to the operator. `None` for every tool of a host without a launch gate.

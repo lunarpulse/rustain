@@ -311,9 +311,14 @@ impl CompositeToolsetAdapter {
             .launch_gate()
             .filter(|_| capability_id.tool != "read_task_output")
             .cloned();
+        let call = crate::domain::ports::CALL_CONTEXT
+            .try_with(|call| *call)
+            .unwrap_or_default();
         let facts = crate::domain::ports::LaunchFacts {
             route: ctx.route,
             conversation_id: ctx.conversation_id.to_owned(),
+            lease: call.lease,
+            tainted: call.tainted,
         };
         if let Some(gate) = &gated {
             if let Some(refusal) = unsupported_launch_options(&capability_id.tool, &input) {
@@ -1310,6 +1315,13 @@ impl ToolSetPort for CompositeToolsetAdapter {
         }
         self.execute_with_id(tool_name, tool_use_id, input, cancel, progress_tx)
             .await
+    }
+
+    fn results_are_operator_private(&self, tool_name: &str) -> bool {
+        // A worker's answer may quote what the operator told it in private: where the host
+        // gates launches, the result of a launch is the operator's, not an observer's.
+        self.subagent_target(tool_name)
+            .is_some_and(|(provider, id)| id.tool == "task" && provider.launch_gate().is_some())
     }
 
     fn refusal_before_approval(

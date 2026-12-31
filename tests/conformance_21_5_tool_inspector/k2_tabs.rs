@@ -548,6 +548,7 @@ fn review_r4_live_tail_and_reducer_completion_invalidate_once() {
         StreamChunk::ToolResult {
             id: "wire".into(),
             operator_private: false,
+            writer_only: false,
             content: "completed-output".into(),
             is_error: false,
             diff: D::NotAWrite,

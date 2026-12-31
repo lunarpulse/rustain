@@ -297,6 +297,7 @@ mod tests {
                 content: "visible result".into(),
                 is_error: false,
                 operator_private: false,
+                writer_only: false,
                 diff: crate::domain::models::WriteDiffState::NotAWrite,
                 images: Vec::new(),
             },

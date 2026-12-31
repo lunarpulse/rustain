@@ -128,16 +128,19 @@ pub fn foreground_runner(parts: RunnerParts, config: &AppConfig) -> InProcessSub
 }
 
 /// Apply the operator's per-child allowances (Story 23.7): tokens, cost and time, each only
-/// when configured. The flag says an allowance is configured, so every child is metered.
+/// when configured. The flag says every child is metered: an allowance is configured, or the
+/// host asked for measurement alone (`measure_always`).
 pub fn with_configured_limits(
     runner: InProcessSubagentRunner,
     config: &AppConfig,
+    measure_always: bool,
 ) -> (InProcessSubagentRunner, bool) {
     let budget = ChildBudgetPolicy::new(
         config.subagents.child_token_limit,
         config.subagents.child_cost_limit_micros,
         config.pricing.clone(),
-    );
+    )
+    .or_else(|| measure_always.then(|| ChildBudgetPolicy::measure_only(config.pricing.clone())));
     let accounted = budget.is_some();
     let runner = match budget {
         Some(policy) => runner.with_child_budget(policy),

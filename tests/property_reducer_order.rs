@@ -33,6 +33,7 @@ fn chunk(v: &V) -> StreamChunk {
             content: "r".into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: rustain::domain::models::WriteDiffState::NotAWrite,
             images: Vec::new(),
         },

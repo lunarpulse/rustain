@@ -522,6 +522,17 @@ impl ToolScheduler {
                         | crate::domain::models::turn::TurnRoute::Channel
                 )
             );
+        // What the tool of this call must know of it (Story 26.11): the turn's taint, and below
+        // the writer lease that decides it.
+        let call_taint = task_context.bar_standing_grants
+            || call_tainted(
+                &source,
+                provenance,
+                task_context.operators_own_wake,
+                task_context.taint_apart_from_route,
+                hooks.as_ref().is_some_and(|h| h.tainted()),
+            );
+        let mut decided_lease = None;
         let decision_fut = permission_chain::check_with_source_and_provenance_and_restriction(
             self.security.as_ref(),
             &req.tool_name,
@@ -608,6 +619,10 @@ impl ToolScheduler {
                         });
                     }
                 };
+
+                if let Some(real_id) = &approval_id {
+                    decided_lease = self.approval_runtime.take_decision_lease(real_id).await;
+                }
 
                 #[cfg(any(test, feature = "test-instrumentation"))]
                 match self.approval_resume_change.write().await.take() {
@@ -855,6 +870,13 @@ impl ToolScheduler {
             cancel.clone(),
             progress_tx,
             &invocation,
+        );
+        let execute = crate::domain::ports::CALL_CONTEXT.scope(
+            crate::domain::ports::CallContext {
+                lease: decided_lease,
+                tainted: call_taint,
+            },
+            execute,
         );
         let exec = if is_bash {
             // Bash owns a direct child and must observe cancellation itself:

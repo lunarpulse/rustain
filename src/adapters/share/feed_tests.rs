@@ -88,6 +88,7 @@ fn live_events() -> Vec<RawEvent> {
             content: RESULT.into(),
             is_error: false,
             operator_private: false,
+            writer_only: false,
             diff: Default::default(),
             images: Vec::new(),
         }),

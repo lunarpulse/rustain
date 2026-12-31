@@ -340,6 +340,7 @@ fn live_collision_refreshes_each_owner_and_late_completion_never_revives_a_close
             StreamChunk::ToolResult {
                 id: "shared-bash".into(),
                 operator_private: false,
+                writer_only: false,
                 content: rows(60),
                 is_error: false,
                 diff: D::NotAWrite,

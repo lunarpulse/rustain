@@ -331,6 +331,7 @@ fn running_copy_resolves_only_its_own_fresh_tail_and_honors_empty_tail() {
         StreamChunk::ToolResult {
             id: "wire-copy-b".into(),
             operator_private: false,
+            writer_only: false,
             content: "completed B".into(),
             is_error: false,
             diff: D::NotAWrite,

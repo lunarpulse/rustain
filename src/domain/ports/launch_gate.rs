@@ -19,6 +19,31 @@ pub struct LaunchFacts {
     pub route: Option<TurnRoute>,
     /// The conversation the call was made in.
     pub conversation_id: String,
+    /// The writer lease (connection id) whose one-call decision released this call. `None`
+    /// when no writer decided it, which no gate may treat as approved.
+    pub lease: Option<u64>,
+    /// The launching turn holds text another party wrote, or its history does: the worker
+    /// inherits that taint.
+    pub tainted: bool,
+}
+
+/// What the scheduler knows of one call that the tool it runs must not be left to guess:
+/// who decided it and whether the turn behind it is tainted. Scoped around that one call's
+/// execution; nothing a model wrote can reach it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallContext {
+    pub lease: Option<u64>,
+    pub tainted: bool,
+}
+
+tokio::task_local! {
+    /// The [`CallContext`] of the call being executed.
+    pub static CALL_CONTEXT: CallContext;
+    /// Set around a worker's launch when its launching turn was tainted: the runner marks the
+    /// worker's node tainted before it can run anything.
+    pub static LAUNCH_TAINTED: bool;
+    /// The node label a launching host gives the worker (its recovery identity).
+    pub static LAUNCH_LABEL: &'static str;
 }
 
 /// When the gate is asked.
@@ -75,6 +100,11 @@ impl LaunchClaim {
             return cancel;
         };
         let linked = cancel.child_token();
+        // A stop that already fired reaches the child synchronously, not through a task
+        // that may be scheduled after the stop's drain looked.
+        if stop.is_cancelled() {
+            linked.cancel();
+        }
         let (watched, ended) = (linked.clone(), self.ended.clone());
         tokio::spawn(async move {
             tokio::select! {

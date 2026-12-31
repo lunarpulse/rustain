@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 use crate::domain::models::turn::TurnRoute;
 use crate::domain::ports::{LaunchClaim, LaunchFacts, LaunchGate, LaunchRefusal, LaunchStage};
 
-/// Whether a writer is attached at this moment. Bound by the server once it exists.
-pub type WriterLive = Arc<dyn Fn() -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+/// Whether writer lease `n` (a connection id) is the live one at this moment. Bound by the
+/// server once it exists.
+pub type LeaseLive = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// The claims the gate has handed out and not yet seen released.
 #[derive(Default)]
@@ -28,7 +29,7 @@ struct Claims {
 /// The launch gate of one daemon.
 pub struct DaemonLaunchGate {
     config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>,
-    writer: OnceLock<WriterLive>,
+    lease_live: OnceLock<LeaseLive>,
     stop: CancellationToken,
     claims: Arc<Claims>,
 }
@@ -37,15 +38,15 @@ impl DaemonLaunchGate {
     pub fn new(config: Arc<arc_swap::ArcSwap<crate::domain::models::AppConfig>>) -> Arc<Self> {
         Arc::new(Self {
             config,
-            writer: OnceLock::new(),
+            lease_live: OnceLock::new(),
             stop: CancellationToken::new(),
             claims: Arc::default(),
         })
     }
 
-    /// Bind the daemon's writer presence. Once; an unbound gate admits nothing.
-    pub fn bind_writer(&self, live: WriterLive) -> bool {
-        self.writer.set(live).is_ok()
+    /// Bind the daemon's writer lease check. Once; an unbound gate admits nothing.
+    pub fn bind_lease(&self, live: LeaseLive) -> bool {
+        self.lease_live.set(live).is_ok()
     }
 
     /// Close admission and cancel every child the gate admitted. Idempotent.
@@ -124,6 +125,12 @@ impl LaunchGate for DaemonLaunchGate {
         stage: LaunchStage,
     ) -> Result<LaunchClaim, LaunchRefusal> {
         let refuse = |why: String| Err(LaunchRefusal(format!("{why} Nothing was started.")));
+        // The claim comes first, before anything is awaited or checked: a stop either sees it
+        // (and waits for it) or this admission sees the stop. A refusal drops it again.
+        let claim = match stage {
+            LaunchStage::Call => LaunchClaim::none(),
+            LaunchStage::BeforeStart => self.claim(),
+        };
         if self.stop.is_cancelled() {
             return refuse("The daemon is stopping.".to_owned());
         }
@@ -138,15 +145,109 @@ impl LaunchGate for DaemonLaunchGate {
                     .to_owned(),
             );
         }
-        let Some(writer) = self.writer.get() else {
-            return refuse("No operator is attached to approve a launch.".to_owned());
-        };
-        if !writer().await {
-            return refuse("No operator is attached to approve a launch.".to_owned());
+        // A worker's attempts cannot be reserved against the daily cap yet, so with one
+        // configured nothing is started rather than spent beyond it unseen.
+        if self.config.load().budget.daily_limit_usd.is_some() {
+            return refuse(
+                "A daily spend cap is configured and a worker's spend cannot be reserved against it."
+                    .to_owned(),
+            );
         }
-        Ok(match stage {
-            LaunchStage::Call => LaunchClaim::none(),
-            LaunchStage::BeforeStart => self.claim(),
-        })
+        // The launch is the one the writer who holds the lease decided: not any writer, and not
+        // a call no writer decided.
+        let decided_by_live_lease = match (facts.lease, self.lease_live.get()) {
+            (Some(lease), Some(live)) => live(lease),
+            _ => false,
+        };
+        if !decided_by_live_lease {
+            return refuse("The writer who approved this launch is no longer attached.".to_owned());
+        }
+        Ok(claim)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate_with_lease(live: u64) -> Arc<DaemonLaunchGate> {
+        let gate = DaemonLaunchGate::new(Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::domain::models::AppConfig::default(),
+        )));
+        gate.bind_lease(Arc::new(move |lease| lease == live));
+        gate
+    }
+
+    fn facts(lease: Option<u64>) -> LaunchFacts {
+        LaunchFacts {
+            route: Some(TurnRoute::Interactive),
+            conversation_id: "c".into(),
+            lease,
+            tainted: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_needs_the_lease_that_decided_it_not_any_writer() {
+        let gate = gate_with_lease(5);
+        // Another writer holds the lease now: the one who approved is gone.
+        assert!(
+            gate.admit(&facts(Some(4)), LaunchStage::BeforeStart)
+                .await
+                .is_err()
+        );
+        // A call no writer decided is not approved.
+        assert!(gate.admit(&facts(None), LaunchStage::Call).await.is_err());
+        assert!(
+            gate.admit(&facts(Some(5)), LaunchStage::BeforeStart)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            gate.claims.live.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_admission_holds_no_claim_and_a_close_waits_for_an_admitted_one() {
+        let gate = gate_with_lease(5);
+        let claim = gate
+            .admit(&facts(Some(5)), LaunchStage::BeforeStart)
+            .await
+            .expect("admitted");
+        gate.close();
+        // Admission is closed with the stop: a later launch is refused and leaves no claim.
+        assert!(
+            gate.admit(&facts(Some(5)), LaunchStage::BeforeStart)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            gate.claims.live.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        // The stop reaches the admitted child's token with no scheduling in between.
+        let token = claim.bind(CancellationToken::new());
+        assert!(token.is_cancelled());
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), gate.settled());
+        assert!(waiting.await.is_err(), "settled while a claim was live");
+        drop(claim);
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.settled())
+            .await
+            .expect("settled once the claim ended");
+    }
+
+    #[tokio::test]
+    async fn a_daily_cap_refuses_the_launch() {
+        let mut config = crate::domain::models::AppConfig::default();
+        config.budget.daily_limit_usd = Some(1.0);
+        let gate = DaemonLaunchGate::new(Arc::new(arc_swap::ArcSwap::from_pointee(config)));
+        gate.bind_lease(Arc::new(|_| true));
+        assert!(
+            gate.admit(&facts(Some(1)), LaunchStage::Call)
+                .await
+                .is_err()
+        );
     }
 }
