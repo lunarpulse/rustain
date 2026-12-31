@@ -194,10 +194,14 @@ async fn states_replay() -> i32 {
     }
     say(room_states::panel().trim_end_matches('\n'));
     match read_state_key() {
-        Some(state) => room_replay(None, Some(state)).await,
-        None => {
+        Ok(Some(state)) => room_replay(None, Some(state)).await,
+        Ok(None) => {
             say("Nothing was started.");
             0
+        }
+        Err(sentence) => {
+            warn(sentence);
+            2
         }
     }
 }
@@ -208,35 +212,87 @@ async fn states_replay() -> i32 {
     2
 }
 
-/// One key from the terminal, without a line: `1` to `4` name a state; `q`, Ctrl-D or a closed
-/// terminal leave. Any other key is asked again. The terminal's modes are put back.
+/// The terminal modes standard input had before the chooser changed them, for the signal
+/// handler that puts them back (a plain static: a handler may touch nothing else).
 #[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
-fn read_state_key() -> Option<RoomState> {
-    // SAFETY: plain termios calls on standard input, whose state is saved and restored.
+static CHOOSER_SAVED: std::sync::Mutex<Option<libc::termios>> = std::sync::Mutex::new(None);
+
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+extern "C" fn restore_and_die(signal: libc::c_int) {
+    // SAFETY: `tcsetattr`, `signal` and `raise` are async-signal-safe; the lock is only
+    // tried, never waited for, so a handler cannot deadlock against the chooser's own hold.
+    unsafe {
+        if let Ok(saved) = CHOOSER_SAVED.try_lock() {
+            if let Some(modes) = saved.as_ref() {
+                libc::tcsetattr(0, libc::TCSANOW, modes);
+            }
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Why the chooser could not read a key.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+const CHOOSER_FAILED: &str = "the terminal could not be set up to read a key. Nothing was started.";
+
+/// One key from the terminal, without a line: `1` to `4` name a state; `q`, Ctrl-C, Ctrl-D or
+/// a closed terminal leave. Any other key is asked again.
+///
+/// While it waits the terminal has no echo and no line, and Ctrl-C arrives as a key, so it
+/// is a way out that restores the terminal; a signal (SIGTERM, SIGHUP, the terminal closing)
+/// puts the modes back before it takes its default effect.
+///
+/// # Errors
+/// The terminal's modes could not be read or set.
+#[cfg(all(target_os = "linux", feature = "relay-server", feature = "p2p"))]
+fn read_state_key() -> Result<Option<RoomState>, &'static str> {
+    // SAFETY: plain termios and signal calls on standard input, whose modes are saved first
+    // and put back on every way out that this function can see.
     unsafe {
         let mut saved: libc::termios = std::mem::zeroed();
-        let raw = libc::tcgetattr(0, &mut saved) == 0;
-        if raw {
-            let mut cbreak = saved;
-            cbreak.c_lflag &= !(libc::ICANON | libc::ECHO);
-            cbreak.c_cc[libc::VMIN] = 1;
-            cbreak.c_cc[libc::VTIME] = 0;
-            libc::tcsetattr(0, libc::TCSANOW, &cbreak);
+        if libc::tcgetattr(0, &mut saved) != 0 {
+            return Err(CHOOSER_FAILED);
         }
-        let chosen = loop {
-            let mut byte = 0_u8;
-            let count = libc::read(0, (&mut byte as *mut u8).cast(), 1);
-            if count <= 0 || byte == b'q' || byte == 4 {
-                break None;
+        let mut cbreak = saved;
+        cbreak.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+        cbreak.c_cc[libc::VMIN] = 1;
+        cbreak.c_cc[libc::VTIME] = 0;
+        if let Ok(mut held) = CHOOSER_SAVED.lock() {
+            *held = Some(saved);
+        }
+        let handler = restore_and_die as extern "C" fn(libc::c_int);
+        let before: Vec<(libc::c_int, libc::sighandler_t)> =
+            [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT]
+                .into_iter()
+                .map(|signal| (signal, libc::signal(signal, handler as libc::sighandler_t)))
+                .collect();
+        let set = libc::tcsetattr(0, libc::TCSANOW, &cbreak) == 0;
+        let chosen = if set {
+            loop {
+                let mut byte = 0_u8;
+                let count = libc::read(0, (&mut byte as *mut u8).cast(), 1);
+                if count <= 0 || matches!(byte, b'q' | 3 | 4) {
+                    break None;
+                }
+                if let Some(state) = RoomState::from_key(byte) {
+                    break Some(state);
+                }
             }
-            if let Some(state) = RoomState::from_key(byte) {
-                break Some(state);
-            }
+        } else {
+            None
         };
-        if raw {
-            libc::tcsetattr(0, libc::TCSANOW, &saved);
+        let restored = !set || libc::tcsetattr(0, libc::TCSANOW, &saved) == 0;
+        for (signal, handler) in before {
+            libc::signal(signal, handler);
         }
-        chosen
+        if let Ok(mut held) = CHOOSER_SAVED.lock() {
+            *held = None;
+        }
+        if !set || !restored {
+            return Err(CHOOSER_FAILED);
+        }
+        Ok(chosen)
     }
 }
 

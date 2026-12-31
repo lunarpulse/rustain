@@ -94,6 +94,7 @@ pub fn room_key_bytes(name: &str) -> Option<&'static [u8]> {
         "room_say" => b"r",
         "member_invite" => b"i",
         "member_coop" => b"o",
+        "room_actions" => b"a",
         "room_leave" => b"L",
         "invite_limit" => b"l",
         "share_summary" => b"u",
@@ -321,6 +322,7 @@ pub async fn replay_room(options: RoomReplayOptions) -> Result<RunLedger, String
             pairs: 0,
             decisions: BTreeMap::new(),
             invites: BTreeMap::new(),
+            writers: BTreeMap::new(),
             last_open: BTreeMap::new(),
             ledger: &mut ledger,
         };
@@ -413,7 +415,11 @@ struct RoomPlayer<'a> {
     pairs: usize,
     decisions: BTreeMap<String, Bound>,
     /// The invite each writer was shown, by identity: a later sight must be the same one.
+    /// Spent when the invite is answered.
     invites: BTreeMap<String, String>,
+    /// The writer (incarnation and lease) each pane's first card was seen on: a card seen again
+    /// must be on that writer.
+    writers: BTreeMap<String, (String, u64)>,
     last_open: BTreeMap<String, Instant>,
     ledger: &'a mut RunLedger,
 }
@@ -484,18 +490,25 @@ impl RoomPlayer<'_> {
         total: usize,
     ) -> Settled {
         self.decisions.clear();
+        self.invites.clear();
+        self.writers.clear();
         // These journeys ask no model: a scene that held but asked one did not hold what it
         // claims (nothing reaches an agent from a room that nobody named it in).
         let result = match result {
             Ok(()) if model_turns(&self.responder.seen()) > 0 => Err(Fail::Step(
-                "a model was asked for a turn; these scenes ask none".to_owned(),
+                "after the last step: a model was asked for a turn; these scenes ask none"
+                    .to_owned(),
             )),
             other => other,
         };
         let (outcome, ended) = match result {
             Ok(()) => (SceneOutcome::Held, None),
             Err(Fail::Step(reason)) => (
-                SceneOutcome::DidNotHold(format!("Step {} of {total}: {reason}", done + 1)),
+                SceneOutcome::DidNotHold(if done >= total {
+                    format!("All {total} steps ran, then: {reason}")
+                } else {
+                    format!("Step {} of {total}: {reason}", done + 1)
+                }),
                 None,
             ),
             Err(Fail::Stopped(reason)) => (
@@ -556,6 +569,15 @@ impl RoomPlayer<'_> {
                     me.side_text(side).contains(&wanted).then_some(())
                 })
                 .await
+            }
+            Act::Lacks(actor, text) => {
+                let side = Self::side_of(actor)?;
+                if self.side_text(side).contains(&squeezed(text)) {
+                    return Err(Fail::Step(format!(
+                        "`{text}` is on {actor}, and must not be"
+                    )));
+                }
+                Ok(())
             }
             Act::Fresh(actor, text, ms, members) => self.fresh(actor, text, ms, members).await,
             Act::Card(actor, kind) => {
@@ -921,6 +943,25 @@ impl RoomPlayer<'_> {
     /// Wait for the pane's port to show a card of `kind`. A card that waits in the queue is
     /// opened as a person opens it, by the keys the product's own footer names.
     async fn await_card(&mut self, pane: &str, kind: &str, timeout_ms: u64) -> Result<Bound, Fail> {
+        let bound = self.observe_card(pane, kind, timeout_ms).await?;
+        let writer = (bound.incarnation.clone(), bound.lease);
+        match self.writers.get(pane) {
+            Some(first) if *first != writer => Err(Fail::Step(format!(
+                "{pane} is not the writer its first card was seen on"
+            ))),
+            _ => {
+                self.writers.insert(pane.to_owned(), writer);
+                Ok(bound)
+            }
+        }
+    }
+
+    async fn observe_card(
+        &mut self,
+        pane: &str,
+        kind: &str,
+        timeout_ms: u64,
+    ) -> Result<Bound, Fail> {
         let pane = pane.to_owned();
         let kind = kind.to_owned();
         self.until(&format!("a {kind} card on {pane}"), timeout_ms, |me| {
@@ -1140,7 +1181,13 @@ impl RoomPlayer<'_> {
                 .decide(&state, &card, answer)
                 .map_err(|error| Fail::Step(format!("{} did not answer: {error}", bound.pane)))?;
             match outcome {
-                Outcome::Applied => return Ok(()),
+                Outcome::Applied => {
+                    if bound.decision.kind == "room_invite" {
+                        // The edit this binding allowed is spent; a later invite is a new one.
+                        self.invites.remove(&bound.pane);
+                    }
+                    return Ok(());
+                }
                 // Too early, or not yet offered (an invite offers an accept only once its limit
                 // is set): looked at again within the bound.
                 Outcome::Unarmed | Outcome::NotOffered if Instant::now() < deadline => {

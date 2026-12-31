@@ -15,8 +15,10 @@ The creator's machine stops in states 1 and 2, so those wait for the product's o
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 
+import pexpect
 import pytest
 
 from test_story_28_1_pack import (  # noqa: F401  (`world` is a fixture)
@@ -109,3 +111,33 @@ def test_state_1_a_co_operator_acts_for_the_room_when_the_creator_is_away(world)
 @pytest.mark.timeout(1500)
 def test_state_2_the_room_is_unattended_when_the_creator_and_the_co_operator_are_away(world):
     _run_state(world, "2", "scene 22 state-unattended")
+
+
+def _chooser():
+    """The launcher at its prompt, on a terminal pexpect can read the modes of."""
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "TERM")}
+    child = pexpect.spawn(str(_binary()), ["try", "--room", "--states"], env=env,
+                          dimensions=(30, 130), encoding="utf-8")
+    child.expect("Press 1 to 4", timeout=60)
+    return child
+
+
+@MARK
+@pytest.mark.parametrize("how", ["ctrl-c", "sigterm", "sighup"])
+def test_interrupting_the_chooser_puts_the_terminals_echo_back(how):
+    """At the prompt the terminal has no echo and no line; however the prompt is left, the
+    terminal is the one the person had."""
+    child = _chooser()
+    try:
+        assert child.getecho() is False, "the chooser should be reading single keys"
+        if how == "ctrl-c":
+            child.send("\x03")
+        else:
+            child.kill(signal.SIGTERM if how == "sigterm" else signal.SIGHUP)
+        child.expect(pexpect.EOF, timeout=30)
+        assert child.getecho() is True, "the terminal was left without echo"
+        child.close()
+        if how == "ctrl-c":
+            assert child.exitstatus == 0
+    finally:
+        child.close(force=True)

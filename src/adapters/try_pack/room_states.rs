@@ -160,6 +160,8 @@ pub enum Act {
     Card(&'static str, &'static str),
     /// The actor answers the card it was shown.
     Decide(&'static str, RoomChoice),
+    /// The actor's screen does not show this text now.
+    Lacks(&'static str, &'static str),
     /// The actor's machine stops: its rustain ends, as when its operator closes the laptop.
     Stop(&'static str),
 }
@@ -175,8 +177,18 @@ const APPOINT: [Act; 5] = [
     Act::Key("dev", "down"),
     Act::Sees("dev", "Make co-operator", SHORT_MS),
     Act::Key("dev", "member_coop"),
-    Act::Fresh("test", "co-operator", 60_000, true),
+    Act::Fresh("test", "Mina (you) co-operator", 60_000, true),
 ];
+
+/// What the Actions list of `actor` says, read and closed again. The list names every action
+/// and why one cannot be taken now.
+const fn actions(actor: &'static str, says: &'static str) -> [Act; 3] {
+    [
+        Act::Key(actor, "room_actions"),
+        Act::Sees(actor, says, SHORT_MS),
+        Act::Key(actor, "esc"),
+    ]
+}
 
 /// Kira opens the leave frame and the frame shows the successors.
 const LEAVE: [Act; 3] = [
@@ -185,57 +197,84 @@ const LEAVE: [Act; 3] = [
     Act::Sees("dev", "Successor:", SHORT_MS),
 ];
 
-/// What a state does after the room of scene 9 stands.
+const CREATOR_OR_COOP: &str = "Invite an agent... unavailable: only the creator or a co-operator";
+const READ_ONLY: &str = "Invite an agent... unavailable: the room is read-only";
+
+/// What a state does after the room of scene 9 stands: the state itself, then what each pane
+/// that is up says it can and cannot do.
 #[must_use]
 pub fn acts(state: RoomState) -> Vec<Act> {
+    let mut acts: Vec<Act> = Vec::new();
     match state {
-        RoomState::Acting => [
-            &APPOINT[..],
-            &[
+        RoomState::Acting => {
+            acts.extend(APPOINT);
+            acts.extend([
                 Act::Stop("dev"),
                 Act::Fresh("test", "You act for the room.", ABSENT_MS, false),
                 Act::Fresh("docs", "A co-operator acts for the room.", ABSENT_MS, false),
-            ],
-        ]
-        .concat(),
-        RoomState::Unattended => [
-            &APPOINT[..],
-            &[
-                Act::Fresh("docs", "co-operator", 60_000, true),
+                // The co-operator may invite and remove, and may not change the room's terms
+                // or make co-operators; a member may do none of them.
+                Act::Lacks("test", "Invite an agent... unavailable"),
+            ]);
+            acts.extend(actions(
+                "test",
+                "Room settings: budget, topic unavailable: only the creator changes these",
+            ));
+            acts.extend(actions("docs", CREATOR_OR_COOP));
+        }
+        RoomState::Unattended => {
+            acts.extend(APPOINT);
+            acts.extend([
+                Act::Fresh("docs", "Mina co-operator", 60_000, true),
                 Act::Stop("dev"),
                 Act::Stop("test"),
                 Act::Fresh("docs", "Unattended:", ABSENT_MS, false),
-            ],
-        ]
-        .concat(),
-        RoomState::Successor => [
-            &LEAVE[..],
-            &[
+            ]);
+            acts.extend(actions("docs", CREATOR_OR_COOP));
+        }
+        RoomState::Successor => {
+            acts.extend(LEAVE);
+            acts.extend([
                 // The first row is the first other member: Mina.
                 Act::Key("dev", "space"),
                 Act::Sees("dev", "(x)", SHORT_MS),
+                // The chosen row is observed again, on the same writer, before the vote.
+                Act::Card("dev", "room_leave"),
                 Act::Decide("dev", RoomChoice::Confirm),
                 Act::Fresh("test", "you are the creator", 90_000, false),
                 Act::Fresh("docs", "Mina creator", 90_000, true),
-            ],
-        ]
-        .concat(),
-        RoomState::Archive => [
-            &LEAVE[..],
-            &[
+                Act::Fresh("dev", "This copy is read-only.", 90_000, false),
+            ]);
+            // The new creator may invite, remove and make co-operators; the one who left, and
+            // a member, may not.
+            acts.push(Act::Lacks("test", "Invite an agent... unavailable"));
+            acts.push(Act::Lacks(
+                "test",
+                "Make or withdraw a co-operator... unavailable",
+            ));
+            acts.extend(actions("dev", READ_ONLY));
+            acts.extend(actions("docs", CREATOR_OR_COOP));
+        }
+        RoomState::Archive => {
+            acts.extend(LEAVE);
+            acts.extend([
                 // The last row is the explicit choice of no successor.
                 Act::Key("dev", "down"),
                 Act::Key("dev", "down"),
                 Act::Key("dev", "space"),
                 Act::Sees("dev", "(x) No successor", SHORT_MS),
+                Act::Card("dev", "room_leave"),
                 Act::Decide("dev", RoomChoice::Confirm),
                 Act::Fresh("dev", "This room is read-only.", 90_000, false),
                 Act::Fresh("test", "This room is read-only.", 90_000, false),
                 Act::Fresh("docs", "This room is read-only.", 90_000, false),
-            ],
-        ]
-        .concat(),
+            ]);
+            for actor in ["dev", "test", "docs"] {
+                acts.extend(actions(actor, READ_ONLY));
+            }
+        }
     }
+    acts
 }
 
 #[cfg(test)]
@@ -282,11 +321,53 @@ mod tests {
                         );
                     }
                     Act::Sees(actor, ..)
+                    | Act::Lacks(actor, _)
                     | Act::Fresh(actor, ..)
                     | Act::Card(actor, _)
                     | Act::Decide(actor, _)
                     | Act::Stop(actor) => assert!(actors.contains(&actor)),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leave_is_observed_again_after_its_choice_and_before_the_vote() {
+        for state in [RoomState::Successor, RoomState::Archive] {
+            let acts = acts(state);
+            let vote = acts
+                .iter()
+                .position(|act| matches!(act, Act::Decide("dev", _)))
+                .expect("a vote");
+            let seen_again = acts[..vote]
+                .iter()
+                .rposition(|act| matches!(act, Act::Card("dev", "room_leave")))
+                .expect("the card is observed");
+            let chosen = acts[..vote]
+                .iter()
+                .rposition(|act| matches!(act, Act::Sees("dev", text, _) if text.contains("(x)")))
+                .expect("the choice is read");
+            assert!(chosen < seen_again, "the vote binds to the card as chosen");
+        }
+    }
+
+    #[test]
+    fn every_state_reads_what_each_pane_that_is_up_can_and_cannot_do() {
+        for state in ALL {
+            let acts = acts(state);
+            let opened = |who: &str| {
+                acts.iter()
+                    .any(|act| matches!(act, Act::Key(actor, "room_actions") if *actor == who))
+            };
+            match state {
+                RoomState::Acting => assert!(opened("test") && opened("docs")),
+                RoomState::Unattended => assert!(opened("docs")),
+                RoomState::Successor | RoomState::Archive => {
+                    assert!(opened("dev") && opened("docs"));
+                }
+            }
+            if state == RoomState::Archive {
+                assert!(opened("test"));
             }
         }
     }
@@ -300,6 +381,7 @@ mod tests {
                 let actor = match act {
                     Act::Key(actor, _)
                     | Act::Sees(actor, ..)
+                    | Act::Lacks(actor, _)
                     | Act::Fresh(actor, ..)
                     | Act::Card(actor, _)
                     | Act::Decide(actor, _) => Some(actor),

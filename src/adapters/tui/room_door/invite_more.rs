@@ -19,8 +19,6 @@ pub(super) struct InvitePicker {
     pub peers: Option<Vec<PairedPeer>>,
     pub picked: Vec<bool>,
     pub cursor: usize,
-    /// How many agents are paired with this host, whoever is in the room already.
-    pub paired: usize,
     /// Why the host would not list them.
     pub error: Option<String>,
 }
@@ -37,7 +35,6 @@ impl InvitePicker {
             .collect();
         self.picked = peers.iter().map(|peer| kept.contains(&peer.peer)).collect();
         self.cursor = self.cursor.min(peers.len().saturating_sub(1));
-        self.paired = listed.len();
         self.error = None;
         self.peers = Some(peers);
     }
@@ -69,13 +66,10 @@ impl InvitePicker {
                 Some(why) => rows.push(format!("Could not list the paired agents: {why}")),
                 None => rows.push("Looking for paired agents...".to_owned()),
             },
-            Some(peers) if peers.is_empty() && self.paired == 0 => {
-                rows.push("No agent is paired with you yet.".to_owned());
-            }
+            // The host lists only the agents that are neither members nor invited, so an
+            // empty list cannot tell "nobody is paired" from "all of them are in".
             Some(peers) if peers.is_empty() => {
-                rows.push(
-                    "Every agent paired with you is already in this room or invited.".to_owned(),
-                );
+                rows.push("No paired agent is left to invite.".to_owned());
             }
             Some(peers) => {
                 for (index, peer) in peers.iter().enumerate() {

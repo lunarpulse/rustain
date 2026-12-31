@@ -774,6 +774,24 @@ mod live {
             self.exit.clone()
         }
 
+        /// Stop this daemon on purpose, and only if it is still the one this run started and
+        /// still running: one that ended before this call ended on its own (a crash), which is
+        /// never passed off as the stop a script asked for.
+        ///
+        /// # Errors
+        /// The daemon had already ended, and how.
+        fn retire(&mut self) -> Result<(), String> {
+            if let Some(status) = self.reap() {
+                return Err(format!(
+                    "the rustain of {} ended on its own ({status}) before it was stopped",
+                    self.name()
+                ));
+            }
+            self.finish();
+            self.retired = true;
+            Ok(())
+        }
+
         /// Kill the group and reap the leader. A child that is gone (reaped behind this
         /// run's back, as when `SIGCHLD` is ignored) is never signalled: its number may
         /// belong to someone else by now.
@@ -1435,9 +1453,7 @@ mod live {
                 .ok_or_else(|| {
                     RunRefusal::Spec("the actor to stop is not part of this run".to_owned())
                 })?;
-            actor.finish();
-            actor.retired = true;
-            Ok(())
+            actor.retire().map_err(RunRefusal::Spec)
         }
 
         /// Cut the closed relay: its listeners close and every session through it ends.
@@ -1532,6 +1548,32 @@ mod live {
                 !root.path().join("a/hq/daemon.log").exists(),
                 "nothing was opened before the refusal"
             );
+        }
+
+        #[test]
+        fn a_daemon_that_ended_by_itself_is_not_a_stop_and_a_running_one_is_stopped() {
+            let root = root();
+            let actors = root.path().join("a");
+            private_dir(&actors).expect("dir");
+            let actor = |name: &str, command: &str, args: &[&str]| RunActor {
+                home: ActorHome::create(&actors, name).expect("home"),
+                child: Command::new(command).args(args).spawn().expect("spawn"),
+                exit: None,
+                retired: false,
+            };
+            // It crashed (here: ended) before the script's stop: that is an error, never a
+            // retirement, and the run's wait for a stop would still see it.
+            let mut crashed = actor("crashed", "true", &[]);
+            wait_for_exit(crashed.pid());
+            let why = crashed.retire().expect_err("a crash is not a stop");
+            assert!(why.contains("ended on its own"), "{why}");
+            assert!(!crashed.retired);
+            // A daemon still running is stopped, and its ending is then no reason to stop.
+            let mut running = actor("running", "sleep", &["30"]);
+            running.retire().expect("a running daemon is stopped");
+            assert!(running.retired);
+            assert!(running.exit.is_some());
+            assert_eq!(child_state(running.pid()), ChildState::Gone);
         }
 
         #[test]

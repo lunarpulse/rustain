@@ -732,22 +732,15 @@ fn a_picker_belongs_to_its_writer_and_a_refused_list_says_why_and_offers_a_retry
 }
 
 #[test]
-fn an_empty_picker_says_whether_nobody_is_paired_or_everybody_is_in() {
-    let mut door = picker_door(1);
-    door.apply(&DaemonFrame::RoomInviteResult {
-        outcome: InviteOutcome::Invitable { peers: Vec::new() },
-    });
-    assert_says_tall(&door, &["No agent is paired with you yet."]);
-    let mut door = picker_door(1);
-    door.apply(&DaemonFrame::RoomInviteResult {
-        outcome: InviteOutcome::Invitable {
-            peers: vec![listed(2, "old-2")],
-        },
-    });
-    assert_says_tall(
-        &door,
-        &["Every agent paired with you is already in this room or invited."],
-    );
+fn an_empty_picker_says_no_paired_agent_is_left_whatever_the_reason() {
+    for peers in [Vec::new(), vec![listed(2, "old-2")]] {
+        let mut door = picker_door(1);
+        door.apply(&DaemonFrame::RoomInviteResult {
+            outcome: InviteOutcome::Invitable { peers },
+        });
+        assert_says_tall(&door, &["No paired agent is left to invite."]);
+        assert_silent(&door, &["Looking for paired agents", "[ ] "]);
+    }
 }
 
 #[test]

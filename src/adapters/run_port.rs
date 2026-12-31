@@ -649,7 +649,13 @@ pub fn tui_offer(state: &TuiState, facts: &LogFacts) -> (Option<Decision>, usize
             Decision {
                 kind: name.to_owned(),
                 id: item.source.clone(),
-                digest: digest(&[name, &item.source, &item.summary, &item.detail]),
+                digest: digest(&[
+                    name,
+                    &item.source,
+                    &item.summary,
+                    &item.detail,
+                    &decision_queue::room::consent_fingerprint(&item.subject),
+                ]),
                 armed: ready && *kind != DecisionKind::Pair,
                 answers,
                 typing: in_front && typing,
