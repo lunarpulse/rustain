@@ -26,6 +26,12 @@ pub(crate) fn route_roster_frame(state: &mut TuiState, frame: DaemonFrame) -> Op
         DaemonFrame::RosterResult { request, outcome } => {
             roster_client::on_result(state, request, outcome);
         }
+        #[cfg(feature = "local-engage")]
+        DaemonFrame::InstructResult {
+            request,
+            correlation,
+            outcome,
+        } => crate::adapters::tui::attached_agent::on_result(state, request, &correlation, outcome),
         other => return Some(other),
     }
     None

@@ -107,6 +107,8 @@ const fn w(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Bi
     .local()
 }
 
+/// An agent-window row both hosts have: the attached host opens this window for a local child
+/// of the daemon, where it holds the instruction editor (Story 26.5).
 const fn g(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Binding {
     bind(
         Context::AgentWindow,
@@ -114,7 +116,11 @@ const fn g(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Bi
         CommandId::Mission(command),
         label,
     )
-    .local()
+}
+
+/// An agent-window row only the standalone host has: it acts through the local registry.
+const fn gl(keys: &'static [Key], command: MissionCmd, label: &'static str) -> Binding {
+    g(keys, command, label).local()
 }
 
 #[cfg(feature = "session-visit")]
@@ -137,7 +143,6 @@ const fn engage(keys: &'static [Key], command: MissionCmd, label: &'static str) 
         CommandId::Mission(command),
         label,
     )
-    .local()
     .feature("local-engage")
 }
 
@@ -200,15 +205,15 @@ pub const ROWS: &[Binding] = &[
     // ── the agent window (local) ──
     #[cfg(feature = "local-engage")]
     g(&[Key::Char('e')], MissionCmd::Engage, "Engage").feature("local-engage").does("Edit a private local instruction for this exact owned attempt; viewing never sends"),
-    g(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").does("Pause the agent, or resume it when suspended"),
-    g(&[Key::Char('x')], MissionCmd::Kill, "Kill").does("Ask to kill the agent and its subtree; a decision confirms it"),
+    gl(&[Key::Char('p')], MissionCmd::Pause, "Pause/Resume").does("Pause the agent, or resume it when suspended"),
+    gl(&[Key::Char('x')], MissionCmd::Kill, "Kill").does("Ask to kill the agent and its subtree; a decision confirms it"),
     g(&[Key::Char('c')], MissionCmd::CopyTranscript, "Copy").copy().does("Copy the agent transcript's original text (refused above 8 MiB), never the sanitized display"),
-    bind(Context::AgentWindow, &[Key::Char('/')], CommandId::Overlay(OverlayCmd::InspectorSearch), "Search").local().does("Show only the transcript lines that contain a query"),
+    bind(Context::AgentWindow, &[Key::Char('/')], CommandId::Overlay(OverlayCmd::InspectorSearch), "Search").does("Show only the transcript lines that contain a query"),
     g(&[Key::Esc], MissionCmd::Back, "Back").does("Clear a kept filter, else back to the frame beneath"),
     g(&[Key::Ctrl('c')], MissionCmd::Back, "").does("Back to the frame beneath without cancelling work"),
-    bind(Context::AgentWindow, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").local().does("Open the Ctrl+X menu above the agent window"),
-    bind(Context::AgentWindow, &[Key::Ctrl('p')], CommandId::Input(InputCmd::OpenPalette), "").local().does("Open the command palette above the agent window"),
-    bind(Context::AgentWindow, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").local().does("Ask to quit without closing the agent window"),
+    bind(Context::AgentWindow, &[Key::Ctrl('x')], CommandId::Global(GlobalCmd::OpenLeader), "menu").does("Open the Ctrl+X menu above the agent window"),
+    bind(Context::AgentWindow, &[Key::Ctrl('p')], CommandId::Input(InputCmd::OpenPalette), "").does("Open the command palette above the agent window"),
+    bind(Context::AgentWindow, &[Key::Ctrl('q')], CommandId::Overlay(OverlayCmd::QuitRequest), "Quit").does("Ask to quit without closing the agent window"),
     // Visit inherits only read-only body scrolling, never agent lifecycle controls.
     #[cfg(feature = "session-visit")]
     visit(&[Key::Left], MissionCmd::PreviousVisit, "Previous").help(HelpCat::Navigation, "← (Visit)", "Session Visit: previous linked, readable source").does("Visit the previous linked and readable source in the same conversation"),

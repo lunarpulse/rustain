@@ -52,6 +52,8 @@ pub(crate) struct WindowEngagement {
     /// The rail painted the copy hint whole on the last paint (the `send_painted` rule).
     pub(super) copy_painted: Cell<bool>,
     pub(super) notice: Option<&'static str>,
+    /// What the daemon said of a refused send (attached host), sanitized by the caller.
+    pub(super) daemon_note: Option<String>,
     // Authorized display projection only. Parking/demotion drops the private body.
     pub(super) reply: Option<String>,
     reply_checked: bool,
@@ -367,7 +369,7 @@ pub(crate) fn set_status(
     id: &CorrelationId,
     status: LocalEngageStatus,
 ) -> bool {
-    use LocalEngageStatus::{Accepted, Attached, Recorded, Refused, Replied, Unknown};
+    use LocalEngageStatus::{Accepted, Attached, Handed, Recorded, Refused, Replied, Unknown};
     let Some(i) = state.engagement_drafts.index(key) else {
         return false;
     };
@@ -379,13 +381,13 @@ pub(crate) fn set_status(
         return false;
     }
     match (&*old, &status) {
-        (Some(Replied { .. } | Refused { .. } | Unknown), _)
+        (Some(Replied { .. } | Refused { .. } | Unknown | Handed), _)
         | (Some(Attached { .. }), Recorded | Accepted | Attached { .. })
         | (Some(Accepted), Recorded) => return false,
         _ => {}
     }
     match status {
-        Replied { .. } => slot.field = TextField::default(),
+        Replied { .. } | Handed => slot.field = TextField::default(),
         // Every edit is refused while pending, so the field is exactly the sent text: it moves
         // into the read-only copy (never into the field again, never to any other place).
         Unknown => {
@@ -404,6 +406,16 @@ pub(crate) fn set_status(
     }
     state.needs_redraw = true;
     true
+}
+
+/// Show what the daemon said of this attempt's refused send next to its receipt.
+pub(crate) fn set_daemon_note(state: &mut TuiState, key: &LocalEngageTarget, words: String) {
+    if let Some(window) = state.agent_window.as_mut()
+        && window.engagement.source.as_ref() == Some(key)
+    {
+        window.engagement.daemon_note = Some(words);
+        state.needs_redraw = true;
+    }
 }
 
 pub(crate) fn needs_reply(state: &TuiState) -> bool {
@@ -532,6 +544,7 @@ fn clear_view(w: &mut WindowEngagement) {
     w.send_painted.set(false);
     w.copy_painted.set(false);
     w.notice = None;
+    w.daemon_note = None;
 }
 
 /// The one ingress of draft text (paste and typed characters). Only text that survives the

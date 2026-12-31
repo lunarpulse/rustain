@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub use super::roster_wire::{RosterDetail, RosterOutcome, RosterRequest};
+pub use super::roster_wire::{InstructOutcome, RosterDetail, RosterOutcome, RosterRequest};
 use crate::adapters::rap::AgentSigner;
 use crate::domain::models::reasoning::Reasoning;
 use crate::domain::models::tool_call::{ApprovalSource, RequestId};
@@ -142,7 +142,13 @@ use crate::infrastructure::runtime::event_bus::RawEvent;
 /// decoded. Local IPC only. The peer wire gains the room profile 8 operations `spend`, `limit`,
 /// `limit_reached`, `force_close`, `reopen`, `hold` and `hold_release`, which an older build
 /// refuses as unknown.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// v30 (Story 26.5, the local half of AC5/AC6): `ClientFrame::InstructChild` and
+/// `DaemonFrame::InstructResult`, the writer's instruction to one running local child of the
+/// daemon and the answer to that connection alone. A v29 peer on either side does not know
+/// them; the exact-match version makes the combination fail at the handshake, before any
+/// instruction could be misread or dropped. Local IPC only: no peer wire changes.
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Hard cap on a single frame's JSON body (8 MiB). A length prefix larger than
 /// this is rejected before allocation — a garbled or hostile peer cannot force
@@ -902,6 +908,21 @@ pub enum ClientFrame {
     Roster {
         request: u32,
         action: crate::adapters::daemon::roster_wire::RosterRequest,
+    },
+    /// The writer's instruction to one running local child of this daemon (Story 26.5,
+    /// protocol 30). The same gate as every writer act: TrustedLocal, read-write **and** the
+    /// connection holding the writer lease, checked at dispatch and again immediately before the
+    /// instruction is handed over; a read-only attachment, a peer connection and a connection
+    /// that lost the lease are refused and nothing is sent. The daemon resolves the child
+    /// itself: only a running, owned, local node of its own registry is instructed, never a
+    /// paired peer's node and never one that has settled. `correlation` is the client's key of
+    /// this one send, echoed by the answer ([`DaemonFrame::InstructResult`]); a correlation is
+    /// handed over at most once.
+    InstructChild {
+        request: u32,
+        correlation: String,
+        agent_id: crate::domain::models::AgentId,
+        text: crate::adapters::share::PrivateText,
     },
     /// A pairing act on the control centre's writer surface (Story 26.2): read a
     /// pasted link, say *the words match* / *they differ*, or ask where the
@@ -2243,6 +2264,12 @@ pub enum DaemonFrame {
         request: u32,
         outcome: crate::adapters::daemon::roster_wire::RosterOutcome,
     },
+    /// The answer to a [`ClientFrame::InstructChild`], to its connection alone.
+    InstructResult {
+        request: u32,
+        correlation: String,
+        outcome: crate::adapters::daemon::roster_wire::InstructOutcome,
+    },
     /// Pushed to the writer that opened a link: what its reader shows next. Never to a mirror
     /// or a peer attachment.
     ShareReader { event: ReaderEvent },
@@ -2956,6 +2983,12 @@ mod tests {
                 request: 5,
                 effort: Reasoning::Off,
             },
+            ClientFrame::InstructChild {
+                request: 4,
+                correlation: "c-1".into(),
+                agent_id: crate::domain::models::AgentId::new(),
+                text: crate::adapters::share::PrivateText::new("look at the logs"),
+            },
             ClientFrame::Detach,
         ]
     }
@@ -3362,6 +3395,18 @@ mod tests {
                 request: 6,
                 outcome: EffortOutcome::Refused {
                     reason: EffortRefusal::ReadOnly,
+                },
+            },
+            DaemonFrame::InstructResult {
+                request: 4,
+                correlation: "c-1".into(),
+                outcome: InstructOutcome::Accepted,
+            },
+            DaemonFrame::InstructResult {
+                request: 5,
+                correlation: "c-2".into(),
+                outcome: InstructOutcome::Refused {
+                    reason: "That agent is not running. Nothing was sent.".into(),
                 },
             },
             DaemonFrame::Detached,

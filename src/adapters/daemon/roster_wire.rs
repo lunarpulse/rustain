@@ -57,6 +57,22 @@ pub enum RosterOutcome {
     Stale,
 }
 
+/// What became of one instruction to a local child (`ClientFrame::InstructChild`), said to the
+/// connection that sent it. Never a claim the child read or followed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum InstructOutcome {
+    /// The daemon put the instruction into the child's mailbox. That is all it says.
+    Accepted,
+    /// Nothing was sent; `reason` is a sentence for the operator.
+    Refused { reason: String },
+}
+
+/// The longest instruction, in bytes (the standalone editor's own bound).
+pub const INSTRUCT_MAX_BYTES: usize = 8 * 1024;
+/// The longest correlation a send may carry.
+pub const INSTRUCT_MAX_CORRELATION: usize = 256;
+
 /// Said to a connection that is not the current writer.
 pub const NOT_WRITER_WORDS: &str = "Read-only: writer permission lost.";
 /// Said to a peer-tier connection.

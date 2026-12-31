@@ -2442,7 +2442,7 @@ pub async fn run_attached(
                         | DaemonFrame::HeldPeerMessages { .. }
                         | DaemonFrame::PeerOwnerResult { .. }
                         | DaemonFrame::Roster { .. }
-                        | DaemonFrame::RosterResult { .. }
+                        | DaemonFrame::RosterResult { .. } | DaemonFrame::InstructResult { .. }
                         | DaemonFrame::SessionsResult { .. }))) => {
                             attach_conversation::route_conversation_frame(&mut state, frame);
                         }

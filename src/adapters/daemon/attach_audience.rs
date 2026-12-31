@@ -199,6 +199,7 @@ pub(super) fn frame_variant_name(frame: &DaemonFrame) -> &'static str {
         DaemonFrame::ShareResult { .. } => "ShareResult",
         DaemonFrame::Roster { .. } => "Roster",
         DaemonFrame::RosterResult { .. } => "RosterResult",
+        DaemonFrame::InstructResult { .. } => "InstructResult",
         DaemonFrame::ShareReader { .. } => "ShareReader",
         DaemonFrame::PairState { .. } => "PairState",
         DaemonFrame::PairNotice { .. } => "PairNotice",

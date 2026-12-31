@@ -111,8 +111,8 @@ fn proto17_the_v16_refusal_bytes_decode_in_this_build() {
     assert_eq!(serde_json::to_vec(&frame).unwrap(), V16_DAEMON_REFUSAL);
     assert_eq!(
         crate::adapters::daemon::protocol::PROTOCOL_VERSION,
-        29,
-        "this build declares 29 in its Attach (28.6: spend and stop; 28.5 and 26.5's roster frames share 28)"
+        30,
+        "this build declares 30 in its Attach (26.5: instruct a child; 28.6: spend and stop; 28.5 and 26.5's roster frames share 28)"
     );
 }
 
