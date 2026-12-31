@@ -1258,6 +1258,13 @@ pub enum PairAction {
         #[serde(default)]
         decision: u64,
     },
+    /// *The words match, and let my agent and this peer talk*: a `Vote { yes: true }` that is
+    /// also the writer's explicit conversation opt-in (the `t` key of the words card). Names
+    /// the comparison like any yes.
+    VoteTalk {
+        #[serde(default)]
+        decision: u64,
+    },
     /// Report the current state again (a surface that just attached or resumed).
     Sync,
 }
@@ -1318,6 +1325,11 @@ pub enum PeerOwnerRequest {
         /// The tuple asked about.
         tuple: AuthorityTuple,
     },
+    /// Whether the owner's transport carries the paired conversation, asked after a
+    /// pairing opt-in so the receipt can say when a restart is needed. `Done`: it does,
+    /// or no transport exists yet (the pairing that brings it up composes conversation
+    /// then). `Refused`: a transport is up without it. Brings nothing up and changes nothing.
+    ConversationState,
     /// One paired-conversation message (Story 26.3). The text rides this local
     /// socket to the owner and nowhere else; every answer about it is body-free.
     Converse {

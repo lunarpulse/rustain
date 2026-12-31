@@ -82,10 +82,10 @@ rustain try --mode live < record.txt     # the pages, then the UX block for the 
 Live mode starts nothing and spends nothing. You follow the pages on two hosts that each run
 rustain, with the provider you chose on each; the replies are the provider's, neither rustain says
 REPLAY, and there is no manual configuration edit, restart or pull: conversation is turned on at
-the pairing itself (`rustain pair --talk` on srv, `/pair talk` on hq before pasting the link),
-which writes `conversation-opt-in.toml` in each host's own configuration directory when you
-confirm the words (see "Conversation opt-in at pairing" in `docs/relay-pairing.md`). `/pair talk`
-is an extra thing a person does on hq and is counted. An observer writes one line
+the pairing itself: where the words are compared, answer `t` instead of `y` (type `t` on srv,
+press `t` on hq). That writes `conversation-opt-in.toml` in each host's own configuration
+directory when you confirm (see "Conversation opt-in at pairing" in `docs/relay-pairing.md`) and
+costs no extra action, because it replaces the `y`. An observer writes one line
 for every thing a person does (a command or start, a paste, a question, a confirmation, a consent,
 a retry; failed inputs and retries count), with a monotonic time in seconds, tab separated:
 

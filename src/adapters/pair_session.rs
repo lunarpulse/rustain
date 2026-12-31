@@ -71,6 +71,14 @@ pub enum Command {
         /// The comparison's token.
         decision: u64,
     },
+    /// *The words match, and let my agent and this peer talk*: a *yes* that is also the
+    /// operator's explicit conversation opt-in for this peer (a distinct key on the words
+    /// card, `t`). Bound to the comparison exactly like a plain *yes*; a plain *yes* never
+    /// opts in.
+    YesTalk {
+        /// The comparison's token.
+        decision: u64,
+    },
     /// *They differ* (or: leave now). Requests cancellation; claims nothing. Bound to
     /// the comparison it answers exactly like a *yes*: a delayed *no* for an earlier
     /// comparison cancels nothing. Before any words exist there is no comparison and
@@ -134,6 +142,11 @@ pub trait OwnerPort: Send + Sync + 'static {
     /// `Done` only when the owner acknowledges exactly this tuple; a pairing that was
     /// replaced or revoked first is refused, never acknowledged.
     fn hand_off(&self, tuple: &AuthorityTuple) -> HandOff;
+    /// Whether the owner's transport carries the paired conversation, so an opt-in saved now
+    /// acts without a restart. `None`: not known (an owner that cannot be asked).
+    fn conversation_ready(&self) -> Option<bool> {
+        None
+    }
     /// Whether the owner holds `tuple`'s ordinary route now: the query that tells a lost
     /// acknowledgement from a refusal.
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness;
@@ -171,11 +184,14 @@ pub struct SessionEnv {
     pub relay_url: String,
     /// The transport owner.
     pub owner: Arc<dyn OwnerPort>,
-    /// Where to record the operator's conversation opt-in. `Some` only when the operator
-    /// asked for it for **this** pairing (`rustain pair --talk`, `/pair talk`): the default
-    /// is `None`, and nothing else ever sets it. The peer is written at this side's own *yes*
-    /// and taken out again if the pairing does not complete.
+    /// Where an opt-in would be recorded (`None`: the config directory cannot be resolved).
+    /// Nothing is recorded unless the operator asked for it for **this** pairing: [`Self::talk`]
+    /// or a [`Command::YesTalk`]. The peer is written at this side's own *yes* and taken out
+    /// again if the pairing does not complete.
     pub conversation: Option<OptInStore>,
+    /// The operator started this pairing with the opt-in (`rustain pair --talk`, `/pair
+    /// talk`). The default is `false`, and nothing but those acts sets it.
+    pub talk: bool,
 }
 
 /// A running session. Dropping it does not end the pairing: a surface that goes
@@ -246,6 +262,7 @@ impl Session {
         link: Option<PairLink>,
         minted: Option<()>,
     ) -> Self {
+        let talk = env.talk;
         let relay = relay_label(env.rendezvous.origin());
         let link_issuer = link.as_ref().map(|link| link.issuer);
         let first = PairView {
@@ -275,6 +292,7 @@ impl Session {
             view: tx,
             inbox,
             peer: None,
+            talk,
             remote: None,
             opted_in: None,
             conversation: None,
@@ -373,6 +391,8 @@ struct Worker {
     view: Arc<watch::Sender<PairView>>,
     inbox: mpsc::Receiver<Command>,
     peer: Option<String>,
+    /// The operator's opt-in is asked for, at the start or by the confirming key.
+    talk: bool,
     /// The other side's key, once the words are on screen.
     remote: Option<PublicKey>,
     /// The peer this session wrote to the opt-in file (not one that was already there).
@@ -456,11 +476,18 @@ impl Worker {
                 reason: "the peer's key is not an identity".to_owned(),
             },
             Ok(peer) => match store.add(&peer) {
-                Ok(Added::New) => {
-                    self.opted_in = Some(peer);
-                    PairConversation::Allowed
+                Ok(added) => {
+                    if added == Added::New {
+                        self.opted_in = Some(peer);
+                    }
+                    if self.env.owner.conversation_ready() == Some(false) {
+                        PairConversation::AllowedAfterRestart
+                    } else if added == Added::New {
+                        PairConversation::Allowed
+                    } else {
+                        PairConversation::AlreadyAllowed
+                    }
                 }
-                Ok(Added::Present) => PairConversation::AlreadyAllowed,
                 Err(reason) => PairConversation::NotSaved { reason },
             },
         });
@@ -687,10 +714,17 @@ impl Worker {
         let mut quiet_since = Instant::now();
         loop {
             match self.inbox.recv_timeout(POLL) {
-                Ok(Command::Yes { decision }) if !self.voted && self.decision == Some(decision) => {
+                Ok(command)
+                    if yes_of(command).is_some_and(|(decision, _)| {
+                        !self.voted && self.decision == Some(decision)
+                    }) =>
+                {
                     // One use: a second `Yes` for this comparison finds no token.
                     self.decision = None;
-                    self.record_opt_in();
+                    self.talk |= yes_of(command).is_some_and(|(_, talk)| talk);
+                    if self.talk {
+                        self.record_opt_in();
+                    }
                     if let Some(saved) = &self.saved {
                         let transcript = saved.transcript;
                         match self.api.vote(&id, self.role, &self.env.key, &transcript) {
@@ -709,7 +743,7 @@ impl Worker {
                 }
                 // A decision for another comparison, or one already used, counts for
                 // nothing and is never replayed.
-                Ok(Command::Yes { .. }) => {}
+                Ok(Command::Yes { .. } | Command::YesTalk { .. }) => {}
                 Ok(command) if cancels(command, self.token) => {
                     self.set(PairStage::Cancelling);
                     return Concluded::Ended(self.cancel_request());
@@ -1264,6 +1298,15 @@ fn withdraw(journal: &Pairings, grant: &Grant, why: String) -> Conclusion {
 /// the only stray zero is a delayed leave of an earlier session, and its effect is to
 /// cancel a pairing that has not shown its words yet. That fails closed: nothing was
 /// voted, nothing is trusted, and the person simply pairs again.
+/// The comparison a *yes* answers, and whether it carries the conversation opt-in.
+fn yes_of(command: Command) -> Option<(u64, bool)> {
+    match command {
+        Command::Yes { decision } => Some((decision, false)),
+        Command::YesTalk { decision } => Some((decision, true)),
+        Command::No { .. } => None,
+    }
+}
+
 fn cancels(command: Command, token: u64) -> bool {
     command == Command::No { decision: token }
 }
@@ -1333,6 +1376,7 @@ mod tests {
             relay_url: "https://relay.example/".to_owned(),
             owner,
             conversation: None,
+            talk: false,
         };
         let refused = |ending: &PairEnding| matches!(ending, PairEnding::OwnerIncompatible { detail } if detail.contains("v17"));
         // The issuer.
@@ -1465,6 +1509,8 @@ mod tests {
         readiness: parking_lot::Mutex<Readiness>,
         /// What the owner says to the preflight compatibility check.
         preflight: parking_lot::Mutex<Result<(), String>>,
+        /// Whether the owner's transport carries conversation (`None`: it cannot be asked).
+        conversation: Option<bool>,
         /// Runs on each probe (a test's way to act while the probe is in flight).
         during: Box<dyn Fn() + Send + Sync>,
         /// Runs when the handoff is asked for, before the owner answers.
@@ -1482,6 +1528,7 @@ mod tests {
                 handoffs: parking_lot::Mutex::new(Vec::new()),
                 handoff: parking_lot::Mutex::new(HandOff::Done),
                 preflight: parking_lot::Mutex::new(Ok(())),
+                conversation: None,
                 readiness: parking_lot::Mutex::new(Readiness::Ready),
                 during: Box::new(|| {}),
                 before_handoff: Box::new(|| {}),
@@ -1530,6 +1577,9 @@ mod tests {
             self.handoffs.lock().push(tuple.clone());
             (self.before_handoff)();
             self.handoff.lock().clone()
+        }
+        fn conversation_ready(&self) -> Option<bool> {
+            self.conversation
         }
         fn ready(&self, _tuple: &AuthorityTuple) -> Readiness {
             (self.during_ready)();
@@ -2335,6 +2385,7 @@ mod tests {
                 rendezvous,
                 relay_url: RELAY.to_owned(),
                 owner: Arc::new(FakeOwner::new(Vec::new())),
+                talk: store.is_some(),
                 conversation: store,
             },
             role: Role::Issuer,
@@ -2343,6 +2394,7 @@ mod tests {
             view: Arc::new(view),
             inbox: mpsc::channel().1,
             peer: None,
+            talk: true,
             remote: Some(remote),
             opted_in: None,
             conversation: None,
@@ -2424,6 +2476,42 @@ mod tests {
         assert!(
             store.rule(&peer).is_some(),
             "the pairing stands, so does the opt-in"
+        );
+    }
+
+    /// An opt-in saved while the running daemon has its transport up without conversation is
+    /// saved but said not to act yet (a restart); one saved where conversation runs, or where no
+    /// transport exists yet, is simply on.
+    #[test]
+    fn the_receipt_says_when_a_restart_is_needed_for_the_opt_in_to_act() {
+        for (ready, expected) in [
+            (Some(false), PairConversation::AllowedAfterRestart),
+            (Some(true), PairConversation::Allowed),
+            (None, PairConversation::Allowed),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = OptInStore::at(
+                dir.path()
+                    .join(crate::adapters::conversation::opt_in::FILE_NAME),
+            );
+            let mut worker = opt_in_worker(dir.path(), Some(store), public_key(&key(5)));
+            let mut owner = FakeOwner::new(Vec::new());
+            owner.conversation = ready;
+            worker.env.owner = Arc::new(owner);
+            worker.record_opt_in();
+            assert_eq!(worker.conversation, Some(expected), "{ready:?}");
+        }
+    }
+
+    /// Only the confirming key that says so opts in; a plain yes carries none.
+    #[test]
+    fn only_the_talk_yes_carries_the_opt_in_and_both_name_their_comparison() {
+        assert_eq!(yes_of(Command::Yes { decision: 7 }), Some((7, false)));
+        assert_eq!(yes_of(Command::YesTalk { decision: 7 }), Some((7, true)));
+        assert_eq!(yes_of(Command::No { decision: 7 }), None);
+        assert!(
+            !cancels(Command::YesTalk { decision: 7 }, 7),
+            "a yes is not a no"
         );
     }
 

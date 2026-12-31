@@ -135,6 +135,11 @@ impl PeerOwnerPort for LazyPeerOwner {
         if let Some(owner) = self.cell.get() {
             return owner.handle(request).await;
         }
+        // No transport yet: the pairing that brings it up composes conversation then, from the
+        // opt-in file as it is by that time. Nothing is composed to answer this.
+        if matches!(request, PeerOwnerRequest::ConversationState) {
+            return PeerOwnerOutcome::Done;
+        }
         // Only a step of a pairing may bring the transport up, and it is judged before
         // anything is composed: a route step for a **promoted** pairing (matching key
         // and saved paired route joined to its pin), or the proof probe of a live

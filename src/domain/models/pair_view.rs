@@ -81,6 +81,9 @@ pub enum PairConversation {
     Allowed,
     /// The file already carried the peer.
     AlreadyAllowed,
+    /// Saved, but this host's running daemon has its peer transport up without conversation
+    /// and does not compose it again: it acts after the daemon is restarted once.
+    AllowedAfterRestart,
     /// Nothing was written (the reason names the file and what is wrong with it). The pairing
     /// itself is unaffected, and conversation with this peer stays as it was.
     NotSaved { reason: String },
@@ -380,6 +383,12 @@ impl PairConversation {
                 "Conversation with {alias}: on, as you asked. Your agent and {alias} may talk; \
                  `rustain peer revoke {alias}` takes it back. A rule you wrote in your profile \
                  for it wins, and a profile that sets enabled = false keeps conversation off."
+            ),
+            Self::AllowedAfterRestart => format!(
+                "Conversation with {alias}: saved, but NOT yet on. This daemon started its peer \
+                 transport without conversation and keeps it so until it restarts: run \
+                 `rustain daemon stop`, then `rustain daemon start`, once. The pairing is \
+                 unaffected; `rustain peer revoke {alias}` takes the opt-in back."
             ),
             Self::NotSaved { reason } => format!(
                 "Conversation with {alias}: NOT turned on ({reason}). The pairing is unaffected; \

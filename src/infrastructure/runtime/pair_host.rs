@@ -121,14 +121,16 @@ fn env_for(
     owner: Arc<dyn OwnerPort>,
     talk: bool,
 ) -> Result<SessionEnv, String> {
-    let conversation = if talk {
-        Some(
-            crate::adapters::conversation::opt_in::OptInStore::in_config_dir()
-                .map_err(|why| format!("{why}. Nothing was made."))?,
-        )
-    } else {
-        None
-    };
+    // The store is where an opt-in would go; nothing is written unless the operator asked
+    // for it (`talk` now, or the confirming key at the words).
+    let conversation = crate::adapters::conversation::opt_in::OptInStore::in_config_dir().ok();
+    if talk && conversation.is_none() {
+        return Err(
+            "the config directory cannot be resolved, so the opt-in could not be \
+                    recorded. Nothing was made."
+                .to_owned(),
+        );
+    }
     let (tls, allow_private, relay_url) = scope_for(workspace, origin)?;
     let rendezvous = Rendezvous::new(origin, tls, allow_private)
         .map_err(|_| "the link names an origin this build will not contact.".to_owned())?;
@@ -139,6 +141,7 @@ fn env_for(
         relay_url,
         owner,
         conversation,
+        talk,
     })
 }
 
@@ -206,6 +209,16 @@ fn handed_off(
             HandOff::Refused("no rustain daemon is running".to_owned())
         }
         Err(OwnerCallError::Failed(reason)) => HandOff::Unknown(reason),
+    }
+}
+
+/// The owner's answer to "does your transport carry conversation": `None` when it did not
+/// say (an older daemon does not know the question, or none runs).
+fn conversation_of(outcome: Result<PeerOwnerOutcome, OwnerCallError>) -> Option<bool> {
+    match outcome {
+        Ok(PeerOwnerOutcome::Done) => Some(true),
+        Ok(PeerOwnerOutcome::Refused { .. }) => Some(false),
+        _ => None,
     }
 }
 
@@ -324,6 +337,13 @@ impl OwnerPort for IpcOwner {
         )
     }
 
+    fn conversation_ready(&self) -> Option<bool> {
+        conversation_of(self.runtime.block_on(owner_call(
+            &self.workspace,
+            PeerOwnerRequest::ConversationState,
+        )))
+    }
+
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
         let request = PeerOwnerRequest::Ready {
             tuple: tuple.clone(),
@@ -376,6 +396,12 @@ impl OwnerPort for InProcessOwner {
             tuple: tuple.clone(),
         };
         handed_off(Ok(self.runtime.block_on(self.owner.handle(request))), tuple)
+    }
+
+    fn conversation_ready(&self) -> Option<bool> {
+        conversation_of(Ok(self
+            .runtime
+            .block_on(self.owner.handle(PeerOwnerRequest::ConversationState))))
     }
 
     fn ready(&self, tuple: &AuthorityTuple) -> Readiness {
@@ -500,6 +526,10 @@ impl crate::adapters::daemon::server::pair::PairPort for PairHost {
         )
     }
 
+    fn command_talk(&self, decision: u64) -> bool {
+        PairHost::command(self, Command::YesTalk { decision })
+    }
+
     fn generation(&self) -> Option<u64> {
         PairHost::generation(self)
     }
@@ -563,6 +593,10 @@ impl crate::adapters::tui::pair_ui::PairControl for LocalControl {
         } else {
             Command::No { decision }
         })
+    }
+
+    fn vote_talk(&mut self, decision: u64) -> bool {
+        self.host.command(Command::YesTalk { decision })
     }
 
     fn poll(&mut self) -> Option<Option<PairView>> {
@@ -653,6 +687,7 @@ mod tests {
             relay_url: "https://relay.example/".to_owned(),
             owner,
             conversation: None,
+            talk: false,
         };
         let link = PairLink {
             origin: "https://127.0.0.1:9".to_owned(),

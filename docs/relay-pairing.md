@@ -169,16 +169,18 @@ through that relay, not that the relay read its roster again.
 ## Conversation opt-in at pairing
 
 Paired conversation is off by default (`docs/daemon.md`, "Paired conversation policy"). To turn
-it on for the peer you are pairing with, without editing a profile or restarting anything, say so
-in the pairing command itself:
+it on for the peer you are pairing with, without editing a profile, say so at the pairing:
 
-- **On the server:** `rustain pair --talk` (not with `--id`).
-- **At the control centre:** type `/pair talk` and then paste the link (the frame says
+- **At the words:** answer `t` instead of `y` (type `t` on the server; press `t` on the control
+  centre, the card says so). `t` means "the words match, and my agent and this peer may talk". It
+  replaces the `y`, so the journey takes no extra act. A plain `y` never opts in.
+- **Or at the start**, the same opt-in decided earlier: on the server `rustain pair --talk` (not
+  with `--id`, no extra act); at the control centre (one more typed act): `/pair talk`, then paste the link (the frame says
   `Conversation: ON for this pairing`). The opt-in belongs to that frame and to the one link it
   reads; closing the frame, a bare `/pair`, or a paste without it leaves conversation off.
 
-Nothing is written when the command or the frame is typed. It is written when **you** answer `y`
-to the three words: the peer's identity is added to `conversation-opt-in.toml` in your user
+Nothing is written when the command or the frame is typed. It is written when **you** confirm
+the three words (with `t`, or with `y` after starting with the opt-in): the peer's identity is added to `conversation-opt-in.toml` in your user
 configuration directory (beside `config.toml` and `profiles/`, mode `0600`), as one block
 that gives that peer `accept = "allow"` and `agent_sends = true`. The interrupt permission
 (`can_interrupt`) is never given this way. If the pairing then does not complete (the other side
@@ -196,8 +198,9 @@ How it combines with a profile you wrote by hand: the profile always wins for th
 explicit `enabled = false` in your profile keeps conversation off. When the profile says nothing
 about `enabled`, any opt-in turns conversation on. The daemon reads the file whenever it looks up
 a peer's rule, so a later opt-in or a revoke acts on a running daemon; a daemon whose first
-pairing this is composes conversation then (no restart). A daemon that already started with
-conversation off and a transport already up does not compose it again: restart it once.
+pairing this is composes conversation then (no restart). A daemon that already has its peer
+transport up without conversation does not compose it again: the receipt then says "saved, but NOT
+yet on" and names the restart (`rustain daemon stop`, then `rustain daemon start`, once).
 
 `rustain peer revoke <alias>` removes the pairing and the opt-in block together and says so. The
 file goes with its last block; every other byte of it (a note you added) is kept, and every write

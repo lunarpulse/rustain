@@ -75,21 +75,25 @@ class OptInScenario(ConversationScenario):
         self.stack.callback(child.close, force=True)
         return child
 
-    def pair_with(self, srv_args, hq_slash):
+    def pair_with(self, srv_args, hq_slash, srv_key="y", hq_key="y", world=None):
         """The ceremony, as two people do it: srv runs `rustain pair <srv_args>`; hq types
-        `hq_slash` (when given) and pastes the link; both confirm the words. Returns srv's
-        whole terminal and hq's receipt text."""
+        `hq_slash` (when given) and pastes the link; each confirms the words with its key (`y`:
+        the words match; `t`: they match and let the agents talk). Returns srv's whole
+        terminal and hq's receipt text."""
         already = self._handoffs(self.srv)
         srv = self.server_cli(*srv_args)
         link = self.mint_link(srv)
-        tui = self.hq_tui(attached=True)
+        world = world or self.hq
+        tui = self.hq_tui(attached=True, world=world)
         if hq_slash:
             tui.send(hq_slash + "\r")
             _says(tui, "Conversation: ON", "hq's frame says the opt-in is asked for")
         tui.send(PRESS.format(link))
         self.words_of(tui)
-        _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen, "y")
-        _srv_press_until(srv, "y", r"round trip \d+ ms", "the server's receipt")
+        card = " ".join(_screen_of(tui).replace("│", " ").split())
+        assert "press t" in card, f"the words card names the talk key: {card}"
+        _press_until(tui, hq_key, lambda screen: "You confirmed. Waiting for" in screen, hq_key)
+        _srv_press_until(srv, srv_key, r"round trip \d+ ms", "the server's receipt")
         receipt = _wait(lambda: " ".join(_screen_of(tui).split()) if "Paired with" in
                         " ".join(_screen_of(tui).split()) else None, "the pair receipt", 60)
         srv.expect(pexpect.EOF, timeout=30)
@@ -99,7 +103,7 @@ class OptInScenario(ConversationScenario):
         tui.close_notification_log()
         tui.stop()
         _wait(lambda: self._handoffs(self.srv) > already, "srv's handoff")
-        _wait(lambda: self._handoffs(self.hq) > 0, "hq's handoff")
+        _wait(lambda: self._handoffs(world) > 0, f"{world.name}'s handoff")
         return srv.before, log
 
 
@@ -121,8 +125,12 @@ def _block_of(world, peer_endpoint):
 
 @MARK
 @pytest.mark.timeout(420)
+@pytest.mark.parametrize("mode", ["keys", "flags"])
 def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_opt_in_out(
-        monkeypatch, short_root):
+        monkeypatch, short_root, mode):
+    """`keys`: the opt-in is the confirming key `t` instead of `y` on each words card, so the
+    journey takes exactly the acts it takes without an opt-in. `flags`: `rustain pair --talk` and
+    `/pair talk` (one more typed act on hq)."""
     binary = _binary()
     evidence = _evidence("26-7-opt-in-")
     OptInScenario.turns = {"srv": [_agent_turn("Noted: build-3 disk.")]}
@@ -135,7 +143,10 @@ def test_the_by_hand_journey_runs_with_no_file_edited_and_revoke_takes_the_opt_i
             assert before[world.name]["config.toml"] == hashlib.sha256(b"").hexdigest()
         srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
 
-        srv_terminal, hq_receipt = run.pair_with(["--talk"], "/pair talk")
+        if mode == "keys":
+            srv_terminal, hq_receipt = run.pair_with([], None, srv_key="t", hq_key="t")
+        else:
+            srv_terminal, hq_receipt = run.pair_with(["--talk"], "/pair talk")
         (evidence / "hq.receipt.txt").write_text(hq_receipt)
         flat_srv = " ".join(srv_terminal.split())
         assert f"Conversation with {hq_alias}: on, as you asked." in flat_srv, flat_srv
@@ -248,3 +259,36 @@ def test_a_rule_written_by_hand_for_the_peer_wins_over_the_opt_in_and_is_left_as
         assert "please look" in " ".join(card.split())
         assert not _model_calls(evidence, "srv"), \
             "the profile's hold stands: the opt-in did not let the message through"
+
+
+@MARK
+@pytest.mark.timeout(600)
+def test_an_opt_in_saved_on_a_daemon_that_cannot_act_on_it_says_so_and_acts_after_one_restart(
+        monkeypatch, short_root):
+    """srv pairs once without conversation (its transport comes up without it), then pairs a
+    second control centre with `t`: the file is written, the receipt says a restart is needed,
+    and after that one restart hq2's message is received."""
+    binary = _binary()
+    evidence = _evidence("26-7-restart-")
+    OptInScenario.turns = {"srv": [_agent_turn("Noted.")]}
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with([], None)  # plain y on both: conversation stays off
+        assert OPT_IN_FILE not in _snapshot(run.srv)
+        run._daemon(run.hq2)
+        srv_terminal, hq2_receipt = run.pair_with([], None, srv_key="t", hq_key="t", world=run.hq2)
+        flat = " ".join(srv_terminal.split())
+        assert "saved, but NOT yet on" in flat and "rustain daemon stop" in flat, flat
+        assert "on, as you asked" in hq2_receipt, "hq2's first pairing composes it at once"
+        assert OPT_IN_FILE in _snapshot(run.srv), "saved all the same"
+
+        run.kill(run.srv)
+        run.restart(run.srv)
+        srv_tui = run.front(run.srv, True, "srv-writer")
+        time.sleep(1.0)
+        sent = _cli_send(run.hq2, "agent-" + run.srv_id[:8], "after the restart", "--mode", "steer",
+                         wait="3")
+        (evidence / "hq2.send.txt").write_text(sent.stdout + sent.stderr)
+        _says(srv_tui, "Decision: Peer consent", "srv's sender-consent card", 60)
+        _press_until(srv_tui, "a", lambda screen: "Decision: Peer consent" not in screen,
+                     "always allow the sender's key")
+        _wait(lambda: len(_model_calls(evidence, "srv")) == 1, "srv's agent woken by hq2", 60)

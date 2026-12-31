@@ -4,7 +4,7 @@
   "scene": "pair",
   "requires": [0],
   "playbook": {
-    "type": "On srv run `rustain pair --talk` to get a pairing link. On hq type `/pair talk` and paste the link. Check that both screens show the same three words and confirm on both.",
+    "type": "On srv run `rustain pair` to get a pairing link and paste it at hq. Check that both screens show the same three words and confirm on both with `t` instead of `y`: `t` means the words match and your agents may talk.",
     "expect": "hq says it is paired with srv, and srv shows the pairing receipt with one round trip through the relay. Both receipts say that conversation with the other is on, as you asked. You edited no file and nothing restarted.",
     "proves": "Two rustains pair in one exchange through the closed relay."
   },

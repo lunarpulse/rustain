@@ -1769,7 +1769,8 @@ impl OwnerCore {
             | PeerOwnerRequest::RemoveRoute { .. }
             | PeerOwnerRequest::EndProof { .. }
             | PeerOwnerRequest::FinishProof { .. }
-            | PeerOwnerRequest::Ready { .. } => &self.control,
+            | PeerOwnerRequest::Ready { .. }
+            | PeerOwnerRequest::ConversationState => &self.control,
         };
         let Ok(_slot) = pool.try_acquire() else {
             // An observation that did not run says nothing about what is installed.
@@ -1787,6 +1788,16 @@ impl OwnerCore {
             };
         };
         match request {
+            PeerOwnerRequest::ConversationState => {
+                if self.conversation.is_some() {
+                    PeerOwnerOutcome::Done
+                } else {
+                    PeerOwnerOutcome::Refused {
+                        reason: "This daemon's peer transport is up without conversation."
+                            .to_owned(),
+                    }
+                }
+            }
             PeerOwnerRequest::Probe { alias } => self.probe(&alias).await,
             PeerOwnerRequest::PairProbe { tuple } => self.pair_probe(tuple).await,
             PeerOwnerRequest::Ping {

@@ -370,6 +370,16 @@ fn execute(state: &mut TuiState, key: Key, facts: &LogFacts, host: Host) -> Pane
     if in_field {
         return field_key(state, facts, host, &item_key, context, key);
     }
+    // The words card's own key: a yes that is also the writer's conversation opt-in. A plain
+    // `y` stays a plain yes; the card says so.
+    if matches!(pair_rail, Some(super::pair::PairRail::Compare))
+        && matches!(key, Key::Char('t' | 'T'))
+    {
+        if !state.decisions.inert(state) {
+            crate::adapters::tui::pair_ui::answer_talk(state);
+        }
+        return PaneOutcome::Consumed;
+    }
     match command {
         Some(Cmd::Back | Cmd::Esc) if reviewing => {
             if let Some(DecisionSubject::TeamProposal(payload)) = state
