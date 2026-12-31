@@ -148,6 +148,79 @@ def test_the_pair_scene_replays_with_both_windows_open_and_ends_clean(world):
     assert list(runtime.iterdir()) == [], "the run's directory was removed"
 
 
+def _run_pids(runtime):
+    """Every process of this run: those whose environment names a directory of the run."""
+    found = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            environment = (entry / "environ").read_bytes()
+        except OSError:
+            continue
+        if f"{runtime}/rustain-try-".encode() in environment:
+            found.add(int(entry.name))
+    return found
+
+
+@MARK
+@pytest.mark.timeout(900)
+def test_the_notice_scene_overlaps_a_real_local_worker_with_the_server_ask(world):
+    """AC8: with no provider key, hq's writer launches a real worker; while its request is
+    still held the recorded srv ask arrives, one hq screen shows the notice and the working
+    worker together, the worker finishes, the jump and the reply work, and the draft is intact."""
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env, "--scene", "4")
+    views = []
+    try:
+        views = _windows(binary, env, runtime)
+        out, err = _finish(launcher, 800)
+    finally:
+        for view in views:
+            view.close(force=True)
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode == 0, (out, err)
+    held = [line.split(":")[0] for line in out.splitlines()
+            if line.startswith("scene ") and ": held" in line]
+    assert held == ["scene 0 set-up", "scene 1 pair", "scene 2 ask", "scene 3 reply-and-steer",
+                    "scene 4 notice"], out
+    overlap = [line for line in out.splitlines() if line.startswith("overlap: ")]
+    assert len(overlap) == 1 and "Needs you (1)" in overlap[0] and "Agents 1/1" in overlap[0], out
+    assert list(runtime.iterdir()) == []
+
+
+@MARK
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGHUP], ids=["ctrl-c", "hangup"])
+def test_a_run_stopped_while_the_worker_works_leaves_no_process_and_no_directory(world, sig):
+    """AC9: a signal while hq's worker is still working ends the run; nothing of the run, the
+    worker or any process a tool could have started survives, and the directory is gone."""
+    root, runtime, env = world
+    binary = _binary()
+    launcher = _start(binary, env, "--scene", "4")
+    views = []
+    try:
+        views = _windows(binary, env, runtime)
+        # The worker is working when hq's strip counts one running agent.
+        views[0].expect("Agents 1/1", timeout=600)
+        alive = _run_pids(runtime)
+        assert alive, "the run's processes were not found"
+        launcher.send_signal(sig)
+        out, err = _finish(launcher, 120)
+    finally:
+        for view in views:
+            view.close(force=True)
+        if launcher.poll() is None:
+            launcher.kill()
+    assert launcher.returncode not in (0, None), (out, err)
+    assert "scene 4 notice: DID NOT HOLD" in out or "interrupted" in out or "terminated" in out \
+        or "went away" in out, out
+    _wait(lambda: not (_run_pids(runtime) & alive), "the run's processes to be gone", 30)
+    assert list(runtime.iterdir()) == []
+
+
 @MARK
 @pytest.mark.timeout(2000)
 def test_every_scene_replays_in_order_and_the_run_ends_clean(world):
@@ -164,7 +237,7 @@ def test_every_scene_replays_in_order_and_the_run_ends_clean(world):
             view.close(force=True)
         if launcher.poll() is None:
             launcher.kill()
-    assert launcher.returncode == 0, (out, err)
+    assert launcher.returncode == 0, f"{out}\n{err}"
     held = [line.split(":")[0] for line in out.splitlines()
             if line.startswith("scene ") and ": held" in line]
     assert held == ["scene 0 set-up", "scene 1 pair", "scene 2 ask", "scene 3 reply-and-steer",

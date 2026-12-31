@@ -70,6 +70,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// How long one connection may take to deliver its request.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a held turn waits for its release before the run stops.
+const HOLD_BOUND: Duration = Duration::from_secs(60);
 
 /// One actor's scripted turns, in the order the actor asks for them.
 #[derive(Debug, Clone)]
@@ -129,12 +131,18 @@ pub fn scripts_for_room(plan: &RoomPlan<'_>) -> Vec<ActorScript> {
 /// What a run learns while it plays and the responder needs: facts a step captured, and the
 /// alias an actor gave a paired peer. Cloning shares the table.
 #[derive(Debug, Clone, Default)]
-pub struct Bindings(Arc<Mutex<BindingTable>>);
+pub struct Bindings {
+    table: Arc<Mutex<BindingTable>>,
+    /// Woken whenever a hold is released.
+    released: Arc<tokio::sync::Notify>,
+}
 
 #[derive(Debug, Default)]
 struct BindingTable {
     facts: BTreeMap<String, String>,
     aliases: BTreeMap<(String, String), String>,
+    /// The turns the provider claimed and holds: name to whether a step released it.
+    holds: BTreeMap<String, bool>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -145,33 +153,66 @@ impl Bindings {
     /// Bind the actual tool result a scene's `fact` step captured. A name bound again takes
     /// the new value (a later scene may reuse a name).
     pub fn bind_fact(&self, name: &str, value: &str) {
-        locked(&self.0)
+        locked(&self.table)
             .facts
             .insert(name.to_owned(), value.to_owned());
     }
 
     /// Bind `alias` as the name `speaker`'s roster gives the actor `peer`.
     pub fn bind_alias(&self, speaker: &str, peer: &str, alias: &str) {
-        locked(&self.0)
+        locked(&self.table)
             .aliases
             .insert((speaker.to_owned(), peer.to_owned()), alias.to_owned());
     }
 
     /// A scene ended: its facts go, the aliases of the pairings stay. A fact is local to its
-    /// scene, so a later scene that waits for one of the same name waits for its own.
+    /// scene, so a later scene that waits for one of the same name waits for its own. A hold
+    /// that was released goes with it; one still waiting stays until its bound or the stop.
     pub fn end_scene(&self) {
-        locked(&self.0).facts.clear();
+        let mut table = locked(&self.table);
+        table.facts.clear();
+        table.holds.retain(|_, released| !*released);
     }
 
     fn fact(&self, name: &str) -> Option<String> {
-        locked(&self.0).facts.get(name).cloned()
+        locked(&self.table).facts.get(name).cloned()
     }
 
     fn alias(&self, speaker: &str, peer: &str) -> Option<String> {
-        locked(&self.0)
+        locked(&self.table)
             .aliases
             .get(&(speaker.to_owned(), peer.to_owned()))
             .cloned()
+    }
+
+    /// The provider claimed the turn held as `name` and has not sent it.
+    fn engage(&self, name: &str) {
+        locked(&self.table).holds.insert(name.to_owned(), false);
+    }
+
+    /// Whether the turn held as `name` is claimed and still waiting for its release.
+    #[must_use]
+    pub fn is_held(&self, name: &str) -> bool {
+        locked(&self.table).holds.get(name) == Some(&false)
+    }
+
+    /// Let the turn held as `name` go. `false` when it is not held now.
+    pub fn release(&self, name: &str) -> bool {
+        let released = match locked(&self.table).holds.get_mut(name) {
+            Some(released @ false) => {
+                *released = true;
+                true
+            }
+            _ => false,
+        };
+        if released {
+            self.released.notify_waiters();
+        }
+        released
+    }
+
+    fn is_released(&self, name: &str) -> bool {
+        locked(&self.table).holds.get(name) == Some(&true)
     }
 }
 
@@ -198,6 +239,8 @@ pub enum StopCause {
     UnknownMessage,
     #[error("a scripted answer the client did not take")]
     Undelivered,
+    #[error("the turn held as `{name}` was not released within {} s", HOLD_BOUND.as_secs())]
+    HoldTimeout { name: String },
     #[error("the listener failed: {0:?}")]
     Listener(io::ErrorKind),
     #[error("the run made more than {MAX_LEDGER} requests")]
@@ -310,6 +353,17 @@ struct Shared {
     ledger: Mutex<Ledger>,
     /// The peer blocks each actor has been shown, in the order it was shown them.
     shown: Mutex<BTreeMap<String, Vec<Block>>>,
+    /// What `GET /v1/models` answers.
+    models: String,
+}
+
+/// The Anthropic model list of `models`: `{"data":[],"has_more":false}` when there are none.
+fn models_body(models: &[&str]) -> String {
+    let data: Vec<Value> = models
+        .iter()
+        .map(|id| serde_json::json!({"id": id, "type": "model", "display_name": id}))
+        .collect();
+    serde_json::json!({"data": data, "has_more": false}).to_string()
 }
 
 #[derive(Default)]
@@ -392,6 +446,20 @@ impl Responder {
     /// # Errors
     /// Two scripts for one actor, or a listener that cannot bind. Nothing is left running.
     pub async fn start(scene: &str, scripts: Vec<ActorScript>) -> io::Result<Self> {
+        Self::start_listing(scene, scripts, &[]).await
+    }
+
+    /// [`Responder::start`] whose model list names `models`. The product picks the model of a
+    /// delegated worker from the list its provider publishes, and a worker's route needs the
+    /// window of a listed model; an empty list leaves it none.
+    ///
+    /// # Errors
+    /// Two scripts for one actor, or a listener that cannot bind. Nothing is left running.
+    pub async fn start_listing(
+        scene: &str,
+        scripts: Vec<ActorScript>,
+        models: &[&str],
+    ) -> io::Result<Self> {
         let mut table = BTreeMap::new();
         let mut listeners = Vec::new();
         for script in scripts {
@@ -427,6 +495,7 @@ impl Responder {
             keys,
             ledger: Mutex::new(Ledger::default()),
             shown: Mutex::new(BTreeMap::new()),
+            models: models_body(models),
         });
         let mut addrs = BTreeMap::new();
         let mut tasks = JoinSet::new();
@@ -571,6 +640,8 @@ struct Reply {
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
+    /// The turn is claimed but not sent until this hold is released.
+    hold: Option<String>,
 }
 
 impl Reply {
@@ -579,6 +650,7 @@ impl Reply {
             status,
             content_type: "application/json",
             body: body.as_bytes().to_vec(),
+            hold: None,
         }
     }
 
@@ -587,6 +659,7 @@ impl Reply {
             status: 200,
             content_type: "text/event-stream",
             body,
+            hold: None,
         }
     }
 }
@@ -604,7 +677,7 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
     let read = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream))
         .await
         .unwrap_or(Read::Closed);
-    let (reply, delivered_turn) = match read {
+    let (mut reply, delivered_turn) = match read {
         Read::Closed => return,
         // Framing the Anthropic wire never uses, before any credential could be read: refused,
         // not counted and not a stop. Only a client of this run can stop it.
@@ -623,6 +696,11 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
             }
         }
     };
+    if let Some(name) = reply.hold.take() {
+        if let Some(stopped) = hold_turn(&shared, &actor, &name, delivered_turn).await {
+            reply = stopped;
+        }
+    }
     let head = format!(
         "HTTP/1.0 {} {}\r\ncontent-type: {}\r\n\r\n",
         reply.status,
@@ -638,6 +716,36 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>, actor: Str
     if written.is_err() && delivered_turn > 0 {
         // The turn was consumed and never received: the run must not go on over it.
         shared.stop_run(&actor, delivered_turn, StopCause::Undelivered);
+    }
+}
+
+/// Wait until the step that owns the hold releases the turn `name`, the run stops, or the bound
+/// passes (which stops the run). `None` is released: send the claimed turn. `Some` is the
+/// desync answer to send instead.
+async fn hold_turn(shared: &Shared, actor: &str, name: &str, turn: usize) -> Option<Reply> {
+    shared.bindings.engage(name);
+    let mut stopped = shared.stop.subscribe();
+    let deadline = tokio::time::Instant::now() + HOLD_BOUND;
+    loop {
+        let released = shared.bindings.released.notified();
+        if shared.bindings.is_released(name) {
+            return None;
+        }
+        if let Some(stop) = shared.stopped() {
+            let message = format!("the run has stopped: {stop}");
+            return Some(Reply::sse(desync_sse(&message)));
+        }
+        tokio::select! {
+            () = released => {}
+            _ = stopped.changed() => {}
+            () = tokio::time::sleep_until(deadline) => {
+                shared.stop_run(
+                    actor,
+                    turn,
+                    StopCause::HoldTimeout { name: name.to_owned() },
+                );
+            }
+        }
     }
 }
 
@@ -740,7 +848,7 @@ fn answer(shared: &Shared, actor: &str, request: &Request) -> (Reply, usize) {
     match (request.method.as_str(), path) {
         ("GET", "/v1/models" | "/models") => {
             shared.record(utility(actor, RequestKind::Probe));
-            (Reply::json(200, r#"{"data":[],"has_more":false}"#), 0)
+            (Reply::json(200, &shared.models), 0)
         }
         ("GET", "/api.json") => {
             shared.record(utility(actor, RequestKind::Probe));
@@ -858,11 +966,13 @@ fn serve_turn(shared: &Shared, actor: &str, body: &Value) -> (Reply, usize) {
     }
     drop(gate);
     match claimed {
-        Ok((number, sse)) => {
+        Ok((number, sse, hold)) => {
             seen.turn = number;
             seen.matched = true;
             shared.record(seen);
-            (Reply::sse(sse), number)
+            let mut reply = Reply::sse(sse);
+            reply.hold = hold;
+            (reply, number)
         }
         Err((number, cause)) => {
             let message = format!("turn {number}: {cause}");
@@ -888,7 +998,7 @@ fn take_turn(
     shared: &Shared,
     actor: &str,
     asked: &Asked<'_>,
-) -> Result<(usize, Vec<u8>), (usize, StopCause)> {
+) -> Result<(usize, Vec<u8>, Option<String>), (usize, StopCause)> {
     let Some(script) = shared.scripts.get(actor) else {
         return Err((0, StopCause::NoMoreTurns { scripted: 0 }));
     };
@@ -938,7 +1048,7 @@ fn take_turn(
         (turn.usage.input_tokens, turn.usage.output_tokens),
     );
     *cursor += 1;
-    Ok((number, sse))
+    Ok((number, sse, turn.hold.clone()))
 }
 
 /// Fill the two things only the run knows into `converse_with_peer` calls (RR-267-2, -3).

@@ -452,6 +452,10 @@ pub struct SubagentProvider {
     /// are not all an operator's (the daemon). Such a provider also offers only the plain
     /// foreground `task`: a description and a prompt.
     launch_gate: Option<Arc<dyn crate::domain::ports::LaunchGate>>,
+    /// Story 26.11 (replay confinement): the only tools a gated host's worker holds, when the
+    /// host narrows them. Advertised and executed as the worker definition's allowlist, so a
+    /// call outside it is refused at dispatch whatever the model asks for.
+    leaf_tools: Option<Vec<String>>,
     #[cfg(feature = "session-visit")]
     session_history: Option<Arc<SessionHistory>>,
 }
@@ -745,9 +749,18 @@ impl SubagentProvider {
             child_accounting: false,
             owned: None,
             launch_gate: None,
+            leaf_tools: None,
             #[cfg(feature = "session-visit")]
             session_history: None,
         }
+    }
+
+    /// Story 26.11: narrow a gated host's worker to exactly `tools`. Only narrows: the worker
+    /// still holds nothing the gated worker definition excludes.
+    #[must_use]
+    pub fn with_leaf_tools(mut self, tools: Vec<String>) -> Self {
+        self.leaf_tools = Some(tools);
+        self
     }
 
     /// Story 26.11: bind the host's launch gate. A gated provider offers only the plain
@@ -1494,7 +1507,9 @@ impl SubagentProvider {
                 crate::domain::models::agent::AgentDef::default_worker()
             })
         } else if self.launch_gate.is_some() {
-            daemon_worker_def()
+            let mut def = daemon_worker_def();
+            def.allowed_tools.clone_from(&self.leaf_tools);
+            def
         } else {
             crate::domain::models::agent::AgentDef::default_worker()
         };

@@ -146,6 +146,16 @@ pub(super) fn relay_text(log: &RelayLog, mark: usize, names: &[String]) -> Strin
 /// tool is refused, because a child it starts is outside the run's teardown (F267B-1).
 const CHILDLESS_TOOLS: [&str; 4] = ["converse_with_peer", "Read", "Write", "Edit"];
 
+/// The one model the scripted provider lists. A worker's model is chosen from the provider's own
+/// list and its route needs that model's window, which the product knows for a listed model of
+/// its catalogue; with an empty list the worker would have none and could not be routed.
+const REPLAY_MODEL: &str = "claude-sonnet-4-6";
+
+/// The tools of the pack's one local worker: the process-free file tools alone. This is what
+/// the daemon's worker is narrowed to by the actors' profile (`leaf_tools`), so a call outside
+/// it is refused at dispatch, whatever a request asks for.
+const WORKER_TOOLS: [&str; 3] = ["Read", "Write", "Edit"];
+
 /// What a replay is asked to do.
 #[derive(Debug, Clone)]
 pub struct ReplayOptions {
@@ -160,6 +170,10 @@ pub struct ReplayOptions {
     /// Play the cut witness instead of `selection`: scenes 0 to 2 with one more ask, made
     /// while the relay is cut, that must never reach srv. Not a flag of the command.
     pub cut: bool,
+    /// A negative control, not a flag of the command: the decision a scene awaited as this
+    /// binding is answered `deny` instead of what the scene says. The scene then has to fail
+    /// at the wait that depended on it.
+    pub deny: Option<String>,
 }
 
 /// Why a step did not happen.
@@ -239,9 +253,17 @@ pub fn alias_of(endpoint_hex: &str) -> String {
 /// written to by this actor's agent, each by its peer id. The operator's own profile is never
 /// read or written: this one lives in the actor's own configuration directory.
 fn profile_files(actor: &str, ids: &[(String, String)]) -> Vec<(PathBuf, String)> {
-    let mut profile = String::from(
+    // The one local worker the pack allows holds the process-free file tools alone: the
+    // daemon enforces it at dispatch, in addition to the preflight over the scripts.
+    let leaf_tools = WORKER_TOOLS
+        .iter()
+        .map(|tool| format!("\"{tool}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut profile = format!(
         "name = \"conv\"\ndescription = \"the try-it run: coding plus the conversation opt-in\"\n\
          extends = \"coding\"\n\n[tools]\nadapter = \"composite\"\n\n\
+         [tools.config.delegation]\nleaf_tools = [{leaf_tools}]\n\n\
          [tools.config.conversation]\nenabled = true\n",
     );
     for (other, id) in ids {
@@ -290,13 +312,28 @@ pub(super) fn end_provider(responder: &Responder, reason: &str) {
     });
 }
 
-/// Refuse a pack that can start a tool child: its teardown does not reach one (F267B-1).
+/// Refuse a pack that can start a tool child: its teardown does not reach one (F267B-1). The
+/// one delegation allowed is hq's foreground `task` of exactly a description and a prompt, whose
+/// worker holds [`WORKER_TOOLS`] alone: it runs in the daemon, in the run's own process tree,
+/// and starts no process.
 fn refuse_tool_children(plan: &[&Scene]) -> Result<(), String> {
     for scene in plan {
-        for (_, persona) in scene.personas.present() {
+        for (actor, persona) in scene.personas.present() {
             for turn in &persona.turns {
                 for block in &turn.content {
-                    if let super::model::ContentBlock::ToolUse { name, .. } = block {
+                    if let super::model::ContentBlock::ToolUse { name, input } = block {
+                        if name == super::validate::TASK_TOOL {
+                            if let Some(why) =
+                                super::validate::task_call_refusal(actor.side().as_str(), input)
+                            {
+                                return Err(format!(
+                                    "scene {}: {why}. A delegated worker is played only as hq's \
+                                     plain foreground task. Nothing was started.",
+                                    scene.id
+                                ));
+                            }
+                            continue;
+                        }
                         if !CHILDLESS_TOOLS.contains(&name.as_str()) {
                             return Err(format!(
                                 "scene {} calls the tool {}. Only the tools known to start no \
@@ -443,7 +480,7 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let responder = Responder::start("try", scripts_for_scenes(&plan))
+    let responder = Responder::start_listing("try", scripts_for_scenes(&plan), &[REPLAY_MODEL])
         .await
         .map_err(|error| {
             format!("the scripted provider could not start: {error}. Nothing was started.")
@@ -524,6 +561,7 @@ pub async fn replay(options: ReplayOptions) -> Result<RunLedger, String> {
             last_open: BTreeMap::new(),
             cut_ask: None,
             answered_asks: Vec::new(),
+            deny: options.deny.clone(),
             ledger: &mut ledger,
         };
         player.play(&plan, &options).await
@@ -568,6 +606,9 @@ struct Player<'a> {
     cut_ask: Option<Option<String>>,
     /// The asks whose answer came back, by handle.
     answered_asks: Vec<String>,
+    /// The binding whose decision is answered `deny` whatever the scene says (a negative
+    /// control).
+    deny: Option<String>,
     ledger: &'a mut RunLedger,
 }
 
@@ -975,6 +1016,45 @@ impl Player<'_> {
                 })
                 .await
             }
+            Await::Held { reference, .. } => {
+                let bindings = self.bindings.clone();
+                self.until(
+                    &format!("the worker's model request, held as `{reference}`"),
+                    bound,
+                    |_| bindings.is_held(reference).then_some(()),
+                )
+                .await
+            }
+            Await::Overlap {
+                reference, texts, ..
+            } => {
+                let bindings = self.bindings.clone();
+                let wanted: Vec<String> = texts.iter().map(|text| squeezed(text)).collect();
+                // One snapshot of the side's screen must show every text while the turn is
+                // still held: the two events overlap, they are not two looks at disjoint ones.
+                self.until(
+                    &format!(
+                        "{} on one {} screen while `{reference}` is held",
+                        texts.join(" and "),
+                        side.as_str()
+                    ),
+                    bound,
+                    |me| {
+                        let screen = me.side_text(side);
+                        (bindings.is_held(reference)
+                            && wanted.iter().all(|text| screen.contains(text.as_str())))
+                        .then_some(())
+                    },
+                )
+                .await?;
+                if !bindings.release(reference) {
+                    return Err(Fail::Step(format!(
+                        "the turn held as `{reference}` was gone before it could be released"
+                    )));
+                }
+                self.ledger.overlap(texts);
+                Ok(())
+            }
             Await::Answered { reference, .. } => {
                 let handle = self
                     .asks
@@ -1121,7 +1201,11 @@ impl Player<'_> {
             .get(reference)
             .cloned()
             .ok_or_else(|| Fail::Step("the decision to answer was never awaited".into()))?;
-        let answer = answer_of(choice);
+        let answer = if self.deny.as_deref() == Some(reference) {
+            Answer::No
+        } else {
+            answer_of(choice)
+        };
         let deadline = Instant::now() + DECIDE_BOUND;
         loop {
             let client = self
@@ -1572,6 +1656,83 @@ mod tests {
     }
 
     #[test]
+    fn only_hqs_plain_foreground_task_is_admitted_and_every_other_shape_is_refused() {
+        use super::super::model::ContentBlock;
+        let catalog = Catalog::embedded().expect("pack");
+        let plan = catalog.plan(Selection::Journey).expect("plan");
+        let notice = plan
+            .iter()
+            .position(|scene| scene.id == 4)
+            .expect("scene 4 is in the journey");
+        let with_task = |actor_hq: bool, input: serde_json::Value| {
+            let mut scene = (*plan[notice]).clone();
+            let persona = if actor_hq {
+                scene.personas.hq.as_mut()
+            } else {
+                scene.personas.srv.as_mut()
+            }
+            .expect("persona");
+            persona.turns[0].content = vec![ContentBlock::ToolUse {
+                name: "task".to_owned(),
+                input,
+            }];
+            refuse_tool_children(&[&scene])
+        };
+        let plain = serde_json::json!({"description": "d", "prompt": "p"});
+        assert!(with_task(true, plain.clone()).is_ok(), "hq's plain task");
+        let refused = with_task(false, plain).expect_err("srv has no worker");
+        assert!(refused.contains("hq's agent only"), "{refused}");
+        for extra in [
+            "subagent_type",
+            "task_id",
+            "tier_hint",
+            "model",
+            "backend",
+            "resume",
+            "background",
+            "tasks",
+            "isolation",
+            "worktree",
+        ] {
+            let mut input = serde_json::json!({"description": "d", "prompt": "p"});
+            input[extra] = serde_json::json!("x");
+            let refused = with_task(true, input).expect_err(extra);
+            assert!(
+                refused.contains(extra) && refused.contains("Nothing was started"),
+                "{extra}: {refused}"
+            );
+        }
+        for input in [
+            serde_json::json!({"description": "d"}),
+            serde_json::json!({"prompt": "p"}),
+            serde_json::json!({"description": "", "prompt": "p"}),
+            serde_json::json!({"description": 1, "prompt": "p"}),
+            serde_json::json!("task"),
+        ] {
+            assert!(with_task(true, input.clone()).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_actors_profile_narrows_the_worker_to_the_process_free_file_tools() {
+        for actor in [HQ, SRV] {
+            let files = profile_files(actor, &[]);
+            let profile = &files[0].1;
+            let table: toml::Table = profile.parse().expect("the profile is TOML");
+            let leaf: Vec<&str> = table["tools"]["config"]["delegation"]["leaf_tools"]
+                .as_array()
+                .expect("leaf_tools")
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect();
+            assert_eq!(leaf, WORKER_TOOLS, "{actor}");
+            for tool in leaf {
+                assert!(CHILDLESS_TOOLS.contains(&tool), "{tool} starts no process");
+            }
+        }
+    }
+
+    #[test]
     fn the_relay_log_keeps_the_newest_lines_and_a_scene_reads_only_what_names_its_stranger() {
         let mut log = RelayLog::default();
         let stranger = "1220aaaa".to_owned();
@@ -1641,6 +1802,7 @@ mod tests {
             runtime_root: Some(PathBuf::from("/nonexistent/root")),
             watch_bound: Duration::from_secs(1),
             cut: false,
+            deny: None,
         })
         .await
         .expect_err("scene 15 is not in the pack");

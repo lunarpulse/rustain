@@ -95,9 +95,11 @@ fn shipped_pack_is_scenes_0_to_8_with_their_prerequisites() {
     }
 }
 
-/// Scene 4 is the notice: the draft is typed and never sent, the ask is on srv's side before
-/// hq is told, the jump comes after the notice and the reply after the jump, and srv is
-/// waited on for that one reply last.
+/// Scene 4 is the notice: hq's writer launches a worker and approves it, the worker's own model
+/// request is held while the draft is typed and srv's ask arrives, one hq screen shows the notice
+/// and the working worker together, only then is the worker released; the draft is typed and
+/// never sent, the ask is on srv's side before hq is told, the jump comes after the notice and
+/// the reply after the jump, and srv is waited on for that one reply last.
 #[test]
 fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
     let file = EMBEDDED_SCENES
@@ -114,14 +116,41 @@ fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
     };
     let draft = at(&typed("hq", "Remind me to check the digest figures"));
     let asked = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "ask");
-    let notice = sees_at(&scene, "hq", "Needs you (1)").expect("hq waits for the notice");
+    let launch = at(&|s| s["side"] == "hq" && s["await"]["kind"] == "permission_decision");
+    let allowed = at(&|s| {
+        s["side"] == "hq" && s["input"]["kind"] == "decide" && s["input"]["ref"] == "worker_launch"
+    });
+    let held = at(&|s| s["side"] == "hq" && s["await"]["kind"] == "held");
+    let notice = at(&|s| {
+        s["side"] == "hq"
+            && s["await"]["kind"] == "overlap"
+            && s["await"]["ref"] == "worker_hold"
+            && s["await"]["texts"]
+                .as_array()
+                .is_some_and(|texts| texts.iter().any(|text| text == "Needs you (1)"))
+    });
+    let finished = sees_at(
+        &scene,
+        "hq",
+        "The worker says the digest figures look consistent.",
+    )
+    .expect("hq sees the worker's result reach its own turn");
+    assert!(
+        launch < allowed && allowed < held && held < draft && draft < asked,
+        "the launch is approved and the worker's request held before the draft and the ask"
+    );
+    assert!(
+        asked < notice && notice < finished,
+        "the worker is released only by the overlap, after srv's ask"
+    );
     let jump = press_at(&scene, "hq", "ctrl_x_j").expect("hq jumps");
+    assert!(finished < jump, "the jump follows the finished worker");
     let reply = at(&typed("hq", "Yes, send the weekly digest today."));
     let send = press_at(&scene, "hq", "ctrl_x_enter").expect("hq sends the reply");
     let answered = at(&|s| s["side"] == "srv" && s["await"]["kind"] == "answered");
     let kept = sees_at(&scene, "hq", "Remind me to check the digest figures")
         .expect("hq sees the draft again");
-    assert!(asked < notice && notice < jump && jump < reply && reply < send && send < answered);
+    assert!(notice < jump && jump < reply && reply < send && send < answered);
     assert!(
         draft < asked && answered < kept,
         "the draft outlives the jump"
@@ -141,6 +170,128 @@ fn scene_4_notices_the_ask_jumps_to_it_and_leaves_the_draft_unsent() {
         turns.last().unwrap()["expect"],
         "Yes, send the weekly digest today."
     );
+}
+
+/// Scene 4's recorded worker: hq's own `task` of exactly a description and a prompt, one turn
+/// for the worker held until the overlap, and nothing else that could start a process.
+#[test]
+fn scene_4_records_one_plain_task_and_one_held_worker_turn() {
+    let file = EMBEDDED_SCENES
+        .iter()
+        .find(|s| s.file == "04-notice.json")
+        .expect("scene 4 is embedded");
+    let scene: Value = serde_json::from_str(file.json).unwrap();
+    assert!(
+        scene["personas"]["srv"]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|turn| turn.get("hold").is_none())
+    );
+    let hq = scene["personas"]["hq"]["turns"].as_array().unwrap();
+    let held: Vec<&Value> = hq
+        .iter()
+        .filter(|turn| turn.get("hold").is_some())
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["hold"], "worker_hold");
+    let calls: Vec<&Value> = hq
+        .iter()
+        .flat_map(|turn| turn["content"].as_array().unwrap())
+        .filter(|block| block["type"] == "tool_use")
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "one delegation and no other tool in hq's script"
+    );
+    assert_eq!(calls[0]["name"], "task");
+    let mut keys: Vec<&str> = calls[0]["input"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["description", "prompt"]);
+}
+
+/// The shipped pack with scene 4 replaced by `text` must be rejected, with `needle` in the message.
+fn rejects_notice(text: &str, needle: &str) {
+    let mut files: Vec<SceneSource<'_>> = embedded()
+        .into_iter()
+        .filter(|source| source.file != "04-notice.json")
+        .collect();
+    files.push(source("04-notice.json", text));
+    let message = Catalog::from_sources(&files)
+        .expect_err("the pack must be rejected")
+        .to_string();
+    assert!(
+        message.contains(needle),
+        "expected `{needle}` in:\n{message}"
+    );
+}
+
+/// The pack admits one delegation shape. Any other (a key, a caller, a hold nothing releases, a
+/// release of nothing) is rejected when the pack is read, naming what is wrong.
+#[test]
+fn a_task_of_any_other_shape_and_a_hold_without_its_release_are_rejected() {
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let file = EMBEDDED_SCENES
+            .iter()
+            .find(|s| s.file == "04-notice.json")
+            .unwrap();
+        let mut scene: Value = serde_json::from_str(file.json).unwrap();
+        change(&mut scene);
+        scene.to_string()
+    };
+    for key in [
+        "subagent_type",
+        "task_id",
+        "tier_hint",
+        "model",
+        "backend",
+        "resume",
+        "background",
+        "tasks",
+        "isolation",
+        "worktree",
+    ] {
+        let text = edit(&|scene| {
+            scene["personas"]["hq"]["turns"][0]["content"][0]["input"][key] = json!("x");
+        });
+        rejects_notice(&text, &format!("`{key}` is refused"));
+    }
+    // Only hq's agent delegates.
+    let text = edit(&|scene| {
+        let call = scene["personas"]["hq"]["turns"][0]["content"][0].clone();
+        scene["personas"]["srv"]["turns"][0]["content"] = json!([call]);
+        scene["personas"]["srv"]["turns"][0]["stop_reason"] = json!("tool_use");
+    });
+    rejects_notice(&text, "hq's agent only");
+    // A hold nothing releases, and a release of a turn that is not held.
+    let text = edit(&|scene| {
+        let steps = scene["steps"].as_array_mut().unwrap();
+        steps.retain(|step| step["await"]["kind"] != "overlap");
+    });
+    rejects_notice(&text, "is never released by an `overlap` step");
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["ref"] = json!("nothing_held");
+            }
+        }
+    });
+    rejects_notice(&text, "is not the `hold` of a model turn");
+    // An overlap shows two things at least; a single text proves no overlap.
+    let text = edit(&|scene| {
+        for step in scene["steps"].as_array_mut().unwrap() {
+            if step["await"]["kind"] == "overlap" {
+                step["await"]["texts"] = json!(["Needs you (1)"]);
+            }
+        }
+    });
+    rejects_notice(&text, "at least two things");
 }
 
 #[test]

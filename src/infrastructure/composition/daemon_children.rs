@@ -45,6 +45,47 @@ pub fn revoke_hook(slot: &AuthoritySlot) -> Arc<dyn Fn(&AgentId) + Send + Sync> 
     })
 }
 
+/// The tools a profile narrows its workers to: `[tools.config.delegation] leaf_tools = [..]`
+/// (Story 26.11, replay confinement). Absent is the daemon's ordinary worker. The list only
+/// narrows what the worker definition already holds; every other key, an empty or non-string
+/// list and a blank name is an error, so a daemon never starts with a confinement it
+/// misread.
+pub fn leaf_tools(
+    selection: &crate::domain::models::profile::ProfileSelection,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(section) = selection
+        .dimensions
+        .get(&crate::domain::models::PortDimension::Tools)
+        .and_then(|reference| reference._config.as_ref())
+        .and_then(|tools| tools.get("delegation"))
+    else {
+        return Ok(None);
+    };
+    let bad = |why: &str| format!("[tools.config.delegation]: {why}");
+    let table = section
+        .as_table()
+        .ok_or_else(|| bad("delegation must be a table"))?;
+    if let Some(unknown) = table.keys().find(|key| key.as_str() != "leaf_tools") {
+        return Err(bad(&format!("unknown key {unknown}")));
+    }
+    let Some(list) = table.get("leaf_tools") else {
+        return Ok(None);
+    };
+    let names: Vec<String> = list
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| bad("leaf_tools must be a list of tool names"))?;
+    if names.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
+        return Err(bad("leaf_tools must name at least one tool, none blank"));
+    }
+    Ok(Some(names))
+}
+
 /// What the first activity admits: the spool children write to and the authority they are
 /// delegated under. `None` is a daemon whose workspace authority was refused: no child may
 /// start, and the model is never offered the tool.
@@ -72,6 +113,8 @@ pub struct DaemonDelegation {
     event_bus: Arc<EventBus>,
     gate: Arc<DaemonLaunchGate>,
     authority_slot: AuthoritySlot,
+    /// The profile's narrowing of the worker's tools, if it asked for one.
+    leaf_tools: Option<Vec<String>>,
     prepared: tokio::sync::OnceCell<Option<Prepared>>,
     installed: OnceLock<Installed>,
 }
@@ -100,6 +143,7 @@ impl DaemonDelegation {
         event_bus: Arc<EventBus>,
         gate: Arc<DaemonLaunchGate>,
         authority_slot: AuthoritySlot,
+        leaf_tools: Option<Vec<String>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             workspace,
@@ -108,6 +152,7 @@ impl DaemonDelegation {
             event_bus,
             gate,
             authority_slot,
+            leaf_tools,
             prepared: tokio::sync::OnceCell::new(),
             installed: OnceLock::new(),
         })
@@ -199,21 +244,23 @@ impl DaemonDelegation {
         // attempt writes its own receipt to the session ledger.
         let (runner, _) = with_configured_limits(runner, &config, true);
         let runner: Arc<dyn crate::domain::ports::SubagentRunner> = Arc::new(runner);
-        let provider = Arc::new(
-            foreground_provider(
-                runner,
-                Arc::new(self.node_tree.clone()),
-                // A daemon offers no named agents: the registry is empty and stays so.
-                Arc::new(tokio::sync::RwLock::new(
-                    crate::adapters::agent_registry::AgentRegistry::new(),
-                )),
-                Arc::new(parts.models),
-                prepared.spool.clone(),
-                parts.config,
-                true,
-            )
-            .with_launch_gate(self.gate.clone()),
-        );
+        let provider = foreground_provider(
+            runner,
+            Arc::new(self.node_tree.clone()),
+            // A daemon offers no named agents: the registry is empty and stays so.
+            Arc::new(tokio::sync::RwLock::new(
+                crate::adapters::agent_registry::AgentRegistry::new(),
+            )),
+            Arc::new(parts.models),
+            prepared.spool.clone(),
+            parts.config,
+            true,
+        )
+        .with_launch_gate(self.gate.clone());
+        let provider = Arc::new(match &self.leaf_tools {
+            Some(tools) => provider.with_leaf_tools(tools.clone()),
+            None => provider,
+        });
         parts.composite.set_subagent_provider(provider.clone());
         let _ = self.installed.set(Installed {
             provider,

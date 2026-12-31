@@ -138,10 +138,15 @@ pub struct RunLedger {
     receipts: Vec<(String, Receipt)>,
     requests: BTreeMap<String, RequestCount>,
     stimuli: usize,
+    overlaps: Vec<String>,
     ended: Option<String>,
 }
 
 impl RunLedger {
+    /// An overlap was shown: these texts were on one screen while a model request was held.
+    pub fn overlap(&mut self, texts: &[String]) {
+        self.overlaps.push(texts.join(" + "));
+    }
     /// A scene ran.
     pub fn scene(&mut self, row: SceneRow) {
         self.rows.push(row);
@@ -210,6 +215,11 @@ impl RunLedger {
             lines.push(format!(
                 "{actor}: {} model turns asked for, {} matched the script, {} other requests",
                 count.turns, count.matched, count.other
+            ));
+        }
+        for texts in &self.overlaps {
+            lines.push(format!(
+                "overlap: one screen showed {texts} while the worker's model request was held"
             ));
         }
         if self.stimuli > 0 {

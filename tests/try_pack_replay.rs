@@ -196,6 +196,84 @@ mod replay {
         );
     }
 
+    /// Scene 4 with `plain 4`, optionally with one decision answered `deny` (a negative
+    /// control). The launcher's output and each window's last screen.
+    fn notice(deny: Option<&str>) -> (i32, String) {
+        let root = root();
+        let mut mode = vec!["plain", "4"];
+        if let Some(binding) = deny {
+            mode.extend(["deny", binding]);
+        }
+        let mut child = launcher(root.path(), &mode);
+        let open = windows(root.path(), &mut child);
+        let (code, mut out) = finish(child, &open, Duration::from_secs(900));
+        out.push_str(&format!("\n{}", shown(&open)));
+        assert_eq!(
+            std::fs::read_dir(root.path()).expect("root").count(),
+            0,
+            "the run's directory was removed\n{out}"
+        );
+        (code, out)
+    }
+
+    #[test]
+    fn the_notice_arrives_while_a_real_local_worker_is_still_working_on_hq() {
+        let (code, out) = notice(None);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: held")),
+            "{out}"
+        );
+        assert!(!out.contains("DID NOT HOLD"), "{out}");
+        // The overlap is a fact of the product's own screen, read in one snapshot while the
+        // worker's model request was still outstanding.
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("overlap: one screen showed")
+                    && line.contains("Needs you (1)")),
+            "{out}"
+        );
+        // Every model request of hq's own listener matched the script, the worker's included.
+        let counts: Vec<usize> = out
+            .lines()
+            .find(|line| line.starts_with("hq:"))
+            .expect("hq's request counts")
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        assert!(
+            counts.len() >= 2 && counts[0] == counts[1],
+            "hq's turns asked for and matched differ: {out}"
+        );
+    }
+
+    #[test]
+    fn refusing_the_worker_launch_fails_the_wait_for_the_worker_and_nothing_else() {
+        let (code, out) = notice(Some("worker_launch"));
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: DID NOT HOLD")
+                    && line.contains("Step 8 of")),
+            "step 8 is the wait for the worker's request: {out}"
+        );
+        assert!(!out.contains("overlap: one screen showed"), "{out}");
+    }
+
+    #[test]
+    fn withholding_the_server_ask_fails_the_wait_for_the_ask_and_not_the_launch() {
+        let (code, out) = notice(Some("srv_send"));
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            out.lines()
+                .any(|line| line.contains("scene 4 notice: DID NOT HOLD")
+                    && line.contains("Step 14 of")),
+            "step 14 is the wait for srv's ask, after the worker was held: {out}"
+        );
+        assert!(!out.contains("overlap: one screen showed"), "{out}");
+    }
+
     #[test]
     fn an_ask_made_while_the_relay_is_cut_never_reaches_srv_and_the_next_one_does() {
         let root = root();

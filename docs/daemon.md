@@ -700,7 +700,13 @@ What starts a worker, and what does not:
   agent, a resumed or background task, a model hint, an isolation request or any other key is
   refused naming the key, and a daemon configured with `[subagents] isolation = "worktree"`
   refuses every launch (it never substitutes the shared workspace). The worker holds the
-  builtin tools only: no `task`, MCP server or peer tool.
+  builtin tools only: no `task`, MCP server or peer tool. A profile may narrow the worker
+  further with `[tools.config.delegation] leaf_tools = ["Read", "Write", "Edit"]`: the worker
+  then holds exactly those tools, advertised and enforced at dispatch, and a call outside the
+  list is refused as an unavailable tool. The list only narrows, and a daemon whose
+  `delegation` table has another key or whose list is empty, blank or not a list of names does
+  not start. `rustain try` writes this for its actors so the one worker its replay allows can
+  start no process (`docs/try-it-pack.md`).
 - **The worker's calls are the writer's.** A call of the worker that needs approval raises the
   ordinary exact-input permission card to the writer, with the worker named as its source. No
   standing grant (tool, server, session or workspace file), no `subagents.auto_approve` and no

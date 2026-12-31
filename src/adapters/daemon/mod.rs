@@ -720,6 +720,8 @@ async fn run_daemon_foreground(
     #[cfg(not(target_os = "linux"))]
     let sessions_binding: Option<crate::adapters::local_sessions::SessionsBinding> = None;
 
+    let leaf_tools = crate::infrastructure::composition::daemon_children::leaf_tools(&selection)
+        .map_err(|error| anyhow::anyhow!("daemon profile: {error}"))?;
     let delegation = crate::infrastructure::composition::daemon_children::DaemonDelegation::new(
         workspace.clone(),
         node_tree.clone(),
@@ -727,6 +729,7 @@ async fn run_daemon_foreground(
         event_bus.clone(),
         launch_gate::DaemonLaunchGate::new(config_swap.clone()),
         authority_slot,
+        leaf_tools,
     );
     let core = std::sync::Arc::new(
         crate::infrastructure::composition::build_daemon_core(

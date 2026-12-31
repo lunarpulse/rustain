@@ -1332,6 +1332,100 @@ async fn a_worker_cannot_write_shared_memory() {
     );
 }
 
+// ───────────────────────────── replay confinement (U6) ─────────────────────────────
+
+const CONFINED: &str = "config = { delegation = { leaf_tools = [\"Read\", \"Write\", \"Edit\"] } }";
+
+fn confined_profile() -> String {
+    profile_toml(PROFILE, "coding", None).replace(
+        "adapter = \"composite\"",
+        &format!("adapter = \"composite\"\n{CONFINED}"),
+    )
+}
+
+/// A profile that narrows the worker to the file tools holds it to them at dispatch, not only in
+/// what it advertises: a request for a command is refused whatever the model asks and nothing
+/// starts; an unnarrowed profile (the control) offers the command tool and runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_profile_that_narrows_the_worker_holds_it_to_the_file_tools_at_dispatch() {
+    const BASH_MARK: &str = "S2611-BASH-RAN-MARK";
+    for confined in [true, false] {
+        let mut fx = if confined {
+            Fx::start_profile("", &confined_profile()).await
+        } else {
+            Fx::start("").await
+        };
+        let marker = fx.env.workspace.join("bash-ran.txt");
+        let bash = json!({"command": format!("echo {BASH_MARK} > {}", marker.display())});
+        fx.stub.script(0, task_call(CHILD_PROMPT));
+        fx.stub.script(1, Reply::tool_use("b1", "Bash", &bash));
+        fx.stub.script(2, Reply::text(CHILD_RESULT));
+        fx.stub.script(3, Reply::text(PARENT_DONE));
+        let mut writer = fx.writer().await;
+        writer.say(PROMPT).await;
+        writer
+            .pump(
+                "the turn",
+                |_| Some(ApprovalOutcome::Once),
+                |w| w.completes >= 1,
+            )
+            .await;
+        let requests = fx.requests();
+        let mut offered = tool_names(&requests[1]);
+        offered.sort();
+        if confined {
+            assert_eq!(offered, ["Edit", "Read", "Write"], "the worker's tools");
+            let second = requests
+                .iter()
+                .filter(|r| is_worker_request(r))
+                .nth(1)
+                .expect("the worker's second request");
+            assert!(
+                mentions(second, "\"is_error\":true"),
+                "the command was not refused: {second}"
+            );
+            assert!(!marker.exists(), "a command ran in a confined worker");
+        } else {
+            assert!(offered.iter().any(|n| n == "Bash"), "{offered:?}");
+            assert!(marker.exists(), "the control's command did not run");
+        }
+        fx.stop().await;
+    }
+}
+
+/// A narrowing the daemon cannot read is not guessed at: the daemon does not start with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_narrowing_the_daemon_cannot_read_is_refused_at_boot() {
+    for bad in [
+        "config = { delegation = { leaf_tools = [] } }",
+        "config = { delegation = { leaf_tools = [\"Read\", 7] } }",
+        "config = { delegation = { leaf_tools = [\"Read\"], isolate = true } }",
+    ] {
+        let profile = profile_toml(PROFILE, "coding", None).replace(
+            "adapter = \"composite\"",
+            &format!("adapter = \"composite\"\n{bad}"),
+        );
+        let stub = Stub::start().await;
+        let env = Env::new(&stub);
+        env.write_profile(PROFILE, &profile);
+        let mut daemon = env.spawn_daemon_foreground(PROFILE);
+        let status = daemon.proc.wait_exit_opt(START).await;
+        assert!(
+            status.is_some_and(|status| !status.success()),
+            "the daemon did not refuse `{bad}`: {status:?}\n{}",
+            daemon.proc.diagnostics()
+        );
+        assert!(
+            daemon
+                .proc
+                .diagnostics()
+                .contains("tools.config.delegation"),
+            "{}",
+            daemon.proc.diagnostics()
+        );
+    }
+}
+
 fn pid_alive(pid: i32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
         && std::fs::read_to_string(format!("/proc/{pid}/stat"))
