@@ -39,6 +39,7 @@ fn invocation<'a>(
         parent_trace,
         parent_effort: Default::default(),
         background: None,
+        plan_file: None,
     }
 }
 

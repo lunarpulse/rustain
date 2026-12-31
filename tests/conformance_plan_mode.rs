@@ -235,18 +235,18 @@ async fn ac3_exit_plan_mode_mode_gated() {
     );
 }
 
-#[tokio::test]
-async fn ac3_exit_plan_mode_emits_event() {
-    use rustain::adapters::toolset_adapter::ToolSetAdapter;
-    use rustain::domain::ports::StoragePort;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn StoragePort> = Arc::new(
-        rustain::adapters::filesystem::FileSystemStorage::new(tmp.path().to_path_buf()),
-    );
-    let adapter = ToolSetAdapter::new(
-        tmp.path().to_path_buf(),
-        storage,
+/// A tool set wired to an event channel, as the host wires it: nothing tells it about plans.
+fn plan_tools(
+    root: &std::path::Path,
+) -> (
+    rustain::adapters::toolset_adapter::ToolSetAdapter,
+    tokio::sync::mpsc::UnboundedReceiver<rustain::domain::events::AppEvent>,
+) {
+    let mut adapter = rustain::adapters::toolset_adapter::ToolSetAdapter::new(
+        root.to_path_buf(),
+        Arc::new(rustain::adapters::filesystem::FileSystemStorage::new(
+            root.to_path_buf(),
+        )),
         Arc::new(arc_swap::ArcSwap::from_pointee(
             Arc::new(rustain::adapters::sandbox::NoOpSandbox)
                 as Arc<dyn rustain::domain::ports::SandboxManager>,
@@ -255,53 +255,93 @@ async fn ac3_exit_plan_mode_emits_event() {
             rustain::domain::models::sandbox::SandboxPolicy::Permissive,
         )),
     );
-
-    // Set up plan manager and event channel
-    let plans_dir = tmp.path().join("plans");
-    let plan_manager = Arc::new(PlanManager::new(plans_dir.clone()));
-    let (event_tx, mut event_rx) =
-        tokio::sync::mpsc::unbounded_channel::<rustain::domain::events::AppEvent>();
-
-    let mut adapter = adapter;
-    adapter.set_plan_manager(plan_manager.clone());
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     adapter.set_event_tx(event_tx);
+    (adapter, event_rx)
+}
+
+/// Call `exit_plan_mode` as the scheduler does for a turn of `conversation` whose model was
+/// told to write `plan_file`; returns the request's conversation, plan path, text and summary.
+async fn exit_plan_mode(
+    root: &std::path::Path,
+    conversation: &str,
+    plan_file: Option<&std::path::Path>,
+) -> (String, std::path::PathBuf, String, String) {
+    let (adapter, mut events) = plan_tools(root);
+    // The adapter's shared context belongs to whichever turn set it last.
     adapter
-        .set_plan_file(Some(tmp.path().join("plan.md")))
+        .set_execution_context(
+            "another-tab".to_string(),
+            rustain::domain::models::CheckpointId(0),
+            0,
+        )
         .await;
-
-    // Write a plan so there's content to emit
-    let plan_path = tmp.path().join("plan.md");
-    tokio::fs::write(&plan_path, "# Test Plan").await.unwrap();
-
+    let invocation = rustain::domain::models::ToolInvocation {
+        conversation_id: conversation,
+        route: None,
+        permission_resolution: None,
+        agent_restriction: None,
+        skill_restriction: None,
+        parent_ctx_tokens: 0,
+        parent_trace: None,
+        parent_effort: Default::default(),
+        background: None,
+        plan_file,
+    };
     let result = adapter
-        .execute(
+        .execute_invocation(
             "exit_plan_mode",
+            "tu-1",
             serde_json::json!({"summary": "Test summary"}),
             tokio_util::sync::CancellationToken::new(),
+            None,
+            &invocation,
         )
         .await
         .unwrap();
-
     assert_eq!(result.content, "Plan sent for user approval.");
-    assert!(!result.is_error);
-
-    // Verify the event was emitted
-    let event = event_rx
-        .try_recv()
-        .expect("Expected PlanApprovalRequested event");
-    match event {
+    assert!(!result.is_error, "no error is shown: {}", result.content);
+    match events.try_recv().expect("PlanApprovalRequested is sent") {
         rustain::domain::events::AppEvent::PlanApprovalRequested {
+            conversation_id,
             plan_path,
             contents,
             summary,
-            ..
-        } => {
-            assert_eq!(summary, "Test summary");
-            assert_eq!(contents, "# Test Plan");
-            assert!(plan_path.ends_with("plan.md"));
-        }
-        other => panic!("Expected PlanApprovalRequested, got {:?}", other),
+        } => (conversation_id, plan_path, contents, summary),
+        other => panic!("Expected PlanApprovalRequested, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn ac3_exit_plan_mode_sends_the_plan_its_turn_was_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(
+            tmp.path().join(format!("{name}.md")),
+            format!("# Plan {name}"),
+        )
+        .unwrap();
+    }
+    for name in ["a", "b"] {
+        let plan = tmp.path().join(format!("{name}.md"));
+        assert_eq!(
+            exit_plan_mode(tmp.path(), &format!("tab-{name}"), Some(&plan)).await,
+            (
+                format!("tab-{name}"),
+                plan,
+                format!("# Plan {name}"),
+                "Test summary".to_string()
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_whose_turn_was_given_no_plan_carries_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, plan_path, contents, _) = exit_plan_mode(tmp.path(), "child", None).await;
+    assert_eq!(plan_path, std::path::PathBuf::new());
+    assert_eq!(contents, "");
 }
 
 // ── AC4: PlanApprovalCard widget ────────────────────────────────────────────
@@ -605,48 +645,10 @@ fn ac9_approval_triggers_next_turn_automatically() {
 
 // ── E01-REQ-12: leaving plan mode with no readable plan ─────────────────────
 
-/// Run `exit_plan_mode` against `plan_path` and return the approval request's contents.
+/// The plan text of the approval request when the turn was given `plan_path`.
 async fn approval_contents_for(plan_path: &std::path::Path) -> String {
-    use rustain::adapters::toolset_adapter::ToolSetAdapter;
-    use rustain::domain::ports::StoragePort;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let storage: Arc<dyn StoragePort> = Arc::new(
-        rustain::adapters::filesystem::FileSystemStorage::new(tmp.path().to_path_buf()),
-    );
-    let mut adapter = ToolSetAdapter::new(
-        tmp.path().to_path_buf(),
-        storage,
-        Arc::new(arc_swap::ArcSwap::from_pointee(
-            Arc::new(rustain::adapters::sandbox::NoOpSandbox)
-                as Arc<dyn rustain::domain::ports::SandboxManager>,
-        )),
-        Arc::new(tokio::sync::RwLock::new(
-            rustain::domain::models::sandbox::SandboxPolicy::Permissive,
-        )),
-    );
-    let (event_tx, mut event_rx) =
-        tokio::sync::mpsc::unbounded_channel::<rustain::domain::events::AppEvent>();
-    adapter.set_plan_manager(Arc::new(PlanManager::new(tmp.path().join("plans"))));
-    adapter.set_event_tx(event_tx);
-    adapter.set_plan_file(Some(plan_path.to_path_buf())).await;
-
-    let result = adapter
-        .execute(
-            "exit_plan_mode",
-            serde_json::json!({"summary": "s"}),
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert!(!result.is_error, "no error is shown: {}", result.content);
-    match event_rx
-        .try_recv()
-        .expect("PlanApprovalRequested must be sent")
-    {
-        rustain::domain::events::AppEvent::PlanApprovalRequested { contents, .. } => contents,
-        other => panic!("Expected PlanApprovalRequested, got {other:?}"),
-    }
+    let root = tempfile::tempdir().unwrap();
+    exit_plan_mode(root.path(), "c", Some(plan_path)).await.2
 }
 
 #[tokio::test]

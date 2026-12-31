@@ -828,6 +828,7 @@ impl ToolScheduler {
             parent_trace: task_context.parent_trace.as_ref(),
             parent_effort: task_context.parent_effort,
             background: task_context.background.as_ref(),
+            plan_file: task_context.plan_file.as_deref(),
         };
         let progress_tx = tokio::select! {
             tx = self.progress_tx.read() => tx.clone(),

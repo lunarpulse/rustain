@@ -9,14 +9,7 @@ pub struct PlanFile {
     pub path: PathBuf,
 }
 
-/// Error type for plan manager operations.
-#[derive(Debug, thiserror::Error)]
-pub enum PlanManagerError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-/// Domain service that manages plan-file lifecycle.
+/// Manages the plan-file lifecycle.
 ///
 /// Slug generation is deterministic per session via `SessionMeta.plan_slug`.
 /// Once a slug is assigned it survives across restarts, forks, and rewinds.
@@ -64,18 +57,18 @@ impl PlanManager {
         PlanFile { slug, path }
     }
 
-    /// Read the plan file contents.
-    /// Returns an empty string if the file does not exist.
-    pub async fn read_plan(&self, path: &Path) -> Result<String, PlanManagerError> {
-        match tokio::fs::read_to_string(path).await {
-            Ok(contents) => Ok(contents),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(PlanManagerError::Io(e)),
+    /// The plan an answered approval is about: the file its card showed, else (it showed
+    /// none) the one the session names.
+    pub fn answered_plan(&self, shown: PathBuf, meta: &mut SessionMeta) -> PathBuf {
+        if shown.as_os_str().is_empty() {
+            self.plan_file_for(meta).path
+        } else {
+            shown
         }
     }
 }
 
-/// The plan file's text for plan-mode re-entry: `None` when nothing exists at `path`,
+/// The text of a plan file, for re-entry and approval: `None` when nothing exists at `path`,
 /// and an empty string when something does but cannot be read as text.
 pub async fn read_existing_plan(path: &Path) -> Option<String> {
     tokio::fs::metadata(path).await.ok()?;
@@ -119,13 +112,19 @@ mod tests {
         assert_eq!(plan.slug, "seeded-slug");
     }
 
-    #[tokio::test]
-    async fn read_plan_missing_returns_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        let manager = PlanManager::new(tmp.path().to_path_buf());
-        let path = tmp.path().join("nonexistent.md");
-        let contents = manager.read_plan(&path).await.unwrap();
-        assert_eq!(contents, "");
+    #[test]
+    fn an_answer_is_about_the_plan_its_card_showed() {
+        let manager = PlanManager::new("/plans".into());
+        let mut meta = make_meta();
+        meta.plan_slug = Some("own".to_string());
+        assert_eq!(
+            manager.answered_plan("/plans/shown.md".into(), &mut meta),
+            PathBuf::from("/plans/shown.md")
+        );
+        assert_eq!(
+            manager.answered_plan(PathBuf::new(), &mut meta),
+            PathBuf::from("/plans/own.md")
+        );
     }
 
     #[tokio::test]

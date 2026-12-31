@@ -69,6 +69,24 @@ tokio::task_local! {
     pub static OWNED_TURN: OwnedTurnScope;
 }
 
+tokio::task_local! {
+    /// The plan file this turn's model was told to write, scoped around the turn by its driver.
+    /// The host's current plan file may change while the turn runs. A spawned task does not
+    /// inherit it, so a subagent has none.
+    static PLAN_FILE: std::path::PathBuf;
+}
+
+/// Run one turn whose model was told to write `plan_file` (`None`: it was told of none).
+pub async fn with_plan_file<F: Future>(
+    plan_file: Option<std::path::PathBuf>,
+    turn: F,
+) -> F::Output {
+    match plan_file {
+        Some(path) => PLAN_FILE.scope(path, turn).await,
+        None => turn.await,
+    }
+}
+
 /// The trusted host facts of one writable-tab turn (see [`OWNED_TURN`]).
 #[derive(Clone)]
 pub struct OwnedTurnScope {
@@ -2383,6 +2401,7 @@ async fn run_turn_body(
                             operators_own_wake: false,
                             taint_apart_from_route: false,
                             bar_standing_grants: history_bars_grants,
+                            plan_file: PLAN_FILE.try_with(Clone::clone).ok(),
                         };
 
                         let indexed: Vec<(usize, ToolCallInfo)> =

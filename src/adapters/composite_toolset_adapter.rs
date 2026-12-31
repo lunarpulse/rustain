@@ -1153,7 +1153,10 @@ impl ToolSetPort for CompositeToolsetAdapter {
                 )
                 .await;
         }
-        if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME {
+        // These two read facts of their own turn from the invocation.
+        if tool_name == crate::domain::models::tool_output::READ_TOOL_NAME
+            || tool_name == "exit_plan_mode"
+        {
             return self
                 .builtin
                 .execute_invocation(

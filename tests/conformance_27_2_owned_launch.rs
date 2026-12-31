@@ -797,6 +797,7 @@ impl Rig {
             parent_trace: None,
             parent_effort: Reasoning::ModelDefault,
             background,
+            plan_file: None,
         };
         self.cta
             .execute_invocation(

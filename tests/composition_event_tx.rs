@@ -158,3 +158,59 @@ async fn propose_plan_rejects_invalid_input_without_emitting() {
         "no PlanProposed event on invalid input"
     );
 }
+
+/// The composed tool set, not only the builtin adapter in it, hands `exit_plan_mode` the plan
+/// file of the call's own turn, so the approval card can show the plan (DF-EXIT-PLAN-EMPTY-CARD).
+#[tokio::test]
+async fn exit_plan_mode_carries_its_turns_plan_through_every_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let plan = root.path().join("given.md");
+    std::fs::write(&plan, "# Given plan").unwrap();
+    let profiles = [
+        "builtin-only",
+        "builtin-full",
+        #[cfg(feature = "mcp")]
+        "composite",
+    ];
+    for profile in profiles {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
+        let ctx = compose_ctx(Some(tx));
+        let tools = build_tools(profile, None, &ctx).expect(profile);
+        let invocation = rustain::domain::models::ToolInvocation {
+            conversation_id: CONVERSATION_ID,
+            route: None,
+            permission_resolution: None,
+            agent_restriction: None,
+            skill_restriction: None,
+            parent_ctx_tokens: 0,
+            parent_trace: None,
+            parent_effort: Default::default(),
+            background: None,
+            plan_file: Some(&plan),
+        };
+        tools
+            .execute_invocation(
+                "exit_plan_mode",
+                "tu-1",
+                serde_json::json!({"summary": "s"}),
+                CancellationToken::new(),
+                None,
+                &invocation,
+            )
+            .await
+            .expect(profile);
+        match rx.try_recv().expect(profile) {
+            AppEvent::PlanApprovalRequested {
+                conversation_id,
+                plan_path,
+                contents,
+                ..
+            } => assert_eq!(
+                (conversation_id.as_str(), plan_path, contents.as_str()),
+                (CONVERSATION_ID, plan.clone(), "# Given plan"),
+                "{profile}"
+            ),
+            other => panic!("{profile}: {other:?}"),
+        }
+    }
+}

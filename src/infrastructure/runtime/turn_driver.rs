@@ -739,6 +739,7 @@ impl LocalTurnDriver {
         let base_messages = primary_window.map(|_| messages.clone());
 
         // Plan mode reminder injection (Story 6-0d AC2/AC8)
+        let mut told_plan_file = None;
         if security.current_mode() == PermissionMode::Plan {
             if let Some(ref plan_path) = state.plan_file_path {
                 let existing_plan = if plan_injector.reentry_pending() {
@@ -769,6 +770,7 @@ impl LocalTurnDriver {
                 } else {
                     state.pending_plan_reminder_at_turn = None;
                 }
+                told_plan_file = plan_injector.told(&conversation.id);
             }
         }
 
@@ -1391,34 +1393,37 @@ impl LocalTurnDriver {
                         work_scope,
                         turn::with_owned_turn(
                             owned,
-                            turn::with_hooks(
-                                hook_scope,
-                                turn::run_turn_recorded(
-                                    provider.clone(),
-                                    messages,
-                                    options,
-                                    producer_tx,
-                                    security.clone(),
-                                    tools.clone(),
-                                    tool_scheduler.clone(),
-                                    conversation.id.clone(),
-                                    storage.clone(),
-                                    conversation.capture(),
-                                    activation_set,
-                                    agent_restriction,
-                                    turn_cancel,
-                                    usage_ledger.clone(),
-                                    resolved,
-                                    None,
-                                    parent_ctx_tokens,
-                                    parent_trace,
-                                    session_id,
-                                    turn_origin,
-                                    context_tainted,
-                                    Some(skill_activator.clone()),
-                                    None,
-                                    recording,
-                                    route,
+                            turn::with_plan_file(
+                                told_plan_file,
+                                turn::with_hooks(
+                                    hook_scope,
+                                    turn::run_turn_recorded(
+                                        provider.clone(),
+                                        messages,
+                                        options,
+                                        producer_tx,
+                                        security.clone(),
+                                        tools.clone(),
+                                        tool_scheduler.clone(),
+                                        conversation.id.clone(),
+                                        storage.clone(),
+                                        conversation.capture(),
+                                        activation_set,
+                                        agent_restriction,
+                                        turn_cancel,
+                                        usage_ledger.clone(),
+                                        resolved,
+                                        None,
+                                        parent_ctx_tokens,
+                                        parent_trace,
+                                        session_id,
+                                        turn_origin,
+                                        context_tainted,
+                                        Some(skill_activator.clone()),
+                                        None,
+                                        recording,
+                                        route,
+                                    ),
                                 ),
                             ),
                         ),
