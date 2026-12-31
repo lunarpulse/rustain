@@ -203,6 +203,8 @@ impl PendingConsentManager {
 
     /// Revoke a sender's standing consent using the daemon-owned journal, and withdraw the
     /// conversation consent the operator gave with `t` at that peer's pairing (Story 26.12).
+    /// The two are independent: each is tried whatever the other did, and each outcome is
+    /// reported, so a failure of one never hides or prevents the other.
     pub(crate) async fn revoke_sender_consent(
         &self,
         alias: &str,
@@ -212,30 +214,42 @@ impl PendingConsentManager {
         let sender = crate::adapters::tui::handlers::team_command::resolve_untrust_target(
             alias, peers, workspace,
         )?;
-        self.refresh_projection_locked().await?;
-        let trusted = crate::domain::ports::peer_consent_state(self.projection.as_ref(), &sender)
-            == crate::domain::ports::ConsentState::Trusted;
-        // The withdrawal first: when it fails nothing was changed, and the command says so.
-        let withdrawn = crate::adapters::peer_authority::withdraw_talk_standard(workspace, &sender)
-            .map_err(|error| {
-                format!(
-                    "Could not withdraw the conversation consent for {alias} ({sender}): {error}"
-                )
-            })?;
-        if trusted {
-            let event = RoomEvent::ConsentRevoked {
-                sender: Some(sender.clone()),
-                revoked_at: self.clock.wall_now_ms(),
-            };
-            self.journal
-                .record_event(event.clone())
-                .await
-                .map_err(|error| error.to_string())?;
-            self.projection.apply(&event);
+        let mut outcome = crate::adapters::peer_authority::UntrustOutcome::default();
+        match crate::adapters::peer_authority::withdraw_talk_standard(workspace, &sender) {
+            Ok(withdrawn) => outcome.withdrawn = withdrawn,
+            Err(error) => outcome.failures.push(format!(
+                "the conversation consent given at pairing was not withdrawn ({error})"
+            )),
         }
-        Ok(crate::adapters::peer_authority::untrust_text(
-            alias, &sender, trusted, withdrawn,
-        ))
+        match self.refresh_projection_locked().await {
+            Err(error) => outcome.failures.push(format!(
+                "the room journal cannot be read ({error}); journaled trust was not changed"
+            )),
+            Ok(()) => {
+                let trusted =
+                    crate::domain::ports::peer_consent_state(self.projection.as_ref(), &sender)
+                        == crate::domain::ports::ConsentState::Trusted;
+                if trusted {
+                    let event = RoomEvent::ConsentRevoked {
+                        sender: Some(sender.clone()),
+                        revoked_at: self.clock.wall_now_ms(),
+                    };
+                    match self.journal.record_event(event.clone()).await {
+                        Ok(()) => {
+                            self.projection.apply(&event);
+                            outcome.revoked = true;
+                        }
+                        Err(error) => outcome
+                            .failures
+                            .push(format!("journaled trust was not revoked ({error})")),
+                    }
+                }
+            }
+        }
+        outcome.override_remains = self
+            .toml_implies_consent(&PolicyPrincipal::rap(sender.clone()))
+            .await;
+        crate::adapters::peer_authority::untrust_report(alias, &sender, &outcome)
     }
 
     pub(crate) async fn render_team_status(

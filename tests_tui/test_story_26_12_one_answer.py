@@ -71,8 +71,18 @@ class Writer:
         if shown and not self.visible:
             self.cards += 1
         self.visible = shown
-        if shown and key and time.monotonic() - self.at > 0.7:
+        if not key or time.monotonic() - self.at <= 0.7:
+            return
+        if shown:
             self.tui.send(key)
+            self.at = time.monotonic()
+        # A card raised right after another was answered waits in the decision queue instead
+        # of opening over the writer: a person opens it (`Ctrl+X q`, then Enter).
+        elif "[Enter] Open" in screen:
+            self.tui.send("\r")
+            self.at = time.monotonic()
+        elif re.search(r"Needs you \(\d+\)", screen):
+            self.tui.send("\x18q")
             self.at = time.monotonic()
 
 
@@ -94,9 +104,13 @@ def _calls(evidence, persona):
     return len(_model_calls(evidence, persona))
 
 
+def _attached(tui):
+    _wait(lambda: "attached" in _screen_of(tui), "the writer attached to its daemon", 60)
+
+
 def _front(run, world, name):
     tui = run.front(world, True, name)
-    time.sleep(1.0)
+    _attached(tui)
     return tui, Writer(tui)
 
 
@@ -133,7 +147,6 @@ def _declined_card(run, sender, alias, body, writer, evidence, tag, persona, cal
     text = _send(sender, alias, body, writer, "n", evidence, tag)
     assert writer.cards == before + 1, f"{tag}: the card was shown {writer.cards - before} times"
     assert "refus" in text.lower(), text
-    time.sleep(2)
     assert _calls(evidence, persona) == calls, f"{tag}: a declined message reached the agent"
     return text
 
@@ -176,7 +189,8 @@ def test_t_on_both_sides_lets_the_agents_talk_with_no_consent_card_and_tool_card
         })
         hq_tui = run.front(run.hq, True, "hq-writer")
         srv_tui = run.front(run.srv, True, "srv-writer")
-        time.sleep(1.0)
+        _attached(hq_tui)
+        _attached(srv_tui)
         _typed(hq_tui, "Check build-3 for me: ask the server agent what its fact file says.")
         hq_tui.send("\r")
         tools: dict = {}
@@ -213,6 +227,9 @@ def test_t_on_both_sides_lets_the_agents_talk_with_no_consent_card_and_tool_card
         _wait(settled, "both agents' model requests after the answer", 180)
         assert tools[("hq", "converse_with_peer")] == 1, tools
         assert tools[("srv", "converse_with_peer")] == 1, tools
+        # A read inside the workspace raised no permission card here: the outcome is that the
+        # agent read the file and its fact reached hq (asserted below), with no card to answer.
+        assert ("srv", "Read") not in tools, tools
         rows = [row for who in ("srv", "hq") for row in _model_calls(evidence, who)]
         assert not any(row.get("desync") for row in rows)
         reply_blocks = [block for row in _model_calls(evidence, "hq")
@@ -357,7 +374,6 @@ def test_a_revoked_peer_is_refused_on_the_warm_connection_and_a_y_re_pair_inheri
         text = after.stdout + after.stderr
         (evidence / "hq.send-after-revoke.txt").write_text(text)
         assert "admitted" not in text and "delivered" not in text, text
-        time.sleep(2)
         srv_writer.tick()
         assert srv_writer.cards == 0 and _calls(evidence, "srv") == 1
         assert run.hq.run(["peer", "revoke", srv_alias]).returncode == 0
@@ -456,10 +472,13 @@ def test_an_unreadable_or_edited_consent_record_raises_the_card(monkeypatch, sho
 
 @MARK
 @pytest.mark.timeout(900)
-def test_a_forged_journal_claiming_a_t_changes_nothing(monkeypatch, short_root):
+@pytest.mark.parametrize("with_key", [False, True], ids=["ceremony-only", "ceremony-and-key"])
+def test_a_forged_journal_claiming_a_t_changes_nothing(monkeypatch, short_root, with_key):
     """srv pairs hq with `t` and hq2 with a plain `y`; srv's profile allows hq2. An edit of srv's
-    journal marks every grant as consenting and gives hq2's grant hq's ceremony. hq2 still meets
-    the card, and declining it delivers nothing."""
+    journal marks every grant as consenting and gives hq2's grant hq's ceremony, and in the
+    second variant hq's endpoint key too: hq2 keeps its own identity and route, and its grant
+    names the protected `t` of another peer. hq2 still meets the card, and declining it
+    delivers nothing."""
     binary = _binary()
     evidence = _evidence("26-12-forged-")
     OptInScenario.turns = _fresh_turns(1)
@@ -478,8 +497,10 @@ def test_a_forged_journal_claiming_a_t_changes_nothing(monkeypatch, short_root):
             hq_slot = next(k for k, g in grants.items() if g["alias"] == hq_alias)
             hq2_slot = next(k for k, g in grants.items() if g["alias"] == hq2_alias)
             copied = grants.pop(hq2_slot)
-            grants.pop(hq_slot)
+            hq_grant = grants.pop(hq_slot)
             copied["ceremony"] = hq_slot
+            if with_key:
+                copied["key"] = hq_grant["key"]
             grants[hq_slot] = copied
             for grant in grants.values():
                 grant["talk"] = True
@@ -489,3 +510,139 @@ def test_a_forged_journal_claiming_a_t_changes_nothing(monkeypatch, short_root):
         srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
         _declined_card(run, run.hq2, "agent-" + run.srv_id[:8], "forged", srv_writer, evidence,
                        "hq2.send", "srv", 0)
+
+
+def _consent_dir(world):
+    (record,) = _consent_records(world)
+    return record.parent
+
+
+@MARK
+@pytest.mark.timeout(1200)
+def test_an_ended_t_cannot_be_given_to_a_later_y_pairing_of_the_same_peer(
+        monkeypatch, short_root):
+    """The cleanup of an ended pairing's record is made to fail (its directory is read-only): the
+    revoke says so and fails, and a later pairing with the same peer does not go on while the
+    old record cannot be ended. Once it can be, the `y` pairing ends it before it stands, so an
+    edit of the journal that gives the old ceremony to the current grant of the same key finds
+    no record: the card is raised."""
+    import json
+    import pexpect
+    from test_story_26_2_pairing import PRESS, _srv_press_until
+    binary = _binary()
+    evidence = _evidence("26-12-same-key-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        _profile(run.srv, {run.hq_id: "allow"})
+        _profile(run.hq)
+        _restart(run, run.srv)
+        _restart(run, run.hq)
+        run.pair_with(srv_key="t", hq_key="t")
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        directory = _consent_dir(run.srv)
+        old_ceremony = _consent_records(run.srv)[0].name
+        directory.chmod(0o500)
+        try:
+            revoked = run.srv.run(["peer", "revoke", hq_alias])
+            (evidence / "srv.revoke-ro.txt").write_text(revoked.stdout + revoked.stderr)
+            assert revoked.returncode != 0, revoked.stdout + revoked.stderr
+            assert "could not be taken out" in revoked.stdout + revoked.stderr
+            assert run.hq.run(["peer", "revoke", srv_alias]).returncode == 0
+            # The old record is still there, and a new pairing with the same key cannot go on.
+            assert [r.name for r in _consent_records(run.srv)] == [old_ceremony]
+            srv = run.server_cli()
+            try:
+                link = run.mint_link(srv)
+            except pexpect.EOF:
+                (evidence / "srv.mint-eof.txt").write_text(srv.before or "")
+                raise
+            tui = run.hq_tui(attached=True)
+            tui.send(PRESS.format(link))
+            run.words_of(tui)
+            _press_until(tui, "y", lambda screen: "You confirmed. Waiting for" in screen, "y")
+            try:
+                _srv_press_until(srv, "y", r"earlier\s+conversation\s+consent",
+                                 "the refusal to go on")
+            except pexpect.EOF:
+                (evidence / "srv.vote-eof.txt").write_text(srv.before or "")
+                (evidence / "hq.vote-eof.txt").write_text(_screen_of(tui))
+                raise
+            srv.expect(pexpect.EOF, timeout=30)
+            tui.stop()
+        finally:
+            directory.chmod(0o700)
+        assert [r.name for r in _consent_records(run.srv)] == [old_ceremony]
+        run.pair_with()  # a plain y, now that the old record can be ended
+        assert _consent_records(run.srv) == [], "the pairing ended the earlier record"
+
+        def reattribute(doc):
+            grants = doc["grants"]
+            current = next(k for k, g in grants.items()
+                           if g["alias"] == hq_alias and g["state"] != "cancelled")
+            copied = grants.pop(current)
+            grants.pop(old_ceremony, None)
+            copied["ceremony"] = old_ceremony
+            grants[old_ceremony] = copied
+
+        _edit_journal(run.srv, reattribute)
+        _restart(run, run.srv)
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        _declined_card(run, run.hq, srv_alias, "after the re-pair", srv_writer, evidence,
+                       "hq.send", "srv", 0)
+
+
+@MARK
+@pytest.mark.timeout(900)
+def test_a_revoke_while_a_card_is_open_refuses_the_message_it_asked_about(
+        monkeypatch, short_root):
+    """The in-flight boundary: a plain-`y` peer's message waits on srv's card; srv revokes the
+    pairing; allowing the card afterwards admits nothing, hq's CLI never says admitted or
+    answered, and srv's agent makes no request."""
+    from test_story_26_3_conversation import _follow
+    binary = _binary()
+    evidence = _evidence("26-12-in-flight-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        _profile(run.srv, {run.hq_id: "allow"})
+        _profile(run.hq)
+        _restart(run, run.srv)
+        _restart(run, run.hq)
+        run.pair_with()
+        srv_alias, hq_alias = run.alias(run.srv), run.alias(run.hq)
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        pool, pending = _follow(run.hq, srv_alias, "in flight", "--mode", "steer", wait="40")
+        _wait(lambda: (srv_writer.tick(), srv_writer.cards)[1], "srv's card for the frame", 60)
+        revoked = run.srv.run(["peer", "revoke", hq_alias])
+        assert revoked.returncode == 0, revoked.stdout + revoked.stderr
+        _wait(lambda: (srv_writer.tick("y"), pending.done())[1], "hq's CLI ending", 90)
+        pool.shutdown(wait=False)
+        text = pending.result().stdout + pending.result().stderr
+        (evidence / "hq.send-in-flight.txt").write_text(text)
+        assert "admitted" not in text and "answered" not in text, text
+        assert _calls(evidence, "srv") == 0, "a frame whose pairing was revoked reached the model"
+
+
+@MARK
+@pytest.mark.timeout(900)
+@pytest.mark.skipif(os.geteuid() == 0, reason="a root process reads a mode-000 file")
+def test_with_no_profile_an_unreadable_t_record_asks_instead_of_refusing(
+        monkeypatch, short_root):
+    """The by-hand setup (no profile at all): the only `t` record cannot be read. The peer is
+    not refused unseen and nothing is widened: its message waits on the writer's card, and
+    declining it delivers nothing."""
+    binary = _binary()
+    evidence = _evidence("26-12-no-profile-unreadable-")
+    OptInScenario.turns = _fresh_turns(1)
+    with OptInScenario(binary, evidence, short_root, monkeypatch, 80, 24) as run:
+        run.pair_with(srv_key="t", hq_key="t")
+        srv_alias = run.alias(run.srv)
+        srv_tui, srv_writer = _front(run, run.srv, "srv-writer")
+        (record,) = _consent_records(run.srv)
+        try:
+            record.chmod(0o000)
+            _declined_card(run, run.hq, srv_alias, "unreadable", srv_writer, evidence,
+                           "hq.send-1", "srv", 0)
+        finally:
+            record.chmod(0o600)
+        _taken_with_no_card(run, run.hq, srv_alias, "readable again", srv_writer, evidence,
+                            "hq.send-2", "srv", 1)

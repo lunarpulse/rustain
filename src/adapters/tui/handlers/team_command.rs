@@ -748,17 +748,29 @@ pub fn resolve_peer_target(
 }
 
 /// Resolve the target of `/team untrust`: a pinned a2a peer or a full `PeerId` as for any
-/// standing consent, else the local alias (or peer id) of a pairing of `workspace`, so a peer
-/// the operator said `t` to at its pairing can be named the way `peer list` names it.
+/// standing consent, or the local alias (or peer id) of a pairing of `workspace`, so a peer the
+/// operator said `t` to at its pairing can be named the way `peer list` names it. A name that
+/// means two different peers is refused: name the peer by its full id.
 pub fn resolve_untrust_target(
     target: &str,
     peers: &[crate::domain::models::A2aPeerSpec],
     workspace: &std::path::Path,
 ) -> Result<crate::domain::models::PeerId, String> {
-    resolve_peer_target(target, peers).or_else(|refusal| {
-        crate::adapters::peer_authority::paired_peer(workspace, target).ok_or(refusal)
-    })
+    let paired = crate::adapters::peer_authority::paired_peer(workspace, target);
+    match (resolve_peer_target(target, peers), paired) {
+        (Ok(pinned), Some(paired)) if pinned != paired => Err(format!(
+            "'{target}' names two different peers: a pinned A2A peer ({pinned}) and a pairing \
+             ({paired}). Name the peer by its full id."
+        )),
+        (Ok(pinned), _) => Ok(pinned),
+        (Err(refusal), paired) => paired.ok_or(refusal),
+    }
 }
+
+/// How a peer the operator said `t` to is listed: the recorded source, not the effective
+/// permission (the profile can still hold or refuse its messages, and a tool card still asks).
+const BY_PAIRING: &str = "trusted by pairing (skips the sender card for its conversation \
+    messages; your profile can still hold or refuse them)";
 
 /// Persistent in-chat policy/consent summary for `/team status`. `paired` are the peers the
 /// operator said `t` to at their current pairing (with their aliases): trusted by pairing.
@@ -801,10 +813,11 @@ pub fn render_team_status(
         let by_pairing = paired.iter().any(|(_, known)| known == &sender);
         let source = match consent {
             ConsentState::Trusted if by_pairing => {
-                "trusted (journaled) and trusted by pairing".to_owned()
+                format!("trusted (journaled) and {BY_PAIRING}")
             }
             ConsentState::Trusted => "trusted (journaled)".to_owned(),
-            _ if by_pairing => "trusted by pairing".to_owned(),
+            ConsentState::Revoked if by_pairing => format!("revoked (journaled); {BY_PAIRING}"),
+            _ if by_pairing => BY_PAIRING.to_owned(),
             ConsentState::Revoked => "revoked".to_owned(),
             ConsentState::None => {
                 if crate::domain::services::team_policy::sender_policy_for(
@@ -2483,6 +2496,80 @@ mod tests {
         );
         let none = render_team_status(&policy, &projection, &[], &[]);
         assert!(!none.contains("trusted by pairing"), "{none}");
+    }
+
+    /// F07: each independent outcome of `team untrust` is told apart; a failure never reads as
+    /// "nothing changed" and a remaining override is said.
+    #[test]
+    fn untrust_reports_each_outcome_and_never_hides_a_failure() {
+        use crate::adapters::peer_authority::{UntrustOutcome, untrust_report};
+        let peer = crate::domain::models::PeerId::from_public_key(&[3u8; 32]).unwrap();
+        let none = UntrustOutcome::default();
+        assert_eq!(
+            untrust_report("a", &peer, &none).unwrap(),
+            format!("No active grant for a ({peer}); nothing changed.")
+        );
+        let failed = UntrustOutcome {
+            failures: vec!["the room journal cannot be read (x)".to_owned()],
+            withdrawn: true,
+            ..UntrustOutcome::default()
+        };
+        let text = untrust_report("a", &peer, &failed).unwrap_err();
+        assert!(
+            text.contains("Withdrew") && text.contains("FAILED: the room journal"),
+            "{text}"
+        );
+        assert!(!text.contains("nothing changed"), "{text}");
+        let overridden = UntrustOutcome {
+            override_remains: true,
+            ..UntrustOutcome::default()
+        };
+        let text = untrust_report("a", &peer, &overridden).unwrap();
+        assert!(text.contains("still grants consent"), "{text}");
+    }
+
+    /// F07: a journal revocation is not replaced by the pairing label, and the label names its
+    /// limits.
+    #[test]
+    fn status_keeps_a_revoked_journal_label_beside_trust_by_pairing() {
+        use crate::domain::models::{PeerId, RoomEvent};
+        let policy = crate::domain::services::team_policy::resolve_effective_policy(
+            &crate::domain::models::IndividualPolicy::default(),
+            None,
+            &[],
+        );
+        let peer = PeerId::from_public_key(&[9u8; 32]).unwrap();
+        let entries = vec![
+            crate::domain::models::JournalEntry::new(
+                1,
+                crate::domain::models::JournalRecord::Room(RoomEvent::ConsentGranted {
+                    sender: Some(peer.clone()),
+                    granted_at: 10,
+                    principal: Some(crate::domain::models::PrincipalKind::Pinned),
+                }),
+                10,
+            ),
+            crate::domain::models::JournalEntry::new(
+                2,
+                crate::domain::models::JournalRecord::Room(RoomEvent::ConsentRevoked {
+                    sender: Some(peer.clone()),
+                    revoked_at: 11,
+                }),
+                11,
+            ),
+        ];
+        let projection = crate::adapters::policy::JournalConsentProjection::from_entries(&entries);
+        let status = render_team_status(
+            &policy,
+            &projection,
+            &[],
+            &[("agent-x".to_owned(), peer.clone())],
+        );
+        assert!(
+            status.contains("revoked (journaled); trusted by pairing")
+                && status.contains("your profile can still hold or refuse them"),
+            "{status}"
+        );
     }
 
     #[test]

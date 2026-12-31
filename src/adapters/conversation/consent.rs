@@ -34,6 +34,22 @@ pub enum Standing {
     Withdrawn,
 }
 
+/// What a look at one record finds. Only `Given` and `Withdrawn` are the operator's own words;
+/// `Absent` is known absence; `Unreadable` is an error that says nothing either way (an
+/// ask-again state, never "nothing changed"); `Invalid` is something that is there and is not a
+/// record (a link, a special file, an edit): no consent, and nothing to withdraw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    Given,
+    Withdrawn,
+    Absent,
+    Unreadable(String),
+    Invalid,
+}
+
+/// The largest record read: both bodies are far below it.
+const MAX_RECORD: u64 = 512;
+
 /// Where the consent records are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsentStore {
@@ -94,19 +110,13 @@ impl ConsentStore {
         Some(self.dir_of(workspace)?.join(hex::encode(ceremony.0)))
     }
 
-    /// How the consent record of exactly this workspace, ceremony and endpoint key stands: given,
-    /// withdrawn by the operator, or none. A link anywhere on the way, an unreadable file, or
-    /// anything but one of the two exact records is none.
+    /// What is at the record of exactly this workspace, ceremony and endpoint key. Never blocks
+    /// and never reads more than [`MAX_RECORD`] bytes: only an ordinary file is opened.
     #[must_use]
-    pub fn standing(
-        &self,
-        workspace: &Path,
-        ceremony: &CeremonyId,
-        key: &PublicKey,
-    ) -> Option<Standing> {
-        let file = self.file_of(workspace, ceremony)?;
-        let regular = |path: &Path| {
-            std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+    pub fn record_state(&self, workspace: &Path, ceremony: &CeremonyId, key: &PublicKey) -> Record {
+        use std::io::Read as _;
+        let Some(file) = self.file_of(workspace, ceremony) else {
+            return Record::Unreadable("the workspace path cannot be resolved".to_owned());
         };
         let on_the_way = [
             self.root.clone(),
@@ -114,16 +124,49 @@ impl ConsentStore {
             file.parent().map(Path::to_path_buf).unwrap_or_default(),
             file.clone(),
         ];
-        if !on_the_way.iter().all(|path| regular(path)) {
-            return None;
+        for path in &on_the_way {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() => return Record::Invalid,
+                Ok(meta) if path == &file && !meta.file_type().is_file() => {
+                    return Record::Invalid;
+                }
+                Ok(meta) if path != &file && !meta.file_type().is_dir() => {
+                    return Record::Invalid;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Record::Absent;
+                }
+                Err(error) => return Record::Unreadable(error.to_string()),
+            }
         }
-        let text = std::fs::read_to_string(&file).ok()?;
-        if text == body(ceremony, key) {
-            Some(Standing::Given)
-        } else if text == withdrawn_body(ceremony, key) {
-            Some(Standing::Withdrawn)
-        } else {
-            None
+        let mut text = String::new();
+        let read = std::fs::File::open(&file)
+            .and_then(|opened| opened.take(MAX_RECORD + 1).read_to_string(&mut text));
+        match read {
+            Ok(_) if text.len() as u64 > MAX_RECORD => Record::Invalid,
+            Ok(_) if text == body(ceremony, key) => Record::Given,
+            Ok(_) if text == withdrawn_body(ceremony, key) => Record::Withdrawn,
+            Ok(_) => Record::Invalid,
+            // Not UTF-8: not a record we wrote.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Record::Invalid,
+            Err(error) => Record::Unreadable(error.to_string()),
+        }
+    }
+
+    /// How the consent record stands: given, withdrawn by the operator, or none (absent, linked,
+    /// edited, special, oversized or unreadable).
+    #[must_use]
+    pub fn standing(
+        &self,
+        workspace: &Path,
+        ceremony: &CeremonyId,
+        key: &PublicKey,
+    ) -> Option<Standing> {
+        match self.record_state(workspace, ceremony, key) {
+            Record::Given => Some(Standing::Given),
+            Record::Withdrawn => Some(Standing::Withdrawn),
+            _ => None,
         }
     }
 
@@ -178,56 +221,133 @@ impl ConsentStore {
     }
 
     /// Withdraw the consent of this workspace's ceremony with the peer holding `key`: the record
-    /// is replaced in place and atomically, never created, so a ceremony without one stays
-    /// without. It ends only what lets the sender-consent card be skipped ([`Self::stands`]);
-    /// the record still says the operator said `t`, so the pairing's policy grant is as it
-    /// was. What is read back decides, as for [`Self::record`].
+    /// is replaced in place, atomically and **durably**, never created. It ends only what lets
+    /// the sender-consent card be skipped ([`Self::stands`]); the record still says the operator
+    /// said `t`, so the pairing's policy grant is as it was. `Ok(true)`: it stood and is now
+    /// withdrawn; `Ok(false)`: nothing stood (known absent, edited, or already withdrawn, which
+    /// is written again so that it is durable).
     ///
     /// # Errors
     ///
-    /// The consent still stands afterwards (the record could not be replaced).
+    /// The state cannot be read, or the replacement is not confirmed durable. Either way the
+    /// consent may still stand after a restart: the command must not say it changed.
     pub fn withdraw(
         &self,
         workspace: &Path,
         ceremony: &CeremonyId,
         key: &PublicKey,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let file = self
             .file_of(workspace, ceremony)
             .ok_or_else(|| "the workspace path cannot be resolved".to_owned())?;
-        if std::fs::symlink_metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(());
-        }
-        let written = crate::adapters::peer_authority::write_atomically(
+        let was = match self.record_state(workspace, ceremony, key) {
+            Record::Absent | Record::Invalid => return Ok(false),
+            Record::Unreadable(why) => {
+                return Err(format!("the consent record cannot be read ({why})"));
+            }
+            Record::Given => true,
+            Record::Withdrawn => false,
+        };
+        crate::adapters::peer_authority::write_atomically(
             &file,
             "consent",
             &withdrawn_body(ceremony, key),
-        );
-        if !self.stands(workspace, ceremony, key) {
-            return Ok(());
+        )
+        .map_err(|error| format!("the withdrawal is not confirmed durable ({error})"))?;
+        match self.record_state(workspace, ceremony, key) {
+            Record::Withdrawn => Ok(was),
+            other => Err(format!("the record reads {other:?} after the withdrawal")),
         }
-        Err(written
-            .err()
-            .unwrap_or_else(|| "the record still stands".to_owned()))
     }
 
-    /// Remove the records of this workspace whose ceremony is not in `live`. Housekeeping:
-    /// a record with no promoted grant counts for nothing already.
-    pub fn sweep(&self, workspace: &Path, live: &[CeremonyId]) {
+    /// End, durably, every record of this workspace made for the peer holding `key`, except the
+    /// ceremony `keep` (the pairing being made now). A new pairing or a revoke calls it so that
+    /// no earlier answer can be attributed to a later pairing by an edit of the workspace
+    /// journal. Anything in the workspace's directory that is not a record at all goes too.
+    ///
+    /// # Errors
+    ///
+    /// A record could not be removed or the directory not synced: the caller must not go on.
+    pub fn end_for_peer(
+        &self,
+        workspace: &Path,
+        key: &PublicKey,
+        keep: Option<&CeremonyId>,
+    ) -> Result<(), String> {
         let Some(dir) = self.dir_of(workspace) else {
-            return;
+            // A workspace that cannot be resolved has no directory made for it.
+            return Ok(());
         };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("the consent records cannot be listed ({error})")),
         };
-        let live: Vec<String> = live.iter().map(|id| hex::encode(id.0)).collect();
-        for entry in entries.flatten() {
+        let wanted = format!("\"peer\":\"{}\"", hex::encode(key.0));
+        let keep = keep.map(|id| hex::encode(id.0));
+        let mut removed = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !live.contains(&name) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                let _ = std::fs::remove_file(entry.path());
+            if keep.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let ours = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) if meta.file_type().is_file() && meta.len() <= MAX_RECORD => {
+                    std::fs::read_to_string(entry.path())
+                        .map(|text| text.contains(&wanted))
+                        // Cannot say whose it is: it goes.
+                        .unwrap_or(true)
+                }
+                // A link, a special file, a directory or an oversized file is not a record of
+                // anybody's.
+                Ok(_) => true,
+                Err(error) => return Err(error.to_string()),
+            };
+            if ours {
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| format!("a consent record cannot be removed ({error})"))?;
+                removed = true;
             }
         }
+        if removed {
+            crate::adapters::peer_authority::sync_directory_of(&dir.join("record"))
+                .map_err(|error| format!("the removal is not confirmed durable ({error})"))?;
+        }
+        Ok(())
+    }
+
+    /// Remove, durably, the records of this workspace whose ceremony is not in `live`. A revoke
+    /// calls it, and fails closed when it cannot.
+    ///
+    /// # Errors
+    ///
+    /// A record could not be removed or the removal not synced.
+    pub fn sweep(&self, workspace: &Path, live: &[CeremonyId]) -> Result<(), String> {
+        let Some(dir) = self.dir_of(workspace) else {
+            return Ok(());
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("the consent records cannot be listed ({error})")),
+        };
+        let live: Vec<String> = live.iter().map(|id| hex::encode(id.0)).collect();
+        let mut removed = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !live.contains(&name) {
+                std::fs::remove_file(entry.path())
+                    .map_err(|error| format!("a consent record cannot be removed ({error})"))?;
+                removed = true;
+            }
+        }
+        if removed {
+            crate::adapters::peer_authority::sync_directory_of(&dir.join("record"))
+                .map_err(|error| format!("the removal is not confirmed durable ({error})"))?;
+        }
+        Ok(())
     }
 }
 
@@ -324,7 +444,7 @@ mod tests {
         let store = ConsentStore::at(root.path());
         store.record(ws.path(), &ceremony(1), &key(7)).unwrap();
         store.record(ws.path(), &ceremony(2), &key(8)).unwrap();
-        store.sweep(ws.path(), &[ceremony(2)]);
+        store.sweep(ws.path(), &[ceremony(2)]).unwrap();
         assert!(!store.holds(ws.path(), &ceremony(1), &key(7)));
         assert!(store.holds(ws.path(), &ceremony(2), &key(8)));
     }
@@ -401,5 +521,100 @@ mod tests {
             bare.conversation_consent(&yes, "hi").await,
             Ok(VerifiedPeerConsent::Decline)
         ));
+    }
+
+    #[test]
+    fn what_is_there_is_told_apart_from_what_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = ConsentStore::at(root.path());
+        let state = |n| store.record_state(ws.path(), &ceremony(n), &key(7));
+        assert_eq!(state(1), Record::Absent);
+        store.record(ws.path(), &ceremony(1), &key(7)).unwrap();
+        assert_eq!(state(1), Record::Given);
+        let file = store.file_of(ws.path(), &ceremony(1)).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(state(1), Record::Invalid, "an edit is not a record");
+        std::fs::write(&file, "x".repeat(4096)).unwrap();
+        assert_eq!(state(1), Record::Invalid, "an oversized file is not read");
+        std::fs::remove_file(&file).unwrap();
+        // A special file at the record path is never opened (it would block).
+        let fifo = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(state(1), Record::Invalid);
+        std::fs::remove_file(&file).unwrap();
+        store.record(ws.path(), &ceremony(1), &key(7)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&file).is_err() {
+            assert!(matches!(state(1), Record::Unreadable(_)), "{:?}", state(1));
+            assert!(
+                store.withdraw(ws.path(), &ceremony(1), &key(7)).is_err(),
+                "an unreadable record is an error, never `nothing changed`"
+            );
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            state(1),
+            Record::Given,
+            "readable again, and it stood all along"
+        );
+    }
+
+    #[test]
+    fn a_withdrawal_reports_only_what_it_made_so() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = ConsentStore::at(root.path());
+        assert_eq!(store.withdraw(ws.path(), &ceremony(1), &key(7)), Ok(false));
+        store.record(ws.path(), &ceremony(1), &key(7)).unwrap();
+        assert_eq!(store.withdraw(ws.path(), &ceremony(1), &key(7)), Ok(true));
+        assert_eq!(
+            store.withdraw(ws.path(), &ceremony(1), &key(7)),
+            Ok(false),
+            "already withdrawn"
+        );
+        // A record for another key is not this peer's to withdraw.
+        assert_eq!(store.withdraw(ws.path(), &ceremony(1), &key(8)), Ok(false));
+    }
+
+    #[test]
+    fn a_new_pairing_ends_every_earlier_record_of_that_key_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = ConsentStore::at(root.path());
+        store.record(ws.path(), &ceremony(1), &key(7)).unwrap();
+        store.withdraw(ws.path(), &ceremony(1), &key(7)).unwrap();
+        store.record(ws.path(), &ceremony(2), &key(7)).unwrap();
+        store.record(ws.path(), &ceremony(3), &key(8)).unwrap();
+        store.record(ws.path(), &ceremony(4), &key(7)).unwrap();
+        store
+            .end_for_peer(ws.path(), &key(7), Some(&ceremony(4)))
+            .unwrap();
+        assert_eq!(store.standing(ws.path(), &ceremony(1), &key(7)), None);
+        assert_eq!(store.standing(ws.path(), &ceremony(2), &key(7)), None);
+        assert_eq!(
+            store.standing(ws.path(), &ceremony(3), &key(8)),
+            Some(Standing::Given),
+            "another peer's record stays"
+        );
+        assert_eq!(
+            store.standing(ws.path(), &ceremony(4), &key(7)),
+            Some(Standing::Given),
+            "the pairing being made is kept"
+        );
+        // When a record cannot be removed the pairing must not go on.
+        let dir = store.dir_of(ws.path()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let blocked = store.end_for_peer(ws.path(), &key(7), None);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A user the mode does not bind (root) can remove it: nothing to assert then.
+        if store.standing(ws.path(), &ceremony(4), &key(7)).is_some() {
+            assert!(
+                blocked.is_err(),
+                "a record that cannot be removed fails closed"
+            );
+        }
     }
 }

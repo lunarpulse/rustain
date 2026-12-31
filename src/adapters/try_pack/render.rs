@@ -67,8 +67,28 @@ impl Catalog {
         section(&mut page, "What you should see", &scene.playbook.expect);
         section(&mut page, "What it proves", &scene.playbook.proves);
         render_commands(&mut page, scene);
+        if mentions_cards(&scene.playbook.instruction) {
+            page.push_str(LIVE_CARDS);
+        }
         Ok(page)
     }
+}
+
+/// Printed on a live page whose replay instruction names cards. The replay pairs with a plain
+/// `y`, so it answers a sender-consent card for each side; a person who answered `t` is raised
+/// none for conversation messages, and counts the cards that do come.
+const LIVE_CARDS: &str = "\nCards when you paired with `t`\n  \
+    Skip any step above that says to allow a sender or a peer message: a `t` is your answer for \
+    the peer's conversation messages, so no sender-consent card is raised for them. The tool \
+    permission cards still ask, and each answer is one counted `confirmation`: the hq agent's \
+    send, and the srv agent's reply. A file the srv agent reads inside its workspace raised no \
+    card in the one-host run; if yours does, answer it and count it. A card queued behind a \
+    streaming turn is opened with `Ctrl+X q`, then Enter: record that as one `queued` line, \
+    which is not counted. If a sender-consent card does appear, you paired with `y` or the `t` \
+    was withdrawn: record it and answer it.\n";
+
+fn mentions_cards(instruction: &str) -> bool {
+    instruction.contains("Allow ") || instruction.contains("allow ")
 }
 
 /// The by-hand command of each `command` step, in step order (ADR-26-7-01, Amendment 3).

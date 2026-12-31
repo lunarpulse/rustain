@@ -2706,12 +2706,15 @@ pub(crate) async fn revoke_peer(
     }
     let journal = Pairings::for_workspace(workspace);
     let revoked = journal.revoke(target);
-    // The consent records of the pairings that just ended go with them (housekeeping: with no
-    // promoted grant they count for nothing already).
-    if let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard() {
-        peer_authority::sweep_consent(workspace, &store);
-    }
-    match revoked {
+    // The consent records of the pairings that just ended go with them, durably: with no
+    // promoted grant they count for nothing, but a record that outlived its pairing could be
+    // attributed to a later one by an edit of the workspace journal. When it cannot be taken
+    // out the revoke says so and fails (it is safe to run again).
+    let consent_ended = match crate::adapters::conversation::consent::ConsentStore::standard() {
+        Some(store) => peer_authority::sweep_consent(workspace, &store),
+        None => Ok(()),
+    };
+    let mut outcome = match revoked {
         Ok(RevokeOutcome::Removed {
             alias,
             peer,
@@ -2809,7 +2812,17 @@ pub(crate) async fn revoke_peer(
                 event,
             }
         }
+    };
+    if let Err(reason) = consent_ended {
+        outcome.failed = true;
+        outcome.text.push_str(&format!(
+            "\nThe conversation consent records of ended pairings could not be taken out \
+             ({reason}). They count for nothing while no pairing stands, and the next pairing \
+             with that peer ends them or does not go on; run `rustain peer revoke {target}` \
+             again once the files are writable."
+        ));
     }
+    outcome
 }
 
 /// Append the room-journal record of a revocation.

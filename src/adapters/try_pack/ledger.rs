@@ -249,10 +249,15 @@ pub struct Observation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Observed {
     pub actions: Vec<Observation>,
-    /// The ask HQ made, `THREAD/MESSAGE`, with when it was made.
+    /// The line each action was written on (its place in the record), parallel to `actions`.
+    pub action_seq: Vec<usize>,
+    /// The ask HQ made, `THREAD/MESSAGE`, and the line it was written on.
     pub asked: Option<String>,
-    /// Answered receipts the observer saw: handle and time.
-    pub answers: Vec<(String, Duration)>,
+    pub ask_seq: usize,
+    /// Answered receipts the observer saw: handle, time and the line it was written on.
+    pub answers: Vec<(String, Duration, usize)>,
+    /// Why the record is not one journey in order (a second ask, time running backwards).
+    pub problem: Option<String>,
 }
 
 const ACTIONS: [&str; 9] = [
@@ -282,6 +287,7 @@ pub const LIMIT: Duration = Duration::from_secs(300);
 /// A line that is not one of those, naming its number.
 pub fn parse_observed(text: &str) -> Result<Observed, String> {
     let mut observed = Observed::default();
+    let mut last_at: Option<Duration> = None;
     for (number, line) in text.lines().enumerate() {
         let number = number + 1;
         let line = line.trim();
@@ -299,6 +305,14 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
             }
             // A value too large for a duration is not a time either.
             Duration::try_from_secs_f64(value).map_err(|_| bad("the time is too large"))
+        };
+        // Time only moves forward in one observer's record: a line that goes back means the
+        // record is not that, and nothing is judged from it.
+        let mut note_time = |at: Duration, observed: &mut Observed| {
+            if last_at.is_some_and(|last| at < last) && observed.problem.is_none() {
+                observed.problem = Some(format!("line {number}: the time goes backwards"));
+            }
+            last_at = Some(at);
         };
         match fields.as_slice() {
             ["action", at, side, action, outcome] => {
@@ -319,15 +333,30 @@ pub fn parse_observed(text: &str) -> Result<Observed, String> {
                 if *action == "queued" && !worked {
                     return Err(bad("a queued card that did not open is a retry"));
                 }
+                let at = seconds(at)?;
+                note_time(at, &mut observed);
+                observed.action_seq.push(number);
                 observed.actions.push(Observation {
                     side: (*side).to_owned(),
                     action: (*action).to_owned(),
                     worked,
-                    at: seconds(at)?,
+                    at,
                 });
             }
-            ["asked", handle] => observed.asked = Some((*handle).to_owned()),
-            ["answered", at, handle] => observed.answers.push(((*handle).to_owned(), seconds(at)?)),
+            ["asked", handle] => {
+                if observed.asked.is_some() && observed.problem.is_none() {
+                    observed.problem = Some(format!("line {number}: a second ask"));
+                }
+                if observed.asked.is_none() {
+                    observed.asked = Some((*handle).to_owned());
+                    observed.ask_seq = number;
+                }
+            }
+            ["answered", at, handle] => {
+                let at = seconds(at)?;
+                note_time(at, &mut observed);
+                observed.answers.push(((*handle).to_owned(), at, number));
+            }
             _ => return Err(bad("not an action, asked or answered line")),
         }
     }
@@ -344,6 +373,9 @@ pub enum Verdict {
     NotMet(String),
     /// The observer never saw HQ's correlated answer: no result is claimed.
     Incomplete(String),
+    /// The record is not one journey in order (an answer before its ask, a second ask, time
+    /// running backwards): no result is claimed from it.
+    NotJudgeable(String),
 }
 
 /// What one side did that is reported beside its count and never in it (D-172).
@@ -368,6 +400,13 @@ pub struct Measure {
     pub verdict: Verdict,
 }
 
+/// Seconds shown to a tenth, **truncated**: 299.99 s is a pass and is shown as 299.9, never as
+/// the failing boundary 300.0.
+fn tenths(duration: Duration) -> String {
+    let tenths = duration.as_millis() / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 impl Measure {
     /// Start at the first action on either side (a start included); stop at the first answered
     /// receipt whose handle is HQ's ask. An answer to anything else does not stop it, and an
@@ -376,25 +415,51 @@ impl Measure {
     /// successful attach, and every opening of a queued card.
     #[must_use]
     pub fn of(observed: &Observed) -> Self {
-        let start = observed.actions.iter().map(|action| action.at).min();
-        let stop = observed.asked.as_ref().and_then(|asked| {
-            observed
-                .answers
-                .iter()
-                .filter(|(handle, _)| handle == asked)
-                .map(|(_, at)| *at)
-                .min()
-        });
+        let not_judgeable = |why: String| Self {
+            hq_actions: 0,
+            srv_actions: 0,
+            hq_apart: Apart::default(),
+            srv_apart: Apart::default(),
+            elapsed: None,
+            verdict: Verdict::NotJudgeable(why),
+        };
+        if let Some(problem) = &observed.problem {
+            return not_judgeable(problem.clone());
+        }
+        // The window is: the first action, HQ's ask, and the first answer for that ask written
+        // after it. Order is the order of the lines; the times only measure it.
+        let matching: Vec<&(String, Duration, usize)> = observed
+            .asked
+            .as_ref()
+            .map(|asked| {
+                observed
+                    .answers
+                    .iter()
+                    .filter(|(handle, _, _)| handle == asked)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if matching.iter().any(|(_, _, seq)| *seq < observed.ask_seq) {
+            return not_judgeable("an answer for HQ's ask is recorded before the ask".to_owned());
+        }
+        if observed.asked.is_some()
+            && observed
+                .action_seq
+                .first()
+                .is_none_or(|first| *first > observed.ask_seq)
+            && !observed.actions.is_empty()
+        {
+            return not_judgeable("HQ's ask is recorded before the first action".to_owned());
+        }
+        let start = observed.actions.first().map(|action| action.at);
+        let stop = matching.iter().min_by_key(|(_, _, seq)| *seq).copied();
+        let stop_seq = stop.map(|(_, _, seq)| *seq);
         let counted = |side: &str| {
-            let mut mine: Vec<&Observation> = observed
-                .actions
-                .iter()
-                .filter(|action| action.side == side && stop.is_none_or(|stop| action.at <= stop))
-                .collect();
-            // The first one that worked is the earliest in time, whatever order it was written.
-            mine.sort_by_key(|action| action.at);
             let (mut count, mut apart) = (0, Apart::default());
-            for action in mine {
+            for (action, seq) in observed.actions.iter().zip(&observed.action_seq) {
+                if action.side != side || stop_seq.is_some_and(|stop| *seq > stop) {
+                    continue;
+                }
                 match (action.action.as_str(), action.worked) {
                     ("start", true) if apart.starts == 0 => apart.starts = 1,
                     ("attach", true) if apart.attaches == 0 => apart.attaches = 1,
@@ -405,7 +470,7 @@ impl Measure {
             (count, apart)
         };
         let ((hq_actions, hq_apart), (srv_actions, srv_apart)) = (counted("hq"), counted("srv"));
-        let (Some(start), Some(stop)) = (start, stop) else {
+        let (Some(start), Some((_, stop, _))) = (start, stop) else {
             let why = if observed.asked.is_none() {
                 "the observer did not record HQ's ask"
             } else if start.is_none() {
@@ -436,8 +501,8 @@ impl Measure {
         }
         if elapsed >= LIMIT {
             missed.push(format!(
-                "it took {:.1} s, starts included, and the limit is under {} s",
-                elapsed.as_secs_f64(),
+                "it took {} s, starts included, and the limit is under {} s",
+                tenths(elapsed),
                 LIMIT.as_secs()
             ));
         }
@@ -482,8 +547,8 @@ impl Measure {
             Some(elapsed) => {
                 let _ = writeln!(
                     text,
-                    "  elapsed:     {:.1} s (under {} s, starts included)",
-                    elapsed.as_secs_f64(),
+                    "  elapsed:     {} s (under {} s, starts included)",
+                    tenths(elapsed),
                     LIMIT.as_secs()
                 );
             }
@@ -496,6 +561,9 @@ impl Measure {
             }
             Verdict::Incomplete(why) => {
                 let _ = writeln!(text, "  result:      incomplete: {why}");
+            }
+            Verdict::NotJudgeable(why) => {
+                let _ = writeln!(text, "  result:      not judgeable: {why}");
             }
         }
         text
@@ -607,23 +675,17 @@ mod tests {
         Duration::from_secs_f64(seconds)
     }
 
+    /// One record in order: the actions, then HQ's ask, then the answers.
     fn journey(actions: &[(&str, f64)], answers: &[(&str, f64)]) -> Observed {
-        Observed {
-            actions: actions
-                .iter()
-                .map(|(side, seconds)| Observation {
-                    side: (*side).to_owned(),
-                    action: "command".to_owned(),
-                    worked: true,
-                    at: at(*seconds),
-                })
-                .collect(),
-            asked: Some("t1/m1".to_owned()),
-            answers: answers
-                .iter()
-                .map(|(handle, seconds)| ((*handle).to_owned(), at(*seconds)))
-                .collect(),
+        let mut text = String::new();
+        for (side, seconds) in actions {
+            text.push_str(&format!("action\t{seconds}\t{side}\tcommand\tworked\n"));
         }
+        text.push_str("asked\tt1/m1\n");
+        for (handle, seconds) in answers {
+            text.push_str(&format!("answered\t{seconds}\t{handle}\n"));
+        }
+        parse_observed(&text).expect("a record")
     }
 
     #[test]
@@ -675,17 +737,15 @@ mod tests {
             measure.block()
         );
         // A failed input counts like any other: a retry is one more action.
-        let mut retried = journey(
-            &[("hq", 0.0), ("hq", 1.0), ("hq", 2.0), ("hq", 3.0)],
-            &[("t1/m1", 10.0)],
+        let retried = Measure::of(
+            &parse_observed(
+                "action\t0\thq\tcommand\tworked\naction\t1\thq\tcommand\tworked\n\
+                 action\t2\thq\tcommand\tworked\naction\t3\thq\tcommand\tworked\n\
+                 action\t5\thq\tretry\tfailed\nasked\tt1/m1\nanswered\t10\tt1/m1\n",
+            )
+            .unwrap(),
         );
-        retried.actions.push(Observation {
-            side: "hq".into(),
-            action: "retry".into(),
-            worked: false,
-            at: at(5.0),
-        });
-        assert!(matches!(Measure::of(&retried).verdict, Verdict::NotMet(_)));
+        assert!(matches!(retried.verdict, Verdict::NotMet(_)));
         let exact = journey(&[("hq", 0.0)], &[("t1/m1", 300.0)]);
         assert!(
             matches!(&Measure::of(&exact).verdict, Verdict::NotMet(why) if why.contains("300")),
@@ -748,12 +808,6 @@ mod tests {
             (repeated.srv_apart.starts, repeated.srv_apart.attaches),
             (1, 1)
         );
-        // A start recorded out of order is still judged by its time.
-        let unordered = record(&[
-            "action\t9\tsrv\tstart\tworked",
-            "action\t1\tsrv\tstart\tfailed",
-        ]);
-        assert_eq!(unordered.srv_actions, 1);
     }
 
     #[test]
@@ -823,9 +877,70 @@ mod tests {
             Measure::of(&unasked).verdict,
             Verdict::Incomplete(_)
         ));
-        // An action after the stop is not part of the journey.
-        let late = journey(&[("hq", 0.0), ("srv", 50.0)], &[("t1/m1", 10.0)]);
-        assert_eq!(Measure::of(&late).srv_actions, 0);
+        // An action written after the answer is not part of the journey.
+        let late = Measure::of(
+            &parse_observed(
+                "action\t0\thq\tcommand\tworked\nasked\tt1/m1\nanswered\t10\tt1/m1\n\
+                 action\t50\tsrv\tcommand\tworked\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(late.srv_actions, 0);
+    }
+
+    /// F04: a record that is not one journey in order is not judged, whatever it would score.
+    #[test]
+    fn a_record_out_of_order_is_not_judgeable_never_met() {
+        let not_judgeable = |text: &str| {
+            let measure = Measure::of(&parse_observed(text).unwrap());
+            assert!(
+                matches!(measure.verdict, Verdict::NotJudgeable(_)) && !measure.met(),
+                "{text}: {}",
+                measure.block()
+            );
+            measure.block()
+        };
+        // The matching answer before the ask: it cannot be the ask's answer.
+        not_judgeable(
+            "action\t0\tsrv\tcommand\tworked\nanswered\t1\tt1/m1\nasked\tt1/m1\n\
+             action\t2\tsrv\tcommand\tworked\nanswered\t9\tt1/m1\n",
+        );
+        // A second ask.
+        not_judgeable(
+            "action\t0\tsrv\tcommand\tworked\nasked\tt1/m1\nasked\tt1/m2\n\
+             answered\t5\tt1/m1\n",
+        );
+        // Time running backwards, whatever the answer says: four srv commands that an early
+        // answer timestamp would have cut away.
+        let block = not_judgeable(
+            "action\t10\tsrv\tcommand\tworked\naction\t11\tsrv\tcommand\tworked\n\
+             action\t12\tsrv\tcommand\tworked\naction\t13\tsrv\tcommand\tworked\n\
+             asked\tt1/m1\nanswered\t1\tt1/m1\n",
+        );
+        assert!(block.contains("not judgeable"), "{block}");
+        // The ask before any action.
+        not_judgeable("asked\tt1/m1\naction\t0\tsrv\tcommand\tworked\nanswered\t5\tt1/m1\n");
+        // Same timestamp, answer first: the action written after the answer is not counted.
+        let same = Measure::of(
+            &parse_observed(
+                "action\t5\tsrv\tcommand\tworked\nasked\tt1/m1\nanswered\t5\tt1/m1\n\
+                 action\t5\tsrv\tcommand\tworked\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(same.srv_actions, 1);
+    }
+
+    /// 299.99 s is a pass and is not shown as the failing 300.0.
+    #[test]
+    fn a_pass_just_under_300_seconds_is_not_printed_as_the_failing_boundary() {
+        let measure = Measure::of(&journey(&[("hq", 0.0)], &[("t1/m1", 299.99)]));
+        assert!(measure.met());
+        let block = measure.block();
+        assert!(
+            block.contains("299.9 s") && !block.contains("300.0"),
+            "{block}"
+        );
     }
 
     #[test]

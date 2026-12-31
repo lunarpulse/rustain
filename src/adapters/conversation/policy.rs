@@ -86,6 +86,10 @@ pub struct Consent {
     /// Whether the `t` of that peer's pairing still stands (not withdrawn): only this lets the
     /// sender-consent card be skipped.
     standing: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+    /// Whether that peer's consent record cannot be read: its messages are held and the writer
+    /// is asked, as for a peer the profile lists with no rule (never refused unseen, never
+    /// widened).
+    unreadable: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
     exists: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -101,6 +105,7 @@ impl Consent {
     pub fn of_workspace(workspace: &Path) -> Self {
         let for_peer = workspace.to_path_buf();
         let for_standing = workspace.to_path_buf();
+        let for_unreadable = workspace.to_path_buf();
         let any = workspace.to_path_buf();
         Self {
             peer: std::sync::Arc::new(move |peer| {
@@ -111,6 +116,13 @@ impl Consent {
             standing: std::sync::Arc::new(move |peer| {
                 super::consent::ConsentStore::standard().is_some_and(|store| {
                     crate::adapters::peer_authority::talk_standing(&for_standing, peer, &store)
+                })
+            }),
+            unreadable: std::sync::Arc::new(move |peer| {
+                // With no store at all nothing was recorded; with one, an unreadable record is
+                // the question.
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_unreadable(&for_unreadable, peer, &store)
                 })
             }),
             exists: std::sync::Arc::new(move || {
@@ -131,6 +143,7 @@ impl Consent {
         Self {
             peer: std::sync::Arc::new(peer),
             standing: std::sync::Arc::new(standing),
+            unreadable: std::sync::Arc::new(|_| false),
             exists: std::sync::Arc::new(exists),
         }
     }
@@ -368,6 +381,8 @@ impl ConversationPolicy {
                     .unwrap_or_default(),
             ),
             (false, true) => Some(listed.unwrap_or_else(consent_rule)),
+            // The record that would have said `t` cannot be read: ask, do not refuse unseen.
+            (false, false) if self.consent_unreadable(peer) => Some(listed.unwrap_or_default()),
             (false, false) => None,
         }
     }
@@ -409,6 +424,13 @@ impl ConversationPolicy {
     #[must_use]
     pub fn listed_rule(&self, peer: &PeerId) -> Option<PeerRule> {
         self.peers.get(peer).copied()
+    }
+
+    /// Whether the operator's consent record for `peer` cannot be read (see [`Consent`]).
+    fn consent_unreadable(&self, peer: &PeerId) -> bool {
+        self.consent
+            .as_ref()
+            .is_some_and(|consent| (consent.unreadable)(peer))
     }
 
     /// Put the operator's conversation consent under this policy.

@@ -85,13 +85,15 @@ pub fn live_pages(selection: Selection) -> Result<String, PackUseError> {
         "Conversation is off by default on each host. The pairing is where you turn it on, for \
          that peer only: where the three words are compared, answer `t` instead of `y` (on srv, \
          type `t`; on hq, press `t`): the words match, and your agent and that peer may talk. \
-         The answer is recorded in that pairing's own record on your host, so no file is \
-         written, a plain `y` records nothing, a rule you wrote in your profile for the same \
-         peer wins, and `rustain peer revoke` ends it with the pairing. The key replaces `y`, \
+         The answer is recorded in a private conversation directory under your user data \
+         directory (not in your configuration or workspace, so you edit no file), a plain \
+         `y` records nothing, a rule you wrote in your profile for the same peer wins, and \
+         `rustain peer revoke` ends it with the pairing. The key replaces `y`, \
          so it is no extra action for the observer to count. It also means your agent and \
          that peer may talk without a second sender-consent card for its conversation \
          messages; `rustain peer ping` and every tool permission card still ask. \
-         `rustain team untrust <peer>` takes it back.\n\n",
+         `rustain team untrust <peer>` takes back only that skipped card (its messages \
+         ask again); `rustain peer revoke` ends everything.\n\n",
     );
     text.push_str(
         "The observer writes one line for each thing a person does, as it is done (a command, \
@@ -187,7 +189,7 @@ mod tests {
             assert!(block.contains(needed), "{needed}: {block}");
         }
         // One more counted action on srv is a miss that names srv's limit.
-        let (block, met) = ux_block(&format!("action\t12\tsrv\tretry\tfailed\n{record}")).unwrap();
+        let (block, met) = ux_block(&format!("action\t0\tsrv\tretry\tfailed\n{record}")).unwrap();
         assert!(!met && block.contains("srv needed 4"), "{block}");
     }
 }

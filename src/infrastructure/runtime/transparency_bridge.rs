@@ -1902,47 +1902,22 @@ async fn persist_sender_consent(
     let sender = crate::adapters::tui::handlers::team_command::resolve_untrust_target(
         target, peers, workspace,
     )?;
+    if !trust {
+        return untrust_sender(workspace, peers, target, &sender, now).await;
+    }
     let projection = crate::adapters::policy::JournalConsentProjection::load_workspace(workspace)
         .await
         .map_err(|error| error.to_string())?;
-    let current = peer_consent_state(&projection, &sender);
-    if trust && current == crate::domain::ports::ConsentState::Trusted {
+    if peer_consent_state(&projection, &sender) == crate::domain::ports::ConsentState::Trusted {
         return Ok((
             format!("{target} ({sender}) is already trusted; no new grant was recorded."),
             None,
         ));
     }
-    // Untrusting also withdraws the conversation consent the operator gave with `t` at the
-    // peer's pairing, first: when that fails nothing was changed.
-    let withdrawn = if trust {
-        false
-    } else {
-        crate::adapters::peer_authority::withdraw_talk_standard(workspace, &sender).map_err(
-            |error| {
-                format!(
-                    "Could not withdraw the conversation consent for {target} ({sender}): {error}"
-                )
-            },
-        )?
-    };
-    if !trust && current != crate::domain::ports::ConsentState::Trusted {
-        return Ok((
-            crate::adapters::peer_authority::untrust_text(target, &sender, false, withdrawn),
-            None,
-        ));
-    }
-
-    let event = if trust {
-        crate::domain::models::RoomEvent::ConsentGranted {
-            sender: Some(sender.clone()),
-            granted_at: now,
-            principal: None,
-        }
-    } else {
-        crate::domain::models::RoomEvent::ConsentRevoked {
-            sender: Some(sender.clone()),
-            revoked_at: now,
-        }
+    let event = crate::domain::models::RoomEvent::ConsentGranted {
+        sender: Some(sender.clone()),
+        granted_at: now,
+        principal: None,
     };
     let journal =
         crate::infrastructure::subagent::node_journal::NodeJournal::open_workspace(workspace)
@@ -1952,12 +1927,80 @@ async fn persist_sender_consent(
         .append_room(event.clone())
         .await
         .map_err(|error| error.to_string())?;
-    let message = if trust {
-        format!("Trusted {target} ({sender}). Future tasks from this sender may proceed.")
-    } else {
-        crate::adapters::peer_authority::untrust_text(target, &sender, true, withdrawn)
-    };
-    Ok((message, Some(event)))
+    Ok((
+        format!("Trusted {target} ({sender}). Future tasks from this sender may proceed."),
+        Some(event),
+    ))
+}
+
+/// `team untrust`: the journaled trust and the conversation consent given at pairing are
+/// independent. Each is tried whatever the other did and each outcome is reported.
+async fn untrust_sender(
+    workspace: &std::path::Path,
+    peers: &[crate::domain::models::A2aPeerSpec],
+    target: &str,
+    sender: &crate::domain::models::PeerId,
+    now: i64,
+) -> Result<(String, Option<crate::domain::models::RoomEvent>), String> {
+    use crate::domain::ports::peer_consent_state;
+
+    let mut outcome = crate::adapters::peer_authority::UntrustOutcome::default();
+    match crate::adapters::peer_authority::withdraw_talk_standard(workspace, sender) {
+        Ok(withdrawn) => outcome.withdrawn = withdrawn,
+        Err(error) => outcome.failures.push(format!(
+            "the conversation consent given at pairing was not withdrawn ({error})"
+        )),
+    }
+    let mut event = None;
+    match crate::adapters::policy::JournalConsentProjection::load_workspace(workspace).await {
+        Err(error) => outcome.failures.push(format!(
+            "the room journal cannot be read ({error}); journaled trust was not changed"
+        )),
+        Ok(projection) => {
+            if peer_consent_state(&projection, sender)
+                == crate::domain::ports::ConsentState::Trusted
+            {
+                let revoked = crate::domain::models::RoomEvent::ConsentRevoked {
+                    sender: Some(sender.clone()),
+                    revoked_at: now,
+                };
+                let appended = async {
+                    let journal =
+                        crate::infrastructure::subagent::node_journal::NodeJournal::open_workspace(
+                            workspace,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    journal
+                        .append_room(revoked.clone())
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+                .await;
+                match appended {
+                    Ok(_) => {
+                        outcome.revoked = true;
+                        event = Some(revoked);
+                    }
+                    Err(error) => outcome
+                        .failures
+                        .push(format!("journaled trust was not revoked ({error})")),
+                }
+            }
+            outcome.override_remains =
+                crate::adapters::policy::resolve_workspace_policy(workspace, peers, &projection)
+                    .is_ok_and(|(policy, _)| {
+                        crate::domain::services::team_policy::sender_policy_for(
+                            &policy,
+                            &crate::domain::models::PolicyPrincipal::rap(sender.clone()),
+                            crate::domain::models::SemanticMessageType::Unknown,
+                        )
+                        .is_some()
+                    });
+        }
+    }
+    crate::adapters::peer_authority::untrust_report(target, sender, &outcome)
+        .map(|text| (text, event))
 }
 
 async fn load_team_status(app_state: &AppState) -> Result<String, String> {

@@ -473,8 +473,21 @@ impl Worker {
         if self.consent.is_some()
             && let Some(store) = crate::adapters::conversation::consent::ConsentStore::standard()
         {
-            crate::adapters::peer_authority::sweep_consent(&self.env.workspace, &store);
+            let _ = crate::adapters::peer_authority::sweep_consent(&self.env.workspace, &store);
         }
+    }
+
+    /// End the consent records of earlier ceremonies with this peer's key (this ceremony's own is
+    /// made after). `Err` also when the peer's key is not known: nothing can then be ended.
+    fn end_earlier_consent(&self) -> Result<(), String> {
+        let remote = self
+            .remote
+            .ok_or_else(|| "the peer's key is not known yet".to_owned())?;
+        crate::adapters::peer_authority::end_talk_consent(
+            &self.env.workspace,
+            &remote,
+            Some(&self.ceremony),
+        )
     }
 
     /// Record the operator's conversation consent for this ceremony and this peer's exact key,
@@ -732,6 +745,20 @@ impl Worker {
                 {
                     // One use: a second `Yes` for this comparison finds no token.
                     self.decision = None;
+                    // Any answer, `y` too, ends what an earlier pairing with this peer's key
+                    // left in the private directory, durably, before this pairing can stand: a
+                    // later pairing never inherits an earlier `t`, whatever a workspace edit
+                    // says. When it cannot be ended nothing is voted.
+                    if let Err(detail) = self.end_earlier_consent() {
+                        // The ceremony ends at the relay too, so the next one can be made.
+                        let _ = self.cancel_request();
+                        return Concluded::Ended(PairEnding::Failed {
+                            detail: format!(
+                                "an earlier conversation consent for this peer could not be \
+                                 ended ({detail})."
+                            ),
+                        });
+                    }
                     if yes_of(command).is_some_and(|(_, talk)| talk) {
                         self.record_consent();
                     }
@@ -2501,7 +2528,7 @@ mod tests {
             .revoke("agent-x")
             .expect("revoked");
         assert!(!consent_of(dir.path(), &store), "ended with the grant");
-        crate::adapters::peer_authority::sweep_consent(dir.path(), &store);
+        crate::adapters::peer_authority::sweep_consent(dir.path(), &store).unwrap();
         assert!(!store.holds(dir.path(), &id, &public_key(&key(5))), "swept");
 
         // Re-paired with a plain yes over a pairing that had consent: not inherited.

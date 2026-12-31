@@ -255,7 +255,7 @@ def test_the_live_measure_counts_srv_three_and_hq_four_with_starts_and_queued_ca
                    "hq  apart:    first start 1, first attach 1, queued cards opened 0"):
         assert needed in out, out
     # srv's fourth counted action (a repeated start) is a miss that names srv's limit.
-    out = _live(world, "action\t1\tsrv\tstart\tworked\n" + met, passes=False)
+    out = _live(world, "action\t0\tsrv\tstart\tworked\n" + met, passes=False)
     assert "not met: srv needed 4 counted actions, and the limit is 3" in out, out
     # Exactly 300 s is a miss that names the time.
     out = _live(world, met.replace("299.9", "300"), passes=False)

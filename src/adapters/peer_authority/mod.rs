@@ -737,6 +737,24 @@ pub fn is_current(workspace: &Path, tuple: &AuthorityTuple) -> bool {
         if confirmed.snapshot.current(tuple).is_some())
 }
 
+/// Whether `key` is the endpoint key that derives `peer`: the authenticated identity is the key
+/// itself, so a workspace-journal grant that names one peer's identity and another's key is not
+/// a grant of the protected consent of either.
+fn key_derives(key: &crate::domain::services::pairing::PublicKey, peer: &PeerId) -> bool {
+    PeerId::from_public_key(&key.0).is_ok_and(|derived| &derived == peer)
+}
+
+/// The pairing that is authority now with `peer`, only while its recorded key really is
+/// `peer`'s.
+fn bound_grant<'a>(
+    snapshot: &'a Snapshot,
+    peer: &PeerId,
+) -> Option<&'a crate::domain::services::pairing::Grant> {
+    snapshot
+        .promoted_for(peer)
+        .filter(|grant| key_derives(&grant.key, peer))
+}
+
 /// Whether the operator's conversation consent stands for `peer` in `workspace`: the pairing
 /// that is authority now with that peer is a grant of some ceremony, and the tool-protected
 /// consent record of **that ceremony, for that exact endpoint key and this workspace**, exists
@@ -750,10 +768,30 @@ pub fn talk_consent(
     store: &crate::adapters::conversation::consent::ConsentStore,
 ) -> bool {
     match gather(workspace) {
-        Gathered::Confirmed(confirmed) => confirmed
-            .snapshot
-            .promoted_for(peer)
+        Gathered::Confirmed(confirmed) => bound_grant(&confirmed.snapshot, peer)
             .is_some_and(|grant| store.holds(workspace, &grant.ceremony, &grant.key)),
+        _ => false,
+    }
+}
+
+/// Whether the pairing record of `peer` is bound and its consent record cannot be read (an
+/// I/O error, not absence): the state that asks the operator rather than refuses the peer. It
+/// grants nothing: the policy holds the peer's messages and the writer's card is asked.
+#[must_use]
+pub fn talk_unreadable(
+    workspace: &Path,
+    peer: &PeerId,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> bool {
+    match gather(workspace) {
+        Gathered::Confirmed(confirmed) => {
+            bound_grant(&confirmed.snapshot, peer).is_some_and(|grant| {
+                matches!(
+                    store.record_state(workspace, &grant.ceremony, &grant.key),
+                    crate::adapters::conversation::consent::Record::Unreadable(_)
+                )
+            })
+        }
         _ => false,
     }
 }
@@ -768,9 +806,7 @@ pub fn talk_standing(
     store: &crate::adapters::conversation::consent::ConsentStore,
 ) -> bool {
     match gather(workspace) {
-        Gathered::Confirmed(confirmed) => confirmed
-            .snapshot
-            .promoted_for(peer)
+        Gathered::Confirmed(confirmed) => bound_grant(&confirmed.snapshot, peer)
             .is_some_and(|grant| store.stands(workspace, &grant.ceremony, &grant.key)),
         _ => false,
     }
@@ -790,7 +826,16 @@ pub fn talk_consent_exists(
             .snapshot
             .consent_candidates(&now)
             .iter()
-            .any(|grant| store.holds(workspace, &grant.ceremony, &grant.key)),
+            .filter(|grant| {
+                PeerId::parse(&grant.remote).is_ok_and(|peer| key_derives(&grant.key, &peer))
+            })
+            .any(|grant| {
+                !matches!(
+                    store.record_state(workspace, &grant.ceremony, &grant.key),
+                    crate::adapters::conversation::consent::Record::Absent
+                        | crate::adapters::conversation::consent::Record::Invalid
+                )
+            }),
         _ => false,
     }
 }
@@ -818,9 +863,7 @@ pub fn talk_peers(
         if found.iter().any(|(_, known)| known == &peer) {
             continue;
         }
-        if confirmed
-            .snapshot
-            .promoted_for(&peer)
+        if bound_grant(&confirmed.snapshot, &peer)
             .is_some_and(|current| store.stands(workspace, &current.ceremony, &current.key))
         {
             found.push((grant.alias.clone(), peer));
@@ -865,15 +908,14 @@ pub fn withdraw_talk_consent(
     let Gathered::Confirmed(confirmed) = gather(workspace) else {
         return Err("the pairing record cannot be read".to_owned());
     };
-    let Some(grant) = confirmed.snapshot.promoted_for(peer) else {
+    // A ledger that cannot be read names no pairing: that is unknown, not "nothing stands".
+    if let LedgerState::Unreadable(reason) = &confirmed.snapshot.ledger {
+        return Err(format!("the pairing record cannot be read ({reason})"));
+    }
+    let Some(grant) = bound_grant(&confirmed.snapshot, peer) else {
         return Ok(false);
     };
-    if !store.stands(workspace, &grant.ceremony, &grant.key) {
-        return Ok(false);
-    }
-    store
-        .withdraw(workspace, &grant.ceremony, &grant.key)
-        .map(|()| true)
+    store.withdraw(workspace, &grant.ceremony, &grant.key)
 }
 
 /// [`withdraw_talk_consent`] against the daemon's standard consent store. With no store there
@@ -897,36 +939,111 @@ pub fn talk_peers_standard(workspace: &Path) -> Vec<(String, PeerId)> {
         .unwrap_or_default()
 }
 
-/// What `team untrust` tells the operator, from what it changed: the journaled standing consent
-/// it revoked and the conversation consent it withdrew. Nothing changed only when neither did.
-#[must_use]
-pub fn untrust_text(alias: &str, sender: &PeerId, revoked: bool, withdrawn: bool) -> String {
-    match (revoked, withdrawn) {
-        (true, false) => {
-            format!("Revoked trust for {alias} ({sender}). Future tasks require consent.")
-        }
-        (true, true) => format!(
-            "Revoked trust for {alias} ({sender}). Future tasks require consent.\n\
-             Withdrew the conversation consent given at pairing: its next conversation message asks you again."
-        ),
-        (false, true) => format!(
-            "Withdrew the conversation consent given at pairing for {alias} ({sender}). \
-             Its next conversation message asks you again."
-        ),
-        (false, false) => format!("No active grant for {alias} ({sender}); nothing changed."),
+/// What `team untrust` did, each independent outcome apart: the journaled standing consent it
+/// revoked, the conversation consent it withdrew, whether an interaction override in the
+/// operator's own policy still grants consent, and what failed.
+#[derive(Debug, Default)]
+pub struct UntrustOutcome {
+    pub revoked: bool,
+    pub withdrawn: bool,
+    pub override_remains: bool,
+    pub failures: Vec<String>,
+}
+
+/// The `team untrust` answer: `Ok` when nothing failed (naming what changed, or that nothing
+/// did), `Err` naming every failure and what was done all the same.
+///
+/// # Errors
+///
+/// At least one independent step failed.
+pub fn untrust_report(
+    alias: &str,
+    sender: &PeerId,
+    outcome: &UntrustOutcome,
+) -> Result<String, String> {
+    let mut lines: Vec<String> = Vec::new();
+    if outcome.revoked {
+        lines.push(format!(
+            "Revoked trust for {alias} ({sender}). Future tasks require consent."
+        ));
+    }
+    if outcome.withdrawn {
+        lines.push(if outcome.revoked {
+            "Withdrew the conversation consent given at pairing: its next conversation message asks you again."
+                .to_owned()
+        } else {
+            format!(
+                "Withdrew the conversation consent given at pairing for {alias} ({sender}). \
+                 Its next conversation message asks you again."
+            )
+        });
+    }
+    if lines.is_empty() && outcome.failures.is_empty() {
+        lines.push(format!(
+            "No active grant for {alias} ({sender}); nothing changed."
+        ));
+    }
+    if outcome.override_remains {
+        lines.push(format!(
+            "An interaction override in your own policy still grants consent for {alias}; \
+             remove it there to ask again."
+        ));
+    }
+    if outcome.failures.is_empty() {
+        return Ok(lines.join("\n"));
+    }
+    for failure in &outcome.failures {
+        lines.push(format!("FAILED: {failure}"));
+    }
+    Err(lines.join("\n"))
+}
+
+/// [`ConsentStore::end_for_peer`](crate::adapters::conversation::consent::ConsentStore::end_for_peer)
+/// against the standard store: every consent record of `workspace` made for the peer holding
+/// `key` goes, durably, except the ceremony `keep`.
+///
+/// # Errors
+///
+/// A record could not be ended: the pairing in hand must not go on as if it had.
+pub fn end_talk_consent(
+    workspace: &Path,
+    key: &crate::domain::services::pairing::PublicKey,
+    keep: Option<&crate::domain::services::pairing::CeremonyId>,
+) -> Result<(), String> {
+    match crate::adapters::conversation::consent::ConsentStore::standard() {
+        Some(store) => store.end_for_peer(workspace, key, keep),
+        None => Ok(()),
     }
 }
 
-/// Take out the consent records of every ceremony that no longer has a live grant here (a
-/// declined, failed, revoked or superseded pairing). Best effort and never an authority: a
-/// record without a promoted grant already counts for nothing.
+/// The sync of the directory of `path`, as the pairing journal's own writes do it.
+///
+/// # Errors
+///
+/// The directory could not be synced.
+pub fn sync_directory_of(path: &Path) -> Result<(), String> {
+    self::p2p_config::sync_directory_of(path)
+}
+
+/// Take out, durably, the consent records of every ceremony that no longer has a live grant
+/// here (a declined, failed, revoked or superseded pairing). Fails closed: the pairing record
+/// must be confirmed and readable (an unreadable one names no live ceremony, and would take
+/// live records with it), and every removal must be durable.
+///
+/// # Errors
+///
+/// The pairing record cannot be confirmed, or a record could not be removed.
 pub fn sweep_consent(
     workspace: &Path,
     store: &crate::adapters::conversation::consent::ConsentStore,
-) {
-    if let Gathered::Confirmed(confirmed) = gather(workspace) {
-        store.sweep(workspace, &confirmed.snapshot.live_ceremonies());
+) -> Result<(), String> {
+    let Gathered::Confirmed(confirmed) = gather(workspace) else {
+        return Err("the pairing record cannot be confirmed".to_owned());
+    };
+    if let LedgerState::Unreadable(reason) = &confirmed.snapshot.ledger {
+        return Err(format!("the pairing record cannot be read ({reason})"));
     }
+    store.sweep(workspace, &confirmed.snapshot.live_ceremonies())
 }
 
 /// Whether any promoted pairing stands in `workspace`.
