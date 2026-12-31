@@ -47,8 +47,10 @@ fn orchestration_room_has_no_public_fields() {
     );
 }
 
+// The layer rule (no `crate::adapters` or `crate::infrastructure`) is enforced for all of
+// `src/domain` by `conformance_dependency_direction.rs`.
 #[test]
-fn room_and_artifact_domain_modules_import_no_infrastructure() {
+fn room_and_artifact_domain_modules_import_no_file_access_or_tokio() {
     for path in [
         "src/domain/models/orchestration_room.rs",
         "src/domain/models/artifact.rs",
@@ -56,11 +58,8 @@ fn room_and_artifact_domain_modules_import_no_infrastructure() {
         let content = source(path);
         for line in code_lines(&content).filter(|line| line.starts_with("use ")) {
             assert!(
-                !line.contains("crate::infrastructure")
-                    && !line.contains("crate::adapters")
-                    && !line.contains("std::fs")
-                    && !line.contains("tokio"),
-                "{path} must stay pure domain (serde/thiserror/domain only); offending use: {line}"
+                !line.contains("std::fs") && !line.contains("tokio"),
+                "{path} must stay pure domain (no file access or tokio); offending use: {line}"
             );
         }
     }

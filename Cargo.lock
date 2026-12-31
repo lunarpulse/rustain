@@ -6364,6 +6364,7 @@ dependencies = [
  "png 0.17.16",
  "predicates",
  "pretty_assertions",
+ "proc-macro2",
  "procfs",
  "proptest",
  "pulldown-cmark",

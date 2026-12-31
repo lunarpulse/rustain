@@ -79,7 +79,7 @@ mod tests {
     // Compile-only proof that the trait is object-safe.
     // We use a fake impl instead of StaticFullExposure (which lives in adapters)
     // to avoid violating the hexagonal dependency rule (domain must NOT import
-    // from adapters per tests/conformance.rs::test_domain_no_adapter_or_infra_imports).
+    // from adapters per tests/conformance_dependency_direction.rs).
     struct FakeExposure;
 
     #[async_trait::async_trait]

@@ -447,6 +447,9 @@ rand = "0.9"  # deterministic seeded shuffle for stratified eval partition (Stor
 proptest = "1"  # NN2 property test for synonym collisions (Story 9-7c)
 trybuild = "1"  # compile-time type walls, tests/trybuild_type_walls.rs
 minisign = "0.7"  # Story 13.3a: test-signing fixtures with ephemeral keys (NOT shipped in binary)
+# Dependency-direction guard (tests/conformance_dependency_direction.rs): tokenises src/ so comments and
+# strings are not code; `span-locations` gives the line numbers. Already locked, adds no crate.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 # Story C-12 — a loopback WebSocket SERVER for the Slack transport tests (the
 # product links only the client half). Dev-only; every crate is already locked.

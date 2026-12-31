@@ -10,9 +10,7 @@ This directory holds **conformance tests** — tests that enforce architectural 
 
 Scans source files to enforce:
 - Domain layer imports no I/O crates (`crossterm`, `ratatui`, `tokio`, `reqwest`, `arc_swap`).
-- Domain layer does not import from `crate::adapters` or `crate::infrastructure`.
 - Hexagonal directory structure is present.
-- No adapter-to-adapter cross-imports.
 - No raw `env::var()` calls outside the approved utility.
 - Authentication login/accounts planning returns data-only outcomes; each production
   command/action dispatch interprets its outcome and spawns the authentication
@@ -22,6 +20,26 @@ Scans source files to enforce:
   Non-spawning workers return results through the existing event bus.
 
 These tests run as part of `cargo test` and enforce the Dependency Rule (Clean Architecture) at CI time.
+
+**File:** `tests/conformance_dependency_direction.rs` (the dependency guard).
+
+Reads the Rust tokens of every file under `src/` (comments, strings and raw strings are not code) and enforces:
+- `DOMAIN`: `src/domain/**` refers to nothing outside `domain`: not `adapters`, not `infrastructure`, and not an item at the crate root (`crate::Something`).
+- `STARTUP`: only `src/main.rs` and `infrastructure/startup` refer to `infrastructure::startup`.
+- `CLI`: only `adapters/cli/**`, `src/main.rs` and `infrastructure/startup` refer to `adapters::cli`.
+- `CLI-TUI`: `adapters/cli/**` does not import `adapters::tui` (`use` leaves only: inline CLI-to-TUI paths are not covered yet and belong to `epic-engine-and-protocol-stand-alone`).
+
+A reference is an import, a leaf of a grouped import, an inline path, a `super::`/`self::` path, a `$crate::` path, or a path inside a macro call, including through `use ... as alias` and glob imports. A `mod` declaration is not a reference. Code under `#[cfg(test)]`, behind a feature or behind `target_os` counts: the scan ignores attributes. Attributes matter only for the cyclic-group report: code is left out of it when its `cfg` cannot hold without `test` (`test`, `all(.., test, ..)`, `any(test, test)`); `any(test, feature = "x")` and `not(test)` are production. Files in `tests/` are outside the rules. The decision behind the rules is `_bmad-output/planning-artifacts/architecture/adr/ADR-C1-1-01-rustain-becomes-a-workspace-of-crates.md` (proposed until the owner ratifies it). Names bound by `use` are kept per module, and a name holds every module it is bound to (two functions of one file may bind it differently, so the guard follows all of them). A name is looked up at every step of a path (`self::layers::cli::x`), through `use ... as`, glob imports and raw identifiers (`r#cli`). A reference counts once per rule if any candidate breaks it. A file compiled at two different module paths makes the guard panic naming both.
+
+The violations that exist today are held in `tests/conformance_dependency_direction/exceptions.rs` as `(rule, file, target module, count)` with a pinned total per rule. `ACCEPTED` in the same file is a frozen copy of today's list: every entry of `EXCEPTIONS` must be in it with a count not above the frozen one, so a reference cannot be traded for another under the same rule while the pinned total holds. Never edit `ACCEPTED`; delete it once `EXCEPTIONS` is empty. The list can only shrink:
+- A reference the list does not hold fails the guard and names the file, the line and the rule.
+- An entry with no matching code, a count of 0, or a count above the real one fails and names the entry.
+- An entry that is not in `ACCEPTED`, or whose count is above the frozen one, fails.
+- A rule whose entries do not add up to its pinned total fails.
+
+To remove a violation, fix the reference, delete or lower its entry, and lower the pinned total by the same amount (leave `ACCEPTED` alone). Never add an entry or raise a pin to make the guard pass.
+
+The same scan prints one line on stderr (visible without `--nocapture`): the number of files scanned and the size of the largest group of production files that depend on each other in a cycle. No limit is enforced on that size. Test files and `#[cfg(test)]` items are left out of it, and an edge goes to the file of the deepest module the path names; re-exports are not followed. A module's references to its own descendants do not count, because a module and its descendants always move to a crate together.
 
 ### 2. Behavioral / per-service conformance (runtime)
 
@@ -34,6 +52,7 @@ Each file holds the minimum set of behavioral assertions that every implementati
 | File | Subject | Source of truth | Status |
 |---|---|---|---|
 | `conformance.rs` | Clean Architecture invariants | Hexagonal Dependency Rule | ✅ active |
+| `conformance_dependency_direction.rs` | Layer, startup and CLI dependency direction (token scan, exception list that only shrinks) | ADR-C1-1-01 | ✅ active |
 | `conformance_cancellation.rs` | CancellationToken tree + subprocess `kill_on_drop` | ADR-06-03 · Story 6-0a AC2, AC7 | ✅ active (8 tests, 0 ignored) |
 | `conformance_toolcall_fsm.rs` | `ToolCall` 7-state FSM legal transitions | ADR-06-02 · Story 6-0b AC3 | ✅ active (16 tests, 0 ignored) |
 | `conformance_plan_mode.rs` | Plan-mode workflow (slug determinism, gate, handoff) | ADR-06-10 · Story 6-0d AC1–AC9 | ✅ active (25 tests, 0 ignored) |
