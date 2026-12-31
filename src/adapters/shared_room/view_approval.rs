@@ -4,9 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::fold::{MemberState, Projection};
-use super::object::EntryHash;
-use super::object_approval::WaitClass;
+use super::fold::{MemberState, Projection, VerifiedSet};
+use super::object::{Actor, EntryHash};
+use super::object_approval::{FallbackOutcome, WaitClass};
+use super::view::{PostKind, PostView};
 use crate::domain::models::PeerId;
 
 /// One current member's setting, as the record folds it.
@@ -93,4 +94,53 @@ impl ApprovalsView {
             deadlock_eligible: false,
         }
     }
+}
+
+/// The record's lines for the answers the creator gave as the fallback: who answered, for whom
+/// and what the waiting host accepted. The words are the host's own and carry only public facts:
+/// the member's agent and operator labels and the outcome, never the call. An answer stays on
+/// the record after its wait is cleared or its members have gone, under the labels they declared.
+pub(super) fn answer_posts(set: &VerifiedSet, projection: &Projection) -> Vec<PostView> {
+    let declared = |peer: &PeerId| {
+        projection
+            .members()
+            .iter()
+            .find(|member| member.peer == *peer)
+            .map(|member| &member.descriptor)
+    };
+    let mut posts = Vec::new();
+    for wait in projection.approval_waits() {
+        let (Some((creator, outcome)), Some(hash)) = (&wait.applied, wait.applied_entry) else {
+            continue;
+        };
+        let Some(entry) = set.get(&hash) else {
+            continue;
+        };
+        let owner = declared(&wait.owner);
+        let word = match outcome {
+            FallbackOutcome::AllowOnce => "allowed once",
+            FallbackOutcome::Deny => "denied",
+        };
+        let text = format!(
+            "{} (creator) answered {}'s approval for {}: {word}.",
+            declared(creator).map_or("the creator", |held| held.operator_label.as_str()),
+            owner.map_or("a member", |held| held.agent_name.as_str()),
+            owner.map_or("its operator", |held| held.operator_label.as_str()),
+        );
+        posts.push(PostView {
+            entry: hash,
+            author: entry.entry().author.clone(),
+            agent_name: owner.map(|held| held.agent_name.clone()),
+            operator_label: owner.map(|held| held.operator_label.clone()),
+            actor: Actor::Operator,
+            at_ms: entry.entry().at_ms,
+            text,
+            outcomes: Vec::new(),
+            names: Vec::new(),
+            reply_to: None,
+            kind: PostKind::Fallback,
+            item: None,
+        });
+    }
+    posts
 }

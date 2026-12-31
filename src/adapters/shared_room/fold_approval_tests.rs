@@ -114,6 +114,21 @@ impl World7 {
         }
         fold(&set, profile)
     }
+
+    /// The room as `Kira` reads it, over the same entries.
+    fn view(&self, entries: &[&VerifiedEntry]) -> super::view::RoomView {
+        let profile = Profile::for_genesis(V7).expect("version 7 is served for this test");
+        let mut set = VerifiedSet::new(&self.genesis).expect("a genesis opens a set");
+        for entry in self.base.iter().chain(entries.iter().copied()) {
+            set.insert(entry.clone()).expect("same room");
+        }
+        super::view::RoomView::project(
+            &set,
+            &fold(&set, profile),
+            super::view::ViewAudience::Writer,
+            &self.kira.peer(),
+        )
+    }
 }
 
 pub(super) fn permission(feed: &mut Feed, on: bool) -> VerifiedEntry {
@@ -439,4 +454,57 @@ fn a_view_lists_a_bounded_number_of_waits_of_one_member() {
     let view = ApprovalsView::of(&projection);
     assert_eq!(view.waits.len(), MAX_WAITS_PER_MEMBER);
     assert_eq!(view.waits[0].id, "req-0", "the oldest are the ones listed");
+}
+
+/// The room shows the creator's answer by name: who answered, for whom and the outcome, once,
+/// and it stays after the wait is cleared. Nothing of the call is in it.
+#[test]
+fn the_room_view_names_the_creators_answer_and_keeps_it_after_the_clear() {
+    use super::view::PostKind;
+    let mut w = World7::new();
+    let kira = w.kira.peer();
+    let mina = w.mina.peer();
+    let on = permission(&mut w.mina, true);
+    let first = wait(&mut w.mina, "req-1", WaitClass::Ordinary);
+    let second = wait(&mut w.mina, "req-2", WaitClass::Ordinary);
+    let protected = wait(&mut w.mina, "req-3", WaitClass::Elevated);
+    let allowed = applied(&mut w.mina, &first, &kira, FallbackOutcome::AllowOnce);
+    let denied = applied(&mut w.mina, &second, &kira, FallbackOutcome::Deny);
+    // Void records name nobody: a second answer, a protected wait, a creator who never was.
+    let twice = applied(&mut w.mina, &first, &kira, FallbackOutcome::Deny);
+    let elevated = applied(&mut w.mina, &protected, &kira, FallbackOutcome::AllowOnce);
+    let stranger = applied(&mut w.mina, &second, &mina, FallbackOutcome::AllowOnce);
+    let cleared = clear(&mut w.mina, &[], &first);
+    let view = w.view(&[
+        &on, &first, &second, &protected, &allowed, &denied, &twice, &elevated, &stranger, &cleared,
+    ]);
+    let lines: Vec<(&str, &str)> = view
+        .posts
+        .iter()
+        .filter(|post| post.kind == PostKind::Fallback)
+        .map(|post| {
+            (
+                post.text.as_str(),
+                post.operator_label.as_deref().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "Kira (creator) answered Mina-agent's approval for Mina: allowed once.",
+                "Mina"
+            ),
+            (
+                "Kira (creator) answered Mina-agent's approval for Mina: denied.",
+                "Mina"
+            ),
+        ],
+        "each valid answer once, in causal order, after the first wait was cleared"
+    );
+    assert!(
+        view.approvals.waits.iter().all(|wait| wait.id != "req-1"),
+        "the cleared wait is gone while its answer stays on the record"
+    );
 }

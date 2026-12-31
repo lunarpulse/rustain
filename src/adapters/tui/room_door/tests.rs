@@ -2146,6 +2146,33 @@ fn a_summary_says_it_is_the_mediators_and_not_a_decision() {
 }
 
 #[test]
+fn a_fallback_answer_reads_as_who_answered_for_whom_and_how() {
+    let mut answer = post(
+        1,
+        2,
+        45,
+        "Kira (creator) answered dev's approval for Mina: allowed once.",
+    );
+    answer.kind = PostKind::Fallback;
+    let door = looked_door(with_posts(talk_room(2), vec![answer]));
+    for (width, height) in SIZES {
+        // A narrow screen wraps inside words, so compare with the spaces taken out.
+        let shown = glued(&text(&door, width, height).replace('│', " "));
+        for sentence in [
+            "accepted the creator's answer",
+            "Kira (creator) answered dev's approval for Mina: allowed once.",
+        ] {
+            assert!(
+                shown.contains(&glued(sentence)),
+                "{width}x{height} lacks {sentence:?}:\n{}",
+                text(&door, width, height)
+            );
+        }
+    }
+    assert_silent(&door, &["as mediator"]);
+}
+
+#[test]
 fn a_proposal_is_labelled_and_closes_nothing() {
     let mut opening = post(1, 2, 20, "what should the option be called?");
     opening.names = vec![peer(1)];
