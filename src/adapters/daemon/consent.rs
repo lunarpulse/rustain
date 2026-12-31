@@ -201,39 +201,47 @@ impl PendingConsentManager {
         Ok(())
     }
 
-    /// Revoke a sender's standing consent using the daemon-owned journal.
+    /// Revoke a sender's standing consent using the daemon-owned journal, and withdraw the
+    /// conversation consent the operator gave with `t` at that peer's pairing (Story 26.12).
     pub(crate) async fn revoke_sender_consent(
         &self,
         alias: &str,
         peers: &[crate::domain::models::A2aPeerSpec],
+        workspace: &std::path::Path,
     ) -> Result<String, String> {
-        let sender =
-            crate::adapters::tui::handlers::team_command::resolve_peer_target(alias, peers)?;
+        let sender = crate::adapters::tui::handlers::team_command::resolve_untrust_target(
+            alias, peers, workspace,
+        )?;
         self.refresh_projection_locked().await?;
-        if crate::domain::ports::peer_consent_state(self.projection.as_ref(), &sender)
-            != crate::domain::ports::ConsentState::Trusted
-        {
-            return Ok(format!(
-                "No active grant for {alias} ({sender}); nothing changed."
-            ));
+        let trusted = crate::domain::ports::peer_consent_state(self.projection.as_ref(), &sender)
+            == crate::domain::ports::ConsentState::Trusted;
+        // The withdrawal first: when it fails nothing was changed, and the command says so.
+        let withdrawn = crate::adapters::peer_authority::withdraw_talk_standard(workspace, &sender)
+            .map_err(|error| {
+                format!(
+                    "Could not withdraw the conversation consent for {alias} ({sender}): {error}"
+                )
+            })?;
+        if trusted {
+            let event = RoomEvent::ConsentRevoked {
+                sender: Some(sender.clone()),
+                revoked_at: self.clock.wall_now_ms(),
+            };
+            self.journal
+                .record_event(event.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            self.projection.apply(&event);
         }
-        let event = RoomEvent::ConsentRevoked {
-            sender: Some(sender.clone()),
-            revoked_at: self.clock.wall_now_ms(),
-        };
-        self.journal
-            .record_event(event.clone())
-            .await
-            .map_err(|error| error.to_string())?;
-        self.projection.apply(&event);
-        Ok(format!(
-            "Revoked trust for {alias} ({sender}). Future tasks require consent."
+        Ok(crate::adapters::peer_authority::untrust_text(
+            alias, &sender, trusted, withdrawn,
         ))
     }
 
     pub(crate) async fn render_team_status(
         &self,
         peers: &[crate::domain::models::A2aPeerSpec],
+        workspace: &std::path::Path,
     ) -> Result<String, String> {
         self.refresh_projection_locked().await?;
         let policy = self
@@ -247,6 +255,7 @@ impl PendingConsentManager {
                 &policy,
                 self.projection.as_ref(),
                 peers,
+                &crate::adapters::peer_authority::talk_peers_standard(workspace),
             ),
         )
     }
@@ -559,13 +568,17 @@ mod tests {
 
         assert!(
             manager
-                .render_team_status(std::slice::from_ref(&peer_spec))
+                .render_team_status(std::slice::from_ref(&peer_spec), workspace.path())
                 .await
                 .is_err()
         );
         assert!(
             manager
-                .revoke_sender_consent("external-sender", std::slice::from_ref(&peer_spec))
+                .revoke_sender_consent(
+                    "external-sender",
+                    std::slice::from_ref(&peer_spec),
+                    workspace.path()
+                )
                 .await
                 .is_err()
         );
@@ -578,7 +591,7 @@ mod tests {
 
         reader.fail.store(false, Ordering::Release);
         let status = manager
-            .render_team_status(std::slice::from_ref(&peer_spec))
+            .render_team_status(std::slice::from_ref(&peer_spec), workspace.path())
             .await
             .expect("status refresh succeeds once the journal is readable");
         assert!(status.contains("external-sender"));
@@ -589,7 +602,11 @@ mod tests {
         );
 
         let revoked = manager
-            .revoke_sender_consent("external-sender", std::slice::from_ref(&peer_spec))
+            .revoke_sender_consent(
+                "external-sender",
+                std::slice::from_ref(&peer_spec),
+                workspace.path(),
+            )
             .await
             .expect("untrust refreshes the externally written grant before revoking");
         assert!(revoked.starts_with("Revoked trust"));
@@ -618,7 +635,11 @@ mod tests {
         });
         assert!(
             manager
-                .revoke_sender_consent(sender.as_str(), &[])
+                .revoke_sender_consent(
+                    sender.as_str(),
+                    &[],
+                    std::path::Path::new("/nonexistent-workspace")
+                )
                 .await
                 .is_err()
         );
@@ -640,7 +661,11 @@ mod tests {
             principal: None,
         });
         let message = manager
-            .revoke_sender_consent(sender.as_str(), &[])
+            .revoke_sender_consent(
+                sender.as_str(),
+                &[],
+                std::path::Path::new("/nonexistent-workspace"),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -660,7 +685,11 @@ mod tests {
         );
         assert_eq!(
             manager
-                .revoke_sender_consent(sender.as_str(), &[])
+                .revoke_sender_consent(
+                    sender.as_str(),
+                    &[],
+                    std::path::Path::new("/nonexistent-workspace")
+                )
                 .await
                 .unwrap(),
             format!("No active grant for {0} ({0}); nothing changed.", sender)

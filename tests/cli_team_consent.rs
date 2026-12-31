@@ -137,7 +137,10 @@ async fn status_prints_the_tui_renderer_byte_for_byte() {
     let before = snapshot(fixture.ws());
     assert_eq!(
         stdout_ok(fixture.run(&["team", "status"])),
-        format!("{}\n", render_team_status(&policy, &projection, &peers))
+        format!(
+            "{}\n",
+            render_team_status(&policy, &projection, &peers, &[])
+        )
     );
     assert_eq!(snapshot(fixture.ws()), before);
 
@@ -147,7 +150,7 @@ async fn status_prints_the_tui_renderer_byte_for_byte() {
         .await
         .unwrap();
     let (policy, _) = resolve_workspace_policy(empty.ws(), &[], &projection).unwrap();
-    let expected = format!("{}\n", render_team_status(&policy, &projection, &[]));
+    let expected = format!("{}\n", render_team_status(&policy, &projection, &[], &[]));
     assert!(expected.ends_with("Peers: no known peers.\n"));
     assert_eq!(stdout_ok(empty.run(&["team", "status"])), expected);
     assert_eq!(snapshot(empty.ws()), before);

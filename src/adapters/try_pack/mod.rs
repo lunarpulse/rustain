@@ -50,8 +50,9 @@ pub use catalog::{
     SCENE_SCHEMA_V1, ScenePack, SceneSource, Selection, UnknownScene,
 };
 pub use ledger::{
-    LIMIT, MAX_ACTIONS, Measure, Observation, Observed, Receipt, RequestCount, RunLedger,
-    SceneOutcome, SceneRow, Verdict, count_requests, parse_observed, receipt,
+    Apart, LIMIT, MAX_HQ_ACTIONS, MAX_SRV_ACTIONS, Measure, Observation, Observed, Receipt,
+    RequestCount, RunLedger, SceneOutcome, SceneRow, Verdict, count_requests, parse_observed,
+    receipt,
 };
 pub use model::{
     ALLOWED_KEYS, AWAIT_KINDS, Actor, Await, COMMAND_KINDS, Choice, ContentBlock, INPUT_KINDS,

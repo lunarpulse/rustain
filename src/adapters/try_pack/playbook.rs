@@ -88,16 +88,26 @@ pub fn live_pages(selection: Selection) -> Result<String, PackUseError> {
          The answer is recorded in that pairing's own record on your host, so no file is \
          written, a plain `y` records nothing, a rule you wrote in your profile for the same \
          peer wins, and `rustain peer revoke` ends it with the pairing. The key replaces `y`, \
-         so it is no extra action for the observer to count.\n\n",
+         so it is no extra action for the observer to count. It also means your agent and \
+         that peer may talk without a second sender-consent card for its conversation \
+         messages; `rustain peer ping` and every tool permission card still ask. \
+         `rustain team untrust <peer>` takes it back.\n\n",
     );
     text.push_str(
-        "The observer writes one line for each thing a person does, as it is done (a command \
-         or a start, a paste, a question, a confirmation, a consent, a retry), failed inputs \
-         included, with a monotonic time in seconds:\n  \
+        "The observer writes one line for each thing a person does, as it is done (a command, \
+         a daemon start, an attach, a paste, a question, a confirmation, a consent, a retry), \
+         failed inputs included, with a monotonic time in seconds:\n  \
          action<TAB>SECONDS<TAB>hq|srv<TAB>ACTION<TAB>worked|failed\n  \
          asked<TAB>THREAD/MESSAGE        HQ's ask, when it was made\n  \
          answered<TAB>SECONDS<TAB>THREAD/MESSAGE   the answered receipt\n\
-         then pipes it in: rustain try --mode live < record.txt\n\n",
+         ACTION is command, start, attach, paste, question, confirmation, consent, retry or \
+         queued. Each side's first successful `start` and first successful `attach` are \
+         reported apart, not counted; a failed or repeated one is counted. `queued` is the \
+         opening of a queued card (`Ctrl+X q`, then Enter): it is reported apart, never \
+         counted, and only ever `worked` (answering the card is a counted action). The limits \
+         are srv 3 counted actions, hq 4, and under 300 s from the first line, starts \
+         included.\n\
+         Then pipe it in: rustain try --mode live < record.txt\n\n",
     );
     for scene in &plan {
         let page = catalog
@@ -155,5 +165,29 @@ mod tests {
                 .expect("record");
         assert!(met && block.contains("result:      met"), "{block}");
         assert!(ux_block("nonsense").is_err());
+    }
+
+    #[test]
+    fn the_ux_block_reports_starts_and_queued_cards_apart_with_both_limits() {
+        let record = "action\t0\tsrv\tstart\tworked\naction\t1\tsrv\tattach\tworked\n\
+                      action\t2\tsrv\tcommand\tworked\naction\t3\tsrv\tconsent\tworked\n\
+                      action\t4\tsrv\tqueued\tworked\naction\t5\tsrv\tconfirmation\tworked\n\
+                      action\t6\thq\tstart\tworked\naction\t7\thq\tattach\tworked\n\
+                      action\t8\thq\tpaste\tworked\naction\t9\thq\tconsent\tworked\n\
+                      action\t10\thq\tquestion\tworked\naction\t11\thq\tconfirmation\tworked\n\
+                      asked\tt1/m1\nanswered\t120\tt1/m1\n";
+        let (block, met) = ux_block(record).expect("record");
+        assert!(met, "{block}");
+        for needed in [
+            "srv actions: 3 (at most 3",
+            "hq actions:  4 (at most 4",
+            "srv apart:    first start 1, first attach 1, queued cards opened 1",
+            "hq  apart:    first start 1, first attach 1, queued cards opened 0",
+        ] {
+            assert!(block.contains(needed), "{needed}: {block}");
+        }
+        // One more counted action on srv is a miss that names srv's limit.
+        let (block, met) = ux_block(&format!("action\t12\tsrv\tretry\tfailed\n{record}")).unwrap();
+        assert!(!met && block.contains("srv needed 4"), "{block}");
     }
 }

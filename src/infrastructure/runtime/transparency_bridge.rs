@@ -1899,7 +1899,9 @@ async fn persist_sender_consent(
 ) -> Result<(String, Option<crate::domain::models::RoomEvent>), String> {
     use crate::domain::ports::peer_consent_state;
 
-    let sender = crate::adapters::tui::handlers::team_command::resolve_peer_target(target, peers)?;
+    let sender = crate::adapters::tui::handlers::team_command::resolve_untrust_target(
+        target, peers, workspace,
+    )?;
     let projection = crate::adapters::policy::JournalConsentProjection::load_workspace(workspace)
         .await
         .map_err(|error| error.to_string())?;
@@ -1910,9 +1912,22 @@ async fn persist_sender_consent(
             None,
         ));
     }
+    // Untrusting also withdraws the conversation consent the operator gave with `t` at the
+    // peer's pairing, first: when that fails nothing was changed.
+    let withdrawn = if trust {
+        false
+    } else {
+        crate::adapters::peer_authority::withdraw_talk_standard(workspace, &sender).map_err(
+            |error| {
+                format!(
+                    "Could not withdraw the conversation consent for {target} ({sender}): {error}"
+                )
+            },
+        )?
+    };
     if !trust && current != crate::domain::ports::ConsentState::Trusted {
         return Ok((
-            format!("No active grant for {target} ({sender}); nothing changed."),
+            crate::adapters::peer_authority::untrust_text(target, &sender, false, withdrawn),
             None,
         ));
     }
@@ -1940,7 +1955,7 @@ async fn persist_sender_consent(
     let message = if trust {
         format!("Trusted {target} ({sender}). Future tasks from this sender may proceed.")
     } else {
-        format!("Revoked trust for {target} ({sender}). Future tasks require consent.")
+        crate::adapters::peer_authority::untrust_text(target, &sender, true, withdrawn)
     };
     Ok((message, Some(event)))
 }
@@ -1968,6 +1983,7 @@ pub(crate) async fn load_team_status_at(
             &policy,
             &projection,
             peers,
+            &crate::adapters::peer_authority::talk_peers_standard(workspace),
         ),
     )
 }

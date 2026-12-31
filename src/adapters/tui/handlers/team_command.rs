@@ -747,11 +747,26 @@ pub fn resolve_peer_target(
         })
 }
 
-/// Persistent in-chat policy/consent summary for `/team status`.
+/// Resolve the target of `/team untrust`: a pinned a2a peer or a full `PeerId` as for any
+/// standing consent, else the local alias (or peer id) of a pairing of `workspace`, so a peer
+/// the operator said `t` to at its pairing can be named the way `peer list` names it.
+pub fn resolve_untrust_target(
+    target: &str,
+    peers: &[crate::domain::models::A2aPeerSpec],
+    workspace: &std::path::Path,
+) -> Result<crate::domain::models::PeerId, String> {
+    resolve_peer_target(target, peers).or_else(|refusal| {
+        crate::adapters::peer_authority::paired_peer(workspace, target).ok_or(refusal)
+    })
+}
+
+/// Persistent in-chat policy/consent summary for `/team status`. `paired` are the peers the
+/// operator said `t` to at their current pairing (with their aliases): trusted by pairing.
 pub fn render_team_status(
     policy: &crate::domain::models::EffectivePolicy,
     projection: &dyn crate::domain::ports::ConsentProjectionQuery,
     peers: &[crate::domain::models::A2aPeerSpec],
+    paired: &[(String, crate::domain::models::PeerId)],
 ) -> String {
     use crate::domain::ports::{ConsentState, peer_consent_state};
 
@@ -762,6 +777,11 @@ pub fn render_team_status(
     for (_, sender) in projection.known_senders() {
         if !identities.iter().any(|(_, known)| known == &sender) {
             identities.push((sender.as_str().to_owned(), sender));
+        }
+    }
+    for (alias, sender) in paired {
+        if !identities.iter().any(|(_, known)| known == sender) {
+            identities.push((alias.clone(), sender.clone()));
         }
     }
     identities.sort_by(|left, right| left.0.cmp(&right.0));
@@ -778,8 +798,13 @@ pub fn render_team_status(
     status.push_str("\nPeers:");
     for (label, sender) in identities {
         let consent = peer_consent_state(projection, &sender);
+        let by_pairing = paired.iter().any(|(_, known)| known == &sender);
         let source = match consent {
+            ConsentState::Trusted if by_pairing => {
+                "trusted (journaled) and trusted by pairing".to_owned()
+            }
             ConsentState::Trusted => "trusted (journaled)".to_owned(),
+            _ if by_pairing => "trusted by pairing".to_owned(),
             ConsentState::Revoked => "revoked".to_owned(),
             ConsentState::None => {
                 if crate::domain::services::team_policy::sender_policy_for(
@@ -2402,7 +2427,7 @@ mod tests {
             std::slice::from_ref(&pinned),
         );
 
-        let status = render_team_status(&policy, &projection, std::slice::from_ref(&pinned));
+        let status = render_team_status(&policy, &projection, std::slice::from_ref(&pinned), &[]);
         assert!(
             status.contains("Response mode: notify-and-wait"),
             "{status}"
@@ -2417,6 +2442,49 @@ mod tests {
     /// row per roster alias (two aliases of one pin keep their own labels) plus one per
     /// distinct journal-only `PeerId`; typed-only senders appear; `Trusted` wins across
     /// slots; the stable sort is by label, not by peer string.
+    /// 26.12: a peer the operator said `t` to is listed as trusted by pairing, by its pairing
+    /// alias when nothing else names it, and beside a journaled grant when both stand.
+    #[test]
+    fn status_lists_a_peer_trusted_by_pairing() {
+        use crate::domain::models::{PeerId, RoomEvent};
+        let policy = crate::domain::services::team_policy::resolve_effective_policy(
+            &crate::domain::models::IndividualPolicy::default(),
+            None,
+            &[],
+        );
+        let talked = PeerId::from_public_key(&[7u8; 32]).unwrap();
+        let both = PeerId::from_public_key(&[8u8; 32]).unwrap();
+        let entries = vec![crate::domain::models::JournalEntry::new(
+            1,
+            crate::domain::models::JournalRecord::Room(RoomEvent::ConsentGranted {
+                sender: Some(both.clone()),
+                granted_at: 10,
+                principal: Some(crate::domain::models::PrincipalKind::Pinned),
+            }),
+            10,
+        )];
+        let projection = crate::adapters::policy::JournalConsentProjection::from_entries(&entries);
+        let status = render_team_status(
+            &policy,
+            &projection,
+            &[],
+            &[
+                ("agent-talked".to_owned(), talked.clone()),
+                ("agent-both".to_owned(), both.clone()),
+            ],
+        );
+        assert!(
+            status.contains(&format!("- agent-talked ({talked}): trusted by pairing")),
+            "{status}"
+        );
+        assert!(
+            status.contains("trusted (journaled) and trusted by pairing"),
+            "{status}"
+        );
+        let none = render_team_status(&policy, &projection, &[], &[]);
+        assert!(!none.contains("trusted by pairing"), "{none}");
+    }
+
     #[test]
     fn team_status_aggregates_slots_per_peer_and_keeps_every_alias_row() {
         use crate::domain::models::{
@@ -2509,7 +2577,7 @@ mod tests {
             None,
             &peers,
         );
-        let status = render_team_status(&policy, &projection, &peers);
+        let status = render_team_status(&policy, &projection, &peers, &[]);
 
         // Journal-only labels are the hex peer strings (`1220…`), which sort before the
         // alphabetic aliases; ties keep roster-then-journal insertion order.

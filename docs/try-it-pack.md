@@ -83,22 +83,31 @@ Live mode starts nothing and spends nothing. You follow the pages on two hosts t
 rustain, with the provider you chose on each; the replies are the provider's, neither rustain says
 REPLAY, and there is no manual configuration edit, restart or pull: conversation is turned on at
 the pairing itself: where the words are compared, answer `t` instead of `y` (type `t` on srv,
-press `t` on hq). That records the consent in each host's own pairing record when you confirm (see
-"Conversation consent at pairing" in `docs/relay-pairing.md`) and costs no extra action, because
-it replaces the `y`. An observer writes one line
-for every thing a person does (a command or start, a paste, a question, a confirmation, a consent,
-a retry; failed inputs and retries count), with a monotonic time in seconds, tab separated:
+press `t` on hq). That records the consent in each host's private conversation directory when you
+confirm (see "Conversation consent at pairing" in `docs/relay-pairing.md`), costs no extra action
+because it replaces the `y`, and is also your answer for the peer's conversation messages: no
+sender-consent card is raised for them. Tool permission cards and the card of a `peer ping` stay.
+An observer writes one line for every thing a person does (a command, a daemon start, an attach,
+a paste, a question, a confirmation, a consent, a retry; failed inputs and retries count), with a
+monotonic time in seconds, tab separated:
 
 ```
-action	<seconds>	hq|srv	command|paste|question|confirmation|consent|retry	worked|failed
+action	<seconds>	hq|srv	command|start|attach|paste|question|confirmation|consent|retry|queued	worked|failed
 asked	<THREAD/MESSAGE>
 answered	<seconds>	<THREAD/MESSAGE>
 ```
 
-The block starts at the first action on either side and stops at the first `answered` line for
-HQ's own ask (an answer to anything else does not count). It prints each side's actions, the elapsed
-seconds and the result: **met** when each side took at most three actions and it took **under**
-300 s (exactly 300 s is not met); **not met** with the reason otherwise; **incomplete** when the
+Three kinds of line are reported apart from the counted actions (D-172): each side's first
+successful `start` (the daemon start) and first successful `attach`, and every `queued` line, the
+opening of a queued card (`Ctrl+X q`, then Enter; only ever `worked`, a failed opening is a
+`retry`). A failed start or attach, and a repeated one, are counted like any action. Answering a
+queued card is counted.
+
+The block starts at the first line of either side, starts included, and stops at the first
+`answered` line for HQ's own ask (an answer to anything else does not count). It prints both
+limits, both counts, both start totals and both queued-card openings, and the result: **met**
+when srv took at most three counted actions, hq at most four, and it took **under** 300 s (exactly
+300 s is not met); **not met** naming each limit that was passed; **incomplete** when the
 correlated answer was never seen.
 
 ## Adding a scene

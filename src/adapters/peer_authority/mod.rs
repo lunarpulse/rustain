@@ -758,6 +758,24 @@ pub fn talk_consent(
     }
 }
 
+/// Whether the operator's `t` still stands for `peer` in `workspace`: [`talk_consent`], and not
+/// withdrawn by `team untrust`. This, and only this, lets the writer's sender-consent card be
+/// skipped for the peer's conversation messages.
+#[must_use]
+pub fn talk_standing(
+    workspace: &Path,
+    peer: &PeerId,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> bool {
+    match gather(workspace) {
+        Gathered::Confirmed(confirmed) => confirmed
+            .snapshot
+            .promoted_for(peer)
+            .is_some_and(|grant| store.stands(workspace, &grant.ceremony, &grant.key)),
+        _ => false,
+    }
+}
+
 /// Whether `workspace` has a pairing, standing or being brought up now, that carries consent:
 /// the question that decides whether a daemon composes conversation at all. It names no peer
 /// and grants no peer anything.
@@ -774,6 +792,128 @@ pub fn talk_consent_exists(
             .iter()
             .any(|grant| store.holds(workspace, &grant.ceremony, &grant.key)),
         _ => false,
+    }
+}
+
+/// The peers `workspace`'s operator said `t` to at their current pairing and has not withdrawn
+/// it for, with their aliases: exactly the peers for which [`talk_standing`] holds. Asked afresh; an unreadable pairing
+/// record names none.
+#[must_use]
+pub fn talk_peers(
+    workspace: &Path,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> Vec<(String, PeerId)> {
+    // A read-only command on a workspace that never paired writes nothing, not even the lock.
+    if !Pairings::for_workspace(workspace).exists() {
+        return Vec::new();
+    }
+    let Gathered::Confirmed(confirmed) = gather(workspace) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PeerId)> = Vec::new();
+    for grant in confirmed.snapshot.promoted() {
+        let Ok(peer) = PeerId::parse(&grant.remote) else {
+            continue;
+        };
+        if found.iter().any(|(_, known)| known == &peer) {
+            continue;
+        }
+        if confirmed
+            .snapshot
+            .promoted_for(&peer)
+            .is_some_and(|current| store.stands(workspace, &current.ceremony, &current.key))
+        {
+            found.push((grant.alias.clone(), peer));
+        }
+    }
+    found
+}
+
+/// The peer a promoted pairing of `workspace` names `target` for: its local alias or its peer
+/// id. `None` when no pairing stands under that name or the record cannot be read.
+#[must_use]
+pub fn paired_peer(workspace: &Path, target: &str) -> Option<PeerId> {
+    if !Pairings::for_workspace(workspace).exists() {
+        return None;
+    }
+    let Gathered::Confirmed(confirmed) = gather(workspace) else {
+        return None;
+    };
+    confirmed
+        .snapshot
+        .promoted()
+        .find(|grant| grant.alias == target || grant.remote == target)
+        .and_then(|grant| PeerId::parse(&grant.remote).ok())
+}
+
+/// Withdraw the operator's `t` for `peer` (`team untrust`): the consent record of the pairing
+/// that is authority now is replaced by its withdrawal, so the next conversation message of that
+/// peer raises the writer's card again. The pairing's policy grant is as `t` gave it. `Ok(true)`
+/// when a consent stood and is withdrawn, `Ok(false)` when none stood (nothing changes).
+///
+/// # Errors
+///
+/// The pairing record cannot be read, or the consent record still stands after the attempt.
+pub fn withdraw_talk_consent(
+    workspace: &Path,
+    peer: &PeerId,
+    store: &crate::adapters::conversation::consent::ConsentStore,
+) -> Result<bool, String> {
+    if !Pairings::for_workspace(workspace).exists() {
+        return Ok(false);
+    }
+    let Gathered::Confirmed(confirmed) = gather(workspace) else {
+        return Err("the pairing record cannot be read".to_owned());
+    };
+    let Some(grant) = confirmed.snapshot.promoted_for(peer) else {
+        return Ok(false);
+    };
+    if !store.stands(workspace, &grant.ceremony, &grant.key) {
+        return Ok(false);
+    }
+    store
+        .withdraw(workspace, &grant.ceremony, &grant.key)
+        .map(|()| true)
+}
+
+/// [`withdraw_talk_consent`] against the daemon's standard consent store. With no store there
+/// is no consent to withdraw.
+///
+/// # Errors
+///
+/// As [`withdraw_talk_consent`].
+pub fn withdraw_talk_standard(workspace: &Path, peer: &PeerId) -> Result<bool, String> {
+    match crate::adapters::conversation::consent::ConsentStore::standard() {
+        Some(store) => withdraw_talk_consent(workspace, peer, &store),
+        None => Ok(false),
+    }
+}
+
+/// [`talk_peers`] against the daemon's standard consent store.
+#[must_use]
+pub fn talk_peers_standard(workspace: &Path) -> Vec<(String, PeerId)> {
+    crate::adapters::conversation::consent::ConsentStore::standard()
+        .map(|store| talk_peers(workspace, &store))
+        .unwrap_or_default()
+}
+
+/// What `team untrust` tells the operator, from what it changed: the journaled standing consent
+/// it revoked and the conversation consent it withdrew. Nothing changed only when neither did.
+#[must_use]
+pub fn untrust_text(alias: &str, sender: &PeerId, revoked: bool, withdrawn: bool) -> String {
+    match (revoked, withdrawn) {
+        (true, false) => {
+            format!("Revoked trust for {alias} ({sender}). Future tasks require consent.")
+        }
+        (true, true) => format!(
+            "Revoked trust for {alias} ({sender}). Future tasks require consent.\n\
+             Withdrew the conversation consent given at pairing: its next conversation message asks you again."
+        ),
+        (false, true) => format!(
+            "Withdrew the conversation consent given at pairing for {alias} ({sender}). \
+             Its next conversation message asks you again."
+        ),
+        (false, false) => format!("No active grant for {alias} ({sender}); nothing changed."),
     }
 }
 

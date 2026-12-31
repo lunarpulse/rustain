@@ -83,6 +83,9 @@ pub struct ConversationPolicy {
 #[derive(Clone)]
 pub struct Consent {
     peer: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
+    /// Whether the `t` of that peer's pairing still stands (not withdrawn): only this lets the
+    /// sender-consent card be skipped.
+    standing: std::sync::Arc<dyn Fn(&PeerId) -> bool + Send + Sync>,
     exists: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -97,11 +100,17 @@ impl Consent {
     #[must_use]
     pub fn of_workspace(workspace: &Path) -> Self {
         let for_peer = workspace.to_path_buf();
+        let for_standing = workspace.to_path_buf();
         let any = workspace.to_path_buf();
         Self {
             peer: std::sync::Arc::new(move |peer| {
                 super::consent::ConsentStore::standard().is_some_and(|store| {
                     crate::adapters::peer_authority::talk_consent(&for_peer, peer, &store)
+                })
+            }),
+            standing: std::sync::Arc::new(move |peer| {
+                super::consent::ConsentStore::standard().is_some_and(|store| {
+                    crate::adapters::peer_authority::talk_standing(&for_standing, peer, &store)
                 })
             }),
             exists: std::sync::Arc::new(move || {
@@ -112,14 +121,16 @@ impl Consent {
         }
     }
 
-    /// Consent from two functions (a test's).
+    /// Consent from three functions (a test's).
     #[must_use]
     pub fn from_fns(
         peer: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
+        standing: impl Fn(&PeerId) -> bool + Send + Sync + 'static,
         exists: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             peer: std::sync::Arc::new(peer),
+            standing: std::sync::Arc::new(standing),
             exists: std::sync::Arc::new(exists),
         }
     }
@@ -359,6 +370,20 @@ impl ConversationPolicy {
             (false, true) => Some(listed.unwrap_or_else(consent_rule)),
             (false, false) => None,
         }
+    }
+
+    /// Whether the `t` this host's operator gave at `peer`'s current pairing still stands: the
+    /// record of that very ceremony and key, not withdrawn by `team untrust`, asked afresh. It
+    /// decides only whether the writer's sender-consent card is needed for conversation
+    /// content; [`Self::rule`] still decides what the content may do. `enabled = false` in the
+    /// profile is off for all.
+    #[must_use]
+    pub fn talks(&self, peer: &PeerId) -> bool {
+        self.profile_enabled != Some(false)
+            && self
+                .consent
+                .as_ref()
+                .is_some_and(|consent| (consent.standing)(peer))
     }
 
     /// Whether conversation should be composed at all: the profile enables it, or, with the
@@ -620,7 +645,12 @@ mod tests {
 
     fn consenting(peers: &[PeerId], exists: bool) -> Consent {
         let peers: Vec<PeerId> = peers.to_vec();
-        Consent::from_fns(move |peer| peers.contains(peer), move || exists)
+        let standing = peers.clone();
+        Consent::from_fns(
+            move |peer| peers.contains(peer),
+            move |peer| standing.contains(peer),
+            move || exists,
+        )
     }
 
     /// 26.7 AC6: consent for one peer changes nothing for any other. With the profile silent
@@ -697,10 +727,34 @@ mod tests {
             .unwrap()
             .with_consent(Consent::from_fns(
                 move |_| seen.load(std::sync::atomic::Ordering::SeqCst),
+                |_| true,
                 || true,
             ));
         assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Allow);
         given.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Hold);
+    }
+
+    /// 26.12: a withdrawn `t` ends only the card skip; the pairing's policy grant is as `t` gave
+    /// it, and `enabled = false` is off for the card skip too.
+    #[test]
+    fn a_withdrawn_t_keeps_its_policy_grant_but_no_longer_skips_the_card() {
+        let standing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = standing.clone();
+        let policy = parse("[tools.config.conversation]\nenabled = true\n")
+            .unwrap()
+            .with_consent(Consent::from_fns(
+                |_| true,
+                move |_| seen.load(std::sync::atomic::Ordering::SeqCst),
+                || true,
+            ));
+        assert!(policy.talks(&peer(1)));
+        standing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!policy.talks(&peer(1)));
+        assert_eq!(policy.rule(&peer(1)).unwrap().accept, Accept::Allow);
+        let off = parse("[tools.config.conversation]\nenabled = false\n")
+            .unwrap()
+            .with_consent(consenting(&[peer(1)], true));
+        assert!(!off.talks(&peer(1)));
     }
 }

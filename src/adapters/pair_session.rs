@@ -2527,6 +2527,85 @@ mod tests {
         );
     }
 
+    /// 26.12: `team untrust` withdraws the `t` of the pairing that is authority now, by alias or
+    /// peer id; with none standing it changes nothing; a later pairing with `t` is consent again
+    /// and a plain `y` re-pair over a withdrawn one inherits nothing.
+    #[test]
+    fn a_withdrawn_consent_is_none_until_a_later_pairing_gives_it_again() {
+        let root = tempfile::tempdir().expect("root");
+        let store = ConsentStore::at(root.path());
+        let dir = tempfile::tempdir().expect("dir");
+        let (journal, id) = provisional(dir.path());
+        let peer_key = public_key(&key(5));
+        let peer = peer_of(&key(5));
+        store.record(dir.path(), &id, &peer_key).expect("recorded");
+        promote(&journal, &id);
+
+        let listed = crate::adapters::peer_authority::talk_peers(dir.path(), &store);
+        assert_eq!(listed, vec![("agent-x".to_owned(), peer.clone())]);
+        assert_eq!(
+            crate::adapters::peer_authority::paired_peer(dir.path(), "agent-x"),
+            Some(peer.clone()),
+            "the alias names the pairing"
+        );
+        assert_eq!(
+            crate::adapters::peer_authority::paired_peer(dir.path(), "agent-nobody"),
+            None
+        );
+
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &peer, &store),
+            Ok(true)
+        );
+        assert!(
+            !crate::adapters::peer_authority::talk_standing(dir.path(), &peer, &store),
+            "withdrawn: the card is asked again"
+        );
+        assert!(
+            consent_of(dir.path(), &store),
+            "the policy grant of the `t` is as it was"
+        );
+        assert!(crate::adapters::peer_authority::talk_peers(dir.path(), &store).is_empty());
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &peer, &store),
+            Ok(false),
+            "nothing stands any more"
+        );
+
+        // Revoked, then paired again with `t`: a new ceremony, so the later decision stands.
+        Pairings::for_workspace(dir.path())
+            .revoke("agent-x")
+            .expect("revoked");
+        let second = Hex([4_u8; 16]);
+        journal
+            .begin_pending_routed(
+                second,
+                "agent-x",
+                public_key(&key(5)),
+                Some(RELAY.to_owned()),
+            )
+            .expect("second pending");
+        store
+            .record(dir.path(), &second, &peer_key)
+            .expect("recorded");
+        promote(&journal, &second);
+        assert!(
+            crate::adapters::peer_authority::talk_standing(dir.path(), &peer, &store),
+            "the later `t` stands"
+        );
+        // Another peer's untrust withdraws nothing here.
+        let other = peer_of(&key(6));
+        assert_eq!(
+            crate::adapters::peer_authority::withdraw_talk_consent(dir.path(), &other, &store),
+            Ok(false)
+        );
+        assert!(crate::adapters::peer_authority::talk_standing(
+            dir.path(),
+            &peer,
+            &store
+        ));
+    }
+
     /// The consent a worker records, and what the receipt then says: only what the running
     /// daemon will actually do, never "on" from a record alone; a consent the daemon could not
     /// record is said so, and nothing is said for a plain yes.
