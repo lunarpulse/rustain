@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::models::{Conversation, MessageRole};
@@ -25,6 +27,10 @@ pub trait PlanModeInjector: Send + Sync {
     /// Reset the re-entry flag so that the next `pre_turn` will fire the re-entry reminder
     /// if the plan file already exists.
     fn reset_reentry(&self);
+
+    /// The plan file the last reminder of `conversation` named: the one its model knows. Most
+    /// turns carry no reminder, and the host's current plan file may belong to another tab.
+    fn told(&self, conversation: &str) -> Option<PathBuf>;
 }
 
 /// Shared, path-free plan-mode nudge for headless `--dry-run` (Story 13.1c, O7).
@@ -58,6 +64,8 @@ pub struct DefaultPlanInjector {
     pub reminder_every_n_turns: u32,
     /// Whether the re-entry reminder has already fired for this activation.
     reentry_fired: AtomicBool,
+    /// The plan file last named to each conversation's model.
+    told: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl DefaultPlanInjector {
@@ -65,6 +73,7 @@ impl DefaultPlanInjector {
         Self {
             reminder_every_n_turns: 5,
             reentry_fired: AtomicBool::new(false),
+            told: Mutex::default(),
         }
     }
 
@@ -72,6 +81,7 @@ impl DefaultPlanInjector {
         Self {
             reminder_every_n_turns,
             reentry_fired: AtomicBool::new(false),
+            told: Mutex::default(),
         }
     }
 
@@ -88,16 +98,8 @@ impl DefaultPlanInjector {
             plan_file.display()
         )
     }
-}
 
-impl Default for DefaultPlanInjector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PlanModeInjector for DefaultPlanInjector {
-    fn pre_turn(
+    fn reminder(
         &self,
         conv: &Conversation,
         plan_file: &Path,
@@ -132,6 +134,28 @@ impl PlanModeInjector for DefaultPlanInjector {
             _ => None,
         }
     }
+}
+
+impl Default for DefaultPlanInjector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlanModeInjector for DefaultPlanInjector {
+    fn pre_turn(
+        &self,
+        conv: &Conversation,
+        plan_file: &Path,
+        existing_plan: Option<&str>,
+    ) -> Option<String> {
+        let reminder = self.reminder(conv, plan_file, existing_plan)?;
+        self.told
+            .lock()
+            .unwrap()
+            .insert(conv.id.clone(), plan_file.to_path_buf());
+        Some(reminder)
+    }
 
     fn reentry_pending(&self) -> bool {
         !self.reentry_fired.load(Ordering::SeqCst)
@@ -139,6 +163,10 @@ impl PlanModeInjector for DefaultPlanInjector {
 
     fn reset_reentry(&self) {
         self.reentry_fired.store(false, Ordering::SeqCst);
+    }
+
+    fn told(&self, conversation: &str) -> Option<PathBuf> {
+        self.told.lock().unwrap().get(conversation).cloned()
     }
 }
 
@@ -271,6 +299,25 @@ mod tests {
                 .pre_turn(&conv, &plan_file(), Some("late plan"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn told_is_the_path_the_conversations_own_model_was_given() {
+        let injector = DefaultPlanInjector::new();
+        let other = Path::new("/plans/other.md");
+        let mut conv = make_conv(0);
+        assert_eq!(injector.told(&conv.id), None);
+        injector.pre_turn(&conv, &plan_file(), None).unwrap();
+        // Another tab enters Plan mode: the host's plan file is now the other tab's. This
+        // conversation's next turn is off the cadence, so its model hears nothing of it.
+        conv.messages = make_conv(1).messages;
+        assert!(injector.pre_turn(&conv, other, None).is_none());
+        assert_eq!(injector.told(&conv.id), Some(plan_file()));
+        assert_eq!(injector.told("another conversation"), None);
+        // Once a reminder names the other file, that is the one the model knows.
+        conv.messages = make_conv(5).messages;
+        injector.pre_turn(&conv, other, None).unwrap();
+        assert_eq!(injector.told(&conv.id).as_deref(), Some(other));
     }
 
     #[test]

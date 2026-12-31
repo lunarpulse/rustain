@@ -39,6 +39,9 @@ pub struct ToolInvocation<'a> {
     /// description of a background-capable `task` call (built only by the host of a writable
     /// interactive tab) or that this host refuses it. `None` for a call no host described.
     pub background: Option<&'a crate::domain::ports::BackgroundHost>,
+    /// The plan file the model of this call's turn was told to write (Plan mode). `None` when
+    /// the turn was given none, as for a subagent: never another tab's or the host's current one.
+    pub plan_file: Option<&'a std::path::Path>,
 }
 
 /// The trusted per-call context a turn hands the scheduler for the calls of one
@@ -65,6 +68,8 @@ pub struct TaskCallContext {
     /// another surface wrote (a channel sender's text in the daemon's one conversation). Hooks
     /// and the turn's other rules run as for any operator turn.
     pub bar_standing_grants: bool,
+    /// The plan file the turn's model was told to write (see [`ToolInvocation::plan_file`]).
+    pub plan_file: Option<std::path::PathBuf>,
 }
 
 /// Tracking info for an in-progress or completed tool call.

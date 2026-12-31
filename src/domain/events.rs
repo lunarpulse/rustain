@@ -309,6 +309,8 @@ pub enum AppEvent {
     /// Plan approval resolved by the user.
     PlanApprovalResolved {
         conversation_id: ConversationId,
+        /// The plan file the answered card showed; empty when it showed none.
+        plan_path: std::path::PathBuf,
         outcome: crate::domain::models::PlanApprovalOutcome,
     },
 

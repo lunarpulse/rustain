@@ -847,6 +847,7 @@ async fn call(
         parent_trace: None,
         parent_effort: rustain::domain::models::reasoning::Reasoning::ModelDefault,
         background: None,
+        plan_file: None,
     };
     tokio::time::timeout(
         BOUND,
